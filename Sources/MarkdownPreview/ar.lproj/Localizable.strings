@@ -408,3 +408,7 @@
 "This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "تعذّر تمرير نسخة هذا المستند من المعاينة السريعة. انسخ التقرير أو افتح FluxMarkdown مباشرةً لإرفاق الملف.";
 "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "تعذّر التحقق من حجم هذا الملف للبحث. أعد تحميل المعاينة أو انقر نقرًا مزدوجًا على الملف ثم اضغط ⌘F.";
 "The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "تتجاوز حزمة المرفق حد 20 ميجابايت. اختصر الملاحظات أو استبعد التشخيصات أو ألغِ تحديد المرفق للمتابعة.";
+"Could not read this document because its text encoding is not supported. Convert it to UTF-8 or choose another file." = "تعذرت قراءة هذا المستند لأن ترميز النص غير مدعوم. حوّله إلى UTF-8 أو اختر ملفًا آخر.";
+"Could not read the selected document in time. Try again or choose another file." = "تعذرت قراءة المستند المحدد في الوقت المناسب. أعد المحاولة أو اختر ملفًا آخر.";
+"Could not read the selected document. Choose another file or continue without an attachment." = "تعذرت قراءة المستند المحدد. اختر ملفًا آخر أو تابع دون مرفق.";
+"Image analysis did not finish in time. Reload to check images again." = "لم يكتمل تحليل الصور في الوقت المناسب. أعد التحميل لفحص الصور مرة أخرى.";

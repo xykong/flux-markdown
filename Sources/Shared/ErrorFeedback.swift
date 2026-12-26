@@ -1321,12 +1321,20 @@ enum ErrorFeedback {
                 return
             }
 
+            let browserAttemptToken = nextHostHandoffAttemptToken()
             let finishOutcome: (SearchLaunchOutcome) -> Void = { outcome in
                 pending.remove(pendingKey)
                 switch outcome {
                 case .confirmed:
                     draft.clearQuickLookOperationID(for: opKey)
-                    windows[draft.incident.id]?.updateStatus(failed: false)
+                    // Q34-08: Apply browser launch confirmation ONLY to browser-launch state for
+                    // matching attempt token so an earlier direct Report confirming never erases
+                    // an independent My Feedback / Materials hostHandoffFailure or newer failure.
+                    windows[draft.incident.id]?.updateBrowserLaunchOutcome(
+                        failed: false,
+                        trackingPending: false,
+                        attemptToken: browserAttemptToken
+                    )
                     onConfirmed?(draft)
                 case .confirmedTrackingPending:
                     // Q32-05: Browser launch is already confirmed; retire the direct-open operationID
@@ -1334,7 +1342,11 @@ enum ErrorFeedback {
                     // broker's 300s success cache (tracking retry uses `registerReplyTrackingOnly`, Q24-12).
                     draft.clearQuickLookOperationID(for: opKey)
                     if let window = windows[draft.incident.id] {
-                        window.updateStatus(failed: false, trackingPending: true)
+                        window.updateBrowserLaunchOutcome(
+                            failed: false,
+                            trackingPending: true,
+                            attemptToken: browserAttemptToken
+                        )
                     } else {
                         onTrackingPending?(draft)
                     }

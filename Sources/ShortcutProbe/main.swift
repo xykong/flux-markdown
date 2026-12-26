@@ -213,12 +213,22 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
         var childCount: CFIndex = 0
         let countErr = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &childCount)
         if Date() >= deadline {
+            // Q34-17: Compute any truncation flags already established by the completed count and
+            // remaining budget without issuing another AX read when the deadline expires here.
+            let countSummary = QuickLookShortcutProbeScanner.evaluateChildCountWithoutFetching(
+                countErrorCode: countErr.rawValue,
+                childCount: Int(childCount),
+                budget: budget
+            )
             return QuickLookShortcutProbeScanner.NodeResult(
                 role: role,
                 identifier: identifier,
                 hasPressAction: hasPress,
                 pid: pidResult,
-                axErrorOccurred: nodeErr || isFatalAXReadError(countErr)
+                childrenTruncatedByNodeCap: countSummary.truncatedByNodeCap,
+                childrenTruncatedByDepthCap: countSummary.truncatedByDepthCap,
+                childrenEnumerationFailed: countSummary.axErrorOccurred,
+                axErrorOccurred: nodeErr || countSummary.axErrorOccurred
             )
         }
         let resolvedChildren = QuickLookShortcutProbeScanner.resolveChildrenSlice(

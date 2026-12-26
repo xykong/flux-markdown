@@ -900,3 +900,7 @@
 "Save Report Only…" = "仅保存报告…";
 "Copy Report Only" = "仅复制报告";
 "Another HTML export is still waiting on local image files. Wait for it to finish, then try again." = "另一个 HTML 导出仍在等待读取本地图片文件。请等待其完成后再重试。";
+"Could not read this document because its text encoding is not supported. Convert it to UTF-8 or choose another file." = "由于文本编码不受支持，无法读取此文档。请将其转换为 UTF-8 或选择其他文件。";
+"Could not read the selected document in time. Try again or choose another file." = "未能及时读取所选文档。请重试或选择其他文件。";
+"Could not read the selected document. Choose another file or continue without an attachment." = "无法读取所选文档。请选择其他文件或不附带附件继续。";
+"Image analysis did not finish in time. Reload to check images again." = "图片分析未能及时完成。请重新加载以再次检查图片。";

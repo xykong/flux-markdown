@@ -94,6 +94,38 @@ enum QuickLookShortcutProbeScanner {
         return .noFocusedWindow
     }
 
+    /// Evaluates already-known truncation or error flags from `AXUIElementGetAttributeValueCount`
+    /// without issuing any further Accessibility calls — used both by `resolveChildrenSlice` and
+    /// when a deadline expires immediately after child counting returns (Q34-17).
+    static func evaluateChildCountWithoutFetching(
+        countErrorCode: Int32,
+        childCount: Int,
+        budget: NodeBudget
+    ) -> (truncatedByNodeCap: Bool, truncatedByDepthCap: Bool, axErrorOccurred: Bool, toFetch: Int) {
+        let axSuccess: Int32 = 0
+        let axAttributeUnsupported: Int32 = -25205
+        let axNoValue: Int32 = -25212
+
+        if countErrorCode != axSuccess {
+            let benignAbsence = (countErrorCode == axAttributeUnsupported || countErrorCode == axNoValue)
+            return (false, false, !benignAbsence, 0)
+        }
+        if childCount < 0 {
+            return (false, false, true, 0)
+        }
+        if childCount == 0 {
+            return (false, false, false, 0)
+        }
+        if budget.atDepthCap {
+            return (false, true, false, 0)
+        }
+        if budget.remainingChildCapacity <= 0 {
+            return (true, false, false, 0)
+        }
+        let toFetch = min(childCount, budget.remainingChildCapacity)
+        return (childCount > toFetch, false, false, toFetch)
+    }
+
     /// Evaluates the bounded `AXChildren` count + slice fetch for a single Accessibility node.
     /// Zero children (`count == 0`) or absent `AXChildren` on the initial count check are normal
     /// leaf cases; once a positive child count is observed, requires a `.success` (0) slice returning
@@ -106,34 +138,21 @@ enum QuickLookShortcutProbeScanner {
         fetchSlice: (_ count: Int) -> (errorCode: Int32, elements: [Element]?)
     ) -> (children: [Element], truncatedByNodeCap: Bool, truncatedByDepthCap: Bool, axErrorOccurred: Bool) {
         let axSuccess: Int32 = 0
-        let axAttributeUnsupported: Int32 = -25205
-        let axNoValue: Int32 = -25212
-
-        if countErrorCode != axSuccess {
-            let benignAbsence = (countErrorCode == axAttributeUnsupported || countErrorCode == axNoValue)
-            return ([], false, false, !benignAbsence)
+        let summary = evaluateChildCountWithoutFetching(
+            countErrorCode: countErrorCode,
+            childCount: childCount,
+            budget: budget
+        )
+        guard summary.toFetch > 0 else {
+            return ([], summary.truncatedByNodeCap, summary.truncatedByDepthCap, summary.axErrorOccurred)
         }
-        if childCount < 0 {
-            return ([], false, false, true)
-        }
-        if childCount == 0 {
-            return ([], false, false, false)
-        }
-        if budget.atDepthCap {
-            return ([], false, true, false)
-        }
-        if budget.remainingChildCapacity <= 0 {
-            return ([], true, false, false)
-        }
-        let toFetch = min(childCount, budget.remainingChildCapacity)
-        let truncatedByNodeCap = childCount > toFetch
-        let slice = fetchSlice(toFetch)
+        let slice = fetchSlice(summary.toFetch)
         guard slice.errorCode == axSuccess,
               let elements = slice.elements,
-              elements.count == toFetch else {
-            return ([], truncatedByNodeCap, false, true)
+              elements.count == summary.toFetch else {
+            return ([], summary.truncatedByNodeCap, false, true)
         }
-        return (elements, truncatedByNodeCap, false, false)
+        return (elements, summary.truncatedByNodeCap, false, false)
     }
 
     static func scan(

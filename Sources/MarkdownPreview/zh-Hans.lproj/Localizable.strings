@@ -413,3 +413,7 @@
 "This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "无法从快速查看传递此文档内容。请复制报告，或直接打开 FluxMarkdown 附加文件。";
 "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "无法检查此文件大小以用于搜索。请重新加载预览，或双击文件后按 ⌘F。";
 "The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "附件包超过了 20 MB 限制。请精简说明、取消包含诊断信息，或取消勾选附件以继续。";
+"Could not read this document because its text encoding is not supported. Convert it to UTF-8 or choose another file." = "由于文本编码不受支持，无法读取此文档。请将其转换为 UTF-8 或选择其他文件。";
+"Could not read the selected document in time. Try again or choose another file." = "未能及时读取所选文档。请重试或选择其他文件。";
+"Could not read the selected document. Choose another file or continue without an attachment." = "无法读取所选文档。请选择其他文件或不附带附件继续。";
+"Image analysis did not finish in time. Reload to check images again." = "图片分析未能及时完成。请重新加载以再次检查图片。";

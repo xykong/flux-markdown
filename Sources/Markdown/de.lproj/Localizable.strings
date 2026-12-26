@@ -900,3 +900,7 @@
 "Save Report Only…" = "Nur Bericht sichern…";
 "Copy Report Only" = "Nur Bericht kopieren";
 "Another HTML export is still waiting on local image files. Wait for it to finish, then try again." = "Ein anderer HTML-Export wartet noch auf lokale Bilddateien. Warten Sie, bis er abgeschlossen ist, und versuchen Sie es erneut.";
+"Could not read this document because its text encoding is not supported. Convert it to UTF-8 or choose another file." = "Dieses Dokument konnte nicht gelesen werden, da seine Textcodierung nicht unterstützt wird. Konvertiere es in UTF-8 oder wähle eine andere Datei.";
+"Could not read the selected document in time. Try again or choose another file." = "Das ausgewählte Dokument konnte nicht rechtzeitig gelesen werden. Versuche es erneut oder wähle eine andere Datei.";
+"Could not read the selected document. Choose another file or continue without an attachment." = "Das ausgewählte Dokument konnte nicht gelesen werden. Wähle eine andere Datei oder fahre ohne Anhang fort.";
+"Image analysis did not finish in time. Reload to check images again." = "Die Bildanalyse wurde nicht rechtzeitig abgeschlossen. Lade neu, um Bilder erneut zu prüfen.";

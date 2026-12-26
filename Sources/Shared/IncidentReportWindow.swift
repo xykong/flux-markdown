@@ -92,6 +92,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var browserLaunchFailed = false
     /// Distinguishes an unconfirmed direct-launch timeout from a confirmed failure (Q21-07).
     private var browserLaunchUnconfirmed = false
+    /// Monotonic attempt token of the latest browser launch failure so an older delayed browser
+    /// confirmation never clears a newer browser failure (Q34-08).
+    private var latestBrowserLaunchFailureToken: UInt64 = 0
     /// Retains unresolved reply-tracking warning across ordinary note/diagnostic edits until
     /// tracking registration succeeds or is explicitly dismissed/superseded (Q29-20).
     private var replyTrackingPending = false
@@ -1124,12 +1127,16 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let timeout = max(0.05, metadataInspectionTimeoutForTesting ?? Self.defaultMetadataInspectionTimeoutForTesting ?? defaultMetadataInspectionTimeout)
         let settleLock = NSLock()
         var settled = false
+        var timeoutItem: DispatchWorkItem?
 
-        func finishRefresh(_ inspection: FeedbackAttachmentMetadataInspection) {
+        let finishRefresh: (FeedbackAttachmentMetadataInspection) -> Void = { [weak self] inspection in
             settleLock.lock()
             guard !settled else { settleLock.unlock(); return }
             settled = true
+            let pendingTimeout = timeoutItem
+            timeoutItem = nil
             settleLock.unlock()
+            pendingTimeout?.cancel()
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else {
@@ -1163,9 +1170,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             }
         }
 
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
+        let workItem = DispatchWorkItem {
             finishRefresh(.transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
         }
+        settleLock.lock()
+        timeoutItem = workItem
+        settleLock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout, execute: workItem)
         Self.attachmentIOQueue.async {
             let acquired = Self.attachmentInspectionGate.wait(timeout: .now() + timeout) == .success
             guard acquired else {
@@ -1461,14 +1472,19 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
     }
 
-    private func syncStatusBannerAppearance(for text: String) {
+    private func syncStatusBannerAppearance(for text: String, explicitTone: FeedbackStatusBanner.Tone? = nil) {
         guard let banner = statusBanner else { return }
         banner.isHidden = text.isEmpty && failureActions.isHidden
         guard !banner.isHidden else { return }
+        if let explicitTone {
+            banner.applyTone(explicitTone)
+            return
+        }
         let copied = ErrorFeedback.text("Report copied.")
         let saved = ErrorFeedback.text("Report saved.")
         let restored = ErrorFeedback.text("Restored previous draft notes.")
-        let infoDefault = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
+        let infoDefault = ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: true)
+        let infoExcluded = ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: false)
         let truncatedMsg = ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")
         let truncatedQuickLookMsg = ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report to include the full text.")
         let legacyMsg = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
@@ -1477,7 +1493,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
         if text == copied || text == saved || text == restored {
             banner.applyTone(.success)
-        } else if text == infoDefault && !browserLaunchFailed && hostHandoffFailure == nil {
+        } else if (text == infoDefault || text == infoExcluded) && !browserLaunchFailed && hostHandoffFailure == nil {
             banner.applyTone(.info)
         } else if hostHandoffFailure?.outcome == .unconfirmedTimeout {
             banner.applyTone(.warning)
@@ -1738,6 +1754,41 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         updateStatus(failed: nil, rebuildAttachmentIfNeeded: false)
     }
 
+    /// Applies a browser-launch completion strictly to browser-launch and reply-tracking state for
+    /// non-superseded attempts, leaving independent `hostHandoffFailure` (`My Feedback` / `Materials`)
+    /// and host payload-validation state untouched (Q34-08).
+    func updateBrowserLaunchOutcome(
+        failed: Bool,
+        unconfirmed: Bool = false,
+        trackingPending: Bool? = nil,
+        attemptToken: UInt64 = 0
+    ) {
+        if !failed && attemptToken > 0 && latestBrowserLaunchFailureToken > attemptToken {
+            return
+        }
+        if failed {
+            latestBrowserLaunchFailureToken = max(latestBrowserLaunchFailureToken, attemptToken)
+            browserLaunchFailed = true
+            browserLaunchUnconfirmed = unconfirmed
+            replyTrackingPending = false
+            statusErrorRevision &+= 1
+        } else {
+            browserLaunchFailed = false
+            browserLaunchUnconfirmed = false
+            if let trackingPending {
+                replyTrackingPending = trackingPending
+                if trackingPending { statusErrorRevision &+= 1 }
+            } else {
+                replyTrackingPending = false
+            }
+            if quickLookPayloadSizeValidationAction == .directGitHub {
+                quickLookPayloadSizeValidationAction = nil
+                quickLookPayloadSizeViolation = nil
+            }
+        }
+        updateStatus(failed: nil, rebuildAttachmentIfNeeded: false)
+    }
+
     func updateStatus(
         failed: Bool?,
         unconfirmed: Bool = false,
@@ -1748,14 +1799,19 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if let failed {
             browserLaunchFailed = failed
             browserLaunchUnconfirmed = failed && unconfirmed
-            quickLookPayloadSizeValidationAction = nil
-            quickLookPayloadSizeViolation = nil
             if failed {
+                quickLookPayloadSizeValidationAction = nil
+                quickLookPayloadSizeViolation = nil
                 hostHandoffFailure = nil
                 replyTrackingPending = false
                 statusErrorRevision &+= 1
             } else {
-                hostHandoffFailure = nil
+                // Q34-08: Browser launch succeeding must NOT wipe an independent My Feedback /
+                // Materials hostHandoffFailure or host payload validation state.
+                if quickLookPayloadSizeValidationAction == .directGitHub {
+                    quickLookPayloadSizeValidationAction = nil
+                    quickLookPayloadSizeViolation = nil
+                }
                 if let trackingPending {
                     replyTrackingPending = trackingPending
                     if trackingPending { statusErrorRevision &+= 1 }
@@ -1768,12 +1824,19 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             if trackingPending { statusErrorRevision &+= 1 }
         }
         if let newHostFailure {
-            hostHandoffFailure = newHostFailure
-            browserLaunchFailed = false
-            browserLaunchUnconfirmed = false
-            quickLookPayloadSizeValidationAction = nil
-            quickLookPayloadSizeViolation = nil
-            statusErrorRevision &+= 1
+            if let existing = hostHandoffFailure,
+               existing.attemptToken > 0,
+               newHostFailure.attemptToken > 0,
+               newHostFailure.attemptToken < existing.attemptToken {
+                // Ignore stale host handoff failure older than a newer host handoff attempt.
+            } else {
+                hostHandoffFailure = newHostFailure
+                browserLaunchFailed = false
+                browserLaunchUnconfirmed = false
+                quickLookPayloadSizeValidationAction = nil
+                quickLookPayloadSizeViolation = nil
+                statusErrorRevision &+= 1
+            }
         }
         let isFailed = browserLaunchFailed
         let isUnconfirmed = browserLaunchFailed && browserLaunchUnconfirmed
@@ -1790,6 +1853,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // host handoff failed/unconfirmed, local payload validation failed, OR prefill truncates (H6-21, H7-16, Q20-08, Q25-07, Q26-10, Q29-20).
         let wasHidden = failureActions.isHidden
         failureActions.isHidden = !(isFailed || activeHostFailure != nil || hasSizeValidationError || truncated || isTrackingPending)
+        var semanticTone: FeedbackStatusBanner.Tone? = nil
         if hasSizeValidationError {
             let violation = quickLookPayloadSizeViolation ?? .notesExceeded
             if violation == .combinedPayloadExceeded,
@@ -1833,11 +1897,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         : "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text."
                 )
             } else {
-                // Q32-08 & H32-08: Reflect live `draft.includeDiagnostics` in visible disclosure.
+                // Q32-08, H32-08 & Q34-16: Reflect live `draft.includeDiagnostics` in visible
+                // disclosure with explicit `.info` tone for both included and excluded variants.
                 status.stringValue = liveDisclosure
+                semanticTone = .info
             }
         }
-        syncStatusBannerAppearance(for: status.stringValue)
+        syncStatusBannerAppearance(for: status.stringValue, explicitTone: semanticTone)
         if wasHidden != failureActions.isHidden {
             fitWindowHeightToContent(animated: false)
         }
@@ -3203,6 +3269,164 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         )
     }
 
+    /// Per-selection document replacement coordinator holding only a weak reference to
+    /// `IncidentReportWindow` (zero closure retain cycles — Q34-01), preserving successfully read
+    /// snapshots across both over-limit and in-limit off-main budget rechecks (Q34-13), and
+    /// comparing exact serialized UTF-8 bytes so NFC/NFD edits never bypass rechecking (Q34-14).
+    private final class DocumentReplacementOperation {
+        enum WorkerOutcome {
+            case evaluated(snapshot: FeedbackReproduction.Snapshot, fitsBudget: Bool)
+            case readFailed(Error)
+        }
+
+        private weak var owner: IncidentReportWindow?
+        private let url: URL
+        private let priorSelection: PriorDocumentSelectionSnapshot
+        private let token: UUID
+        private let expectedMaterialRevision: UInt64
+        private let deadline: Date
+        private let capturedIncidentID: UUID
+        private let capturedFormat: FeedbackDocumentFormat
+        private let reader: (URL) throws -> FeedbackReproduction.Snapshot
+
+        init(
+            owner: IncidentReportWindow,
+            url: URL,
+            priorSelection: PriorDocumentSelectionSnapshot,
+            token: UUID,
+            expectedMaterialRevision: UInt64,
+            deadline: Date,
+            capturedIncidentID: UUID,
+            capturedFormat: FeedbackDocumentFormat,
+            reader: @escaping (URL) throws -> FeedbackReproduction.Snapshot
+        ) {
+            self.owner = owner
+            self.url = url
+            self.priorSelection = priorSelection
+            self.token = token
+            self.expectedMaterialRevision = expectedMaterialRevision
+            self.deadline = deadline
+            self.capturedIncidentID = capturedIncidentID
+            self.capturedFormat = capturedFormat
+            self.reader = reader
+        }
+
+        private static func tryAcquirePhysicalSlot() -> Bool {
+            IncidentReportWindow.documentReplaceCapLock.lock()
+            defer { IncidentReportWindow.documentReplaceCapLock.unlock() }
+            if IncidentReportWindow.activeDocumentReplacePhysicalReads < IncidentReportWindow.maxConcurrentDocumentReplaceReads {
+                IncidentReportWindow.activeDocumentReplacePhysicalReads += 1
+                return true
+            }
+            return false
+        }
+
+        private static func releasePhysicalSlot() {
+            IncidentReportWindow.documentReplaceCapLock.lock()
+            IncidentReportWindow.activeDocumentReplacePhysicalReads = max(0, IncidentReportWindow.activeDocumentReplacePhysicalReads - 1)
+            IncidentReportWindow.documentReplaceCapLock.unlock()
+        }
+
+        func start(initialReportForBudget: String) {
+            let initialReportBytes = Data(initialReportForBudget.utf8)
+            guard Self.tryAcquirePhysicalSlot() else {
+                DispatchQueue.main.async {
+                    self.handleWorkerResultOnMain(.readFailed(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))), checkedReportBytes: initialReportBytes)
+                }
+                return
+            }
+            IncidentReportWindow.documentReplaceQueue.async {
+                let outcome: WorkerOutcome
+                do {
+                    let snapshot = try self.reader(self.url)
+                    let budgetOutcome = FeedbackReproduction.fitsWithinPackageBudgetDetailed(
+                        source: snapshot.source,
+                        mode: "document",
+                        diagnostics: initialReportForBudget,
+                        incident: self.capturedIncidentID,
+                        originalURL: self.url,
+                        resources: [],
+                        provenance: "selected-at-report-time",
+                        sourceFormat: self.capturedFormat
+                    )
+                    outcome = .evaluated(snapshot: snapshot, fitsBudget: budgetOutcome != .exceedsLimit)
+                } catch {
+                    outcome = .readFailed(error)
+                }
+                Self.releasePhysicalSlot()
+                DispatchQueue.main.async {
+                    self.handleWorkerResultOnMain(outcome, checkedReportBytes: initialReportBytes)
+                }
+            }
+        }
+
+        private func runBudgetRecheckOffMain(snapshot: FeedbackReproduction.Snapshot, reportForBudget: String) {
+            let checkedReportBytes = Data(reportForBudget.utf8)
+            guard Self.tryAcquirePhysicalSlot() else {
+                finalizeOnMain(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))))
+                return
+            }
+            IncidentReportWindow.documentReplaceQueue.async {
+                let budgetOutcome = FeedbackReproduction.fitsWithinPackageBudgetDetailed(
+                    source: snapshot.source,
+                    mode: "document",
+                    diagnostics: reportForBudget,
+                    incident: self.capturedIncidentID,
+                    originalURL: self.url,
+                    resources: [],
+                    provenance: "selected-at-report-time",
+                    sourceFormat: self.capturedFormat
+                )
+                Self.releasePhysicalSlot()
+                DispatchQueue.main.async {
+                    self.handleWorkerResultOnMain(
+                        .evaluated(snapshot: snapshot, fitsBudget: budgetOutcome != .exceedsLimit),
+                        checkedReportBytes: checkedReportBytes
+                    )
+                }
+            }
+        }
+
+        private func handleWorkerResultOnMain(_ outcome: WorkerOutcome, checkedReportBytes: Data) {
+            guard let owner else { return }
+            guard !owner.isClosed,
+                  owner.uploadTask == nil,
+                  owner.activeDocumentReplaceToken == token,
+                  owner.draft.materialRevision == expectedMaterialRevision else { return }
+            switch outcome {
+            case .readFailed(let error):
+                finalizeOnMain(.failure(error))
+            case .evaluated(let snapshot, let fitsBudget):
+                owner.draft.notes = owner.notes.string
+                let liveReportForBudget = owner.draft.includeDiagnostics ? owner.draft.report : ""
+                let liveReportBytes = Data(liveReportForBudget.utf8)
+                // Q34-13 & Q34-14: Compare exact serialized UTF-8 bytes (so NFC -> NFD edits that
+                // expand byte length never skip recheck) and recheck BOTH fit and over-limit
+                // outcomes when the report changed before the deadline.
+                if liveReportBytes != checkedReportBytes {
+                    if Date() >= deadline {
+                        finalizeOnMain(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                    } else {
+                        runBudgetRecheckOffMain(snapshot: snapshot, reportForBudget: liveReportForBudget)
+                    }
+                } else if fitsBudget {
+                    finalizeOnMain(.success(snapshot))
+                } else {
+                    finalizeOnMain(.failure(CocoaError(.fileReadTooLarge)))
+                }
+            }
+        }
+
+        private func finalizeOnMain(_ result: Result<FeedbackReproduction.Snapshot, Error>) {
+            guard let owner else { return }
+            owner.activeDocumentReplaceTimeoutWorkItem?.cancel()
+            owner.activeDocumentReplaceTimeoutWorkItem = nil
+            owner.activeDocumentReplaceToken = nil
+            owner.includeFile.isEnabled = true
+            owner.commitChosenDocumentResult(result, url: url, priorSelection: priorSelection)
+        }
+    }
+
     private func applyChosenDocumentAsync(_ url: URL) {
         guard uploadTask == nil else { return }
         let priorSelection = capturePriorSelectionSnapshot()
@@ -3252,123 +3476,24 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
         let reader = documentReaderForTesting ?? { try FeedbackReproduction.document($0) }
         let capturedIncidentID = draft.incident.id
-        // Q32-02 & Q33-02: Sync live editor notes and keep ALL scanning, path resolution, and
-        // manifest budget checks strictly on the bounded replacement worker. If live notes or
-        // diagnostics change while the worker runs, recheck off-main under the SAME deadline
-        // instead of blocking the main thread.
+        // Q32-02, Q33-02 & Q34-01: Sync live editor notes and execute scanning + budget checks on
+        // the cycle-free `DocumentReplacementOperation` worker under the single deadline.
         draft.notes = notes.string
         let initialReportForBudget = draft.includeDiagnostics ? draft.report : ""
         let capturedFormat = FeedbackDocumentFormat.infer(from: url)
 
-        func tryAcquirePhysicalSlot() -> Bool {
-            Self.documentReplaceCapLock.lock()
-            defer { Self.documentReplaceCapLock.unlock() }
-            if Self.activeDocumentReplacePhysicalReads < Self.maxConcurrentDocumentReplaceReads {
-                Self.activeDocumentReplacePhysicalReads += 1
-                return true
-            }
-            return false
-        }
-
-        func releasePhysicalSlot() {
-            Self.documentReplaceCapLock.lock()
-            Self.activeDocumentReplacePhysicalReads = max(0, Self.activeDocumentReplacePhysicalReads - 1)
-            Self.documentReplaceCapLock.unlock()
-        }
-
-        func finalizeOnMain(_ result: Result<FeedbackReproduction.Snapshot, Error>) {
-            self.activeDocumentReplaceTimeoutWorkItem?.cancel()
-            self.activeDocumentReplaceTimeoutWorkItem = nil
-            self.activeDocumentReplaceToken = nil
-            self.includeFile.isEnabled = true
-            self.commitChosenDocumentResult(result, url: url, priorSelection: priorSelection)
-        }
-
-        var handleWorkerResultOnMain: ((Result<FeedbackReproduction.Snapshot, Error>, String) -> Void)!
-        func runBudgetRecheckOffMain(snapshot: FeedbackReproduction.Snapshot, reportForBudget: String) {
-            guard tryAcquirePhysicalSlot() else {
-                finalizeOnMain(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))))
-                return
-            }
-            Self.documentReplaceQueue.async {
-                let recheckResult = Result<FeedbackReproduction.Snapshot, Error> {
-                    let budgetOutcome = FeedbackReproduction.fitsWithinPackageBudgetDetailed(
-                        source: snapshot.source,
-                        mode: "document",
-                        diagnostics: reportForBudget,
-                        incident: capturedIncidentID,
-                        originalURL: url,
-                        resources: [],
-                        provenance: "selected-at-report-time",
-                        sourceFormat: capturedFormat
-                    )
-                    if budgetOutcome == .exceedsLimit {
-                        throw CocoaError(.fileReadTooLarge)
-                    }
-                    return snapshot
-                }
-                releasePhysicalSlot()
-                DispatchQueue.main.async {
-                    handleWorkerResultOnMain(recheckResult, reportForBudget)
-                }
-            }
-        }
-
-        handleWorkerResultOnMain = { [weak self] result, checkedReportForBudget in
-            guard let self else { return }
-            guard !self.isClosed,
-                  self.uploadTask == nil,
-                  self.activeDocumentReplaceToken == token,
-                  self.draft.materialRevision == expectedMaterialRevision else { return }
-            switch result {
-            case .failure(let error):
-                finalizeOnMain(.failure(error))
-            case .success(let snapshot):
-                self.draft.notes = self.notes.string
-                let liveReportForBudget = self.draft.includeDiagnostics ? self.draft.report : ""
-                if liveReportForBudget == checkedReportForBudget {
-                    finalizeOnMain(.success(snapshot))
-                } else if Date() >= deadline {
-                    finalizeOnMain(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
-                } else {
-                    // Keep the replacement token and original deadline armed while rechecking
-                    // against the updated notes/diagnostics off the main thread (Q33-02).
-                    runBudgetRecheckOffMain(snapshot: snapshot, reportForBudget: liveReportForBudget)
-                }
-            }
-        }
-
-        guard tryAcquirePhysicalSlot() else {
-            DispatchQueue.main.async {
-                handleWorkerResultOnMain(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))), initialReportForBudget)
-            }
-            return
-        }
-        Self.documentReplaceQueue.async {
-            let result = Result<FeedbackReproduction.Snapshot, Error> {
-                let snapshot = try reader(url)
-                // Q31-08, Q32-02 & Q33-02: Verify the full package budget (document + exact
-                // serialized report bytes + format-matched manifest.json) strictly off-main!
-                let budgetOutcome = FeedbackReproduction.fitsWithinPackageBudgetDetailed(
-                    source: snapshot.source,
-                    mode: "document",
-                    diagnostics: initialReportForBudget,
-                    incident: capturedIncidentID,
-                    originalURL: url,
-                    resources: [],
-                    provenance: "selected-at-report-time",
-                    sourceFormat: capturedFormat
-                )
-                if budgetOutcome == .exceedsLimit {
-                    throw CocoaError(.fileReadTooLarge)
-                }
-                return snapshot
-            }
-            releasePhysicalSlot()
-            DispatchQueue.main.async {
-                handleWorkerResultOnMain(result, initialReportForBudget)
-            }
-        }
+        let operation = DocumentReplacementOperation(
+            owner: self,
+            url: url,
+            priorSelection: priorSelection,
+            token: token,
+            expectedMaterialRevision: expectedMaterialRevision,
+            deadline: deadline,
+            capturedIncidentID: capturedIncidentID,
+            capturedFormat: capturedFormat,
+            reader: reader
+        )
+        operation.start(initialReportForBudget: initialReportForBudget)
     }
 
     private func commitChosenDocumentResult(
@@ -3515,11 +3640,32 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 shareFile.isEnabled = false
                 revealFile.isEnabled = false
                 submit.title = ErrorFeedback.text("Continue Without Attachment…")
-                attachmentInfo.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+                // Q34-15: Distinguish size-limit, unsupported text encoding, timeout/busy, and
+                // generic read errors when there is no prior material instead of always showing
+                // the 20 MB size guidance.
+                let nsError = error as NSError
+                let isEncodingError = (error as? CocoaError)?.code == .fileReadInapplicableStringEncoding
+                    || (nsError.domain == NSCocoaErrorDomain && nsError.code == CocoaError.fileReadInapplicableStringEncoding.rawValue)
+                let isTimeoutOrBusy = nsError.domain == NSPOSIXErrorDomain
+                    && (nsError.code == Int(ETIMEDOUT) || nsError.code == Int(EBUSY))
+                let emptyBranchMsg: String
+                if isTooLarge {
+                    emptyBranchMsg = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+                } else if isEncodingError {
+                    emptyBranchMsg = ErrorFeedback.text("Could not read this document because its text encoding is not supported. Convert it to UTF-8 or choose another file.")
+                } else if isTimeoutOrBusy {
+                    emptyBranchMsg = ErrorFeedback.text("Could not read the selected document in time. Try again or choose another file.")
+                } else {
+                    emptyBranchMsg = ErrorFeedback.text("Could not read the selected document. Choose another file or continue without an attachment.")
+                }
+                attachmentInfo.stringValue = emptyBranchMsg
+                setActionableStatusError(emptyBranchMsg)
                 updateSubmitAvailability()
             }
         }
     }
+
+    internal var statusBannerToneForTesting: FeedbackStatusBanner.Tone? { statusBanner?.currentTone }
 
     /// Exposed internally for unit testing document replacement without a modal open panel.
     func applyChosenDocument(_ url: URL) {

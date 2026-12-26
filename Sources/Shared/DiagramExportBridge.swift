@@ -29,6 +29,8 @@ final class DiagramExportBridge {
     }
     /// Optional test observer capturing `(id, generation, status)` replies delivered to the renderer.
     var replyObserver: ((String, String, String) -> Void)?
+    /// Optional test observer capturing `(id, generation, status, effectiveAction)` replies delivered to the renderer (Q34-03).
+    var detailedReplyObserver: ((String, String, String, String?) -> Void)?
     /// Injectable file writer override for testing; when nil, uses expectation-checked
     /// `DiagramExportService.writeWithExpectation` so external files created/changed after panel
     /// confirmation are never silently overwritten (H8-06, Q12-01, Q22-01).
@@ -198,6 +200,7 @@ final class DiagramExportBridge {
         }
         let reply: (String, String?) -> Void = { [weak self, weak webView] status, effectiveAction in
             self?.replyObserver?(request.id, generation, status)
+            self?.detailedReplyObserver?(request.id, generation, status, effectiveAction)
             if let effectiveAction {
                 webView?.callAsyncJavaScript(
                     "window.diagramActionResult?.(id,generation,status,effectiveAction)",
@@ -379,15 +382,15 @@ final class DiagramExportBridge {
                 }
             }
             if let preflightOpenForReading {
-                // Q31-05 & Q32-03: Run the bounded fresh size preflight BEFORE consulting cached
-                // `canOpenInHostApp` so paused Follow detects BOTH growth past 32 MiB AND shrinkage
-                // back under 32 MiB cleanly!
-                emitReply("acknowledged", effectiveAction: "openApp")
+                // Q31-05, Q32-03 & Q34-03: Acknowledge the size-preflight stage distinctly from the
+                // subsequent host-launch stage so a 14s preflight + 7s broker launch (both within
+                // their own deadlines) never collide with a single combined 20s renderer watchdog.
+                emitReply("acknowledged", effectiveAction: "preflight")
                 preflightOpenForReading(fileURL) { [weak self, weak webView] outcome in
                     guard let self, isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
                     switch outcome {
                     case .allowHost:
-                        openApp(alreadyAcknowledged: true)
+                        openApp(alreadyAcknowledged: false)
                     case .oversized:
                         showOversizedCopyPNGNotice()
                     case .failed(let error):

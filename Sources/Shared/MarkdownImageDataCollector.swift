@@ -3379,6 +3379,37 @@ enum MarkdownImageDataCollector {
     static var statSecureNoFollowForTesting: ((URL, [String]) throws -> (identity: FileIdentity, size: UInt64, stat: stat, rootIdentity: FileIdentity))?
     static var isMissingFileForTesting: ((URL) -> Bool)?
 
+    /// Tri-state fast in-memory classification of local image references (Q34-10):
+    /// - `.none`: guaranteed no local image markup.
+    /// - `.confirmedLocal`: scanned in-memory (<= 512 KiB) and confirmed to reference at least one local image destination.
+    /// - `.inconclusive`: > 512 KiB document containing image markup syntax (could be remote-only HTTPS), so analysis runs off-main and a timeout reports incomplete analysis rather than a false local-file error.
+    enum LocalImageCandidateClassification: Equatable {
+        case none
+        case confirmedLocal
+        case inconclusive
+    }
+
+    static func classifyLocalImageCandidate(
+        in content: String,
+        sourceFormat: FeedbackDocumentFormat = .markdown,
+        stripLeadingFrontMatter: Bool = true
+    ) -> LocalImageCandidateClassification {
+        guard sourceFormat == .markdown, !content.isEmpty else { return .none }
+        let hasMarkupHint = content.contains("![")
+            || content.range(of: "<img", options: .caseInsensitive) != nil
+            || content.range(of: "<image", options: .caseInsensitive) != nil
+            || content.range(of: "<source", options: .caseInsensitive) != nil
+            || content.range(of: "<picture", options: .caseInsensitive) != nil
+        guard hasMarkupHint else { return .none }
+        if content.utf8.count > 512 * 1024 {
+            return .inconclusive
+        }
+        return extractDocumentImageDestinations(
+            in: content,
+            stripLeadingFrontMatter: stripLeadingFrontMatter
+        ).isEmpty ? .none : .confirmedLocal
+    }
+
     /// Fast pure-in-memory check (zero filesystem I/O) indicating whether `content` could reference
     /// any local image resource. Keeps prose-only documents from waiting on blocked physical image
     /// analysis slots or surfacing false missing-image warnings on analysis timeout (Q33-08).
@@ -3387,20 +3418,11 @@ enum MarkdownImageDataCollector {
         sourceFormat: FeedbackDocumentFormat = .markdown,
         stripLeadingFrontMatter: Bool = true
     ) -> Bool {
-        guard sourceFormat == .markdown, !content.isEmpty else { return false }
-        let hasMarkupHint = content.contains("![")
-            || content.range(of: "<img", options: .caseInsensitive) != nil
-            || content.range(of: "<image", options: .caseInsensitive) != nil
-            || content.range(of: "<source", options: .caseInsensitive) != nil
-            || content.range(of: "<picture", options: .caseInsensitive) != nil
-        guard hasMarkupHint else { return false }
-        if content.utf8.count > 512 * 1024 {
-            return true
-        }
-        return !extractDocumentImageDestinations(
+        classifyLocalImageCandidate(
             in: content,
+            sourceFormat: sourceFormat,
             stripLeadingFrontMatter: stripLeadingFrontMatter
-        ).isEmpty
+        ) != .none
     }
 
     private static func resolveAndBudget(

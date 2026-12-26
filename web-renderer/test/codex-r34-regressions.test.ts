@@ -31,6 +31,7 @@ import { installMathSyntax } from '../src/math-syntax';
 import { SearchEngine } from '../src/search';
 import {
     canExportDiagramHost,
+    diagramActionResult,
     diagramExportUnavailableReason,
     diagramSVG,
     requestDiagramAction,
@@ -517,9 +518,6 @@ describe('Round 34 Web Renderer regressions (W-01..W-17)', () => {
     });
 
     test('W34-12: Find ignores generated Mermaid and Typst error chrome across locales while keeping original diagram source searchable once', async () => {
-        mermaidRenderMock.mockRejectedValueOnce(new Error('Parse error on line 2: unexpected EOF'));
-        renderTypstBlockMock.mockRejectedValueOnce(new Error('unclosed delimiter'));
-
         for (const lang of ['en', 'zh'] as const) {
             window.__fluxLang = lang;
             mermaidRenderMock.mockRejectedValueOnce(new Error('Parse error on line 2: unexpected EOF'));
@@ -645,6 +643,42 @@ describe('Round 34 Web Renderer regressions (W-01..W-17)', () => {
             const pkg = await window.exportHTMLPackage();
             expect(pkg.status).toBe('ok');
             expect(pkg.html).toContain(`<title>${expected}</title>`);
+        }
+    });
+
+    test('Q34-03: diagram Save succeeds with distinct preflight (14s) and openApp (7s) acknowledgements without tripping 20s single-stage timeout', async () => {
+        await window.renderMarkdown('```mermaid\ngraph TD\nA-->B\n```', {
+            context: 'quicklook',
+            documentId: 'doc-q34-03',
+            documentGeneration: 'gen-q34-03',
+        });
+        jest.useFakeTimers();
+        try {
+            const host = document.querySelector<HTMLElement>('.mermaid')!;
+            const posted: Array<{ id: string; generation: string; action: string }> = [];
+            (window.webkit!.messageHandlers!.diagramAction!.postMessage as jest.Mock).mockImplementation((msg: { id: string; generation: string; action: string }) => {
+                posted.push(msg);
+            });
+
+            requestDiagramAction(host, 'png');
+            expect(posted).toHaveLength(1);
+            const { id, generation } = posted[0];
+
+            // Stage 1: native acknowledges preflight; preflight takes 14s (within 15s/20s).
+            diagramActionResult(id, generation, 'acknowledged', 'preflight');
+            jest.advanceTimersByTime(14_000);
+            expect(host.querySelector('.diagram-action-error')).toBeNull();
+
+            // Stage 2: preflight passes and native acknowledges openApp; broker takes 7s (within 8s/20s).
+            diagramActionResult(id, generation, 'acknowledged', 'openApp');
+            jest.advanceTimersByTime(7_000);
+            expect(host.querySelector('.diagram-action-error')).toBeNull();
+
+            // Confirmed openApp at t = 21s succeeds cleanly without false timeout!
+            diagramActionResult(id, generation, 'openApp');
+            expect(host.querySelector('.diagram-action-error')).toBeNull();
+        } finally {
+            jest.useRealTimers();
         }
     });
 });

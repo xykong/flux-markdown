@@ -59,6 +59,7 @@ const pending = new Map<string, {
     action: string;
     generation: string;
     acknowledged: boolean;
+    ackStage?: 'none' | 'preflight' | 'openApp' | 'copy';
     clickSeq: number;
     timer?: ReturnType<typeof setTimeout>;
 }>();
@@ -751,19 +752,49 @@ export function diagramActionResult(id: string, generation: string, status: stri
     };
     // Interactive save panel acknowledgement (`panelOpen` or save `acknowledged`) clears the
     // unacknowledged timeout while keeping duplicate-submission protection; non-interactive async
-    // copy/handoff acknowledgements arm a bounded execution cap so slow work completes cleanly
-    // while lost replies never lock the diagram host forever (W23-16, W24-02, W25-06, Q25-05).
+    // copy/preflight/handoff acknowledgements arm bounded per-stage execution caps so distinct
+    // native preflight (<=15s) and broker launch (<=8s) stages never falsely trip a single 20s
+    // watchdog, while duplicate acknowledgements of an already-started stage cannot extend it (W23-16, W24-02, W25-06, Q25-05, Q34-03).
     if (status === 'acknowledged' || status === 'panelOpen') {
         const request = pending.get(id);
         if (!request || request.generation !== generation) return;
+        const currentStage = request.ackStage ?? 'none';
+        if (status === 'panelOpen') {
+            if (request.timer !== undefined) {
+                clearTimeout(request.timer);
+                request.timer = undefined;
+            }
+            request.acknowledged = true;
+            return;
+        }
+        if (effectiveAction === 'preflight') {
+            // Only enter preflight stage once from initial unacknowledged state.
+            if (currentStage !== 'none') return;
+            request.acknowledged = true;
+            request.ackStage = 'preflight';
+            armBoundedExecutionTimeout(id, request);
+            return;
+        }
+        if (effectiveAction === 'openApp') {
+            // Allow transitioning from initial or preflight into the bounded host-launch stage once.
+            if (currentStage !== 'none' && currentStage !== 'preflight') return;
+            request.acknowledged = true;
+            request.ackStage = 'openApp';
+            armBoundedExecutionTimeout(id, request);
+            return;
+        }
+        if (request.action === 'copy' || effectiveAction === 'copy') {
+            if (currentStage === 'copy') return;
+            request.acknowledged = true;
+            request.ackStage = 'copy';
+            armBoundedExecutionTimeout(id, request);
+            return;
+        }
         if (request.timer !== undefined) {
             clearTimeout(request.timer);
             request.timer = undefined;
         }
         request.acknowledged = true;
-        if (status === 'acknowledged' && (request.action === 'copy' || effectiveAction === 'copy' || effectiveAction === 'openApp')) {
-            armBoundedExecutionTimeout(id, request);
-        }
         return;
     }
     // Explicit native retry reactivation (e.g. native Try Again alert or Quick Look Copy PNG

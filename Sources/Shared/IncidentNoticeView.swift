@@ -501,15 +501,29 @@ final class IncidentNotice: NSView {
         }
     }
 
+    private func makeHostBoundConfirmedHandler() -> (IncidentDraft) -> Void {
+        weak let hostView = superview
+        let capturedToken = Self.documentToken(for: hostView)
+        let flag = dismissalFlag
+        return { [weak self] _ in
+            guard let self, self.isFallbackOverlay, let hostView, !flag.dismissed else { return }
+            guard Self.documentToken(for: hostView) == capturedToken else { return }
+            // Q34-07: Retire the stale failure fallback overlay once a direct retry confirms launch.
+            self.removeFromSuperview()
+        }
+    }
+
     @objc private func report() {
         let onFailure = makeHostBoundFailurePresenter()
         let onTrackingPending = makeHostBoundTrackingPendingPresenter()
-        ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending)
+        let onConfirmed = makeHostBoundConfirmedHandler()
+        ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending, onConfirmed: onConfirmed)
     }
     @objc private func review() {
         let onFailure = makeHostBoundFailurePresenter()
         let onTrackingPending = makeHostBoundTrackingPendingPresenter()
-        ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending)
+        let onConfirmed = makeHostBoundConfirmedHandler()
+        ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending, onConfirmed: onConfirmed)
     }
     internal func triggerReportForTesting() { report() }
     internal func triggerReviewForTesting() { review() }
@@ -1245,7 +1259,8 @@ final class IncidentNotice: NSView {
             recoveryTitle: recoveryTitle,
             recovery: recovery,
             dismissesOnRecovery: false,
-            preserveOtherKinds: true
+            preserveOtherKinds: true,
+            noticeGroupKey: "open-document"
         )
     }
 
