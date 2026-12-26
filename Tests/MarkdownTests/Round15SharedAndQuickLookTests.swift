@@ -821,6 +821,14 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
             "es": "Abre GitHub con este error y la información del sistema. Allí confirmas la publicación.",
             "ar": "يفتح GitHub مع هذا الخطأ ومعلومات النظام. أنت تؤكد النشر هناك.",
         ]
+        let expectedDirectWithoutDiagnosticsByLocale: [String: String] = [
+            "en": "Opens GitHub with this error without system information. You confirm publication there.",
+            "zh-Hans": "将打开 GitHub，仅附带本次错误，不包含系统信息，由你确认发布。",
+            "de": "Öffnet GitHub mit diesem Fehler ohne Systeminformationen. Du bestätigst die Veröffentlichung dort.",
+            "fr": "Ouvre GitHub avec cette erreur sans les informations système. Vous y confirmez la publication.",
+            "es": "Abre GitHub con este error sin la información del sistema. Allí confirmas la publicación.",
+            "ar": "يفتح GitHub مع هذا الخطأ دون معلومات النظام. أنت تؤكد النشر هناك.",
+        ]
         let expectedReviewByLocale: [String: String] = [
             "en": "Opens FluxMarkdown to review this error and system information before you confirm on GitHub.",
             "zh-Hans": "将打开 FluxMarkdown 以检查此错误和系统信息，随后在 GitHub 上由您确认提交。",
@@ -835,12 +843,20 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
             LocalizationManager.apply(languageCode: locale)
             XCTAssertEqual(LocalizationManager.activeLanguage, locale, "LocalizationManager must resolve \(locale) bundle")
             let expectedReportHelp = try XCTUnwrap(expectedDirectByLocale[locale])
+            let expectedReportHelpWithoutDiag = try XCTUnwrap(expectedDirectWithoutDiagnosticsByLocale[locale])
             let expectedReviewHelp = try XCTUnwrap(expectedReviewByLocale[locale])
             XCTAssertEqual(ErrorFeedback.reportActionHelp, expectedReportHelp, "Locale \(locale) reportActionHelp must match catalog")
+            XCTAssertEqual(
+                ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: false),
+                expectedReportHelpWithoutDiag,
+                "Locale \(locale) opt-out direct GitHub disclosure must match catalog"
+            )
             XCTAssertEqual(ErrorFeedback.reviewActionHelp, expectedReviewHelp, "Locale \(locale) reviewActionHelp must match catalog")
             XCTAssertNotEqual(expectedReportHelp, expectedReviewHelp, "Locale \(locale) must distinguish direct GitHub help from FluxMarkdown review help")
+            XCTAssertNotEqual(expectedReportHelp, expectedReportHelpWithoutDiag, "Locale \(locale) must distinguish opt-in and opt-out GitHub disclosures")
             if locale != "en" {
                 XCTAssertNotEqual(expectedReportHelp, expectedDirectByLocale["en"], "Non-English locale \(locale) must not fall back to English")
+                XCTAssertNotEqual(expectedReportHelpWithoutDiag, expectedDirectWithoutDiagnosticsByLocale["en"], "Non-English opt-out disclosure for \(locale) must not fall back to English")
             }
             observedDistinctDirectLabels.insert(expectedReportHelp)
 
@@ -849,8 +865,9 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
                 draft.includeDiagnostics = includeDiag
                 let controls = IncidentFeedbackControls(draft: draft)
                 let labels = controls.arrangedSubviews.compactMap { ($0 as? NSTextField)?.stringValue }
+                let expectedDisclosure = includeDiag ? expectedReportHelp : expectedReportHelpWithoutDiag
                 XCTAssertTrue(
-                    labels.contains(expectedReportHelp),
+                    labels.contains(expectedDisclosure),
                     "Locale \(locale) (includeDiagnostics=\(includeDiag)) must show direct-GitHub disclosure, got: \(labels)"
                 )
                 XCTAssertFalse(

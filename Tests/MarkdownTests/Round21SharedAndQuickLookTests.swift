@@ -393,7 +393,11 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
         vc.preparePreviewOfFile(at: file) { _ in prepExp.fulfill() }
         wait(for: [prepExp], timeout: 5.0)
 
-        // Pressing Cmd+F after prepare timeout must NOT launch host app!
+        // Pressing Cmd+F after prepare timeout must NOT blindly launch host while the size check
+        // remains unavailable/oversized (Q21-04 & Q32-04 bounded recheck on `.failed`)!
+        vc.searchSizeRecheckForTesting = { _ in
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+        }
         vc.triggerSearchRequestForTesting()
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         XCTAssertEqual(searchLaunchCount, 0, "Find must not launch host after initial size check timed out")
