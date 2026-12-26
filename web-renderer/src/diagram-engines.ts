@@ -827,6 +827,16 @@ function namespaceGraphvizSVGIds(svg: SVGSVGElement, reservedIds: Set<string>): 
     rewriteSvgInternalIdReferences(svg, idMap);
 }
 
+function markDiagramErrorChromeAsDiagnostic(errNode: Element): void {
+    // W34-12: Exclude generated Mermaid/Typst titles, guidance, disclosure summaries, and
+    // technical error messages from Find while leaving the original `.mermaid-error-source` /
+    // `.typst-error-source` searchable once.
+    errNode.querySelectorAll(
+        '.mermaid-error-title, .mermaid-error-guidance, .mermaid-error-details > summary, .mermaid-error-message, ' +
+        '.typst-error-title, .typst-error-guidance, .typst-error-details > summary, .typst-error-message'
+    ).forEach(el => markRendererOwned(el, 'diagnostic-notice'));
+}
+
 export async function renderMermaidDiagrams(
     roots: readonly Element[],
     outputDiv: HTMLElement,
@@ -929,6 +939,7 @@ export async function renderMermaidDiagrams(
                     if (errNode) {
                         copySourceRange(div, errNode);
                         markRendererOwned(errNode, 'error-node');
+                        markDiagramErrorChromeAsDiagnostic(errNode);
                     }
                     continue;
                 }
@@ -957,6 +968,7 @@ export async function renderMermaidDiagrams(
                 if (errNode) {
                     copySourceRange(div, errNode);
                     markRendererOwned(errNode, 'error-node');
+                    markDiagramErrorChromeAsDiagnostic(errNode);
                 }
             }
         }
@@ -1245,6 +1257,7 @@ function attachThemeRefreshFailureNotice(host: HTMLElement, kind: 'mermaid' | 'v
         notice.setAttribute('role', 'status');
         copySourceRange(host, notice);
         markRendererOwned(notice, 'error-node');
+        markRendererOwned(notice, 'diagnostic-notice');
         host.appendChild(notice);
     }
     themeRefreshErrorNodes.set(host, notice);
@@ -1665,6 +1678,7 @@ export async function renderTypstDiagrams(
                 const fence = soleEnclosingPreFence(placeholder);
                 copySourceRange(fence ?? placeholder, errWrap);
                 markRendererOwned(errWrap, 'error-node');
+                markDiagramErrorChromeAsDiagnostic(errWrap);
                 if (fence && fence.isConnected) fence.replaceWith(errWrap);
                 else placeholder.replaceWith(errWrap);
                 continue;
@@ -1677,7 +1691,10 @@ export async function renderTypstDiagrams(
                 if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isCurrent)) return;
                 if (!isCurrent() || !placeholder.isConnected) continue;
                 block.innerHTML = rendered;
-                block.querySelectorAll('.typst-error').forEach(el => markRendererOwned(el, 'error-node'));
+                block.querySelectorAll('.typst-error').forEach(el => {
+                    markRendererOwned(el, 'error-node');
+                    markDiagramErrorChromeAsDiagnostic(el);
+                });
                 rememberDiagramSource(block, lang, source);
                 // Also register source on the inner `.typst-math-block` printed node (W23-04).
                 block.querySelectorAll('.typst-math-block').forEach(inner => rememberDiagramSource(inner, lang, source));
@@ -1703,7 +1720,10 @@ export async function renderTypstDiagrams(
                     <pre class="typst-error-source">${escapeHtml(source)}</pre></details>
                 </div>`;
                 const errNode = placeholder.querySelector('.typst-error');
-                if (errNode) markRendererOwned(errNode, 'error-node');
+                if (errNode) {
+                    markRendererOwned(errNode, 'error-node');
+                    markDiagramErrorChromeAsDiagnostic(errNode);
+                }
             }
         }
     } catch {
@@ -1736,6 +1756,7 @@ export async function renderTypstDiagrams(
                 const fence = soleEnclosingPreFence(block);
                 copySourceRange(fence ?? block, errWrap);
                 markRendererOwned(errWrap, 'error-node');
+                markDiagramErrorChromeAsDiagnostic(errWrap);
                 if (fence && fence.isConnected) {
                     fence.replaceWith(errWrap);
                 } else {

@@ -403,16 +403,19 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
  */
 export function extractVisibleProseFromElement(root: Element): string {
     const parts: string[] = [];
-    // Exclude generated diagram/Typst hosts, generated GitHub alert titles, and renderer chrome
-    // ONLY via renderer-owned WeakSet markers (not unowned class names like `.mermaid-tools`) so
-    // authored prose matches `extractVisibleProseFromTokens` across Follow appends (W25-15, W26-11, W28-11, W32-09).
-    const skipSelector = 'pre, code, script, style, noscript, template, svg, math, .flux-math, .flux-math-source, .yaml-frontmatter, .front-matter-card, [data-flux-owned]';
+    // Exclude generated diagram/Typst hosts, generated front-matter cards, generated GitHub alert
+    // titles, and renderer chrome ONLY via renderer-owned WeakSet markers (not unowned class names
+    // like `.mermaid-tools` or `.front-matter-card`) so authored prose matches
+    // `extractVisibleProseFromTokens` across Follow appends (W25-15, W26-11, W28-11, W32-09, W34-08).
+    const skipSelector = 'pre, code, script, style, noscript, template, svg, math, .flux-math, .flux-math-source, [data-flux-owned]';
     const isExcludedAncestor = (el: Element | null): boolean => {
         let cur: Element | null = el;
         while (cur && cur !== root) {
             if (
                 cur.matches(skipSelector) ||
                 originalDiagramSource(cur) !== undefined ||
+                isRendererOwned(cur, 'frontmatter-card') ||
+                isRendererOwned(cur, 'frontmatter-truncated') ||
                 isRendererOwned(cur, 'typst-placeholder') ||
                 isRendererOwned(cur, 'alert-title') ||
                 isAuthorDisplayOrAttrHidden(cur) ||

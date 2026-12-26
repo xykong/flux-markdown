@@ -380,7 +380,7 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
                     });
                     failure.append(select);
                 }
-                if (originalMathSource(block) !== undefined) {
+                if (originalMathSource(block) !== undefined || (isTruncatedFrontMatter && !oversized)) {
                     const source = document.createElement('textarea');
                     source.className = 'math-copy-source'; source.readOnly = true; source.value = text;
                     source.setAttribute('aria-label', strings[3]);

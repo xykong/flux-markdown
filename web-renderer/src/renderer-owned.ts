@@ -12,6 +12,7 @@ export type OwnedNodeCategory =
     | 'diff-char-added'
     | 'diff-styled'
     | 'frontmatter-truncated'
+    | 'frontmatter-card'
     | 'typst-placeholder'
     | 'alert-title';
 
@@ -29,6 +30,7 @@ const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'diff-char-added': new WeakSet(),
     'diff-styled': new WeakSet(),
     'frontmatter-truncated': new WeakSet(),
+    'frontmatter-card': new WeakSet(),
     'typst-placeholder': new WeakSet(),
     'alert-title': new WeakSet(),
 };

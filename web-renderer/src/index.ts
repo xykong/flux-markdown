@@ -1508,12 +1508,23 @@ const nextTask = () => new Promise<void>(resolve => {
     channel.port2.postMessage(null);
 });
 
-let desiredQuickLookFollow: boolean | null = null;
+// W34-03: Scope early Quick Look Follow requests to the active document epoch and consume them
+// once mounted so an earlier file's Follow toggle never leaks into a later document after a
+// different-document announcement or direct identity switch.
+let pendingQuickLookFollow: { enabled: boolean; feedbackEpoch: number } | null = null;
+function isQuickLookFollowExplicitlyDisabled(epoch = feedbackEpoch): boolean {
+    return (pendingQuickLookFollow !== null && pendingQuickLookFollow.feedbackEpoch === epoch && pendingQuickLookFollow.enabled === false)
+        || (followFile != null && !followFile.status().active);
+}
 Object.assign(window, {
     setQuickLookFollow: (enabled: boolean) => {
-        desiredQuickLookFollow = enabled;
         readingStatus?.waiting(false);
-        followFile?.set(enabled);
+        if (followFile) {
+            pendingQuickLookFollow = null;
+            followFile.set(enabled);
+        } else {
+            pendingQuickLookFollow = { enabled, feedbackEpoch };
+        }
     },
     quickLookFollowWaiting: (on: boolean) => readingStatus?.waiting(on),
     quickLookFollowStatus: () => {
@@ -1521,7 +1532,10 @@ Object.assign(window, {
         const root = shellElementById('markdown-preview');
         const selected = !!root && documentSelection(root);
         const copying = !!root && copyPending(root);
-        return { active: desiredQuickLookFollow === true, paused: false, selected, copying };
+        const active = pendingQuickLookFollow !== null
+            && pendingQuickLookFollow.feedbackEpoch === feedbackEpoch
+            && pendingQuickLookFollow.enabled === true;
+        return { active, paused: false, selected, copying };
     },
 });
 
@@ -2320,10 +2334,10 @@ window.resetDocumentSurface = () => {
     followFile?.dispose();
     followFile = undefined;
     followSnapshot = undefined;
-    // W30-13: Clear any document-scoped Quick Look Follow request on explicit surface reset so
+    // W30-13 & W34-03: Clear any document-scoped Quick Look Follow request on explicit surface reset so
     // the cleared surface reports `active=false` and the next eligible file does not inherit A's
     // Follow state (while still allowing a fresh toggle arriving AFTER reset).
-    desiredQuickLookFollow = null;
+    pendingQuickLookFollow = null;
     disposeBlockCopy();
     disposeMathLayout?.(); disposeMathLayout = undefined;
     disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
@@ -2453,6 +2467,7 @@ function attachRenderedImageLifecycle(
         attributeChanged: boolean;
         hasPicture: boolean;
         pictureEmptyCurrentSrcState?: { kind: 'resolved'; origin: string } | { kind: 'ambiguous' };
+        imgEmptyCurrentSrcState?: { kind: 'resolved'; origin: string } | { kind: 'ambiguous' };
     }
 ): void {
     const {
@@ -2468,6 +2483,7 @@ function attachRenderedImageLifecycle(
         attributeChanged,
         hasPicture,
         pictureEmptyCurrentSrcState,
+        imgEmptyCurrentSrcState,
     } = meta;
 
     const resolveFailingOriginal = (): string | undefined => {
@@ -2494,6 +2510,14 @@ function attachRenderedImageLifecycle(
                 : undefined;
         }
         if (presetAbsoluteLocal || presetLocalProvenance) return presetOriginalPath || originalSrc || '/local';
+        // W34-09: Outside `<picture>` (or when `<picture>` has no `<source>`), resolve the
+        // effective `<img>` candidate set (respecting `w` and `1x` descriptors so an unused
+        // fallback `src` never overrides `srcset`, and classifying mixed sets as ambiguous).
+        if (imgEmptyCurrentSrcState) {
+            return imgEmptyCurrentSrcState.kind === 'resolved'
+                ? imgEmptyCurrentSrcState.origin
+                : undefined;
+        }
         if (originalSrc) return originalSrc;
         if (originalSrcset) return imgOwnCandidates.find(c => isLocalImageOrigin(c)) ?? imgOwnCandidates[0];
         return undefined;
@@ -2515,10 +2539,14 @@ function attachRenderedImageLifecycle(
             // Mark literal embedded data-URI payloads so broken embedded images expose a
             // source-oriented primary recovery action without offering folder access (W12-09).
             img.dataset.imageProvenance = 'embedded';
-        } else if (hasPicture) {
-            // W32-11: When a `<picture>` fails with empty `currentSrc` and mixed/conditional sources,
-            // do not offer folder access for an unrelated candidate, but still expose context-appropriate
-            // document recovery (`Open in Editor` / `Open in FluxMarkdown`).
+        } else if (
+            (hasPicture && pictureEmptyCurrentSrcState?.kind === 'ambiguous')
+            || imgEmptyCurrentSrcState?.kind === 'ambiguous'
+            || hasPicture
+        ) {
+            // W32-11 & W34-09: When a `<picture>` or responsive `<img>` fails with empty `currentSrc`
+            // and mixed/ambiguous candidates, do not offer folder access or remote retry for an
+            // unrelated candidate; expose context-appropriate document recovery instead.
             img.dataset.imageProvenance = 'unknown';
         } else {
             delete img.dataset.imageProvenance;
@@ -2530,9 +2558,12 @@ function attachRenderedImageLifecycle(
         }
     };
 
-    // Set initial attributes from Markdown provenance or img's own src/srcset (not unused <picture> <source> media rules).
-    if (imgOwnHasLocal) {
+    // Set initial attributes from Markdown provenance or img's effective candidate set (excluding
+    // unused fallback `src` when `srcset` already defines `w` or `1x` candidates — W34-09).
+    if (imgOwnHasLocal && (!imgEmptyCurrentSrcState || imgEmptyCurrentSrcState.kind === 'resolved')) {
         img.dataset.imageProvenance = 'local';
+    } else if (imgEmptyCurrentSrcState?.kind === 'ambiguous') {
+        img.dataset.imageProvenance = 'unknown';
     } else if (imgOwnCandidates.some(c => isRemoteImageSource(c))) {
         img.dataset.imageProvenance = 'remote';
     } else if (imgOwnCandidates.some(c => /^data:/i.test(c))) {
@@ -2540,7 +2571,7 @@ function attachRenderedImageLifecycle(
     } else {
         delete img.dataset.imageProvenance;
     }
-    if (!canChooseImageFolder || !imgOwnHasLocal) {
+    if (!canChooseImageFolder || !imgOwnHasLocal || imgEmptyCurrentSrcState?.kind === 'ambiguous') {
         delete img.dataset.chooseImageFolder;
     } else {
         img.dataset.chooseImageFolder = 'true';
@@ -2725,6 +2756,13 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
             }
         }
 
+        // Capture Markdown-rule preset provenance BEFORE rewriting `src` / writing `data-original-image-source`
+        // so an unused local fallback `src` paired with a remote 1x `srcset` never triggers `presetLocalProvenance` (W34-09).
+        const presetAbsoluteLocal = img.dataset.chooseImageFolder === 'true';
+        const presetOriginalPath = img.getAttribute('data-original-image-source') || '';
+        const presetLocalProvenance = img.dataset.imageProvenance === 'local'
+            || !!presetOriginalPath;
+
         if (originalSrc) {
             if (relativeImageSource(originalSrc)) img.setAttribute('data-original-image-source', originalSrc);
             const resolvedSource = constrainSVGImage(img, resolveImageSource(originalSrc, options));
@@ -2735,10 +2773,6 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
             }
         }
 
-        const presetAbsoluteLocal = img.dataset.chooseImageFolder === 'true';
-        const presetOriginalPath = img.getAttribute('data-original-image-source') || '';
-        const presetLocalProvenance = img.dataset.imageProvenance === 'local'
-            || !!presetOriginalPath;
         if (originalSrc && presetLocalProvenance) {
             // Retain local provenance for Markdown images already inlined to data: URLs before DOM pass (W8-06).
             registerCandidateOrigin(candidateOriginMap, presetOriginalPath || '/local', originalSrc);
@@ -2747,30 +2781,50 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
                 registerCandidateOrigin(candidateOriginMap, presetOriginalPath || '/local', currentResolved);
             }
         }
-        const imgOwnCandidates: string[] = [];
-        if (originalSrc) imgOwnCandidates.push(originalSrc);
-        if (originalSrcset) imgOwnCandidates.push(...parseSrcset(originalSrcset).map(c => c.url));
-        const imgOwnHasLocal = presetAbsoluteLocal || presetLocalProvenance || imgOwnCandidates.some(c => isLocalImageOrigin(c));
+        // W34-09: Build the effective `<img>` candidate set per HTML image source selection:
+        // `src` supplies the 1x fallback ONLY when `srcset` has neither width (`w`) descriptors
+        // nor an explicit/implicit `1x` pixel-density candidate.
+        const effectiveImgCandidates: string[] = [];
+        if (originalSrcset) {
+            const parsedOwn = parseSrcset(originalSrcset);
+            const hasWidthDescriptor = parsedOwn.some(c => /^\d+w$/i.test(c.descriptor.trim()));
+            const has1xCandidate = parsedOwn.some(c => {
+                const desc = c.descriptor.trim().toLowerCase();
+                if (!desc) return true;
+                const m = /^(\d+(?:\.\d+)?)x$/.exec(desc);
+                return m !== null && Number(m[1]) === 1;
+            });
+            effectiveImgCandidates.push(...parsedOwn.map(c => c.url));
+            if (originalSrc && !hasWidthDescriptor && !has1xCandidate) {
+                effectiveImgCandidates.push(originalSrc);
+            }
+        } else if (originalSrc) {
+            effectiveImgCandidates.push(originalSrc);
+        }
+        const classifyCandidateGroup = (cands: string[]): { kind: 'resolved'; origin: string } | { kind: 'ambiguous' } => {
+            if (cands.length === 0) return { kind: 'ambiguous' };
+            if (cands.every(c => isLocalImageOrigin(c))) return { kind: 'resolved', origin: cands[0] };
+            if (cands.every(c => isRemoteImageSource(c))) return { kind: 'resolved', origin: cands[0] };
+            if (cands.every(c => /^data:/i.test(c))) return { kind: 'resolved', origin: cands[0] };
+            return { kind: 'ambiguous' };
+        };
+        const imgEmptyCurrentSrcState = effectiveImgCandidates.length > 0
+            ? classifyCandidateGroup(effectiveImgCandidates)
+            : undefined;
+        const imgOwnHasLocal = presetAbsoluteLocal || presetLocalProvenance || effectiveImgCandidates.some(c => isLocalImageOrigin(c));
         let pictureEmptyCurrentSrcState: { kind: 'resolved'; origin: string } | { kind: 'ambiguous' } | undefined;
         if (picture) {
             const sources = (pictureSourcesMeta.get(picture) ?? []).filter(s => s.candidates.length > 0);
             if (sources.length > 0) {
-                const classifyGroup = (cands: string[]): { kind: 'resolved'; origin: string } | { kind: 'ambiguous' } => {
-                    if (cands.length === 0) return { kind: 'ambiguous' };
-                    if (cands.every(c => isLocalImageOrigin(c))) return { kind: 'resolved', origin: cands[0] };
-                    if (cands.every(c => isRemoteImageSource(c))) return { kind: 'resolved', origin: cands[0] };
-                    if (cands.every(c => /^data:/i.test(c))) return { kind: 'resolved', origin: cands[0] };
-                    return { kind: 'ambiguous' };
-                };
                 if (!sources[0].conditional) {
                     // W33-07: An unconditional leading `<source>` is selected before `<img>`'s
                     // fallback `src`/`srcset`, so classify its candidate group first.
-                    pictureEmptyCurrentSrcState = classifyGroup(sources[0].candidates);
+                    pictureEmptyCurrentSrcState = classifyCandidateGroup(sources[0].candidates);
                 } else {
                     // Conditional leading `<source>`: only unambiguous when every `<source>`
-                    // candidate and any `<img>` fallback agree on a single provenance class.
-                    const allCandidates = [...sources.flatMap(s => s.candidates), ...imgOwnCandidates];
-                    pictureEmptyCurrentSrcState = classifyGroup(allCandidates);
+                    // candidate and any effective `<img>` fallback agree on a single provenance class.
+                    const allCandidates = [...sources.flatMap(s => s.candidates), ...effectiveImgCandidates];
+                    pictureEmptyCurrentSrcState = classifyCandidateGroup(allCandidates);
                 }
             }
         }
@@ -2782,12 +2836,13 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
             presetLocalProvenance,
             presetOriginalPath,
             candidateOriginMap,
-            imgOwnCandidates,
+            imgOwnCandidates: effectiveImgCandidates,
             imgOwnHasLocal,
             canChooseImageFolder,
             attributeChanged,
             hasPicture: Boolean(picture),
             pictureEmptyCurrentSrcState,
+            imgEmptyCurrentSrcState,
         });
     });
 
@@ -3652,7 +3707,15 @@ async function renderMarkdownImpl(
             });
         };
         const markOwnedFrontMatterFallback = (container: ParentNode): void => {
-            if (!frontMatterRendered?.truncated) return;
+            if (!frontMatterRendered) return;
+            // W34-08: Mark renderer-generated front matter by WeakSet ownership so authored
+            // HTML elements carrying `.front-matter-card` / `.yaml-frontmatter` classes are
+            // preserved in incremental Follow RTL direction detection.
+            const fmWrapper = container.querySelector('div[data-source-line="1"]');
+            if (fmWrapper && (fmWrapper.querySelector(':scope > table.yaml-frontmatter') || fmWrapper.querySelector(':scope > pre.hljs'))) {
+                markRendererOwned(fmWrapper, 'frontmatter-card');
+            }
+            if (!frontMatterRendered.truncated) return;
             const fmPre = container.querySelector('div[data-source-line="1"] > pre[data-frontmatter-truncated="true"]');
             if (fmPre) {
                 markRendererOwned(fmPre, 'frontmatter-truncated');
@@ -4005,7 +4068,7 @@ async function renderMarkdownImpl(
         // Recheck Follow active session and pause state right before DOM replacement so stopping
         // Follow (including during a forced Start/Resume tail) or pausing by scrolling upward
         // during async preparation never replaces the visible preview with an unwanted tail (Q24-03, W25-03, W25-13, Q27-03, Q28-03).
-        if ((options.followAutomaticUpdate || options.followSessionRender) && (desiredQuickLookFollow === false || (followFile != null && !followFile.status().active))) {
+        if ((options.followAutomaticUpdate || options.followSessionRender) && isQuickLookFollowExplicitlyDisabled(startFeedbackEpoch)) {
             if (deferredEntry) {
                 deferredEntry.cancelled = true;
                 if (activePendingDeferredRender === deferredEntry) activePendingDeferredRender = null;
@@ -4260,9 +4323,14 @@ async function renderMarkdownImpl(
         renderedViewMode = 'preview';
         if (followCapable && !followFile) {
             followFile = new FollowFile(outputDiv);
-            // Apply any early Follow toggle requested before FollowFile was created.
-            if (desiredQuickLookFollow !== null) {
-                followFile.set(desiredQuickLookFollow);
+            // W34-03: Apply and consume a fresh Follow toggle received for THIS document epoch
+            // before FollowFile was mounted.
+            if (pendingQuickLookFollow !== null && pendingQuickLookFollow.feedbackEpoch === startFeedbackEpoch) {
+                const desired = pendingQuickLookFollow.enabled;
+                pendingQuickLookFollow = null;
+                followFile.set(desired);
+            } else {
+                pendingQuickLookFollow = null;
             }
         }
         disposeMathLayout?.();
@@ -4602,7 +4670,7 @@ async function renderMarkdownImpl(
 window.renderMarkdown = (text, options = {}) => {
     // Reject Follow-owned tail renders (automatic or forced Start/Resume) immediately when Follow
     // was already stopped, and pause-defer automatic updates, preserving the displayed window (Q24-03, Q27-03, Q28-03).
-    if ((options.followAutomaticUpdate || options.followSessionRender) && (desiredQuickLookFollow === false || (followFile != null && !followFile.status().active))) {
+    if ((options.followAutomaticUpdate || options.followSessionRender) && isQuickLookFollowExplicitlyDisabled()) {
         return Promise.resolve({ followInactive: true });
     }
     if (options.followAutomaticUpdate && followFile?.status().paused) {
@@ -5487,6 +5555,7 @@ const windowBridgeExports: Pick<
                 followFile?.dispose();
                 followFile = undefined;
                 followSnapshot = undefined;
+                pendingQuickLookFollow = null;
                 renderedDocumentIdentity = undefined;
                 renderedViewMode = undefined;
                 lastSearchedDocumentIdentity = undefined;

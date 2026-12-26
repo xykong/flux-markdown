@@ -13,7 +13,15 @@ function getLinkStatusText(anchor: Element): string | null {
 
     try {
         const url = new URL(href);
-        if (displayText === url.host || displayText === url.hostname) return null;
+        const isBareOrigin = (!url.pathname || url.pathname === '/')
+            && !url.search
+            && !url.hash
+            && !url.username
+            && !url.password;
+        if (isBareOrigin) {
+            if (displayText === url.host) return null;
+            if (!url.port && displayText === url.hostname) return null;
+        }
     } catch {
         // relative href or anchor — not an absolute URL
     }

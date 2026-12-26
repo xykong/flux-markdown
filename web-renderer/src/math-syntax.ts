@@ -793,15 +793,16 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             return out;
         };
 
-        // W31-04: When a `$` opens a currency-like amount followed by prose (no math operators),
-        // do not let a `$` inside a complete Markdown link/image destination or title (e.g.
-        // `Cost $5; see [docs](rates/$USD.md).`) close the price and destroy the link.
+        // W31-04 & W34-05: When a `$` opens a currency-like amount followed by prose or unit suffix
+        // (e.g. `Price $5/month. See [docs](rates/$USD.md).` or `Cost $5, see <https://example.org/rates/$USD>.`),
+        // do not let a `$` inside a complete Markdown link/image destination, title, or autolink
+        // close the price and destroy the link.
         const currencyLinkDestContains = (candidateClose: number): boolean => {
             const between = state.src.slice(start + 1, candidateClose);
             const currencyAmount = /^\d[\d,]*(?:\.\d+)?/.exec(between);
             if (!currencyAmount) return false;
             const afterCurrency = between.slice(currencyAmount[0].length);
-            if (!afterCurrency || !/^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(afterCurrency)) {
+            if (!afterCurrency || !/^[\s/,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(afterCurrency)) {
                 return false;
             }
             const scanStart = start + 1 + currencyAmount[0].length;
@@ -810,6 +811,21 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 const ch = state.src[p];
                 if (ch === '\\') { p += 2; continue; }
                 if (ch === '`') { p = skipMatchedCodeSpan(p); continue; }
+                if (ch === '<') {
+                    const tail = state.src.slice(p, limit);
+                    const autoMatch = /^(?:<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+>)/.exec(tail);
+                    if (autoMatch) {
+                        const destOpen = p;
+                        const destClose = p + autoMatch[0].length - 1;
+                        if (candidateClose > destOpen && candidateClose < destClose) {
+                            return true;
+                        }
+                        const prefixBeforeLink = stripFormattingFromCurrencyPrefix(state.src.slice(scanStart, p));
+                        if (/[\\^_=+*]/.test(prefixBeforeLink)) return false;
+                        p = destClose + 1;
+                        continue;
+                    }
+                }
                 const isImg = ch === '!' && p + 1 < candidateClose && state.src[p + 1] === '[';
                 if (ch === '[' || isImg) {
                     const labelOpen = isImg ? p + 1 : p;
@@ -1110,6 +1126,63 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             }
             return false;
         };
+        const isStandaloneMarkdownLinkOrImageLine = (candidate: string): boolean => {
+            // W34-06: Recognize a standalone CommonMark link `[label](dest)`, image `![alt](dest)`,
+            // or URI/email autolink `<scheme:...>` occupying a blank-separated paragraph line.
+            if (/^(?:<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+>)$/.test(candidate)) {
+                return true;
+            }
+            let pos = 0;
+            const isImg = candidate.startsWith('![');
+            if (isImg) pos = 1;
+            if (candidate[pos] !== '[') return false;
+            let bDepth = 1;
+            let q = pos + 1;
+            while (q < candidate.length && bDepth > 0) {
+                const qc = candidate[q];
+                if (qc === '\\') { q += 2; continue; }
+                if (qc === '[') bDepth++;
+                else if (qc === ']') bDepth--;
+                q++;
+            }
+            if (bDepth !== 0 || q >= candidate.length || candidate[q] !== '(') return false;
+            const label = candidate.slice(pos + 1, q - 1);
+            if (!isImg && /\\[A-Za-z]/.test(label)) return false;
+            const destOpen = q;
+            let r = destOpen + 1;
+            let parenDepth = 1;
+            let inAngle = false;
+            let titleQuote: '"' | "'" | null = null;
+            while (r < candidate.length && parenDepth > 0) {
+                const rc = candidate[r];
+                if (rc === '\\') { r += 2; continue; }
+                if (titleQuote) {
+                    if (rc === titleQuote) titleQuote = null;
+                    r++;
+                    continue;
+                }
+                if (inAngle) {
+                    if (rc === '>') inAngle = false;
+                    r++;
+                    continue;
+                }
+                if (rc === '<' && r === destOpen + 1) { inAngle = true; r++; continue; }
+                if ((rc === '"' || rc === "'") && r > destOpen + 1 && /\s/.test(candidate[r - 1])) {
+                    titleQuote = rc;
+                    r++;
+                    continue;
+                }
+                if (rc === '(') parenDepth++;
+                else if (rc === ')') parenDepth--;
+                r++;
+            }
+            if (parenDepth !== 0 || r !== candidate.length) return false;
+            const destInner = candidate.slice(destOpen + 1, r - 1).trim();
+            if (!destInner) return false;
+            if (isImg) return true;
+            const destHead = destInner.split(/\s+/)[0] || '';
+            return destHead.startsWith('<') || /[/.:#?]/.test(destHead);
+        };
         const startsIndependentFencedBlock = (lineIdx: number, candidate: string, afterBlank: boolean): boolean => {
             if (state.sCount[lineIdx] - state.blkIndent >= 4) return false;
             const backtickMatch = /^(`{3,})[^`]*$/.exec(candidate);
@@ -1161,11 +1234,12 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                         /^>/.test(candidate)
                         || /^(?:[-+*]|\d{1,9}[.)])[ \t]+\S/.test(candidate)
                         || /^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(candidate)
+                        || isStandaloneMarkdownLinkOrImageLine(candidate)
                     )
                 ) {
                     // Track independent blank-separated blockquotes (with or without space after `>`,
-                    // per CommonMark §5.1 — W22-15, W31-06), lists, and CommonMark §4.1 thematic
-                    // breaks (`***`, `---`, `___` — W33-04).
+                    // per CommonMark §5.1 — W22-15, W31-06), lists, thematic breaks (W33-04), and
+                    // standalone Markdown link/image paragraphs (W34-06).
                     crossedMarkdownQuoteOrList = true;
                 }
                 const closerIdx = firstUnescapedCloserIndex(candidate);
@@ -1248,12 +1322,11 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 const beforeLen = state.tokens.length as number;
                 const ok = origFn(state, silent);
                 if (ok && !silent) {
-                    let nlCount = 0;
                     const src = String(state.src || '');
                     const limit = Math.min(src.length, startPos + 2);
-                    for (let p = 0; p < limit; p++) {
-                        if (src.charCodeAt(p) === 10) nlCount++;
-                    }
+                    // W34-14: Reuse the per-inline-state incremental newline cursor instead of
+                    // rescanning `[0, startPos + 2)` from 0 on every inline footnote.
+                    const nlCount = countNewlinesIncremental(state, limit);
                     for (let idx = beforeLen; idx < state.tokens.length; idx++) {
                         const tok = state.tokens[idx];
                         if (tok?.type === 'footnote_ref' && tok.meta && tok.meta.label === undefined) {

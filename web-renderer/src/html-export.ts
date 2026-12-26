@@ -7,6 +7,7 @@ import { FrontMatterTruncatedExportError } from './export-readiness';
 import { createUnambiguousAnchorResolver } from './anchor-navigation';
 import { parseSrcset, preservedSVGFragment, relativeImageSource, splitLocalImageSuffix } from './image-source';
 import { cloneWithOriginMap, isRendererOwned } from './renderer-owned';
+import { rendererLabelsForLanguage } from './renderer-strings';
 import { renderTSVTable } from './tsv';
 import type { ExportHTMLPackage, ExportImageCandidate, ExportImageSlot, RenderLifecycleStatus } from './render-types';
 
@@ -982,7 +983,26 @@ function buildCleanPreviewCloneDom(
     } else {
         // Standalone synchronous JS export without native inliner: never leak local-md:// or file:// machine paths,
         // while preserving safe relative candidate originals and their descriptors (W32-10).
-        let strippedSoleLocalSrcsetImg = false;
+        // W34-01: Record which `<img>` groups originally had usable candidates before cleanup so
+        // stripping local URLs across `srcset`, `src`, and `<picture> > source[srcset]` never
+        // silently leaves an empty image slot without directing the caller to `exportHTMLPackage()`.
+        const imgsWithOriginalCandidates = new Set<HTMLImageElement>();
+        const imgsWithDroppedLocal = new Set<HTMLImageElement>();
+        const picturesWithDroppedLocal = new Set<Element>();
+        const pictureDirectSources = (pic: Element): HTMLSourceElement[] =>
+            Array.from(pic.children).filter(
+                (child): child is HTMLSourceElement => child.tagName === 'SOURCE' && Boolean(child.getAttribute('srcset')?.trim())
+            );
+
+        clone.querySelectorAll<HTMLImageElement>('img').forEach(img => {
+            const pic = img.closest('picture');
+            const hasOwnCandidate = Boolean((img.getAttribute('src') || '').trim() || (img.getAttribute('srcset') || '').trim());
+            const hasPictureSource = Boolean(pic && pictureDirectSources(pic).length > 0);
+            if (hasOwnCandidate || hasPictureSource) {
+                imgsWithOriginalCandidates.add(img);
+            }
+        });
+
         clone.querySelectorAll<HTMLSourceElement | HTMLImageElement>('source[srcset], img[srcset]').forEach(el => {
             const rawSrcset = el.getAttribute('srcset');
             if (!rawSrcset) return;
@@ -1006,34 +1026,47 @@ function buildCleanPreviewCloneDom(
                     droppedLocalWithoutSafeRelative = true;
                 }
             });
+            if (droppedLocalWithoutSafeRelative) {
+                if (el.tagName === 'IMG') {
+                    imgsWithDroppedLocal.add(el as HTMLImageElement);
+                } else {
+                    const pic = el.parentElement;
+                    if (pic && pic.tagName === 'PICTURE') {
+                        picturesWithDroppedLocal.add(pic);
+                    }
+                }
+            }
             if (kept.length > 0) {
                 el.setAttribute('srcset', kept.join(', '));
             } else {
                 el.removeAttribute('srcset');
-                if (
-                    droppedLocalWithoutSafeRelative
-                    && el.tagName === 'IMG'
-                    && !(el.getAttribute('src') || '').trim()
-                    && !el.closest('picture')
-                ) {
-                    strippedSoleLocalSrcsetImg = true;
-                }
             }
         });
-        if (strippedSoleLocalSrcsetImg) {
-            throw new Error('Cannot export local responsive image with synchronous exportHTML(); use exportHTMLPackage() instead.');
-        }
         clone.querySelectorAll<HTMLImageElement>('img').forEach(img => {
             const attr = img.getAttribute('src');
             if (!attr || attr.startsWith('data:')) return;
             if (isLocalExportURL(attr)) {
                 const rel = relativeOriginals.get(img);
                 if (rel) img.setAttribute('src', rel);
-                else img.removeAttribute('src');
+                else {
+                    img.removeAttribute('src');
+                    imgsWithDroppedLocal.add(img);
+                }
             } else {
                 img.setAttribute('src', img.src || attr);
             }
         });
+        for (const img of imgsWithOriginalCandidates) {
+            const pic = img.closest('picture');
+            const hadLocalDrop = imgsWithDroppedLocal.has(img) || (pic !== null && picturesWithDroppedLocal.has(pic));
+            if (!hadLocalDrop) continue;
+            const hasRemainingSrc = Boolean((img.getAttribute('src') || '').trim());
+            const hasRemainingSrcset = Boolean((img.getAttribute('srcset') || '').trim());
+            const hasRemainingPictureSource = Boolean(pic && pictureDirectSources(pic).length > 0);
+            if (!hasRemainingSrc && !hasRemainingSrcset && !hasRemainingPictureSource) {
+                throw new Error('Cannot export local image with synchronous exportHTML(); use exportHTMLPackage() instead.');
+            }
+        }
         clone.querySelectorAll('svg image').forEach(svgImg => {
             const hasStandardHrefAttr = svgImg.hasAttribute('href');
             const rawHref = hasStandardHrefAttr
@@ -1133,6 +1166,7 @@ function assembleStandaloneHTML(cssText: string, meta: DocumentExportMetadata, i
     ].filter(Boolean).join(' ');
 
     const staticCSP = "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; connect-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data: https: http:;";
+    const docTitle = escapeHtml(rendererLabelsForLanguage(meta.docLang).exportedMarkdownTitle);
 
     return `<!DOCTYPE html>
 <html ${htmlAttrs}>
@@ -1141,7 +1175,7 @@ function assembleStandaloneHTML(cssText: string, meta: DocumentExportMetadata, i
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="referrer" content="no-referrer">
     <meta http-equiv="Content-Security-Policy" content="${staticCSP}">
-    <title>Exported Markdown</title>
+    <title>${docTitle}</title>
     <style>
         /* Base document styles */
         body {

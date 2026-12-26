@@ -421,8 +421,87 @@ function advanceAfterRejectedWholeWord(regex: RegExp, text: string, startOffset:
     regex.lastIndex = startOffset + step;
 }
 
+interface CompactSearchRun {
+    kind: 'html' | 'svg' | 'math';
+    owner: Element;
+    runOrdinalInOwner: number;
+    firstMatchIndex: number;
+    matchCount: number;
+    starts?: Int32Array;
+    ends?: Int32Array;
+}
+
+function closestForeignObjectInRoot(el: Element, root: HTMLElement): Element | null {
+    let cur: Element | null = el;
+    while (cur && cur !== root) {
+        if (cur.localName.toLowerCase() === 'foreignobject') return cur;
+        cur = cur.parentElement;
+    }
+    return null;
+}
+
+function hasSVGPositioningBreakBetween(prevNode: Text, nextNode: Text, owner: Element): boolean {
+    // Two text nodes inside the same SVG <text> belong to different visual words/lines when
+    // `nextNode` enters a <tspan> carrying explicit `x`, `y`, or non-zero `dx`/`dy` positioning.
+    let cur: Element | null = nextNode.parentElement;
+    while (cur && cur !== owner) {
+        if (cur.localName.toLowerCase() === 'tspan' && !cur.contains(prevNode)) {
+            const x = cur.getAttribute('x');
+            const y = cur.getAttribute('y');
+            const dx = cur.getAttribute('dx');
+            const dy = cur.getAttribute('dy');
+            if ((x !== null && x.trim() !== '') || (y !== null && y.trim() !== '')) return true;
+            if (dx !== null && dx.trim() !== '' && !/^0+(?:\.0+)?[a-z%]*$/i.test(dx.trim())) return true;
+            if (dy !== null && dy.trim() !== '' && !/^0+(?:\.0+)?[a-z%]*$/i.test(dy.trim())) return true;
+        }
+        cur = cur.parentElement;
+    }
+    return false;
+}
+
+function createSearchTextWalker(
+    subtreeRoot: Node,
+    docRoot: HTMLElement,
+    visibilityCache: Map<Element, boolean>
+): TreeWalker {
+    return document.createTreeWalker(
+        subtreeRoot,
+        NodeFilter.SHOW_TEXT,
+        {
+            acceptNode: (node) => {
+                const parent = node.parentElement;
+                if (!parent || parent.closest(SKIP_ANCESTOR_SELECTOR) || hasSkippedRendererOrDiffAncestor(parent, docRoot)) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+                const tagName = parent.tagName.toLowerCase();
+                if (['script', 'style', 'noscript', 'defs', 'title', 'desc'].includes(tagName)) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+                if (isInsideNonRenderedSVG(parent, docRoot)) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+                if (!node.textContent || node.textContent.length === 0) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+                if (isRendererOwned(parent, 'search-highlight')) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+                if (isHiddenNode(parent, docRoot, visibilityCache)) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+                return NodeFilter.FILTER_ACCEPT;
+            },
+        }
+    );
+}
+
 export class SearchEngine {
-    private matches: SearchMatch[] = [];
+    // W34-13: Store compact block-level offset runs (`Int32Array` starts/ends) instead of per-hit
+    // DOM objects and span arrays, resolving live Text segments ONLY for the active <=400 highlight
+    // window and reusing the index across window transitions without full-document rescans.
+    private runs: CompactSearchRun[] = [];
+    private totalMatches = 0;
+    private windowMatches: SearchMatch[] = [];
     private currentIndex: number = -1;
     private searchQuery: string = '';
     private options: SearchOptions = {
@@ -438,8 +517,27 @@ export class SearchEngine {
     private activeTargets: Element[] = [];
     private materializedStart = -1;
     private materializedEnd = -1;
+    private fullScanCount = 0;
+    private totalMappedSpansInLastWindow = 0;
 
     constructor() {}
+
+    /** Diagnostic seam for regression tests verifying compact indexing and zero rescans on window crossings (W34-13). */
+    public getIndexStatsForTesting(): {
+        totalMatches: number;
+        runCount: number;
+        materializedMatches: number;
+        fullScanCount: number;
+        totalMappedSpansInLastWindow: number;
+    } {
+        return {
+            totalMatches: this.totalMatches,
+            runCount: this.runs.length,
+            materializedMatches: this.windowMatches.length,
+            fullScanCount: this.fullScanCount,
+            totalMappedSpansInLastWindow: this.totalMappedSpansInLastWindow,
+        };
+    }
 
     public search(
         query: string,
@@ -461,18 +559,20 @@ export class SearchEngine {
         }
 
         try {
-            this.matches = this.findMatches(contentDiv, query, options);
+            const indexed = this.buildIndex(contentDiv, query, options);
+            this.runs = indexed.runs;
+            this.totalMatches = indexed.totalMatches;
 
-            if (this.matches.length > 0) {
+            if (this.totalMatches > 0) {
                 const desired = searchOpts?.preserveIndex !== undefined && searchOpts.preserveIndex >= 0
-                    ? Math.min(searchOpts.preserveIndex, this.matches.length - 1)
+                    ? Math.min(searchOpts.preserveIndex, this.totalMatches - 1)
                     : 0;
                 this.currentIndex = desired;
                 this.materializeWindowAround(desired);
                 this.setActiveMatch(desired, searchOpts?.scroll !== false, searchOpts?.revealCollapsed !== false);
             }
 
-            return this.matches.length;
+            return this.totalMatches;
         } catch (error) {
             if (error instanceof SyntaxError && options.useRegex) {
                 return -1;
@@ -482,17 +582,17 @@ export class SearchEngine {
     }
 
     public next(): void {
-        if (this.matches.length === 0) return;
+        if (this.totalMatches === 0) return;
 
-        this.currentIndex = (this.currentIndex + 1) % this.matches.length;
+        this.currentIndex = (this.currentIndex + 1) % this.totalMatches;
         this.ensureActiveMatchMaterialized();
         this.setActiveMatch(this.currentIndex);
     }
 
     public previous(): void {
-        if (this.matches.length === 0) return;
+        if (this.totalMatches === 0) return;
 
-        this.currentIndex = (this.currentIndex - 1 + this.matches.length) % this.matches.length;
+        this.currentIndex = (this.currentIndex - 1 + this.totalMatches) % this.totalMatches;
         this.ensureActiveMatchMaterialized();
         this.setActiveMatch(this.currentIndex);
     }
@@ -532,13 +632,91 @@ export class SearchEngine {
         if (restoreSelection && dirtyParents.size > 0) {
             restoreSelection();
         }
+        this.windowMatches = [];
         this.materializedStart = -1;
         this.materializedEnd = -1;
     }
 
+    private findFirstRunAtOrAfter(globalIndex: number): number {
+        let lo = 0;
+        let hi = this.runs.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            const run = this.runs[mid];
+            if (run.firstMatchIndex + run.matchCount <= globalIndex) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    private collectLiveRunsForOwner(
+        owner: Element,
+        kind: 'html' | 'svg',
+        root: HTMLElement,
+        visibilityCache: Map<Element, boolean>
+    ): TextSegment[][] {
+        const result: TextSegment[][] = [];
+        if (!owner.isConnected || !root.contains(owner)) return result;
+        const walker = createSearchTextWalker(owner, root, visibilityCache);
+        let curSegments: TextSegment[] = [];
+        let curTextLen = 0;
+
+        const flush = () => {
+            if (curSegments.length > 0) {
+                result.push(curSegments);
+                curSegments = [];
+                curTextLen = 0;
+            }
+        };
+
+        let node: Node | null = walker.nextNode();
+        while (node) {
+            const textNode = node as Text;
+            const parent = textNode.parentElement!;
+            const inForeignObjectHtml = parent.namespaceURI !== 'http://www.w3.org/2000/svg' && !!closestForeignObjectInRoot(parent, root);
+            const isSVG = !inForeignObjectHtml && (parent.namespaceURI === 'http://www.w3.org/2000/svg' || !!parent.closest('svg'));
+
+            if (kind === 'svg') {
+                const svgOwner = isSVG ? (parent.closest('text') || parent) : null;
+                if (svgOwner !== owner) {
+                    flush();
+                } else {
+                    if (curSegments.length > 0 && hasSVGPositioningBreakBetween(curSegments[curSegments.length - 1].textNode, textNode, owner)) {
+                        flush();
+                    }
+                    const text = textNode.textContent || '';
+                    const start = curTextLen;
+                    curTextLen += text.length;
+                    curSegments.push({ textNode, start, end: curTextLen });
+                }
+            } else {
+                const blockHost = isSVG ? null : findInlineBlockHost(parent, root);
+                if (blockHost !== owner) {
+                    flush();
+                } else {
+                    if (curSegments.length > 0 && hasLineBreakBetween(curSegments[curSegments.length - 1].textNode, textNode, owner, root)) {
+                        flush();
+                    }
+                    const text = textNode.textContent || '';
+                    const start = curTextLen;
+                    curTextLen += text.length;
+                    curSegments.push({ textNode, start, end: curTextLen });
+                }
+            }
+            node = walker.nextNode();
+        }
+        flush();
+        return result;
+    }
+
     private materializeWindowAround(centerIndex: number): void {
-        const total = this.matches.length;
+        const total = this.totalMatches;
         if (total === 0) return;
+        const contentDiv = shellElementById('markdown-preview');
+        if (!contentDiv) return;
         const limit = SearchEngine.MAX_MATERIALIZED_HIGHLIGHTS;
         let winStart = 0;
         let winEnd = total;
@@ -549,92 +727,133 @@ export class SearchEngine {
         }
         this.materializedStart = winStart;
         this.materializedEnd = winEnd;
-        this.highlightMatches(winStart, winEnd);
+        this.windowMatches = [];
+        this.totalMappedSpansInLastWindow = 0;
+
+        const visibilityCache = new Map<Element, boolean>();
+        const htmlOwnerCache = new Map<Element, TextSegment[][]>();
+        const svgOwnerCache = new Map<Element, TextSegment[][]>();
+
+        for (let rIdx = this.findFirstRunAtOrAfter(winStart); rIdx < this.runs.length; rIdx++) {
+            const run = this.runs[rIdx];
+            if (run.firstMatchIndex >= winEnd) break;
+            const localStart = Math.max(0, winStart - run.firstMatchIndex);
+            const localEnd = Math.min(run.matchCount, winEnd - run.firstMatchIndex);
+            if (localEnd <= localStart) continue;
+
+            if (run.kind === 'math') {
+                if (run.owner.isConnected && contentDiv.contains(run.owner)) {
+                    this.windowMatches.push({
+                        element: run.owner,
+                        mathematical: true,
+                        textNode: document.createTextNode(''),
+                        startOffset: 0,
+                        endOffset: 0,
+                        index: run.firstMatchIndex,
+                    });
+                }
+                continue;
+            }
+
+            const cache = run.kind === 'html' ? htmlOwnerCache : svgOwnerCache;
+            let liveRuns = cache.get(run.owner);
+            if (!liveRuns) {
+                liveRuns = this.collectLiveRunsForOwner(run.owner, run.kind, contentDiv, visibilityCache);
+                cache.set(run.owner, liveRuns);
+            }
+            const segs = liveRuns[run.runOrdinalInOwner];
+            if (!segs || segs.length === 0 || !run.starts || !run.ends) continue;
+
+            const windowRanges: MatchRange[] = [];
+            for (let i = localStart; i < localEnd; i++) {
+                windowRanges.push({ startOffset: run.starts[i], endOffset: run.ends[i] });
+            }
+            const mappedSpans = mapMatchesToSegments(segs, windowRanges);
+            this.totalMappedSpansInLastWindow += mappedSpans.length;
+            const baseGlobalIndex = run.firstMatchIndex + localStart;
+            for (let i = 0; i < mappedSpans.length; i++) {
+                const spans = mappedSpans[i];
+                this.windowMatches.push({
+                    svgText: run.kind === 'svg',
+                    element: run.kind === 'svg' ? run.owner : spans[0].textNode.parentElement!,
+                    textNode: spans[0].textNode,
+                    startOffset: spans[0].startOffset,
+                    endOffset: spans[0].endOffset,
+                    spans,
+                    index: baseGlobalIndex + i,
+                });
+            }
+        }
+
+        this.highlightMatches();
     }
 
     private ensureActiveMatchMaterialized(): void {
         if (this.currentIndex >= this.materializedStart && this.currentIndex < this.materializedEnd) {
             return;
         }
-        const contentDiv = shellElementById('markdown-preview');
-        if (!contentDiv || !this.searchQuery) return;
+        if (this.runs.length === 0 || !this.searchQuery) return;
         this.clearHighlightNodes();
-        this.matches = this.findMatches(contentDiv, this.searchQuery, this.options);
-        if (this.matches.length === 0) {
-            this.currentIndex = -1;
-            return;
-        }
-        this.currentIndex = Math.max(0, Math.min(this.currentIndex, this.matches.length - 1));
+        this.currentIndex = Math.max(0, Math.min(this.currentIndex, this.totalMatches - 1));
         this.materializeWindowAround(this.currentIndex);
     }
 
     public clear(): void {
         this.clearHighlightNodes();
-        this.matches = [];
+        this.runs = [];
+        this.totalMatches = 0;
+        this.windowMatches = [];
         this.currentIndex = -1;
         this.searchQuery = '';
+        this.fullScanCount = 0;
+        this.totalMappedSpansInLastWindow = 0;
     }
 
     public getCurrentIndex(): number {
-        return this.matches.length > 0 ? this.currentIndex + 1 : 0;
+        return this.totalMatches > 0 ? this.currentIndex + 1 : 0;
     }
 
     public getMatchCount(): number {
-        return this.matches.length;
+        return this.totalMatches;
     }
 
-    private findMatches(root: HTMLElement, query: string, options: SearchOptions): SearchMatch[] {
-        const matches: SearchMatch[] = [];
+    private buildIndex(
+        root: HTMLElement,
+        query: string,
+        options: SearchOptions
+    ): { runs: CompactSearchRun[]; totalMatches: number } {
+        this.fullScanCount++;
+        const indexedRuns: Array<{ run: CompactSearchRun; sortNode: Node }> = [];
         const regex = this.buildRegex(query, options);
         // Honor whole-word boundary checks on nonempty regex matches as well as literal searches (W15-21).
         const enforceWholeWord = options.wholeWord;
         const isSourceMode = root.classList.contains('source-mode');
         const normalizeProseWhitespace = !options.useRegex && !isSourceMode;
         const visibilityCache = new Map<Element, boolean>();
+        const walker = createSearchTextWalker(root, root, visibilityCache);
 
-        const walker = document.createTreeWalker(
-            root,
-            NodeFilter.SHOW_TEXT,
-            {
-                acceptNode: (node) => {
-                    const parent = node.parentElement;
-                    if (!parent || parent.closest(SKIP_ANCESTOR_SELECTOR) || hasSkippedRendererOrDiffAncestor(parent, root)) return NodeFilter.FILTER_REJECT;
-
-                    const tagName = parent.tagName.toLowerCase();
-                    if (['script', 'style', 'noscript', 'defs', 'title', 'desc'].includes(tagName)) {
-                        return NodeFilter.FILTER_REJECT;
-                    }
-
-                    if (isInsideNonRenderedSVG(parent, root)) {
-                        return NodeFilter.FILTER_REJECT;
-                    }
-
-                    if (!node.textContent || node.textContent.length === 0) {
-                        return NodeFilter.FILTER_REJECT;
-                    }
-
-                    if (isRendererOwned(parent, 'search-highlight')) {
-                        return NodeFilter.FILTER_REJECT;
-                    }
-
-                    if (isHiddenNode(parent, root, visibilityCache)) {
-                        return NodeFilter.FILTER_REJECT;
-                    }
-
-                    return NodeFilter.FILTER_ACCEPT;
-                }
-            }
-        );
+        const htmlRunOrdinals = new Map<Element, number>();
+        const svgRunOrdinals = new Map<Element, number>();
 
         // Group contiguous HTML text nodes per block host so inline markup (`**test**ing`)
         // shares word boundaries and supports cross-element matches.
-        let matchIndex = 0;
         let runHost: Element | null = null;
         let runSegments: TextSegment[] = [];
         let runText = '';
 
         const flushHTMLRun = () => {
-            const isSourceLineRun = isSourceMode && !!runHost?.classList.contains('source-diff-line');
+            if (!runHost || !runSegments.length) {
+                runHost = null;
+                runSegments = [];
+                runText = '';
+                return;
+            }
+            const owner = runHost;
+            const ordinal = htmlRunOrdinals.get(owner) ?? 0;
+            htmlRunOrdinals.set(owner, ordinal + 1);
+            const firstTextNode = runSegments[0].textNode;
+
+            const isSourceLineRun = isSourceMode && owner.classList.contains('source-diff-line');
             const isPreRun = runSegments.some(seg => elementWhitespaceMode(seg.textNode.parentElement, root) !== 'collapse');
             // Preserve nonempty whitespace runs inside source rows and preformatted content (W17-13)
             // while still ignoring synthetic empty-line `\n` height spacers and inter-block HTML whitespace.
@@ -642,7 +861,7 @@ export class SearchEngine {
             const hasSearchableContent = runText.length > 0
                 && !isSyntheticEmptySourceRow
                 && (runText.trim().length > 0 || isSourceLineRun || isPreRun);
-            if (!runSegments.length || !hasSearchableContent) {
+            if (!hasSearchableContent) {
                 runHost = null;
                 runSegments = [];
                 runText = '';
@@ -697,7 +916,8 @@ export class SearchEngine {
             };
 
             regex.lastIndex = 0;
-            const matchedRanges: MatchRange[] = [];
+            const rawStartsOut: number[] = [];
+            const rawEndsOut: number[] = [];
             let match: RegExpExecArray | null = regex.exec(searchText);
             while (match) {
                 const startOffset = match.index;
@@ -706,7 +926,8 @@ export class SearchEngine {
                     if (!enforceWholeWord || matchesWholeWordBoundary(searchText, startOffset, endOffset, getCache)) {
                         const mappedStart = normRawStart ? normRawStart[startOffset] : startOffset;
                         const mappedEnd = normRawEnd ? normRawEnd[endOffset - 1] : endOffset;
-                        matchedRanges.push({ startOffset: mappedStart, endOffset: mappedEnd });
+                        rawStartsOut.push(mappedStart);
+                        rawEndsOut.push(mappedEnd);
                     } else {
                         advanceAfterRejectedWholeWord(regex, searchText, startOffset);
                     }
@@ -715,15 +936,18 @@ export class SearchEngine {
                 }
                 match = regex.exec(searchText);
             }
-            for (const spans of mapMatchesToSegments(runSegments, matchedRanges)) {
-                matches.push({
-                    svgText: false,
-                    element: spans[0].textNode.parentElement!,
-                    textNode: spans[0].textNode,
-                    startOffset: spans[0].startOffset,
-                    endOffset: spans[0].endOffset,
-                    spans,
-                    index: matchIndex++,
+            if (rawStartsOut.length > 0) {
+                indexedRuns.push({
+                    run: {
+                        kind: 'html',
+                        owner,
+                        runOrdinalInOwner: ordinal,
+                        firstMatchIndex: 0,
+                        matchCount: rawStartsOut.length,
+                        starts: Int32Array.from(rawStartsOut),
+                        ends: Int32Array.from(rawEndsOut),
+                    },
+                    sortNode: firstTextNode,
                 });
             }
 
@@ -736,25 +960,6 @@ export class SearchEngine {
         let svgRunSegments: TextSegment[] = [];
         let svgRunText = '';
 
-        const hasSVGPositioningBreak = (prevNode: Text, nextNode: Text, owner: Element): boolean => {
-            // Two text nodes inside the same SVG <text> belong to different visual words/lines when
-            // `nextNode` enters a <tspan> carrying explicit `x`, `y`, or non-zero `dx`/`dy` positioning.
-            let cur: Element | null = nextNode.parentElement;
-            while (cur && cur !== owner) {
-                if (cur.localName.toLowerCase() === 'tspan' && !cur.contains(prevNode)) {
-                    const x = cur.getAttribute('x');
-                    const y = cur.getAttribute('y');
-                    const dx = cur.getAttribute('dx');
-                    const dy = cur.getAttribute('dy');
-                    if ((x !== null && x.trim() !== '') || (y !== null && y.trim() !== '')) return true;
-                    if (dx !== null && dx.trim() !== '' && !/^0+(?:\.0+)?[a-z%]*$/i.test(dx.trim())) return true;
-                    if (dy !== null && dy.trim() !== '' && !/^0+(?:\.0+)?[a-z%]*$/i.test(dy.trim())) return true;
-                }
-                cur = cur.parentElement;
-            }
-            return false;
-        };
-
         const flushSVGRun = () => {
             if (!svgRunOwner || svgRunSegments.length === 0) {
                 svgRunOwner = null;
@@ -762,15 +967,20 @@ export class SearchEngine {
                 svgRunText = '';
                 return;
             }
+            const owner = svgRunOwner;
+            const ordinal = svgRunOrdinals.get(owner) ?? 0;
+            svgRunOrdinals.set(owner, ordinal + 1);
+            const firstTextNode = svgRunSegments[0].textNode;
+
             if (svgRunText.trim() !== '') {
-                const owner = svgRunOwner;
                 const searchText = svgRunText;
                 let svgCjkCache: CJKBoundaryCache | null | undefined;
                 const getSvgCache = () => {
                     if (svgCjkCache === undefined) svgCjkCache = buildCJKBoundaryCache(searchText);
                     return svgCjkCache;
                 };
-                const matchedRanges: Array<{ startOffset: number; endOffset: number }> = [];
+                const rawStartsOut: number[] = [];
+                const rawEndsOut: number[] = [];
                 regex.lastIndex = 0;
                 let match: RegExpExecArray | null = regex.exec(searchText);
                 while (match) {
@@ -778,7 +988,8 @@ export class SearchEngine {
                     const endOffset = match.index + match[0].length;
                     if (endOffset > startOffset) {
                         if (!enforceWholeWord || matchesWholeWordBoundary(searchText, startOffset, endOffset, getSvgCache)) {
-                            matchedRanges.push({ startOffset, endOffset });
+                            rawStartsOut.push(startOffset);
+                            rawEndsOut.push(endOffset);
                         } else {
                             advanceAfterRejectedWholeWord(regex, searchText, startOffset);
                         }
@@ -787,30 +998,24 @@ export class SearchEngine {
                     }
                     match = regex.exec(searchText);
                 }
-                for (const spans of mapMatchesToSegments(svgRunSegments, matchedRanges)) {
-                    matches.push({
-                        svgText: true,
-                        element: owner,
-                        textNode: spans[0].textNode,
-                        startOffset: spans[0].startOffset,
-                        endOffset: spans[0].endOffset,
-                        spans,
-                        index: matchIndex++,
+                if (rawStartsOut.length > 0) {
+                    indexedRuns.push({
+                        run: {
+                            kind: 'svg',
+                            owner,
+                            runOrdinalInOwner: ordinal,
+                            firstMatchIndex: 0,
+                            matchCount: rawStartsOut.length,
+                            starts: Int32Array.from(rawStartsOut),
+                            ends: Int32Array.from(rawEndsOut),
+                        },
+                        sortNode: firstTextNode,
                     });
                 }
             }
             svgRunOwner = null;
             svgRunSegments = [];
             svgRunText = '';
-        };
-
-        const closestForeignObject = (el: Element): Element | null => {
-            let cur: Element | null = el;
-            while (cur && cur !== root) {
-                if (cur.localName.toLowerCase() === 'foreignobject') return cur;
-                cur = cur.parentElement;
-            }
-            return null;
         };
 
         let node: Node | null = walker.nextNode();
@@ -822,7 +1027,7 @@ export class SearchEngine {
             // `<b>key</b>board`) follow HTML inline-run grouping by local HTML block/foreignObject
             // host rather than splitting per SVG element, while keeping true SVG `<text>`/`<tspan>`
             // on the class-based SVG highlight path.
-            const inForeignObjectHtml = parent.namespaceURI !== 'http://www.w3.org/2000/svg' && !!closestForeignObject(parent);
+            const inForeignObjectHtml = parent.namespaceURI !== 'http://www.w3.org/2000/svg' && !!closestForeignObjectInRoot(parent, root);
             const isSVG = !inForeignObjectHtml && (parent.namespaceURI === 'http://www.w3.org/2000/svg' || !!parent.closest('svg'));
 
             if (isSVG) {
@@ -833,7 +1038,7 @@ export class SearchEngine {
                     svgRunOwner = svgTextOwner;
                 } else if (svgRunSegments.length > 0) {
                     const prevNode = svgRunSegments[svgRunSegments.length - 1].textNode;
-                    if (hasSVGPositioningBreak(prevNode, textNode, svgTextOwner)) {
+                    if (hasSVGPositioningBreakBetween(prevNode, textNode, svgTextOwner)) {
                         flushSVGRun();
                         svgRunOwner = svgTextOwner;
                     }
@@ -889,20 +1094,34 @@ export class SearchEngine {
                 }
             }
             if (!matched) return;
-            matches.push({
-                element, mathematical: true, textNode: document.createTextNode(source), startOffset: 0,
-                endOffset: source.length, index: 0
+            indexedRuns.push({
+                run: {
+                    kind: 'math',
+                    owner: element,
+                    runOrdinalInOwner: 0,
+                    firstMatchIndex: 0,
+                    matchCount: 1,
+                },
+                sortNode: element,
             });
         });
 
-        matches.sort((a, b) => {
-            const left: Node = a.mathematical ? a.element : a.textNode;
-            const right: Node = b.mathematical ? b.element : b.textNode;
-            if (left === right) return a.startOffset - b.startOffset;
-            return left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+        indexedRuns.sort((a, b) => {
+            if (a.sortNode === b.sortNode) {
+                return (a.run.starts?.[0] ?? 0) - (b.run.starts?.[0] ?? 0);
+            }
+            return a.sortNode.compareDocumentPosition(b.sortNode) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
         });
-        matches.forEach((match, index) => { match.index = index; });
-        return matches;
+
+        let cursor = 0;
+        const runs: CompactSearchRun[] = new Array(indexedRuns.length);
+        for (let i = 0; i < indexedRuns.length; i++) {
+            const run = indexedRuns[i].run;
+            run.firstMatchIndex = cursor;
+            cursor += run.matchCount;
+            runs[i] = run;
+        }
+        return { runs, totalMatches: cursor };
     }
 
     private buildRegex(query: string, options: SearchOptions): RegExp {
@@ -922,10 +1141,10 @@ export class SearchEngine {
     }
 
     /**
-     * Groups match slices by Text node and builds ONE fragment per Text node so multiple
+     * Groups active-window match slices by Text node and builds ONE fragment per Text node so multiple
      * occurrences (and matches spanning inline markup) each receive connected highlight spans.
      */
-    private highlightMatches(rangeStart = 0, rangeEnd = this.matches.length): void {
+    private highlightMatches(): void {
         interface SliceRef {
             match: SearchMatch;
             startOffset: number;
@@ -934,8 +1153,8 @@ export class SearchEngine {
         }
         const byTextNode = new Map<Text, SliceRef[]>();
 
-        for (let mIdx = rangeStart; mIdx < rangeEnd; mIdx++) {
-            const match = this.matches[mIdx];
+        for (let mIdx = 0; mIdx < this.windowMatches.length; mIdx++) {
+            const match = this.windowMatches[mIdx];
             if (match.mathematical) {
                 match.element.classList.add('math-search-highlight');
                 markRendererOwned(match.element, 'math-search-highlight');
@@ -1017,7 +1236,7 @@ export class SearchEngine {
     }
 
     private setActiveMatch(index: number, shouldScroll = true, revealCollapsed = true): void {
-        if (index < 0 || index >= this.matches.length) return;
+        if (index < 0 || index >= this.totalMatches) return;
 
         for (const el of this.activeTargets) {
             el.classList.remove(this.activeHighlightClassName);
@@ -1025,7 +1244,11 @@ export class SearchEngine {
         }
         this.activeTargets = [];
 
-        const match = this.matches[index];
+        const direct = this.windowMatches[index - this.materializedStart];
+        const match = direct && direct.index === index
+            ? direct
+            : this.windowMatches.find(m => m.index === index);
+        if (!match) return;
         const targets = match.elements && match.elements.length > 0 ? match.elements : [match.element];
         if (revealCollapsed) {
             this.revealIfCollapsed(targets[0]);

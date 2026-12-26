@@ -2,7 +2,7 @@ import { clampRangeToRoot, selectedContent, CopyFormat } from './selection-conte
 import { cancelNativeCopy, nativeCopy, nextCopyID } from './block-copy';
 import { isAltOnly } from './keyboard-shortcuts';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
-import { currentRendererLanguage } from './renderer-strings';
+import { currentRendererLanguage, rendererLabels } from './renderer-strings';
 
 const labels: Record<string, string[]> = {
     en: ['Copy as Plain Text', 'Copy as Markdown', 'Copied', 'Copy was not confirmed. Press Command-C to copy the selected text.', 'Retry', 'No plain text in selection', 'No Markdown in selection'],
@@ -197,8 +197,11 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
             const failure = document.createElement('span');
             failure.className = 'block-copy-error';
             markRendererOwned(failure, 'error-node');
-            failure.textContent = strings[3];
-            if (!oversized) {
+            if (oversized) {
+                failure.setAttribute('data-copy-oversized', 'true');
+                failure.textContent = rendererLabels().selectionCopyExceedsLimit;
+            } else {
+                failure.textContent = strings[3];
                 const retry = document.createElement('button');
                 retry.type = 'button'; retry.textContent = strings[4];
                 retry.addEventListener('click', event => { if (event.isTrusted) void copy(format); });

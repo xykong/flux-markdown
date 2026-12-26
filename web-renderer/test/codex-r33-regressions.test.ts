@@ -16,17 +16,18 @@ jest.mock('mermaid', () => ({
     },
 }));
 
-const renderMathBlocksMock = jest.fn(async (sources: Array<{ id: string; raw: string; display: boolean }>) => {
-    const out = new Map<string, { svg: string; error?: string }>();
-    for (const s of sources) {
-        out.set(s.id, { svg: `<svg data-math="${s.id}" viewBox="0 0 10 10"><text>${s.raw}</text></svg>` });
-    }
-    return { rendered: out, css: '' };
-});
+const renderMathSourcesMock = jest.fn(async (sources: Array<{ id: string; raw: string; payload: string; display: boolean }>) => ({
+    items: sources.map(s => ({
+        id: s.id,
+        html: `<svg data-math="${s.id}" viewBox="0 0 10 10"><text>${s.raw}</text></svg>`,
+    })),
+    errors: [],
+    css: '',
+}));
 
 jest.mock('../src/math-engine', () => ({
     __esModule: true,
-    renderMathBlocks: (...args: unknown[]) => (renderMathBlocksMock as (...a: unknown[]) => unknown)(...args),
+    renderMathSources: (...args: unknown[]) => (renderMathSourcesMock as (...a: unknown[]) => unknown)(...args),
     disposeMathEngine: jest.fn(),
 }));
 
@@ -118,22 +119,31 @@ describe('Round 33 Web Renderer regressions (W-01..W-11)', () => {
     test('W33-01: export and render readiness succeed on A when replacement B is superseded by C and C is cancelled while B math stays held', async () => {
         let resolveBMath!: () => void;
         const bMathGate = new Promise<void>(resolve => { resolveBMath = resolve; });
+        let markBMathEntered!: () => void;
+        const bMathEntered = new Promise<void>(resolve => { markBMathEntered = resolve; });
+        let bMathFinished = false;
         let resolveCMath!: () => void;
         const cMathGate = new Promise<void>(resolve => { resolveCMath = resolve; });
         let mathCalls = 0;
 
-        renderMathBlocksMock.mockImplementation(async (sources: Array<{ id: string; raw: string; display: boolean }>) => {
+        renderMathSourcesMock.mockImplementation(async (sources: Array<{ id: string; raw: string; payload: string; display: boolean }>) => {
             mathCalls++;
-            if (mathCalls === 1) {
+            const myCall = mathCalls;
+            if (myCall === 1) {
+                markBMathEntered();
                 await bMathGate;
-            } else if (mathCalls === 2) {
+                bMathFinished = true;
+            } else if (myCall === 2) {
                 await cMathGate;
             }
-            const out = new Map<string, { svg: string }>();
-            for (const s of sources) {
-                out.set(s.id, { svg: `<svg data-math="${s.id}" viewBox="0 0 10 10"><text>${s.raw}</text></svg>` });
-            }
-            return { rendered: out, css: '' };
+            return {
+                items: sources.map(s => ({
+                    id: s.id,
+                    html: `<svg data-math="${s.id}" viewBox="0 0 10 10"><text>${s.raw}</text></svg>`,
+                })),
+                errors: [],
+                css: '',
+            };
         });
 
         // First establish Quick Look preview context for doc-w33-01.
@@ -155,7 +165,8 @@ describe('Round 33 Web Renderer regressions (W-01..W-11)', () => {
         });
         await new Promise(resolve => setTimeout(resolve, 0));
 
-        // Start replacement B with math (held) and trigger updateTheme('dark') while B is pending.
+        // Start replacement B with math and wait until B ACTUALLY enters renderMathSources
+        // (and remains unresolved while held at bMathGate).
         const renderB = window.renderMarkdown('$$b$$\n', {
             context: 'quicklook',
             documentId: 'doc-w33-01',
@@ -163,9 +174,13 @@ describe('Round 33 Web Renderer regressions (W-01..W-11)', () => {
             enableKatex: true,
             progressive: false,
         });
+        await bMathEntered;
+        expect(mathCalls).toBeGreaterThanOrEqual(1);
+        expect(bMathFinished).toBe(false);
+
         window.updateTheme('dark');
 
-        // Start replacement C with math (held), superseding B before A finishes.
+        // Start replacement C with math (superseding B before A finishes), then cancel C.
         const renderC = window.renderMarkdown('$$c$$\n', {
             context: 'quicklook',
             documentId: 'doc-w33-01',
@@ -174,17 +189,20 @@ describe('Round 33 Web Renderer regressions (W-01..W-11)', () => {
             progressive: false,
         });
 
-        // Cancel C and let A finish while B's math promise is STILL unresolved!
         const cancelRes = window.cancelPendingRender('gen-C');
         expect(cancelRes).toEqual({ cancelled: true, committed: false });
         await renderA;
 
+        // Readiness MUST settle while B's math job is STILL held unresolved!
+        expect(bMathFinished).toBe(false);
         await expect(window.waitForExportReady(200)).resolves.toBeUndefined();
         await expect(window.waitForRenderComplete()).resolves.toBeUndefined();
+        expect(bMathFinished).toBe(false);
 
         resolveBMath();
         resolveCMath();
         await Promise.all([renderB, renderC]);
+        expect(bMathFinished).toBe(true);
     });
 
     test('W33-02: YAML fallback Copy button copies full YAML (with and without line numbers) and blocks >4 MiB without truncation', async () => {

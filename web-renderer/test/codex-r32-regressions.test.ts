@@ -349,21 +349,27 @@ describe('Round 32 Codex audit regressions (W32-01..W32-16)', () => {
     test('W32-09: Follow incremental append preserves RTL direction for authored prose whose class matches a renderer toolbar', async () => {
         const preview = document.getElementById('markdown-preview')!;
         const initial = '<p class="mermaid-tools">هذا نص عربي طويل يشرح التعليمات بالتفصيل</p>\n\no';
-        await window.renderMarkdown(initial, {
-            context: 'quicklook',
+        const baseOpts = {
+            context: 'quicklook' as const,
             followFile: true,
             documentId: 'doc-w32-09',
             documentGeneration: 'gen-w32-09-1',
-        });
+        };
+        await window.renderMarkdown(initial, baseOpts);
+        expect(preview.getAttribute('dir')).toBe('rtl');
+        window.setQuickLookFollow(true);
+        await window.renderMarkdown(initial, baseOpts);
+        const originalParagraph = preview.querySelector('p.mermaid-tools');
+        expect(originalParagraph).not.toBeNull();
         expect(preview.getAttribute('dir')).toBe('rtl');
 
-        await window.renderMarkdown(`${initial}k`, {
-            context: 'quicklook',
-            followFile: true,
+        const appendResult = await window.renderMarkdown('k', {
+            ...baseOpts,
             followAppendBase: initial.length,
-            documentId: 'doc-w32-09',
-            documentGeneration: 'gen-w32-09-2',
         });
+        expect(appendResult).toBeUndefined();
+        expect(preview.querySelector('p.mermaid-tools')).toBe(originalParagraph);
+        expect(preview.textContent).toContain('ok');
         expect(preview.getAttribute('dir')).toBe('rtl');
     });
 

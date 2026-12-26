@@ -544,7 +544,7 @@ export class HelpOverlay {
                 return;
             }
 
-            if ((e.key === 'Meta' || e.key === 'Control') && !e.repeat && !this.cmdHoldActive && !this.cmdHoldTimer && this.isCmdHoldEnabled() && this.isHelpAvailableContext()) {
+            if ((e.key === 'Meta' || e.key === 'Control') && !e.repeat && !this.isVisible && !this.cmdHoldActive && !this.cmdHoldTimer && this.isCmdHoldEnabled() && this.isHelpAvailableContext()) {
                 this.unsubscribeWheel?.();
                 this.unsubscribeWheel = subscribePassiveWheel(() => this.cancelPendingHold());
                 this.cmdHoldTimer = setTimeout(() => {
@@ -808,6 +808,7 @@ export class HelpOverlay {
     }
 
     public hide(): void {
+        this.cancelCmdHold();
         if (!this.isVisible || !this.overlayEl) return;
         const hostedLinkNotice = Array.from(this.overlayEl.querySelectorAll<HTMLElement>('#flux-link-open-failure-notice'))
             .find(el => isRendererOwned(el, 'ui-control')) ?? null;

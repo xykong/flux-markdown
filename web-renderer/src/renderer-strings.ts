@@ -24,7 +24,9 @@ export type RendererLabels = {
     diagramActionFailed: string;
     diagramExportTooLarge: string;
     exportHtml: string;
+    exportedMarkdownTitle: string;
     copyExceedsLimit: string;
+    selectionCopyExceedsLimit: string;
     retry: string;
     showSourceCode: string;
     graphvizError: string;
@@ -78,7 +80,9 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramActionFailed: 'Could not complete the diagram action.',
         diagramExportTooLarge: 'This diagram exceeds the 8 MB standalone export limit. Use Export HTML or Export PDF instead.',
         exportHtml: 'Export HTML…',
+        exportedMarkdownTitle: 'Exported Markdown',
         copyExceedsLimit: 'This block exceeds the 4 MB copy limit. Open the source file to copy it.',
+        selectionCopyExceedsLimit: 'This selection exceeds the 4 MB copy limit. Open the document to copy it.',
         retry: 'Try Again',
         showSourceCode: 'Show source code',
         graphvizError: 'GraphViz error',
@@ -128,7 +132,9 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramActionFailed: '无法完成图表操作。',
         diagramExportTooLarge: '此图表超过 8 MB 单独导出上限，请改用导出 HTML 或导出 PDF。',
         exportHtml: '导出 HTML…',
+        exportedMarkdownTitle: '导出的 Markdown',
         copyExceedsLimit: '此内容超过 4 MB 复制上限，请打开源文件进行复制。',
+        selectionCopyExceedsLimit: '所选内容超过 4 MB 复制上限，请打开文档进行复制。',
         retry: '重试',
         showSourceCode: '显示源代码',
         graphvizError: 'GraphViz 错误',
@@ -178,7 +184,9 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramActionFailed: 'Die Diagrammaktion konnte nicht abgeschlossen werden.',
         diagramExportTooLarge: 'Dieses Diagramm überschreitet das 8-MB-Limit für den Einzelexport. Verwende stattdessen HTML- oder PDF-Export.',
         exportHtml: 'Als HTML exportieren…',
+        exportedMarkdownTitle: 'Exportiertes Markdown',
         copyExceedsLimit: 'Dieser Block überschreitet das 4-MB-Kopierlimit. Öffne die Quelldatei zum Kopieren.',
+        selectionCopyExceedsLimit: 'Diese Auswahl überschreitet das 4-MB-Kopierlimit. Öffne das Dokument zum Kopieren.',
         retry: 'Erneut versuchen',
         showSourceCode: 'Quellcode anzeigen',
         graphvizError: 'GraphViz-Fehler',
@@ -228,7 +236,9 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramActionFailed: 'Impossible de terminer l’action sur le diagramme.',
         diagramExportTooLarge: 'Ce diagramme dépasse la limite d’exportation autonome de 8 Mo. Utilisez plutôt l’exportation HTML ou PDF.',
         exportHtml: 'Exporter en HTML…',
+        exportedMarkdownTitle: 'Markdown exporté',
         copyExceedsLimit: 'Ce bloc dépasse la limite de copie de 4 Mo. Ouvrez le fichier source pour le copier.',
+        selectionCopyExceedsLimit: 'Cette sélection dépasse la limite de copie de 4 Mo. Ouvrez le document pour la copier.',
         retry: 'Réessayer',
         showSourceCode: 'Afficher le code source',
         graphvizError: 'Erreur GraphViz',
@@ -278,7 +288,9 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramActionFailed: 'No se pudo completar la acción del diagrama.',
         diagramExportTooLarge: 'Este diagrama supera el límite de 8 MB para exportación individual. Usa Exportar HTML o Exportar PDF.',
         exportHtml: 'Exportar HTML…',
+        exportedMarkdownTitle: 'Markdown exportado',
         copyExceedsLimit: 'Este bloque supera el límite de copia de 4 MB. Abre el archivo fuente para copiarlo.',
+        selectionCopyExceedsLimit: 'Esta selección supera el límite de copia de 4 MB. Abre el documento para copiarla.',
         retry: 'Reintentar',
         showSourceCode: 'Mostrar código fuente',
         graphvizError: 'Error de GraphViz',
@@ -328,7 +340,9 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramActionFailed: 'تعذر إكمال إجراء المخطط.',
         diagramExportTooLarge: 'يتجاوز هذا المخطط حد التصدير المستقل البالغ 8 ميغابايت. استخدم تصدير HTML أو PDF بدلًا من ذلك.',
         exportHtml: 'تصدير HTML…',
+        exportedMarkdownTitle: 'مستند Markdown مُصدَّر',
         copyExceedsLimit: 'تتجاوز هذه الكتلة حد النسخ البالغ 4 ميغابايت. افتح الملف المصدري لنسخها.',
+        selectionCopyExceedsLimit: 'يتجاوز هذا التحديد حد النسخ البالغ 4 ميغابايت. افتح المستند لنسخه.',
         retry: 'إعادة المحاولة',
         showSourceCode: 'عرض الشيفرة المصدرية',
         graphvizError: 'خطأ GraphViz',
@@ -363,4 +377,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
 
 export function rendererLabels(): RendererLabels {
     return labels[currentRendererLanguage()];
+}
+
+export function rendererLabelsForLanguage(lang?: string): RendererLabels {
+    return labels[currentRendererLanguage(lang)];
 }

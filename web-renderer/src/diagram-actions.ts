@@ -204,7 +204,9 @@ function showHostDiagramActionFailure(
         recoverBtn.addEventListener('click', ev => {
             ev.preventDefault();
             ev.stopPropagation();
-            feedback.recover();
+            if (!feedback.recover()) {
+                showWorkflowStatus(workflowLabels().actionUnavailable);
+            }
         });
         notice.append(msg, recoverBtn, feedback.controls, dismissBtn);
     } else {
@@ -367,6 +369,15 @@ export function svgHasUnembeddedLinkedImages(svg: SVGSVGElement): boolean {
             if (candidates.length === 0 || candidates.some(candidate => !/^data:image\//i.test(candidate.url.trim()))) {
                 return true;
             }
+        }
+    }
+    const pictureSources = Array.from(svg.querySelectorAll('picture > source[srcset]'));
+    for (const sourceEl of pictureSources) {
+        const srcset = (sourceEl.getAttribute('srcset') ?? '').trim();
+        if (!srcset) continue;
+        const candidates = parseSrcset(srcset);
+        if (candidates.length === 0 || candidates.some(candidate => !/^data:image\//i.test(candidate.url.trim()))) {
+            return true;
         }
     }
     return false;

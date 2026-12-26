@@ -509,12 +509,12 @@ export function createStandaloneIncidentFeedbackControls(options: {
     const post = (action: 'record' | 'report' | 'inspect' | 'recover'): boolean => {
         if (disposed) return false;
         if (!eventGeneration || !id || generation !== eventGeneration || renderCommitPending) {
-            if (action !== 'record' && action !== 'recover') fallback.show(action);
+            if (action !== 'record') fallback.show(action);
             return false;
         }
         const bridge = getErrorFeedbackBridge();
         if (!bridge) {
-            if (action !== 'record' && action !== 'recover') fallback.show(action);
+            if (action !== 'record') fallback.show(action);
             return false;
         }
         if (action !== 'record' && !deliveredRecordIDsInGeneration.has(id)) {
@@ -522,7 +522,7 @@ export function createStandaloneIncidentFeedbackControls(options: {
                 bridge.postMessage(buildPayload('record'));
                 deliveredRecordIDsInGeneration.add(id);
             } catch {
-                if (action !== 'recover') fallback.show(action);
+                fallback.show(action);
                 return false;
             }
         }
@@ -530,12 +530,12 @@ export function createStandaloneIncidentFeedbackControls(options: {
             bridge.postMessage(buildPayload(action));
             if (action === 'record') {
                 deliveredRecordIDsInGeneration.add(id);
-            } else if (action !== 'recover' && fallback.isShown()) {
+            } else if (fallback.isShown()) {
                 fallback.clear();
             }
             return true;
         } catch {
-            if (action !== 'record' && action !== 'recover') fallback.show(action);
+            if (action !== 'record') fallback.show(action);
             return false;
         }
     };
@@ -544,7 +544,7 @@ export function createStandaloneIncidentFeedbackControls(options: {
         controls,
         reportButton,
         () => ({ id, kind, reason, ...effectiveRange }),
-        action => post(action === 'inspect' ? 'inspect' : 'report')
+        action => post(action)
     );
 
     const syncLanguage = (): void => {
