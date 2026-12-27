@@ -31,6 +31,10 @@ _ISO_QL_DIR = tempfile.mkdtemp(prefix='flux-r26-iso-ql-')
 atexit.register(shutil.rmtree, _ISO_QL_DIR, True)
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+_QL_ISO_DIR_R26 = create_suite_ql_isolation_dir('flux-r26-ql-')
 def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     stripped = {
         'GH_REPO',
@@ -48,6 +52,7 @@ def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     env['FLUX_QL_USER_LOCK_FILE'] = str(Path(_ISO_QL_DIR) / 'ql-user.flock')
     env['FLUX_QL_USER_COMMIT_STATE_FILE'] = str(Path(_ISO_QL_DIR) / 'ql-user-commit.state')
+    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R26)
     if extra:
         env.update(extra)
     return env

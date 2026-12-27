@@ -350,4 +350,113 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
         XCTAssertFalse(result.timedOut)
         XCTAssertFalse(result.unresolvedOwnership)
     }
+
+    // MARK: - Round 39 F-11 & F-12: Mixed fixture Mermaid expectations, component error UI/log rejection, and hidden-temp hard-link archive publish
+
+    func testF11_MixedFixtureMermaidExpectationsAndMermaidErrorRejection() async throws {
+        let benchmarkDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("benchmark", isDirectory: true)
+        XCTAssertEqual(RenderBenchmarkTests.expectedMermaidCount(for: "05-mermaid.md", benchmarkDir: benchmarkDir), 8)
+        XCTAssertEqual(RenderBenchmarkTests.expectedMermaidCount(for: "07-mixed.md", benchmarkDir: benchmarkDir), 2)
+        XCTAssertEqual(RenderBenchmarkTests.expectedMermaidCount(for: "01-tiny.md", benchmarkDir: benchmarkDir), 0)
+
+        let harness = BenchmarkWebViewHarness()
+        defer { harness.dispose() }
+        try await harness.loadAndWaitForReady()
+
+        // 1. Completed mixed render with 0 or 1 Mermaid SVGs must be rejected when expecting 2; 2 succeeds.
+        for (renderedCount, shouldSucceed) in [(0, false), (1, false), (2, true)] {
+            let svgs = (0..<renderedCount).map { _ in "<div class=\\\"mermaid\\\"><svg></svg></div>" }.joined()
+            _ = try await harness.webView.evaluateJavaScript("""
+                window.renderMarkdown = async function() {
+                    window.__gen = (window.__gen || 100) + 1;
+                    window.lastRenderStatus = () => ({ status: 'completed', generation: window.__gen });
+                    const root = document.getElementById('markdown-preview');
+                    if (root) root.innerHTML = '<p>Mixed prose</p>\(svgs)';
+                };
+                true;
+            """)
+            if shouldSucceed {
+                let m = try await harness.renderMarkdown("# Mixed", expectedMermaidCount: 2)
+                XCTAssertEqual(m.mermaidCount, 2)
+            } else {
+                do {
+                    _ = try await harness.renderMarkdown("# Mixed", expectedMermaidCount: 2)
+                    XCTFail("F-11: Expected mixed render with \(renderedCount)/2 Mermaid SVGs to fail")
+                } catch let error as NSError {
+                    XCTAssertEqual(error.domain, "Benchmark")
+                    XCTAssertEqual(error.code, 10)
+                }
+            }
+        }
+
+        // 2. Component `.mermaid-error` DOM or `JS Mermaid render error` log must be rejected even if generation completes!
+        _ = try await harness.webView.evaluateJavaScript("""
+            window.renderMarkdown = async function() {
+                window.__gen = (window.__gen || 200) + 1;
+                window.webkit.messageHandlers.logger.postMessage('JS Mermaid render error: syntax error');
+                window.lastRenderStatus = () => ({ status: 'completed', generation: window.__gen });
+                const root = document.getElementById('markdown-preview');
+                if (root) root.innerHTML = '<div class="mermaid-error">Broken</div><div class="mermaid"><svg></svg></div><div class="mermaid"><svg></svg></div>';
+            };
+            true;
+        """)
+        do {
+            _ = try await harness.renderMarkdown("# Mixed broken", expectedMermaidCount: 2)
+            XCTFail("F-11: Render with .mermaid-error / Mermaid render error log must be rejected")
+        } catch let error as NSError {
+            XCTAssertEqual(error.domain, "Benchmark")
+            XCTAssertEqual(error.code, 10)
+        }
+    }
+
+    func testF12_SwiftArchiveWriteStaysHiddenUntilHardLinkAndRetriesEEXIST() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-f12-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // 1. Aborting during write leaves ZERO visible swift-bench-*.json archives behind!
+        XCTAssertThrowsError(try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+            data: Data("{\"incomplete\":true}\n".utf8),
+            resultsDir: tmpDir,
+            prefix: "swift-bench",
+            timestamp: "2026-12-27_12-00-00",
+            writeToFD: { _, _ in
+                let visible = (try? FileManager.default.contentsOfDirectory(atPath: tmpDir.path)) ?? []
+                XCTAssertTrue(visible.filter { $0.hasSuffix(".json") }.isEmpty,
+                              "F-12: No visible .json archive may exist while writing temp file: \(visible)")
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+            }
+        ))
+        let afterAbort = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
+        XCTAssertTrue(afterAbort.filter { $0.hasSuffix(".json") }.isEmpty)
+
+        // 2. EEXIST collision on first link attempt retries cleanly with a new visible archive and cleans up hidden temp!
+        var linkAttempts = 0
+        let payload = Data("{\"complete\":true}\n".utf8)
+        let res = try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+            data: payload,
+            resultsDir: tmpDir,
+            prefix: "swift-bench",
+            timestamp: "2026-12-27_12-00-00",
+            linkPath: { src, dst in
+                linkAttempts += 1
+                if linkAttempts == 1 {
+                    errno = EEXIST
+                    return -1
+                }
+                return Darwin.link(src, dst)
+            }
+        )
+        XCTAssertEqual(linkAttempts, 2)
+        XCTAssertEqual(try Data(contentsOf: res.archiveURL), payload)
+        XCTAssertEqual(try Data(contentsOf: res.latestURL), payload)
+        let remainingHidden = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
+            .filter { $0.hasPrefix(".swift-bench-") }
+        XCTAssertTrue(remainingHidden.isEmpty, "F-12: Hidden staging temp must be unlinked after publication: \(remainingHidden)")
+    }
 }

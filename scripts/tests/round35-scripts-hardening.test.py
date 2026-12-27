@@ -36,6 +36,10 @@ GIT_ENV_STRIP = (
 )
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+_QL_ISO_DIR_R35 = create_suite_ql_isolation_dir('flux-r35-ql-')
 def clean_env(extra: dict[str, str] | None = None, strip_flux: bool = False) -> dict[str, str]:
     env = os.environ.copy()
     for key in GIT_ENV_STRIP:
@@ -44,6 +48,7 @@ def clean_env(extra: dict[str, str] | None = None, strip_flux: bool = False) -> 
         for key in list(env.keys()):
             if key.startswith("FLUX_"):
                 env.pop(key, None)
+    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R35)
     if extra:
         env.update(extra)
     return env

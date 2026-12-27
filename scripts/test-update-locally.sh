@@ -947,17 +947,29 @@ echo "   Local appcast:      $APPCAST_PATH"
 echo "   Loopback feed URL:  $APPCAST_FEED_URI"
 if [ -n "$HTTP_PID" ]; then
     echo "   Loopback server PID: $HTTP_PID (start: $HTTP_LSTART)"
+else
+    echo "   Loopback server:    stopped (FLUX_LOCAL_UPDATE_STOP_SERVER=1; feed URL is not serving)"
 fi
 echo ""
 OLD_APP_QUOTED=$(printf '%q' "$OLD_APP")
 WORK_DIR_QUOTED=$(printf '%q' "$WORK_DIR")
+SERVE_DIR_QUOTED=$(printf '%q' "$SERVE_DIR")
+SOURCE_APP_QUOTED=$(printf '%q' "$SOURCE_APP")
 STOP_HELPER_QUOTED=$(printf '%q' "$WORK_DIR/stop-server.sh")
-echo "🧪 To run manually (inside an isolated test account / VM only):"
-echo "   open $OLD_APP_QUOTED"
-echo ""
-echo "🗑️  Cleanup when finished:"
 if [ -n "$HTTP_PID" ]; then
+    echo "🧪 To run manually (inside an isolated test account / VM only):"
+    echo "   open $OLD_APP_QUOTED"
+    echo ""
+    echo "🗑️  Cleanup when finished:"
     echo "   $STOP_HELPER_QUOTED && rm -rf $WORK_DIR_QUOTED"
 else
+    echo "ℹ️  Saved fixture artifacts remain in $WORK_DIR_QUOTED, but the loopback HTTP server on port $PORT was stopped."
+    echo "   Do not launch the saved app while the feed is stopped; Sparkle cannot fetch $APPCAST_FEED_URI."
+    echo "   To restart the same feed on port $PORT before manual testing (inside an isolated test account / VM only):"
+    echo "   python3 -m http.server $PORT --bind 127.0.0.1 --directory $SERVE_DIR_QUOTED"
+    echo "   Or regenerate a live fixture with the server left running:"
+    echo "   ./scripts/test-update-locally.sh $SOURCE_APP_QUOTED"
+    echo ""
+    echo "🗑️  Cleanup when finished:"
     echo "   rm -rf $WORK_DIR_QUOTED"
 fi

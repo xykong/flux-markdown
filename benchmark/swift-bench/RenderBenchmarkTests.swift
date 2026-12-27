@@ -218,7 +218,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                         const root = document.getElementById('markdown-preview');
                         const htmlLen = root?.innerHTML?.length ?? 0;
                         const mermaidCount = root ? root.querySelectorAll('.mermaid svg').length : 0;
-                        const hasErrorUi = Boolean(root && root.querySelector('.render-error, .error-message, [data-render-error="true"]'));
+                        const hasErrorUi = Boolean(root && root.querySelector('.render-error, .error-message, .mermaid-error, .vega-error, .graphviz-error, .katex-error, .math-error, .typst-error, [data-render-error="true"]'));
                         const hasExpectedContent = Boolean(root && !hasErrorUi && (
                             isTsv
                                 ? root.querySelector('table') !== null
@@ -316,7 +316,8 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 if body == "rendererReady" {
                     finishReady(result: .success(()))
                 } else if activeRenderID != nil,
-                          body.range(of: #"^\[renderMarkdown:\d+\]\s+ERROR\b"#, options: .regularExpression) != nil {
+                          (body.range(of: #"^\[renderMarkdown:\d+\]\s+ERROR\b"#, options: .regularExpression) != nil
+                           || body.range(of: #"\b(?:Mermaid|Vega|Graphviz|Math|Typst)\s+render\s+error\b"#, options: [.regularExpression, .caseInsensitive]) != nil) {
                     activeRenderLoggedError = true
                 }
             } else if messageName == "benchResult" {
@@ -515,6 +516,32 @@ final class RenderBenchmarkTests: XCTestCase {
         try saveResults(allResults)
     }
 
+    static let defaultExpectedMermaidCounts: [String: Int] = [
+        "05-mermaid.md": 8,
+        "07-mixed.md": 2,
+    ]
+
+    static func loadExpectedMermaidCounts(benchmarkDir: URL) -> [String: Int] {
+        let expectationsURL = benchmarkDir.appendingPathComponent("fixture-expectations.json")
+        guard let data = try? Data(contentsOf: expectationsURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let counts = json["mermaidCounts"] as? [String: Any] else {
+            return defaultExpectedMermaidCounts
+        }
+        var parsed: [String: Int] = [:]
+        for (k, v) in counts {
+            if let num = v as? NSNumber {
+                parsed[k] = num.intValue
+            }
+        }
+        return parsed.isEmpty ? defaultExpectedMermaidCounts : parsed
+    }
+
+    static func expectedMermaidCount(for fixtureName: String, benchmarkDir: URL? = nil) -> Int {
+        let counts = benchmarkDir.map { loadExpectedMermaidCounts(benchmarkDir: $0) } ?? defaultExpectedMermaidCounts
+        return counts[fixtureName] ?? 0
+    }
+
     // MARK: - Benchmark a single fixture
 
     private func benchmarkFixture(_ fixturePath: URL) async throws -> [String: Any] {
@@ -534,7 +561,10 @@ final class RenderBenchmarkTests: XCTestCase {
         let renderOpts: [String: Any] = fixturePath.pathExtension.lowercased() == "tsv"
             ? ["format": "tsv", "context": "quicklook"]
             : ["context": "quicklook"]
-        let expectedMermaidCount = (fixtureName == "05-mermaid.md") ? 8 : 0
+        let expectedMermaidCount = Self.expectedMermaidCount(
+            for: fixtureName,
+            benchmarkDir: fixturesDir.deletingLastPathComponent()
+        )
 
         // ── COLD: new WKWebView per run (measure T5 freshly per sample, B31-31, B-15) ──
         print("     Cold runs (\(coldRuns))...")
@@ -644,9 +674,11 @@ final class RenderBenchmarkTests: XCTestCase {
                      warmT2["p95"] ?? 0))
     }
 
-    /// B20: Serialize once, create archive file exclusively with collision-resistant suffix,
+    /// B20 & F-12: Serialize once, write/fsync/close a hidden sibling temp file first, publish
+    /// the archive under its final visible `.json` name via no-clobber hard-link (`Darwin.link`),
     /// and atomically replace `swift-bench-latest.json` via same-directory temp + fsync + rename
-    /// so disk exhaustion or interruption never corrupts the prior latest benchmark result!
+    /// so readers never observe partial archives and disk exhaustion or interruption never corrupts
+    /// the prior latest benchmark result!
     static func writeBenchmarkReportAtomically(
         data: Data,
         resultsDir: URL,
@@ -654,12 +686,14 @@ final class RenderBenchmarkTests: XCTestCase {
         timestamp: String,
         writeToFD: ((Int32, Data) throws -> Void)? = nil,
         closeFD: ((Int32) -> Int32)? = nil,
-        renamePath: ((String, String) -> Int32)? = nil
+        renamePath: ((String, String) -> Int32)? = nil,
+        linkPath: ((String, String) -> Int32)? = nil
     ) throws -> (archiveURL: URL, latestURL: URL) {
         let fm = FileManager.default
         try fm.createDirectory(at: resultsDir, withIntermediateDirectories: true)
         let doClose = closeFD ?? { Darwin.close($0) }
         let doRename = renamePath ?? { Darwin.rename($0, $1) }
+        let doLink = linkPath ?? { Darwin.link($0, $1) }
 
         func writeAllAndFsync(fd: Int32, bytes: Data) throws {
             if let writeToFD {
@@ -686,7 +720,7 @@ final class RenderBenchmarkTests: XCTestCase {
             }
         }
 
-        // B22: Scope each file descriptor strictly to write+sync+close so rename errors NEVER
+        // B22: Scope each file descriptor strictly to write+sync+close so rename/link errors NEVER
         // close the same descriptor twice!
         func writeSyncedFileExclusively(at url: URL) throws {
             let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
@@ -708,17 +742,25 @@ final class RenderBenchmarkTests: XCTestCase {
         }
 
         let pid = ProcessInfo.processInfo.processIdentifier
+        let tmpArchiveURL = resultsDir.appendingPathComponent(
+            ".\(prefix)-\(timestamp)-\(pid)-\(UUID().uuidString.prefix(8).lowercased()).tmp"
+        )
+        try writeSyncedFileExclusively(at: tmpArchiveURL)
+        defer { try? fm.removeItem(at: tmpArchiveURL) }
+
         var archiveURL: URL?
         for _ in 0..<8 {
             let uniq = UUID().uuidString.prefix(8).lowercased()
             let candidate = resultsDir.appendingPathComponent("\(prefix)-\(timestamp)-\(pid)-\(uniq).json")
-            do {
-                try writeSyncedFileExclusively(at: candidate)
+            if doLink(tmpArchiveURL.path, candidate.path) == 0 {
                 archiveURL = candidate
                 break
-            } catch let err as NSError where err.domain == NSPOSIXErrorDomain && err.code == Int(EEXIST) {
+            }
+            let errCode = errno
+            if errCode == EEXIST {
                 continue
             }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errCode))
         }
         guard let outURL = archiveURL else {
             throw NSError(domain: "Benchmark", code: 11, userInfo: [NSLocalizedDescriptionKey: "Could not allocate exclusive archive filename"])

@@ -37,6 +37,10 @@ RFC8032_V2_SIG_B64 = base64.b64encode(
 ).decode('ascii')
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+_QL_ISO_DIR_R22 = create_suite_ql_isolation_dir('flux-r22-ql-')
 def clean_git_env(**extra: str) -> dict[str, str]:
     env = {
         k: v
@@ -49,6 +53,7 @@ def clean_git_env(**extra: str) -> dict[str, str]:
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_TERMINAL_PROMPT'] = '0'
+    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R22)
     env.update(extra)
     return env
 

@@ -1012,9 +1012,9 @@ jobs:
             const hedgeVerb = '(?:appear(?:s|ed|ing)?|seem(?:s|ed|ing)?|look(?:s|ed)?|sound(?:s|ed)?|prove(?:s|d|n)?|turn(?:s|ed|ing)?\\s+out)';
             const predAdj = '(?:intended|meant|designed|supposed|expected|planned|planning|attempting|trying|aiming|going|able|likely|known|ready|proven|confirmed|verified|guaranteed|sure|certain|believed|thought|sufficient)';
             const intentVerb = '(?:plan(?:s|ned|ning)?|intend(?:s|ed)?|aim(?:s|ed)?|try(?:ing)?|tri(?:es|ed)|attempt(?:s|ed|ing)?|mean(?:s|t)?|seek(?:s|ing)?|claim(?:s|ed|ing)?|promise(?:s|d)?|purport(?:s|ed)?|appear(?:s|ed|ing)?|seem(?:s|ed|ing)?|help(?:s|ed|ing)?|tend(?:s|ed)?|manage(?:s|d)?|happen(?:s|ed)?|look(?:s|ed)?)';
-            const qualPhrase = '(?:however|though|of\\s+course|in\\s+fact|in\\s+practice|in\\s+itself|by\\s+itself|on\\s+its\\s+own|at\\s+this\\s+time|for\\s+now|as\\s+yet|so\\s+far|actually|unfortunately|necessarily|really|alone|yet|still|currently|presently|apparently|evidently|fully|completely|partially|entirely|directly|automatically)';
+            const qualPhrase = '(?:e_g_|i_e_|for\\s+example|for\\s+instance|say|however|though|of\\s+course|in\\s+fact|in\\s+practice|in\\s+itself|by\\s+itself|on\\s+its\\s+own|at\\s+this\\s+time|for\\s+now|as\\s+yet|so\\s+far|actually|unfortunately|necessarily|really|alone|yet|still|currently|presently|apparently|evidently|fully|completely|partially|entirely|directly|automatically)';
             const unpunctuatedQual = '(?:of\\s+course|in\\s+fact|in\\s+practice|in\\s+itself|by\\s+itself|on\\s+its\\s+own|at\\s+this\\s+time|for\\s+now|as\\s+yet|so\\s+far|unfortunately|apparently|evidently)';
-            const parentheticalQual = `(?:(?:,\\s*${qualPhrase}\\s*,|\\(\\s*${qualPhrase}(?:\\s+${adv})?\\s*\\))\\s*)`;
+            const parentheticalQual = `(?:(?:,\\s*(?:e_g_|i_e_)\\s*,?|,\\s*${qualPhrase}\\s*,|\\(\\s*${qualPhrase}(?:\\s+${adv})?\\s*\\))\\s*)`;
             const inlineQual = `(?:${parentheticalQual}|${unpunctuatedQual}\\s+|${advPhrase}\\s+)`;
             const intent = `(?:(?:${hedgeVerb}\\s+(?:(?:to\\s+be|${advPhrase})\\s+){0,2}|be\\s+(?:${inlineQual}){0,2})?${predAdj}|${intentVerb})\\s+to`;
             const standaloneNegQualifier = `(?:\\b(?:unlikely|unable|insufficient|fail(?:s|ed|ing)?|refus(?:es|ed|ing)|declin(?:es|ed|ing)|hesitat(?:es|ed|ing))\\s+(?:${inlineQual}){0,3}to\\s+(?:${inlineQual}){0,3})`;
@@ -1064,21 +1064,31 @@ jobs:
               pattern.lastIndex = 0;
               for (const match of paragraph.matchAll(pattern)) {
                 const rawPrefix = paragraph.slice(Math.max(0, match.index - 320), match.index);
-                // B15-35 & B32-19: Tokenize supported full GitHub issue URLs into `#<num>` and mask
-                // bounded balanced parenthetical qualifiers (`(on Intel)`, `(on macOS 11.0)`, etc.)
-                // that do NOT contain an issue reference BEFORE scanning for sentence/clause
-                // punctuation `.` so neither arbitrary qualifiers nor dots in versions like `11.0`
-                // sever a negation from its verb while keeping affirmative contrast clauses intact!
-                const protectNumericDots = (str) => {
+                // B15-35, B32-19 & F-13: Tokenize supported full GitHub issue URLs into `#<num>`,
+                // mask bounded balanced parenthetical qualifiers (`(on Intel)`, `(on macOS 11.0)`),
+                // AND protect non-sentence dots inside numbers/versions (`11.0`), filenames/identifiers
+                // (`README.md`, `index.ts`, `.github/workflows/ci.yml`), and common abbreviations
+                // (`e.g.`, `i.e.`, `vs.`, `cf.`, mid-sentence `etc.`) BEFORE scanning for sentence
+                // terminators so filenames and abbreviations never cut off `?` or earlier negations
+                // while real sentence-ending periods (`This updates README.md. Fixes #42.`) still split!
+                const protectNonSentenceDots = (str) => {
                   let out = str;
+                  out = out.replace(/\b(e)\.(g)\.(?=[,\s;:)\]]|$)/gi, '$1_$2_');
+                  out = out.replace(/\b(i)\.(e)\.(?=[,\s;:)\]]|$)/gi, '$1_$2_');
+                  out = out.replace(/\b(u)\.(s|k)\.(?=[,\s;:)\]]|$)/gi, '$1_$2_');
+                  out = out.replace(/\b(a|p)\.(m)\.(?=[,\s;:)\]]|$)/gi, '$1_$2_');
+                  out = out.replace(/\b(ph)\.(d)\.(?=[,\s;:)\]]|$)/gi, '$1_$2_');
+                  out = out.replace(/\b(vs|cf|approx|fig|figs|no|nos|vol|vols|dr|mr|ms|mrs|prof|inc|ltd|jr|sr|st)\.(?=\s*(?:[,a-z0-9#("'`/]|$)|\s+[A-Z][a-z]+(?:\s|$))/gi, '$1_');
+                  out = out.replace(/\b(etc)\.(?=\s*(?:[,;:)\]\?!]|[a-z0-9#]))/gi, '$1_');
+                  out = out.replace(/(^|[\s(\[{"'`/])(\.{1,2})(?=[A-Za-z0-9_/-])/g, (m, pre, dots) => pre + '_'.repeat(dots.length));
                   let prev;
                   do {
                     prev = out;
-                    out = out.replace(/(\d)\.(\d)/g, '$1_$2');
+                    out = out.replace(/([A-Za-z0-9_])\.([A-Za-z0-9_])/g, '$1_$2');
                   } while (out !== prev);
                   return out;
                 };
-                const tokenizedPrefix = protectNumericDots(rawPrefix
+                const tokenizedPrefix = protectNonSentenceDots(rawPrefix
                   .replace(
                     /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
                     '#$1'
@@ -1086,7 +1096,7 @@ jobs:
                   .replace(/\([^()]{1,80}\)/g, m => (/#\d+\b/.test(m) ? m : ' '))
                   .replace(/[ \t]{2,}/g, ' '));
                 // Restrict negation check to the current sentence/clause (splitting on `.`, `;`, `!`, `?`
-                // and full-width `。`, `；`, `！`, `？`, with numeric decimals like `11.0` protected).
+                // and full-width `。`, `；`, `！`, `？`, with numeric/filename/abbreviation dots protected).
                 // Comma-separated medial items (`does not fix #10, resolve #11, or close #12`) inherit
                 // negation ONLY when the same sentence continues into an explicit `, or/nor <verb> #<num>`
                 // series (or `, and <base-verb> #<num>` under a shared negative auxiliary), preserving
@@ -1104,7 +1114,7 @@ jobs:
                 );
                 const prefix = clauseSep >= 0 ? tokenizedPrefix.slice(clauseSep + 1) : tokenizedPrefix;
                 const rawSuffix = paragraph.slice(match.index + match[0].length, match.index + match[0].length + 240);
-                const tokenizedSuffix = protectNumericDots(rawSuffix
+                const tokenizedSuffix = protectNonSentenceDots(rawSuffix
                   .replace(
                     /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
                     '#$1'

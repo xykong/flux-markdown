@@ -37,10 +37,15 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+_QL_ISO_DIR_R24 = create_suite_ql_isolation_dir('flux-r24-ql-')
 def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = os.devnull
+    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R24)
     if extra:
         env.update(extra)
     return env

@@ -263,8 +263,13 @@ class AppcastTests(unittest.TestCase):
             'SUPublicEDKey': pub_b64,
         }
         src_plist.write_bytes(plistlib.dumps(plist_data))
+        pkg_plist_data = {
+            **plist_data,
+            'CFBundleShortVersionString': '1.2.3',
+            'CFBundleVersion': '3',
+        }
         pkg_plist = self.root / 'packaged-Info.plist'
-        pkg_plist.write_bytes(plistlib.dumps(plist_data))
+        pkg_plist.write_bytes(plistlib.dumps(pkg_plist_data))
 
         # Publication mode refuses SPARKLE_SKIP_KEY_VERIFY=1
         skip_res = self.generate(
@@ -280,7 +285,7 @@ class AppcastTests(unittest.TestCase):
 
         # Packaged key mismatch vs source config fails
         other_pub = base64.b64encode(bytes([0x42] * 32)).decode('ascii')
-        pkg_plist.write_bytes(plistlib.dumps({**plist_data, 'SUPublicEDKey': other_pub}))
+        pkg_plist.write_bytes(plistlib.dumps({**pkg_plist_data, 'SUPublicEDKey': other_pub}))
         mismatch_res = self.generate(extra_args=['--require-packaged-key', '--packaged-info-plist', str(pkg_plist)])
         self.assertNotEqual(mismatch_res.returncode, 0)
         self.assertIn('differs from approved source', mismatch_res.stderr)

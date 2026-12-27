@@ -24,6 +24,10 @@ _ISO_QL_LOCK_DIR = tempfile.mkdtemp(prefix='flux-r18-qllock-')
 atexit.register(shutil.rmtree, _ISO_QL_LOCK_DIR, True)
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+_QL_ISO_DIR_R18 = create_suite_ql_isolation_dir('flux-r18-ql-')
 def clean_git_env(base=None, **overrides) -> dict[str, str]:
     src = os.environ if base is None else base
     env = {
@@ -40,6 +44,7 @@ def clean_git_env(base=None, **overrides) -> dict[str, str]:
     env['FLUX_QL_USER_COMMIT_STATE_FILE'] = str(Path(_ISO_QL_LOCK_DIR) / 'ql-user-commit-state.json')
     env['FLUX_QL_NATIVE_REPAIR_LOCK_FILE'] = str(Path(_ISO_QL_LOCK_DIR) / 'ql-native-repair.lock')
     env['FLUX_QL_NATIVE_GUI_LEDGER_FILE'] = str(Path(_ISO_QL_LOCK_DIR) / 'ql-native-gui-ledger.json')
+    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R18)
     env.update(overrides)
     return env
 

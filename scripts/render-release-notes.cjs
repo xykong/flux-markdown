@@ -30,25 +30,60 @@ function isForbiddenCreditHeadingText(rawHeadingText) {
     return Boolean(cleaned && FORBIDDEN_CREDIT_HEADING_RE.test(cleaned));
 }
 
-function isStandaloneCreditOnlyItemText(plainText) {
-    let s = String(plainText || '');
-    // Remove @handles, #issue refs, URLs, and pure punctuation/delimiters.
-    s = s
+function isStandaloneCreditOnlyClauseText(clauseText) {
+    const raw = String(clauseText || '').trim();
+    if (!raw) return true;
+    // Strip optional leading standalone credit label (e.g. `Thanks:`, `致谢：`) and connector (`and`, `also`, `以及`).
+    const normalized = raw
+        .replace(/^(?:and\s+also|and|also|as\s+well\s+as|plus|以及|同时|另外|并|和)\s+/i, '')
+        .replace(/^(?:(?:special|many|big|huge)\s+)?(?:thanks?|thank\s+you|acknowledg(?:e)?ments?|credits?|shout[- ]?out|(?:特别|衷心|非常)?(?:感谢|致谢|鸣谢))\s*[:：]\s*/i, '')
+        .trim();
+    if (!normalized) return true;
+    // Rule 1 (F-14): Any clause whose leading predicate is solely an attribution/gratitude phrase
+    // (even with contextual qualifiers such as platform, OS version, or reproduction steps like
+    // `Thanks to @sample for testing on macOS in #42.` or `感谢 @sample 在 #42 中提供复现步骤。`)
+    // carries no product change description of its own.
+    if (/^(?:(?:special|many|big|huge)\s+)?(?:thanks?|thank\s+you|acknowledg(?:e)?ments?|credits?|shout[- ]?out)\b/i.test(normalized)) {
+        return true;
+    }
+    if (/^(?:reported|contributed|authored|suggested|submitted|filed|raised|identified|discovered|found|verified|tested|spotted|flagged|diagnosed|investigated|requested)\s+by\b/i.test(normalized)) {
+        return true;
+    }
+    if (/^(?:(?:特别|衷心|非常)?(?:感谢|致谢|鸣谢)|由\s*@?[A-Za-z0-9_-]+\s*(?:反馈|提交|报告|发现|测试|复现|建议|贡献|排查|验证))/.test(normalized)) {
+        return true;
+    }
+    // Rule 2: Lexical fallback for credit-only fragments without a leading verb.
+    let s = normalized
         .replace(/https?:\/\/\S+/gi, ' ')
         .replace(/@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\b/g, ' ')
         .replace(/#[1-9]\d*\b/g, ' ')
         .replace(/[()[\]{}<>《》【】（）「」『』,，.。;；:：!！?？/\\|·•\-–—_'"`~*+]/g, ' ');
-    // Strip standard English & Chinese attribution-only phrasing (phrases that describe only credit,
-    // not any product feature, fix, or behavior change).
     s = s
         .replace(/\b(?:special|many|big|huge)?\s*(?:thanks?|thank\s+you|acknowledg(?:e)?ments?|credits?|shout[- ]?out)\b/gi, ' ')
         .replace(/\b(?:reported|contributed|authored|suggested|submitted|filed|raised|identified|discovered|found|verified|tested|spotted|flagged|helped)\b/gi, ' ')
         .replace(/\b(?:reporting|contributing|contribution|feedback|testing|verifying|identifying|suggesting|raising|filing|helping)\b/gi, ' ')
         .replace(/\b(?:contributors?|reporters?|community|everyone|all|our|the|to|for|by|via|from|with|in|on|of|and|or|this|issue|issues|pr|prs|pull\s+requests?|bug|bugs|report|reports)\b/gi, ' ')
-        .replace(/(?:特别|衷心|非常)?(?:感谢|致谢|鸣谢)|各位|所有|社区|贡献者|反馈者|提交者|报告者|问题反馈|反馈|提交|报告|提供|发现|协助|测试|复现|验证|排查|建议|贡献|的|和|与|及|在|中|了|等/g, ' ')
+        .replace(/(?:特别|衷心|非常)?(?:感谢|致谢|鸣谢)|各位|所有|社区|贡献者|反馈者|提交者|报告者|问题反馈|反馈|提交|报告|提供|发现|协助|测试|复现|验证|排查|建议|贡献|步骤|用例|日志|信息|的|和|与|及|在|中|了|等/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
     return s.length === 0;
+}
+
+function isStandaloneCreditOnlyItemText(plainText) {
+    const raw = String(plainText || '').trim();
+    if (!raw) return true;
+    // Mask URLs, version numbers, and internal dots in tokens (e.g. `macOS 15.1`, `README.md`)
+    // before splitting into top-level sentences/clauses so a real product change in another
+    // sentence (`Thanks to @sample for #42. Fixed crash on startup.`) is never misclassified!
+    const masked = raw
+        .replace(/https?:\/\/\S+/gi, ' ')
+        .replace(/([A-Za-z0-9_])\.([A-Za-z0-9_])/g, '$1_$2');
+    const clauses = masked
+        .split(/(?:[.!?。！？;；\n]+|\s+[—–-]{1,2}\s+)/)
+        .map(seg => seg.trim())
+        .filter(Boolean);
+    if (clauses.length === 0) return true;
+    return clauses.every(isStandaloneCreditOnlyClauseText);
 }
 
 const mdAst = new MarkdownIt({ html: true, typographer: false });
@@ -1128,7 +1163,7 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
                         links: scope.links,
                         requiresCompleteAttribution: requiresComplete,
                     });
-                    if (scope.handles.length > 0 && !scope.hasNestedContent && isStandaloneCreditOnlyItemText(combinedPlain)) {
+                    if ((scope.handles.length > 0 || requiresComplete) && !scope.hasNestedContent && isStandaloneCreditOnlyItemText(combinedPlain)) {
                         creditOnlyItems.push(combinedPlain);
                     }
                 }

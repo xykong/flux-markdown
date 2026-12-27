@@ -1534,7 +1534,7 @@ cleanup_verified_vendor_stage_dir() {
     if [ ! -e "$sdir" ] && [ ! -L "$sdir" ]; then
         return 0
     fi
-    /usr/bin/perl -MFile::Basename -MFile::Path=remove_tree -MCwd=abs_path -e '
+    /usr/bin/perl -MFcntl=:flock -MFile::Basename -MFile::Path=remove_tree -MCwd=abs_path -e '
         my ($sdir, $sdir_id, $target_app, $owner_uid, $staged_id, $bak_id, $allow_prev) = @ARGV;
         my @st = lstat($sdir);
         if (!@st) { exit 0; }
@@ -1595,6 +1595,10 @@ cleanup_verified_vendor_stage_dir() {
             "rollback-recovered.app",
             ".unresolved-child-ownership",
         );
+        my %lock_files = map { $_ => 1 } (
+            "ql-changes.json.lock",
+            "editor-state-before.json.lock",
+        );
         $known{"previous.app"} = 1 if $allow_prev eq "1" && $bak_id ne "";
         opendir(my $dh, $sdir) or do {
             warn "Could not list staging directory $sdir ($!); retaining untouched.\n";
@@ -1622,6 +1626,28 @@ cleanup_verified_vendor_stage_dir() {
                     warn "Unverified rollback object $full inside $sdir; retaining $sdir untouched.\n";
                     exit 2;
                 }
+            } elsif ($lock_files{$name}) {
+                # F-01: Recognize exact private ledger lock files created by native coordinated
+                # locking, verifying regular-file type, matching owner UID, and unlocked state!
+                if (!@est || -l $full || !-f _) {
+                    warn "Unexpected non-regular-file lock entry \"$name\" in $sdir; retaining $sdir untouched.\n";
+                    exit 2;
+                }
+                if ($est[4] != $< || ($owner_uid =~ /^\d+$/ && $owner_uid != $est[4])) {
+                    warn "Lock entry \"$name\" in $sdir has unexpected owner uid=$est[4]; retaining $sdir untouched.\n";
+                    exit 2;
+                }
+                open(my $lfh, "+<", $full) or do {
+                    warn "Could not open private ledger lock \"$name\" in $sdir ($!); retaining cleanup record.\n";
+                    exit 3;
+                };
+                if (!flock($lfh, LOCK_EX | LOCK_NB)) {
+                    close($lfh);
+                    warn "Private ledger lock \"$name\" in $sdir is currently held by another process; retaining cleanup record.\n";
+                    exit 3;
+                }
+                flock($lfh, LOCK_UN);
+                close($lfh);
             } elsif ($name =~ /^(?:ql-ledger-live\.plist\.cmd-\d+\.(?:out|err)|editor-state-before\.json\.tmp\.\d+|ql-changes\.json\.edckpt\.\d+)$/) {
                 if (-l $full || !-f _) {
                     warn "Unexpected non-file scratch entry \"$name\" in $sdir; retaining $sdir untouched.\n";
@@ -1702,6 +1728,14 @@ function run(argv) {
         if (st === 'retired' || st === 'not-needed') {
             if (j.wrotePluginElection === true && st === 'not-needed') return 'unknown';
             return 'retired';
+        }
+        // F-03: Native schema-2 pre-intent baseline written BEFORE election intent is valid
+        // with zero election mutations when prior/state are both "unknown" and wrotePluginElection=false!
+        if (st === 'unknown') {
+            if (j.schemaVersion === 2 && j.wrotePluginElection === false && j.priorPluginElection === 'unknown') {
+                return 'retired';
+            }
+            return 'unknown';
         }
         if (st === 'retired-ledger-failed' || st === 'pending') {
             if (j.wrotePluginElection === true && validPrior) return 'wrote:' + mappedPrior;
@@ -2250,11 +2284,12 @@ write_rollback_txn_verified() {
     else
         base_commit_epoch="${ql_base_commit_epoch:-}"
     fi
+    local editors_p="${19:-false}"
     if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
         return 1
     fi
     /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
-        my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id, $bp, $rp, $pp, $ep, $qw, $ql, $uid, $init_state, $sdir, $sdir_id, $staged_p, $rip, $bseq, $bepoch) = @ARGV;
+        my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id, $bp, $rp, $pp, $ep, $qw, $ql, $uid, $init_state, $sdir, $sdir_id, $staged_p, $rip, $bseq, $bepoch, $edp) = @ARGV;
         my $dec = sub { defined($_[0]) ? Encode::decode("UTF-8", $_[0], Encode::FB_CROAK | Encode::LEAVE_SRC) : "" };
         my $tmp = "$txn.tmp.$$";
         my $obj = {
@@ -2274,6 +2309,7 @@ write_rollback_txn_verified() {
             reregister_pending => ($rp eq "true" ? JSON::PP::true : JSON::PP::false),
             ql_prefs_pending => ($pp eq "true" ? JSON::PP::true : JSON::PP::false),
             ql_election_pending => ($ep eq "true" ? JSON::PP::true : JSON::PP::false),
+            editors_pending => ($edp eq "true" ? JSON::PP::true : JSON::PP::false),
             repair_in_progress => ($rip eq "true" ? JSON::PP::true : JSON::PP::false),
             ql_work_dir => $dec->($qw),
             ql_change_ledger => $dec->($ql),
@@ -2297,7 +2333,7 @@ write_rollback_txn_verified() {
         $rb =~ s/\r?\n\z// if defined $rb;
         die "txn readback mismatch\n" unless defined($rb) && $rb eq $json;
     ' -- "$txn_file" "$target" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
-         "$bundle_p" "$rereg_p" "$ql_prefs_p" "$ql_elec_p" "$ql_work" "$ql_ledger" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" "$repair_in_prog" "$base_commit_seq" "$base_commit_epoch" 2>/dev/null
+         "$bundle_p" "$rereg_p" "$ql_prefs_p" "$ql_elec_p" "$ql_work" "$ql_ledger" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" "$repair_in_prog" "$base_commit_seq" "$base_commit_epoch" "$editors_p" 2>/dev/null
 }
 
 # B14-10, B15-02, B15-11, B16-03, B17-03, B17-04, B17-05, B17-17: Reconcile any interrupted forward-placement
@@ -2346,7 +2382,7 @@ function run(argv) {
             return 'CORRUPT';
         }
     }
-    var optBools = ['repair_in_progress', 'ql_registration_intent'];
+    var optBools = ['repair_in_progress', 'ql_registration_intent', 'editors_pending'];
     for (var oi = 0; oi < optBools.length; oi++) {
         var ok = optBools[oi];
         if (hasOwn.call(j, ok) && typeof j[ok] !== 'boolean') return 'CORRUPT';
@@ -2378,6 +2414,7 @@ function run(argv) {
     var prefsP = (j.ql_prefs_pending === true) ? 'true' : 'false';
     var elecP = (j.ql_election_pending === true) ? 'true' : 'false';
     var repairInProg = (j.repair_in_progress === true) ? 'true' : 'false';
+    var editorsP = (j.editors_pending === true) ? 'true' : 'false';
     var qlRegIntent = hasOwn.call(j, 'ql_registration_intent') ? (j.ql_registration_intent ? 'true' : 'false') : 'unknown';
     var qlWork = (typeof j.ql_work_dir === 'string') ? j.ql_work_dir : '';
     var qlLedger = (typeof j.ql_change_ledger === 'string') ? j.ql_change_ledger : '';
@@ -2401,7 +2438,7 @@ function run(argv) {
     // B27-04: Percent-encode every journal field into pure single-line ASCII separated by `|`
     // so paths containing newlines (`\n`), unit separators (`\x1f`), tabs, or spaces round-trip
     // losslessly without splitting in Bash `read`!
-    var fields = [j.target, j.backup, j.backup_id, phase, initState, stagedPath, stagedId, rbSlot, bundleP, reregP, prefsP, elecP, qlWork, qlLedger, uid, stageDir, stageDirId, repairInProg, qlRegIntent, baseCommitSeq, baseCommitEpoch, txId];
+    var fields = [j.target, j.backup, j.backup_id, phase, initState, stagedPath, stagedId, rbSlot, bundleP, reregP, prefsP, elecP, qlWork, qlLedger, uid, stageDir, stageDirId, repairInProg, qlRegIntent, baseCommitSeq, baseCommitEpoch, txId, editorsP];
     return 'OK|' + fields.map(function(v) { return encodeURIComponent(String(v)); }).join('|');
 }
 JXA_TXN
@@ -2424,7 +2461,7 @@ JXA_TXN
     esac
     local rec_target="" rec_backup="" rec_backup_id="" rec_phase="" rec_init_state="" rec_staged_path="" rec_staged_id="" rec_rb_slot=""
     local rec_bundle_p="false" rec_rereg_p="false" rec_prefs_p="false" rec_elec_p="false" rec_ql_work="" rec_ql_ledger="" rec_uid="" rec_stage_dir="" rec_stage_dir_id=""
-    local rec_repair_in_prog="false" rec_ql_reg_intent="unknown" rec_ql_base_seq="" rec_ql_base_epoch="" rec_tx_id=""
+    local rec_repair_in_prog="false" rec_ql_reg_intent="unknown" rec_ql_base_seq="" rec_ql_base_epoch="" rec_tx_id="" rec_editors_p="false"
     local _txn_decoded_ok=false
     if {
         IFS= read -r -d '' rec_target &&
@@ -2448,13 +2485,14 @@ JXA_TXN
         IFS= read -r -d '' rec_ql_reg_intent &&
         IFS= read -r -d '' rec_ql_base_seq &&
         IFS= read -r -d '' rec_ql_base_epoch &&
-        IFS= read -r -d '' rec_tx_id
+        IFS= read -r -d '' rec_tx_id &&
+        IFS= read -r -d '' rec_editors_p
     } < <(/usr/bin/perl -e '
         use strict; use warnings;
         my $raw = $ARGV[0];
         $raw =~ s/^OK\|// or exit 1;
         my @parts = split(/\|/, $raw, -1);
-        exit 1 unless @parts == 22;
+        exit 1 unless @parts == 23;
         binmode(STDOUT);
         for my $p (@parts) {
             $p =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
@@ -2512,8 +2550,8 @@ JXA_TXN
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir "$allow_commit_prev" || clean_rc=$?
-        if [ "$clean_rc" -eq 3 ]; then
-            printf 'Owned staging cleanup failed for committed transaction %s; retaining cleanup journal.\n' "$txn_file" >&2
+        if [ "$clean_rc" -ne 0 ]; then
+            printf 'Owned staging cleanup was not verified for committed transaction %s (rc=%s); retaining cleanup journal.\n' "$txn_file" "$clean_rc" >&2
             return 1
         fi
         if ! rm -f "$txn_file"; then
@@ -2580,6 +2618,7 @@ JXA_ABS_UNDO
         if [ "$rec_phase" = "install" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
             rec_prefs_p="true"
             rec_elec_p="true"
+            rec_editors_p="true"
         fi
     elif [ ! -e "$target" ] && [ ! -L "$target" ]; then
         local bak_src=""
@@ -2588,6 +2627,7 @@ JXA_ABS_UNDO
                 if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
                     rec_prefs_p="true"
                     rec_elec_p="true"
+                    rec_editors_p="true"
                 fi
                 # B22-08: Conservatively re-register verified previous appex when registration intent
                 # was recorded, indeterminate (legacy), repair was in progress, or a ledger exists.
@@ -2600,7 +2640,7 @@ JXA_ABS_UNDO
             rec_backup="$bak_src"
             write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                 "$bak_src" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || return 1
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || return 1
             if /usr/bin/osascript -l JavaScript - "$bak_src" "$target" <<'JXA_TXN_RESTORE'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
@@ -2664,6 +2704,7 @@ JXA_TXN_RESTORE
                     if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
                         rec_prefs_p="true"
                         rec_elec_p="true"
+                        rec_editors_p="true"
                     fi
                 fi
                 # B20-04: Persist resolved `bak_src` and preserved `staged` so an interruption before
@@ -2671,7 +2712,7 @@ JXA_TXN_RESTORE
                 rec_backup="$bak_src"
                 write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                     "$bak_src" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || return 1
+                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || return 1
                 # Optional deterministic test hook right between verifying backup/staged and
                 # performing the recovery exchange so B18-01 / B23-05 tests can inject bundle C!
                 if [ -n "${FLUX_TEST_RECOVERY_READY_FILE:-}" ]; then
@@ -2826,20 +2867,21 @@ JXA_TXN_RB_FB
             rec_uid="$effective_rec_uid"
             rec_prefs_p="true"
             rec_elec_p="true"
+            rec_editors_p="true"
             if [ "$rec_init_state" = "present" ] && [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
                 rec_rereg_p="true"
             fi
             rec_repair_in_prog="false"
             if ! write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                 "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p"; then
                 printf 'Failed to persist discovered repair ledger recovery state in %s; retaining recovery inputs.\n' "$txn_file" >&2
                 return 1
             fi
         fi
     fi
 
-    if [ "$rec_rereg_p" != "true" ] && [ "$rec_prefs_p" != "true" ] && [ "$rec_elec_p" != "true" ] && [ "$rec_repair_in_prog" != "true" ]; then
+    if [ "$rec_rereg_p" != "true" ] && [ "$rec_prefs_p" != "true" ] && [ "$rec_elec_p" != "true" ] && [ "$rec_editors_p" != "true" ] && [ "$rec_repair_in_prog" != "true" ]; then
         if [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
             local rb_cur_id=""
             rb_cur_id=$(/usr/bin/stat -f '%d:%i' "$rec_rb_slot" 2>/dev/null || true)
@@ -2853,7 +2895,7 @@ JXA_TXN_RB_FB
         if [ "$rec_phase" != "rollback" ] || [ "$rec_bundle_p" = "true" ]; then
             if ! write_rollback_txn_verified "false" "false" "false" "false" \
                 "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "false"; then
                 printf 'Failed to persist terminal rollback completion record %s; retaining %s and replay inputs.\n' "$txn_file" "${rec_stage_dir:-$rec_ql_work}" >&2
                 return 1
             fi
@@ -2870,8 +2912,8 @@ JXA_TXN_RB_FB
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
-        if [ "$clean_rc" -eq 3 ]; then
-            printf 'Owned staging cleanup failed during rollback retirement; retaining cleanup journal %s.\n' "$txn_file" >&2
+        if [ "$clean_rc" -ne 0 ]; then
+            printf 'Owned staging cleanup was not verified during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
@@ -2898,7 +2940,7 @@ JXA_TXN_RB_FB
     # identity matches rec_staged_id before removal!
     write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
         "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || true
+        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || true
 
     local all_post_ok=true
 
@@ -3077,7 +3119,7 @@ JXA_RIP_CMP
         if [ "$rec_repair_in_prog" = "false" ]; then
             if ! write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                 "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p"; then
                 all_post_ok=false
             fi
         fi
@@ -3098,7 +3140,7 @@ JXA_RIP_CMP
                 # B22-05: Checkpoint cleared reregister_pending immediately BEFORE starting preference rollback!
                 if ! write_rollback_txn_verified "false" "false" "$rec_prefs_p" "$rec_elec_p" \
                     "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
+                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p"; then
                     all_post_ok=false
                     printf 'Failed to checkpoint completed re-registration in %s; retaining recovery state.\n' "$txn_file" >&2
                 fi
@@ -3110,20 +3152,28 @@ JXA_RIP_CMP
             rec_rereg_p="false"
             write_rollback_txn_verified "false" "false" "$rec_prefs_p" "$rec_elec_p" \
                 "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || all_post_ok=false
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || all_post_ok=false
         fi
     fi
 
-    if [ "$rec_prefs_p" = "true" ] || [ "$rec_elec_p" = "true" ]; then
+    if [ "$rec_editors_p" = "true" ] || [ "$rec_prefs_p" = "true" ] || [ "$rec_elec_p" = "true" ]; then
         if [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
-            # B05: If the change ledger recorded pre-registration editors with `editorsRestored=false`
-            # (interrupted between `lsregister -f` and native editor restore), restore hijacked roles
-            # BEFORE retiring Quick Look prefs/election or removing the rollback bundle!
+            # B05 & F-02: Reconcile interrupted default Markdown editor changes using an independent
+            # persistent `editors_pending` flag, keeping the rollback helper and baseline intact
+            # until readback succeeds even when prefs & election rollback succeed first!
             local ledger_ed_rc=0
             reconcile_interrupted_editor_state "$rec_ql_work" "$rec_ql_ledger" "false" "${rec_rb_slot:-}" || ledger_ed_rc=$?
             if [ "$ledger_ed_rc" -eq 125 ]; then
                 return 125
-            elif [ "$ledger_ed_rc" -ne 0 ]; then
+            elif [ "$ledger_ed_rc" -eq 0 ]; then
+                if [ "$rec_editors_p" = "true" ]; then
+                    rec_editors_p="false"
+                    write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
+                        "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "false" || all_post_ok=false
+                fi
+            else
+                rec_editors_p="true"
                 all_post_ok=false
             fi
             # B17-05 & B20-05: Pass replay paths explicitly without mutating global $work, and treat
@@ -3137,7 +3187,7 @@ JXA_RIP_CMP
                     # B22-05: Checkpoint cleared ql_prefs_pending immediately BEFORE election rollback!
                     if ! write_rollback_txn_verified "false" "$rec_rereg_p" "false" "$rec_elec_p" \
                         "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
+                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p"; then
                         all_post_ok=false
                         printf 'Failed to checkpoint completed preference recovery in %s; retaining recovery state.\n' "$txn_file" >&2
                     fi
@@ -3156,7 +3206,7 @@ JXA_RIP_CMP
                     rec_elec_p="false"
                     write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "false" \
                         "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || all_post_ok=false
+                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || all_post_ok=false
                 elif [ "$ep_rc" -eq 65 ]; then
                     all_post_ok=false
                     printf 'Interrupted rollback Quick Look election ledger %s is malformed or unusable (rc=65); retaining %s and %s untouched without blind writes.\n' "$rec_ql_ledger" "$rec_ql_work" "$txn_file" >&2
@@ -3165,13 +3215,28 @@ JXA_RIP_CMP
                     printf 'Interrupted rollback Quick Look election restoration failed (rc=%s); retaining %s.\n' "$ep_rc" "$txn_file" >&2
                 fi
             fi
+        elif [ "$rec_editors_p" = "true" ] && [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ -f "$rec_ql_work/editor-state-before.json" ]; then
+            local flat_ed_rc=0
+            reconcile_interrupted_editor_state "$rec_ql_work" "" "true" "${rec_rb_slot:-}" || flat_ed_rc=$?
+            if [ "$flat_ed_rc" -eq 125 ]; then
+                return 125
+            elif [ "$flat_ed_rc" -eq 0 ]; then
+                rec_editors_p="false"
+            else
+                all_post_ok=false
+            fi
+            if [ "$rec_prefs_p" = "true" ] || [ "$rec_elec_p" = "true" ]; then
+                all_post_ok=false
+                printf 'Interrupted rollback Quick Look ledger missing (%s); retaining %s.\n' "${rec_ql_ledger:-<empty>}" "$txn_file" >&2
+            fi
         else
             all_post_ok=false
             printf 'Interrupted rollback Quick Look ledger missing (%s); retaining %s.\n' "${rec_ql_ledger:-<empty>}" "$txn_file" >&2
         fi
     fi
 
-    if [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
+    # F-02: Retain rollback slot helper binary until `rec_editors_p` is verified cleared!
+    if [ "$rec_editors_p" != "true" ] && [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
         local rb_slot_pdir2
         rb_slot_pdir2=$(/usr/bin/dirname "$rec_rb_slot")
         local rb_slot_pid2=""
@@ -3182,19 +3247,19 @@ JXA_RIP_CMP
         fi
     fi
 
-    if [ "$all_post_ok" = true ] && [ "$rec_rereg_p" = "false" ] && [ "$rec_prefs_p" = "false" ] && [ "$rec_elec_p" = "false" ] && [ "$rec_repair_in_prog" = "false" ]; then
+    if [ "$all_post_ok" = true ] && [ "$rec_rereg_p" = "false" ] && [ "$rec_prefs_p" = "false" ] && [ "$rec_elec_p" = "false" ] && [ "$rec_editors_p" = "false" ] && [ "$rec_repair_in_prog" = "false" ]; then
         # B20-01: Persist and read back a terminal rollback record with all pending flags cleared
         # BEFORE deleting any staging directory or replay inputs! Retain inputs on persistence failure.
         if ! write_rollback_txn_verified "false" "false" "false" "false" \
             "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-            "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
+            "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "false"; then
             printf 'Failed to persist terminal rollback completion record %s; retaining %s and replay inputs.\n' "$txn_file" "${rec_stage_dir:-$rec_ql_work}" >&2
             return 1
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
-        if [ "$clean_rc" -eq 3 ]; then
-            printf 'Owned staging cleanup failed after rollback recovery; retaining cleanup journal %s.\n' "$txn_file" >&2
+        if [ "$clean_rc" -ne 0 ]; then
+            printf 'Owned staging cleanup was not verified after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
@@ -3209,7 +3274,7 @@ JXA_RIP_CMP
     fi
     write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
         "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || true
+        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || true
     return 1
 }
 
@@ -4142,6 +4207,7 @@ cleanup() {
         local rb_rereg_pending=false
         local rb_prefs_pending=false
         local rb_elec_pending=false
+        local rb_editors_pending=false
         local rb_repair_in_prog=false
         local rb_txn_active=false
         local rollback_slot="$work/rollback-target.app"
@@ -4570,6 +4636,7 @@ JXA_RESTORE_EXCL
                     rb_repair_in_prog=true
                     keep_work=true
                 elif [ "$ed_cleanup_rc" -ne 0 ]; then
+                    rb_editors_pending=true
                     rb_repair_in_prog=true
                     keep_work=true
                     printf 'Default Markdown editor recovery failed during rollback (rc=%s); retaining evidence in %s\n' "$ed_cleanup_rc" "$work" >&2
@@ -4581,7 +4648,7 @@ JXA_RESTORE_EXCL
                     if [ "${rb_txn_active:-false}" = true ] || [ "$txn_owned_by_this_run" = true ]; then
                         write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "false" "${rb_elec_pending:-false}" \
                             "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
-                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" || true
+                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" "${rb_editors_pending:-false}" || true
                     fi
                 elif [ "$ql_keys_rc" -eq 65 ]; then
                     # Permanently malformed/incomplete ledger schema: preserve evidence in $work
@@ -4640,8 +4707,8 @@ JXA_RESTORE_EXCL
         if [ "$unresolved_child_ownership" = true ] && { [ "$repair_started" = true ] || [ "$repair_in_progress_recorded" = true ]; }; then
             rb_repair_in_prog=true
         fi
-        if [ "${rb_txn_active:-false}" = true ] || [ "$txn_owned_by_this_run" = true ] || [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
-            if [ "$bundle_restored_on_disk" = true ] && [ "$unresolved_child_ownership" != true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ] && [ "${rb_repair_in_prog:-false}" != true ]; then
+        if [ "${rb_txn_active:-false}" = true ] || [ "$txn_owned_by_this_run" = true ] || [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_editors_pending:-false}" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
+            if [ "$bundle_restored_on_disk" = true ] && [ "$unresolved_child_ownership" != true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ] && [ "${rb_editors_pending:-false}" != true ] && [ "${rb_repair_in_prog:-false}" != true ]; then
                 # B21-02 & B22-01: Persist and read back a terminal rollback record BEFORE verified stage
                 # cleanup; retain the cleanup journal and replacement directory if stage verification fails!
                 local term_txn_ok=true
@@ -4688,7 +4755,7 @@ JXA_RESTORE_EXCL
                 write_rollback_txn_verified "$( [ "$bundle_restored_on_disk" = true ] && echo false || echo true )" \
                     "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                     "$final_bak_path" "$final_bak_id" "${rollback_slot:-}" "$staged_object_id" \
-                    "$work" "$work/ql-changes.json" "$(id -u)" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" || true
+                    "$work" "$work/ql-changes.json" "$(id -u)" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" "${rb_editors_pending:-false}" || true
             fi
         fi
     fi
@@ -4840,7 +4907,7 @@ reconcile_native_gui_ledger_and_capture_baseline() {
 
     local recon_rc=0
     if [ -e "$ql_native_gui_ledger_file" ] || [ -L "$ql_native_gui_ledger_file" ]; then
-        /usr/bin/perl -MJSON::PP -MCwd=realpath -e '
+        /usr/bin/perl -MJSON::PP -MCwd=realpath -MIO::Handle -e '
             use strict;
             use warnings;
             my ($ledger_path, $defaults_bin, $pluginkit_bin, $cmd_to, $unresolved_file, $user_unresolved_file, $sup_code) = @ARGV;
@@ -4881,6 +4948,25 @@ reconcile_native_gui_ledger_and_capture_baseline() {
             die "Unsupported schemaVersion in $ledger_path\n" unless defined($schema) && !ref($schema) && !JSON::PP::is_bool($schema) && ($schema == 1 || $schema == 2);
             my $tx_id = $obj->{transactionID};
             die "Invalid transactionID in $ledger_path\n" unless defined($tx_id) && !ref($tx_id) && length($tx_id) > 0;
+
+            sub checkpoint_same_tx {
+                my @st2 = lstat($ledger_path);
+                die "Ledger changed before checkpoint\n" unless @st2 && !-l _ && -f _;
+                open(my $f2, "<:raw", $ledger_path) or die "Cannot reread ledger before checkpoint\n";
+                local $/ = undef;
+                my $r2 = <$f2>;
+                close($f2);
+                my $o2 = eval { JSON::PP->new->utf8->decode($r2) };
+                die "Ledger transactionID changed concurrently before checkpoint\n"
+                    unless ref($o2) eq "HASH" && defined($o2->{transactionID}) && $o2->{transactionID} eq $tx_id;
+                my $tmp = "$ledger_path.ckpt.$$";
+                my $enc = JSON::PP->new->utf8->canonical->encode($obj);
+                open(my $cfh, ">:raw", $tmp) or die "Cannot open ledger checkpoint $tmp: $!\n";
+                print $cfh "$enc\n" or do { close($cfh); unlink($tmp); die "Cannot write ledger checkpoint: $!\n"; };
+                $cfh->flush() and defined($cfh->sync()) or do { close($cfh); unlink($tmp); die "Cannot fsync ledger checkpoint: $!\n"; };
+                close($cfh) or do { unlink($tmp); die "Cannot close ledger checkpoint: $!\n"; };
+                rename($tmp, $ledger_path) or do { unlink($tmp); die "Cannot commit ledger checkpoint: $!\n"; };
+            }
 
             sub unlink_same_tx {
                 my @st2 = lstat($ledger_path);
@@ -4941,13 +5027,53 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                         unless exists($obj->{$bf}) && JSON::PP::is_bool($obj->{$bf});
                 }
                 my $rb_chk = $obj->{pluginElectionRollbackState};
-                my %valid_rb = map { $_ => 1 } qw(not-needed pending retired rolled-back already-settled preserved-external);
+                my %valid_rb = map { $_ => 1 } qw(unknown not-needed pending retired rolled-back already-settled preserved-external);
                 die "Unsupported pluginElectionRollbackState in $ledger_path\n"
                     unless defined($rb_chk) && !ref($rb_chk) && $valid_rb{$rb_chk};
+                my %valid_prior_v2 = map { $_ => 1 } qw(unknown enabled disabled default absent unmatched ambiguous);
+                if (exists($obj->{priorPluginElection}) && defined($obj->{priorPluginElection})) {
+                    die "Unsupported priorPluginElection in $ledger_path\n"
+                        unless !ref($obj->{priorPluginElection}) && $valid_prior_v2{$obj->{priorPluginElection}};
+                }
+                # F-03: Accept valid pre-intent schema-2 baseline (unknown/unknown/wrote=false) as
+                # zero election work; reject ambiguous unknown combinations!
+                if ($rb_chk eq "unknown") {
+                    die "Unsupported pluginElectionRollbackState unknown in $ledger_path\n"
+                        unless !$obj->{wrotePluginElection}
+                            && defined($obj->{priorPluginElection})
+                            && !ref($obj->{priorPluginElection})
+                            && $obj->{priorPluginElection} eq "unknown";
+                }
+                # F-04: Match native validateCompleteActiveV2Ledger dependent baseline checks on v2!
+                if ($obj->{hasPreUserHasOrdered}) {
+                    die "Invalid preUserHasOrdered\n" unless exists($obj->{preUserHasOrdered}) && JSON::PP::is_bool($obj->{preUserHasOrdered});
+                } elsif (defined($obj->{preUserHasOrdered})) {
+                    die "Contradictory preUserHasOrdered\n";
+                }
+                if ($obj->{hasPreDisplayOrder}) {
+                    die "Invalid preDisplayOrder\n"
+                        unless ref($obj->{preDisplayOrder}) eq "ARRAY"
+                            && !grep { !defined($_) || ref($_) } @{$obj->{preDisplayOrder}};
+                } elsif (defined($obj->{preDisplayOrder})) {
+                    die "Contradictory preDisplayOrder\n";
+                }
             }
 
-            # B-04: Validate ALL dependent active-ledger baselines, flags, rollback state, and
-            # required expectedExtensionPath BEFORE performing any preference or pluginkit writes!
+            # B-04 & F-04: Validate ALL dependent active-ledger baselines, election rollback path,
+            # and written values BEFORE performing any preference/pluginkit writes!
+            my $rb_st = $obj->{pluginElectionRollbackState};
+            my %term = map { $_ => 1 } qw(not-needed retired rolled-back already-settled preserved-external);
+            my $is_valid_pre_intent_v2 = ($schema >= 2 && defined($rb_st) && $rb_st eq "unknown" && !$obj->{wrotePluginElection} && defined($obj->{priorPluginElection}) && $obj->{priorPluginElection} eq "unknown");
+            my $elec_needed = !$is_valid_pre_intent_v2 && ((defined($rb_st) && $rb_st eq "pending") || ($obj->{wrotePluginElection} && !(defined($rb_st) && $term{$rb_st})));
+            my $prior = $obj->{priorPluginElection};
+            my $exp_path = $obj->{expectedExtensionPath};
+            if ($elec_needed) {
+                die "Invalid priorPluginElection\n" unless defined($prior) && ($prior eq "disabled" || $prior eq "default" || $prior eq "absent");
+                if ($schema >= 2) {
+                    die "Missing valid absolute expectedExtensionPath\n" unless defined($exp_path) && !ref($exp_path) && $exp_path =~ m{^/};
+                }
+            }
+
             my $need_user_flag = ($obj->{userHasOrderedIntent} || $obj->{wroteUserHasOrdered}) ? 1 : 0;
             my $has_pre_flag = 0;
             my $pre_flag = undef;
@@ -4957,6 +5083,15 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                 $pre_flag = $obj->{preUserHasOrdered};
                 die "Invalid preUserHasOrdered\n" if $has_pre_flag && !JSON::PP::is_bool($pre_flag);
                 die "Contradictory preUserHasOrdered\n" if !$has_pre_flag && defined($pre_flag);
+                if ($schema >= 2) {
+                    die "Invalid or contradictory writtenUserHasOrdered in schema-2 ledger\n"
+                        unless exists($obj->{writtenUserHasOrdered})
+                            && JSON::PP::is_bool($obj->{writtenUserHasOrdered})
+                            && $obj->{writtenUserHasOrdered};
+                }
+            } elsif ($schema >= 2 && defined($obj->{writtenUserHasOrdered})) {
+                die "Invalid writtenUserHasOrdered in schema-2 ledger\n"
+                    unless JSON::PP::is_bool($obj->{writtenUserHasOrdered});
             }
 
             my $need_disp_order = ($obj->{displayOrderIntent} || $obj->{wroteDisplayOrder}) ? 1 : 0;
@@ -4973,23 +5108,19 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                     die "Contradictory preDisplayOrder\n" if defined($pre_ord);
                 }
                 $written_ord = $obj->{writtenDisplayOrder};
-                if (defined($written_ord)) {
-                    die "Invalid writtenDisplayOrder\n" unless ref($written_ord) eq "ARRAY" && !grep { !defined($_) || ref($_) } @$written_ord;
-                } else {
-                    my @base = $has_pre_ord ? @$pre_ord : ();
-                    $written_ord = [$ext_id, grep { $_ ne $ext_id } @base];
-                }
-            }
-
-            my $rb_st = $obj->{pluginElectionRollbackState};
-            my %term = map { $_ => 1 } qw(not-needed retired rolled-back already-settled preserved-external);
-            my $elec_needed = (defined($rb_st) && $rb_st eq "pending") || ($obj->{wrotePluginElection} && !(defined($rb_st) && $term{$rb_st}));
-            my $prior = $obj->{priorPluginElection};
-            my $exp_path = $obj->{expectedExtensionPath};
-            if ($elec_needed) {
-                die "Invalid priorPluginElection\n" unless defined($prior) && ($prior eq "disabled" || $prior eq "default" || $prior eq "absent");
                 if ($schema >= 2) {
-                    die "Missing valid absolute expectedExtensionPath\n" unless defined($exp_path) && !ref($exp_path) && $exp_path =~ m{^/};
+                    die "Missing or invalid writtenDisplayOrder in schema-2 ledger\n"
+                        unless defined($written_ord)
+                            && ref($written_ord) eq "ARRAY"
+                            && scalar(@$written_ord) > 0
+                            && !grep { !defined($_) || ref($_) } @$written_ord;
+                } else {
+                    if (defined($written_ord)) {
+                        die "Invalid writtenDisplayOrder\n" unless ref($written_ord) eq "ARRAY" && !grep { !defined($_) || ref($_) } @$written_ord;
+                    } else {
+                        my @base = $has_pre_ord ? @$pre_ord : ();
+                        $written_ord = [$ext_id, grep { $_ ne $ext_id } @base];
+                    }
                 }
             }
 
@@ -5032,6 +5163,13 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                         die "Readback mismatch deleting userHasOrdered\n" if exists($rb->{userHasOrdered});
                     }
                 }
+                # F-05: Atomically clear reconciled userHasOrdered ownership & intent under the
+                # lock so a retry after a later pluginkit failure never undoes a newer user choice!
+                $obj->{wroteUserHasOrdered} = JSON::PP::false;
+                $obj->{userHasOrderedIntent} = JSON::PP::false;
+                $obj->{userHasOrderedObservedComplete} = JSON::PP::false if exists($obj->{userHasOrderedObservedComplete});
+                delete $obj->{writtenUserHasOrdered};
+                checkpoint_same_tx();
             }
 
             if ($need_disp_order) {
@@ -5050,6 +5188,12 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                         die "Readback mismatch deleting displayOrder\n" if exists($rb->{displayOrder});
                     }
                 }
+                # F-05: Atomically clear reconciled displayOrder ownership & intent under the lock!
+                $obj->{wroteDisplayOrder} = JSON::PP::false;
+                $obj->{displayOrderIntent} = JSON::PP::false;
+                $obj->{displayOrderObservedComplete} = JSON::PP::false if exists($obj->{displayOrderObservedComplete});
+                delete $obj->{writtenDisplayOrder};
+                checkpoint_same_tx();
             }
 
             if ($elec_needed) {
@@ -5057,26 +5201,42 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                     my ($prc, $pout, $perr) = run_sup($pluginkit_bin, "-m", "-v", "-i", $ext_id);
                     die "pluginkit query failed (rc=$prc)\n" unless $prc == 0;
                     my @m;
+                    my @all;
                     for my $ln (split(/\r?\n/, $pout)) {
                         next unless $ln =~ /^\s*([+\-!?])?\s*\Q$ext_id\E(?=$|\(|\s)/;
                         my $mk = $1 // "";
+                        my $st_val = ($mk eq "+" ? "enabled" : ($mk eq "-" ? "disabled" : "default"));
                         (my $trimmed = $ln) =~ s/\s+$//;
                         my ($pp) = ($trimmed =~ /(?:^|\s)(\/.*)$/);
                         $pp = defined($pp) ? $pp : "";
                         $pp =~ s/^\s+|\s+$//g;
+                        push @all, $st_val;
                         if (defined($exp_path) && length($exp_path) > 0) {
                             die "Unparseable pluginkit row missing absolute path for $ext_id\n" unless length($pp) > 0;
                             my $ne = eval { realpath($exp_path) } // $exp_path;
                             my $nc = eval { realpath($pp) } // $pp;
                             next unless $pp eq $exp_path || $nc eq $ne;
                         }
-                        push @m, ($mk eq "+" ? "enabled" : ($mk eq "-" ? "disabled" : "default"));
+                        push @m, $st_val;
                     }
-                    return @m;
+                    return (\@m, \@all);
                 };
-                my @matches = $query_matches->();
+                my ($m_ref, $all_ref) = $query_matches->();
+                my @matches = @$m_ref;
+                my @all_rows = @$all_ref;
                 if (@matches == 0) {
-                    die "Expected extension copy not found in pluginkit\n" unless $prior eq "absent";
+                    # F-06: Retain total identifier match count before path filtering so a relocated
+                    # disabled copy (-) is NEVER misclassified as absent and retired automatically!
+                    if (@all_rows == 0) {
+                        die "Expected extension copy not found in pluginkit\n" unless $prior eq "absent";
+                    } elsif (@all_rows == 1) {
+                        if ($all_rows[0] eq "disabled" && $prior ne "disabled") {
+                            die "Extension is explicitly disabled in System Settings; open FluxMarkdown and choose Keep Disabled Setting first.\n";
+                        }
+                        die "Expected extension copy not found at recorded path (relocated copy present); open FluxMarkdown to reconcile first.\n";
+                    } else {
+                        die "Ambiguous pluginkit election entries\n";
+                    }
                 } elsif (@matches > 1) {
                     die "Ambiguous pluginkit election entries\n";
                 } else {
@@ -5085,8 +5245,8 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                         if ($cur eq "enabled") {
                             my ($irc, $io, $ie) = run_sup($pluginkit_bin, "-e", "ignore", "-i", $ext_id);
                             die "Failed restoring disabled election: $ie\n" unless $irc == 0;
-                            my @rbm = $query_matches->();
-                            die "Readback mismatch restoring disabled election\n" unless @rbm == 1 && $rbm[0] eq "disabled";
+                            my ($rb_ref, undef) = $query_matches->();
+                            die "Readback mismatch restoring disabled election\n" unless @$rb_ref == 1 && $rb_ref->[0] eq "disabled";
                         } elsif ($cur ne "disabled") {
                             die "Unexpected election state $cur for prior disabled copy\n";
                         }
@@ -5095,8 +5255,8 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                         if ($cur eq "enabled") {
                             my ($irc, $io, $ie) = run_sup($pluginkit_bin, "-e", "default", "-i", $ext_id);
                             die "Failed restoring default election: $ie\n" unless $irc == 0;
-                            my @rbm = $query_matches->();
-                            die "Readback mismatch restoring default election\n" unless @rbm == 1 && $rbm[0] eq "default";
+                            my ($rb_ref, undef) = $query_matches->();
+                            die "Readback mismatch restoring default election\n" unless @$rb_ref == 1 && $rb_ref->[0] eq "default";
                         }
                     }
                 }

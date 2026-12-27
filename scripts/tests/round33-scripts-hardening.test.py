@@ -38,10 +38,15 @@ GIT_ENV_STRIP = (
 )
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+_QL_ISO_DIR_R33 = create_suite_ql_isolation_dir('flux-r33-ql-')
 def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     merged_env = os.environ.copy()
     for key in GIT_ENV_STRIP:
         merged_env.pop(key, None)
+    merged_env = apply_ql_test_isolation(merged_env, _QL_ISO_DIR_R33)
     if extra:
         merged_env.update(extra)
     return merged_env
@@ -310,6 +315,9 @@ class Round33ScriptsHardeningTests(unittest.TestCase):
                 "FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS": "0.25",
                 "FLUX_QL_USER_LOCK_FILE": str(isolated_lock),
                 "FLUX_QL_USER_COMMIT_STATE_FILE": str(isolated_commit),
+                "FLUX_QL_USER_UNRESOLVED_FILE": str(isolated_lock.parent / "ql-user-unresolved.marker"),
+                "FLUX_QL_NATIVE_GUI_LEDGER_FILE": str(isolated_lock.parent / "ql-native-gui-ledger.json"),
+                "FLUX_QL_NATIVE_REPAIR_LOCK_FILE": str(isolated_lock.parent / "ql-native-repair.lock"),
             })
 
             res = subprocess.run(

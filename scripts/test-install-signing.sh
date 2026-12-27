@@ -215,6 +215,7 @@ sys.exit(0)
         FLUX_INSTALL_CMD_TIMEOUT_SECONDS="15",
         FLUX_QL_USER_LOCK_FILE=str(base / "ql-user.flock"),
         FLUX_QL_USER_COMMIT_STATE_FILE=str(base / "ql-user-commit-state.json"),
+        FLUX_QL_USER_UNRESOLVED_FILE=str(base / "ql-user-unresolved.marker"),
         FLUX_QL_NATIVE_REPAIR_LOCK_FILE=str(base / "ql-native-repair.lock"),
         FLUX_QL_NATIVE_GUI_LEDGER_FILE=str(base / "ql-native-gui-ledger.json"),
         FLUX_DEFAULTS_BIN=str(defaults_shim),

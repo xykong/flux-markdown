@@ -259,6 +259,47 @@ if [ -n "${FLUX_EXPECTED_DMG_SHA256:-}" ] && [ "$SNAPSHOT_DMG_SHA256" != "$FLUX_
     echo "❌ Error: Private DMG snapshot SHA-256 ($SNAPSHOT_DMG_SHA256) disagrees with expected frozen SHA-256 ($FLUX_EXPECTED_DMG_SHA256); refusing appcast generation." >&2
     exit 1
 fi
+# F-09: If a release manifest exists for $FULL_VERSION, verify that the private DMG snapshot matches
+# its recorded SHA-256 digest before signing or modifying appcast.xml!
+python3 - "$PROJECT_ROOT" "$FULL_VERSION" "$SNAPSHOT_DMG_SHA256" <<'PY_VERIFY_MANIFEST_DMG'
+import json, re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+version = sys.argv[2]
+actual_sha = sys.argv[3]
+versioned = root / "build" / "artifacts" / f"release-manifest-v{version}.json"
+latest = root / "build" / "artifacts" / "release-manifest.json"
+candidate = None
+if versioned.exists() or versioned.is_symlink():
+    if versioned.is_symlink() or not versioned.is_file():
+        sys.exit(f"❌ Error: Release manifest {versioned} is not a regular file; refusing appcast generation.")
+    candidate = versioned
+elif latest.is_file() and not latest.is_symlink():
+    try:
+        probe = json.loads(latest.read_text(encoding="utf-8"))
+        if isinstance(probe, dict) and probe.get("version") == version:
+            candidate = latest
+    except Exception:
+        candidate = None
+if candidate is not None:
+    try:
+        manifest = json.loads(candidate.read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.exit(f"❌ Error: Unreadable release manifest {candidate}: {exc}")
+    if not isinstance(manifest, dict) or manifest.get("version") != version:
+        sys.exit(f"❌ Error: Release manifest {candidate} version disagrees with v{version}; refusing appcast generation.")
+    dmg_path = manifest.get("dmg_path")
+    sha_map = manifest.get("sha256")
+    expected_sha = sha_map.get(dmg_path) if isinstance(dmg_path, str) and isinstance(sha_map, dict) else None
+    if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        sys.exit(f"❌ Error: Release manifest {candidate} is missing a valid DMG SHA-256 digest; refusing appcast generation.")
+    if actual_sha != expected_sha:
+        sys.exit(
+            f"❌ Error: Private DMG snapshot SHA-256 ({actual_sha}) disagrees with verified release manifest "
+            f"{candidate} digest ({expected_sha}) for v{version}; refusing appcast generation."
+        )
+PY_VERIFY_MANIFEST_DMG
 # Portable byte count across macOS (BSD) and Linux (GNU) on the immutable private snapshot.
 ACTUAL_SIZE=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$DMG_SNAPSHOT")
 
@@ -289,12 +330,14 @@ if ! [[ "$FILE_SIZE" =~ ^[0-9]+$ ]] || [ "$FILE_SIZE" != "$ACTUAL_SIZE" ]; then
 fi
 
 read_plist_sparkle_config() {
-    python3 - "$1" "$EXPECTED_FEED_URL" <<'PY'
+    python3 - "$1" "$EXPECTED_FEED_URL" "${2:-}" "${3:-}" <<'PY'
 import base64, plistlib, sys
 from pathlib import Path
 
 plist_path = Path(sys.argv[1])
 expected_feed = sys.argv[2]
+expected_version = sys.argv[3] if len(sys.argv) > 3 else ""
+expected_build = sys.argv[4] if len(sys.argv) > 4 else ""
 if not plist_path.is_file():
     sys.exit(f"Missing Info.plist: {plist_path}")
 info = plistlib.loads(plist_path.read_bytes())
@@ -310,6 +353,20 @@ if len(decoded) != 32:
     sys.exit(f"SUPublicEDKey in {plist_path} must decode to 32 bytes, got {len(decoded)}")
 if not isinstance(feed_url, str) or feed_url != expected_feed:
     sys.exit(f"SUFeedURL mismatch in {plist_path}: expected {expected_feed!r}, got {feed_url!r}")
+if expected_version:
+    short_ver = info.get("CFBundleShortVersionString")
+    if not isinstance(short_ver, str) or short_ver.strip() != expected_version:
+        sys.exit(
+            f"Packaged CFBundleShortVersionString mismatch in {plist_path}: "
+            f"expected {expected_version!r}, got {short_ver!r}"
+        )
+if expected_build:
+    bundle_ver = info.get("CFBundleVersion")
+    if not isinstance(bundle_ver, str) or bundle_ver.strip() != expected_build:
+        sys.exit(
+            f"Packaged CFBundleVersion mismatch in {plist_path}: "
+            f"expected {expected_build!r}, got {bundle_ver!r}"
+        )
 print(pub_key)
 PY
 }
@@ -338,7 +395,7 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
     fi
 
     if [ -n "$PACKAGED_INFO_PLIST_OVERRIDE" ]; then
-        VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_INFO_PLIST_OVERRIDE")
+        VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_INFO_PLIST_OVERRIDE" "$FULL_VERSION" "$BUILD_NUMBER")
     elif [ "$REQUIRE_PACKAGED_KEY" = "1" ]; then
         DMG_MOUNT=$(mktemp -d)
         ATTACH_RC=0
@@ -353,7 +410,7 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
             exit "$ATTACH_RC"
         fi
         PACKAGED_PLIST="$DMG_MOUNT/FluxMarkdown.app/Contents/Info.plist"
-        VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_PLIST")
+        VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_PLIST" "$FULL_VERSION" "$BUILD_NUMBER")
         DETACH_RC=0
         detach_dmg_mount_verified "${DMG_MOUNT:-}" "${DMG_SNAPSHOT:-}" "${DMG_DEV:-}" || DETACH_RC=$?
         if [ "$DETACH_RC" -ne 0 ]; then

@@ -1567,7 +1567,7 @@ cleanup_verified_dev_stage_dir() {
         return 0
     fi
     python3 - "$sdir" "$sdir_id" "$TARGET_APP" "$owner_uid" "$staged_id" "$bak_id" "$allow_prev_backup" <<'PY_DEV_STAGE_CLEAN'
-import os, shutil, stat, sys
+import fcntl, os, shutil, stat, sys
 stage_dir, stage_dir_id, target_app, owner_uid_str, staged_id, bak_id, allow_prev = sys.argv[1:8]
 allow_previous_backup = (allow_prev == "1")
 if not stage_dir or not os.path.lexists(stage_dir):
@@ -1617,6 +1617,14 @@ known_files = {
     "pluginkit-use.out",
     "rereg-ls.out",
     "rereg-pk.out",
+    "default-md-state.out",
+    "default-md-state.err",
+    "editor-state-before.json",
+    "editor-reconcile.out",
+    "editor-reconcile.err",
+}
+lock_files = {
+    "editor-state-before.json.lock",
 }
 if allow_previous_backup and bak_id:
     known_files.add("previous.app")
@@ -1644,6 +1652,32 @@ for name in entries:
         if os.path.islink(full) or not staged_id or dev_ino(full) != staged_id:
             sys.stderr.write(f"⚠️  Unverified rollback slot {full} inside {stage_dir}; retaining {stage_dir} untouched.\n")
             raise SystemExit(2)
+    elif name in lock_files:
+        try:
+            est = os.lstat(full)
+            is_reg = stat.S_ISREG(est.st_mode)
+        except OSError:
+            is_reg = False
+        if not is_reg:
+            sys.stderr.write(f"⚠️  Unexpected non-regular-file lock entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n")
+            raise SystemExit(2)
+        if est.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != est.st_uid):
+            sys.stderr.write(f"⚠️  Lock entry {name!r} in {stage_dir} has unexpected owner uid={est.st_uid}; retaining {stage_dir} untouched.\n")
+            raise SystemExit(2)
+        try:
+            lfd = os.open(full, os.O_RDWR)
+        except OSError as exc:
+            sys.stderr.write(f"⚠️  Could not open lock entry {name!r} in {stage_dir} ({exc}); retaining cleanup record.\n")
+            raise SystemExit(3)
+        try:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                sys.stderr.write(f"⚠️  Lock entry {name!r} in {stage_dir} is held by another process; retaining cleanup record.\n")
+                raise SystemExit(3)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
     elif name in known_files:
         # B28-04: Require a regular file (never a directory, symlink, or special object) for
         # every non-bundle scratch entry before recursive stage cleanup!
@@ -2604,7 +2638,33 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
                     f"⚠️  Unverified rollback slot {full} inside {stage_dir}; retaining {stage_dir} untouched.\n"
                 )
                 return 2
-        elif name in known_files:
+        elif name in lock_files:
+        try:
+            est = os.lstat(full)
+            is_reg = stat.S_ISREG(est.st_mode)
+        except OSError:
+            is_reg = False
+        if not is_reg:
+            sys.stderr.write(f"⚠️  Unexpected non-regular-file lock entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n")
+            raise SystemExit(2)
+        if est.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != est.st_uid):
+            sys.stderr.write(f"⚠️  Lock entry {name!r} in {stage_dir} has unexpected owner uid={est.st_uid}; retaining {stage_dir} untouched.\n")
+            raise SystemExit(2)
+        try:
+            lfd = os.open(full, os.O_RDWR)
+        except OSError as exc:
+            sys.stderr.write(f"⚠️  Could not open lock entry {name!r} in {stage_dir} ({exc}); retaining cleanup record.\n")
+            raise SystemExit(3)
+        try:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                sys.stderr.write(f"⚠️  Lock entry {name!r} in {stage_dir} is held by another process; retaining cleanup record.\n")
+                raise SystemExit(3)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+    elif name in known_files:
             # B28-04: Require a regular file (never a directory, symlink, or special object) for
             # every non-bundle scratch entry before recursive stage cleanup!
             try:
@@ -4316,6 +4376,28 @@ PY_RESTORE_EXCL
                 keep_stage=true
                 echo "⚠️  Skipping Quick Look preference and election rollback due to unresolved child process ownership; preserving staging directory $STAGE_DIR" >&2
             else
+                # F-07: Restore any FluxMarkdown default-editor takeover captured before lsregister
+                # when a dev install fails and rolls back!
+                if [ "${SET_DEFAULT_EDITOR:-false}" != true ] && [ "${DEV_EDITOR_BASELINE_MODE:-unverified}" != "unverified" ] && [ -n "${DEV_EDITOR_BASELINE_FILE:-}" ] && [ -f "${DEV_EDITOR_BASELINE_FILE:-}" ]; then
+                    local rb_ed_helper="${FLUX_EDITOR_RECONCILE_BIN:-}"
+                    if [ -z "$rb_ed_helper" ] || [ ! -x "$rb_ed_helper" ]; then
+                        for _cand in "${DEV_EDITOR_HELPER_BIN:-}" "$TARGET_APP/Contents/MacOS/FluxMarkdown" "${rollback_slot:-}/Contents/MacOS/FluxMarkdown" "$STAGE_DIR/FluxMarkdown.app/Contents/MacOS/FluxMarkdown"; do
+                            if [ -n "$_cand" ] && [ -x "$_cand" ]; then
+                                rb_ed_helper="$_cand"
+                                break
+                            fi
+                        done
+                    fi
+                    local rb_ed_rc=0
+                    reconcile_dev_editor_baseline_roles "$DEV_EDITOR_BASELINE_FILE" "$DEV_EDITOR_BASELINE_MODE" "$STAGE_DIR" "$rb_ed_helper" || rb_ed_rc=$?
+                    if [ "$rb_ed_rc" -eq 125 ]; then
+                        UNRESOLVED_CHILD_OWNERSHIP=true
+                        keep_stage=true
+                    elif [ "$rb_ed_rc" -ne 0 ] && [ "$rb_ed_rc" -ne 10 ]; then
+                        keep_stage=true
+                        echo "⚠️  Could not verify default Markdown editor restoration during rollback (rc=$rb_ed_rc)." >&2
+                    fi
+                fi
                 # B22-04: Require ONLY QL_PREFS_WRITE_MARKER to exist; do NOT skip rollback when QL_PREFS_SNAPSHOT is missing!
                 if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ]; then
                     restore_ql_keys "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" || ql_keys_rc=$?
@@ -4691,6 +4773,26 @@ def current_tx_id_matches() -> bool:
     except Exception:
         return False
 
+def checkpoint_if_same_tx() -> None:
+    if not current_tx_id_matches():
+        sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} changed concurrently before checkpoint; aborting.")
+    tmp_path = ledger_path.with_name(f"{ledger_path.name}.ckpt.{os.getpid()}")
+    encoded = (json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, ledger_path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        sys.exit(f"❌ Failed to checkpoint native Quick Look repair ledger {ledger_path}: {exc}")
+
 def unlink_if_same_tx() -> None:
     if not current_tx_id_matches():
         sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} changed concurrently before retirement; aborting.")
@@ -4762,11 +4864,50 @@ for bool_field in (
 
 rollback_state = obj.get("pluginElectionRollbackState")
 if schema_ver >= 2:
-    if rollback_state not in ("not-needed", "pending", "retired", "rolled-back", "already-settled", "preserved-external"):
+    if rollback_state not in ("unknown", "not-needed", "pending", "retired", "rolled-back", "already-settled", "preserved-external"):
         sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported pluginElectionRollbackState {rollback_state!r}.")
+    if "priorPluginElection" in obj and obj.get("priorPluginElection") is not None:
+        if obj.get("priorPluginElection") not in ("unknown", "enabled", "disabled", "default", "absent", "unmatched", "ambiguous"):
+            sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported priorPluginElection {obj.get('priorPluginElection')!r}.")
+    # F-03: Accept valid pre-intent schema-2 baseline (unknown/unknown/wrote=false) as zero election work!
+    if rollback_state == "unknown":
+        if not (obj.get("wrotePluginElection") is False and obj.get("priorPluginElection") == "unknown"):
+            sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported pluginElectionRollbackState {rollback_state!r}.")
+    # F-04: Match native validateCompleteActiveV2Ledger dependent baseline checks on v2!
+    if obj.get("hasPreUserHasOrdered") is True:
+        if type(obj.get("preUserHasOrdered")) is not bool:
+            sys.exit(f"❌ Native ledger {ledger_path} has invalid preUserHasOrdered; refusing partial reconciliation.")
+    elif obj.get("preUserHasOrdered") is not None:
+        sys.exit(f"❌ Native ledger {ledger_path} has contradictory preUserHasOrdered; refusing partial reconciliation.")
+    if obj.get("hasPreDisplayOrder") is True:
+        pre_o_v2 = obj.get("preDisplayOrder")
+        if not isinstance(pre_o_v2, list) or not all(isinstance(x, str) for x in pre_o_v2):
+            sys.exit(f"❌ Native ledger {ledger_path} has invalid preDisplayOrder; refusing partial reconciliation.")
+    elif obj.get("preDisplayOrder") is not None:
+        sys.exit(f"❌ Native ledger {ledger_path} has contradictory preDisplayOrder; refusing partial reconciliation.")
 
-# B-04: Validate ALL dependent active-ledger fields, baselines, rollback state, and required
-# absolute expectedExtensionPath UPFRONT before performing ANY preference or pluginkit mutation!
+# B-04 & F-04: Validate ALL dependent active-ledger fields, baselines, election rollback path,
+# and written values UPFRONT before ANY preference/pluginkit write!
+terminal_elec_states = {"not-needed", "retired", "rolled-back", "already-settled", "preserved-external"}
+is_valid_pre_intent_v2 = (
+    schema_ver >= 2
+    and rollback_state == "unknown"
+    and obj.get("wrotePluginElection") is False
+    and obj.get("priorPluginElection") == "unknown"
+)
+elec_needs_reconcile = (not is_valid_pre_intent_v2) and (
+    (rollback_state == "pending")
+    or (obj.get("wrotePluginElection") is True and rollback_state not in terminal_elec_states)
+)
+pre_elec = obj.get("priorPluginElection")
+exp_ext_path = obj.get("expectedExtensionPath")
+if elec_needs_reconcile:
+    if pre_elec not in ("disabled", "default", "absent"):
+        sys.exit(f"❌ Native ledger {ledger_path} has unsupported priorPluginElection {pre_elec!r}; refusing partial reconciliation.")
+    if schema_ver >= 2:
+        if not isinstance(exp_ext_path, str) or not exp_ext_path.startswith("/"):
+            sys.exit(f"❌ Native schema-2 ledger {ledger_path} lacks valid absolute expectedExtensionPath; refusing election rollback.")
+
 need_user_ordered = (obj.get("userHasOrderedIntent") is True or obj.get("wroteUserHasOrdered") is True)
 has_pre_flag = obj.get("hasPreUserHasOrdered")
 pre_flag = obj.get("preUserHasOrdered")
@@ -4777,6 +4918,12 @@ if need_user_ordered:
         sys.exit(f"❌ Native ledger {ledger_path} has invalid preUserHasOrdered; refusing partial reconciliation.")
     if not has_pre_flag and pre_flag is not None:
         sys.exit(f"❌ Native ledger {ledger_path} has contradictory preUserHasOrdered; refusing partial reconciliation.")
+    if schema_ver >= 2:
+        if obj.get("writtenUserHasOrdered") is not True:
+            sys.exit(f"❌ Native schema-2 ledger {ledger_path} has missing or contradictory writtenUserHasOrdered; refusing partial reconciliation.")
+elif schema_ver >= 2 and obj.get("writtenUserHasOrdered") is not None:
+    if type(obj.get("writtenUserHasOrdered")) is not bool:
+        sys.exit(f"❌ Native schema-2 ledger {ledger_path} has invalid writtenUserHasOrdered; refusing partial reconciliation.")
 
 need_display_order = (obj.get("displayOrderIntent") is True or obj.get("wroteDisplayOrder") is True)
 has_pre_order = obj.get("hasPreDisplayOrder")
@@ -4790,21 +4937,12 @@ if need_display_order:
             sys.exit(f"❌ Native ledger {ledger_path} has invalid preDisplayOrder; refusing partial reconciliation.")
     elif pre_order is not None:
         sys.exit(f"❌ Native ledger {ledger_path} has contradictory preDisplayOrder; refusing partial reconciliation.")
-    if written_order is not None and (not isinstance(written_order, list) or not all(isinstance(x, str) for x in written_order)):
-        sys.exit(f"❌ Native ledger {ledger_path} has invalid writtenDisplayOrder; refusing partial reconciliation.")
-
-terminal_elec_states = {"not-needed", "retired", "rolled-back", "already-settled", "preserved-external"}
-elec_needs_reconcile = (rollback_state == "pending") or (
-    obj.get("wrotePluginElection") is True and rollback_state not in terminal_elec_states
-)
-pre_elec = obj.get("priorPluginElection")
-exp_ext_path = obj.get("expectedExtensionPath")
-if elec_needs_reconcile:
-    if pre_elec not in ("disabled", "default", "absent"):
-        sys.exit(f"❌ Native ledger {ledger_path} has unsupported priorPluginElection {pre_elec!r}; refusing partial reconciliation.")
     if schema_ver >= 2:
-        if not isinstance(exp_ext_path, str) or not exp_ext_path.startswith("/"):
-            sys.exit(f"❌ Native schema-2 ledger {ledger_path} lacks valid absolute expectedExtensionPath; refusing election rollback.")
+        if not isinstance(written_order, list) or len(written_order) == 0 or not all(isinstance(x, str) for x in written_order):
+            sys.exit(f"❌ Native schema-2 ledger {ledger_path} requires nonempty string array writtenDisplayOrder; refusing partial reconciliation.")
+    else:
+        if written_order is not None and (not isinstance(written_order, list) or not all(isinstance(x, str) for x in written_order)):
+            sys.exit(f"❌ Native ledger {ledger_path} has invalid writtenDisplayOrder; refusing partial reconciliation.")
 
 def export_ql_prefs(label: str) -> dict:
     rc, out, err = run_bounded([defaults_bin, "export", domain, "-"])
@@ -4844,6 +4982,14 @@ if need_user_ordered:
         else:
             if "userHasOrdered" in rb:
                 sys.exit("❌ Failed readback verification deleting userHasOrdered from native ledger.")
+    # F-05: Atomically clear reconciled userHasOrdered ownership & intent under the lock so a
+    # retry after a later pluginkit failure never undoes a newer user preference choice!
+    obj["wroteUserHasOrdered"] = False
+    obj["userHasOrderedIntent"] = False
+    if "userHasOrderedObservedComplete" in obj:
+        obj["userHasOrderedObservedComplete"] = False
+    obj.pop("writtenUserHasOrdered", None)
+    checkpoint_if_same_tx()
 
 # 2. Reconcile displayOrder if owned by the interrupted GUI repair.
 if need_display_order:
@@ -4872,24 +5018,34 @@ if need_display_order:
         else:
             if "displayOrder" in rb:
                 sys.exit("❌ Failed readback verification deleting displayOrder from native ledger.")
+    # F-05: Atomically clear reconciled displayOrder ownership & intent under the lock!
+    obj["wroteDisplayOrder"] = False
+    obj["displayOrderIntent"] = False
+    if "displayOrderObservedComplete" in obj:
+        obj["displayOrderObservedComplete"] = False
+    obj.pop("writtenDisplayOrder", None)
+    checkpoint_if_same_tx()
 
 # 3. Reconcile pluginkit election if owned by the interrupted GUI repair using Swift's exact
 #    `wrotePluginElection`, `pluginElectionRollbackState`, `priorPluginElection`, and path-bound
-#    `expectedExtensionPath` contract + anchored multi-column parsing & readback verification (B07, B-03)!
+#    `expectedExtensionPath` contract + anchored multi-column parsing & readback verification (B07, B-03, F-06)!
 if elec_needs_reconcile:
     id_re = re.compile(r'^\s*([+\-!?])?\s*' + re.escape(ext_id) + r'(?=$|\(|\s)')
-    def query_copy_elections() -> list[str]:
+    def query_copy_elections() -> tuple[list[str], list[str]]:
         p_rc, p_out, _ = run_bounded([pluginkit_bin, "-m", "-v", "-i", ext_id])
         if p_rc != 0:
             sys.exit(f"❌ Could not query pluginkit election during native ledger reconciliation (rc={p_rc}).")
         matched: list[str] = []
+        all_rows: list[str] = []
         for raw_ln in p_out.decode("utf-8", "replace").splitlines():
             m_id = id_re.match(raw_ln)
             if not m_id:
                 continue
             marker = m_id.group(1) or ""
+            st_val = "enabled" if marker == "+" else ("disabled" if marker == "-" else "default")
             m_path = re.search(r'(?:^|\s)(/.*)$', raw_ln.rstrip())
             path_part = m_path.group(1).strip() if m_path else ""
+            all_rows.append(st_val)
             if isinstance(exp_ext_path, str) and exp_ext_path:
                 if not path_part:
                     sys.exit(f"❌ Native ledger {ledger_path}: unparseable pluginkit row missing absolute path for {ext_id!r}.")
@@ -4897,18 +5053,28 @@ if elec_needs_reconcile:
                 norm_cur = os.path.realpath(path_part)
                 if os.path.normpath(path_part) != os.path.normpath(exp_ext_path) and norm_cur != norm_exp:
                     continue
-            if marker == "+":
-                matched.append("enabled")
-            elif marker == "-":
-                matched.append("disabled")
-            else:
-                matched.append("default")
-        return matched
+            matched.append(st_val)
+        return matched, all_rows
 
-    matches = query_copy_elections()
+    matches, all_rows = query_copy_elections()
     if len(matches) == 0:
-        if pre_elec != "absent":
-            sys.exit(f"❌ Native ledger {ledger_path}: expected extension copy {exp_ext_path!r} not found in pluginkit output.")
+        # F-06: Retain total identifier match count before path filtering so a moved disabled
+        # copy (`-`) is NEVER misclassified as absent and retired automatically!
+        if len(all_rows) == 0:
+            if pre_elec != "absent":
+                sys.exit(f"❌ Native ledger {ledger_path}: expected extension copy {exp_ext_path!r} not found in pluginkit output.")
+        elif len(all_rows) == 1:
+            if all_rows[0] == "disabled" and pre_elec != "disabled":
+                sys.exit(
+                    f"❌ Native ledger {ledger_path}: extension is now explicitly disabled in System Settings; "
+                    "open FluxMarkdown and choose Keep Disabled Setting before installing."
+                )
+            sys.exit(
+                f"❌ Native ledger {ledger_path}: expected extension copy {exp_ext_path!r} not found at recorded path "
+                "(a relocated copy is registered); open FluxMarkdown to reconcile before installing."
+            )
+        else:
+            sys.exit(f"❌ Native ledger {ledger_path}: ambiguous pluginkit election entries for {ext_id!r}; refusing blind mutation.")
     elif len(matches) > 1 or len(set(matches)) > 1:
         sys.exit(f"❌ Native ledger {ledger_path}: ambiguous pluginkit election entries for {exp_ext_path!r}; refusing blind mutation.")
     else:
@@ -4918,7 +5084,7 @@ if elec_needs_reconcile:
                 i_rc, _, i_err = run_bounded([pluginkit_bin, "-e", "ignore", "-i", ext_id])
                 if i_rc != 0:
                     sys.exit(f"❌ Failed restoring disabled Quick Look election from native ledger: {i_err.decode('utf-8', 'replace').strip()}")
-                rb_matches = query_copy_elections()
+                rb_matches, _ = query_copy_elections()
                 if rb_matches != ["disabled"]:
                     sys.exit(f"❌ Failed readback verification restoring disabled Quick Look election (observed {rb_matches!r}).")
             elif cur_state != "disabled":
@@ -4933,7 +5099,7 @@ if elec_needs_reconcile:
                 i_rc, _, i_err = run_bounded([pluginkit_bin, "-e", "default", "-i", ext_id])
                 if i_rc != 0:
                     sys.exit(f"❌ Failed restoring default Quick Look election from native ledger: {i_err.decode('utf-8', 'replace').strip()}")
-                rb_matches = query_copy_elections()
+                rb_matches, _ = query_copy_elections()
                 if rb_matches != ["default"]:
                     sys.exit(f"❌ Failed readback verification restoring default Quick Look election (observed {rb_matches!r}).")
 
@@ -5287,6 +5453,178 @@ if [ "$PLACED_OBJECT_ID" != "$STAGED_OBJECT_ID" ]; then
     exit 1
 fi
 
+# F-07: Snapshot affected Markdown editor handlers BEFORE lsregister -f and reconcile/verify
+# preservation (restoring ONLY FluxMarkdown takeovers while leaving concurrent third-party
+# editor switches untouched) so scripts/install.sh never claims preservation unchecked!
+DEV_EDITOR_BASELINE_FILE=""
+DEV_EDITOR_BASELINE_MODE="unverified"
+DEV_EDITOR_HELPER_BIN=""
+DEV_EDITOR_PRESERVATION_STATE="unconfirmed"
+
+reconcile_dev_editor_baseline_roles() {
+    local baseline_file="$1"
+    local baseline_mode="$2"
+    local work_dir="$3"
+    local helper_bin="$4"
+    [ -n "$baseline_file" ] && [ -f "$baseline_file" ] || return 1
+    if [ "$baseline_mode" = "native" ]; then
+        local has_non_self=""
+        has_non_self=$(python3 - "$baseline_file" <<'PY_CHK_DEV_ED'
+import json, sys
+from pathlib import Path
+try:
+    obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    print("corrupt")
+    raise SystemExit(0)
+if not isinstance(obj, dict):
+    print("corrupt")
+    raise SystemExit(0)
+self_id = "com.xykong.markdown"
+found = False
+if "preEditors" in obj or "preEditorRoles" in obj:
+    pe = obj.get("preEditors")
+    if isinstance(pe, dict):
+        for v in pe.values():
+            if isinstance(v, str) and v and v.lower() != self_id:
+                found = True
+    pr = obj.get("preEditorRoles")
+    if isinstance(pr, dict):
+        for rm in pr.values():
+            if isinstance(rm, dict):
+                for v in rm.values():
+                    if isinstance(v, str) and v and v.lower() != self_id:
+                        found = True
+else:
+    for v in obj.values():
+        if isinstance(v, str) and v and v.lower() != self_id:
+            found = True
+print("needs-restore" if found else "no-prior")
+PY_CHK_DEV_ED
+        )
+        if [ "$has_non_self" = "no-prior" ]; then
+            return 10
+        elif [ "$has_non_self" != "needs-restore" ]; then
+            return 1
+        fi
+        [ -n "$helper_bin" ] && [ -x "$helper_bin" ] || return 1
+        local rec_out="$work_dir/editor-reconcile.out"
+        local rec_rc=0
+        run_bounded_cmd "$rec_out" "$helper_bin" --reconcile-editor-state "$baseline_file" || rec_rc=$?
+        rm -f "$rec_out" || true
+        return "$rec_rc"
+    elif [ "$baseline_mode" = "duti" ]; then
+        command -v duti >/dev/null 2>&1 || return 1
+        local duti_rc=0
+        python3 - "$baseline_file" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY_DUTI_RECON' || duti_rc=$?
+from __future__ import annotations
+import json, os, sys
+from pathlib import Path
+exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
+
+baseline_path, timeout_raw, unresolved_path = sys.argv[1:4]
+cmd_timeout = float(timeout_raw)
+self_id = "com.xykong.markdown"
+baseline = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+if not isinstance(baseline, dict):
+    raise SystemExit(1)
+non_self = {k: v for k, v in baseline.items() if isinstance(k, str) and isinstance(v, str) and v and v.lower() != self_id}
+if not non_self:
+    raise SystemExit(10)
+
+def query_ext(ext: str) -> str:
+    rc, out, _ = run_supervised_bytes(["duti", "-x", ext], cmd_timeout, unresolved_path)
+    if rc == 125:
+        raise SystemExit(125)
+    if rc != 0:
+        return ""
+    lines = [ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+all_ok = True
+for ext, prior in non_self.items():
+    cur = query_ext(ext)
+    if not cur:
+        all_ok = False
+        continue
+    if cur.lower() == self_id:
+        # Restore ONLY when FluxMarkdown took over the extension!
+        s_rc, _, _ = run_supervised_bytes(["duti", "-s", prior, f".{ext}", "all"], cmd_timeout, unresolved_path)
+        if s_rc == 125:
+            raise SystemExit(125)
+        if s_rc != 0:
+            all_ok = False
+            continue
+        after = query_ext(ext)
+        if not after or after.lower() == self_id:
+            all_ok = False
+    # If cur is another third-party editor (concurrent user switch) or matches prior, leave untouched!
+raise SystemExit(0 if all_ok else 1)
+PY_DUTI_RECON
+        return "$duti_rc"
+    fi
+    return 1
+}
+
+if [ "$SET_DEFAULT_EDITOR" != true ]; then
+    DEV_EDITOR_BASELINE_FILE="$STAGE_DIR/editor-state-before.json"
+    DEV_EDITOR_HELPER_BIN="${FLUX_EDITOR_RECONCILE_BIN:-$TARGET_APP/Contents/MacOS/FluxMarkdown}"
+    ED_CAP_OUT="$STAGE_DIR/default-md-state.out"
+    ED_CAP_RC=0
+    if [ -n "$DEV_EDITOR_HELPER_BIN" ] && [ -x "$DEV_EDITOR_HELPER_BIN" ]; then
+        run_bounded_cmd "$ED_CAP_OUT" "$DEV_EDITOR_HELPER_BIN" --default-md-state || ED_CAP_RC=$?
+        if [ "$ED_CAP_RC" -eq 125 ]; then
+            UNRESOLVED_CHILD_OWNERSHIP=true
+            exit 125
+        fi
+        if [ "$ED_CAP_RC" -eq 0 ] && python3 - "$ED_CAP_OUT" "$DEV_EDITOR_BASELINE_FILE" <<'PY_SAVE_ED'
+import json, os, sys
+from pathlib import Path
+raw = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
+obj = json.loads(raw)
+if not isinstance(obj, dict):
+    raise SystemExit(1)
+out_p = Path(sys.argv[2])
+tmp_p = out_p.with_name(out_p.name + f".tmp.{os.getpid()}")
+tmp_p.write_text(json.dumps(obj, sort_keys=True) + "\n", encoding="utf-8")
+os.replace(tmp_p, out_p)
+PY_SAVE_ED
+        then
+            DEV_EDITOR_BASELINE_MODE="native"
+        elif [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ]; then
+            echo "❌ Failed to capture default Markdown editor baseline from FLUX_EDITOR_RECONCILE_BIN ($DEV_EDITOR_HELPER_BIN, rc=$ED_CAP_RC)." >&2
+            rm -f "$ED_CAP_OUT" || true
+            exit 1
+        fi
+        rm -f "$ED_CAP_OUT" || true
+    fi
+    if [ "$DEV_EDITOR_BASELINE_MODE" = "unverified" ] && command -v duti >/dev/null 2>&1; then
+        if python3 - "$DEV_EDITOR_BASELINE_FILE" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY_DUTI_SNAP'
+from __future__ import annotations
+import json, os, sys
+from pathlib import Path
+exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
+out_p, timeout_raw, unresolved_path = sys.argv[1:4]
+cmd_timeout = float(timeout_raw)
+snap = {}
+for ext in ("md", "markdown", "mdown"):
+    rc, out, _ = run_supervised_bytes(["duti", "-x", ext], cmd_timeout, unresolved_path)
+    if rc == 125:
+        raise SystemExit(125)
+    if rc == 0:
+        lines = [ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()]
+        if lines:
+            snap[ext] = lines[-1]
+if not snap:
+    raise SystemExit(1)
+Path(out_p).write_text(json.dumps(snap, sort_keys=True) + "\n", encoding="utf-8")
+PY_DUTI_SNAP
+        then
+            DEV_EDITOR_BASELINE_MODE="duti"
+        fi
+    fi
+fi
+
 # 4. Register with LaunchServices (bounded, B11-05)
 # B22-08: Persist ql_registration_intent=true BEFORE running lsregister so a subsequent crash + missing target
 # ALWAYS triggers verified re-registration of the previous bundle!
@@ -5480,6 +5818,29 @@ if [ ! -f "$REG_ACK_FILE" ] || ! /usr/bin/grep -Fqx "flux_register_only_ack=$REG
 fi
 rm -f "$REG_ACK_FILE" || true
 
+# F-07: Before committing, restore ONLY FluxMarkdown takeovers and verify editor preservation
+# whenever --set-default-editor was omitted!
+if [ "$SET_DEFAULT_EDITOR" != true ]; then
+    if [ "$DEV_EDITOR_BASELINE_MODE" != "unverified" ] && [ -n "$DEV_EDITOR_BASELINE_FILE" ] && [ -f "$DEV_EDITOR_BASELINE_FILE" ]; then
+        DEV_ED_REC_RC=0
+        reconcile_dev_editor_baseline_roles "$DEV_EDITOR_BASELINE_FILE" "$DEV_EDITOR_BASELINE_MODE" "$STAGE_DIR" "$DEV_EDITOR_HELPER_BIN" || DEV_ED_REC_RC=$?
+        if [ "$DEV_ED_REC_RC" -eq 0 ]; then
+            DEV_EDITOR_PRESERVATION_STATE="preserved"
+        elif [ "$DEV_ED_REC_RC" -eq 10 ]; then
+            DEV_EDITOR_PRESERVATION_STATE="no-prior-editor"
+        elif [ "$DEV_ED_REC_RC" -eq 125 ]; then
+            UNRESOLVED_CHILD_OWNERSHIP=true
+            DEV_EDITOR_PRESERVATION_STATE="unconfirmed"
+            echo "❌ Default Markdown editor reconciliation left unresolved child ownership; rolling back." >&2
+            exit 125
+        else
+            DEV_EDITOR_PRESERVATION_STATE="unconfirmed"
+        fi
+    else
+        DEV_EDITOR_PRESERVATION_STATE="unconfirmed"
+    fi
+fi
+
 # Re-verify target object identity before committing and discarding backup (P2-01).
 FINAL_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
 if [ "$FINAL_OBJECT_ID" != "$STAGED_OBJECT_ID" ]; then
@@ -5560,7 +5921,17 @@ DEFAULT_HANDLER_VERIFIED=()
 DEFAULT_HANDLER_FAILED=()
 
 if [ "$SET_DEFAULT_EDITOR" != true ]; then
-    echo "ℹ️  Preserving existing default Markdown editor associations (pass --set-default-editor or FLUX_SET_DEFAULT_EDITOR=1 to change)."
+    case "$DEV_EDITOR_PRESERVATION_STATE" in
+        preserved)
+            echo "ℹ️  Preserving existing default Markdown editor associations (verified; pass --set-default-editor or FLUX_SET_DEFAULT_EDITOR=1 to change)."
+            ;;
+        no-prior-editor)
+            echo "ℹ️  Preserving existing default Markdown editor associations (no prior third-party handler recorded; pass --set-default-editor or FLUX_SET_DEFAULT_EDITOR=1 to change)."
+            ;;
+        *)
+            echo "⚠️  Default Markdown editor associations could not be verified or fully restored; check \"Open With\" in Finder (pass --set-default-editor or FLUX_SET_DEFAULT_EDITOR=1 to opt in)."
+            ;;
+    esac
 else
     DEFAULT_HANDLER_APPLIED=true
     echo "🔗 Setting as default handler for Markdown files (--set-default-editor requested)..."
@@ -5709,7 +6080,17 @@ fi
 echo "   ✓ QuickLook cache reset"
 echo "   ✓ Launched once to complete registration"
 if [ "$DEFAULT_HANDLER_APPLIED" != true ]; then
-    echo "   ✓ Existing default Markdown editor associations preserved"
+    case "$DEV_EDITOR_PRESERVATION_STATE" in
+        preserved)
+            echo "   ✓ Existing default Markdown editor associations preserved (verified)"
+            ;;
+        no-prior-editor)
+            echo "   ✓ No prior third-party default Markdown editor association recorded"
+            ;;
+        *)
+            echo "   ⚠ Default Markdown editor preservation could not be confirmed (check \"Open With\" in Finder)"
+            ;;
+    esac
 elif [ "$DEFAULT_HANDLER_OK" = true ]; then
     echo "   ✓ Set and verified as default handler for .md files"
 else

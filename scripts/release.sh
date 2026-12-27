@@ -3137,11 +3137,11 @@ python3 scripts/release-manifest.py write \
 rm -f "$PORTFILE_DIGEST_FILE" "$DMG_DIGEST_FILE" || true
 # Default to prepare-only so final artifacts are always verified before public release.
 if [ "${RELEASE_PREPARE_ONLY:-1}" != 0 ]; then
-    echo "Release artifacts prepared. Validate installation, then run scripts/publish-release.sh."
+    echo "Release artifacts prepared for v$NEW_FULL_VERSION. Validate installation, then run ./scripts/publish-release.sh --expected-version $NEW_FULL_VERSION."
     exit 0
 fi
 # Clean up temporary build checkout and release all release locks BEFORE handing off to
 # publish-release.sh so combined preparation + publication never self-deadlocks (B8-04).
 trap - EXIT
 cleanup
-exec ./scripts/publish-release.sh
+exec ./scripts/publish-release.sh --expected-version "$NEW_FULL_VERSION"

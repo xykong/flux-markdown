@@ -32,6 +32,11 @@ def _make_exec(path: Path, body: str) -> Path:
     return path
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation
+
+
 def _clean_git_env(tmp: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
     home = tmp / "git-home"
     xdg = tmp / "git-xdg"
@@ -45,8 +50,7 @@ def _clean_git_env(tmp: Path, extra: dict[str, str] | None = None) -> dict[str, 
     env["XDG_CONFIG_HOME"] = str(xdg)
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-    if extra:
-        env.update(extra)
+    env = apply_ql_test_isolation(env, tmp, overrides=extra)
     return env
 
 

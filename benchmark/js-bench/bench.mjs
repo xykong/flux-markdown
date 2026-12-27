@@ -19,7 +19,7 @@
 
 import { createServer } from 'http';
 import { randomBytes } from 'crypto';
-import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync } from 'fs';
+import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, linkSync } from 'fs';
 import { resolve, dirname, extname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
@@ -163,6 +163,9 @@ export const INSTRUMENT_SCRIPT = `
               _activeBench.errorPhase = phase;
             }
           }
+        } else if (/\\b(?:Mermaid|Vega|Graphviz|Math|Typst)\\s+render\\s+error\\b/i.test(msg)) {
+          _activeBench.hadError = true;
+          _activeBench.errorPhase = msg;
         }
       }
       if (_prevHandler && typeof _prevHandler.postMessage === 'function') {
@@ -248,7 +251,10 @@ export const INSTRUMENT_SCRIPT = `
     result.generation_advanced = typeof result.render_generation === 'number' && result.render_generation > prevGen;
     result.had_error_log = tracker.hadError === true;
     const hasQuerySelector = Boolean(outputDiv && typeof outputDiv.querySelector === 'function');
-    result.error_ui_visible = Boolean(hasQuerySelector && outputDiv.querySelector('.render-error, .error-message, [data-render-error="true"]'));
+    result.error_ui_visible = Boolean(
+      hasQuerySelector &&
+      outputDiv.querySelector('.render-error, .error-message, .mermaid-error, .vega-error, .graphviz-error, .katex-error, .math-error, .typst-error, [data-render-error="true"]')
+    );
     result.completed_signal = isTsv ? (tracker.tsvRenderedAt !== null) : (tracker.completeAt !== null);
     if (outputDiv && !result.error_ui_visible) {
       if (isTsv) {
@@ -293,9 +299,21 @@ export const INSTRUMENT_SCRIPT = `
 })();
 `;
 
-export const EXPECTED_MERMAID_COUNTS = {
-  '05-mermaid.md': 8,
-};
+const FIXTURE_EXPECTATIONS_PATH = resolve(__dirname, '../fixture-expectations.json');
+function loadExpectedMermaidCounts() {
+  try {
+    const parsed = JSON.parse(readFileSync(FIXTURE_EXPECTATIONS_PATH, 'utf8'));
+    if (parsed && typeof parsed.mermaidCounts === 'object' && parsed.mermaidCounts !== null) {
+      return Object.freeze({ ...parsed.mermaidCounts });
+    }
+  } catch {}
+  return Object.freeze({
+    '05-mermaid.md': 8,
+    '07-mixed.md': 2,
+  });
+}
+
+export const EXPECTED_MERMAID_COUNTS = loadExpectedMermaidCounts();
 
 export function validatePhaseTimings(result, fixtureName) {
   // B15 & B-15: Reject any render that logged ERROR, displayed error UI, failed to reach completed status
@@ -378,6 +396,7 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   const doClose = ioHooks.closeSync || closeSync;
   const doRename = ioHooks.renameSync || renameSync;
   const doUnlink = ioHooks.unlinkSync || unlinkSync;
+  const doLink = ioHooks.linkSync || linkSync;
 
   const writeCompleteTempFile = (tmpPath) => {
     const fd = doOpen(tmpPath, 'wx', 0o644);
@@ -388,7 +407,7 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
       try { doUnlink(tmpPath); } catch {}
       throw err;
     }
-    // Single close owner: close BEFORE any rename/link so a rename failure NEVER double-closes fd (B22)!
+    // Single close owner: close BEFORE any rename/link so a rename/link failure NEVER double-closes fd (B22)!
     try {
       doClose(fd);
     } catch (err) {
@@ -397,22 +416,6 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
     }
   };
 
-  const writeExclusive = ioHooks.writeExclusive || ((filePath) => {
-    const fd = doOpen(filePath, 'wx', 0o644);
-    try {
-      writeAllAndFsyncSync(fd, payloadBuf, ioHooks);
-    } catch (err) {
-      try { doClose(fd); } catch {}
-      try { doUnlink(filePath); } catch {}
-      throw err;
-    }
-    try {
-      doClose(fd);
-    } catch (err) {
-      try { doUnlink(filePath); } catch {}
-      throw err;
-    }
-  });
   const writeTempAndRename = ioHooks.writeTempAndRename || ((tmpPath, dstPath) => {
     writeCompleteTempFile(tmpPath);
     try {
@@ -423,17 +426,41 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
     }
   });
 
+  // F-12: Write, sync, and close a hidden sibling temp file first, then publish it under the
+  // final visible archive path with a no-clobber hard-link (`linkSync`) so readers NEVER observe
+  // a zero-byte or partial `.json` archive even if the writer pauses or crashes mid-write!
   let outPath = null;
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
-    const candidate = resolve(resultsDir, `${prefix}-${timestamp}-${suffix}.json`);
+  if (ioHooks.writeExclusive) {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
+      const candidate = resolve(resultsDir, `${prefix}-${timestamp}-${suffix}.json`);
+      try {
+        ioHooks.writeExclusive(candidate, payload);
+        outPath = candidate;
+        break;
+      } catch (err) {
+        if (err && err.code === 'EEXIST') continue;
+        throw err;
+      }
+    }
+  } else {
+    const tmpArchive = resolve(resultsDir, `.${prefix}-${timestamp}-${process.pid}-${randomBytes(4).toString('hex')}.tmp`);
+    writeCompleteTempFile(tmpArchive);
     try {
-      writeExclusive(candidate, payload);
-      outPath = candidate;
-      break;
-    } catch (err) {
-      if (err && err.code === 'EEXIST') continue;
-      throw err;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
+        const candidate = resolve(resultsDir, `${prefix}-${timestamp}-${suffix}.json`);
+        try {
+          doLink(tmpArchive, candidate);
+          outPath = candidate;
+          break;
+        } catch (err) {
+          if (err && err.code === 'EEXIST') continue;
+          throw err;
+        }
+      }
+    } finally {
+      try { doUnlink(tmpArchive); } catch {}
     }
   }
   if (!outPath) {

@@ -88,11 +88,11 @@ macOS 11 最低目标、嵌套签名和权限。远程下载脚本已有这些�
 
 ## C. 发布当前版本与历史 Homebrew 恢复
 
-**发布当前 checkout 的新版本**（使用 `--expected-version` 在 checkout 锁内校验 `.version`，防止误将已前进的新版本推广到外部渠道；同时用条件语句捕获发布脚本返回码，确保非零退出例如预期的 Homebrew 非交互退出 2 不会跳过状态与按版本检查点读取）：
+**发布 B 节已核实的版本**（沿用 B 节已核实的 `release_version` 或显式赋值，切勿在此重新读取可能已被其他会话推进的 `.version`；使用 `--expected-version` 在 checkout 锁内校验 `.version`，防止误将未核实的新版本推广到外部渠道；同时用条件语句捕获发布脚本返回码，确保非零退出例如预期的 Homebrew 非交互退出 2 不会跳过状态与按版本检查点读取）：
 
 ```bash
 set -euo pipefail
-release_version=$(tr -d '[:space:]' < .version)
+: "${release_version:?Set release_version from Section B verification before publishing}"
 publish_rc=0
 ./scripts/publish-release.sh --expected-version "$release_version" || publish_rc=$?
 echo "publish_rc=$publish_rc"

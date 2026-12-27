@@ -113,22 +113,29 @@ elif cmd == "delete":
 
         self.ql_user_lock_file = self.base / 'ql-user.flock'
         self.ql_user_commit_state_file = self.base / 'ql-user-commit-state.json'
-        self._prev_ql_user_lock = os.environ.get('FLUX_QL_USER_LOCK_FILE')
-        self._prev_ql_user_commit_state = os.environ.get('FLUX_QL_USER_COMMIT_STATE_FILE')
+        self.ql_user_unresolved_file = self.base / 'ql-user-unresolved.marker'
+        self.ql_native_gui_ledger_file = self.base / 'ql-native-gui-ledger.json'
+        self.ql_native_repair_lock_file = self.base / 'ql-native-repair.lock'
+        self._prev_ql_env = {
+            k: v for k, v in os.environ.items()
+            if k.startswith(('FLUX_QL_USER_', 'FLUX_QL_NATIVE_'))
+        }
 
-        def _restore_ql_env(prev_lock=self._prev_ql_user_lock, prev_state=self._prev_ql_user_commit_state):
-            if prev_lock is None:
-                os.environ.pop('FLUX_QL_USER_LOCK_FILE', None)
-            else:
-                os.environ['FLUX_QL_USER_LOCK_FILE'] = prev_lock
-            if prev_state is None:
-                os.environ.pop('FLUX_QL_USER_COMMIT_STATE_FILE', None)
-            else:
-                os.environ['FLUX_QL_USER_COMMIT_STATE_FILE'] = prev_state
+        def _restore_ql_env(prev_map=self._prev_ql_env):
+            for k in list(os.environ.keys()):
+                if k.startswith(('FLUX_QL_USER_', 'FLUX_QL_NATIVE_')):
+                    os.environ.pop(k, None)
+            os.environ.update(prev_map)
 
         self.addCleanup(_restore_ql_env)
+        for k in list(os.environ.keys()):
+            if k.startswith(('FLUX_QL_USER_', 'FLUX_QL_NATIVE_')):
+                os.environ.pop(k, None)
         os.environ['FLUX_QL_USER_LOCK_FILE'] = str(self.ql_user_lock_file)
         os.environ['FLUX_QL_USER_COMMIT_STATE_FILE'] = str(self.ql_user_commit_state_file)
+        os.environ['FLUX_QL_USER_UNRESOLVED_FILE'] = str(self.ql_user_unresolved_file)
+        os.environ['FLUX_QL_NATIVE_GUI_LEDGER_FILE'] = str(self.ql_native_gui_ledger_file)
+        os.environ['FLUX_QL_NATIVE_REPAIR_LOCK_FILE'] = str(self.ql_native_repair_lock_file)
 
         # Shared blocked-system-tool PATH so NO dev installer test can ever leak real
         # qlmanage, open, duti, or swift invocations onto the live host (B5-06).

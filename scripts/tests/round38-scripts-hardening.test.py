@@ -522,7 +522,9 @@ class Round38ScriptsHardeningTests(unittest.TestCase):
         self.assertIn("OK_B15_JS", res.stdout)
 
         swift_bench = (ROOT / "benchmark" / "swift-bench" / "RenderBenchmarkTests.swift").read_text(encoding="utf-8")
-        self.assertIn('let expectedMermaidCount = (fixtureName == "05-mermaid.md") ? 8 : 0', swift_bench)
+        self.assertIn('"05-mermaid.md": 8', swift_bench)
+        self.assertIn('"07-mixed.md": 2', swift_bench)
+        self.assertIn("Self.expectedMermaidCount(", swift_bench)
         self.assertIn("mermaid_count: mermaidCount", swift_bench)
 
     # ------------------------------------------------------------------

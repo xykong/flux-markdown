@@ -31,6 +31,10 @@ _ISOLATED_QL_LOCK_DIR = tempfile.mkdtemp(prefix='flux-r8-qllock-')
 atexit.register(shutil.rmtree, _ISOLATED_QL_LOCK_DIR, True)
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+_QL_ISO_DIR_R8 = create_suite_ql_isolation_dir('flux-r8-ql-')
 def clean_git_env(**extra: str) -> dict[str, str]:
     # B10-36 & B26-30: Strip inherited Git AND installer Quick Look coordination path overrides
     # so tests NEVER inherit an external FLUX_QL_USER_COMMIT_STATE_FILE or lock path!
@@ -50,6 +54,7 @@ def clean_git_env(**extra: str) -> dict[str, str]:
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     env['FLUX_QL_USER_LOCK_FILE'] = str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock')
     env['FLUX_QL_USER_COMMIT_STATE_FILE'] = str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user-commit.state')
+    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R8)
     env.update(extra)
     return env
 

@@ -1449,3 +1449,42 @@ test('B-17: label-merged-pr suppresses doubted or conditional subordinate clause
   assert.deepEqual(await runBody('This PR fixes #22. It does not fix #23.'), [22]);
   assert.deepEqual(await runBody('I do not think this fixes #17, but this fixes #24.'), [24]);
 });
+
+test('F-13: label-merged-pr protects filename and abbreviation dots without breaking real sentence boundaries', async () => {
+  const wf = parseWorkflowYaml('label-merged-pr.yml');
+  const step = wf.jobs['mark-pending-release-on-merge'].steps[0];
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', step.with.script);
+
+  const runBody = async (body) => {
+    const labeled = [];
+    const github = {
+      rest: {
+        issues: {
+          get: async ({ issue_number }) => ({ data: { number: issue_number, labels: [] } }),
+          addLabels: async ({ issue_number }) => { labeled.push(issue_number); },
+        },
+      },
+    };
+    const context = {
+      repo: { owner: 'xykong', repo: 'flux-markdown' },
+      payload: {
+        repository: { default_branch: 'master' },
+        pull_request: { number: 390, merged: true, base: { ref: 'master' }, body },
+      },
+    };
+    await runScript(github, context, { setFailed: (m) => { throw new Error(m); } });
+    return labeled;
+  };
+
+  assert.deepEqual(await runBody('Fixes #42 in README.md?'), []);
+  assert.deepEqual(await runBody('This does not, e.g., fix #42.'), []);
+  assert.deepEqual(await runBody('This does not, e.g. fix #42.'), []);
+  assert.deepEqual(await runBody('This does not, i.e., resolve #43.'), []);
+  assert.deepEqual(await runBody('Fixes #42 in the CLI?'), []);
+  assert.deepEqual(await runBody('Fixes #44 in .github/workflows/ci.yml?'), []);
+  assert.deepEqual(await runBody('This does not touch foo, etc., or fix #45.'), []);
+  assert.deepEqual(await runBody('This updates README.md. Fixes #42.'), [42]);
+  assert.deepEqual(await runBody('This does not touch README.md. Fixes #46.'), [46]);
+  assert.deepEqual(await runBody('Does not touch foo, bar, etc. Fixes #47.'), [47]);
+});

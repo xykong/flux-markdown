@@ -17,6 +17,10 @@ VALID_PUBKEY = base64.b64encode(bytes(range(32))).decode('ascii')
 CANONICAL_FEED = 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml'
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+_QL_ISO_DIR_R2 = create_suite_ql_isolation_dir('flux-r2-ql-')
 def clean_git_env(base=None, **overrides):
     """Strip ALL GIT_* override vars (GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE, etc.)
     so temp-repo tests never leak into or mutate an outer git repo (B7-34)."""
@@ -25,6 +29,7 @@ def clean_git_env(base=None, **overrides):
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_TERMINAL_PROMPT'] = '0'
+    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R2)
     env.update(overrides)
     return env
 

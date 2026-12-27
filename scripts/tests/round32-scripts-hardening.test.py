@@ -22,6 +22,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+_QL_ISO_DIR_R32 = create_suite_ql_isolation_dir('flux-r32-ql-')
 def clean_git_env(**extra: str) -> dict[str, str]:
     env = {
         k: v
@@ -33,6 +37,7 @@ def clean_git_env(**extra: str) -> dict[str, str]:
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['LC_ALL'] = 'C'
     env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R32)
     env.update(extra)
     return env
 

@@ -39,9 +39,14 @@ GIT_ENV_STRIP = (
 )
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+_QL_ISO_DIR_R34 = create_suite_ql_isolation_dir('flux-r34-ql-')
 def clean_git_env(extra=None):
     merged = {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP}
     merged["PYTHONDONTWRITEBYTECODE"] = "1"
+    merged = apply_ql_test_isolation(merged, _QL_ISO_DIR_R34)
     if extra:
         merged.update(extra)
     return merged

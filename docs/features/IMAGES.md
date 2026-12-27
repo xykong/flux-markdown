@@ -51,18 +51,17 @@ Details are preserved in `docs/history/images/IMAGE_DISPLAY_BEHAVIOR.md`.
 
 ---
 
-## 4. Base64 images: why special handling exists
+## 4. Base64 images: current pipeline vs. historical workarounds
 
-Two historical failure points:
+### Current implementation
 
-1. **markdown-it `validateLink` rejecting some `data:` URLs** (notably `data:image/svg+xml;base64,...` due to `+`)
-2. **WKWebView sandbox restrictions around `data:` scheme** depending on how content is loaded
+1. **Custom renderer URL scheme loading (`flux-renderer://`)**: All three document entry points — Host App (`Sources/Markdown/MarkdownWebView.swift`), Quick Look (`Sources/MarkdownPreview/PreviewViewController.swift`), and CLI PDF export (`Sources/Markdown/CLIExporter.swift`) — register `RendererBundleSchemeHandler` (`Sources/Shared/RendererBundleSchemeHandler.swift`) and load `RendererBundleSchemeHandler.rendererURL()` via `webView.load(URLRequest(url: ...))`.
+2. **markdown-it `validateLink` allowlist (`web-renderer/src/index.ts`)**: `markdown-it`'s default `validateLink` rejects some `data:` URLs (notably `data:image/svg+xml;base64,...` containing `+`). The renderer overrides `instance.validateLink` to allow `data:` and `local-md://` URLs (alongside safe local `file:` URLs and default schemes).
+3. **Direct `data:` passthrough (`web-renderer/src/image-source.ts`)**: `resolveImageSource` resolves local image paths against the Swift-injected `imageData` Base64 map or `local-md://` fallback, and returns ordinary `data:` URLs unchanged without rewriting them to `blob:` URLs.
 
-Mitigations that exist in code (see archived docs for details):
+### Historical workarounds (archived)
 
-- Override markdown-it link validation for `data:`
-- Prefer `loadHTMLString(..., baseURL: ...)` in Swift for more permissive behavior
-- Rewrite `data:` images to `blob:` URLs in JS where needed
+Earlier prototypes documented under `docs/history/images/` relied on `loadHTMLString(..., baseURL: ...)` in document views and JavaScript `data:` → `blob:` URL conversion to work around older `WKWebView` `file://` restrictions. Those mechanisms are **no longer used** by the document renderer (the only remaining `loadHTMLString` call in Swift is for offscreen diagram rasterization in `Sources/Shared/DiagramRasterizer.swift`).
 
 ---
 
