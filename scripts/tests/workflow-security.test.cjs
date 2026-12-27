@@ -1415,3 +1415,37 @@ test('B31-26: label-merged-pr skips parenthetical and comma-delimited qualifiers
   assert.deepEqual(await runBody('Does not (yet) fix #56, but does fix #57.'), [57]);
   assert.deepEqual(await runBody('This PR does not, by itself, fix #58, but resolves #59.'), [59]);
 });
+
+test('B-17: label-merged-pr suppresses doubted or conditional subordinate clauses with inflected verbs', async () => {
+  const wf = parseWorkflowYaml('label-merged-pr.yml');
+  const step = wf.jobs['mark-pending-release-on-merge'].steps[0];
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', step.with.script);
+
+  const runBody = async (body) => {
+    const labeled = [];
+    const github = {
+      rest: {
+        issues: {
+          get: async ({ issue_number }) => ({ data: { number: issue_number, labels: [] } }),
+          addLabels: async ({ issue_number }) => { labeled.push(issue_number); },
+        },
+      },
+    };
+    const context = {
+      repo: { owner: 'xykong', repo: 'flux-markdown' },
+      payload: {
+        repository: { default_branch: 'master' },
+        pull_request: { number: 311, merged: true, base: { ref: 'master' }, body },
+      },
+    };
+    await runScript(github, context, { info: () => {} });
+    return labeled;
+  };
+
+  assert.deepEqual(await runBody('I do not think this fixes #17.'), []);
+  assert.deepEqual(await runBody('This PR does not claim that it fixes #18.'), []);
+  assert.deepEqual(await runBody('If this fixes #31, we can ship.'), []);
+  assert.deepEqual(await runBody('This PR fixes #22. It does not fix #23.'), [22]);
+  assert.deepEqual(await runBody('I do not think this fixes #17, but this fixes #24.'), [24]);
+});

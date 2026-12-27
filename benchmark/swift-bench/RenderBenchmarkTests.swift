@@ -24,6 +24,7 @@ struct BenchmarkRenderMeasurement {
     let roundtripMs: Double
     let jsDurationMs: Double
     let htmlLength: Int
+    let mermaidCount: Int
 }
 
 private func stats(_ samples: [Double]) -> [String: Double] {
@@ -157,11 +158,14 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
             ?? bundle.url(forResource: "index", withExtension: "html")
     }
 
+    private var activeRenderExpectedMermaidCount: Int = 0
+
     /// Render markdown and return monotonic Swift-measured round-trip latency, JS-only duration,
-    /// and resulting HTML length (B31-31 & B31-32).
+    /// resulting HTML length, and verified Mermaid diagram count (B31-31, B31-32, B-15).
     func renderMarkdown(
         _ content: String,
         options: [String: Any] = [:],
+        expectedMermaidCount: Int = 0,
         timeoutSeconds: TimeInterval = 30.0
     ) async throws -> BenchmarkRenderMeasurement {
         guard renderContinuation == nil else {
@@ -213,6 +217,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                         const afterGen = (afterStatus && typeof afterStatus.generation === 'number') ? afterStatus.generation : 0;
                         const root = document.getElementById('markdown-preview');
                         const htmlLen = root?.innerHTML?.length ?? 0;
+                        const mermaidCount = root ? root.querySelectorAll('.mermaid svg').length : 0;
                         const hasErrorUi = Boolean(root && root.querySelector('.render-error, .error-message, [data-render-error="true"]'));
                         const hasExpectedContent = Boolean(root && !hasErrorUi && (
                             isTsv
@@ -225,6 +230,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                                 ok: true,
                                 duration_ms: t1 - t0,
                                 html_length: htmlLen,
+                                mermaid_count: mermaidCount,
                                 render_status: statusStr,
                                 generation_advanced: afterGen > prevGen,
                                 error_ui_visible: hasErrorUi,
@@ -257,6 +263,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
             renderContinuation = continuation
             activeRenderID = requestID
             activeRenderLoggedError = false
+            activeRenderExpectedMermaidCount = expectedMermaidCount
             activeRenderStartNanos = DispatchTime.now().uptimeNanoseconds
 
             let timeoutItem = DispatchWorkItem { [weak self] in
@@ -373,17 +380,20 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 let generationAdvanced = (json["generation_advanced"] as? Bool) ?? false
                 let errorUiVisible = (json["error_ui_visible"] as? Bool) ?? true
                 let hasExpectedContent = (json["has_expected_content"] as? Bool) ?? false
+                let mermaidCount = (json["mermaid_count"] as? Int) ?? 0
+                let mermaidCountMatches = (activeRenderExpectedMermaidCount <= 0) || (mermaidCount == activeRenderExpectedMermaidCount)
                 guard !activeRenderLoggedError,
                       renderStatus == "completed",
                       generationAdvanced,
                       !errorUiVisible,
-                      hasExpectedContent else {
+                      hasExpectedContent,
+                      mermaidCountMatches else {
                     finishActiveRender(
                         requestID: replyID,
                         result: .failure(NSError(
                             domain: "Benchmark",
                             code: 10,
-                            userInfo: [NSLocalizedDescriptionKey: "renderMarkdown fulfilled without valid completed fixture render: loggedError=\(activeRenderLoggedError) status=\(renderStatus) generationAdvanced=\(generationAdvanced) errorUiVisible=\(errorUiVisible) hasExpectedContent=\(hasExpectedContent)"]
+                            userInfo: [NSLocalizedDescriptionKey: "renderMarkdown fulfilled without valid completed fixture render: loggedError=\(activeRenderLoggedError) status=\(renderStatus) generationAdvanced=\(generationAdvanced) errorUiVisible=\(errorUiVisible) hasExpectedContent=\(hasExpectedContent) mermaidCount=\(mermaidCount) expectedMermaid=\(activeRenderExpectedMermaidCount)"]
                         ))
                     )
                     return
@@ -395,7 +405,8 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                     result: .success(BenchmarkRenderMeasurement(
                         roundtripMs: roundtripMs,
                         jsDurationMs: jsDurationMs,
-                        htmlLength: htmlLength
+                        htmlLength: htmlLength,
+                        mermaidCount: mermaidCount
                     ))
                 )
             }
@@ -523,8 +534,9 @@ final class RenderBenchmarkTests: XCTestCase {
         let renderOpts: [String: Any] = fixturePath.pathExtension.lowercased() == "tsv"
             ? ["format": "tsv", "context": "quicklook"]
             : ["context": "quicklook"]
+        let expectedMermaidCount = (fixtureName == "05-mermaid.md") ? 8 : 0
 
-        // ── COLD: new WKWebView per run (measure T5 freshly per sample, B31-31) ──
+        // ── COLD: new WKWebView per run (measure T5 freshly per sample, B31-31, B-15) ──
         print("     Cold runs (\(coldRuns))...")
         for i in 0..<coldRuns {
             let t5_ms = measureCollectImageData(content: content, fileURL: fixturePath)
@@ -534,7 +546,7 @@ final class RenderBenchmarkTests: XCTestCase {
             defer { harness.dispose() }
             try await harness.loadAndWaitForReady()
 
-            let measurement = try await harness.renderMarkdown(content, options: renderOpts)
+            let measurement = try await harness.renderMarkdown(content, options: renderOpts, expectedMermaidCount: expectedMermaidCount)
             coldRoundtripSamples.append(measurement.roundtripMs)
             coldJsSamples.append(measurement.jsDurationMs)
             print("     [cold-\(i)] T2_rt=\(String(format: "%.1f", measurement.roundtripMs))ms T2_js=\(String(format: "%.1f", measurement.jsDurationMs))ms T5=\(String(format: "%.3f", t5_ms))ms")
@@ -547,14 +559,14 @@ final class RenderBenchmarkTests: XCTestCase {
         try await warmHarness.loadAndWaitForReady()
 
         for i in 0..<warmupRuns {
-            let m = try await warmHarness.renderMarkdown(content, options: renderOpts)
+            let m = try await warmHarness.renderMarkdown(content, options: renderOpts, expectedMermaidCount: expectedMermaidCount)
             print("     [warmup-\(i)] T2_rt=\(String(format: "%.1f", m.roundtripMs))ms T2_js=\(String(format: "%.1f", m.jsDurationMs))ms")
         }
 
         for i in 0..<benchRuns {
             let t5_ms = measureCollectImageData(content: content, fileURL: fixturePath)
             warmCollectSamples.append(t5_ms)
-            let measurement = try await warmHarness.renderMarkdown(content, options: renderOpts)
+            let measurement = try await warmHarness.renderMarkdown(content, options: renderOpts, expectedMermaidCount: expectedMermaidCount)
             warmRoundtripSamples.append(measurement.roundtripMs)
             warmJsSamples.append(measurement.jsDurationMs)
             print("     [warm-\(i)] T2_rt=\(String(format: "%.1f", measurement.roundtripMs))ms T2_js=\(String(format: "%.1f", measurement.jsDurationMs))ms html=\(measurement.htmlLength/1024)KB")

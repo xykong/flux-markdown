@@ -1806,7 +1806,22 @@ function run(args) {
 }
 JXA_VALID
     then
-      /bin/cp "$raw/incident-summary.validated.json" "$safe/incidents.json"
+      # B-14: Copy validated incidents JSON via private staging file with checked exit status
+      # and byte-for-byte comparison BEFORE atomic rename into shareable/ so a short write never
+      # places truncated JSON inside the diagnostic archive.
+      local inc_tmp="$raw/incidents.json.staged.$$"
+      local cp_rc=0
+      /bin/rm -f "$inc_tmp"
+      /bin/cp "$raw/incident-summary.validated.json" "$inc_tmp" || cp_rc=$?
+      if [ "$cp_rc" -eq 0 ] \
+        && /usr/bin/cmp -s "$raw/incident-summary.validated.json" "$inc_tmp" \
+        && /bin/mv -f "$inc_tmp" "$safe/incidents.json"; then
+        :
+      else
+        /bin/rm -f "$inc_tmp" "$safe/incidents.json"
+        printf 'incidentsSummaryUnavailable=true\nincidentsCopyExit=%s\n' "$cp_rc" >> "$safe/session.txt"
+        printf 'incidentsSummaryUnavailable=true exit=%s\n' "$cp_rc" >> "$safe/checks.txt"
+      fi
     fi
   fi
   capture final-integrity /usr/bin/codesign --verify --deep --strict "$app" || :

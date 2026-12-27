@@ -16,6 +16,7 @@ esac
 # `(st_dev, st_ino)` (catching case-insensitive APFS aliases like `source.app` vs `Source.app`),
 # and re-verify the actual parent inode chain AFTER mkdir before staging!
 CANONICAL_OUTPUT_PAIR=$(python3 - "$source_app" "$output_app" <<'PY_CHK_OVERLAP'
+from __future__ import annotations
 import os, sys
 from pathlib import Path
 

@@ -150,6 +150,9 @@ final class Round21HostAppTests: XCTestCase {
     ) -> FeedbackFollowUpController {
         let fileURL = isolation.rootDirectory.appendingPathComponent(fileName)
         let suiteName = "com.xykong.Markdown.r21.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults().removePersistentDomain(forName: suiteName)
+        }
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.set(true, forKey: "feedback.followReplies")
         return FeedbackFollowUpController(
@@ -562,12 +565,14 @@ final class Round21HostAppTests: XCTestCase {
         XCTAssertEqual(writeEntered.wait(timeout: .now() + 3.0), .success)
 
         // Deliver delayed diagnostic summary while diagnostics are OFF!
+        let baseEditRev = win.draft.diagnosticsEditRevision
+        let baseContentRev = win.draft.diagnosticsContentRevision
         let updatedParent = IncidentDraft(inc)
         updatedParent.includeDiagnostics = false
         updatedParent.explicitDiagnosticsChoice = true
-        updatedParent.diagnosticsEditRevision = 1
+        updatedParent.diagnosticsEditRevision = baseEditRev
         updatedParent.customDiagnostics = "Initial diagnostics\nQuickLook summary appended late"
-        updatedParent.diagnosticsContentRevision = 2
+        updatedParent.diagnosticsContentRevision = baseContentRev + 1
         FeedbackMaterialWindow.syncLiveParentDraftIfOpen(updatedParent)
 
         releaseWrite.signal()
@@ -579,9 +584,9 @@ final class Round21HostAppTests: XCTestCase {
         let updatedParent2 = IncidentDraft(inc)
         updatedParent2.includeDiagnostics = false
         updatedParent2.explicitDiagnosticsChoice = true
-        updatedParent2.diagnosticsEditRevision = 1
+        updatedParent2.diagnosticsEditRevision = baseEditRev
         updatedParent2.customDiagnostics = "Initial diagnostics\nSecond late summary"
-        updatedParent2.diagnosticsContentRevision = 3
+        updatedParent2.diagnosticsContentRevision = baseContentRev + 2
         FeedbackMaterialWindow.syncLiveParentDraftIfOpen(updatedParent2)
         XCTAssertEqual(win.packageURLForTesting, zipDest, "Post-save excluded diagnostics update must keep Show ZIP intact")
         XCTAssertTrue(win.isShowZIPEnabledForTesting)
@@ -590,9 +595,9 @@ final class Round21HostAppTests: XCTestCase {
         let includedParent = IncidentDraft(inc)
         includedParent.includeDiagnostics = true
         includedParent.explicitDiagnosticsChoice = true
-        includedParent.diagnosticsEditRevision = 10
+        includedParent.diagnosticsEditRevision = baseEditRev + 10
         includedParent.customDiagnostics = "Included diagnostics v1"
-        includedParent.diagnosticsContentRevision = 10
+        includedParent.diagnosticsContentRevision = baseContentRev + 10
         FeedbackMaterialWindow.syncLiveParentDraftIfOpen(includedParent)
         XCTAssertNil(win.packageURLForTesting, "Enabling diagnostics must invalidate prior excluded ZIP")
 
@@ -605,9 +610,9 @@ final class Round21HostAppTests: XCTestCase {
         let includedParent2 = IncidentDraft(inc)
         includedParent2.includeDiagnostics = true
         includedParent2.explicitDiagnosticsChoice = true
-        includedParent2.diagnosticsEditRevision = 10
+        includedParent2.diagnosticsEditRevision = baseEditRev + 10
         includedParent2.customDiagnostics = "Included diagnostics v2"
-        includedParent2.diagnosticsContentRevision = 11
+        includedParent2.diagnosticsContentRevision = baseContentRev + 11
         FeedbackMaterialWindow.syncLiveParentDraftIfOpen(includedParent2)
         XCTAssertNil(win.packageURLForTesting, "Changing included diagnostics content must invalidate saved ZIP")
     }

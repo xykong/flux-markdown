@@ -1822,13 +1822,21 @@ for mf in candidates:
         continue
     seen_identities.add(ident)
 
+    def _strict_json_pairs(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
     cp_file = art_dir / f"publication-checkpoint-v{other_ver}.json"
     if cp_file.is_file():
         try:
-            cp = json.loads(cp_file.read_text(encoding="utf-8"))
+            cp = json.loads(cp_file.read_text(encoding="utf-8"), object_pairs_hook=_strict_json_pairs)
         except Exception as exc:
             sys.exit(
-                f"❌ Refusing to prepare v{new_ver}: publication checkpoint {cp_file} for v{other_ver} is unreadable ({exc}). "
+                f"❌ Refusing to prepare v{new_ver}: publication checkpoint {cp_file} for v{other_ver} is unreadable or malformed ({exc}). "
                 f"Inspect or repair v{other_ver} publication state first."
             )
         if (
@@ -1854,9 +1862,16 @@ for mf in candidates:
         f"Publish v{other_ver} with scripts/publish-release.sh or explicitly archive/remove its manifest first."
     )
 
-# B22-14 & B32-12: Guard unfinished preparation records (prep-v*.json and prep-intent-v*.json)
-# that have not yet produced a published release checkpoint. Only an explicit --resume invocation
-# may continue an exact-version preparation record; a fresh bump MUST stop before notes generation!
+# B22-14 & B32-12 & B-05: Guard unfinished preparation records (prep-v*.json and prep-intent-v*.json)
+# that have not yet produced a valid duplicate-free published release checkpoint.
+def _strict_prep_cp_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
 for pattern in ("prep-v*.json", "prep-intent-v*.json"):
     for pf in sorted(art_dir.glob(pattern)):
         m = re.fullmatch(r"prep(?:-intent)?-v(\d+\.\d+\.\d+)\.json", pf.name)
@@ -1870,9 +1885,12 @@ for pattern in ("prep-v*.json", "prep-intent-v*.json"):
         cp_file = art_dir / f"publication-checkpoint-v{other_ver}.json"
         if cp_file.is_file():
             try:
-                cp = json.loads(cp_file.read_text(encoding="utf-8"))
-            except Exception:
-                cp = None
+                cp = json.loads(cp_file.read_text(encoding="utf-8"), object_pairs_hook=_strict_prep_cp_pairs)
+            except Exception as exc:
+                sys.exit(
+                    f"❌ Refusing to prepare v{new_ver}: publication checkpoint {cp_file} for v{other_ver} is unreadable or malformed ({exc}). "
+                    f"Inspect or repair v{other_ver} publication state first."
+                )
             if (
                 isinstance(cp, dict)
                 and cp.get("version") == other_ver

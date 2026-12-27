@@ -3,14 +3,19 @@
 ## Local Verification (本地验证)
 
 ### Step 1: Build the App
+Choose one explicit configuration (`Debug` or `Release`) and use it for both building and locating the product (default `make app` uses `CONFIGURATION=Release`):
 ```bash
-make app
+CONFIG=Debug
+make app CONFIGURATION="$CONFIG"
 ```
 
 ### Step 2: Run the Host App
-After build succeeds, run:
+Resolve the exact build product path for this checkout from Xcode build settings (`TARGET_BUILD_DIR` + `FULL_PRODUCT_NAME`) instead of a DerivedData wildcard:
 ```bash
-open ~/Library/Developer/Xcode/DerivedData/FluxMarkdown-*/Build/Products/Debug/FluxMarkdown.app
+BUILD_SETTINGS=$(xcodebuild -project FluxMarkdown.xcodeproj -target Markdown -configuration "$CONFIG" -showBuildSettings 2>/dev/null)
+TARGET_BUILD_DIR=$(printf '%s\n' "$BUILD_SETTINGS" | awk -F ' = ' '$1 ~ /^[[:space:]]*TARGET_BUILD_DIR$/ {print $2; exit}')
+FULL_PRODUCT_NAME=$(printf '%s\n' "$BUILD_SETTINGS" | awk -F ' = ' '$1 ~ /^[[:space:]]*FULL_PRODUCT_NAME$/ {print $2; exit}')
+open "${TARGET_BUILD_DIR}/${FULL_PRODUCT_NAME}"
 ```
 
 Or in Xcode:

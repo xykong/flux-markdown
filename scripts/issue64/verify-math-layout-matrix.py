@@ -227,11 +227,58 @@ def _canon_path(p: Path) -> str:
     return os.path.realpath(cand) if os.path.lexists(cand) else os.path.normpath(cand)
 
 
+def _file_id(p: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(str(p))
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _ancestor_and_tail_identity(p: Path) -> tuple[tuple[int, int] | None, tuple[str, ...]]:
+    expanded = os.path.expanduser(str(p))
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(os.getcwd(), expanded)
+    norm = Path(os.path.normpath(expanded))
+    tail: list[str] = []
+    cur = norm
+    while True:
+        fid = _file_id(cur)
+        if fid is not None:
+            return (fid, tuple(part.casefold() for part in reversed(tail)))
+        parent = cur.parent
+        if parent == cur:
+            return (None, tuple(part.casefold() for part in reversed(tail)))
+        tail.append(cur.name)
+        cur = parent
+
+
 def _paths_collide(p1: Path, p2: Path) -> bool:
+    """B-01: Detect path collisions reliably across symlinks and case-insensitive volumes
+    (including directory-name case aliases like `Cases/input.json` vs `cases/input.json`)
+    for both existing inputs and prospective output destinations."""
+    try:
+        if os.path.exists(str(p1)) and os.path.exists(str(p2)) and os.path.samefile(str(p1), str(p2)):
+            return True
+    except OSError:
+        pass
     c1, c2 = _canon_path(p1), _canon_path(p2)
     if c1 == c2:
         return True
-    return os.path.dirname(c1) == os.path.dirname(c2) and os.path.basename(c1).casefold() == os.path.basename(c2).casefold()
+    if os.path.dirname(c1) == os.path.dirname(c2) and os.path.basename(c1).casefold() == os.path.basename(c2).casefold():
+        return True
+    id1, tail1 = _ancestor_and_tail_identity(p1)
+    id2, tail2 = _ancestor_and_tail_identity(p2)
+    if id1 is not None and id1 == id2 and tail1 == tail2:
+        return True
+    # Also handle one existing path whose deepest existing ancestor is itself vs a prospective
+    # alias whose deepest existing ancestor is an enclosing directory (e.g. parent case alias).
+    parent1_id, parent1_tail = _ancestor_and_tail_identity(p1.parent)
+    parent2_id, parent2_tail = _ancestor_and_tail_identity(p2.parent)
+    if parent1_id is not None and parent1_id == parent2_id and parent1_tail == parent2_tail:
+        if p1.name.casefold() == p2.name.casefold():
+            return True
+    return False
 
 
 def validate_distinct_io_paths(files: list[Path], output_path: Path | None, bundle_output_path: Path | None) -> None:

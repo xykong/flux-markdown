@@ -202,13 +202,12 @@ sys.exit(0)
     temp_script.write_text(script_text, encoding="utf-8")
     temp_script.chmod(0o755)
 
-    # B25-49 & B33-45: Strip inherited Quick Look coordination, rollback timeout, & installer vars
-    # and supply an explicit valid FLUX_INSTALL_CMD_TIMEOUT_SECONDS + private lock/state pair so
-    # ambient environment values (like FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS=0) never break isolation!
+    # B25-49, B33-45 & B-09: Strip ALL inherited FLUX_QL_* (including FLUX_QL_NATIVE_*),
+    # installer, and test vars and supply private paths for all four Quick Look coordination files!
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("FLUX_QL_USER_", "FLUX_QL_ROLLBACK_", "FLUX_INSTALL_", "FLUX_TEST_"))
+        if not k.startswith(("FLUX_QL_", "FLUX_INSTALL_", "FLUX_TEST_"))
     }
     env.update(
         PATH=f"{shims}:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -216,6 +215,8 @@ sys.exit(0)
         FLUX_INSTALL_CMD_TIMEOUT_SECONDS="15",
         FLUX_QL_USER_LOCK_FILE=str(base / "ql-user.flock"),
         FLUX_QL_USER_COMMIT_STATE_FILE=str(base / "ql-user-commit-state.json"),
+        FLUX_QL_NATIVE_REPAIR_LOCK_FILE=str(base / "ql-native-repair.lock"),
+        FLUX_QL_NATIVE_GUI_LEDGER_FILE=str(base / "ql-native-gui-ledger.json"),
         FLUX_DEFAULTS_BIN=str(defaults_shim),
         FLUX_LSREGISTER_BIN=str(noop),
         FLUX_PLUGINKIT_BIN=str(pluginkit_shim),

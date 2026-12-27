@@ -530,6 +530,10 @@ sys.exit(0)
                     cwd=str(ROOT), capture_output=True, text=True,
                 )
                 self.assertNotEqual(r1.returncode, 0, "B08: prepare-acceptance-app must reject case-aliased child")
+                self.assertIn("overlaps source bundle", r1.stderr, f"B-11: expected overlap diagnostic, got: {r1.stderr!r}")
+                self.assertNotIn("Usage:", r1.stderr)
+                self.assertNotIn("Traceback", r1.stderr)
+                self.assertNotIn("TypeError", r1.stderr)
                 self.assertFalse((src_app / "Scratch").exists(), "B08: Source.app must remain untouched on rejection")
 
                 # 2. test-issue64-product-export.sh must reject source.app/Evidence without creating Evidence!
@@ -793,9 +797,15 @@ assert.deepStrictEqual(parseIssues('Fixes #12 on macOS 11.0.'), [12]);
             res_dir = tmp / "results"
             res_dir.mkdir()
             latest = res_dir / "ql-bench-latest.json"
-            row = 'a.md|1|{"n":1,"median":10,"p95":12}|{"n":1,"median":5,"p95":6}'
-            p1 = subprocess.run([sys.executable, "-c", save_block, str(res_dir), "2026-12-27_12-00-00", str(latest), "1", row], capture_output=True, text=True)
-            p2 = subprocess.run([sys.executable, "-c", save_block, str(res_dir), "2026-12-27_12-00-00", str(latest), "1", row], capture_output=True, text=True)
+            row_file = tmp / "row-a.json"
+            row_file.write_text(json.dumps({
+                "fixture": "a.md",
+                "size_kb": 1,
+                "cold": {"n": 1, "median": 10, "p95": 12},
+                "warm": {"n": 1, "median": 5, "p95": 6},
+            }) + "\n", encoding="utf-8")
+            p1 = subprocess.run([sys.executable, "-c", save_block, str(res_dir), "2026-12-27_12-00-00", str(latest), "1", str(row_file)], capture_output=True, text=True)
+            p2 = subprocess.run([sys.executable, "-c", save_block, str(res_dir), "2026-12-27_12-00-00", str(latest), "1", str(row_file)], capture_output=True, text=True)
             self.assertEqual(p1.returncode, 0, p1.stderr)
             self.assertEqual(p2.returncode, 0, p2.stderr)
             a1, a2 = Path(p1.stdout.strip()), Path(p2.stdout.strip())

@@ -480,10 +480,11 @@ LOCAL_FEED_URL="http://127.0.0.1:${PORT}/appcast.xml"
 
 # Package disposable update zip and sign it with the ephemeral Ed25519 key.
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$NEW_APP" "$UPDATE_ZIP"
-# Read back archived Info.plist inside UPDATE_ZIP to verify local feed & ephemeral key survived packaging (B9-28).
-python3 - "$UPDATE_ZIP" "$LOCAL_FEED_URL" "$EPHEMERAL_PUBKEY" <<'PY_VERIFY_NEW'
-import plistlib, sys, zipfile
-zip_path, expected_feed, expected_key = sys.argv[1:4]
+# Read back archived Info.plist inside UPDATE_ZIP to verify local feed & ephemeral key survived packaging (B9-28),
+# AND derive the true minimum macOS version from BOTH Info.plist and Mach-O load commands (B-13)!
+ACTUAL_MIN_OS=$(python3 - "$UPDATE_ZIP" "$LOCAL_FEED_URL" "$EPHEMERAL_PUBKEY" "$NEW_APP/Contents/MacOS/FluxMarkdown" <<'PY_VERIFY_NEW'
+import plistlib, re, subprocess, sys, zipfile
+zip_path, expected_feed, expected_key, bin_path = sys.argv[1:5]
 with zipfile.ZipFile(zip_path) as zf:
     plist_bytes = zf.read("FluxMarkdown-new.app/Contents/Info.plist")
 info = plistlib.loads(plist_bytes)
@@ -491,7 +492,33 @@ if info.get("SUFeedURL") != expected_feed:
     sys.exit(f"❌ Archived new app SUFeedURL mismatch: {info.get('SUFeedURL')!r} != {expected_feed!r}")
 if info.get("SUPublicEDKey") != expected_key:
     sys.exit("❌ Archived new app SUPublicEDKey mismatch")
+
+def parse_ver_tuple(v: str) -> tuple[int, ...]:
+    parts = [int(p) for p in v.strip().split(".") if p.isdigit()]
+    if not parts:
+        raise ValueError(f"Invalid macOS version string: {v!r}")
+    return tuple(parts)
+
+candidates: list[str] = []
+plist_min = str(info.get("LSMinimumSystemVersion") or "").strip()
+if plist_min:
+    candidates.append(plist_min)
+otool = subprocess.run(["/usr/bin/otool", "-l", bin_path], capture_output=True, text=True, check=False)
+if otool.returncode == 0:
+    lines = otool.stdout.splitlines()
+    for idx, line in enumerate(lines):
+        if "LC_BUILD_VERSION" in line or "LC_VERSION_MIN_MACOSX" in line:
+            for sub in lines[idx + 1: idx + 12]:
+                m = re.search(r'\b(?:minos|version)\s+(\d+(?:\.\d+)*)', sub)
+                if m:
+                    candidates.append(m.group(1))
+                    break
+if not candidates:
+    sys.exit("❌ Could not determine minimum macOS version from archived app Info.plist or Mach-O binary")
+effective_min = max(candidates, key=parse_ver_tuple)
+print(effective_min)
 PY_VERIFY_NEW
+)
 ln -sf "$UPDATE_ZIP" "$SERVE_DIR/$ZIP_REL_PATH"
 UPDATE_SIZE=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$UPDATE_ZIP")
 SIG_BIN="$WORK_DIR/update.sig"
@@ -500,7 +527,7 @@ UPDATE_SIG=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pat
 python3 "$SCRIPT_DIR/verify-ed25519.py" "$UPDATE_ZIP" "$UPDATE_SIG" "$EPHEMERAL_PUBKEY"
 
 PUB_DATE=$(LC_ALL=C date -u +"%a, %d %b %Y %H:%M:%S +0000")
-APPCAST_FEED_URI=$(python3 - "$APPCAST_PATH" "$PORT" "$ZIP_REL_PATH" "$ORIG_VERSION" "$ORIG_BUILD" "$OLD_BUILD" "$PUB_DATE" "$UPDATE_SIG" "$UPDATE_SIZE" "$EPHEMERAL_PUBKEY" "$SCRIPT_DIR/verify-ed25519.py" "$WORK_DIR/fetched-update.zip" <<'PY'
+APPCAST_FEED_URI=$(python3 - "$APPCAST_PATH" "$PORT" "$ZIP_REL_PATH" "$ORIG_VERSION" "$ORIG_BUILD" "$OLD_BUILD" "$PUB_DATE" "$UPDATE_SIG" "$UPDATE_SIZE" "$EPHEMERAL_PUBKEY" "$SCRIPT_DIR/verify-ed25519.py" "$WORK_DIR/fetched-update.zip" "$ACTUAL_MIN_OS" <<'PY'
 from __future__ import annotations
 
 from pathlib import Path
@@ -513,7 +540,15 @@ import xml.etree.ElementTree as ET
 appcast_path = Path(sys.argv[1]).resolve()
 port = int(sys.argv[2])
 zip_rel_path = sys.argv[3]
-orig_version, orig_build, old_build, pub_date, update_sig, update_size, pubkey, verify_script, fetched_zip = sys.argv[4:13]
+orig_version, orig_build, old_build, pub_date, update_sig, update_size, pubkey, verify_script, fetched_zip, actual_min_os = sys.argv[4:14]
+
+def ver_tuple(v: str) -> tuple[int, ...]:
+    parts = [int(p) for p in v.strip().split(".") if p.isdigit()]
+    if not parts:
+        sys.exit(f"❌ Invalid minimumSystemVersion: {v!r}")
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
 
 base_url = f"http://127.0.0.1:{port}"
 encoded_rel = "/".join(urllib.parse.quote(seg, safe="") for seg in zip_rel_path.split("/") if seg)
@@ -530,7 +565,7 @@ item = ET.SubElement(channel, "item")
 ET.SubElement(item, "title").text = f"Version {orig_version}"
 ET.SubElement(item, f"{{{SPARKLE_NS}}}version").text = orig_build
 ET.SubElement(item, f"{{{SPARKLE_NS}}}shortVersionString").text = orig_version
-ET.SubElement(item, f"{{{SPARKLE_NS}}}minimumSystemVersion").text = "11.0"
+ET.SubElement(item, f"{{{SPARKLE_NS}}}minimumSystemVersion").text = actual_min_os
 ET.SubElement(item, "pubDate").text = pub_date
 ET.SubElement(
     item,
@@ -548,7 +583,7 @@ xml_bytes = ET.tostring(rss, encoding="utf-8", xml_declaration=True)
 appcast_path.write_bytes(xml_bytes)
 
 # Validate round-trip HTTP fetch, Sparkle SUAppcastItem invariants (HTTP/HTTPS scheme, version ordering,
-# single enclosure, matching length), and Ed25519 signature over the HTTP-downloaded archive (P2-07).
+# single enclosure, matching length, minimumSystemVersion >= archived build minimum), and Ed25519 signature (P2-07, B-13).
 with urllib.request.urlopen(feed_url, timeout=5) as resp:
     fetched_xml = resp.read()
 parsed = ET.fromstring(fetched_xml)
@@ -556,6 +591,9 @@ items = parsed.findall("./channel/item")
 if len(items) != 1:
     sys.exit("❌ Generated local appcast.xml must contain exactly 1 item")
 parsed_item = items[0]
+declared_min = (parsed_item.findtext(f"{{{SPARKLE_NS}}}minimumSystemVersion") or "").strip()
+if not declared_min or ver_tuple(declared_min) < ver_tuple(actual_min_os):
+    sys.exit(f"❌ Appcast minimumSystemVersion ({declared_min!r}) understates archived build minimum ({actual_min_os!r})")
 enclosures = parsed_item.findall("enclosure")
 if len(enclosures) != 1:
     sys.exit("❌ Generated local appcast.xml must contain exactly 1 enclosure")
@@ -611,7 +649,7 @@ if [ -f "$SPARKLE_BIN" ] && [ -x /usr/bin/clang ]; then
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc < 5) return 2;
+        if (argc < 6) return 2;
         if (!dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL)) {
             fprintf(stderr, "Failed to load Sparkle.framework: %s\n", dlerror());
             return 1;
@@ -625,6 +663,7 @@ int main(int argc, const char *argv[]) {
         NSString *feedURLStr = [NSString stringWithUTF8String:argv[2]];
         NSString *oldBuild = [NSString stringWithUTF8String:argv[3]];
         NSString *expectedVersion = [NSString stringWithUTF8String:argv[4]];
+        NSString *requiredBuildMinOS = [NSString stringWithUTF8String:argv[5]];
         NSData *xmlData = [NSData dataWithContentsOfURL:[NSURL URLWithString:feedURLStr]];
         if (!xmlData) { fprintf(stderr, "Failed to fetch loopback appcast\n"); return 1; }
         NSXMLDocument *doc = [[NSXMLDocument alloc] initWithData:xmlData options:0 error:nil];
@@ -677,11 +716,19 @@ int main(int argc, const char *argv[]) {
                 fprintf(stderr, "Sparkle minimumSystemVersion mismatch: %s\n", [parsed.minimumSystemVersion UTF8String]);
                 return 1;
             }
+            if ([cmp compareVersion:parsed.minimumSystemVersion toVersion:requiredBuildMinOS] == NSOrderedAscending) {
+                fprintf(stderr, "Appcast minimumSystemVersion %s understates archived build minimum %s\n",
+                    [parsed.minimumSystemVersion UTF8String], [requiredBuildMinOS UTF8String]);
+                return 1;
+            }
             if ([cmp compareVersion:parsed.minimumSystemVersion toVersion:currentOS] == NSOrderedDescending) {
                 fprintf(stderr, "Candidate minimumSystemVersion %s exceeds current macOS %s\n",
                     [parsed.minimumSystemVersion UTF8String], [currentOS UTF8String]);
                 return 1;
             }
+        } else {
+            fprintf(stderr, "Missing sparkle:minimumSystemVersion in local appcast\n");
+            return 1;
         }
         // Negative control: an item requiring macOS 99.0 must be detected as incompatible with current macOS (B5-12).
         NSMutableDictionary *incompatDict = [dict mutableCopy];
@@ -700,7 +747,7 @@ int main(int argc, const char *argv[]) {
 }
 OBJC
     /usr/bin/clang -fobjc-arc -framework Foundation "$SPARKLE_PROBE_SRC" -o "$SPARKLE_PROBE_BIN"
-    "$SPARKLE_PROBE_BIN" "$SPARKLE_BIN" "$APPCAST_FEED_URI" "$OLD_BUILD" "$ORIG_VERSION"
+    "$SPARKLE_PROBE_BIN" "$SPARKLE_BIN" "$APPCAST_FEED_URI" "$OLD_BUILD" "$ORIG_VERSION" "$ACTUAL_MIN_OS"
     echo "✅ Sparkle.framework SUAppcastItem constructed item & SUStandardVersionComparator verified v$ORIG_VERSION ordering + minimumSystemVersion compatibility (live Sparkle UI upgrade not executed)"
     rm -f "$SPARKLE_PROBE_SRC" "$SPARKLE_PROBE_BIN"
 fi

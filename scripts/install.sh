@@ -4765,6 +4765,47 @@ if schema_ver >= 2:
     if rollback_state not in ("not-needed", "pending", "retired", "rolled-back", "already-settled", "preserved-external"):
         sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported pluginElectionRollbackState {rollback_state!r}.")
 
+# B-04: Validate ALL dependent active-ledger fields, baselines, rollback state, and required
+# absolute expectedExtensionPath UPFRONT before performing ANY preference or pluginkit mutation!
+need_user_ordered = (obj.get("userHasOrderedIntent") is True or obj.get("wroteUserHasOrdered") is True)
+has_pre_flag = obj.get("hasPreUserHasOrdered")
+pre_flag = obj.get("preUserHasOrdered")
+if need_user_ordered:
+    if type(has_pre_flag) is not bool:
+        sys.exit(f"❌ Native ledger {ledger_path} missing boolean hasPreUserHasOrdered; refusing partial reconciliation.")
+    if has_pre_flag and type(pre_flag) is not bool:
+        sys.exit(f"❌ Native ledger {ledger_path} has invalid preUserHasOrdered; refusing partial reconciliation.")
+    if not has_pre_flag and pre_flag is not None:
+        sys.exit(f"❌ Native ledger {ledger_path} has contradictory preUserHasOrdered; refusing partial reconciliation.")
+
+need_display_order = (obj.get("displayOrderIntent") is True or obj.get("wroteDisplayOrder") is True)
+has_pre_order = obj.get("hasPreDisplayOrder")
+pre_order = obj.get("preDisplayOrder")
+written_order = obj.get("writtenDisplayOrder")
+if need_display_order:
+    if type(has_pre_order) is not bool:
+        sys.exit(f"❌ Native ledger {ledger_path} missing boolean hasPreDisplayOrder; refusing partial reconciliation.")
+    if has_pre_order:
+        if not isinstance(pre_order, list) or not all(isinstance(x, str) for x in pre_order):
+            sys.exit(f"❌ Native ledger {ledger_path} has invalid preDisplayOrder; refusing partial reconciliation.")
+    elif pre_order is not None:
+        sys.exit(f"❌ Native ledger {ledger_path} has contradictory preDisplayOrder; refusing partial reconciliation.")
+    if written_order is not None and (not isinstance(written_order, list) or not all(isinstance(x, str) for x in written_order)):
+        sys.exit(f"❌ Native ledger {ledger_path} has invalid writtenDisplayOrder; refusing partial reconciliation.")
+
+terminal_elec_states = {"not-needed", "retired", "rolled-back", "already-settled", "preserved-external"}
+elec_needs_reconcile = (rollback_state == "pending") or (
+    obj.get("wrotePluginElection") is True and rollback_state not in terminal_elec_states
+)
+pre_elec = obj.get("priorPluginElection")
+exp_ext_path = obj.get("expectedExtensionPath")
+if elec_needs_reconcile:
+    if pre_elec not in ("disabled", "default", "absent"):
+        sys.exit(f"❌ Native ledger {ledger_path} has unsupported priorPluginElection {pre_elec!r}; refusing partial reconciliation.")
+    if schema_ver >= 2:
+        if not isinstance(exp_ext_path, str) or not exp_ext_path.startswith("/"):
+            sys.exit(f"❌ Native schema-2 ledger {ledger_path} lacks valid absolute expectedExtensionPath; refusing election rollback.")
+
 def export_ql_prefs(label: str) -> dict:
     rc, out, err = run_bounded([defaults_bin, "export", domain, "-"])
     if rc == 0:
@@ -4784,15 +4825,7 @@ def export_ql_prefs(label: str) -> dict:
     sys.exit(f"❌ Could not read Quick Look preferences during native ledger reconciliation ({label}, rc={rc})")
 
 # 1. Reconcile userHasOrdered if owned by the interrupted GUI repair.
-if obj.get("userHasOrderedIntent") is True or obj.get("wroteUserHasOrdered") is True:
-    has_pre_flag = obj.get("hasPreUserHasOrdered")
-    if type(has_pre_flag) is not bool:
-        sys.exit(f"❌ Native ledger {ledger_path} missing boolean hasPreUserHasOrdered; refusing partial reconciliation.")
-    pre_flag = obj.get("preUserHasOrdered")
-    if has_pre_flag and type(pre_flag) is not bool:
-        sys.exit(f"❌ Native ledger {ledger_path} has invalid preUserHasOrdered; refusing partial reconciliation.")
-    if not has_pre_flag and pre_flag is not None:
-        sys.exit(f"❌ Native ledger {ledger_path} has contradictory preUserHasOrdered; refusing partial reconciliation.")
+if need_user_ordered:
     live = export_ql_prefs("reconcile-userHasOrdered")
     live_flag = live.get("userHasOrdered")
     if live_flag is True:
@@ -4813,19 +4846,7 @@ if obj.get("userHasOrderedIntent") is True or obj.get("wroteUserHasOrdered") is 
                 sys.exit("❌ Failed readback verification deleting userHasOrdered from native ledger.")
 
 # 2. Reconcile displayOrder if owned by the interrupted GUI repair.
-if obj.get("displayOrderIntent") is True or obj.get("wroteDisplayOrder") is True:
-    has_pre_order = obj.get("hasPreDisplayOrder")
-    if type(has_pre_order) is not bool:
-        sys.exit(f"❌ Native ledger {ledger_path} missing boolean hasPreDisplayOrder; refusing partial reconciliation.")
-    pre_order = obj.get("preDisplayOrder")
-    if has_pre_order:
-        if not isinstance(pre_order, list) or not all(isinstance(x, str) for x in pre_order):
-            sys.exit(f"❌ Native ledger {ledger_path} has invalid preDisplayOrder; refusing partial reconciliation.")
-    elif pre_order is not None:
-        sys.exit(f"❌ Native ledger {ledger_path} has contradictory preDisplayOrder; refusing partial reconciliation.")
-    written_order = obj.get("writtenDisplayOrder")
-    if written_order is not None and (not isinstance(written_order, list) or not all(isinstance(x, str) for x in written_order)):
-        sys.exit(f"❌ Native ledger {ledger_path} has invalid writtenDisplayOrder; refusing partial reconciliation.")
+if need_display_order:
     intended_order = written_order
     if intended_order is None:
         base_list = pre_order if has_pre_order else []
@@ -4854,36 +4875,27 @@ if obj.get("displayOrderIntent") is True or obj.get("wroteDisplayOrder") is True
 
 # 3. Reconcile pluginkit election if owned by the interrupted GUI repair using Swift's exact
 #    `wrotePluginElection`, `pluginElectionRollbackState`, `priorPluginElection`, and path-bound
-#    `expectedExtensionPath` contract + readback verification (B07)!
-terminal_elec_states = {"not-needed", "retired", "rolled-back", "already-settled", "preserved-external"}
-elec_needs_reconcile = (rollback_state == "pending") or (
-    obj.get("wrotePluginElection") is True and rollback_state not in terminal_elec_states
-)
+#    `expectedExtensionPath` contract + anchored multi-column parsing & readback verification (B07, B-03)!
 if elec_needs_reconcile:
-    pre_elec = obj.get("priorPluginElection")
-    if pre_elec not in ("disabled", "default", "absent"):
-        sys.exit(f"❌ Native ledger {ledger_path} has unsupported priorPluginElection {pre_elec!r}; refusing partial reconciliation.")
-    exp_ext_path = obj.get("expectedExtensionPath")
-    if schema_ver >= 2:
-        if not isinstance(exp_ext_path, str) or not exp_ext_path.startswith("/"):
-            sys.exit(f"❌ Native schema-2 ledger {ledger_path} lacks valid absolute expectedExtensionPath; refusing election rollback.")
+    id_re = re.compile(r'^\s*([+\-!?])?\s*' + re.escape(ext_id) + r'(?=$|\(|\s)')
     def query_copy_elections() -> list[str]:
         p_rc, p_out, _ = run_bounded([pluginkit_bin, "-m", "-v", "-i", ext_id])
         if p_rc != 0:
             sys.exit(f"❌ Could not query pluginkit election during native ledger reconciliation (rc={p_rc}).")
         matched: list[str] = []
         for raw_ln in p_out.decode("utf-8", "replace").splitlines():
-            if ext_id not in raw_ln:
+            m_id = id_re.match(raw_ln)
+            if not m_id:
                 continue
-            m_line = re.match(r"^\s*([+\-!?]?)\s*\S+(?:\([^)]*\))?(?:\s+(.+?))?\s*$", raw_ln)
-            if not m_line:
-                continue
-            marker = m_line.group(1) or ""
-            path_part = (m_line.group(2) or "").strip()
+            marker = m_id.group(1) or ""
+            m_path = re.search(r'(?:^|\s)(/.*)$', raw_ln.rstrip())
+            path_part = m_path.group(1).strip() if m_path else ""
             if isinstance(exp_ext_path, str) and exp_ext_path:
+                if not path_part:
+                    sys.exit(f"❌ Native ledger {ledger_path}: unparseable pluginkit row missing absolute path for {ext_id!r}.")
                 norm_exp = os.path.realpath(exp_ext_path)
-                norm_cur = os.path.realpath(path_part) if path_part else ""
-                if path_part != exp_ext_path and norm_cur != norm_exp:
+                norm_cur = os.path.realpath(path_part)
+                if os.path.normpath(path_part) != os.path.normpath(exp_ext_path) and norm_cur != norm_exp:
                     continue
             if marker == "+":
                 matched.append("enabled")

@@ -4927,6 +4927,72 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                 die "Interrupted GUI repair has un-restored default Markdown editors; launch FluxMarkdown to reconcile first.\n" if $has_non_self;
             }
 
+            if ($schema >= 2) {
+                for my $bf (qw(
+                    hasPreDisplayOrder
+                    hasPreUserHasOrdered
+                    wroteDisplayOrder
+                    displayOrderIntent
+                    wroteUserHasOrdered
+                    userHasOrderedIntent
+                    wrotePluginElection
+                )) {
+                    die "Native schema-2 ledger $ledger_path missing boolean $bf\n"
+                        unless exists($obj->{$bf}) && JSON::PP::is_bool($obj->{$bf});
+                }
+                my $rb_chk = $obj->{pluginElectionRollbackState};
+                my %valid_rb = map { $_ => 1 } qw(not-needed pending retired rolled-back already-settled preserved-external);
+                die "Unsupported pluginElectionRollbackState in $ledger_path\n"
+                    unless defined($rb_chk) && !ref($rb_chk) && $valid_rb{$rb_chk};
+            }
+
+            # B-04: Validate ALL dependent active-ledger baselines, flags, rollback state, and
+            # required expectedExtensionPath BEFORE performing any preference or pluginkit writes!
+            my $need_user_flag = ($obj->{userHasOrderedIntent} || $obj->{wroteUserHasOrdered}) ? 1 : 0;
+            my $has_pre_flag = 0;
+            my $pre_flag = undef;
+            if ($need_user_flag) {
+                die "Missing boolean hasPreUserHasOrdered\n" unless exists($obj->{hasPreUserHasOrdered}) && JSON::PP::is_bool($obj->{hasPreUserHasOrdered});
+                $has_pre_flag = $obj->{hasPreUserHasOrdered} ? 1 : 0;
+                $pre_flag = $obj->{preUserHasOrdered};
+                die "Invalid preUserHasOrdered\n" if $has_pre_flag && !JSON::PP::is_bool($pre_flag);
+                die "Contradictory preUserHasOrdered\n" if !$has_pre_flag && defined($pre_flag);
+            }
+
+            my $need_disp_order = ($obj->{displayOrderIntent} || $obj->{wroteDisplayOrder}) ? 1 : 0;
+            my $has_pre_ord = 0;
+            my $pre_ord = undef;
+            my $written_ord = undef;
+            if ($need_disp_order) {
+                die "Missing boolean hasPreDisplayOrder\n" unless exists($obj->{hasPreDisplayOrder}) && JSON::PP::is_bool($obj->{hasPreDisplayOrder});
+                $has_pre_ord = $obj->{hasPreDisplayOrder} ? 1 : 0;
+                $pre_ord = $obj->{preDisplayOrder};
+                if ($has_pre_ord) {
+                    die "Invalid preDisplayOrder\n" unless ref($pre_ord) eq "ARRAY" && !grep { !defined($_) || ref($_) } @$pre_ord;
+                } else {
+                    die "Contradictory preDisplayOrder\n" if defined($pre_ord);
+                }
+                $written_ord = $obj->{writtenDisplayOrder};
+                if (defined($written_ord)) {
+                    die "Invalid writtenDisplayOrder\n" unless ref($written_ord) eq "ARRAY" && !grep { !defined($_) || ref($_) } @$written_ord;
+                } else {
+                    my @base = $has_pre_ord ? @$pre_ord : ();
+                    $written_ord = [$ext_id, grep { $_ ne $ext_id } @base];
+                }
+            }
+
+            my $rb_st = $obj->{pluginElectionRollbackState};
+            my %term = map { $_ => 1 } qw(not-needed retired rolled-back already-settled preserved-external);
+            my $elec_needed = (defined($rb_st) && $rb_st eq "pending") || ($obj->{wrotePluginElection} && !(defined($rb_st) && $term{$rb_st}));
+            my $prior = $obj->{priorPluginElection};
+            my $exp_path = $obj->{expectedExtensionPath};
+            if ($elec_needed) {
+                die "Invalid priorPluginElection\n" unless defined($prior) && ($prior eq "disabled" || $prior eq "default" || $prior eq "absent");
+                if ($schema >= 2) {
+                    die "Missing valid absolute expectedExtensionPath\n" unless defined($exp_path) && !ref($exp_path) && $exp_path =~ m{^/};
+                }
+            }
+
             sub export_ql_json {
                 my ($rc, $out, $err) = run_sup($defaults_bin, "export", $domain, "-");
                 if ($rc == 0) {
@@ -4952,82 +5018,56 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                 die "Could not export Quick Look preferences (rc=$rc)\n";
             }
 
-            if ($obj->{userHasOrderedIntent} || $obj->{wroteUserHasOrdered}) {
-                die "Missing boolean hasPreUserHasOrdered\n" unless exists($obj->{hasPreUserHasOrdered}) && JSON::PP::is_bool($obj->{hasPreUserHasOrdered});
-                my $has_pre = $obj->{hasPreUserHasOrdered} ? 1 : 0;
-                my $pre = $obj->{preUserHasOrdered};
-                die "Invalid preUserHasOrdered\n" if $has_pre && !JSON::PP::is_bool($pre);
-                die "Contradictory preUserHasOrdered\n" if !$has_pre && defined($pre);
+            if ($need_user_flag) {
                 my $live = export_ql_json();
                 if (exists($live->{userHasOrdered}) && JSON::PP::is_bool($live->{userHasOrdered}) && $live->{userHasOrdered}) {
-                    my ($wrc, $wo, $we) = $has_pre
-                        ? run_sup($defaults_bin, "write", $domain, "userHasOrdered", "-bool", ($pre ? "true" : "false"))
+                    my ($wrc, $wo, $we) = $has_pre_flag
+                        ? run_sup($defaults_bin, "write", $domain, "userHasOrdered", "-bool", ($pre_flag ? "true" : "false"))
                         : run_sup($defaults_bin, "delete", $domain, "userHasOrdered");
                     die "Failed restoring userHasOrdered: $we\n" unless $wrc == 0;
                     my $rb = export_ql_json();
-                    if ($has_pre) {
-                        die "Readback mismatch for userHasOrdered\n" unless exists($rb->{userHasOrdered}) && JSON::PP::is_bool($rb->{userHasOrdered}) && (!!$rb->{userHasOrdered} == !!$pre);
+                    if ($has_pre_flag) {
+                        die "Readback mismatch for userHasOrdered\n" unless exists($rb->{userHasOrdered}) && JSON::PP::is_bool($rb->{userHasOrdered}) && (!!$rb->{userHasOrdered} == !!$pre_flag);
                     } else {
                         die "Readback mismatch deleting userHasOrdered\n" if exists($rb->{userHasOrdered});
                     }
                 }
             }
 
-            if ($obj->{displayOrderIntent} || $obj->{wroteDisplayOrder}) {
-                die "Missing boolean hasPreDisplayOrder\n" unless exists($obj->{hasPreDisplayOrder}) && JSON::PP::is_bool($obj->{hasPreDisplayOrder});
-                my $has_pre = $obj->{hasPreDisplayOrder} ? 1 : 0;
-                my $pre = $obj->{preDisplayOrder};
-                if ($has_pre) {
-                    die "Invalid preDisplayOrder\n" unless ref($pre) eq "ARRAY" && !grep { !defined($_) || ref($_) } @$pre;
-                } else {
-                    die "Contradictory preDisplayOrder\n" if defined($pre);
-                }
-                my $written = $obj->{writtenDisplayOrder};
-                if (defined($written)) {
-                    die "Invalid writtenDisplayOrder\n" unless ref($written) eq "ARRAY" && !grep { !defined($_) || ref($_) } @$written;
-                } else {
-                    my @base = $has_pre ? @$pre : ();
-                    $written = [$ext_id, grep { $_ ne $ext_id } @base];
-                }
+            if ($need_disp_order) {
                 my $live = export_ql_json();
                 my $live_ord = $live->{displayOrder};
-                if (ref($live_ord) eq "ARRAY" && JSON::PP->new->encode($live_ord) eq JSON::PP->new->encode($written)) {
-                    my ($wrc, $wo, $we) = $has_pre
-                        ? run_sup($defaults_bin, "write", $domain, "displayOrder", "-array", @$pre)
+                if (ref($live_ord) eq "ARRAY" && JSON::PP->new->encode($live_ord) eq JSON::PP->new->encode($written_ord)) {
+                    my ($wrc, $wo, $we) = $has_pre_ord
+                        ? run_sup($defaults_bin, "write", $domain, "displayOrder", "-array", @$pre_ord)
                         : run_sup($defaults_bin, "delete", $domain, "displayOrder");
                     die "Failed restoring displayOrder: $we\n" unless $wrc == 0;
                     my $rb = export_ql_json();
-                    if ($has_pre) {
+                    if ($has_pre_ord) {
                         die "Readback mismatch for displayOrder\n"
-                            unless ref($rb->{displayOrder}) eq "ARRAY" && JSON::PP->new->encode($rb->{displayOrder}) eq JSON::PP->new->encode($pre);
+                            unless ref($rb->{displayOrder}) eq "ARRAY" && JSON::PP->new->encode($rb->{displayOrder}) eq JSON::PP->new->encode($pre_ord);
                     } else {
                         die "Readback mismatch deleting displayOrder\n" if exists($rb->{displayOrder});
                     }
                 }
             }
 
-            my $rb_st = $obj->{pluginElectionRollbackState};
-            my %term = map { $_ => 1 } qw(not-needed retired rolled-back already-settled preserved-external);
-            my $elec_needed = (defined($rb_st) && $rb_st eq "pending") || ($obj->{wrotePluginElection} && !(defined($rb_st) && $term{$rb_st}));
             if ($elec_needed) {
-                my $prior = $obj->{priorPluginElection};
-                die "Invalid priorPluginElection\n" unless defined($prior) && ($prior eq "disabled" || $prior eq "default" || $prior eq "absent");
-                my $exp_path = $obj->{expectedExtensionPath};
-                if ($schema >= 2) {
-                    die "Missing valid absolute expectedExtensionPath\n" unless defined($exp_path) && !ref($exp_path) && $exp_path =~ m{^/};
-                }
                 my $query_matches = sub {
                     my ($prc, $pout, $perr) = run_sup($pluginkit_bin, "-m", "-v", "-i", $ext_id);
                     die "pluginkit query failed (rc=$prc)\n" unless $prc == 0;
                     my @m;
                     for my $ln (split(/\r?\n/, $pout)) {
-                        next unless index($ln, $ext_id) >= 0;
-                        next unless $ln =~ /^\s*([+\-!?]?)\s*\S+(?:\([^)]*\))?(?:\s+(.+?))?\s*$/;
-                        my ($mk, $pp) = ($1 // "", $2 // "");
+                        next unless $ln =~ /^\s*([+\-!?])?\s*\Q$ext_id\E(?=$|\(|\s)/;
+                        my $mk = $1 // "";
+                        (my $trimmed = $ln) =~ s/\s+$//;
+                        my ($pp) = ($trimmed =~ /(?:^|\s)(\/.*)$/);
+                        $pp = defined($pp) ? $pp : "";
                         $pp =~ s/^\s+|\s+$//g;
                         if (defined($exp_path) && length($exp_path) > 0) {
+                            die "Unparseable pluginkit row missing absolute path for $ext_id\n" unless length($pp) > 0;
                             my $ne = eval { realpath($exp_path) } // $exp_path;
-                            my $nc = length($pp) ? (eval { realpath($pp) } // $pp) : "";
+                            my $nc = eval { realpath($pp) } // $pp;
                             next unless $pp eq $exp_path || $nc eq $ne;
                         }
                         push @m, ($mk eq "+" ? "enabled" : ($mk eq "-" ? "disabled" : "default"));

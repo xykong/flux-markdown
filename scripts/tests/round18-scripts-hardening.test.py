@@ -28,16 +28,18 @@ def clean_git_env(base=None, **overrides) -> dict[str, str]:
     src = os.environ if base is None else base
     env = {
         k: v for k, v in src.items()
-        if not k.startswith(('GIT_', 'APPCAST_', 'FLUX_QL_USER_'))
+        if not k.startswith(('GIT_', 'APPCAST_', 'FLUX_QL_'))
     }
     env['LC_ALL'] = 'C'
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['FLUX_QL_USER_LOCK_FILE'] = str(Path(_ISO_QL_LOCK_DIR) / 'ql-user.flock')
-    # B25-49: Pair isolated lock with an isolated commit state file so ambient FLUX_QL_USER_COMMIT_STATE_FILE
-    # is never read or mutated by Round 18 installer fixtures!
+    # B25-49 & B-09: Isolate ALL four Quick Look lock/ledger paths so ambient FLUX_QL_NATIVE_*
+    # or FLUX_QL_USER_* overrides are never read or unlinked by Round 18 installer fixtures!
     env['FLUX_QL_USER_COMMIT_STATE_FILE'] = str(Path(_ISO_QL_LOCK_DIR) / 'ql-user-commit-state.json')
+    env['FLUX_QL_NATIVE_REPAIR_LOCK_FILE'] = str(Path(_ISO_QL_LOCK_DIR) / 'ql-native-repair.lock')
+    env['FLUX_QL_NATIVE_GUI_LEDGER_FILE'] = str(Path(_ISO_QL_LOCK_DIR) / 'ql-native-gui-ledger.json')
     env.update(overrides)
     return env
 

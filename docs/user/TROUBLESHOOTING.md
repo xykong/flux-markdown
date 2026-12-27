@@ -5,12 +5,12 @@
 ## Extension Not Registered
 
 ### Issue
-运行 `qlmanage -m | grep -i markdown` 或 `pluginkit -m -A -D -p com.apple.quicklook.preview | grep markdownquicklook` 没有找到扩展。
+运行 `pluginkit -m -A -D -v -i com.xykong.Markdown.QuickLook` 没有找到扩展（或运行 `qlmanage -m | grep -i com.xykong.Markdown.QuickLook` 未看到注册记录）。
 
-### Root Cause 1：未通过 Xcode 正确运行 Host App
+### Root Cause 1：未运行已安装的 Host App 注册扩展
 Quick Look 扩展的注册机制要求：
-1. 扩展必须通过 **Xcode Run** 运行，而不是简单的 `open` 命令
-2. macOS 会缓存扩展列表，需要特殊的刷新流程
+1. 需先打开已安装的 `/Applications/FluxMarkdown.app`（或本地构建产出的 `FluxMarkdown.app`）完成扩展注册，而不是只拷贝 `.app` 却从未启动
+2. macOS 会缓存扩展列表，更新后必要时需刷新 Quick Look 缓存
 
 ### Root Cause 2：扩展没有开启沙箱（Sandbox）
 如果在日志中看到类似：
@@ -21,56 +21,41 @@ Ignoring mis-configured plugin ... plug-ins must be sandboxed
 
 说明扩展本身没有启用 App Sandbox，`pkd` 会直接拒绝注册该插件，即使它已经被打包进 `.app` 中。
 
-修复方式（已经在当前项目中完成）：
+当前项目的权限策略（请勿给 Host App 开启 App Sandbox）：
 
-1. 为 Host App 和 Extension 分别添加 Entitlements 文件：
-   - `Sources/Markdown/Markdown.entitlements`
-   - `Sources/MarkdownPreview/MarkdownPreview.entitlements`
-
-2. 在两个 target 的设置中都启用沙箱，并允许用户选择的文件只读访问：
+1. **Host App (`Markdown`) 保持非沙箱（unsandboxed）**：
+   - `Sources/Markdown/Markdown.entitlements`（Debug）与 `Sources/Markdown/MarkdownRelease.entitlements`（Release）均**不包含** `com.apple.security.app-sandbox`，以支持任意本地文档打开、外部图片读取、CLI PDF 导出与 Sparkle 自动更新。
+2. **Quick Look 扩展 (`MarkdownPreview`) 与 XPC Broker (`SearchLauncher`) 启用 App Sandbox**：
+   - `Sources/MarkdownPreview/MarkdownPreview.entitlements` / `Sources/MarkdownPreview/MarkdownPreviewRelease.entitlements` 和 `Sources/SearchLauncher/SearchLauncher.entitlements` 必须包含：
 
    ```xml
-   <!-- 必须：开启 App Sandbox -->
+   <!-- 必须：仅在扩展和 XPC Broker 上开启 App Sandbox -->
    <key>com.apple.security.app-sandbox</key>
    <true/>
 
    <!-- 推荐：允许读取用户在 Finder 中选择的 markdown 文件 -->
    <key>com.apple.security.files.user-selected.read-only</key>
    <true/>
-
-   <!-- 仅限开发环境：允许调试器附加 -->
-   <key>com.apple.security.get-task-allow</key>
-   <true/>
    ```
 
-3. 在 `project.yml` 中为两个 target 指定 `CODE_SIGN_ENTITLEMENTS`（当前仓库已配置好）：
-
-   ```yaml
-   Markdown:
-     settings:
-       CODE_SIGN_ENTITLEMENTS: Sources/Markdown/Markdown.entitlements
-
-   MarkdownPreview:
-     settings:
-       CODE_SIGN_ENTITLEMENTS: Sources/MarkdownPreview/MarkdownPreview.entitlements
-   ```
+3. 在 `project.yml` 中按配置指定各 target 的 `CODE_SIGN_ENTITLEMENTS`（当前仓库已配置好，切勿修改 Host App 为沙箱）。
 
 4. 重新生成并构建工程：
 
    ```bash
-   make app
+   make app CONFIGURATION=Debug
    ```
 
 5. 再次查看插件是否被注册：
 
    ```bash
-   pluginkit -m -A -D -p com.apple.quicklook.preview | grep -i markdownquicklook
+   pluginkit -m -A -D -v -i com.xykong.Markdown.QuickLook
    ```
 
    正常情况下应能看到：
 
-   ```bash
-   com.markdownquicklook.app.MarkdownPreview(1.0)
+   ```text
+   +    com.xykong.Markdown.QuickLook(...)    /Applications/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex
    ```
 
 ### Solution: Use Xcode Debugger
@@ -116,7 +101,12 @@ log stream --predicate 'subsystem contains "QuickLook" OR subsystem contains "Ma
 
 #### 验证扩展文件完整性
 ```bash
-APP_PATH=~/Library/Developer/Xcode/DerivedData/FluxMarkdown-*/Build/Products/Debug/FluxMarkdown.app
+# 从当前仓库构建设置解析精确产物路径（与构建时使用的 CONFIGURATION 保持一致）
+CONFIG="${CONFIGURATION:-Debug}"
+BUILD_SETTINGS=$(xcodebuild -project FluxMarkdown.xcodeproj -target Markdown -configuration "$CONFIG" -showBuildSettings 2>/dev/null)
+TARGET_BUILD_DIR=$(printf '%s\n' "$BUILD_SETTINGS" | awk -F ' = ' '$1 ~ /^[[:space:]]*TARGET_BUILD_DIR$/ {print $2; exit}')
+FULL_PRODUCT_NAME=$(printf '%s\n' "$BUILD_SETTINGS" | awk -F ' = ' '$1 ~ /^[[:space:]]*FULL_PRODUCT_NAME$/ {print $2; exit}')
+APP_PATH="${TARGET_BUILD_DIR}/${FULL_PRODUCT_NAME}"
 
 # 检查扩展是否存在
 ls -la "$APP_PATH/Contents/PlugIns/MarkdownPreview.appex/Contents/MacOS"

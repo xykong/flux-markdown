@@ -191,11 +191,22 @@ for field, pat in (
     if not (isinstance(val, str) and re.fullmatch(pat, val)):
         sys.exit(f"❌ Homebrew completion receipt {receipt_path} has invalid {field!r}.")
 
+def _strict_cp_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
 cp_path = art_dir / f"publication-checkpoint-v{ver}.json"
 if not cp_path.is_file() or cp_path.is_symlink():
     sys.exit(f"❌ Missing publication checkpoint {cp_path} for v{ver}.")
 orig_cp_bytes = cp_path.read_bytes()
-orig_cp = json.loads(orig_cp_bytes.decode("utf-8"))
+try:
+    orig_cp = json.loads(orig_cp_bytes.decode("utf-8"), object_pairs_hook=_strict_cp_pairs)
+except Exception as exc:
+    sys.exit(f"❌ Malformed publication checkpoint {cp_path}: {exc}")
 if not isinstance(orig_cp, dict) or orig_cp.get("version") != ver or orig_cp.get("manifest_sha256") != mf_sha:
     sys.exit(f"❌ Publication checkpoint {cp_path} does not match manifest {mf_sha[:12]} for v{ver}.")
 if orig_cp.get("github") != "complete" or orig_cp.get("sparkle") != "complete":
@@ -302,7 +313,10 @@ try:
     if not cp_path.is_file() or cp_path.is_symlink():
         sys.exit(f"❌ Publication checkpoint {cp_path} disappeared or became a symlink before commit; refusing finalization.")
     live_cp_bytes = cp_path.read_bytes()
-    cp = json.loads(live_cp_bytes.decode("utf-8"))
+    try:
+        cp = json.loads(live_cp_bytes.decode("utf-8"), object_pairs_hook=_strict_cp_pairs)
+    except Exception as exc:
+        sys.exit(f"❌ Malformed publication checkpoint {cp_path} before commit: {exc}")
     if not isinstance(cp, dict) or cp.get("version") != ver or cp.get("manifest_sha256") != mf_sha:
         sys.exit(f"❌ Publication checkpoint {cp_path} changed to a different manifest/version before commit; refusing finalization.")
     if cp.get("github") != "complete" or cp.get("sparkle") != "complete":
@@ -448,10 +462,22 @@ load_existing_checkpoint() {
     fi
     if [ -n "$CHECKPOINT_FILE" ] && [ -f "$CHECKPOINT_FILE" ] && [ -n "$mf_sha" ]; then
         local cp_exports=""
-        if cp_exports=$(python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$mf_sha" <<'PY_CP_LOAD'
+        local cp_rc=0
+        cp_exports=$(python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$mf_sha" <<'PY_CP_LOAD'
 import json, shlex, sys
 from pathlib import Path
-cp = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+def _strict_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+try:
+    cp = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"), object_pairs_hook=_strict_pairs)
+except Exception as exc:
+    sys.stderr.write(f"❌ Refusing malformed publication checkpoint {sys.argv[1]}: {exc}\n")
+    raise SystemExit(2)
 if isinstance(cp, dict) and cp.get("version") == sys.argv[2] and cp.get("manifest_sha256") == sys.argv[3]:
     gh = str(cp.get("github") or "pending")
     sp = str(cp.get("sparkle") or "pending")
@@ -464,8 +490,11 @@ if isinstance(cp, dict) and cp.get("version") == sys.argv[2] and cp.get("manifes
     raise SystemExit(0)
 raise SystemExit(1)
 PY_CP_LOAD
-        ); then
+        ) || cp_rc=$?
+        if [ "$cp_rc" -eq 0 ]; then
             eval "$cp_exports"
+        elif [ "$cp_rc" -eq 2 ]; then
+            return 1
         fi
     fi
 }
@@ -499,14 +528,25 @@ from pathlib import Path
 
 out, ver, msha, gh, sp, hb = sys.argv[1:7]
 target = Path(out)
+def _strict_pairs(pairs):
+    out_d = {}
+    for k, v in pairs:
+        if k in out_d:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out_d[k] = v
+    return out_d
 prev = {}
-if target.is_file():
+if target.exists() or target.is_symlink():
+    if target.is_symlink() or not target.is_file():
+        sys.exit(f"❌ Refusing to overwrite invalid/symlinked publication checkpoint {target}.")
     try:
-        parsed = json.loads(target.read_text(encoding="utf-8"))
-        if isinstance(parsed, dict) and parsed.get("version") == ver and parsed.get("manifest_sha256") == msha:
-            prev = parsed
-    except Exception:
-        prev = {}
+        parsed = json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=_strict_pairs)
+    except Exception as exc:
+        sys.exit(f"❌ Refusing to overwrite malformed publication checkpoint {target} ({exc}); inspect and repair it first.")
+    if not isinstance(parsed, dict):
+        sys.exit(f"❌ Refusing to overwrite non-object publication checkpoint {target}; inspect and repair it first.")
+    if parsed.get("version") == ver and parsed.get("manifest_sha256") == msha:
+        prev = parsed
 
 def merge_channel(prev_val, cur_val):
     if prev_val == "complete" or cur_val == "complete":

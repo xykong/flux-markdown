@@ -233,10 +233,14 @@ class Round28ScriptsHardeningTests(unittest.TestCase):
             link_parent.symlink_to(src_app)
             nested_via_link = link_parent / 'Contents/NestedOut'
             r_sh = subprocess.run(
-                ['/bin/bash', str(ROOT / 'scripts/prepare-acceptance-app.sh'), '--app', str(src_app), '--output', str(nested_via_link)],
+                ['/bin/bash', str(ROOT / 'scripts/prepare-acceptance-app.sh'), str(src_app), str(nested_via_link), 'Debug'],
+                cwd=str(ROOT),
                 capture_output=True, text=True, timeout=15,
             )
             self.assertNotEqual(r_sh.returncode, 0, 'prepare-acceptance-app.sh must reject symlink-aliased overlap inside source app!')
+            self.assertIn('overlaps source bundle', r_sh.stderr, f'B-11: must fail on overlap diagnostic, not CLI usage/traceback: {r_sh.stderr!r}')
+            self.assertNotIn('Usage:', r_sh.stderr)
+            self.assertNotIn('Traceback', r_sh.stderr)
             self.assertFalse(nested_via_link.exists(), 'Must fail BEFORE creating nested output directory!')
 
             sdk_dir = tmp / 'fake-sdk'
@@ -252,6 +256,8 @@ class Round28ScriptsHardeningTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=15,
             )
             self.assertNotEqual(r_prep.returncode, 0, 'prepare.py must reject symlink-aliased overlap inside SDK!')
+            self.assertIn('overlaps SDK framework', r_prep.stderr, f'B-11: must emit specific overlap diagnostic: {r_prep.stderr!r}')
+            self.assertNotIn('Traceback', r_prep.stderr)
             self.assertFalse((sdk_dir / 'new-child').exists(), 'prepare.py must fail BEFORE mkdir!')
 
         # B28-07: test-update-locally.sh rechecks handoff after parent exit AND uses two-way HANDOFF_ACK_FILE!

@@ -355,3 +355,70 @@ test('B29-25: buildMessage truncates title and body at Unicode code point bounda
   assert.ok(text.includes('b'.repeat(1199) + '🔥'), 'Body emoji at code point 1200 must remain intact');
   assert.ok(!text.includes('tail'), 'Trailing content past the code point limit must be truncated');
 });
+
+test('B-18: PR review notifications distinguish submitted, edited, and dismissed actions while separating author from editor', async () => {
+  const run = {
+    id: 9010,
+    event: 'pull_request_review',
+    repository: { full_name: 'xykong/flux-markdown' },
+    pull_requests: [{ number: 77 }],
+  };
+  const github = {
+    rest: {
+      pulls: {
+        get: async () => ({ data: { number: 77, title: 'PR 77', html_url: `${repository.html_url}/pull/77` } }),
+        getReview: async () => ({
+          data: {
+            id: 700,
+            user: { login: 'original-reviewer' },
+            state: 'APPROVED',
+            body: 'Looks good',
+            html_url: `${repository.html_url}/pull/77#pullrequestreview-700`,
+          },
+        }),
+      },
+      issues: {
+        listEventsForTimeline: async () => ({
+          data: [
+            { event: 'review_dismissed', actor: { login: 'dismiss-maintainer' }, dismissed_review: { review_id: 700 } },
+          ],
+        }),
+      },
+    },
+  };
+
+  const makeResolvedText = async (action) => {
+    const resolved = await resolveTrustedReviewEvent({
+      run,
+      expectedRepo: 'xykong/flux-markdown',
+      github,
+      event: {
+        runId: 9010,
+        eventName: 'pull_request_review',
+        payload: {
+          action,
+          repository,
+          sender: { login: 'untrusted-sender' },
+          pull_request: { number: 77, html_url: `${repository.html_url}/pull/77` },
+          review: { id: 700, html_url: `${repository.html_url}/pull/77#pullrequestreview-700` },
+        },
+      },
+    });
+    return buildMessage(resolved.eventName, resolved.payload).content.text;
+  };
+
+  const submittedMsg = await makeResolvedText('submitted');
+  const editedMsg = await makeResolvedText('edited');
+  const dismissedMsg = await makeResolvedText('dismissed');
+
+  assert.notEqual(submittedMsg, editedMsg, 'submitted and edited review events must render distinct notification text');
+  assert.notEqual(editedMsg, dismissedMsg, 'edited and dismissed review events must render distinct notification text');
+  assert.match(submittedMsg, /审核 APPROVED（已提交）/);
+  assert.match(editedMsg, /审核 APPROVED（已修改）/);
+  assert.match(editedMsg, /审核作者：original-reviewer/);
+  assert.match(editedMsg, /编辑者：未核实/);
+  assert.doesNotMatch(editedMsg, /untrusted-sender/);
+  assert.match(dismissedMsg, /审核 APPROVED（已驳回）/);
+  assert.match(dismissedMsg, /审核作者：original-reviewer/);
+  assert.match(dismissedMsg, /操作者：dismiss-maintainer/);
+});

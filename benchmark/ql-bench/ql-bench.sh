@@ -663,9 +663,8 @@ log() { echo "$*" >&2; }
 
 benchmark_fixture() {
     local filepath="$1"
-    local row_out_file="$2"
-    local fixture_name
-    fixture_name=$(basename "$filepath")
+    local fixture_name="$2"
+    local row_out_file="$3"
     local size_kb
     size_kb=$(( $(wc -c < "$filepath") / 1024 ))
 
@@ -743,7 +742,21 @@ benchmark_fixture() {
     cold_stats=$(compute_stats_json "$cold_csv") || return $?
     warm_stats=$(compute_stats_json "$warm_csv") || return $?
 
-    printf '%s|%s|%s|%s\n' "$fixture_name" "$size_kb" "$cold_stats" "$warm_stats" > "$row_out_file"
+    # B-16: Serialize each fixture row as structured JSON (never `|`-delimited text) using the
+    # fixture-root-relative path as the unique identifier so nested directories and filenames with `|`
+    # round-trip losslessly into the final report and comparator.
+    python3 - "$row_out_file" "$fixture_name" "$size_kb" "$cold_stats" "$warm_stats" <<'PY_ROW_JSON'
+import json, sys
+from pathlib import Path
+row_path, fname, size_kb, cold_raw, warm_raw = sys.argv[1:6]
+row = {
+    "fixture": fname,
+    "size_kb": int(size_kb),
+    "cold": json.loads(cold_raw),
+    "warm": json.loads(warm_raw),
+}
+Path(row_path).write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+PY_ROW_JSON
 }
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
@@ -765,39 +778,57 @@ else
     find "$FIXTURES_DIR" -type f \( -name "*.md" -o -name "*.tsv" \) -name "*${FIXTURE_FILTER}*" -print0 > "$FIXTURE_LIST_FILE"
 fi
 FIXTURE_SORTED_FILE="$TEMP_DIR/fixtures.sorted.nul"
-python3 - "$FIXTURE_LIST_FILE" "$FIXTURE_SORTED_FILE" <<'PY_SORT_FIXTURES'
-import sys
+FIXTURE_IDS_FILE="$TEMP_DIR/fixture-ids.sorted.nul"
+python3 - "$FIXTURES_DIR" "$FIXTURE_LIST_FILE" "$FIXTURE_SORTED_FILE" "$FIXTURE_IDS_FILE" <<'PY_SORT_FIXTURES'
+import os, sys
 from pathlib import Path
-raw = Path(sys.argv[1]).read_bytes()
+
+fixtures_root = os.path.realpath(sys.argv[1])
+raw = Path(sys.argv[2]).read_bytes()
 if raw and not raw.endswith(b"\x00"):
     raise SystemExit("ERROR: Fixture discovery output was truncated (missing NUL terminator)")
 entries = sorted(p for p in raw.split(b"\x00") if p)
-Path(sys.argv[2]).write_bytes(b"".join(p + b"\x00" for p in entries))
+seen_ids = set()
+rel_ids = []
+for raw_path in entries:
+    path_str = os.fsdecode(raw_path)
+    rel = os.path.relpath(os.path.realpath(path_str), fixtures_root).replace(os.sep, "/")
+    if rel in seen_ids:
+        raise SystemExit(f"ERROR: Duplicate fixture identifier discovered before run: {rel!r}")
+    seen_ids.add(rel)
+    rel_ids.append(os.fsencode(rel))
+Path(sys.argv[3]).write_bytes(b"".join(p + b"\x00" for p in entries))
+Path(sys.argv[4]).write_bytes(b"".join(r + b"\x00" for r in rel_ids))
 PY_SORT_FIXTURES
 FIXTURE_FILES=()
 while IFS= read -r -d '' f; do
     [[ -n "$f" ]] && FIXTURE_FILES+=("$f")
 done < "$FIXTURE_SORTED_FILE"
+FIXTURE_IDS=()
+while IFS= read -r -d '' fid; do
+    [[ -n "$fid" ]] && FIXTURE_IDS+=("$fid")
+done < "$FIXTURE_IDS_FILE"
 
 if [[ ${#FIXTURE_FILES[@]} -eq 0 ]]; then
     echo "ERROR: No fixture files found in $FIXTURES_DIR"
     exit 1
 fi
 
-echo "  Fixtures: $(basename -a "${FIXTURE_FILES[@]}" | tr '\n' ' ')"
+echo "  Fixtures: ${FIXTURE_IDS[*]}"
 echo ""
 
-declare -a fixture_results=()
+declare -a fixture_row_files=()
 fixture_idx=0
 
-for filepath in "${FIXTURE_FILES[@]}"; do
+for i in "${!FIXTURE_FILES[@]}"; do
+    filepath="${FIXTURE_FILES[$i]}"
+    fixture_id="${FIXTURE_IDS[$i]}"
     fixture_idx=$((fixture_idx + 1))
-    row_file="$TEMP_DIR/row-${fixture_idx}.txt"
+    row_file="$TEMP_DIR/row-${fixture_idx}.json"
     # B32-25: Call benchmark_fixture OUTSIDE command substitution so `set -e` and explicit return
     # codes from reset_ql_cache / measure_one propagate immediately!
-    benchmark_fixture "$filepath" "$row_file"
-    row=$(cat "$row_file")
-    fixture_results+=("$row")
+    benchmark_fixture "$filepath" "$fixture_id" "$row_file"
+    fixture_row_files+=("$row_file")
 done
 
 echo ""
@@ -807,21 +838,27 @@ echo "════════════════════════�
 printf "  %-24s %6s %10s %10s %10s %10s\n" "Fixture" "Size" "Cold p50" "Cold p95" "Warm p50" "Warm p95"
 echo "  $(printf '─%.0s' {1..76})"
 
-for row in "${fixture_results[@]}"; do
-    IFS='|' read -r fname size_kb cold_stats warm_stats <<< "$row"
-    cold_p50=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d.get('median',0))" "$cold_stats")
-    cold_p95=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d.get('p95',0))" "$cold_stats")
-    warm_p50=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d.get('median',0))" "$warm_stats")
-    warm_p95=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d.get('p95',0))" "$warm_stats")
-    printf "  %-24s %5sKB %9sms %9sms %9sms %9sms\n" \
-        "$fname" "$size_kb" "$cold_p50" "$cold_p95" "$warm_p50" "$warm_p95"
-done
+python3 - "${fixture_row_files[@]}" <<'PY_PRINT_SUMMARY'
+import json, sys
+from pathlib import Path
+for rf in sys.argv[1:]:
+    row = json.loads(Path(rf).read_text(encoding="utf-8"))
+    fname = row["fixture"]
+    size_kb = row["size_kb"]
+    cold = row["cold"]
+    warm = row["warm"]
+    print(
+        f"  {fname:<24} {str(size_kb) + 'KB':>6} "
+        f"{str(cold.get('median', 0)) + 'ms':>10} {str(cold.get('p95', 0)) + 'ms':>10} "
+        f"{str(warm.get('median', 0)) + 'ms':>10} {str(warm.get('p95', 0)) + 'ms':>10}"
+    )
+PY_PRINT_SUMMARY
 
-# ─── Save JSON results atomically ONLY after all fixtures succeed (B31-34, B21) ──
+# ─── Save JSON results atomically ONLY after all fixtures succeed (B31-34, B21, B-16) ──
 TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
 LATEST_FILE="$RESULTS_DIR/ql-bench-latest.json"
 
-OUT_FILE=$(python3 - "$RESULTS_DIR" "$TIMESTAMP" "$LATEST_FILE" "$BENCH_RUNS" "${fixture_results[@]}" <<'PYEOF'
+OUT_FILE=$(python3 - "$RESULTS_DIR" "$TIMESTAMP" "$LATEST_FILE" "$BENCH_RUNS" "${fixture_row_files[@]}" <<'PYEOF'
 import datetime, errno, json, os, secrets, sys, tempfile
 from pathlib import Path
 
@@ -829,16 +866,21 @@ results_dir = Path(sys.argv[1])
 ts = sys.argv[2]
 latest_file = Path(sys.argv[3])
 expected_runs = int(sys.argv[4])
-rows = sys.argv[5:]
+row_files = sys.argv[5:]
 results = []
-for row in rows:
-    parts = row.split('|', 3)
-    if len(parts) != 4:
-        raise SystemExit(f"ERROR: malformed benchmark row: {row!r}")
-    fname, size_kb, cold_json, warm_json = parts
-    cold = json.loads(cold_json)
-    warm = json.loads(warm_json)
-    if not cold or not warm:
+seen_fixtures = set()
+for rf in row_files:
+    row = json.loads(Path(rf).read_text(encoding="utf-8"))
+    fname = row.get("fixture")
+    size_kb = row.get("size_kb")
+    cold = row.get("cold")
+    warm = row.get("warm")
+    if not isinstance(fname, str) or not fname:
+        raise SystemExit(f"ERROR: invalid fixture identifier in row {rf}: {row!r}")
+    if fname in seen_fixtures:
+        raise SystemExit(f"ERROR: duplicate fixture identifier before publishing report: {fname!r}")
+    seen_fixtures.add(fname)
+    if not isinstance(cold, dict) or not isinstance(warm, dict) or not cold or not warm:
         raise SystemExit(f"ERROR: missing stats for fixture {fname}")
     if cold.get('n') != expected_runs or warm.get('n') != expected_runs:
         raise SystemExit(

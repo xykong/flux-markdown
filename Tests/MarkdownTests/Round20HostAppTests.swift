@@ -147,6 +147,9 @@ final class Round20HostAppTests: XCTestCase {
     ) -> FeedbackFollowUpController {
         let fileURL = isolation.rootDirectory.appendingPathComponent(fileName)
         let suiteName = "com.xykong.Markdown.r20.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults().removePersistentDomain(forName: suiteName)
+        }
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.set(true, forKey: "feedback.followReplies")
         let ctrl = FeedbackFollowUpController(

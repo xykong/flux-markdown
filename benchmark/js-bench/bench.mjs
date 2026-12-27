@@ -274,6 +274,7 @@ export const INSTRUMENT_SCRIPT = `
     }
 
     result.mermaid_count = outputDiv ? outputDiv.querySelectorAll('.mermaid svg').length : 0;
+    result.mermaid_phase_observed = (tracker.mermaidStartAt !== null && tracker.mermaidEndAt !== null);
     if (tracker.mermaidStartAt !== null && tracker.mermaidEndAt !== null) {
       result.t_mermaid_ms = +Math.max(0, tracker.mermaidEndAt - tracker.mermaidStartAt).toFixed(3);
     } else if (!tracker.mermaidStarted && result.mermaid_count === 0) {
@@ -292,9 +293,14 @@ export const INSTRUMENT_SCRIPT = `
 })();
 `;
 
+export const EXPECTED_MERMAID_COUNTS = {
+  '05-mermaid.md': 8,
+};
+
 export function validatePhaseTimings(result, fixtureName) {
-  // B15: Reject any render that logged ERROR, displayed error UI, failed to reach completed status
-  // on a newly observed generation, or omitted expected fixture content!
+  // B15 & B-15: Reject any render that logged ERROR, displayed error UI, failed to reach completed status
+  // on a newly observed generation, omitted expected fixture content, or rendered fewer/more Mermaid
+  // diagrams (or skipped Mermaid phase execution) than declared for the fixture!
   if (result?.had_error_log === true) {
     throw new Error(`Render logged ERROR for ${fixtureName}: ${JSON.stringify(result)}`);
   }
@@ -312,6 +318,19 @@ export function validatePhaseTimings(result, fixtureName) {
   }
   if (result?.has_expected_content !== true) {
     throw new Error(`Rendered DOM did not contain expected fixture content for ${fixtureName}: ${JSON.stringify(result)}`);
+  }
+  const expectedMermaid = EXPECTED_MERMAID_COUNTS[fixtureName] ?? 0;
+  if (expectedMermaid > 0) {
+    if (result?.mermaid_count !== expectedMermaid) {
+      throw new Error(
+        `Mermaid diagram count mismatch for ${fixtureName}: expected ${expectedMermaid}, got ${JSON.stringify(result?.mermaid_count)}`
+      );
+    }
+    if (result?.mermaid_phase_observed !== true) {
+      throw new Error(
+        `Missing Mermaid phase timing evidence for ${fixtureName} (expected ${expectedMermaid} diagrams): ${JSON.stringify(result)}`
+      );
+    }
   }
   const isFiniteNonNeg = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
   if (!isFiniteNonNeg(result?.t_js_total_ms)) {

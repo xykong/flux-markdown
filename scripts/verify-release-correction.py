@@ -26,14 +26,31 @@ RELEASE_METADATA_FIELDS = (
     "prerelease",
     "published_at",
 )
-POST_PATCH_METADATA_FIELDS = (
-    "tag_name",
-    "target_commitish",
-    "name",
-    "draft",
-    "prerelease",
-    "published_at",
-)
+
+
+def _atomic_write_text(dest: Path, text: str) -> None:
+    """B-02: Write UTF-8 text atomically via temp file + fsync + replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _require_positive_release_id(release: dict, label: str) -> int:
+    raw_id = release.get("id")
+    if type(raw_id) is not int or raw_id <= 0:
+        _fail(f"Missing or invalid positive integer release id in {label}: {raw_id!r}")
+    return raw_id
 
 
 def _fail(msg: str) -> None:
@@ -304,6 +321,8 @@ def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
     if not notes_path.is_file() or notes_path.is_symlink():
         _fail(f"Missing notes-after.md in {root}")
 
+    _require_positive_release_id(old, "release-before.json")
+    _require_positive_release_id(current, "release-current.json")
     if current.get("body") != old.get("body"):
         _fail("Concurrent body edit detected: merge latest release body before publishing")
     for field in RELEASE_METADATA_FIELDS:
@@ -327,9 +346,11 @@ def cmd_verify_release_readback(args: argparse.Namespace) -> int:
         _fail(f"Missing notes-after.md in {root}")
     expected_body = notes_path.read_text(encoding="utf-8")
 
+    _require_positive_release_id(old, "release-before.json")
+    _require_positive_release_id(new, "release-after.json")
     if new.get("body") != expected_body:
         _fail("Post-PATCH readback body differs from notes-after.md")
-    for field in POST_PATCH_METADATA_FIELDS:
+    for field in RELEASE_METADATA_FIELDS:
         if new.get(field) != old.get(field):
             _fail(f"Post-PATCH metadata field {field!r} changed unexpectedly: {old.get(field)!r} -> {new.get(field)!r}")
     if _normalized_assets(new, "release-after.json") != _normalized_assets(old, "release-before.json"):

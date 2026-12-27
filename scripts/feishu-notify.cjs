@@ -118,20 +118,25 @@ async function resolveTrustedReviewEvent({ run, event, expectedRepo, github }) {
         throw new Error('Unexpected review URL from GitHub API');
       }
       const reviewAuthor = review.user?.login || 'GitHub';
-      const isDismissed = action === 'dismissed' || String(review.state || '').toUpperCase() === 'DISMISSED';
+      const effectiveAction = action || 'submitted';
+      const isDismissed = effectiveAction === 'dismissed' || String(review.state || '').toUpperCase() === 'DISMISSED';
+      const isEdited = effectiveAction === 'edited';
       const dismissalActor = isDismissed
         ? await findReviewDismissalActor({ github, owner, repo, prNumber, reviewId })
         : null;
       return {
         eventName: 'pull_request_review',
         payload: {
-          action: action || 'submitted',
+          action: effectiveAction,
           repository: trustedRepo,
-          sender: isDismissed ? (dismissalActor ? { login: dismissalActor } : undefined) : { login: reviewAuthor },
+          sender: isDismissed
+            ? (dismissalActor ? { login: dismissalActor } : undefined)
+            : (isEdited ? undefined : { login: reviewAuthor }),
           pull_request: trustedPR,
           review: {
             state: review.state,
             author: reviewAuthor,
+            editor: null,
             dismissalActor,
             body: review.body || '',
             html_url: review.html_url,
@@ -268,16 +273,29 @@ function buildMessage(event, payload, mention = '') {
     }
   }
   if (payload.review) {
-    action = `审核 ${clean(payload.review.state, 80)}`;
+    const reviewActions = { submitted: '已提交', edited: '已修改', dismissed: '已驳回' };
+    const reviewActionText = payload.action
+      ? (reviewActions[payload.action] || clean(payload.action, 80))
+      : '已提交';
+    action = `审核 ${clean(payload.review.state, 80)}（${reviewActionText}）`;
     detail = payload.review.body;
     link = payload.review.html_url || link;
     const isDismissed = payload.action === 'dismissed' || String(payload.review.state || '').toUpperCase() === 'DISMISSED';
+    const isEdited = payload.action === 'edited';
     const isUnverified = Boolean(payload.review.unverified) || String(payload.review.state || '').toLowerCase() === 'unverified';
-    const reviewAuthor = payload.review.author || payload.review.user?.login || (!isDismissed && !isUnverified ? payload.sender?.login : '');
+    const reviewAuthor = payload.review.author || payload.review.user?.login || (!isDismissed && !isEdited && !isUnverified ? payload.sender?.login : '');
+    const verifiedEditor = isEdited
+      ? (payload.review.editor || (payload.review.editor === undefined && payload.sender?.login ? payload.sender.login : ''))
+      : '';
     const dismissalActor = payload.review.dismissalActor || (isDismissed && payload.review.author && payload.sender?.login ? payload.sender.login : '');
     actorLines = [];
     if (reviewAuthor) {
       actorLines.push(`审核作者：${clean(reviewAuthor, 100)}`);
+    } else if (isUnverified || !isDismissed) {
+      actorLines.push('审核作者：未核实');
+    }
+    if (isEdited) {
+      actorLines.push(verifiedEditor ? `编辑者：${clean(verifiedEditor, 100)}` : '编辑者：未核实');
     }
     if (isDismissed && dismissalActor) {
       actorLines.push(`操作者：${clean(dismissalActor, 100)}`);

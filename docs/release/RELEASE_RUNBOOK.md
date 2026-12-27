@@ -102,7 +102,7 @@ if [ -f "build/artifacts/publication-checkpoint-v${release_version}.json" ]; the
 fi
 ```
 
-> 恢复历史未完成版本的 Homebrew 渠道时，**严禁**运行无版本限定的 `./scripts/publish-release.sh`（该命令始终读取当前 `.version`）：若存在匹配的交接文件 `../homebrew-tap/.flux-cask-pending-v<version>.json`，请直接运行下方按版本受保护的 `--resume-manual <version>`；若已确认推送并写入 `homebrew-verified-v<version>.json`，请运行 `./scripts/publish-release.sh --finalize-homebrew <version>` 完成检查点闭环。
+> 恢复历史未完成版本的 Homebrew 渠道时，**严禁**运行无版本限定的 `./scripts/publish-release.sh`（该命令始终读取当前 `.version`）：若存在匹配的交接文件 `../homebrew-tap/.flux-cask-pending-v<version>.json`（即使远端已推送、检查点最终化曾瞬时失败），请始终运行下方按版本受保护的 `./scripts/update-homebrew-cask.sh --resume-manual <version>` 以完成检查点闭环并安全清理交接文件；仅当已确认写入 `homebrew-verified-v<version>.json` 且**不存在**待处理交接文件时，才单独运行 `./scripts/publish-release.sh --finalize-homebrew <version>`。
 
 按实际返回码与按版本检查点区分处理（脚本先验证签名/manifest，再公开 GitHub，推送 Sparkle，最后处理 Homebrew；后续失败不能说“全部没发布”，也不能说“全部成功”）：
 

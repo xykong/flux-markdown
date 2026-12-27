@@ -861,28 +861,41 @@ PY_WAIT_FIN_REL
             require_formal_finalize=1
         fi
         if [ "$require_formal_finalize" -eq 1 ]; then
+            local retry_cmd
+            if [ -e "$PENDING_MANUAL_FILE" ] || [ -L "$PENDING_MANUAL_FILE" ]; then
+                retry_cmd="HOMEBREW_TAP_DIR=$(printf '%q' "$TAP_DIR") $(printf '%q' "$SCRIPT_DIR/update-homebrew-cask.sh") --resume-manual $(printf '%q' "$VERSION")"
+            else
+                retry_cmd="HOMEBREW_TAP_DIR=$(printf '%q' "$TAP_DIR") $(printf '%q' "$fin_script") --finalize-homebrew $(printf '%q' "$VERSION")"
+            fi
             if [ -L "$cp_file" ] || [ ! -f "$cp_file" ] || [ ! -r "$cp_file" ]; then
                 echo "❌ Homebrew remote verification succeeded (receipt saved at $receipt_file), but required publication checkpoint $cp_file is missing or unreadable; retaining pending handoff $PENDING_MANUAL_FILE." >&2
-                printf '   Recovery: HOMEBREW_TAP_DIR=%s bash %s --finalize-homebrew %s\n' "$(printf '%q' "$TAP_DIR")" "$(printf '%q' "$fin_script")" "$(printf '%q' "$VERSION")" >&2
+                printf '   Recovery: %s\n' "$retry_cmd" >&2
                 return 1
             fi
             if [ ! -x "$fin_script" ]; then
                 echo "❌ Homebrew remote verification succeeded (receipt saved at $receipt_file), but publisher finalizer $fin_script is not executable; retaining pending handoff $PENDING_MANUAL_FILE." >&2
-                printf '   Recovery: chmod +x %s && HOMEBREW_TAP_DIR=%s %s --finalize-homebrew %s\n' "$(printf '%q' "$fin_script")" "$(printf '%q' "$TAP_DIR")" "$(printf '%q' "$fin_script")" "$(printf '%q' "$VERSION")" >&2
+                printf '   Recovery: chmod +x %s && %s\n' "$(printf '%q' "$fin_script")" "$retry_cmd" >&2
                 return 1
             fi
             if ! HOMEBREW_TAP_DIR="$TAP_DIR" "$SCRIPT_DIR/publish-release.sh" --finalize-homebrew "$VERSION"; then
                 echo "⚠️  Homebrew remote verification succeeded, but finalizing publication checkpoint failed; retaining pending handoff $PENDING_MANUAL_FILE. Run:" >&2
-                printf '   HOMEBREW_TAP_DIR=%s %s --finalize-homebrew %s\n' "$(printf '%q' "$TAP_DIR")" "$(printf '%q' "$fin_script")" "$(printf '%q' "$VERSION")" >&2
+                printf '   %s\n' "$retry_cmd" >&2
                 return 1
             fi
             if ! python3 - "$cp_file" "$VERSION" "$bound_mf_sha" <<'PY_VERIFY_CP_DONE'
 import json, sys
 from pathlib import Path
+def _strict_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
 cp, ver, mf_sha = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 if cp.is_symlink() or not cp.is_file():
     raise SystemExit(1)
-data = json.loads(cp.read_text(encoding="utf-8"))
+data = json.loads(cp.read_text(encoding="utf-8"), object_pairs_hook=_strict_pairs)
 if not isinstance(data, dict) or data.get("version") != ver or data.get("homebrew") != "complete":
     raise SystemExit(1)
 if mf_sha and data.get("manifest_sha256") != mf_sha:
