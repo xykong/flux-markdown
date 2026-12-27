@@ -273,5 +273,9 @@ export class ReadingStatus {
         document.removeEventListener('reading-heading', this.heading);
         document.removeEventListener('reading-visibility-changed', this.visibilityChanged);
         window.removeEventListener('scroll', this.schedule); window.removeEventListener('resize', this.schedule);
+        this.file.remove();
+        this.path.remove();
+        this.progress.remove();
+        this.updated.remove();
     }
 }

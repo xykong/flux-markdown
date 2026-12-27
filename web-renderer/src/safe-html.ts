@@ -1,5 +1,5 @@
 import DOMPurify from 'dompurify';
-import { isLocalFileURL, isValidSrcsetDescriptor, parseSrcset } from './image-source';
+import { eligiblePrecedingPictureSources, isLocalFileURL, isValidSrcsetDescriptor, parseSrcset } from './image-source';
 
 export function sanitizeMathHTML(html: string): string {
     return sanitizeMathOutput(html).html;
@@ -220,15 +220,12 @@ function enforceSanitizedSrcsets(fragment: DocumentFragment): void {
     // image preparation registers an owned error instead of silently passing export (W14-06, W18-13).
     fragment.querySelectorAll('img').forEach(img => {
         const pic = img.closest('picture');
-        const hasInvalidPicSource = Boolean(pic && Array.from(pic.children).some(c =>
-            c.tagName === 'SOURCE' && invalidSrcsetNodes.has(c)
-        ));
+        const activePicSources = pic ? eligiblePrecedingPictureSources(pic, img) : [];
+        const hasInvalidPicSource = activePicSources.some(c => invalidSrcsetNodes.has(c));
         if (!invalidSrcsetNodes.has(img) && !hasInvalidPicSource) return;
         const hasSrc = Boolean(img.getAttribute('src')?.trim());
         const hasSrcset = Boolean(img.getAttribute('srcset')?.trim());
-        const hasPicSource = Boolean(pic && Array.from(pic.children).some(c =>
-            c.tagName === 'SOURCE' && Boolean(c.getAttribute('srcset')?.trim())
-        ));
+        const hasPicSource = activePicSources.some(c => Boolean(c.getAttribute('srcset')?.trim()));
         if (!hasSrc && !hasSrcset && !hasPicSource) {
             img.setAttribute('data-invalid-image-source', 'true');
         }

@@ -192,18 +192,31 @@ function prepareTypstMathForTranspile(typstCode: string): { cleaned: string; lit
             continue;
         }
         if (ch === '\\') {
-            // In Typst math, `\/` is an escaped literal slash (not a fraction operator), while `\\` is escaped backslash.
+            // In Typst math, `\` followed by whitespace or EOF is a line break (`\\` in LaTeX),
+            // while `\` followed by ASCII punctuation (`\/`, `\~`, `\*`, `\%`, `\\`, etc.) is an
+            // escaped literal character. Protect punctuation escapes unsupported by `tex2typst`
+            // via literal placeholders so they reach MathJax as escaped `\text{...}` (R43 F-14).
             if (i + 1 < len) {
-                if (typstCode[i + 1] === '/') {
-                    emitLiteralToken('/');
+                const next = typstCode[i + 1];
+                if (/\s/.test(next) || next === '#' || next === '$' || next === '&' || next === '_') {
+                    out.push(ch, next);
+                } else if (/[!-/:-@[-`{-~]/.test(next)) {
+                    emitLiteralToken(next);
                 } else {
-                    out.push(ch, typstCode[i + 1]);
+                    out.push(ch, next);
                 }
                 i += 2;
             } else {
                 out.push(ch);
                 i++;
             }
+            continue;
+        }
+        // R43 F-13: Map Typst double map arrow shorthand `|=>` (`sym.arrow.r.double.bar`, U+2907)
+        // outside strings, comments, and escapes so MathJax does not fail on undefined `\Mapsto`.
+        if (ch === '|' && typstCode.startsWith('|=>', i)) {
+            out.push('⤇');
+            i += 3;
             continue;
         }
         // F-06: Match complete Typst squiggly arrow shorthands longest-first outside strings,

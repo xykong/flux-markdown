@@ -912,4 +912,15 @@ export function diagramActionResult(id: string, generation: string, status: stri
     else if (status === 'openApp') showWorkflowStatus(s.openApp);
     else if (status === 'failed') showWorkflowStatus(s.actionUnavailable);
 }
-window.addEventListener('diagramAction', event => { const { host, action } = (event as CustomEvent<{ host: Element; action: string }>).detail; requestDiagramAction(host, action); });
+const DIAGRAM_ACTION_LISTENER_KEY = Symbol.for('flux.diagramActions.disposeListener');
+const actionListenerHost = window as Window & { [DIAGRAM_ACTION_LISTENER_KEY]?: () => void };
+actionListenerHost[DIAGRAM_ACTION_LISTENER_KEY]?.();
+const onDiagramActionEvent = (event: Event) => {
+    const detail = (event as CustomEvent<{ host: Element; action: string }>).detail;
+    if (!detail) return;
+    requestDiagramAction(detail.host, detail.action);
+};
+window.addEventListener('diagramAction', onDiagramActionEvent);
+actionListenerHost[DIAGRAM_ACTION_LISTENER_KEY] = () => {
+    window.removeEventListener('diagramAction', onDiagramActionEvent);
+};

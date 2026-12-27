@@ -127,6 +127,7 @@ describe('Round 25 Codex audit regressions (W25-01..W25-19)', () => {
         document.documentElement.style.removeProperty('--zoom-scale');
         window.getSelection()?.removeAllRanges();
         delete (window as unknown as { webkit?: unknown }).webkit;
+        window.resetDocumentSurface?.();
         window.setQuickLookFollow(false);
     });
 
@@ -548,8 +549,11 @@ describe('Round 25 Codex audit regressions (W25-01..W25-19)', () => {
 
         // Start an automatic update whose async math pauses while user scrolls up!
         let releaseMath!: () => void;
+        let markMathStarted!: () => void;
+        const mathStarted = new Promise<void>(resolve => { markMathStarted = resolve; });
         renderMathSourcesMock.mockImplementationOnce(() => new Promise(resolve => {
             releaseMath = () => resolve({ css: '', items: [], errors: [] });
+            markMathStarted();
         }));
         const pendingUpdate = window.renderMarkdown(hugeDoc + '\n$x$\n', {
             context: 'quicklook',
@@ -558,6 +562,7 @@ describe('Round 25 Codex audit regressions (W25-01..W25-19)', () => {
             documentId: 'doc-w25-13',
             documentGeneration: 'gen-w25-13-b',
         });
+        await mathStarted;
         await flushTimersAndMicrotasks(20);
         Object.defineProperty(document.documentElement, 'scrollHeight', { configurable: true, value: 2000 });
         Object.defineProperty(window, 'innerHeight', { configurable: true, value: 600 });

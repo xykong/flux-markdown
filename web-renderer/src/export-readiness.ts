@@ -1,5 +1,7 @@
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { shellElementById } from './reading-controls';
+import { eligiblePrecedingPictureSources } from './image-source';
+import { isAuthorHiddenElement } from './authored-visibility';
 
 export type DiagramEngineKind = 'mermaid' | 'vega' | 'graphviz' | 'typst';
 export type ImageBlockerCategory = 'local' | 'remote' | 'embedded' | 'mixed';
@@ -92,8 +94,8 @@ export function hasEligibleImageSource(img: HTMLImageElement, requireOwned = fal
     if (img.getAttribute('srcset')?.trim()) return true;
     const picture = img.closest('picture');
     if (picture) {
-        for (const child of Array.from(picture.children)) {
-            if (child.tagName === 'SOURCE' && child.getAttribute('srcset')?.trim()) {
+        for (const child of eligiblePrecedingPictureSources(picture, img)) {
+            if (child.getAttribute('srcset')?.trim()) {
                 return true;
             }
         }
@@ -175,7 +177,10 @@ function classifyImageElement(el: Element): { category?: ImageBlockerCategory; c
         el.tagName.toLowerCase() === 'img'
         && (
             !!el.getAttribute('srcset')?.trim()
-            || !!el.closest('picture')?.querySelector(':scope > source[srcset]')
+            || (() => {
+                const pic = el.closest('picture');
+                return !!pic && eligiblePrecedingPictureSources(pic, el as HTMLImageElement).some(s => Boolean(s.getAttribute('srcset')?.trim()));
+            })()
         )
     ) {
         return { category: 'mixed', canChooseImageFolder: false };
@@ -191,6 +196,7 @@ function buildImageExportError(
 ): ImageExportError {
     const failed = new Set<Element>();
     for (const el of Array.from(root.querySelectorAll('img.image-load-failed, svg image.image-load-failed'))) {
+        if (isAuthorHiddenElement(el, root, { includeAriaHidden: false })) continue;
         if (!requireOwned || isRendererOwned(el, 'error-node')) {
             failed.add(el);
         }
@@ -215,9 +221,9 @@ function buildImageExportError(
 function hasFailureMatch(root: HTMLElement, selector: string, requireOwned: boolean): boolean {
     const matches = root.querySelectorAll(selector);
     if (!matches.length) return false;
-    if (!requireOwned) return true;
     for (const el of Array.from(matches)) {
-        if (isRendererOwned(el, 'error-node')) return true;
+        if (isAuthorHiddenElement(el, root, { includeAriaHidden: false })) continue;
+        if (!requireOwned || isRendererOwned(el, 'error-node')) return true;
     }
     return false;
 }
@@ -372,13 +378,17 @@ export async function waitForExportReady(
             const resolvedSvgHrefInPass = new Map<Element, string>();
 
             try {
-                const imgs = Array.from(root.querySelectorAll('img')).filter(img => hasEligibleImageSource(img, requireOwnedErrors));
+                const imgs = Array.from(root.querySelectorAll('img')).filter(
+                    img => !isAuthorHiddenElement(img, root, { includeAriaHidden: false }) && hasEligibleImageSource(img, requireOwnedErrors)
+                );
                 forceEagerImages(imgs);
                 for (const img of imgs) {
                     initialSrcByImg.set(img, imageCandidateKey(img));
                 }
 
-                const svgImages = Array.from(root.querySelectorAll('svg image'));
+                const svgImages = Array.from(root.querySelectorAll('svg image')).filter(
+                    svgImg => !isAuthorHiddenElement(svgImg, root, { includeAriaHidden: false })
+                );
                 // Pass 1 (W14-16): validate ALL immediate SVG image failures synchronously BEFORE
                 // creating any derived tracker/probe promises so an early throw can never leave an
                 // unhandled rejection on an earlier pending image!
@@ -583,8 +593,12 @@ export async function waitForExportReady(
             // No bare awaits occur here: if any image switched candidate, became incomplete, or
             // still needs a zero-width decode, another bounded pass runs inside the deadline/abort race.
             assertNoDocumentErrors();
-            const postImgs = Array.from(root.querySelectorAll('img')).filter(img => hasEligibleImageSource(img, requireOwnedErrors));
-            const postSvgImgs = Array.from(root.querySelectorAll('svg image'));
+            const postImgs = Array.from(root.querySelectorAll('img')).filter(
+                img => !isAuthorHiddenElement(img, root, { includeAriaHidden: false }) && hasEligibleImageSource(img, requireOwnedErrors)
+            );
+            const postSvgImgs = Array.from(root.querySelectorAll('svg image')).filter(
+                svgImg => !isAuthorHiddenElement(svgImg, root, { includeAriaHidden: false })
+            );
             let needsAnotherPass = false;
 
             for (const svgImg of postSvgImgs) {

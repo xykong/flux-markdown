@@ -34,6 +34,7 @@ export function createDiagramZoomControls(className: string, changed: () => void
         button.textContent = ['−', '100%', '+'][index]; element.append(button); return button;
     });
     const exportButtons: HTMLButtonElement[] = [];
+    let focusButton: HTMLButtonElement | null = null;
     const currentMinimum = () => element.closest('body > section#diagram-focus[role="dialog"]') ? 0.001 : minimum;
     function updateExportButtons(): void {
         const unavailableHint = unavailableReason === 'formula-error'
@@ -59,6 +60,7 @@ export function createDiagramZoomControls(className: string, changed: () => void
         buttons[1].disabled = !ready;
         buttons[2].disabled = !ready || factor >= maximum - 1e-8;
         buttons[1].textContent = `${Math.round(factor * 100)}%`;
+        if (focusButton) focusButton.disabled = !ready;
         updateExportButtons();
     }
     function setFactor(value: number): void {
@@ -76,8 +78,13 @@ export function createDiagramZoomControls(className: string, changed: () => void
     return {
         element,
         get factor(): number { return factor; },
+        get ready(): boolean { return ready; },
         setFactor,
         setReady(value: boolean): void { ready = value; update(); },
+        registerFocusButton(button: HTMLButtonElement): void {
+            focusButton = button;
+            button.disabled = !ready;
+        },
         setExportAvailable(value: boolean, reason: DiagramExportUnavailableReason = 'external-svg'): void {
             exportAvailable = value;
             if (!value) unavailableReason = reason;
@@ -99,13 +106,20 @@ export function createDiagramZoomControls(className: string, changed: () => void
     };
 }
 
-export type DiagramZoomControls = ReturnType<typeof createDiagramZoomControls>;
+export type DiagramZoomControls = Omit<ReturnType<typeof createDiagramZoomControls>, 'ready' | 'registerFocusButton'> & {
+    readonly ready?: boolean;
+    registerFocusButton?: (button: HTMLButtonElement) => void;
+};
 const diagramControls = new WeakMap<Element, DiagramZoomControls>();
 export function registerDiagramZoom(host: Element, controls: DiagramZoomControls): void {
     diagramControls.set(host, controls);
     const s = workflowLabels();
-    const focus = workflowButton('⛶', () => window.dispatchEvent(new CustomEvent('focusDiagram', { detail: { host } })));
+    const focus = workflowButton('⛶', () => {
+        if (focus.disabled) return;
+        window.dispatchEvent(new CustomEvent('focusDiagram', { detail: { host } }));
+    });
     focus.title = s.focus; focus.setAttribute('aria-label', s.focus); focus.dataset.diagramAction = 'focus';
+    controls.registerFocusButton?.(focus);
     const menu = document.createElement('details'); menu.className = 'diagram-export-menu';
     const summary = document.createElement('summary'); summary.textContent = '⋯'; summary.setAttribute('aria-label', s.copy + ' / ' + s.png + ' / ' + s.svg);
     const options = document.createElement('div'); options.className = 'diagram-export-options'; menu.append(summary, options);

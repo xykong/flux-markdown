@@ -45,3 +45,35 @@ test('F-15: Re-importing renderer entry across module resets never accumulates d
     expect(linkSpy).toHaveBeenCalledTimes(1);
     expect(linkSpy).toHaveBeenCalledWith('https://example.org');
 });
+
+test('R43 F-18: Re-evaluating entry module on the same DOM aborts outgoing progressive render and disposes shell UI', async () => {
+    jest.resetModules();
+    buildShellDOM();
+    window.webkit = {
+        messageHandlers: {
+            logger: { postMessage: jest.fn() },
+        },
+    };
+    await import('../src/index');
+
+    const longOldDoc = `${'A'.repeat(25_000)}\n\nOLDTAIL`;
+    const oldPromise = window.renderMarkdown(longOldDoc, { context: 'app', progressive: true });
+    expect(window.lastRenderStatus().status).toBe('pending');
+
+    // Re-evaluate the entry module against the SAME live DOM without rebuilding document.body!
+    jest.resetModules();
+    await import('../src/index');
+
+    const newPromise = window.renderMarkdown('# Fresh\n\n> Quoted\n\nB', { context: 'app', progressive: true });
+    await Promise.all([oldPromise, newPromise]);
+
+    const preview = document.getElementById('markdown-preview')!;
+    expect(preview.textContent).toContain('Fresh');
+    expect(preview.textContent).toContain('B');
+    expect(preview.textContent).not.toContain('OLDTAIL');
+    expect(document.querySelectorAll('#search-container .search-toolbar')).toHaveLength(1);
+    expect(document.querySelectorAll('#collapse-btn-container .blockquote-collapse-toggle')).toHaveLength(1);
+    expect(document.querySelectorAll('#help-overlay')).toHaveLength(1);
+    expect(document.querySelectorAll('#toc-container .toc-nav')).toHaveLength(1);
+    expect(document.querySelector('#toc-container .toc-nav')?.textContent).toContain('Fresh');
+});

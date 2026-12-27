@@ -5,6 +5,8 @@ import { captureReadingState, getReadingNavigationRevision, restoreReadingState,
 import { clearPendingDiagramZoom, getCurrentReadingZoom } from './reading-zoom';
 import { isPlainTab } from './keyboard-shortcuts';
 import { isRendererOwned } from './renderer-owned';
+import { shellElementById } from './reading-controls';
+import { isAuthorHiddenElement } from './authored-visibility';
 let closeCurrent: ((restoreState?: boolean) => void) | undefined;
 let suspendCurrentForPrint: (() => (() => void) | undefined) | undefined;
 let activeFocusEntry: { host: HTMLElement; placeholder: Comment; savedState: ReadingState; openedNavRev: number } | undefined;
@@ -97,6 +99,14 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     if (typeof window.hideHelp === 'function') window.hideHelp();
     const entry=diagramForHost(host);
     if(!entry || !host.isConnected)return false;
+    // R43 F-17: Refuse to open Focus on an author-hidden or failed drawing.
+    const previewRoot = shellElementById('markdown-preview');
+    if (
+        isAuthorHiddenElement(entry.drawing, previewRoot, { includeAriaHidden: false })
+        || entry.drawing.classList.contains('image-load-failed')
+    ) {
+        return false;
+    }
     ++focusRevision;
     saveReadingState();
     const state=captureReadingState(), factor=entry.controls.factor;
@@ -271,4 +281,18 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
     return true;
 }
-window.addEventListener('focusDiagram',event=>openDiagramFocus((event as CustomEvent<{host:HTMLElement}>).detail.host));
+const FOCUS_DIAGRAM_LISTENER_KEY = Symbol.for('flux.diagramFocus.disposeListener');
+const focusListenerHost = window as Window & { [FOCUS_DIAGRAM_LISTENER_KEY]?: () => void };
+focusListenerHost[FOCUS_DIAGRAM_LISTENER_KEY]?.();
+const onFocusDiagramEvent = (event: Event) => {
+    const host = (event as CustomEvent<{ host: HTMLElement }>).detail?.host;
+    if (!host) return;
+    const entry = diagramForHost(host);
+    if (!entry || entry.controls.ready === false) return;
+    openDiagramFocus(host);
+};
+window.addEventListener('focusDiagram', onFocusDiagramEvent);
+focusListenerHost[FOCUS_DIAGRAM_LISTENER_KEY] = () => {
+    closeCurrent?.(false);
+    window.removeEventListener('focusDiagram', onFocusDiagramEvent);
+};

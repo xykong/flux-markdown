@@ -3,6 +3,7 @@ import { createDiagramZoomControls, registerDiagramZoom } from './diagram-zoom-c
 import { diagramExportUnavailableReason, recordDiagramHostSourceRange } from './diagram-actions';
 import { closeDiagramFocus } from './diagram-focus';
 import { markRendererOwned } from './renderer-owned';
+import { isAuthorHiddenElement } from './authored-visibility';
 
 export type SVGZoomHandle = (() => void) & {
     extend: (roots: readonly Element[]) => void;
@@ -52,6 +53,9 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
         const addedEntries: SVGZoomEntry[] = [];
         for (const img of imgs) {
             if (registeredImages.has(img) || img.closest('.svg-image-diagram')) continue;
+            // R43 F-17: Skip explicitly author-hidden SVG images/links while preserving revealable
+            // renderer-collapsed blockquotes and closed `<details>` containers.
+            if (isAuthorHiddenElement(img, root, { includeAriaHidden: false })) continue;
             const parent = img.parentElement;
             const content = parent?.tagName === 'A' && onlyChild(parent, img) ? parent : img;
             const paragraph = content.parentElement;
@@ -112,7 +116,11 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
         const focused = !!entry.host.closest('#diagram-focus');
         if (focused) { entry.img.style.maxWidth = 'none'; entry.img.style.width = entry.img.naturalWidth + 'px'; }
         const width = readingRect(entry.img).width / (focused ? 1 : (parseFloat(root.style.getPropertyValue('zoom')) || 1));
-        const ready = entry.img.naturalWidth > 0 && width > 0;
+        const hiddenByAuthor = isAuthorHiddenElement(entry.img, root, { includeAriaHidden: false });
+        const ready = !hiddenByAuthor
+            && !entry.img.classList.contains('image-load-failed')
+            && entry.img.naturalWidth > 0
+            && width > 0;
         entry.controls.setReady(ready);
         // Determine SVG export availability independently of zoom readiness via shared check (W24-13).
         const unavailableReason = diagramExportUnavailableReason(entry.host);
@@ -152,10 +160,14 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
     const mutation = new MutationObserver(layout);
     mutation.observe(root, { attributes: true, attributeFilter: ['style', 'class'] });
     window.addEventListener('resize', layout);
+    document.addEventListener('reading-visibility-changed', layout);
+    root.addEventListener('toggle', layout, true);
     layout();
 
     const dispose = (() => {
         resize?.disconnect(); mutation.disconnect(); window.removeEventListener('resize', layout);
+        document.removeEventListener('reading-visibility-changed', layout);
+        root.removeEventListener('toggle', layout, true);
         // Restore any SVG host currently moved into Diagram Focus BEFORE unwrapping so closing Focus
         // cannot discard the sole image inside the removed modal dialog (W8-01).
         if (entries.some(entry => !!entry.host.closest('#diagram-focus'))) {

@@ -5,16 +5,20 @@ import {
     copyPending,
     detectUnresolvedPrefixContext,
     documentSelection,
+    hasUnaccountedFollowDomOrder,
+    hasUnclosedHtmlTagInPrefix,
     lastBlockLine,
     lineStart,
     queryRoots,
     uniqueHeadingSlug,
     waitForSafeCommit,
 } from './follow-file';
+import { isAuthorHiddenElement } from './authored-visibility';
 import { isCommandOrControlOnly } from './keyboard-shortcuts';
 import { installSelectionCopy } from './selection-copy';
 import { clearRenderedSource, copySelectionWithFormat, type DefaultCopyFormat, rememberRenderedSource } from './selection-content';
 import {
+    eligiblePrecedingPictureSources,
     filePathToBaseHref,
     isAbsoluteLocalImageSource,
     isLocalFileURL,
@@ -1183,18 +1187,24 @@ function buildMd(
         const srcIndex = token.attrIndex('src');
         if (srcIndex >= 0 && token.attrs) {
             const originalSrc = token.attrs[srcIndex][1];
-            const renderEnv = env as RenderOptions;
-            const isLocalOrig = isAbsoluteLocalImageSource(originalSrc) || !!relativeImageSource(originalSrc);
-            if (isLocalOrig) token.attrSet('data-image-provenance', 'local');
-            else if (isRemoteImageSource(originalSrc)) token.attrSet('data-image-provenance', 'remote');
-            if (renderEnv.canChooseImageFolder && isLocalOrig) token.attrSet('data-choose-image-folder', 'true');
-            if (isRemoteImageSource(originalSrc)) token.attrSet('referrerpolicy', 'no-referrer');
-            if (relativeImageSource(originalSrc)) token.attrSet('data-original-image-source', originalSrc);
-            token.attrs[srcIndex][1] = resolveImageSource(originalSrc, renderEnv);
+            if (!originalSrc.trim()) {
+                // R43 F-12: Leave an empty Markdown image destination (`![empty]()`) as an
+                // alt-only placeholder instead of resolving against `baseUrl` into the document directory.
+                token.attrs.splice(srcIndex, 1);
+            } else {
+                const renderEnv = env as RenderOptions;
+                const isLocalOrig = isAbsoluteLocalImageSource(originalSrc) || !!relativeImageSource(originalSrc);
+                if (isLocalOrig) token.attrSet('data-image-provenance', 'local');
+                else if (isRemoteImageSource(originalSrc)) token.attrSet('data-image-provenance', 'remote');
+                if (renderEnv.canChooseImageFolder && isLocalOrig) token.attrSet('data-choose-image-folder', 'true');
+                if (isRemoteImageSource(originalSrc)) token.attrSet('referrerpolicy', 'no-referrer');
+                if (relativeImageSource(originalSrc)) token.attrSet('data-original-image-source', originalSrc);
+                token.attrs[srcIndex][1] = resolveImageSource(originalSrc, renderEnv);
+            }
         }
-        // Convert inline math AND inline code tokens inside image alt descriptions to plain text so
-        // markdown-it's `renderInlineAsText` preserves expressions like `![Press `Enter` now](k.png)`
-        // and `![area $\pi r^2$ in cm](x.png)` without dropping code spans (W8-07, W17-11).
+        // Convert inline math, inline code, and decoded `text_special` entities/escapes inside
+        // image alt descriptions to plain text so markdown-it's `renderInlineAsText` preserves
+        // `![A &lt; B](pic.png)`, `![A \$5 &amp; \#1](pic.png)`, code spans, and math (W8-07, W17-11, R43 F-08).
         if (token.children && token.children.length > 0) {
             const convertAltTokensToText = (children: typeof token.children): void => {
                 if (!children) return;
@@ -1204,7 +1214,7 @@ function buildMd(
                         child.type = 'text';
                         child.tag = '';
                         child.content = raw;
-                    } else if (child.type === 'code_inline') {
+                    } else if (child.type === 'code_inline' || child.type === 'text_special') {
                         child.type = 'text';
                         child.tag = '';
                         child.content = child.content ?? '';
@@ -1750,7 +1760,9 @@ function reusableSnapshot(
     if ((snapshot.imageSignature ?? '') !== imageSig) return undefined;
     if (snapshot.hasSchemeImages && (snapshot.renderVersion ?? undefined) !== (renderVersion ?? undefined)) return undefined;
     if (snapshot.firstMathLine !== undefined && snapshot.firstMathLine <= restart.line) return undefined;
-    return blockElement(root, restart.line + 1, true) ? { ...snapshot, restart } : undefined;
+    const cut = blockElement(root, restart.line + 1, true);
+    if (!cut || hasUnaccountedFollowDomOrder(cut, restart.line + 1)) return undefined;
+    return { ...snapshot, restart };
 }
 
 function hasDefinitions(environment: { references: Record<string, unknown>; abbreviations?: Record<string, string>; footnotes?: unknown }): boolean {
@@ -3014,6 +3026,10 @@ function attachRenderedImageLifecycle(
     }
 
     const markFailed = () => {
+        const previewRoot = shellElementById('markdown-preview');
+        if (isAuthorHiddenElement(img, previewRoot, { includeAriaHidden: false })) {
+            return;
+        }
         syncFolderRecoveryAttr();
         img.setAttribute('data-missing-label', rendererLabels().imageNotFound);
         img.classList.add('image-load-failed');
@@ -3130,7 +3146,11 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
     (queryRoots(roots, 'img[src], img[srcset], img[data-invalid-image-source="true"], picture img') as HTMLImageElement[]).forEach(img => {
         if (preparedRenderedImages.has(img)) return;
         preparedRenderedImages.add(img);
+        const previewRoot = shellElementById('markdown-preview');
         if (img.getAttribute('data-invalid-image-source') === 'true') {
+            if (isAuthorHiddenElement(img, previewRoot, { includeAriaHidden: false })) {
+                return;
+            }
             // Authored non-empty `srcset` was stripped as invalid by sanitizer (W14-06): mark
             // as an owned local image failure so inline recovery, Report controls, and export
             // readiness agree instead of silently blocking export without an inline incident.
@@ -3144,14 +3164,16 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         const picture = img.closest('picture');
         const originalSrc = img.getAttribute('src');
         const originalSrcset = img.getAttribute('srcset');
-        const pictureHasSource = Boolean(picture && Array.from(picture.children).some(c =>
-            c.tagName === 'SOURCE' && Boolean(c.getAttribute('srcset')?.trim())
-        ));
+        // R43 F-11: Share the preceding, potentially active `<source>` filter across sanitization,
+        // registration, and export readiness so trailing or `media="not all"` sources never turn an
+        // alt-only `<img>` placeholder into an export failure.
+        const activePicSources = picture ? eligiblePrecedingPictureSources(picture, img) : [];
+        const pictureHasSource = activePicSources.some(c => Boolean(c.getAttribute('srcset')?.trim()));
         if (!originalSrc?.trim() && !originalSrcset?.trim() && !pictureHasSource) {
             return;
         }
         const candidateOriginMap = new Map<string, string>();
-        if (picture) {
+        if (picture && pictureHasSource) {
             const picMap = pictureCandidateOrigins.get(picture);
             if (picMap) {
                 picMap.forEach((raw, key) => candidateOriginMap.set(key, raw));
@@ -3161,9 +3183,12 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         const originalCandidates: string[] = [];
         if (originalSrc) originalCandidates.push(originalSrc);
         if (originalSrcset) originalCandidates.push(...parseSrcset(originalSrcset).map(c => c.url));
-        if (picture) {
-            const picMap = pictureCandidateOrigins.get(picture);
-            if (picMap) originalCandidates.push(...picMap.values());
+        if (picture && pictureHasSource) {
+            const sourceMap = pictureSourcesMeta.get(picture);
+            for (const sEl of activePicSources) {
+                const meta = sourceMap?.get(sEl);
+                if (meta) originalCandidates.push(...meta.candidates);
+            }
         }
 
         const hasRemote = originalCandidates.some(c => isRemoteImageSource(c));
@@ -3285,7 +3310,7 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
             imgOwnHasLocal,
             canChooseImageFolder,
             attributeChanged,
-            hasPicture: Boolean(picture),
+            hasPicture: pictureHasSource,
             pictureEmptyCurrentSrcState,
             imgEmptyCurrentSrcState,
         });
@@ -3410,6 +3435,9 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
         }
 
         svgImg.addEventListener('error', () => {
+            if (isAuthorHiddenElement(svgImg, shellElementById('markdown-preview'), { includeAriaHidden: false })) {
+                return;
+            }
             svgImg.classList.add('image-load-failed');
             markRendererOwned(svgImg, 'error-node');
             syncOuterSVGError();
@@ -4427,6 +4455,7 @@ async function renderMarkdownImpl(
                 }
                 if (matches.length > 1) {
                     for (const dup of matches) {
+                        if (isAuthorHiddenElement(dup, tempDiv, { includeAriaHidden: false })) continue;
                         dup.classList.add('math-error');
                         markRendererOwned(dup, 'error-node');
                         dup.setAttribute('data-math-failure', 'output');
@@ -4435,6 +4464,12 @@ async function renderMarkdownImpl(
                             dup.setAttribute('data-math-last', String(source.lastLine));
                         }
                     }
+                    continue;
+                }
+                // R43 F-03: Skip permanently author-hidden math placeholders (`hidden`, `display:none`,
+                // `visibility:hidden`) so hidden syntax errors never create unreachable recovery controls
+                // or block export, while keeping revealable collapsed quotes and `<details>` eligible.
+                if (isAuthorHiddenElement(matches[0], tempDiv, { includeAriaHidden: false })) {
                     continue;
                 }
                 placeholders.set(source.id, matches[0]);
@@ -4542,7 +4577,7 @@ async function renderMarkdownImpl(
         const mermaidBlocks = enableMermaid
             ? Array.from(tempDiv.querySelectorAll('pre > code.language-mermaid')).filter(block => {
                 const pre = block.parentElement;
-                return !!pre && soleCodeChild(pre) === block && !isExplicitlyHiddenDiagramSource(pre, block);
+                return !!pre && soleCodeChild(pre) === block && !isExplicitlyHiddenDiagramSource(pre, block, tempDiv);
             })
             : [];
 
@@ -4744,7 +4779,7 @@ async function renderMarkdownImpl(
                 }
                 return false;
             };
-            if (!cut || hasPrecedingInlineTextBeforeCut(cut)) {
+            if (!cut || hasPrecedingInlineTextBeforeCut(cut) || hasUnaccountedFollowDomOrder(cut, previous.restart.line + 1)) {
                 releaseFollowCommit?.();
                 followSnapshot = undefined;
                 return window.renderMarkdown(text, options);
@@ -4820,9 +4855,20 @@ async function renderMarkdownImpl(
                 ? strippedLeadingBom
                 : rawRestartOffset;
             const firstMathLine = mathSources.reduce<number | undefined>((first, source) => first === undefined || source.firstLine < first ? source.firstLine : first, undefined);
+            // R43 F-01: Decline setting an incremental Follow restart point when an HTML block
+            // (such as an unclosed `<table>`) stays open across the prefix boundary OR when the
+            // restart DOM element has an unaccounted trailing sibling (e.g. foster-parented `<table>`).
+            // Keeping `followSnapshot.text` valid with `restart: undefined` lets the next
+            // `followAppendBase` append fall back cleanly to a whole-fragment parse in one call.
+            const restartLineOffset = previous ? previous.restart.line : sourceLineOffset;
+            const restartPrefixLine = newRestartLine !== undefined ? Math.max(0, newRestartLine - restartLineOffset) : undefined;
+            const restartDomOrderSafe = newRestartLine !== undefined
+                && !!restartNode
+                && !hasUnaccountedFollowDomOrder(restartNode, newRestartLine + 1)
+                && !hasUnclosedHtmlTagInPrefix(tokens, restartPrefixLine, restartLineOffset);
             pendingFollowSnapshot = {
                 text, key, prefix, headings, explicitIds,
-                restart: newRestartLine !== undefined && restartHtml !== undefined && restartOffset >= 0
+                restart: restartDomOrderSafe && newRestartLine !== undefined && restartHtml !== undefined && restartOffset >= 0
                     ? { line: newRestartLine, offset: restartOffset, html: restartHtml, typstSources: restartTypstSources }
                     : undefined,
                 hasDefinitions: hasDefinitions(environment),
@@ -6105,6 +6151,9 @@ window.navigateDocumentPosition = function (position: DocumentPosition): boolean
     }
     pendingProgressiveAnchorClick = null;
     revealCollapsedAncestors(target, { focus: false });
+    if (isAuthorHiddenElement(target, root, { includeAriaHidden: false })) {
+        return false;
+    }
     if (typeof getComputedStyle === 'function') {
         const computed = getComputedStyle(target);
         if (computed.display === 'none' || computed.visibility === 'hidden' || computed.visibility === 'collapse') {
@@ -6291,8 +6340,8 @@ if (document.body) disposeErrorFeedback = installErrorFeedback(document.body, { 
 else document.addEventListener('DOMContentLoaded', onDomContentLoadedErrorFeedback, { once: true });
 
 listenerHost[RENDERER_DOCUMENT_LISTENERS_KEY] = () => {
-    // R41 F-12: Undo any active print mutations before relinquishing ownership so a
-    // re-imported renderer never leaves print DOM wrappers behind or restores an earlier document.
+    // R41 F-12: Undo any active print mutations BEFORE invalidating generation state so
+    // print-restore closures (which check generation/surface ownership) restore the live DOM.
     if (isPrintingActive) {
         isMutatingForPrint = true;
         try {
@@ -6302,6 +6351,54 @@ listenerHost[RENDERER_DOCUMENT_LISTENERS_KEY] = () => {
         }
     }
     discardStalePrintRestores();
+
+    // R43 F-18: Invalidate outgoing entry generation and abort pending progressive/async/export
+    // work BEFORE releasing mounted shell UI and listeners so a re-evaluated entry never lets
+    // an older progressive render append slices or duplicate toolbars/overlays on the same document.
+    ++feedbackEpoch;
+    ++renderGeneration;
+    ++themeRevision;
+    renderStatus = 'invalidated';
+    committedDomGeneration = 0;
+    completedRenderGeneration = 0;
+    pendingProgressiveDirection = 'none';
+    pendingProgressiveSpansByBatch = [];
+    pendingProgressiveNextBatch = 0;
+    clearProgressiveAnchorState();
+    if (activePendingDeferredRender) {
+        activePendingDeferredRender.cancelled = true;
+        activePendingDeferredRender.abortWait.abort();
+        activePendingDeferredRender = null;
+    }
+    deferredSearchRefresh = null;
+    selectionPendingSearchRefresh = null;
+    pendingPreservedSearch = null;
+    abortActiveWork(true);
+    abortStaleExportWaits();
+    currentThemeRefreshOwnerRender = null;
+    currentThemeRefresh = Promise.resolve();
+    clearDiagramThemeRefreshCache();
+    setActiveSourceSnapshot(null);
+    setActiveFrontMatterSnapshot(null);
+
+    closeDiagramFocus({ restoreState: false });
+    hideLinkOpenFailureNotice();
+    hideLinkStatusBar();
+    followFile?.dispose(); followFile = undefined; followSnapshot = undefined;
+    disposeBlockCopy();
+    disposeSelectionCopy?.(); disposeSelectionCopy = undefined;
+    disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
+    disposeSVGZoom?.(); disposeSVGZoom = undefined;
+    disposeMathLayout?.(); disposeMathLayout = undefined;
+    disposeAllDiagramActions();
+    readingControls?.dispose(); readingControls = null;
+    readingStatus?.dispose(); readingStatus = null;
+    toc?.dispose({ removeDOM: true }); toc = null;
+    searchUI?.dispose(); searchUI = null;
+    searchEngine?.clear(); searchEngine = null;
+    helpOverlay?.dispose(); helpOverlay = null;
+    blockquoteCollapse?.dispose(); blockquoteCollapse = null;
+
     document.removeEventListener('selectionchange', onPrintSelectionChange);
     document.removeEventListener('flux-overlay-changed', onFluxOverlayChanged);
     document.removeEventListener('click', handleAnchorClick, { capture: true });

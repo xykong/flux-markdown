@@ -70,12 +70,21 @@ export const SUPPORTED_PICTURE_SOURCE_TYPES: ReadonlySet<string> = new Set([
 export function precedingPictureSources(picture: Element, img: HTMLImageElement): HTMLSourceElement[] {
     const sources: HTMLSourceElement[] = [];
     for (const child of Array.from(picture.children)) {
-        if (child === img) break;
+        if (child === img || child.contains(img)) break;
         if (child.tagName === 'SOURCE') {
             sources.push(child as HTMLSourceElement);
         }
     }
     return sources;
+}
+
+/**
+ * Returns direct `<source>` children preceding `img` that are not provably inactive (unsupported
+ * `type` or statically impossible `media`), shared across sanitization, registration, and export
+ * readiness so ineligible sources never turn an alt-only `<img>` into a failure (R43 F-11).
+ */
+export function eligiblePrecedingPictureSources(picture: Element, img: HTMLImageElement): HTMLSourceElement[] {
+    return precedingPictureSources(picture, img).filter(source => !isProvablyInactivePictureSource(source));
 }
 
 /**
@@ -295,6 +304,7 @@ export function imageDataForSource(
 }
 
 export function resolveImageSource(source: string, options: RenderOptions): string {
+    if (!source || !source.trim()) return '';
     const { path: splitPath, suffix: splitSuffix } = splitLocalImageSuffix(source);
     const svgFragment = preservedSVGFragment(splitPath, splitSuffix);
 

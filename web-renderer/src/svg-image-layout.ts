@@ -251,8 +251,11 @@ export function svgImageMetrics(source: string): { width: number; textWidthInEm?
     return m.textWidthInEm !== undefined ? { width: m.width, textWidthInEm: m.textWidthInEm } : { width: m.width };
 }
 
+import { isAuthorHiddenElement } from './authored-visibility';
+
 /** Center a diagram paragraph without turning inline icons into blocks. */
 function centerStandaloneSVG(img: HTMLImageElement): void {
+    if (isAuthorHiddenElement(img, undefined, { includeAriaHidden: false })) return;
     const onlyChild = (parent: Element, child: Element) => Array.from(parent.childNodes).every(node =>
         node === child || node.nodeType === Node.COMMENT_NODE || (node.nodeType === Node.TEXT_NODE && !node.textContent?.trim()));
     const container = img.parentElement;

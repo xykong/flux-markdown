@@ -9,6 +9,7 @@ import { originalDiagramSource, rememberDiagramSource } from './diagram-source-s
 import { soleCodeChild } from './block-copy';
 import { ensureMermaidLayoutHost, rebindMermaidSVG, relayoutMermaidRoot, syncMermaidExportAvailability } from './mermaid-layout';
 import { captureContainerSelectionRestore, captureRootSelectionRestore } from './selection-preserve';
+import { isAuthorHiddenElement } from './authored-visibility';
 
 let mermaidInstance: typeof import('mermaid')['default'] | null = null;
 let mermaidCurrentTheme: string | null = null;
@@ -655,37 +656,64 @@ export function copySourceRange(from: Element, to: Element): void {
 }
 
 /**
- * Extracts literal diagram source text from a `<code>` subtree while preserving real `<br>`
- * elements as line feeds (`\n`) and keeping escaped `&lt;br&gt;` text nodes verbatim (F-01).
+ * Extracts literal diagram source text from a `<code>` subtree while preserving visible `<br>`
+ * elements as line feeds (`\n`), keeping escaped `&lt;br&gt;` text nodes verbatim (F-01), and
+ * skipping author-hidden descendants (`hidden`, `aria-hidden="true"`, `display:none`, or effective
+ * `visibility:hidden`/`collapse` unless overridden by `visibility:visible`) (R43 F-02).
  */
-export function extractCodeElementText(node: Node): string {
+export function extractCodeElementText(node: Node, inheritedVisibilityHidden = false): string {
     if (node.nodeType === Node.TEXT_NODE) {
-        return node.nodeValue || '';
+        return inheritedVisibilityHidden ? '' : (node.nodeValue || '');
     }
     if (node.nodeType !== Node.ELEMENT_NODE) {
         return '';
     }
     const el = node as Element;
+    if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') {
+        return '';
+    }
+    const styleObj = (el as HTMLElement | SVGElement).style;
+    const inlineDisplay = styleObj?.display?.trim().toLowerCase() || '';
+    const computedDisplay = !inlineDisplay && el.isConnected && typeof getComputedStyle === 'function'
+        ? getComputedStyle(el).display.trim().toLowerCase()
+        : '';
+    if (inlineDisplay === 'none' || computedDisplay === 'none') {
+        return '';
+    }
+    let visHidden = inheritedVisibilityHidden;
+    const inlineVis = styleObj?.visibility?.trim().toLowerCase() || '';
+    if (inlineVis === 'visible') {
+        visHidden = false;
+    } else if (inlineVis === 'hidden' || inlineVis === 'collapse') {
+        visHidden = true;
+    } else if (el.isConnected && typeof getComputedStyle === 'function') {
+        const compVis = getComputedStyle(el).visibility.trim().toLowerCase();
+        if (compVis === 'hidden' || compVis === 'collapse') {
+            visHidden = true;
+        }
+    }
     if (el.tagName === 'BR') {
-        return '\n';
+        return visHidden ? '' : '\n';
     }
     let text = '';
     for (const child of Array.from(el.childNodes)) {
-        text += extractCodeElementText(child);
+        text += extractCodeElementText(child, visHidden);
     }
     return text;
 }
 
 /**
- * Returns true when an author explicitly hid a raw HTML diagram source block (`hidden` or
- * `aria-hidden="true"` on `<pre>` or `<code>`), so diagram conversion never reveals hidden
- * content in Preview or HTML export (F-02).
+ * Returns true when an author explicitly hid a raw HTML diagram source block (`hidden`,
+ * `aria-hidden="true"`, CSS `display:none`, or effective `visibility:hidden`/`collapse` without
+ * a nearer `visibility:visible` override on `<pre>`, `<code>`, or an ancestor up to `boundary`),
+ * so diagram conversion never reveals hidden content or triggers unreachable failures (F-02, R43 F-02/F-03).
  */
-export function isExplicitlyHiddenDiagramSource(pre: Element, block: Element): boolean {
-    return pre.hasAttribute('hidden')
-        || pre.getAttribute('aria-hidden') === 'true'
-        || block.hasAttribute('hidden')
-        || block.getAttribute('aria-hidden') === 'true';
+export function isExplicitlyHiddenDiagramSource(pre: Element, block: Element, boundary?: Element | null): boolean {
+    if (isAuthorHiddenElement(block, boundary, { includeAriaHidden: true })) {
+        return true;
+    }
+    // Check `pre` directly in case `block` wasn't connected under `pre` yet.
+    return pre !== block.parentElement && isAuthorHiddenElement(pre, boundary, { includeAriaHidden: true });
 }
 
 /**
@@ -717,6 +745,11 @@ export function transferAuthoredDiagramAttributes(pre: Element, block: Element, 
         if (val !== null && !wrapper.hasAttribute(attr)) {
             wrapper.setAttribute(attr, val);
         }
+    }
+    const preVis = (pre as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
+    const codeVis = (block as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
+    if ((preVis === 'visible' || codeVis === 'visible') && wrapper instanceof HTMLElement) {
+        wrapper.style.visibility = 'visible';
     }
     const preId = (pre.getAttribute('id') || '').trim();
     const codeId = (block.getAttribute('id') || '').trim();
@@ -1202,7 +1235,7 @@ export async function renderVegaDiagrams(
 ): Promise<void> {
     const vegaBlocks = queryRoots(roots, 'pre.hljs > code.language-vega, pre.hljs > code.language-vega-lite').filter(block => {
         const pre = block.parentElement;
-        return !!pre && soleCodeChild(pre) === block && !isExplicitlyHiddenDiagramSource(pre, block);
+        return !!pre && soleCodeChild(pre) === block && !isExplicitlyHiddenDiagramSource(pre, block, outputDiv);
     });
     if (vegaBlocks.length === 0) return;
     const signal = options?.signal;
@@ -1610,7 +1643,7 @@ export async function renderGraphvizDiagrams(
 ): Promise<void> {
     const dotBlocks = queryRoots(roots, 'pre.hljs > code.language-dot, pre.hljs > code.language-graphviz').filter(block => {
         const pre = block.parentElement;
-        return !!pre && soleCodeChild(pre) === block && !isExplicitlyHiddenDiagramSource(pre, block);
+        return !!pre && soleCodeChild(pre) === block && !isExplicitlyHiddenDiagramSource(pre, block, outputDiv);
     });
     if (dotBlocks.length === 0) return;
 
@@ -1746,7 +1779,9 @@ export async function renderTypstDiagrams(
         }
         return null;
     };
-    const typstPlaceholders = queryRoots(roots, '.typst-placeholder').filter(isAdmittedPlaceholder);
+    const typstPlaceholders = queryRoots(roots, '.typst-placeholder').filter(
+        el => isAdmittedPlaceholder(el) && !isAuthorHiddenElement(el, outputDiv, { includeAriaHidden: false })
+    );
     if (typstPlaceholders.length === 0) return;
 
     const resolvePlaceholderSource = (placeholder: Element): { found: boolean; source: string } => {

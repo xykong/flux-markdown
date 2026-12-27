@@ -223,13 +223,17 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
             // Move atomic media/embedded elements intact rather than cloning them so attached
             // load/error listeners and WeakMap recovery registrations survive line numbering (W14-07).
             const tag = node.tagName.toUpperCase();
+            // R43 F-15: Keep `hidden` / `display:none` subtrees intact inside the current line so
+            // hidden `\n` or `<br>` descendants never introduce visible line splits or break Find.
+            const inlineDisplay = (node as HTMLElement).style?.display?.trim().toLowerCase() || '';
+            const computedDisplay = !inlineDisplay && node.isConnected && typeof getComputedStyle === 'function'
+                ? getComputedStyle(node).display.trim().toLowerCase()
+                : '';
+            if (node.hasAttribute('hidden') || inlineDisplay === 'none' || computedDisplay === 'none') {
+                appendToCurrentLine(node);
+                return;
+            }
             if (tag === 'BR') {
-                const isHiddenBreak = node.hasAttribute('hidden')
-                    || (node as HTMLElement).style?.display?.trim().toLowerCase() === 'none';
-                if (isHiddenBreak) {
-                    appendToCurrentLine(node.cloneNode(false));
-                    return;
-                }
                 if (node.hasAttribute('id')) {
                     const anchor = document.createElement('span');
                     anchor.id = node.id;

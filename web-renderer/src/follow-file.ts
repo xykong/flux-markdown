@@ -241,6 +241,157 @@ export interface PrefixContextToken {
     type?: string;
     content?: string;
     map: [number, number] | null;
+    children?: ReadonlyArray<{ type?: string; content?: string }> | null;
+}
+
+const FOLLOW_HTML_VOID_ELEMENTS = new Set([
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+    'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+
+/**
+ * Detects an unclosed HTML container (e.g. `<table>` whose `</table>` or next `<tr>` has not yet
+ * arrived before `restartLine`) in the Follow prefix so incremental tail parsing never detaches
+ * a closing tag or foster-parented sibling from its enclosing HTML block (R43 F-01).
+ */
+export function hasUnclosedHtmlTagInPrefix(
+    tokens: ReadonlyArray<PrefixContextToken> | undefined,
+    restartLine: number | undefined,
+    sourceLineOffset = 0
+): boolean {
+    if (!tokens || restartLine === undefined || restartLine <= 0) return false;
+    const openStack: string[] = [];
+
+    const scanHtml = (html: string): boolean => {
+        const len = html.length;
+        for (let i = 0; i < len;) {
+            if (html[i] !== '<') {
+                i++;
+                continue;
+            }
+            if (html.startsWith('<!--', i)) {
+                const endComment = html.indexOf('-->', i + 4);
+                if (endComment < 0) return true;
+                i = endComment + 3;
+                continue;
+            }
+            if (html[i + 1] === '!' || html[i + 1] === '?') {
+                const endDecl = html.indexOf('>', i + 2);
+                i = endDecl >= 0 ? endDecl + 1 : len;
+                continue;
+            }
+            let j = i + 1;
+            const isClosing = j < len && html[j] === '/';
+            if (isClosing) j++;
+            const nameStart = j;
+            while (j < len && /[A-Za-z0-9-]/.test(html[j])) j++;
+            const tagName = html.slice(nameStart, j).toLowerCase();
+            if (!tagName || (j < len && !/[\s/>]/.test(html[j]))) {
+                i++;
+                continue;
+            }
+            let quote: '"' | "'" | null = null;
+            let k = j;
+            while (k < len) {
+                const ch = html[k];
+                if (quote) {
+                    if (ch === quote) quote = null;
+                } else if (ch === '"' || ch === "'") {
+                    quote = ch;
+                } else if (ch === '>') {
+                    break;
+                }
+                k++;
+            }
+            if (k >= len) {
+                // Incomplete tag fragment in prefix.
+                return true;
+            }
+            let tail = k - 1;
+            while (tail >= j && /\s/.test(html[tail])) tail--;
+            const selfClosing = !isClosing && tail >= j && html[tail] === '/';
+            if (isClosing) {
+                for (let s = openStack.length - 1; s >= 0; s--) {
+                    if (openStack[s] === tagName) {
+                        openStack.length = s;
+                        break;
+                    }
+                }
+            } else if (!selfClosing && !FOLLOW_HTML_VOID_ELEMENTS.has(tagName)) {
+                openStack.push(tagName);
+            }
+            i = k + 1;
+        }
+        return false;
+    };
+
+    for (const tok of tokens) {
+        if (!tok.map) continue;
+        const start = tok.map[0] - sourceLineOffset;
+        if (start >= restartLine) continue;
+        if (tok.type === 'html_block' && tok.content) {
+            if (scanHtml(tok.content)) return true;
+        } else if (tok.type === 'inline' && Array.isArray(tok.children)) {
+            for (const child of tok.children) {
+                if (child.type === 'html_inline' && child.content) {
+                    if (scanHtml(child.content)) return true;
+                }
+            }
+        }
+    }
+    return openStack.length > 0;
+}
+
+/**
+ * Returns true when `cut` has a following authored top-level sibling that is unaccounted for by
+ * `cutSourceLine` (e.g. a foster-parented `<table>` with no `data-source-line` or an out-of-order
+ * earlier block), or when an earlier sibling carries a source line strictly after `cutSourceLine`.
+ * In those cases DOM order cannot be proven to match the source cut, so Follow falls back to a
+ * whole-fragment parse instead of truncating trailing content (R43 F-01).
+ */
+export function hasUnaccountedFollowDomOrder(cut: Element, cutSourceLine: number): boolean {
+    const readOwnSourceLine = (el: Element): number | null => {
+        let source: Element | null = el;
+        if (el.classList.contains('block-copy-host') || el.classList.contains('error-feedback-region')) {
+            source = el.querySelector(':scope > [data-source-line]');
+        }
+        const raw = source?.getAttribute('data-source-line') ?? null;
+        if (raw === null) return null;
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) ? parsed : null;
+    };
+    const isRendererTrailingChrome = (el: Element): boolean => {
+        if (
+            isRendererOwned(el, 'error-node')
+            || isRendererOwned(el, 'ui-control')
+            || isRendererOwned(el, 'diagnostic-notice')
+            || isRendererOwned(el, 'blockquote-placeholder')
+            || isRendererOwned(el, 'ui-wrapper')
+        ) {
+            if (el.classList.contains('error-feedback-region')) {
+                const inner = el.querySelector(':scope > [data-source-line]');
+                if (inner && !isRendererOwned(inner, 'error-node')) return false;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    for (let sib = cut.nextElementSibling; sib; sib = sib.nextElementSibling) {
+        if (isRendererTrailingChrome(sib)) continue;
+        const sibLine = readOwnSourceLine(sib);
+        if (sibLine === null || sibLine < cutSourceLine) {
+            return true;
+        }
+    }
+    for (let sib = cut.previousElementSibling; sib; sib = sib.previousElementSibling) {
+        if (isRendererTrailingChrome(sib)) continue;
+        const sibLine = readOwnSourceLine(sib);
+        if (sibLine !== null && sibLine > cutSourceLine) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**

@@ -6,6 +6,8 @@ import { escapeHtml, MAX_EXPORT_FRONTMATTER_YAML_CHARS } from './frontmatter';
 import { FrontMatterTruncatedExportError } from './export-readiness';
 import { createUnambiguousAnchorResolver } from './anchor-navigation';
 import {
+    eligiblePrecedingPictureSources,
+    isProvablyInactivePictureSource,
     parseSrcset,
     precedingPictureSources,
     preservedSVGFragment,
@@ -776,28 +778,85 @@ function buildCleanPreviewCloneDom(
         }
     };
 
-    const isUsablePictureSource = (source: HTMLSourceElement, selectedURL: string): boolean => {
+    const matchesMediaQuery = (source: HTMLSourceElement): boolean => {
+        const rawMedia = (source.getAttribute('media') || '').trim();
+        if (!rawMedia) return true;
+        if (typeof window.matchMedia !== 'function') return false;
+        try {
+            return window.matchMedia(rawMedia).matches;
+        } catch {
+            return false;
+        }
+    };
+
+    const isUsablePictureSource = (
+        source: HTMLSourceElement,
+        selectedURL: string,
+        selectedOwnedBySource?: Element | null
+    ): boolean => {
+        // R43 F-04: Exclude provably inactive `<source>` elements (impossible `media` or unsupported
+        // `type`) BEFORE checking selected-URL equality so a shared URL inside an inactive `<source>`
+        // never makes an inactive remote candidate appear usable or joins the fallback image's group.
+        if (isProvablyInactivePictureSource(source)) return false;
         const ss = (source.getAttribute('srcset') || '').trim();
         if (!ss) return false;
         const parsed = parseSrcset(ss);
         if (parsed.length === 0) return false;
-        if (selectedURL && parsed.some(c => matchesSelectedURL(c.url, selectedURL))) {
-            return true;
-        }
         const rawType = (source.getAttribute('type') || '').trim().split(';')[0].trim().toLowerCase();
         if (rawType && !SUPPORTED_PICTURE_SOURCE_TYPES.has(rawType)) {
             return false;
         }
-        const rawMedia = (source.getAttribute('media') || '').trim();
-        if (rawMedia) {
-            if (typeof window.matchMedia !== 'function') return false;
-            try {
-                if (!window.matchMedia(rawMedia).matches) return false;
-            } catch {
-                return false;
+        if (selectedOwnedBySource === source) {
+            return true;
+        }
+        if (selectedOwnedBySource === undefined && selectedURL && parsed.some(c => matchesSelectedURL(c.url, selectedURL))) {
+            return true;
+        }
+        return matchesMediaQuery(source);
+    };
+
+    /**
+     * Resolves which element inside `picture` owns the live `selectedURL` strictly among eligible
+     * preceding `<source>` elements (excluding provably inactive and trailing sources) and `img`
+     * in HTML `<picture>` order (R43 F-04).
+     */
+    const resolvePictureSelectionOwner = (
+        picture: Element,
+        img: HTMLImageElement,
+        selectedURL: string
+    ): { eligibleSources: HTMLSourceElement[]; owner: Element | null; browserRejectedAllSources: boolean } => {
+        const eligibleSources = eligiblePrecedingPictureSources(picture, img);
+        if (!selectedURL) {
+            return { eligibleSources, owner: null, browserRejectedAllSources: false };
+        }
+        const sourceContainsSelected = (source: HTMLSourceElement): boolean => {
+            const ss = (source.getAttribute('srcset') || '').trim();
+            return !!ss && parseSrcset(ss).some(c => matchesSelectedURL(c.url, selectedURL));
+        };
+        const imgAttrSrc = (img.getAttribute('src') || '').trim();
+        const imgAttrSrcset = (img.getAttribute('srcset') || '').trim();
+        const imgContainsSelected = (!!imgAttrSrc && matchesSelectedURL(imgAttrSrc, selectedURL))
+            || (!!imgAttrSrcset && parseSrcset(imgAttrSrcset).some(c => matchesSelectedURL(c.url, selectedURL)));
+
+        // First prefer an eligible preceding `<source>` whose `media` matches the current viewport.
+        for (const source of eligibleSources) {
+            if (matchesMediaQuery(source) && sourceContainsSelected(source)) {
+                return { eligibleSources, owner: source, browserRejectedAllSources: false };
             }
         }
-        return true;
+        // If `img` itself holds `selectedURL` and no media-matching eligible `<source>` matched it,
+        // the browser fell through to `<img>`.
+        if (imgContainsSelected) {
+            return { eligibleSources, owner: img, browserRejectedAllSources: true };
+        }
+        // Otherwise (e.g. jsdom without full `matchMedia` support), credit the first eligible
+        // preceding `<source>` containing `selectedURL`.
+        for (const source of eligibleSources) {
+            if (sourceContainsSelected(source)) {
+                return { eligibleSources, owner: source, browserRejectedAllSources: false };
+            }
+        }
+        return { eligibleSources, owner: null, browserRejectedAllSources: false };
     };
 
     if (tokenizeLocalImages) {
@@ -810,26 +869,22 @@ function buildCleanPreviewCloneDom(
         // Model responsive `<picture>` AND standalone `<img srcset="...">` alternatives as one group
         // carrying the live image's selected `currentSrc` so an unavailable unused fallback never
         // blocks a loaded responsive image AND a responsive image whose only usable local candidate
-        // disappears fails export cleanly even when an inactive `<source media="...">` exists (W14-05, W16-02, W19-03).
-        const responsiveGroupByEl = new WeakMap<Element, { id: string; selectedURL: string; hasNonLocalFallback: boolean; usableSources?: WeakSet<HTMLSourceElement> }>();
+        // disappears fails export cleanly even when an inactive `<source media="...">` exists (W14-05, W16-02, W19-03, R43 F-04).
+        const responsiveGroupByEl = new WeakMap<Element, {
+            id: string;
+            selectedURL: string;
+            selectedOwner?: Element | null;
+            hasNonLocalFallback: boolean;
+            usableSources?: WeakSet<HTMLSourceElement>;
+        }>();
         clone.querySelectorAll<HTMLPictureElement>('picture').forEach(picture => {
             const img = Array.from(picture.children).find((c): c is HTMLImageElement => c.tagName === 'IMG') ?? picture.querySelector('img');
             if (!img) return;
             const origImg = origins.get(img);
             const selectedURL = origImg instanceof HTMLImageElement ? (origImg.currentSrc || '').trim() : '';
-            // F-12: Only direct `<source>` siblings before `img` participate in HTML `<picture>` selection.
-            const sourceChildren = precedingPictureSources(picture, img);
-            const selectedMatchesAnySource = !!selectedURL && sourceChildren.some(child => {
-                const ss = (child.getAttribute('srcset') || '').trim();
-                return !!ss && parseSrcset(ss).some(c => matchesSelectedURL(c.url, selectedURL));
-            });
+            const { eligibleSources, owner, browserRejectedAllSources } = resolvePictureSelectionOwner(picture, img, selectedURL);
             const imgAttrSrc = (img.getAttribute('src') || '').trim();
             const imgAttrSrcset = (img.getAttribute('srcset') || '').trim();
-            const selectedMatchesImg = !!selectedURL && (
-                (!!imgAttrSrc && matchesSelectedURL(imgAttrSrc, selectedURL)) ||
-                (!!imgAttrSrcset && parseSrcset(imgAttrSrcset).some(c => matchesSelectedURL(c.url, selectedURL)))
-            );
-            const browserRejectedAllSources = selectedMatchesImg && !selectedMatchesAnySource;
 
             const usableSources = new WeakSet<HTMLSourceElement>();
             let hasNonLocalFallback = false;
@@ -841,9 +896,9 @@ function buildCleanPreviewCloneDom(
                     hasNonLocalFallback = true;
                 }
             }
-            for (const child of sourceChildren) {
+            for (const child of eligibleSources) {
                 if (browserRejectedAllSources) continue;
-                if (!isUsablePictureSource(child, selectedURL)) continue;
+                if (!isUsablePictureSource(child, selectedURL, owner)) continue;
                 usableSources.add(child);
                 if (!hasNonLocalFallback) {
                     const ss = (child.getAttribute('srcset') || '').trim();
@@ -855,6 +910,7 @@ function buildCleanPreviewCloneDom(
             responsiveGroupByEl.set(picture, {
                 id: `pic-${pictureGroupIndex++}`,
                 selectedURL,
+                selectedOwner: owner,
                 hasNonLocalFallback,
                 usableSources,
             });
@@ -888,11 +944,19 @@ function buildCleanPreviewCloneDom(
             if (!rawSrcset) return;
             const picture = el.closest('picture');
             const group = (picture ? responsiveGroupByEl.get(picture) : undefined) ?? responsiveGroupByEl.get(el);
+            const isInactiveSource = Boolean(
+                group && el.tagName === 'SOURCE' && group.usableSources !== undefined && !group.usableSources.has(el as HTMLSourceElement)
+            );
+            const canOwnSelected = Boolean(
+                group
+                && !isInactiveSource
+                && (group.selectedOwner === undefined || group.selectedOwner === null || group.selectedOwner === el)
+            );
             const parsed = parseSrcset(rawSrcset);
             const candidates: ExportImageCandidate[] = parsed.map(({ url, descriptor }) => {
                 const { path, suffix } = splitLocalImageSuffix(url);
                 const fragment = preservedSVGFragment(path, suffix) || undefined;
-                const selected = group ? (matchesSelectedURL(url, group.selectedURL) || undefined) : undefined;
+                const selected = canOwnSelected && group ? (matchesSelectedURL(url, group.selectedURL) || undefined) : undefined;
                 return {
                     url,
                     descriptor: descriptor || undefined,
@@ -904,7 +968,6 @@ function buildCleanPreviewCloneDom(
             if (!candidates.some(c => c.isLocal)) return;
             const token = nextToken();
             if (group) {
-                const isInactiveSource = el.tagName === 'SOURCE' && group.usableSources !== undefined && !group.usableSources.has(el as HTMLSourceElement);
                 slots.push({
                     token,
                     attribute: 'srcset',
@@ -930,7 +993,8 @@ function buildCleanPreviewCloneDom(
                 const picture = img.closest('picture');
                 const group = (picture ? responsiveGroupByEl.get(picture) : undefined) ?? responsiveGroupByEl.get(img);
                 if (group) {
-                    const selected = matchesSelectedURL(resolved, group.selectedURL) || undefined;
+                    const canOwnSelected = group.selectedOwner === undefined || group.selectedOwner === null || group.selectedOwner === img;
+                    const selected = canOwnSelected ? (matchesSelectedURL(resolved, group.selectedURL) || undefined) : undefined;
                     slots.push({
                         token,
                         attribute: 'src',
@@ -991,36 +1055,25 @@ function buildCleanPreviewCloneDom(
         const imgsWithOriginalCandidates = new Set<HTMLImageElement>();
         const imgsWithDroppedLocal = new Set<HTMLImageElement>();
         const picturesWithDroppedLocal = new Set<Element>();
-        const pictureSelectedMeta = new WeakMap<Element, { img: HTMLImageElement; selectedURL: string; browserRejectedAllSources: boolean }>();
+        const pictureSelectedMeta = new WeakMap<Element, { img: HTMLImageElement; selectedURL: string; selectedOwner: Element | null; browserRejectedAllSources: boolean }>();
         clone.querySelectorAll<HTMLPictureElement>('picture').forEach(picture => {
             const img = Array.from(picture.children).find((c): c is HTMLImageElement => c.tagName === 'IMG') ?? picture.querySelector('img');
             if (!img) return;
             const origImg = origins.get(img);
             const selectedURL = origImg instanceof HTMLImageElement ? (origImg.currentSrc || '').trim() : '';
-            // F-12: Only direct `<source>` siblings before `img` participate in HTML `<picture>` selection.
-            const sourceChildren = precedingPictureSources(picture, img);
-            const selectedMatchesAnySource = !!selectedURL && sourceChildren.some(child => {
-                const ss = (child.getAttribute('srcset') || '').trim();
-                return !!ss && parseSrcset(ss).some(c => matchesSelectedURL(c.url, selectedURL));
-            });
-            const imgAttrSrc = (img.getAttribute('src') || '').trim();
-            const imgAttrSrcset = (img.getAttribute('srcset') || '').trim();
-            const selectedMatchesImg = !!selectedURL && (
-                (!!imgAttrSrc && matchesSelectedURL(imgAttrSrc, selectedURL)) ||
-                (!!imgAttrSrcset && parseSrcset(imgAttrSrcset).some(c => matchesSelectedURL(c.url, selectedURL)))
-            );
+            const { owner, browserRejectedAllSources } = resolvePictureSelectionOwner(picture, img, selectedURL);
             pictureSelectedMeta.set(picture, {
                 img,
                 selectedURL,
-                browserRejectedAllSources: selectedMatchesImg && !selectedMatchesAnySource,
+                selectedOwner: owner,
+                browserRejectedAllSources,
             });
         });
         const pictureUsableSources = (pic: Element): HTMLSourceElement[] => {
             const meta = pictureSelectedMeta.get(pic);
             if (!meta || meta.browserRejectedAllSources) return [];
-            const selectedURL = meta.selectedURL;
             return precedingPictureSources(pic, meta.img).filter(
-                child => isUsablePictureSource(child, selectedURL)
+                child => isUsablePictureSource(child, meta.selectedURL, meta.selectedOwner)
             );
         };
 

@@ -61,7 +61,19 @@ function buildShellDOM(): void {
     Object.defineProperty(window, 'scrollX', { value: 0, writable: true, configurable: true });
 }
 
+function restoreDescriptor(target: object, prop: PropertyKey, desc: PropertyDescriptor | undefined): void {
+    if (desc) {
+        Object.defineProperty(target, prop, desc);
+    } else {
+        delete (target as Record<PropertyKey, unknown>)[prop];
+    }
+}
+
 describe('Web Renderer R42 regressions (F-01..F-14)', () => {
+    let origScrollIntoViewDesc: PropertyDescriptor | undefined;
+    let origScrollToDesc: PropertyDescriptor | undefined;
+    let origWebkitDesc: PropertyDescriptor | undefined;
+
     beforeAll(async () => {
         if (typeof DOMRect === 'undefined') {
             (globalThis as unknown as { DOMRect: unknown }).DOMRect = class {
@@ -78,6 +90,11 @@ describe('Web Renderer R42 regressions (F-01..F-14)', () => {
     });
 
     beforeEach(() => {
+        // R43 F-20: Snapshot property descriptors before every case so manual assignments to
+        // scrollIntoView, scrollTo, or webkit never leak across tests.
+        origScrollIntoViewDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
+        origScrollToDesc = Object.getOwnPropertyDescriptor(window, 'scrollTo');
+        origWebkitDesc = Object.getOwnPropertyDescriptor(window, 'webkit');
         mermaidRenderMock.mockReset();
         mermaidInitializeMock.mockReset();
         graphvizDotMock.mockReset();
@@ -97,6 +114,9 @@ describe('Web Renderer R42 regressions (F-01..F-14)', () => {
     afterEach(() => {
         window.resetDocumentSurface?.();
         jest.restoreAllMocks();
+        restoreDescriptor(Element.prototype, 'scrollIntoView', origScrollIntoViewDesc);
+        restoreDescriptor(window, 'scrollTo', origScrollToDesc);
+        restoreDescriptor(window, 'webkit', origWebkitDesc);
     });
 
     test('F-01: <br> inside raw HTML diagram code preserves line breaks while keeping escaped &lt;br&gt; literal', async () => {
@@ -448,7 +468,7 @@ describe('Web Renderer R42 regressions (F-01..F-14)', () => {
         const img = preview.querySelector<HTMLImageElement>('img')!;
         Object.defineProperty(img, 'complete', { value: true, configurable: true });
         Object.defineProperty(img, 'naturalWidth', { value: 100, configurable: true });
-        Object.defineProperty(img, 'currentSrc', { value: 'local-md://image/cover.png', configurable: true });
+        Object.defineProperty(img, 'currentSrc', { value: img.src, configurable: true });
 
         // Synchronous exportHTML must reject (trailing <source> cannot supply a remote fallback!)
         expect(() => window.exportHTML()).toThrow(/exportHTMLPackage/);
@@ -476,23 +496,27 @@ describe('Web Renderer R42 regressions (F-01..F-14)', () => {
     });
 
     test('F-14: re-importing reading-state on the same document disposes prior listeners and prevents duplicate bridge posts', async () => {
-        const posted: unknown[] = [];
+        const posted: Array<Record<string, unknown>> = [];
         window.webkit = {
             messageHandlers: {
-                readingJourney: { postMessage: (msg: unknown) => posted.push(msg) },
+                readingJourney: { postMessage: (msg: unknown) => posted.push(msg as Record<string, unknown>) },
             },
         };
         document.documentElement.dataset.context = 'app';
         await window.renderMarkdown('# One\n\nBody', {
             context: 'app',
-            documentId: 'doc-f14',
-            documentGeneration: 'gen-f14',
+            documentId: 'doc-f14-old',
+            documentGeneration: 'gen-f14-old',
         });
 
-        // Re-import reading-state cleanly via jest.isolateModulesAsync on the same DOM
+        // R43 F-19: Use distinct replacement document/generation identities and commit its
+        // error-feedback generation so replacement listeners MUST fire exactly once (never 0).
         await jest.isolateModulesAsync(async () => {
+            const ef2 = await import('../src/error-feedback');
             const rs2 = await import('../src/reading-state');
-            rs2.beginReadingRender('doc-f14');
+            ef2.beginPendingFeedbackGeneration('gen-f14-new');
+            ef2.commitFeedbackGeneration('gen-f14-new');
+            rs2.beginReadingRender('doc-f14-new');
             rs2.commitReadingSurface();
             rs2.finishReadingRender(undefined);
         });
@@ -500,9 +524,14 @@ describe('Web Renderer R42 regressions (F-01..F-14)', () => {
         posted.length = 0;
         window.dispatchEvent(new Event('pagehide'));
         document.dispatchEvent(new KeyboardEvent('keydown', { key: '[', metaKey: true, cancelable: true }));
-        const saves = posted.filter(m => (m as { action?: string }).action === 'save');
-        const navs = posted.filter(m => (m as { action?: string }).action === 'navigate');
-        expect(saves.length).toBeLessThanOrEqual(1);
-        expect(navs.length).toBeLessThanOrEqual(1);
+        const saves = posted.filter(m => m.action === 'save');
+        const navs = posted.filter(m => m.action === 'navigate');
+        expect(saves).toHaveLength(1);
+        expect(saves[0].documentId).toBe('doc-f14-new');
+        expect(saves[0].generation).toBe('gen-f14-new');
+        expect(navs).toHaveLength(1);
+        expect(navs[0].documentId).toBe('doc-f14-new');
+        expect(navs[0].generation).toBe('gen-f14-new');
+        expect(navs[0].direction).toBe(-1);
     });
 });

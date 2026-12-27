@@ -8,6 +8,7 @@ export class TableOfContents {
     private container: HTMLElement;
     private button: HTMLButtonElement;
     private buttonSlot: HTMLElement;
+    private navEl: HTMLElement | null = null;
     private dockedPreference: boolean | null = null;
     private overlayVisible = false;
     private overlayOpenOrder = 0;
@@ -121,11 +122,15 @@ export class TableOfContents {
             this.headings = [];
             this.lastActiveHeadingId = null;
             this.lastVisibleHeadingSignature = '';
+            this.navEl?.remove();
+            this.navEl = null;
             this.container.querySelector('.toc-nav')?.remove();
             this.updateLayout();
             return;
         }
         const nav = document.createElement('nav');
+        this.navEl?.remove();
+        this.navEl = nav;
         nav.id = 'toc-navigation'; nav.className = 'toc-nav';
         nav.setAttribute('aria-label', labels.contents);
         const header = document.createElement('div'); header.className = 'toc-header';
@@ -355,7 +360,7 @@ export class TableOfContents {
         }
         this.updateLayout();
     }
-    public dispose(): void {
+    public dispose(options?: { removeDOM?: boolean }): void {
         if (this.disposed) return;
         this.disposed = true;
         window.removeEventListener('resize', this.resizeHandler);
@@ -364,5 +369,10 @@ export class TableOfContents {
         document.removeEventListener('keydown', this.keyHandler, true);
         document.removeEventListener('reading-visibility-changed', this.visibilityHandler);
         if (this.frame !== null) cancelAnimationFrame(this.frame);
+        if (options?.removeDOM) {
+            this.navEl?.remove();
+            this.navEl = null;
+            this.button.remove();
+        }
     }
 }

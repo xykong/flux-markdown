@@ -2,6 +2,7 @@ import './styles/error-feedback.css';
 import { shellElementById } from './reading-controls';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage, rendererLabels, rendererLabelsForLanguage } from './renderer-strings';
+import { hasVisibilityHiddenAncestor, isAuthorHiddenElement } from './authored-visibility';
 
 export type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy' | 'link';
 export type NativeRecoveryAction = 'retry' | 'chooseImageFolder' | 'openDocument' | 'exportHTML';
@@ -688,15 +689,12 @@ function isIgnoredMutationTarget(
     return false;
 }
 
-function isElementHidden(element: Element): boolean {
-    if (element instanceof HTMLElement) {
-        return element.hidden || element.style.display === 'none';
-    }
-    return element.hasAttribute('hidden') || (element as SVGElement).style?.display === 'none';
+function isElementHidden(element: Element, root?: Element | null): boolean {
+    return isAuthorHiddenElement(element, root, { includeAriaHidden: false });
 }
 
-function isErrorStillActive(element: Element, kind: ErrorKind, requireOwned: boolean): boolean {
-    if (!element.isConnected || isElementHidden(element)) return false;
+function isErrorStillActive(element: Element, kind: ErrorKind, requireOwned: boolean, root?: Element | null): boolean {
+    if (!element.isConnected || isElementHidden(element, root)) return false;
     if (requireOwned && !isRendererOwned(element, 'error-node')) return false;
     for (const [selector, selectorKind] of selectors) {
         if (selectorKind === kind && element.matches(selector)) {
@@ -712,6 +710,7 @@ function isErrorStillActive(element: Element, kind: ErrorKind, requireOwned: boo
  *   so live recovery buttons stay outside the drawing and never contaminate exported SVGs (W19-07).
  * - Never detach an `<img>` from its `<picture>` parent (avoids WHATWG source-selection reload loop).
  * - Never insert feedback buttons inside an `<a>` link (prevents activating feedback from navigating the link).
+ * - Never trap controls inside an `aria-hidden="true"` wrapper when mounting on a visible sibling (R43 F-03).
  */
 function safeAnchorTarget(element: Element, root: HTMLElement): Element {
     let target: Element = element;
@@ -733,6 +732,17 @@ function safeAnchorTarget(element: Element, root: HTMLElement): Element {
     const anchor = target.closest('a');
     if (anchor && root.contains(anchor) && anchor !== root) {
         target = anchor;
+    }
+    let cur: Element | null = target;
+    let outermostAriaHidden: Element | null = null;
+    while (cur && cur !== root) {
+        if (cur.getAttribute('aria-hidden') === 'true' && !cur.closest('mjx-container')) {
+            outermostAriaHidden = cur;
+        }
+        cur = cur.parentElement;
+    }
+    if (outermostAriaHidden && root.contains(outermostAriaHidden)) {
+        target = outermostAriaHidden;
     }
     return target;
 }
@@ -1096,7 +1106,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
     function hasActiveErrorAncestor(element: Element): boolean {
         let cur: Element | null = element.parentElement;
         while (cur && cur !== root) {
-            if (cur.matches(combinedSelector) && !isElementHidden(cur) && (!requireOwned || isRendererOwned(cur, 'error-node'))) {
+            if (cur.matches(combinedSelector) && !isElementHidden(cur, root) && (!requireOwned || isRendererOwned(cur, 'error-node'))) {
                 return true;
             }
             cur = cur.parentElement;
@@ -1107,7 +1117,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
     const elementDecisionIDs = new WeakMap<Element, Map<string, { generation: string; id: string; shareIncident: boolean }>>();
 
     function processElement(element: Element, kind: ErrorKind): void {
-        if (!generation || renderCommitPending || isElementHidden(element)) return;
+        if (!generation || renderCommitPending || isElementHidden(element, root)) return;
         if (requireOwned && !isRendererOwned(element, 'error-node')) return;
         if (hasActiveErrorAncestor(element)) return;
         const reason = classifyElementReason(element, kind);
@@ -1269,6 +1279,11 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         controls.append(trigger, inspectBtn);
 
         const anchorTarget = safeAnchorTarget(element, root);
+        // When a visible failure overrides a `visibility:hidden` ancestor via `visibility:visible`,
+        // ensure its mounted recovery controls stay visibly reachable too (R43 F-03).
+        if (hasVisibilityHiddenAncestor(anchorTarget, root)) {
+            controls.style.visibility = 'visible';
+        }
         const tagUpper = anchorTarget.tagName.toUpperCase();
         const inline = tagUpper === 'IMG' || tagUpper === 'SPAN' || tagUpper === 'A' || tagUpper === 'PICTURE' || tagUpper === 'SVG';
         let region: HTMLElement;
@@ -1309,7 +1324,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
     function pruneResolved(): void {
         for (const [element, entry] of Array.from(externalControls.entries())) {
-            if (!root.contains(element) || !isErrorStillActive(element, entry.kind, requireOwned)) {
+            if (!root.contains(element) || !isErrorStillActive(element, entry.kind, requireOwned, root)) {
                 removeEntry(element);
             }
         }

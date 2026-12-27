@@ -747,6 +747,108 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             return -1;
         };
 
+        // Shared leading currency prefix parser used by both `stealsInnerDelimitedMath` (R43 F-06)
+        // and `currencyLinkDestContains` (R43 F-05). Handles integer, decimal, and leading-decimal
+        // amounts (`$5`, `$5.50`, `$.50`), optional unit (`/mo`, `/月`) or compact surcharge
+        // (`+tax`, `+VAT`, `+税`), and matching enclosing/formatting closers (`($5)`, `**$5**`, `**($5)**`)
+        // while leaving genuine formulas (`$.5+x$`, `($5+x$)`, `$5+x$`) unrecognized.
+        const parseLeadingCurrencyPrefix = (
+            between: string
+        ): {
+            consumedLength: number;
+            suffixText: string | null;
+            afterSuffix: string;
+            rawRestAfterAmount: string;
+        } | null => {
+            const currencyAmount = /^(?:\d+(?:,\d+)*(?:\.\d+)?|\.\d+)/.exec(between);
+            if (!currencyAmount) return null;
+            const enclosingPairs: Record<string, string> = {
+                '(': ')',
+                '（': '）',
+                '[': ']',
+                '【': '】',
+                '「': '」',
+                '『': '』',
+                '"': '"',
+                '“': '”',
+                "'": "'",
+                '‘': '’',
+            };
+            const symmetricFormatters = ['***', '**', '*', '___', '__', '_', '~~', '==', '++'] as const;
+            const expectedClosers: string[] = [];
+            let openPos = start;
+            while (openPos > 0) {
+                const prevCh = state.src[openPos - 1];
+                let matched = false;
+                for (const fmt of symmetricFormatters) {
+                    if (openPos >= fmt.length && state.src.slice(openPos - fmt.length, openPos) === fmt) {
+                        const beforeFmt = openPos - fmt.length - 1;
+                        if (beforeFmt >= 0 && state.src[beforeFmt] === '\\') continue;
+                        expectedClosers.push(fmt);
+                        openPos -= fmt.length;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+                const paired = enclosingPairs[prevCh];
+                if (paired && !(openPos >= 2 && state.src[openPos - 2] === '\\')) {
+                    expectedClosers.push(paired);
+                    openPos -= 1;
+                    continue;
+                }
+                break;
+            }
+            const boundaryAfterPriceRe = /^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u;
+            const unitBoundaryRe = /^[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘«「『（]/u;
+            const canCloseSequence = (tail: string): { matchedLen: number; remaining: string } => {
+                let pos = 0;
+                for (const closer of expectedClosers) {
+                    if (tail.startsWith(closer, pos)) {
+                        pos += closer.length;
+                    } else {
+                        break;
+                    }
+                }
+                return { matchedLen: pos, remaining: tail.slice(pos) };
+            };
+            const afterUnitBoundaryOk = (tail: string): boolean => {
+                const closed = canCloseSequence(tail);
+                if (closed.matchedLen > 0) {
+                    return closed.remaining.length === 0 || boundaryAfterPriceRe.test(closed.remaining);
+                }
+                return unitBoundaryRe.test(tail);
+            };
+
+            const rawRestAfterAmount = between.slice(currencyAmount[0].length);
+            const unitMatch = /^\/([\p{L}][\p{L}\p{N}_.-]*)/u.exec(rawRestAfterAmount);
+            const validUnitMatch = unitMatch && afterUnitBoundaryOk(rawRestAfterAmount.slice(unitMatch[0].length)) ? unitMatch : null;
+            const surchargeMatch = validUnitMatch
+                ? null
+                : /^\+((?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]+|\p{L}\p{M}*\p{L}[\p{L}\p{M}\p{N}_-]*))/u.exec(rawRestAfterAmount);
+            const validSurchargeMatch = surchargeMatch && afterUnitBoundaryOk(rawRestAfterAmount.slice(surchargeMatch[0].length)) ? surchargeMatch : null;
+            const suffixMatch = validUnitMatch ?? validSurchargeMatch;
+            const tailAfterSuffix = suffixMatch ? rawRestAfterAmount.slice(suffixMatch[0].length) : rawRestAfterAmount;
+            const closed = canCloseSequence(tailAfterSuffix);
+            const closedEnclosingPrice = closed.matchedLen > 0
+                && closed.remaining.length > 0
+                && boundaryAfterPriceRe.test(closed.remaining);
+            const effectiveTail = closedEnclosingPrice ? closed.remaining : tailAfterSuffix;
+            const consumedLength = currencyAmount[0].length
+                + (suffixMatch ? suffixMatch[0].length : 0)
+                + (closedEnclosingPrice ? closed.matchedLen : 0);
+            const startsWithBoundary = suffixMatch !== null
+                || closedEnclosingPrice
+                || (rawRestAfterAmount.length > 0 && boundaryAfterPriceRe.test(rawRestAfterAmount));
+            if (!startsWithBoundary) return null;
+            return {
+                consumedLength,
+                suffixText: suffixMatch ? suffixMatch[1] : null,
+                afterSuffix: effectiveTail,
+                rawRestAfterAmount: closedEnclosingPrice ? closed.remaining : rawRestAfterAmount,
+            };
+        };
+
         const stealsInnerDelimitedMath = (candidateClose: number, bracketDepth: number): boolean => {
             // Only an unescaped `$` that could itself open inline math can be stolen from an inner span.
             const innerClose = findInnerDollarClose(candidateClose, limit);
@@ -901,62 +1003,19 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             }
             // Case 5: Outer `$` starts a currency amount followed by prose, CJK/Arabic text, or a
             // Markdown link/punctuation boundary and `candidateClose` opens an independently complete
-            // inner `$...$` formula (e.g. `售价 $5，面积为$x^2$。` or `السعر $5، والصيغة:$x^2$`) (W24-08, W31-05).
+            // inner `$...$` formula (e.g. `售价 $5，面积为$x^2$。`, `Price **$5**. Total=$x$.`,
+            // `Price $.50, total=$x$.`) (W24-08, W31-05, R43 F-06).
             const between = state.src.slice(start + 1, candidateClose);
             const innerBody = state.src.slice(candidateClose + 1, innerClose);
-            const currencyAmount = /^\d+(?:,\d+)*(?:\.\d+)?/.exec(between);
-            // Recognize Unicode math letters and symbols (e.g. Greek `θ`, `π`, `∑`) as valid inner
-            // formula payloads alongside ASCII letters/digits/backslashes (W25-08).
-            if (currencyAmount && /[\p{L}\p{N}\p{Sm}\\]/u.test(innerBody)) {
-                let rawRest = between.slice(currencyAmount[0].length);
-                // F-07: Recognize a closing delimiter paired with an opener immediately before
-                // the price (e.g. `Regular ($5), total=$x$.` or `单价($5)，体积为$x$。` or `($5/mo), total=$x$`)
-                // so a parenthesized/quoted price does not steal a later balanced inline formula.
-                const enclosingPairs: Record<string, string> = {
-                    '(': ')',
-                    '（': '）',
-                    '[': ']',
-                    '【': '】',
-                    '「': '」',
-                    '『': '』',
-                    '"': '"',
-                    '“': '”',
-                    "'": "'",
-                    '‘': '’',
-                };
-                const beforeStartCh = start > 0 ? state.src[start - 1] : '';
-                const pairedPriceCloser = beforeStartCh ? enclosingPairs[beforeStartCh] : undefined;
-                const afterUnitBoundaryOk = (tail: string): boolean =>
-                    (pairedPriceCloser !== undefined && tail.startsWith(pairedPriceCloser))
-                    || /^[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘«「『（]/u.test(tail);
-                // WR-01 & R41 F-05: Recognize a currency unit (`/month`, `/月`) or compact surcharge
-                // (`+VAT`, `+tax`, `+税`) suffix ONLY when followed by a prose/punctuation/parenthesis
-                // boundary before a complete inner formula, keeping `$5/x$` and `$5+x$` valid math.
-                const unitMatch = /^\/([\p{L}][\p{L}\p{N}_.-]*)/u.exec(rawRest);
-                const validUnitMatch = unitMatch && afterUnitBoundaryOk(rawRest.slice(unitMatch[0].length)) ? unitMatch : null;
-                const surchargeMatch = validUnitMatch
-                    ? null
-                    : /^\+((?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]+|\p{L}\p{M}*\p{L}[\p{L}\p{M}\p{N}_-]*))/u.exec(rawRest);
-                const validSurchargeMatch = surchargeMatch && afterUnitBoundaryOk(rawRest.slice(surchargeMatch[0].length)) ? surchargeMatch : null;
-                const suffixMatch = validUnitMatch ?? validSurchargeMatch;
-                let afterSuffix = suffixMatch ? rawRest.slice(suffixMatch[0].length) : rawRest;
-                let closedEnclosingPrice = false;
-                if (pairedPriceCloser && afterSuffix.startsWith(pairedPriceCloser)) {
-                    const afterCloser = afterSuffix.slice(pairedPriceCloser.length);
-                    if (
-                        afterCloser.length > 0
-                        && /^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(afterCloser)
-                    ) {
-                        closedEnclosingPrice = true;
-                        afterSuffix = afterCloser;
-                        rawRest = afterCloser;
-                    }
-                }
-                const rest = suffixMatch ? `${suffixMatch[1]} ${afterSuffix}` : afterSuffix;
-                const startsWithBoundary = suffixMatch !== null
-                    || closedEnclosingPrice
-                    || (rawRest.length > 0 && /^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(rawRest));
-                if (startsWithBoundary) {
+            const parsedCurrency = /[\p{L}\p{N}\p{Sm}\\]/u.test(innerBody)
+                ? parseLeadingCurrencyPrefix(between)
+                : null;
+            if (parsedCurrency) {
+                const rawRest = parsedCurrency.rawRestAfterAmount;
+                const rest = parsedCurrency.suffixText !== null
+                    ? `${parsedCurrency.suffixText} ${parsedCurrency.afterSuffix}`
+                    : parsedCurrency.afterSuffix;
+                {
                     const hasMarkdownLink = /\]\([^)]*\)/.test(rest);
                     // W30-06: Strip complete inline Markdown constructs (matched backtick code spans,
                     // links, paired `==...==` marks, paired `++...++` insertions, and balanced emphasis)
@@ -1039,13 +1098,19 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         };
         const currencyLinkDestContains = (candidateClose: number): boolean => {
             const between = state.src.slice(start + 1, candidateClose);
-            const currencyAmount = /^\d+(?:,\d+)*(?:\.\d+)?/.exec(between);
-            if (!currencyAmount) return false;
-            const afterCurrency = between.slice(currencyAmount[0].length);
-            if (!afterCurrency || !/^[\s/,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(afterCurrency)) {
-                return false;
+            const parsedCurrency = parseLeadingCurrencyPrefix(between);
+            let scanStart: number;
+            if (parsedCurrency) {
+                scanStart = start + 1 + parsedCurrency.consumedLength;
+            } else {
+                const currencyAmount = /^(?:\d+(?:,\d+)*(?:\.\d+)?|\.\d+)/.exec(between);
+                if (!currencyAmount) return false;
+                const afterCurrency = between.slice(currencyAmount[0].length);
+                if (!afterCurrency || !/^\/[\p{L}\p{N}]/u.test(afterCurrency)) {
+                    return false;
+                }
+                scanStart = start + 1 + currencyAmount[0].length;
             }
-            const scanStart = start + 1 + currencyAmount[0].length;
             // WR-11 & R41 F-01: Binary-search cached sorted linkified URL spans for this inline
             // state so bare URLs containing `$` are protected in O(log k) without re-matching.
             const linkifySpans = getLinkifySpans(state);

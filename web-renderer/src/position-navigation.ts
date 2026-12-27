@@ -1,3 +1,5 @@
+import { isAuthorHiddenElement } from './authored-visibility';
+
 export interface DocumentPosition { line?: number; anchor?: string }
 
 export interface SourceLineLookupOptions {
@@ -7,6 +9,8 @@ export interface SourceLineLookupOptions {
     hasPendingLine?: (line: number) => boolean;
     /** Require an exact covering block instead of clamping to a neighboring or final row (F-03). */
     exactOnly?: boolean;
+    /** Optional override for whether an exact covering node is revealable/navigable (R43 F-16). */
+    isRevealable?: (el: HTMLElement) => boolean;
 }
 
 export function findSourceLineTarget(
@@ -29,12 +33,22 @@ export function findSourceLineTarget(
         const start = Number(node.dataset.sourceLine);
         return start <= line && endLineOf(node) >= line;
     });
-    // Prefer smaller ranges and then deeper nested blocks.
-    covering.sort((a,b) => {
-        const range = (el:HTMLElement) => endLineOf(el) - Number(el.dataset.sourceLine);
+    // Prefer smaller ranges and then deeper nested blocks, choosing a revealable exact candidate
+    // ahead of permanently author-hidden siblings while preserving all-hidden controls (R43 F-16).
+    const compareCovering = (a: HTMLElement, b: HTMLElement): number => {
+        const range = (el: HTMLElement) => endLineOf(el) - Number(el.dataset.sourceLine);
         return range(a) - range(b) || (a.contains(b) ? 1 : b.contains(a) ? -1 : 0);
-    });
-    if (covering.length) return covering[0];
+    };
+    if (covering.length) {
+        const isRevealable = options?.isRevealable ?? ((el: HTMLElement) => !isAuthorHiddenElement(el, root, { includeAriaHidden: false }));
+        const revealable = covering.filter(isRevealable);
+        if (revealable.length) {
+            revealable.sort(compareCovering);
+            return revealable[0];
+        }
+        covering.sort(compareCovering);
+        return covering[0];
+    }
     if (options?.exactOnly) return null;
     const progressive = options?.progressiveDirection ?? 'none';
     if (progressive !== 'none' && options?.hasPendingLine?.(line)) {

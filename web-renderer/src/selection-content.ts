@@ -62,9 +62,49 @@ export function clearRenderedSource(root: Element): void {
     renderedSource.delete(root);
 }
 
+/** Per-conversion token preventing authored `data-selection-*` attributes from forging serializer substitutions (R43 F-10). */
+let selectionConversionSeq = 0;
+let activeSelectionToken = '';
+const INTERNAL_SELECTION_ATTRS = [
+    'data-selection-source',
+    'data-selection-math',
+    'data-selection-raw',
+    'data-selection-code',
+    'data-selection-partial',
+    'data-selection-footnote',
+    'data-selection-token',
+] as const;
+
+function stripAuthoredSelectionAttrs(el: Element): void {
+    for (const attr of INTERNAL_SELECTION_ATTRS) {
+        el.removeAttribute(attr);
+    }
+}
+
+function isOwnedSelectionNode(node: Node): node is HTMLElement {
+    return node instanceof HTMLElement
+        && activeSelectionToken.length > 0
+        && node.getAttribute('data-selection-token') === activeSelectionToken;
+}
+
+function stampSelectionNode(el: HTMLElement, token: string): void {
+    el.setAttribute('data-selection-token', token);
+}
+
 /** Construct only intersected content while retaining its ancestor semantics. */
 export function selectedContent(root: HTMLElement, range: Range, format: CopyFormat): string | null {
     if (range.collapsed || !root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+    const prevSelectionToken = activeSelectionToken;
+    const token = `flux-sel-${++selectionConversionSeq}-${Math.random().toString(36).slice(2, 10)}`;
+    activeSelectionToken = token;
+    try {
+        return selectedContentInternal(root, range, format, token);
+    } finally {
+        activeSelectionToken = prevSelectionToken;
+    }
+}
+
+function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFormat, token: string): string | null {
     const source = root.classList.contains('source-mode');
     const rendered = !source && format === 'markdown' ? renderedSource.get(root) : undefined;
     // Match markdown-it line normalization (CRLF, bare CR, and LF) so CR-only files map per line.
@@ -535,6 +575,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 const span = document.createElement('span');
                 span.textContent = math;
                 span.dataset.selectionMath = math;
+                stampSelectionNode(span, token);
                 return span;
             }
             if (node.tagName === 'BR' || node.tagName === 'HR') {
@@ -549,6 +590,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 if (relative || /^local-md:/i.test(src) || isOversizedDataURI) {
                     if (!relative) return null;
                     const image = node.cloneNode(false) as Element;
+                    stripAuthoredSelectionAttrs(image);
                     image.setAttribute('src', relative);
                     return image;
                 }
@@ -563,16 +605,21 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                         const span = document.createElement('span');
                         span.textContent = `[^${refLabel}]`;
                         span.dataset.selectionRaw = `[^${refLabel}]`;
+                        stampSelectionNode(span, token);
                         return span;
                     }
                 }
             }
             const copy = node.cloneNode(false) as Element;
+            stripAuthoredSelectionAttrs(copy);
             for (const child of Array.from(node.childNodes)) {
                 const converted = cloneItemNode(child);
                 if (converted) copy.append(converted);
             }
             if (isVisibilityHidden(node) && copy.childNodes.length === 0) return null;
+            if (node.tagName === 'CODE' && !node.closest('pre')) {
+                protectInlineCodeElement(copy, token);
+            }
             return copy;
         };
         const wrapper = document.createElement('div');
@@ -580,6 +627,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             const converted = cloneItemNode(child);
             if (converted) wrapper.append(converted);
         }
+        prepareFragmentForTurndown(wrapper, token);
         return converter.turndown(wrapper).trim();
     };
     const inlineFootnoteMarkdown = (item: Element): string | null => {
@@ -711,6 +759,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                             block.textContent = fn.text;
                             block.dataset.selectionSource = fn.text;
                             block.dataset.selectionFootnote = 'true';
+                            stampSelectionNode(block, token);
                             block.setAttribute('data-source-line', String(fn.start));
                             block.setAttribute('data-source-line-end', String(fn.end));
                             frag.append(block);
@@ -747,6 +796,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         const raw = sourceBlock ? blockSource(node) : undefined;
         if (raw !== undefined) {
             const block = document.createElement('div'); block.textContent = raw; block.dataset.selectionSource = raw;
+            stampSelectionNode(block, token);
             block.setAttribute('data-source-line', node.getAttribute('data-source-line')!);
             block.setAttribute('data-source-line-end', node.getAttribute('data-source-line-end')!);
             return block;
@@ -776,6 +826,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 const selected = clone(child, true);
                 if (selected) bodyContainer.append(selected);
             }
+            prepareFragmentForTurndown(bodyContainer, token);
             const bodyMd = converter.turndown(bodyContainer).trimEnd();
             const quotedLines = bodyMd
                 ? bodyMd.split('\n').map(line => (line.length > 0 ? `> ${line}` : '>'))
@@ -787,6 +838,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             const block = document.createElement('div');
             block.textContent = alertMd;
             block.dataset.selectionSource = alertMd;
+            stampSelectionNode(block, token);
             const startAttr = node.getAttribute('data-source-line');
             const endAttr = node.getAttribute('data-source-line-end');
             if (startAttr !== null && endAttr !== null) {
@@ -822,6 +874,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             if (relative || /^local-md:/i.test(src) || isOversizedDataURI) {
                 if (!relative) return null;
                 const image = node.cloneNode(false) as Element;
+                stripAuthoredSelectionAttrs(image);
                 image.setAttribute('src', relative);
                 return image;
             }
@@ -841,6 +894,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                         const span = document.createElement('span');
                         span.textContent = inlineMd;
                         span.dataset.selectionRaw = inlineMd;
+                        stampSelectionNode(span, token);
                         return span;
                     }
                 } else {
@@ -850,6 +904,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                         const span = document.createElement('span');
                         span.textContent = refMd;
                         span.dataset.selectionRaw = refMd;
+                        stampSelectionNode(span, token);
                         return span;
                     }
                 }
@@ -891,7 +946,9 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 }
                 const span = document.createElement('span'); span.textContent = mathForClone;
                 // Raw math must survive Markdown escaping.
-                span.dataset.selectionMath = mathForClone; return span;
+                span.dataset.selectionMath = mathForClone;
+                stampSelectionNode(span, token);
+                return span;
             }
         }
         const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -916,10 +973,17 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             }
         }
         const copy = node.cloneNode(false) as Element;
+        stripAuthoredSelectionAttrs(copy);
         for (const child of Array.from(node.childNodes)) { const selected = clone(child, nested || sourceBlock); if (selected) copy.append(selected); }
         if (!source && isVisibilityHidden(node) && copy.childNodes.length === 0) return null;
         if (node.tagName === 'A' && node.querySelector('img') && !copy.textContent?.trim() && !copy.querySelector('img')) return null;
-        if (node.tagName === 'TR' && copy.children.length !== node.children.length) copy.setAttribute('data-selection-partial', 'true');
+        if (!source && format === 'markdown' && node.tagName === 'CODE' && !node.closest('pre')) {
+            protectInlineCodeElement(copy, token);
+        }
+        if (node.tagName === 'TR' && copy.children.length !== node.children.length) {
+            copy.setAttribute('data-selection-partial', 'true');
+            stampSelectionNode(copy as HTMLElement, token);
+        }
         return copy;
     }
     const fragment = clone(root) as HTMLElement | null;
@@ -948,7 +1012,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         // standalone indented code block with a significant trailing tab) rather than falling
         // through to Turndown's trailing whitespace trim.
         if (!hasDirectText && topElements.length === 1) {
-            const exactSingle = topElements[0].getAttribute('data-selection-source');
+            const exactSingle = isOwnedSelectionNode(topElements[0]) ? topElements[0].getAttribute('data-selection-source') : null;
             if (exactSingle !== null) return exactSingle;
         }
         if (!hasDirectText && topElements.length > 1) {
@@ -963,11 +1027,11 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 }
                 // Turndown converts the children of its input. Include the block
                 // itself so partial headings, lists and quotes retain their markers.
-                let pieceText = element.getAttribute('data-selection-source');
+                let pieceText = isOwnedSelectionNode(element) ? element.getAttribute('data-selection-source') : null;
                 if (pieceText === null) {
                     const wrapper = document.createDocumentFragment();
                     wrapper.append(element.cloneNode(true));
-                    coalesceAdjacentEmphasis(wrapper);
+                    prepareFragmentForTurndown(wrapper, token);
                     pieceText = converter.turndown(wrapper).trimEnd();
                 }
                 if (pieceText) {
@@ -975,7 +1039,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                         text: pieceText,
                         start,
                         end,
-                        isFootnote: element.getAttribute('data-selection-footnote') === 'true',
+                        isFootnote: isOwnedSelectionNode(element) && element.getAttribute('data-selection-footnote') === 'true',
                     });
                 }
             }
@@ -1003,8 +1067,146 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             }
         }
     }
-    coalesceAdjacentEmphasis(fragment);
+    prepareFragmentForTurndown(fragment, token);
     return converter.turndown(fragment);
+}
+
+const BLOCK_BOUNDARY_TAGS = new Set([
+    'P', 'DIV', 'LI', 'UL', 'OL', 'BLOCKQUOTE', 'PRE', 'TABLE', 'THEAD', 'TBODY', 'TFOOT',
+    'TR', 'TD', 'TH', 'CAPTION', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'DL', 'DT', 'DD',
+    'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'ASIDE', 'MAIN', 'NAV', 'FIGURE', 'FIGCAPTION', 'HR', 'DETAILS', 'SUMMARY',
+]);
+const TRANSPARENT_INLINE_TAGS = new Set([
+    'SPAN', 'FONT', 'U', 'ABBR', 'SMALL', 'BIG', 'CITE', 'TIME', 'DATA', 'BDI', 'BDO', 'WBR', 'DFN', 'Q', 'VAR', 'SAMP', 'KBD',
+]);
+
+/**
+ * Finds the immediately preceding significant inline node before `target` within the same block,
+ * descending through transparent inline wrappers (like bare `<span>`) that emit no Markdown
+ * delimiter, while stopping at delimited inline containers (`<em>`, `<strong>`, `<a>`, etc.).
+ */
+function previousSignificantInlineNode(target: Node, stopAt?: ParentNode): Node | null {
+    let cur: Node | null = target;
+    while (cur && cur !== stopAt) {
+        let prev = cur.previousSibling;
+        while (prev) {
+            if (prev.nodeType === Node.TEXT_NODE) {
+                if ((prev.nodeValue || '').length > 0) return prev;
+                prev = prev.previousSibling;
+                continue;
+            }
+            if (prev instanceof Element) {
+                if (BLOCK_BOUNDARY_TAGS.has(prev.tagName)) return null;
+                if (isOwnedSelectionNode(prev)) return prev;
+                if (TRANSPARENT_INLINE_TAGS.has(prev.tagName)) {
+                    const lastInner = lastSignificantInlineDescendant(prev);
+                    if (lastInner) return lastInner;
+                    prev = prev.previousSibling;
+                    continue;
+                }
+                return prev;
+            }
+            prev = prev.previousSibling;
+        }
+        const parent: Node | null = cur.parentNode;
+        if (!parent || parent === stopAt) return null;
+        if (parent instanceof Element) {
+            if (BLOCK_BOUNDARY_TAGS.has(parent.tagName)) return null;
+            if (!TRANSPARENT_INLINE_TAGS.has(parent.tagName)) return null;
+        }
+        cur = parent;
+    }
+    return null;
+}
+
+function lastSignificantInlineDescendant(el: Element): Node | null {
+    for (let child = el.lastChild; child; child = child.previousSibling) {
+        if (child.nodeType === Node.TEXT_NODE) {
+            if ((child.nodeValue || '').length > 0) return child;
+            continue;
+        }
+        if (child instanceof Element) {
+            if (BLOCK_BOUNDARY_TAGS.has(child.tagName)) return null;
+            if (isOwnedSelectionNode(child)) return child;
+            if (TRANSPARENT_INLINE_TAGS.has(child.tagName)) {
+                const nested = lastSignificantInlineDescendant(child);
+                if (nested) return nested;
+                continue;
+            }
+            return child;
+        }
+    }
+    return null;
+}
+
+/**
+ * R43 F-07: Preserves exact inline `<code>` text (repeated spaces, tabs, newlines) in a
+ * serializer-owned attribute BEFORE Turndown's whitespace collapse runs.
+ */
+function protectInlineCodeElement(copy: Element, token: string): void {
+    if (copy.querySelector('a, img, br, strong, b, em, i, del, s, strike, ins, mark, sub, sup, [data-selection-token]')) {
+        return;
+    }
+    const rawCode = copy.textContent ?? '';
+    if (!rawCode.length) return;
+    copy.setAttribute('data-selection-code', rawCode);
+    stampSelectionNode(copy as HTMLElement, token);
+    // Keep whitespace-only inline code spans (e.g. `` `  ` ``) non-blank so Turndown's blankRule
+    // never drops them before `flux-inline-code` runs.
+    if (!/\S/.test(rawCode)) {
+        copy.textContent = 'x';
+    }
+}
+
+function escapeInlineHtmlCode(raw: string): string {
+    return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function formatSafeInlineCodeMarkdown(raw: string, forceInlineHtml: boolean): string {
+    if (forceInlineHtml || /[\r\n]/.test(raw)) {
+        return `<code>${escapeInlineHtmlCode(raw)}</code>`;
+    }
+    const usedLengths = new Set<number>();
+    const matches = raw.match(/`+/g);
+    if (matches) {
+        for (const run of matches) usedLengths.add(run.length);
+    }
+    let fenceLen = 1;
+    while (usedLengths.has(fenceLen)) fenceLen++;
+    const fence = '`'.repeat(fenceLen);
+    const needsPadding = raw.startsWith('`')
+        || raw.endsWith('`')
+        || (raw.startsWith(' ') && raw.endsWith(' ') && /[^ ]/.test(raw));
+    return needsPadding ? `${fence} ${raw} ${fence}` : `${fence}${raw}${fence}`;
+}
+
+/**
+ * R43 F-09: Escapes a literal `!` immediately preceding a generated Markdown link (`<a href>`)
+ * so `prefix \![docs](manual.md)` never turns into an image `![docs](manual.md)` on copy.
+ */
+function escapeExclamationBeforeLinks(container: ParentNode, token: string): void {
+    const anchors = Array.from(container.querySelectorAll('a[href]'));
+    for (const anchor of anchors) {
+        if (!anchor.getAttribute('href')?.trim()) continue;
+        if (!anchor.textContent?.trim() && !anchor.querySelector('img')) continue;
+        if (anchor.closest('pre, code, [data-selection-token]')) continue;
+        const prev = previousSignificantInlineNode(anchor, container);
+        if (!prev || prev.nodeType !== Node.TEXT_NODE) continue;
+        if (prev.parentElement?.closest('pre, code, [data-selection-token]')) continue;
+        const val = prev.nodeValue || '';
+        if (!val.endsWith('!')) continue;
+        prev.nodeValue = val.slice(0, -1);
+        const escapedBang = document.createElement('span');
+        escapedBang.textContent = '!';
+        escapedBang.dataset.selectionRaw = '\\!';
+        stampSelectionNode(escapedBang, token);
+        prev.parentNode?.insertBefore(escapedBang, prev.nextSibling);
+    }
+}
+
+function prepareFragmentForTurndown(container: ParentNode, token: string): void {
+    coalesceAdjacentEmphasis(container);
+    escapeExclamationBeforeLinks(container, token);
 }
 
 /**
@@ -1016,12 +1218,7 @@ function coalesceAdjacentEmphasis(container: ParentNode): void {
     const emphasisGroup = (node: Node): 'STRONG' | 'EM' | null => {
         if (node.nodeType !== Node.ELEMENT_NODE) return null;
         const el = node as Element;
-        if (
-            el.hasAttribute('data-selection-source')
-            || el.hasAttribute('data-selection-math')
-            || el.hasAttribute('data-selection-raw')
-            || el.hasAttribute('id')
-        ) {
+        if (isOwnedSelectionNode(el) || el.hasAttribute('id')) {
             return null;
         }
         const tag = el.tagName;
@@ -1050,16 +1247,25 @@ function coalesceAdjacentEmphasis(container: ParentNode): void {
     }
 }
 converter.addRule('selection-source', {
-    filter: node => node.hasAttribute('data-selection-source'),
+    filter: node => isOwnedSelectionNode(node) && node.hasAttribute('data-selection-source'),
     replacement: (_content, node) => '\n\n' + ((node as HTMLElement).dataset.selectionSource || '') + '\n\n',
 });
 converter.addRule('selection-math', {
-    filter: node => node.hasAttribute('data-selection-math'),
+    filter: node => isOwnedSelectionNode(node) && node.hasAttribute('data-selection-math'),
     replacement: (_content, node) => (node as HTMLElement).dataset.selectionMath || '',
 });
 converter.addRule('selection-raw', {
-    filter: node => node.hasAttribute('data-selection-raw'),
+    filter: node => isOwnedSelectionNode(node) && node.hasAttribute('data-selection-raw'),
     replacement: (_content, node) => (node as HTMLElement).dataset.selectionRaw || '',
+});
+converter.addRule('flux-inline-code', {
+    filter: node => isOwnedSelectionNode(node) && node.nodeName === 'CODE' && node.hasAttribute('data-selection-code') && !node.closest('pre'),
+    replacement: (_content, node) => {
+        const raw = (node as HTMLElement).getAttribute('data-selection-code') ?? '';
+        const prev = previousSignificantInlineNode(node);
+        const adjacentCode = prev instanceof Element && prev.tagName === 'CODE';
+        return formatSafeInlineCodeMarkdown(raw, adjacentCode);
+    },
 });
 // F-03 & R41 F-03: Preserve ordinary superscript/subscript semantics (e.g. `10^3^`, `H~2~O`)
 // during DOM-to-Markdown conversion when children are plain text only, falling back to safe
@@ -1147,7 +1353,7 @@ converter.addRule('gfm-table-cell-escaped', {
     },
 });
 converter.addRule('partial-selection-table', {
-    filter: node => node.tagName === 'TABLE' && (!node.querySelector('tr > th') || !!node.querySelector('[data-selection-partial]')),
+    filter: node => node.tagName === 'TABLE' && (!node.querySelector('tr > th') || Array.from(node.querySelectorAll('[data-selection-partial]')).some(el => isOwnedSelectionNode(el))),
     replacement: (_content, node) => {
         const table = node as Element;
         // F-08: Preserve any selected, visible direct `<caption>` ahead of selected rows so

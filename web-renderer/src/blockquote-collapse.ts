@@ -221,6 +221,12 @@ export class BlockquoteCollapse {
         updateReadingControlsLayout();
     }
 
+    /** Disposes this instance's mounted toggle button and collapsed-quote records cleanly (R43 F-18). */
+    dispose(): void {
+        this.reset();
+        this.button.remove();
+    }
+
     public expandQuote(target: HTMLElement, options: { focus?: boolean } = {}): void {
         const record = this.ownedRecords.get(target);
         if (!record) return;
