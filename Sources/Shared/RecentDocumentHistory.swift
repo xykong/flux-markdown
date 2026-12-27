@@ -44,6 +44,7 @@ final class RecentDocumentHistory: ObservableObject {
             existing = urls.filter { $0.standardizedFileURL.path != previousPath }
             if previousPath != newPath {
                 overflowPaths.removeAll { $0 == previousPath }
+                preProbeBaselinePaths.removeAll { $0 == previousPath }
                 lastRecordedSequenceByPath.removeValue(forKey: previousPath)
             }
         } else {

@@ -289,6 +289,10 @@ final class Round32HostAppTests: XCTestCase {
         // 1. Restore Saved Materials (sets hasInitializedDiagnostics = false) without refreshing parent.
         store.openMaterialsWindowHandlerForTesting = { _ in }
         XCTAssertTrue(store.restoreRecoveredUnsentDraft(originID))
+        // R42 Host F-14: Complete the mocked materials-window load state (still leaving
+        // hasInitializedDiagnostics = false and diagnostics empty) so saveReportAsyncDetailed
+        // enters the in-flight write path instead of refusing an incomplete loading draft.
+        store.markRecoveredDraftLoadCompleted(for: originID)
 
         // Start a save BEFORE the first manual diagnostic edit to verify in-flight save detects the edit.
         let saveDest = tmp.appendingPathComponent("out.md")
