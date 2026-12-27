@@ -186,7 +186,7 @@ struct ErrorIncident: Codable {
         "validate-input", "read-input", "load-renderer", "render-markdown", "render-source", "image-analysis-timeout", "follow-status",
         "prepare-export", "write-html", "print-pdf", "commit-pdf", "timeout",
         "export-diagram", "export-image", "export-image-remote", "export-image-embedded", "export-timeout",
-        "open-document", "open-download-page", "copy-download-link", "copy-link", "finder-copy-path",
+        "open-document", "open-link", "open-download-page", "copy-download-link", "copy-link", "finder-copy-path",
         "reveal-finder", "selection-deferred", "preflight-size",
         "external-editor", "report-copy", "report-browser", "github-open",
         Stage.reportSave, Stage.archiveSave, Stage.reportSaveRestored, Stage.archiveSaveRestored, Stage.failedSaveSpillCleanup
@@ -2588,15 +2588,43 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
     /// Test seam to inject transient read errors after opening a registration marker (H18-10).
     static var readFileDataForTesting: ((Int32, stat) throws -> Data)?
 
+    /// Errno-preserving directory probe distinguishing confirmed `ENOENT` absence from transient
+    /// permission/I/O failures (`EACCES`, `EIO`, `ENOTDIR`) so Stop Tracking suppression is never
+    /// reversed on a temporary directory access error (R41 F-04).
+    private enum DirectoryProbe {
+        case present
+        case absent
+        case transientError(Int32)
+    }
+
+    private static func probeDirectory(_ directory: URL) -> DirectoryProbe {
+        var st = stat()
+        let rc = directory.withUnsafeFileSystemRepresentation { p -> Int32 in
+            guard let p else { errno = EINVAL; return -1 }
+            return Darwin.lstat(p, &st)
+        }
+        if rc == 0 {
+            return (st.st_mode & S_IFMT) == S_IFDIR ? .present : .transientError(ENOTDIR)
+        }
+        let err = errno
+        if err == ENOENT { return .absent }
+        return .transientError(err)
+    }
+
     /// Reads valid unexpired registration markers WITHOUT unlinking them first so transient I/O
     /// errors or interrupted host history saves never lose the only tracking marker (H18-10).
     /// Permanently expired or corrupt markers are cleaned up under the lock; valid markers remain
     /// on disk until `acknowledge(_:in:)` is called after durable merge (or explicit opt-out).
     static func peekAll(in directory: URL = IncidentDocumentTransfer.directory, now: Date = Date()) -> PeekBatch {
-        guard FileManager.default.fileExists(atPath: directory.path) else {
+        switch probeDirectory(directory) {
+        case .absent:
             return PeekBatch(records: [], hadTransientFailure: false)
+        case .transientError:
+            return PeekBatch(records: [], hadTransientFailure: true)
+        case .present:
+            break
         }
-        var opened: [(file: URL, fd: Int32, stat: stat)] = []
+        var opened: [(file: URL, expectedID: UUID, fd: Int32, stat: stat)] = []
         var hadTransient = false
         let lockResult: Void? = try? IncidentDocumentTransfer.withDirectoryLock(in: directory) {
             IncidentDocumentTransfer.sweepExpiredUnlocked(in: directory, now: now)
@@ -2610,7 +2638,7 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
             for file in files where file.pathExtension == "json" {
                 let name = file.deletingPathExtension().lastPathComponent
                 guard name.hasPrefix(Self.prefix),
-                      UUID(uuidString: String(name.dropFirst(Self.prefix.count))) != nil else { continue }
+                      let expectedID = UUID(uuidString: String(name.dropFirst(Self.prefix.count))) else { continue }
                 let fd: Int32 = file.withUnsafeFileSystemRepresentation { path -> Int32 in
                     guard let path else { errno = EINVAL; return -1 }
                     return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -2633,7 +2661,7 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
                     _ = file.withUnsafeFileSystemRepresentation { p in p.map { Darwin.unlink($0) } ?? -1 }
                     continue
                 }
-                opened.append((file, fd, st))
+                opened.append((file, expectedID, fd, st))
             }
         }
         if lockResult == nil {
@@ -2644,7 +2672,7 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
         var seen = Set<UUID>()
         var corruptFiles: [(file: URL, stat: stat)] = []
         let reader = Self.readFileDataForTesting
-        for (file, fd, st) in opened {
+        for (file, expectedID, fd, st) in opened {
             defer { Darwin.close(fd) }
             let raw: Data
             do {
@@ -2664,7 +2692,11 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
                 hadTransient = true
                 continue
             }
-            guard let record = try? JSONDecoder().decode(Self.self, from: raw),
+            // R41 F-16: Validate through `Self.decode` AND require `record.incidentID == expectedID`
+            // so a renamed marker (`direct-reg-A.json` containing payload B) can never be repeatedly
+            // consumed under B while leaving A behind on disk.
+            guard let record = Self.decode(raw),
+                  record.incidentID == expectedID,
                   record.createdAt > now.addingTimeInterval(-Self.ttl),
                   record.createdAt <= now.addingTimeInterval(60) else {
                 corruptFiles.append((file, st))
@@ -2709,8 +2741,14 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
     @discardableResult
     static func acknowledge(_ incidentIDs: Set<UUID>, in directory: URL = IncidentDocumentTransfer.directory) -> Set<UUID> {
         guard !incidentIDs.isEmpty else { return [] }
-        guard FileManager.default.fileExists(atPath: directory.path) else {
+        switch probeDirectory(directory) {
+        case .absent:
             return incidentIDs
+        case .transientError:
+            // R41 F-04: Never confirm absence on EACCES/EIO/ENOTDIR so Stop Tracking stays intact.
+            return []
+        case .present:
+            break
         }
         var confirmedAbsent = Set<UUID>()
         _ = try? IncidentDocumentTransfer.withDirectoryLock(in: directory) {

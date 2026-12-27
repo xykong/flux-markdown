@@ -422,3 +422,7 @@
 "Could not read the selected document in time. Try again or choose another file." = "Could not read the selected document in time. Try again or choose another file.";
 "Could not read the selected document. Choose another file or continue without an attachment." = "Could not read the selected document. Choose another file or continue without an attachment.";
 "Image analysis did not finish in time. Reload to check images again." = "Image analysis did not finish in time. Reload to check images again.";
+"Save Preserved Copy…" = "Save Preserved Copy…";
+"Reveal Preserved Copy" = "Reveal Preserved Copy";
+"Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it.";
+"Another save changed the destination during export. The other saved file was preserved alongside it." = "Another save changed the destination during export. The other saved file was preserved alongside it.";

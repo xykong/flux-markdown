@@ -1071,16 +1071,17 @@ enum ErrorFeedback {
     }
 
     @discardableResult static func capture(_ kind: FailureKind, error: Error? = nil,
-                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, recoveryAction: RendererRecoveryAction? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:], useCachedPreferences: Bool = false) -> ErrorIncident {
+                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, recoveryAction: RendererRecoveryAction? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:], useCachedPreferences: Bool = false, frozenUILanguage: String? = nil, frozenSettings: [String: Any]? = nil) -> ErrorIncident {
         let source: IncidentSource = Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" ? .quicklook : .app
         // Resolve injected preferences BEFORE capturing environment so isolated tests never read AppearancePreference.shared (B5-35).
-        // When `useCachedPreferences` is set (e.g. main-actor render transitions), read the validated
-        // in-memory snapshot without touching disk so a stalled home directory cannot freeze the UI (Q24-06).
+        // When `useCachedPreferences` or frozen context is supplied (e.g. main-actor render transitions
+        // or async open-failure classification — Q24-06, R41 F-12), read the frozen/in-memory snapshot
+        // without touching disk so a stalled home directory cannot freeze the UI.
         let preferences = preferenceProvider()
-        let uiLanguage = useCachedPreferences ? preferences.cachedUILanguage : preferences.uiLanguage
+        let uiLanguage = frozenUILanguage ?? (useCachedPreferences ? preferences.cachedUILanguage : preferences.uiLanguage)
         var environment = DiagnosticEnvironment.current(languagePreference: uiLanguage)
         if let targetVersion { environment["targetVersion"] = targetVersion }
-        var rawSettings = useCachedPreferences ? preferences.cachedDiagnosticSettings : preferences.diagnosticSettings
+        var rawSettings = frozenSettings ?? (useCachedPreferences ? preferences.cachedDiagnosticSettings : preferences.diagnosticSettings)
         for (key, value) in settingsOverrides {
             rawSettings[key] = value
         }

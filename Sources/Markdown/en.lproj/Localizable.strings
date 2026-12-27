@@ -949,3 +949,7 @@
 "Other ZIP preparations are already in progress. Wait a moment and retry." = "Other ZIP preparations are already in progress. Wait a moment and retry.";
 "Saved text-only copy of the oldest draft. Alternate draft notes were retained until you review or explicitly discard the draft." = "Saved text-only copy of the oldest draft. Alternate draft notes were retained until you review or explicitly discard the draft.";
 "Check the command syntax and retry `FluxMarkdown --default-md-roles` with no extra arguments." = "Check the command syntax and retry `FluxMarkdown --default-md-roles` with no extra arguments.";
+"Save Preserved Copy…" = "Save Preserved Copy…";
+"Reveal Preserved Copy" = "Reveal Preserved Copy";
+"Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it.";
+"Another save changed the destination during export. The other saved file was preserved alongside it." = "Another save changed the destination during export. The other saved file was preserved alongside it.";

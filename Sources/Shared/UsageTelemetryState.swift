@@ -93,8 +93,11 @@ struct UsageTelemetryState: Codable {
         guard rawBuckets.count <= 2000 else {
             throw DecodingError.dataCorruptedError(forKey: .buckets, in: c, debugDescription: "Too many buckets")
         }
+        var seenBucketIDs = Set<String>()
         for bucket in rawBuckets {
-            guard Self.dayStartTimestamp(bucket.day) != nil,
+            guard !bucket.bucket_id.isEmpty,
+                  seenBucketIDs.insert(bucket.bucket_id).inserted,
+                  Self.dayStartTimestamp(bucket.day) != nil,
                   bucket.sequence >= 0,
                   bucket.acknowledged >= 0,
                   bucket.acknowledged <= bucket.sequence,
@@ -292,9 +295,13 @@ struct UsageTelemetryState: Codable {
     mutating func acknowledge(_ upload: UsageUpload) {
         guard enabled, upload.installation_id == installationID else { return }
         for snapshot in upload.snapshots {
-            if let index = buckets.firstIndex(where: { $0.bucket_id == snapshot.bucket_id }) {
-                buckets[index].acknowledged = max(buckets[index].acknowledged, snapshot.sequence)
-            }
+            let matchingIndices = buckets.indices.filter { buckets[$0].bucket_id == snapshot.bucket_id }
+            // R41 F-14: Require an unambiguous matching bucket with sequence >= snapshot.sequence
+            // so `acknowledged` can never exceed `sequence` and corrupt subsequent decodes.
+            guard matchingIndices.count == 1 else { continue }
+            let index = matchingIndices[0]
+            guard buckets[index].sequence >= snapshot.sequence else { continue }
+            buckets[index].acknowledged = max(buckets[index].acknowledged, snapshot.sequence)
         }
     }
     mutating func acknowledgeLifecycle(_ upload: UsageUpload, acknowledgement: [String: Any]?) {

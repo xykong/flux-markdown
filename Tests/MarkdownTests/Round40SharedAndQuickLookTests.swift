@@ -189,7 +189,13 @@ final class Round40SharedAndQuickLookTests: XCTestCase {
                 verifyWrittenBytes: true
             )
         ) { err in
-            XCTAssertEqual(err as? DestinationPublicationError, .destinationChanged)
+            guard case .destinationChangedPreservingFile(let url, let isHidden) = (err as? DestinationPublicationError) else {
+                XCTFail("Expected structured preserved conflict error, got \(err)")
+                return
+            }
+            XCTAssertFalse(isHidden)
+            XCTAssertEqual(url, PrivateFileWriter.lastPreservedConflictURLForTesting)
+            XCTAssertFalse(err.localizedDescription.contains(url.path), "Diagnostics must never leak local preserved paths")
         }
 
         // B MUST be restored at destination, AND C MUST be preserved in a sibling conflict file!
@@ -198,25 +204,36 @@ final class Round40SharedAndQuickLookTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: preservedURL.path))
         XCTAssertEqual(try Data(contentsOf: preservedURL), dataC)
 
-        // Also test when sibling preservation fails -> staging file itself is preserved (NOT deleted)!
+        // Also test when sibling preservation fails -> staging file itself is preserved (NOT deleted)
+        // and surfaced via structured error with isHiddenStaging == true (R41 F-05)!
         let dest2 = dir.appendingPathComponent("export2.html")
         try dataA.write(to: dest2)
         let approvedA2 = try XCTUnwrap(PrivateFileWriter.lstatRevision(at: dest2))
         PrivateFileWriter.lastPreservedConflictURLForTesting = nil
         PrivateFileWriter.preserveDisplacedHookForTesting = { _, _ in false }
         let beforeEntries = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
+        var hiddenPreservedURL: URL?
         XCTAssertThrowsError(
             try PrivateFileWriter.writeAtomicWithExpectation(
                 exportBytes,
                 to: dest2,
                 expectation: .replaceExisting(approvedA2)
             )
-        )
+        ) { err in
+            guard case .destinationChangedPreservingFile(let url, let isHidden) = (err as? DestinationPublicationError) else {
+                XCTFail("Expected structured hidden preserved conflict error, got \(err)")
+                return
+            }
+            XCTAssertTrue(isHidden)
+            hiddenPreservedURL = url
+            XCTAssertFalse(err.localizedDescription.contains(url.path))
+        }
         XCTAssertEqual(try Data(contentsOf: dest2), dataB)
         let afterEntries = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
         let newlyPreserved = afterEntries.subtracting(beforeEntries)
         XCTAssertEqual(newlyPreserved.count, 1)
         let survivedPath = dir.appendingPathComponent(try XCTUnwrap(newlyPreserved.first))
+        XCTAssertEqual(hiddenPreservedURL, survivedPath)
         XCTAssertEqual(try Data(contentsOf: survivedPath), dataC)
     }
 
@@ -715,17 +732,38 @@ final class Round40SharedAndQuickLookTests: XCTestCase {
         queue.expectationCaptureTimeoutForTesting = 0.05
         let target = isolation.rootDirectory.appendingPathComponent("f09-out.html")
 
-        // Late probe: takes 110 ms (> 50 ms budget), enqueue happens at 140 ms -> MUST deliver .captureTimedOut once!
+        // R41 F-24: Drive expectation deadlines with a deterministic controllable clock and observe
+        // actual probe completion and ExpectationBox release instead of sleeping blindly or reading a constant.
+        let clockLock = NSLock()
+        var virtualNow: TimeInterval = 100.0
+        queue.uptimeProviderForTesting = {
+            clockLock.lock(); defer { clockLock.unlock() }
+            return virtualNow
+        }
+        func advanceClock(by delta: TimeInterval) {
+            clockLock.lock()
+            virtualNow += delta
+            clockLock.unlock()
+        }
+
+        // 1) Late probe: advances virtual clock past the 50 ms budget before returning -> .captureTimedOut!
         let lateDone = expectation(description: "late probe timed out")
-        let providerFinished = DispatchSemaphore(value: 0)
+        let lateProbeEntered = DispatchSemaphore(value: 0)
+        let lateProbeRelease = DispatchSemaphore(value: 0)
         queue.destinationExpectationProviderForTesting = { _ in
-            Thread.sleep(forTimeInterval: 0.11)
-            providerFinished.signal()
+            lateProbeEntered.signal()
+            _ = lateProbeRelease.wait(timeout: .now() + 2.0)
             return .mustNotExist
         }
         let lateTicket = queue.reserveTicket(for: target)
-        _ = providerFinished.wait(timeout: .now() + 2.0)
-        Thread.sleep(forTimeInterval: 0.03)
+        XCTAssertEqual(lateProbeEntered.wait(timeout: .now() + 2.0), .success)
+        advanceClock(by: 0.11)
+        lateProbeRelease.signal()
+        let lateDrainDeadline = Date().addingTimeInterval(2.0)
+        while queue.activePhysicalExpectationProbeCountForTesting > 0 && Date() < lateDrainDeadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertEqual(queue.activePhysicalExpectationProbeCountForTesting, 0)
         var lateExpectations: [DestinationExpectation] = []
         queue.enqueueConfirmedWriteWithExpectation(ticket: lateTicket, to: target) { _, exp, _, done in
             lateExpectations.append(exp)
@@ -735,16 +773,22 @@ final class Round40SharedAndQuickLookTests: XCTestCase {
         wait(for: [lateDone], timeout: 2.0)
         XCTAssertEqual(lateExpectations, [.captureTimedOut])
 
-        // Timely probe: completes in 5 ms (< 50 ms budget), enqueue happens at 80 ms -> succeeds with .mustNotExist!
+        // 2) Timely probe: completes while virtual clock is strictly BEFORE deadline (even if enqueue
+        //    happens after the deadline later!) -> succeeds with .mustNotExist!
         let timelyDone = expectation(description: "timely probe succeeded")
-        let fastDoneSem = DispatchSemaphore(value: 0)
+        let timelyProbeReturned = DispatchSemaphore(value: 0)
         queue.destinationExpectationProviderForTesting = { _ in
-            fastDoneSem.signal()
+            defer { timelyProbeReturned.signal() }
             return .mustNotExist
         }
         let timelyTicket = queue.reserveTicket(for: target)
-        _ = fastDoneSem.wait(timeout: .now() + 2.0)
-        Thread.sleep(forTimeInterval: 0.08)
+        XCTAssertEqual(timelyProbeReturned.wait(timeout: .now() + 2.0), .success)
+        let timelyDrainDeadline = Date().addingTimeInterval(2.0)
+        while queue.activePhysicalExpectationProbeCountForTesting > 0 && Date() < timelyDrainDeadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertEqual(queue.activePhysicalExpectationProbeCountForTesting, 0)
+        advanceClock(by: 0.20)
         var timelyExpectations: [DestinationExpectation] = []
         queue.enqueueConfirmedWriteWithExpectation(ticket: timelyTicket, to: target) { _, exp, _, done in
             timelyExpectations.append(exp)
@@ -754,23 +798,39 @@ final class Round40SharedAndQuickLookTests: XCTestCase {
         wait(for: [timelyDone], timeout: 2.0)
         XCTAssertEqual(timelyExpectations, [.mustNotExist])
 
-        // F-15: Cancel after fast probe completes AND after probe cap refusal -> zero retained cancelled IDs!
+        // 3) Delayed-dispatch & cancellation release: hold sole probe slot while cancelling 25 refused
+        //    tickets, then release and verify live ExpectationBox allocations return to baseline!
         queue.maxPhysicalExpectationProbesForTesting = 1
-        let blockProbe = DispatchSemaphore(value: 0)
+        let blockEntered = DispatchSemaphore(value: 0)
+        let blockRelease = DispatchSemaphore(value: 0)
         queue.destinationExpectationProviderForTesting = { _ in
-            _ = blockProbe.wait(timeout: .now() + 2.0)
+            blockEntered.signal()
+            _ = blockRelease.wait(timeout: .now() + 2.0)
             return .mustNotExist
         }
-        let blocker = queue.reserveTicket(for: target)
-        Thread.sleep(forTimeInterval: 0.02)
-        for _ in 0..<25 {
-            let refused = queue.reserveTicket(for: target)
-            queue.cancelTicket(refused)
+        let baselineBoxes = DestinationPublicationQueue.liveExpectationBoxCountForTesting
+        autoreleasepool {
+            let blocker = queue.reserveTicket(for: target)
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2.0), .success)
+            for _ in 0..<25 {
+                let refused = queue.reserveTicket(for: target)
+                queue.cancelTicket(refused)
+            }
+            blockRelease.signal()
+            let probeDrain = Date().addingTimeInterval(2.0)
+            while queue.activePhysicalExpectationProbeCountForTesting > 0 && Date() < probeDrain {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            queue.cancelTicket(blocker)
         }
-        blockProbe.signal()
-        queue.cancelTicket(blocker)
-        XCTAssertEqual(queue.retainedCancelledTicketCountForTesting, 0)
+        XCTAssertEqual(queue.activePhysicalExpectationProbeCountForTesting, 0)
         XCTAssertEqual(queue.inFlightTicketCountForTesting, 0)
+        let boxReleaseDeadline = Date().addingTimeInterval(2.0)
+        while DestinationPublicationQueue.liveExpectationBoxCountForTesting > baselineBoxes && Date() < boxReleaseDeadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertEqual(DestinationPublicationQueue.liveExpectationBoxCountForTesting, baselineBoxes,
+                       "Cancelled tickets must release their ExpectationBoxes rather than accumulating retained state")
     }
 
     // MARK: - F-10 (P2): Late file growth cannot hide an in-place prefix rewrite
@@ -1002,17 +1062,22 @@ final class Round40SharedAndQuickLookTests: XCTestCase {
         draft2.materialContext = FeedbackMaterialContext(document: "# doc", sample: nil, originalURL: nil, provenance: "live", displayName: "doc.md")
         draft2.attachmentFingerprint = initial.fingerprint
 
+        // R41 F-23: Require positive proof that the worker actually entered ZIP verification BEFORE
+        // timeout expires, and await actual worker exit before inspecting the journal or resetting hooks.
         let gate = NSCondition()
         var enteredVerify = false
         var releaseVerify = false
+        var exitedVerify = false
         FeedbackAttachmentJob.beforeExistingJobZipVerifyForTesting = {
             gate.lock()
             enteredVerify = true
             gate.broadcast()
-            let deadline = Date().addingTimeInterval(2.0)
+            let deadline = Date().addingTimeInterval(3.0)
             while !releaseVerify && Date() < deadline {
                 gate.wait(until: deadline)
             }
+            exitedVerify = true
+            gate.broadcast()
             gate.unlock()
         }
 
@@ -1023,23 +1088,26 @@ final class Round40SharedAndQuickLookTests: XCTestCase {
                 zip: zipURL,
                 expectedZipSHA256: zipSHA,
                 expectedRevocationGeneration: revGen,
-                timeout: 0.06
+                timeout: 0.30
             )
             XCTFail("Expected prepare timeout")
         } catch let err as FeedbackAttachmentError {
             XCTAssertEqual(err, .timedOut)
         }
 
-        // Release worker and let prepareIOQueue drain completely.
         gate.lock()
-        let enterDeadline = Date().addingTimeInterval(1.0)
-        while !enteredVerify && Date() < enterDeadline {
-            gate.wait(until: enterDeadline)
-        }
+        let didEnterBeforeTimeout = enteredVerify
         releaseVerify = true
         gate.broadcast()
+        let exitDeadline = Date().addingTimeInterval(2.0)
+        while !exitedVerify && Date() < exitDeadline {
+            gate.wait(until: exitDeadline)
+        }
+        let didExit = exitedVerify
         gate.unlock()
-        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertTrue(didEnterBeforeTimeout, "Worker must have entered ZIP verification before timeout fired")
+        XCTAssertTrue(didExit, "Worker must exit verification hook before inspecting journal")
+        await FeedbackAttachmentCoordinator.shared.drainPrepareIOQueueForTesting()
 
         let persisted = try XCTUnwrap(try FeedbackAttachmentJob.loadMetadataIfPresent(incident.id))
         XCTAssertEqual(persisted.revision, 1, "Timed-out prepare must NOT advance existing journal revision")

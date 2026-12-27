@@ -949,3 +949,7 @@
 "Other ZIP preparations are already in progress. Wait a moment and retry." = "Andere ZIP-Vorbereitungen laufen bereits. Warte einen Moment und versuche es erneut.";
 "Saved text-only copy of the oldest draft. Alternate draft notes were retained until you review or explicitly discard the draft." = "Eine reine Textkopie des ältesten Entwurfs wurde gespeichert. Weitere Entwurfsnotizen bleiben erhalten, bis du den Entwurf prüfst oder ausdrücklich verwirfst.";
 "Check the command syntax and retry `FluxMarkdown --default-md-roles` with no extra arguments." = "Prüfe die Befehlssyntax und versuche `FluxMarkdown --default-md-roles` ohne zusätzliche Argumente erneut.";
+"Save Preserved Copy…" = "Gesicherte Kopie speichern…";
+"Reveal Preserved Copy" = "Gesicherte Kopie zeigen";
+"Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "Während des Exports hat ein anderer Speichervorgang das Ziel geändert. Die andere gespeicherte Datei wurde lokal in einer ausgeblendeten temporären Datei erhalten. Speichern Sie eine sichtbare Kopie, um sie nicht zu verlieren.";
+"Another save changed the destination during export. The other saved file was preserved alongside it." = "Während des Exports hat ein anderer Speichervorgang das Ziel geändert. Die andere gespeicherte Datei wurde daneben erhalten.";

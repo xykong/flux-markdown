@@ -21,22 +21,55 @@ final class DestinationPublicationQueue {
         var allSucceeded: Bool { drained && failedCount == 0 }
     }
 
+    /// Controllable monotonic uptime clock for deterministic timeout testing (R41 F-24).
+    var uptimeProviderForTesting: (() -> TimeInterval)?
+    private func currentUptime() -> TimeInterval {
+        uptimeProviderForTesting?() ?? ProcessInfo.processInfo.systemUptime
+    }
+
+    /// Observes `hostWindow` forwarded into `resolveEffectiveExpectationAsync` for sheet-vs-modal tests (R41 F-18).
+    var replaceConfirmationHostWindowObserverForTesting: ((NSWindow?) -> Void)?
+
+    /// Test helper tracking live `ExpectationBox` allocations to verify cancelled tickets release
+    /// their captured state instead of retaining unbounded state (R41 F-24).
+    private static let liveBoxCounterLock = NSLock()
+    private static var _liveExpectationBoxCount: Int = 0
+    static var liveExpectationBoxCountForTesting: Int {
+        liveBoxCounterLock.lock(); defer { liveBoxCounterLock.unlock() }
+        return _liveExpectationBoxCount
+    }
+
     fileprivate final class ExpectationBox: @unchecked Sendable {
         private let lock = NSLock()
         private let semaphore = DispatchSemaphore(value: 0)
         private var resolved: DestinationExpectation?
         private var cancelled = false
         private let deadlineUptime: TimeInterval?
+        private let uptimeProvider: () -> TimeInterval
         private var waiters: Int = 0
 
         init(immediate: DestinationExpectation) {
             self.resolved = immediate
             self.deadlineUptime = nil
+            self.uptimeProvider = { ProcessInfo.processInfo.systemUptime }
+            DestinationPublicationQueue.liveBoxCounterLock.lock()
+            DestinationPublicationQueue._liveExpectationBoxCount += 1
+            DestinationPublicationQueue.liveBoxCounterLock.unlock()
         }
 
-        init(deadlineUptime: TimeInterval? = nil) {
+        init(deadlineUptime: TimeInterval? = nil, uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
             self.resolved = nil
             self.deadlineUptime = deadlineUptime
+            self.uptimeProvider = uptimeProvider
+            DestinationPublicationQueue.liveBoxCounterLock.lock()
+            DestinationPublicationQueue._liveExpectationBoxCount += 1
+            DestinationPublicationQueue.liveBoxCounterLock.unlock()
+        }
+
+        deinit {
+            DestinationPublicationQueue.liveBoxCounterLock.lock()
+            DestinationPublicationQueue._liveExpectationBoxCount = max(0, DestinationPublicationQueue._liveExpectationBoxCount - 1)
+            DestinationPublicationQueue.liveBoxCounterLock.unlock()
         }
 
         var isCancelled: Bool {
@@ -68,7 +101,7 @@ final class DestinationPublicationQueue {
             // R40 F-09: Enforce the reservation completion deadline inside ExpectationBox so a
             // slow probe returning after its budget can never escape timeout even if enqueue
             // occurs after lengthy export preparation.
-            if cancelled || (enforceDeadline && deadlineUptime.map { ProcessInfo.processInfo.systemUptime >= $0 } == true) {
+            if cancelled || (enforceDeadline && deadlineUptime.map { uptimeProvider() >= $0 } == true) {
                 resolved = .captureTimedOut
             } else {
                 resolved = value
@@ -84,7 +117,7 @@ final class DestinationPublicationQueue {
         var immediateValue: DestinationExpectation? {
             lock.lock()
             defer { lock.unlock() }
-            if resolved == nil, let deadlineUptime, ProcessInfo.processInfo.systemUptime >= deadlineUptime {
+            if resolved == nil, let deadlineUptime, uptimeProvider() >= deadlineUptime {
                 resolved = .captureTimedOut
             }
             return resolved
@@ -96,7 +129,7 @@ final class DestinationPublicationQueue {
                 lock.unlock()
                 return value
             }
-            if let deadlineUptime, ProcessInfo.processInfo.systemUptime >= deadlineUptime {
+            if let deadlineUptime, uptimeProvider() >= deadlineUptime {
                 resolved = .captureTimedOut
                 let toSignal = waiters
                 waiters = 0
@@ -108,7 +141,7 @@ final class DestinationPublicationQueue {
             }
             let boundedTimeout: TimeInterval
             if let deadlineUptime {
-                boundedTimeout = min(timeout, max(0, deadlineUptime - ProcessInfo.processInfo.systemUptime))
+                boundedTimeout = min(timeout, max(0, deadlineUptime - uptimeProvider()))
             } else {
                 boundedTimeout = timeout
             }
@@ -525,8 +558,9 @@ final class DestinationPublicationQueue {
         lock.unlock()
 
         let timeout = max(0.05, expectationCaptureTimeoutForTesting ?? defaultExpectationCaptureTimeout)
-        let reservedDeadline = ProcessInfo.processInfo.systemUptime + timeout
-        let box = ExpectationBox(deadlineUptime: reservedDeadline)
+        let uptimeFn: () -> TimeInterval = uptimeProviderForTesting ?? { ProcessInfo.processInfo.systemUptime }
+        let reservedDeadline = uptimeFn() + timeout
+        let box = ExpectationBox(deadlineUptime: reservedDeadline, uptimeProvider: uptimeFn)
         let provider = destinationExpectationProviderForTesting ?? { DestinationExpectation.capture(at: $0) }
         let maxProbes = max(1, maxPhysicalExpectationProbesForTesting ?? defaultMaxPhysicalExpectationProbes)
 
@@ -556,7 +590,7 @@ final class DestinationPublicationQueue {
                     self.activePhysicalExpectationProbes = max(0, self.activePhysicalExpectationProbes - 1)
                     self.expectationProbeCapLock.unlock()
                 }
-                if box.isCancelled || ProcessInfo.processInfo.systemUptime >= reservedDeadline {
+                if box.isCancelled || uptimeFn() >= reservedDeadline {
                     box.fulfill(.captureTimedOut, enforceDeadline: false)
                     return
                 }
@@ -628,6 +662,7 @@ final class DestinationPublicationQueue {
             finishOnce(.success(.replaceExisting(observed)))
             return
         }
+        replaceConfirmationHostWindowObserverForTesting?(hostWindow)
         if confirmationProvider == nil, let asyncProvider = replaceExistingConfirmationAsyncProviderForTesting {
             let cancelDismiss = asyncProvider(targetURL, observed) { approved in
                 if approved {

@@ -422,3 +422,7 @@
 "Could not read the selected document in time. Try again or choose another file." = "Impossible de lire le document sélectionné à temps. Réessayez ou choisissez un autre fichier.";
 "Could not read the selected document. Choose another file or continue without an attachment." = "Impossible de lire le document sélectionné. Choisissez un autre fichier ou continuez sans pièce jointe.";
 "Image analysis did not finish in time. Reload to check images again." = "L’analyse des images ne s’est pas terminée à temps. Rechargez pour vérifier les images à nouveau.";
+"Save Preserved Copy…" = "Enregistrer la copie conservée…";
+"Reveal Preserved Copy" = "Afficher la copie conservée";
+"Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "Un autre enregistrement a modifié la destination pendant l’exportation. L’autre fichier enregistré a été conservé localement dans un fichier temporaire masqué. Enregistrez une copie visible pour ne pas le perdre.";
+"Another save changed the destination during export. The other saved file was preserved alongside it." = "Un autre enregistrement a modifié la destination pendant l’exportation. L’autre fichier enregistré a été conservé à côté.";

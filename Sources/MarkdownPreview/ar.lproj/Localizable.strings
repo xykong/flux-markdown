@@ -417,3 +417,7 @@
 "Could not read the selected document in time. Try again or choose another file." = "تعذرت قراءة المستند المحدد في الوقت المناسب. أعد المحاولة أو اختر ملفًا آخر.";
 "Could not read the selected document. Choose another file or continue without an attachment." = "تعذرت قراءة المستند المحدد. اختر ملفًا آخر أو تابع دون مرفق.";
 "Image analysis did not finish in time. Reload to check images again." = "لم يكتمل تحليل الصور في الوقت المناسب. أعد التحميل لفحص الصور مرة أخرى.";
+"Save Preserved Copy…" = "حفظ النسخة المحفوظة…";
+"Reveal Preserved Copy" = "إظهار النسخة المحفوظة";
+"Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "أدى حفظ آخر إلى تغيير الوجهة أثناء التصدير. تم الاحتفاظ بالملف المحفوظ الآخر محليًا في ملف مؤقت مخفي. احفظ نسخة مرئية حتى لا تفقدها.";
+"Another save changed the destination during export. The other saved file was preserved alongside it." = "أدى حفظ آخر إلى تغيير الوجهة أثناء التصدير. تم الاحتفاظ بالملف المحفوظ الآخر بجانبه.";

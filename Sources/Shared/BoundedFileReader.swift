@@ -2,11 +2,34 @@ import CommonCrypto
 import Darwin
 import Foundation
 
-/// Errors thrown when a confirmed destination changes or collides before publication (Q22-01).
+/// Errors thrown when a confirmed destination changes or collides before publication (Q22-01, R41 F-05).
 enum DestinationPublicationError: LocalizedError, Equatable {
     case destinationAlreadyExists
     case destinationChanged
+    /// A concurrent save collided during replacement and could not be cleanly swapped back onto
+    /// `destinationURL`; `preservedURL` holds the exact displaced bytes locally (either as a visible
+    /// sibling or in a hidden staging file when sibling preservation also failed).
+    case destinationChangedPreservingFile(URL, isHiddenStaging: Bool)
     case protectedInputCollision
+
+    var preservedConflictFileURL: URL? {
+        if case .destinationChangedPreservingFile(let url, _) = self { return url }
+        return nil
+    }
+
+    var isPreservedConflictHidden: Bool {
+        if case .destinationChangedPreservingFile(_, let isHidden) = self { return isHidden }
+        return false
+    }
+
+    var isDestinationChangedConflict: Bool {
+        switch self {
+        case .destinationChanged, .destinationChangedPreservingFile:
+            return true
+        case .destinationAlreadyExists, .protectedInputCollision:
+            return false
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -14,6 +37,9 @@ enum DestinationPublicationError: LocalizedError, Equatable {
             return "A file already exists at the destination."
         case .destinationChanged:
             return "The destination file changed after confirmation."
+        case .destinationChangedPreservingFile:
+            // Privacy: never include local file paths in error descriptions / diagnostics (R41 F-05).
+            return "The destination file changed after confirmation. The other saved version was preserved locally."
         case .protectedInputCollision:
             return "The destination collides with a protected input file."
         }
@@ -388,11 +414,28 @@ enum PrivateFileWriter {
             }
         }
         if !stagingConfirmedUntouchedExport {
-            if preserveDisplacedConflictFile(from: stagingURL, originalDestination: destinationURL) == nil {
-                preserveStagingOnError = true
+            if let preservedURL = preserveDisplacedConflictFile(from: stagingURL, originalDestination: destinationURL) {
+                throw DestinationPublicationError.destinationChangedPreservingFile(preservedURL, isHiddenStaging: false)
             }
+            preserveStagingOnError = true
+            throw DestinationPublicationError.destinationChangedPreservingFile(stagingURL, isHiddenStaging: true)
         }
         throw DestinationPublicationError.destinationChanged
+    }
+
+    /// Saves a preserved conflict file (visible sibling or hidden staging file) to a user-selected
+    /// visible destination exclusively without deleting `sourceURL` unless relocation succeeded (R41 F-05).
+    static func savePreservedConflictFile(from sourceURL: URL, to destinationURL: URL) throws {
+        do {
+            try publishExclusiveMove(from: sourceURL, to: destinationURL)
+            return
+        } catch let pubErr as DestinationPublicationError {
+            throw pubErr
+        } catch {
+            // Cross-device or move failure: copy bytes exclusively without mutating the preserved source.
+            let bytes = try Data(contentsOf: sourceURL)
+            _ = try writeAtomicWithExpectation(bytes, to: destinationURL, expectation: .mustNotExist, verifyWrittenBytes: true)
+        }
     }
 
     private static func publishExclusiveMove(from stagingURL: URL, to destinationURL: URL) throws {

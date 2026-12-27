@@ -579,15 +579,29 @@ enum DocumentOpenSupport {
         }
     }
 
-    /// Classifies filesystem metadata off the main thread and captures/delivers the incident on main.
+    /// Classifies filesystem metadata off the main thread and captures/delivers the incident on main,
+    /// freezing the cached language and settings snapshot at failure time with ZERO synchronous disk
+    /// I/O so a stalled preferences volume cannot block recovery UI and later language edits never
+    /// mutate the failure's recorded context (R41 F-12).
     static func captureOpenFailureAsync(_ error: Error, for url: URL?, scope: UUID? = nil, completion: @escaping (ErrorIncident) -> Void) {
         if let failure = extractDocumentReadFailure(from: error) {
             if Thread.isMainThread { completion(failure.incident) }
             else { DispatchQueue.main.async { completion(failure.incident) } }
             return
         }
+        let preferences = ErrorFeedback.preferenceProvider()
+        let frozenUILanguage = preferences.cachedUILanguage
+        let frozenSettings = preferences.cachedDiagnosticSettings
         classifyOpenFailureAsync(error, for: url) { kind, reason in
-            let incident = ErrorFeedback.capture(kind, error: error, scope: scope, reason: reason)
+            let incident = ErrorFeedback.capture(
+                kind,
+                error: error,
+                scope: scope,
+                reason: reason,
+                useCachedPreferences: true,
+                frozenUILanguage: frozenUILanguage,
+                frozenSettings: frozenSettings
+            )
             completion(incident)
         }
     }

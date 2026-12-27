@@ -5562,6 +5562,7 @@ struct MarkdownWebView: NSViewRepresentable {
             coordinator: Coordinator?,
             captureAttemptID: UUID? = nil,
             stage: String = "print-pdf",
+            preservedConflict: (url: URL, isHidden: Bool)? = nil,
             reopenOriginalDocument: ((URL) -> Void)? = nil
         ) {
             if let coordinator, let captureAttemptID {
@@ -5581,6 +5582,55 @@ struct MarkdownWebView: NSViewRepresentable {
                 stage: stage,
                 settingsOverrides: frozenSettings
             )
+            if let conflict = preservedConflict {
+                let title = conflict.isHidden ? "Save Preserved Copy…" : "Reveal Preserved Copy"
+                let guidance = conflict.isHidden
+                    ? "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it."
+                    : "Another save changed the destination during export. The other saved file was preserved alongside it."
+                let preservedURL = conflict.url
+                let isHidden = conflict.isHidden
+                weak var weakWindow = coordinator?.currentWebView?.window
+                let recoverAction: () -> Void = {
+                    if !isHidden {
+                        NSWorkspace.shared.activateFileViewerSelecting([preservedURL])
+                        return
+                    }
+                    let panel = NSSavePanel()
+                    panel.nameFieldStringValue = "Preserved-Copy.pdf"
+                    panel.allowedFileTypes = ["pdf"]
+                    if let w = weakWindow, w.isVisible {
+                        panel.beginSheetModal(for: w) { response in
+                            guard response == .OK, let target = panel.url else { return }
+                            if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
+                                NSWorkspace.shared.activateFileViewerSelecting([preservedURL])
+                            }
+                        }
+                        return
+                    }
+                    if panel.runModal() == .OK, let target = panel.url {
+                        if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
+                            NSWorkspace.shared.activateFileViewerSelecting([preservedURL])
+                        }
+                    }
+                }
+                if let coordinator,
+                   let view = coordinator.currentWebView,
+                   coordinator.currentFileURL == expectedFileURL,
+                   coordinator.errorRegistry.scope == exportScope {
+                    IncidentNotice.attach(
+                        to: view,
+                        incident: incident,
+                        guidance: guidance,
+                        recoveryTitle: title,
+                        recovery: recoverAction,
+                        dismissesOnRecovery: false,
+                        attemptSequence: attemptSequence
+                    )
+                } else {
+                    ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: title, recovery: recoverAction)
+                }
+                return
+            }
             if let coordinator,
                let view = coordinator.currentWebView,
                coordinator.currentFileURL == expectedFileURL,
@@ -5883,7 +5933,8 @@ struct MarkdownWebView: NSViewRepresentable {
             }
 
             let protectedURLs = expectedFileURL.map { [$0] } ?? []
-            // Resolve protected input identity off the main thread inside WebRendererHost.exportPDF (H8-06, H11-03, H12-05, H14-09, H16-10, H28-04).
+            var preservedConflict: (url: URL, isHidden: Bool)? = nil
+            // Resolve protected input identity off the main thread inside WebRendererHost.exportPDF (H8-06, H11-03, H12-05, H14-09, H16-10, H28-04, R41 F-05).
             _ = WebRendererHost.exportPDF(
                 from: webView,
                 in: window,
@@ -5909,6 +5960,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     // NSPrintOperation capture is immutable (H14-09, H15-03).
                     releaseCaptureOwnership()
                 },
+                onPreservedConflict: { url, isHidden in
+                    preservedConflict = (url, isHidden)
+                },
                 onCancelled: { [weak self] in
                     guard claimSettlement() else { return }
                     settleLock.lock()
@@ -5919,6 +5973,28 @@ struct MarkdownWebView: NSViewRepresentable {
                     self?.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                 }
             ) { success in
+                if !success, let conflict = preservedConflict {
+                    guard claimSettlement() else { return }
+                    settleLock.lock()
+                    let timeoutWork = printTimeoutWorkItem
+                    printTimeoutWorkItem = nil
+                    settleLock.unlock()
+                    timeoutWork?.cancel()
+                    Self.deliverTerminalPDFOutcome(
+                        succeeded: false,
+                        destinationName: destinationURL.lastPathComponent,
+                        expectedFileURL: expectedFileURL,
+                        exportScope: exportScope,
+                        frozenSettings: frozenSettings,
+                        attemptSequence: attemptSequence,
+                        coordinator: self,
+                        captureAttemptID: captureAttemptID,
+                        stage: "print-pdf",
+                        preservedConflict: conflict,
+                        reopenOriginalDocument: reopenOverride
+                    )
+                    return
+                }
                 settleOutcome(success, "print-pdf", .inline)
             }
         }

@@ -3333,6 +3333,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let uploadedAttachmentReference: String?
         let uploadedAttachmentFingerprint: String?
         let uploadedAttachmentVisibility: String?
+        // R41 F-07: Capture revocation generation at replacement start AND the receipt's bound
+        // generation so deleting an upload in My Feedback while a document replacement read is
+        // pending permanently prevents rollback from restoring the deleted attachment reference.
+        let uploadedAttachmentRevocationGeneration: UInt64?
+        let revocationGenerationAtStart: UInt64
         // H31-03: Capture notes/diagnostics revisions alongside prior selection so any edit made
         // while replacement is pending prevents restoring an invalidated public/private receipt!
         let textEditRevision: UInt64
@@ -3362,6 +3367,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             uploadedAttachmentReference: draft.uploadedAttachmentReference,
             uploadedAttachmentFingerprint: draft.uploadedAttachmentFingerprint,
             uploadedAttachmentVisibility: draft.uploadedAttachmentVisibility,
+            uploadedAttachmentRevocationGeneration: draft.uploadedAttachmentRevocationGeneration,
+            revocationGenerationAtStart: FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id),
             textEditRevision: draft.textEditRevision,
             diagnosticsEditRevision: draft.diagnosticsEditRevision,
             includeDiagnostics: draft.includeDiagnostics,
@@ -3639,41 +3646,55 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             // link containing excluded diagnostics can never be copied, saved, or submitted!
             let isTooLarge = (error as? CocoaError)?.code == .fileReadTooLarge
             if priorSelection.materialContext != nil {
+                let currentRevGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id)
+                let revocationInvalidatedPriorReceipt = (
+                    currentRevGen != priorSelection.revocationGenerationAtStart
+                        || (priorSelection.uploadedAttachmentRevocationGeneration != nil
+                            && priorSelection.uploadedAttachmentRevocationGeneration != currentRevGen)
+                )
                 let editsInvalidatedPriorReceipt = (
                     draft.diagnosticsEditRevision != priorSelection.diagnosticsEditRevision
                         || draft.textEditRevision != priorSelection.textEditRevision
                         || draft.includeDiagnostics != priorSelection.includeDiagnostics
                         || notes.string != priorSelection.notes
                 )
+                let priorUploadInvalidated = editsInvalidatedPriorReceipt || revocationInvalidatedPriorReceipt
                 draft.materialContext = priorSelection.materialContext
                 draft.attachmentResources = priorSelection.attachmentResources
                 draft.includeDocument = priorSelection.includeDocument
-                draft.restoredSourceDocumentMissing = priorSelection.restoredSourceDocumentMissing
-                draft.preparedAttachmentJobKey = priorSelection.preparedAttachmentJobKey
+                draft.restoredSourceDocumentMissing = revocationInvalidatedPriorReceipt ? false : priorSelection.restoredSourceDocumentMissing
                 draft.materialRevision &+= 1
                 displayedMaterialRevision = draft.materialRevision
                 pendingConsent = nil
                 // H32-01: Restore prior resource digests so any subsequent rebuild still detects
                 // on-disk resource modifications, and rebind `reviewedPackage` to the new material
-                // revision ONLY when prior inputs and verified ZIP still match; otherwise rebuild
-                // locally without retaining unverified approval.
+                // revision ONLY when prior inputs, revocation generation, and verified ZIP still match;
+                // otherwise rebuild locally without retaining deleted upload references (R41 F-07).
                 reviewedResourceDigests = priorSelection.reviewedResourceDigests
-                if editsInvalidatedPriorReceipt {
+                if priorUploadInvalidated {
                     draft.shareAttachment = false
                     draft.restoredUpload = false
                     draft.attachmentURL = nil
                     draft.attachmentFingerprint = nil
                     draft.attachmentZipSHA256 = nil
                     draft.attachmentZipVerified = false
+                    draft.preparedAttachmentJobKey = nil
                     draft.clearUploadedReceipt()
                     reviewedPackage = nil
+                    syncManualCopyFallbackIfVisible()
                 } else {
+                    draft.preparedAttachmentJobKey = priorSelection.preparedAttachmentJobKey
                     draft.shareAttachment = priorSelection.shareAttachment
                     draft.restoredUpload = priorSelection.restoredUpload
                     draft.uploadedAttachment = priorSelection.uploadedAttachment
                     draft.uploadedAttachmentReference = priorSelection.uploadedAttachmentReference
                     draft.uploadedAttachmentFingerprint = priorSelection.uploadedAttachmentFingerprint
                     draft.uploadedAttachmentVisibility = priorSelection.uploadedAttachmentVisibility
+                    if priorSelection.uploadedAttachment != nil || priorSelection.uploadedAttachmentReference != nil {
+                        draft.uploadedAttachmentRevocationGeneration = priorSelection.uploadedAttachmentRevocationGeneration ?? currentRevGen
+                    } else {
+                        draft.uploadedAttachmentRevocationGeneration = nil
+                    }
                     let reboundCandidate = currentConsentSnapshot(
                         fingerprint: priorSelection.attachmentFingerprint,
                         zipSHA256: priorSelection.attachmentZipSHA256

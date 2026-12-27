@@ -4635,10 +4635,22 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     var pendingBoundaryCheckExpectedID: Int64?
                     if let cursor {
                         sinceISO = cursor.sinceISO
-                        if cursor.nextPage > 1 && cursor.lastPageLastCommentID == nil {
+                        let hasInvalidDeferredBoundary: Bool = {
+                            guard cursor.pendingBoundaryCheckPage != nil || cursor.pendingBoundaryCheckExpectedID != nil else {
+                                return false
+                            }
+                            guard let page = cursor.pendingBoundaryCheckPage,
+                                  let expectedID = cursor.pendingBoundaryCheckExpectedID,
+                                  (1...FeedbackFollowUpState.maxPersistedPaginationPage).contains(page),
+                                  expectedID > 0 else {
+                                return true
+                            }
+                            return false
+                        }()
+                        if (cursor.nextPage > 1 && cursor.lastPageLastCommentID == nil) || hasInvalidDeferredBoundary {
                             // Normalize resumable comment cursors lacking a verifiable page-boundary ID
-                            // back to page 1 of the original `sinceISO` with a bumped scanGeneration so
-                            // earlier deletions can never permanently skip a shifted reply (H13-16).
+                            // or carrying a malformed deferred boundary-check pair back to page 1 of
+                            // the original `sinceISO` with a bumped scanGeneration (H13-16, R41 F-10).
                             startPage = 1
                             currentScanGen = FeedbackCommentCursor.checkedNextScanGeneration(after: cursor.effectiveScanGeneration)
                             currentPerPage = cursor.effectivePerPage

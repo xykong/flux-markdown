@@ -301,6 +301,7 @@ enum WebRendererHost {
                           onRunnerCreatedWithCleanupCompletion: ((@escaping (@escaping () -> Void) -> Void) -> Void)? = nil,
                           onPrintCaptureCompleted: (() -> Void)? = nil,
                           onCommitSettledOffMain: ((Bool) -> Void)? = nil,
+                          onPreservedConflict: ((URL, Bool) -> Void)? = nil,
                           onCancelled: (() -> Void)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
         dispatchPrecondition(condition: .onQueue(.main))
@@ -335,6 +336,7 @@ enum WebRendererHost {
             beginCommit: beginCommit,
             onPrintCaptureCompleted: onPrintCaptureCompleted,
             onCommitSettledOffMain: onCommitSettledOffMain,
+            onPreservedConflict: onPreservedConflict,
             onCancelled: onCancelled,
             completion: completion
         )
@@ -581,6 +583,7 @@ final class PDFPrintOperationRunner: NSObject {
     private let beginCommit: (() -> Bool)?
     private let onPrintCaptureCompleted: (() -> Void)?
     private let onCommitSettledOffMain: ((Bool) -> Void)?
+    private let onPreservedConflict: ((URL, Bool) -> Void)?
     private let onCancelled: (() -> Void)?
     private let completion: (Bool) -> Void
     /// Bounded wait for failed-commit staging removal before firing terminal CLI callbacks (H14-08).
@@ -601,6 +604,7 @@ final class PDFPrintOperationRunner: NSObject {
         beginCommit: (() -> Bool)?,
         onPrintCaptureCompleted: (() -> Void)? = nil,
         onCommitSettledOffMain: ((Bool) -> Void)? = nil,
+        onPreservedConflict: ((URL, Bool) -> Void)? = nil,
         onCancelled: (() -> Void)? = nil,
         completion: @escaping (Bool) -> Void
     ) {
@@ -618,6 +622,7 @@ final class PDFPrintOperationRunner: NSObject {
         self.beginCommit = beginCommit
         self.onPrintCaptureCompleted = onPrintCaptureCompleted
         self.onCommitSettledOffMain = onCommitSettledOffMain
+        self.onPreservedConflict = onPreservedConflict
         self.onCancelled = onCancelled
         self.completion = completion
     }
@@ -930,6 +935,7 @@ final class PDFPrintOperationRunner: NSObject {
                 replaceHook?()
                 let committed: Bool
                 var preserveStagingOnError = false
+                var preservedConflict: (url: URL, isHidden: Bool)? = nil
                 // Revalidate protected input collisions immediately prior to atomic publication so
                 // a protected source moved onto the destination after preflight is never lost (Q22-01).
                 if WebRendererHost.isProtectedOutputCollision(
@@ -949,6 +955,11 @@ final class PDFPrintOperationRunner: NSObject {
                             preserveStagingOnError: &preserveStagingOnError
                         )
                         committed = true
+                    } catch let pubErr as DestinationPublicationError {
+                        if let preservedURL = pubErr.preservedConflictFileURL {
+                            preservedConflict = (preservedURL, pubErr.isPreservedConflictHidden)
+                        }
+                        committed = false
                     } catch {
                         committed = false
                     }
@@ -963,7 +974,12 @@ final class PDFPrintOperationRunner: NSObject {
                 }
                 _ = self.arbiter.finishCommit(succeeded: committed)
                 self.onCommitSettledOffMain?(committed)
-                DispatchQueue.main.async { callback(committed) }
+                DispatchQueue.main.async {
+                    if let preservedConflict {
+                        self.onPreservedConflict?(preservedConflict.url, preservedConflict.isHidden)
+                    }
+                    callback(committed)
+                }
             }
 
             if let ticket = self.claimDestinationTicket() {

@@ -422,3 +422,7 @@
 "Could not read the selected document in time. Try again or choose another file." = "未能及时读取所选文档。请重试或选择其他文件。";
 "Could not read the selected document. Choose another file or continue without an attachment." = "无法读取所选文档。请选择其他文件或不附带附件继续。";
 "Image analysis did not finish in time. Reload to check images again." = "图片分析未能及时完成。请重新加载以再次检查图片。";
+"Save Preserved Copy…" = "保存保留的副本…";
+"Reveal Preserved Copy" = "在访达中显示保留的副本";
+"Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "导出期间其他保存操作修改了目标文件。另一份已保存的内容已保留在本地隐藏临时文件中，请另存为可见副本以免丢失。";
+"Another save changed the destination during export. The other saved file was preserved alongside it." = "导出期间其他保存操作修改了目标文件。另一份已保存的内容已保留在同一目录的副本中。";

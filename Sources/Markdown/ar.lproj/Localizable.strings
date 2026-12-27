@@ -944,3 +944,7 @@
 "Other ZIP preparations are already in progress. Wait a moment and retry." = "هناك عمليات تجهيز ZIP أخرى قيد التنفيذ بالفعل. انتظر لحظة ثم أعد المحاولة.";
 "Saved text-only copy of the oldest draft. Alternate draft notes were retained until you review or explicitly discard the draft." = "تم حفظ نسخة نصية فقط من أقدم مسودة. تم الاحتفاظ بملاحظات المسودات البديلة حتى تراجع المسودة أو تتخلص منها صراحةً.";
 "Check the command syntax and retry `FluxMarkdown --default-md-roles` with no extra arguments." = "تحقق من صيغة الأمر وأعد محاولة `FluxMarkdown --default-md-roles` من دون وسائط إضافية.";
+"Save Preserved Copy…" = "حفظ النسخة المحفوظة…";
+"Reveal Preserved Copy" = "إظهار النسخة المحفوظة";
+"Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "أدى حفظ آخر إلى تغيير الوجهة أثناء التصدير. تم الاحتفاظ بالملف المحفوظ الآخر محليًا في ملف مؤقت مخفي. احفظ نسخة مرئية حتى لا تفقدها.";
+"Another save changed the destination during export. The other saved file was preserved alongside it." = "أدى حفظ آخر إلى تغيير الوجهة أثناء التصدير. تم الاحتفاظ بالملف المحفوظ الآخر بجانبه.";

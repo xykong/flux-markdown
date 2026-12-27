@@ -1269,11 +1269,12 @@ final class IncidentNotice: NSView {
                         openFolder: openFolder,
                         onFolderOpenFailure: { failedURL in
                             guard let v = weakView, Self.documentToken(for: v) == capturedToken else { return }
-                            let copyInc = ErrorFeedback.capture(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder", useCachedPreferences: true)
+                            let folderInc = ErrorFeedback.capture(.link, reason: .resourceUnavailable, stage: "reveal-finder", useCachedPreferences: true)
                             Self.attachCopyLinkFailure(
                                 to: v,
-                                incident: copyInc,
+                                incident: folderInc,
                                 text: failedURL.path,
+                                guidance: DocumentFinderReveal.finderGuidanceKey,
                                 recoveryTitleKey: "Copy Document Path",
                                 failureMessageKey: "Could not copy the document path. Select it below to copy manually.",
                                 revealSelectableImmediately: false,
@@ -1282,11 +1283,14 @@ final class IncidentNotice: NSView {
                         },
                         onCopyFailure: { failedURL in
                             guard let v = weakView, Self.documentToken(for: v) == capturedToken else { return }
-                            let copyInc = ErrorFeedback.capture(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder", useCachedPreferences: true)
+                            // R41 F-13: Use `.copy` / `finder-copy-path` with path-specific guidance
+                            // rather than `.fileRead` / `reveal-finder` ("Document could not be opened").
+                            let copyInc = ErrorFeedback.capture(.copy, reason: .operationFailed, stage: "finder-copy-path", useCachedPreferences: true)
                             Self.attachCopyLinkFailure(
                                 to: v,
                                 incident: copyInc,
                                 text: failedURL.path,
+                                guidance: "Could not copy the document path. Select it below to copy manually.",
                                 recoveryTitleKey: "Copy Document Path",
                                 failureMessageKey: "Could not copy the document path. Select it below to copy manually.",
                                 revealSelectableImmediately: true,
@@ -1300,10 +1304,12 @@ final class IncidentNotice: NSView {
                         action = {
                             guard let v = weakView, Self.documentToken(for: v) == capturedToken else { return }
                             if !copyWriter(fileURL.path) {
+                                let copyInc = ErrorFeedback.capture(.copy, reason: .operationFailed, stage: "finder-copy-path", useCachedPreferences: true)
                                 Self.attachCopyLinkFailure(
                                     to: v,
-                                    incident: revealIncident,
+                                    incident: copyInc,
                                     text: fileURL.path,
+                                    guidance: "Could not copy the document path. Select it below to copy manually.",
                                     recoveryTitleKey: "Copy Document Path",
                                     failureMessageKey: "Could not copy the document path. Select it below to copy manually.",
                                     revealSelectableImmediately: true,
@@ -1361,17 +1367,24 @@ final class IncidentNotice: NSView {
         let revealSelectable: () -> Void = {
             guard let stack = mountedNotice?.contentStack, selectableField == nil else { return }
             let dir: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
-            let label = NSTextField(wrappingLabelWithString: ErrorFeedback.text(failureMessageKey))
-            label.font = .systemFont(ofSize: 11)
-            label.textColor = .secondaryLabelColor
-            label.userInterfaceLayoutDirection = dir
+            let shouldAddDuplicateLabel = (guidance != failureMessageKey)
+            let label: NSTextField?
+            if shouldAddDuplicateLabel {
+                let l = NSTextField(wrappingLabelWithString: ErrorFeedback.text(failureMessageKey))
+                l.font = .systemFont(ofSize: 11)
+                l.textColor = .secondaryLabelColor
+                l.userInterfaceLayoutDirection = dir
+                stack.addArrangedSubview(l)
+                l.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                label = l
+            } else {
+                label = nil
+            }
             let field = NSTextField(wrappingLabelWithString: text)
             field.isSelectable = true
             field.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
             field.userInterfaceLayoutDirection = dir
-            stack.addArrangedSubview(label)
             stack.addArrangedSubview(field)
-            label.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             field.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             mountedNotice?.updatePreferredScrollHeight()
             mountedNotice?.needsLayout = true

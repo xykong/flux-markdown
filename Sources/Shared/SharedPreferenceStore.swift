@@ -50,10 +50,20 @@ public class SharedPreferenceStore {
         case valid(FileFingerprint)
         case absent
         case invalidOnDisk(FileFingerprint?)
+        case oversizedOnDisk(FileFingerprint?)
     }
 
     /// Cap preference plist input so a huge or malformed plist cannot exhaust memory or CPU (Q22-15).
     static let maxPreferenceFileBytes = 2 * 1024 * 1024
+
+    /// True when the on-disk preference file exceeded `maxPreferenceFileBytes` and writes/migration
+    /// are deferred to avoid overwriting a potentially valid oversized user plist (R41 F-01).
+    public var isOversizedOnDisk: Bool {
+        queue.sync {
+            if case .oversizedOnDisk = snapshotState { return true }
+            return false
+        }
+    }
 
     /// Distinguishes an explicitly stored Boolean, a confirmed missing key (loaded plist or
     /// confirmed-absent file), and an unreadable/uninitialized store state so cold Quick Look
@@ -68,12 +78,14 @@ public class SharedPreferenceStore {
         case loaded([String: Any])
         case absent
         case corruptPlist
+        case oversized
     }
 
     private enum SnapshotLoadOutcome {
         case valid([String: Any], FileFingerprint?)
         case absent
         case invalidFormat(FileFingerprint?)
+        case oversized(FileFingerprint?)
         case unstable
         case transientIOError(FileFingerprint?)
     }
@@ -176,12 +188,13 @@ public class SharedPreferenceStore {
             return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         }
         // If a previously writable parent directory disappeared at runtime, invalidate the positive cache,
-        // recreate the parent directory, and perform one bounded retry (S2-22).
+        // recreate the parent directory, and perform one bounded retry (S2-22, R41 F-06: publish `canWrite`
+        // strictly on its owning `queue`).
         if fd < 0 && errno == ENOENT {
-            canWrite = false
+            queue.sync { canWrite = false }
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             if FileManager.default.isWritableFile(atPath: dir.path) {
-                canWrite = true
+                queue.sync { canWrite = true }
                 fd = lockURL.withUnsafeFileSystemRepresentation { path -> Int32 in
                     guard let path else { return -1 }
                     return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -189,10 +202,11 @@ public class SharedPreferenceStore {
             }
         }
         guard fd >= 0 else {
-            if errno == ENOENT || errno == EACCES || errno == EPERM || errno == EROFS {
-                canWrite = false
+            let openErr = errno
+            if openErr == ENOENT || openErr == EACCES || openErr == EPERM || openErr == EROFS {
+                queue.sync { canWrite = false }
             }
-            os_log("Failed to open preference lock file (errno=%d)", log: logger, type: .error, errno)
+            os_log("Failed to open preference lock file (errno=%d)", log: logger, type: .error, openErr)
             return nil
         }
         var locked = false
@@ -246,12 +260,6 @@ public class SharedPreferenceStore {
         return FileManager.default.isWritableFile(atPath: dir.path)
     }
 
-    private func ensureWritableLocked() -> Bool {
-        let writable = ensureWritableOnIOQueue(previouslyKnownWritable: canWrite)
-        canWrite = writable
-        return writable
-    }
-
     /// Serializes a validated preference dictionary once and enforces the same `maxPreferenceFileBytes`
     /// ceiling that cold readers enforce, preventing oversized writes from producing unreadable plists (R40 F-11).
     private static func serializeValidatedPreferencePlist(_ dict: [String: Any]) -> Data? {
@@ -290,9 +298,14 @@ public class SharedPreferenceStore {
                 return .absent
             }
             if (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.fileReadTooLarge.rawValue {
-                return .corruptPlist
+                // R41 F-01: Keep an oversized file distinct from confirmed corruption so migration
+                // and synchronize never erase a valid >2 MiB plist.
+                return .oversized
             }
             throw error
+        }
+        if data.count > Self.maxPreferenceFileBytes {
+            return .oversized
         }
         do {
             let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
@@ -336,8 +349,10 @@ public class SharedPreferenceStore {
             }
             switch readResult {
             case .success(let rawData):
-                if rawData.count <= Self.maxPreferenceFileBytes,
-                   let parsed = try? PropertyListSerialization.propertyList(from: rawData, options: [], format: nil) as? [String: Any] {
+                if rawData.count > Self.maxPreferenceFileBytes {
+                    return .oversized(after)
+                }
+                if let parsed = try? PropertyListSerialization.propertyList(from: rawData, options: [], format: nil) as? [String: Any] {
                     return .valid(parsed, after)
                 }
                 return .invalidFormat(after)
@@ -347,7 +362,7 @@ public class SharedPreferenceStore {
                 }
                 let ns = error as NSError
                 if ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.fileReadTooLarge.rawValue {
-                    return .invalidFormat(after)
+                    return .oversized(after)
                 }
                 // Transient open/read failure where no plist bytes were parsed: keep cache and allow retry (Q23-14).
                 return .transientIOError(after)
@@ -411,6 +426,9 @@ public class SharedPreferenceStore {
         case .invalidFormat(let fp):
             self.cache = [:]
             self.snapshotState = .invalidOnDisk(fp)
+        case .oversized(let fp):
+            self.cache = [:]
+            self.snapshotState = .oversizedOnDisk(fp)
         case .absent:
             self.cache = [:]
             self.snapshotState = .absent
@@ -448,9 +466,12 @@ public class SharedPreferenceStore {
         attempt: Int,
         onMigration: ((String, Any) -> Void)?
     ) {
+        // R41 F-01 & F-06: Never perform directory writability probes or disk reloads on `queue`;
+        // check in-memory migration/oversized state quickly here, and let `runMigrationOnIOQueue`
+        // probe writability and read disk on `ioQueue` so cached readers are never blocked and
+        // `canWrite` is mutated exclusively on `queue`.
         let shouldRun: Bool = queue.sync {
-            guard ensureWritableLocked() else { return false }
-            reloadIfNeeded()
+            if case .oversizedOnDisk = snapshotState { return false }
             return cache[Self.migrationDoneKey] == nil
         }
         guard shouldRun else { return }
@@ -546,6 +567,15 @@ public class SharedPreferenceStore {
                 merged = [:]
             case .corruptPlist:
                 merged = snapshot.cacheFallback
+            case .oversized:
+                // R41 F-01: Defer migration without erasing an oversized on-disk plist.
+                let fp = Self.fileFingerprint(of: fileURL)
+                queue.sync {
+                    snapshotState = .oversizedOnDisk(fp)
+                }
+                os_log("Skipping preference migration because existing plist exceeds %d-byte limit",
+                       log: logger, type: .error, Self.maxPreferenceFileBytes)
+                return []
             }
 
             if merged[Self.migrationDoneKey] != nil {
@@ -634,8 +664,10 @@ public class SharedPreferenceStore {
             return .verifiedMissing
         }
         if let dirtyVal = dirtyValues[key] {
-            if let num = dirtyVal as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
-                return .explicit(num.boolValue)
+            // R41 F-11: Treat `NSNumber` as terminal so numeric values (`0`, `1`, floats) never
+            // fall through to `as? Bool` bridging and masquerade as an explicit Boolean choice.
+            if let num = dirtyVal as? NSNumber {
+                return CFGetTypeID(num) == CFBooleanGetTypeID() ? .explicit(num.boolValue) : .unavailable
             }
             if let b = dirtyVal as? Bool {
                 return .explicit(b)
@@ -646,8 +678,8 @@ public class SharedPreferenceStore {
         switch snapshotState {
         case .valid:
             if let raw = cache[key] {
-                if let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
-                    return .explicit(num.boolValue)
+                if let num = raw as? NSNumber {
+                    return CFGetTypeID(num) == CFBooleanGetTypeID() ? .explicit(num.boolValue) : .unavailable
                 }
                 if let b = raw as? Bool {
                     return .explicit(b)
@@ -659,7 +691,7 @@ public class SharedPreferenceStore {
             return .verifiedMissing
         case .absent:
             return .verifiedMissing
-        case .uninitialized, .invalidOnDisk:
+        case .uninitialized, .invalidOnDisk, .oversizedOnDisk:
             return .unavailable
         }
     }
@@ -796,6 +828,14 @@ public class SharedPreferenceStore {
             consecutiveTransientReadFailures = 0
             transientRetryBackoffUntil = 0
             lastTransientFailureFingerprint = nil
+        case .oversized(let fp):
+            os_log("WARNING: plist at %{private}@ exceeds %d-byte limit — preserving on-disk file and keeping cached values",
+                   log: logger, type: .error, fileURL.path, Self.maxPreferenceFileBytes)
+            loaded = cache
+            snapshotState = .oversizedOnDisk(fp ?? preCapturedFingerprint)
+            consecutiveTransientReadFailures = 0
+            transientRetryBackoffUntil = 0
+            lastTransientFailureFingerprint = nil
         case .absent:
             loaded = [:]
             snapshotState = .absent
@@ -911,6 +951,8 @@ public class SharedPreferenceStore {
                 case .valid(let prev) where prev == fp:
                     needsRead = false
                 case .invalidOnDisk(let bad) where bad == fp:
+                    needsRead = false
+                case .oversizedOnDisk(let big) where big == fp:
                     needsRead = false
                 case .uninitialized where backoffUntil > ProcessInfo.processInfo.systemUptime && lastTransientFP == fp:
                     needsRead = false
@@ -1211,6 +1253,16 @@ public class SharedPreferenceStore {
                 merged = [:]
             case .corruptPlist:
                 merged = snapshot.cacheFallback
+            case .oversized:
+                // R41 F-01: Refuse to overwrite an oversized on-disk plist; preserve dirty edits
+                // in memory and surface save failure so recovery can guide the user.
+                let fp = Self.fileFingerprint(of: fileURL)
+                queue.sync {
+                    snapshotState = .oversizedOnDisk(fp)
+                }
+                os_log("Existing preferences file exceeds %d-byte limit — write aborted to preserve existing settings",
+                       log: logger, type: .error, Self.maxPreferenceFileBytes)
+                return false
             }
             afterDiskReadBeforeWriteInSynchronize?()
             for key in snapshot.removals {
@@ -1277,6 +1329,9 @@ public class SharedPreferenceStore {
                 return
             }
             if case .invalidOnDisk(let badFP) = snapshotState, let badFP, badFP == current {
+                return
+            }
+            if case .oversizedOnDisk(let bigFP) = snapshotState, let bigFP, bigFP == current {
                 return
             }
             if shouldSkipForTransientBackoffLocked(currentFingerprint: current) {

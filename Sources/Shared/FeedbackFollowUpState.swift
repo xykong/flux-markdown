@@ -1075,13 +1075,24 @@ struct FeedbackFollowUpState: Codable {
                       }
                   }
                   if let cc = report.commentCursor {
+                      let validDeferredPair: Bool
+                      switch (cc.pendingBoundaryCheckPage, cc.pendingBoundaryCheckExpectedID) {
+                      case (nil, nil):
+                          validDeferredPair = true
+                      case (let page?, let expectedID?):
+                          validDeferredPair = (1...Self.maxPersistedPaginationPage).contains(page) && expectedID > 0
+                      default:
+                          validDeferredPair = false
+                      }
                       guard cc.nextPage >= 1,
                             cc.nextPage <= Self.maxPersistedPaginationPage,
                             !cc.sinceISO.isEmpty,
                             iso.date(from: cc.sinceISO) != nil,
+                            (cc.maxScannedID == nil || cc.maxScannedID! > 0),
                             (cc.lastPageLastCommentID == nil || cc.lastPageLastCommentID! > 0),
                             (cc.scanGeneration == nil || (1...FeedbackCommentCursor.maxScanGeneration).contains(cc.scanGeneration!)),
-                            (cc.perPage == nil || (1...100).contains(cc.perPage!)) else {
+                            (cc.perPage == nil || (1...100).contains(cc.perPage!)),
+                            validDeferredPair else {
                           return false
                       }
                   }
@@ -1089,14 +1100,36 @@ struct FeedbackFollowUpState: Codable {
               }) else { throw FeedbackStateError.invalidData }
     }
 
-    /// H31-09: Reset unusable overflowing cursor generations (e.g. `scanGeneration == Int.max`)
-    /// during load while preserving the linked report, replies, and watermarks.
+    /// H31-09 & R41 F-10: Reset unusable overflowing cursor generations and malformed deferred
+    /// boundary-check pairs (out-of-range page, non-positive ID, or half-present pair) during load
+    /// by restarting that comment scan from its original `sinceISO` without losing reports, replies,
+    /// or read flags.
     private mutating func normalizeOverflowingCursorGenerations() {
         for idx in reports.indices {
-            if let cc = reports[idx].commentCursor,
-               let gen = cc.scanGeneration,
-               gen > FeedbackCommentCursor.maxScanGeneration {
-                reports[idx].commentCursor = nil
+            if var cc = reports[idx].commentCursor {
+                if let gen = cc.scanGeneration, gen > FeedbackCommentCursor.maxScanGeneration {
+                    reports[idx].commentCursor = nil
+                } else if cc.pendingBoundaryCheckPage != nil || cc.pendingBoundaryCheckExpectedID != nil {
+                    let isValidPair: Bool
+                    if let page = cc.pendingBoundaryCheckPage,
+                       let expectedID = cc.pendingBoundaryCheckExpectedID,
+                       (1...Self.maxPersistedPaginationPage).contains(page),
+                       expectedID > 0 {
+                        isValidPair = true
+                    } else {
+                        isValidPair = false
+                    }
+                    if !isValidPair {
+                        cc.nextPage = 1
+                        cc.maxScannedDate = nil
+                        cc.maxScannedID = nil
+                        cc.lastPageLastCommentID = nil
+                        cc.pendingBoundaryCheckPage = nil
+                        cc.pendingBoundaryCheckExpectedID = nil
+                        cc.scanGeneration = FeedbackCommentCursor.checkedNextScanGeneration(after: cc.effectiveScanGeneration)
+                        reports[idx].commentCursor = cc
+                    }
+                }
             }
             if let dp = reports[idx].discoveryProgress,
                let gen = dp.scanGeneration,

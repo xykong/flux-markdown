@@ -949,3 +949,7 @@
 "Other ZIP preparations are already in progress. Wait a moment and retry." = "当前已有其他 ZIP 打包任务正在进行。请稍候片刻再重试。";
 "Saved text-only copy of the oldest draft. Alternate draft notes were retained until you review or explicitly discard the draft." = "已保存最早草稿的纯文本副本。其他版本的草稿说明已保留，待你检查或明确丢弃该草稿后再清理。";
 "Check the command syntax and retry `FluxMarkdown --default-md-roles` with no extra arguments." = "请检查命令语法，不附带额外参数重试 `FluxMarkdown --default-md-roles`。";
+"Save Preserved Copy…" = "保存保留的副本…";
+"Reveal Preserved Copy" = "在访达中显示保留的副本";
+"Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "导出期间其他保存操作修改了目标文件。另一份已保存的内容已保留在本地隐藏临时文件中，请另存为可见副本以免丢失。";
+"Another save changed the destination during export. The other saved file was preserved alongside it." = "导出期间其他保存操作修改了目标文件。另一份已保存的内容已保留在同一目录的副本中。";

@@ -50,6 +50,10 @@ final class DiagramExportBridge {
     var replacementConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
     /// Optional test hook capturing detached late-write recovery presentation after navigation/close (Q11-17).
     var detachedFailurePresenterForTesting: ((ErrorIncident, String, @escaping () -> Void) -> Void)?
+    /// Optional test hook observing preserved-conflict recovery presentations (R41 F-05).
+    var preservedConflictObserverForTesting: ((URL, Bool, String, @escaping () -> Void) -> Void)?
+    /// Optional test override replacing NSWorkspace reveal when recovering a preserved conflict file (R41 F-05).
+    var revealPreservedFileHandlerForTesting: ((URL) -> Void)?
     /// Monotonic counter tracking ONLY incoming JS-allocated request IDs so native retries never consume future JS IDs.
     private var lastExternalRequestID: UInt64 = 0
     /// Separate monotonic counter for local copy attempts (initial requests + native Try Again retries).
@@ -544,6 +548,10 @@ final class DiagramExportBridge {
                         let detachedPresenter = self.detachedFailurePresenterForTesting
                         let exportAction = request.action
                         let originalScope = UUID(uuidString: generation)
+                        // R41 F-18: Capture a weak owner window on the main thread BEFORE enqueueing
+                        // onto the off-main destination publication queue so replacement prompts present
+                        // as a document sheet instead of blocking unrelated windows with runModal().
+                        weak var capturedHostWindow: NSWindow? = webView?.window
                         let activeToken = writeToken ?? {
                             let fallback = PendingFileWrite(ticket: pubQueue.reserveTicket(for: destination), queue: pubQueue)
                             self.pendingFileWrites.append(fallback)
@@ -600,8 +608,66 @@ final class DiagramExportBridge {
                             )
                         }
 
+                        func makePreservedConflictAction(
+                            preservedURL: URL,
+                            isHidden: Bool,
+                            hostWindow: NSWindow?
+                        ) -> (title: String, guidance: String, action: () -> Void) {
+                            let title = isHidden ? "Save Preserved Copy…" : "Reveal Preserved Copy"
+                            let guidance = isHidden
+                                ? "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it."
+                                : "Another save changed the destination during export. The other saved file was preserved alongside it."
+                            let revealHandler = self.revealPreservedFileHandlerForTesting ?? { url in
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            }
+                            let action: () -> Void = {
+                                if !isHidden {
+                                    revealHandler(preservedURL)
+                                    return
+                                }
+                                let chosenURL: URL?
+                                if let destProvider {
+                                    chosenURL = destProvider("Preserved-Copy." + exportAction)
+                                } else {
+                                    let panel = NSSavePanel()
+                                    panel.nameFieldStringValue = "Preserved-Copy." + exportAction
+                                    panel.allowedFileTypes = [exportAction]
+                                    if let hostWindow, hostWindow.isVisible {
+                                        panel.beginSheetModal(for: hostWindow) { response in
+                                            guard response == .OK, let target = panel.url else { return }
+                                            if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
+                                                revealHandler(preservedURL)
+                                            }
+                                        }
+                                        return
+                                    }
+                                    chosenURL = (panel.runModal() == .OK) ? panel.url : nil
+                                }
+                                guard let target = chosenURL else { return }
+                                if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
+                                    revealHandler(preservedURL)
+                                }
+                            }
+                            return (title, guidance, action)
+                        }
+
                         func presentDetachedWriteFailure(_ writeError: Error, preparedData: Data) {
                             let incident = ErrorFeedback.capture(.diagramExport, error: writeError, scope: originalScope, stage: "export-diagram")
+                            if let pubErr = writeError as? DestinationPublicationError,
+                               let preservedURL = pubErr.preservedConflictFileURL {
+                                let recovery = makePreservedConflictAction(
+                                    preservedURL: preservedURL,
+                                    isHidden: pubErr.isPreservedConflictHidden,
+                                    hostWindow: nil
+                                )
+                                self.preservedConflictObserverForTesting?(preservedURL, pubErr.isPreservedConflictHidden, recovery.title, recovery.action)
+                                if let detachedPresenter {
+                                    detachedPresenter(incident, recovery.title, recovery.action)
+                                } else {
+                                    ErrorFeedback.present(incident, guidance: recovery.guidance, recoveryTitle: recovery.title, recovery: recovery.action)
+                                }
+                                return
+                            }
                             let retryTitle = "Choose Another Folder"
                             let retryDetachedSave: () -> Void = {
                                 let chosenDestination: URL?
@@ -659,7 +725,7 @@ final class DiagramExportBridge {
                             }
                         }
 
-                        pubQueue.enqueueConfirmedWriteWithExpectation(ticket: claimedTicket, to: destination) { [weak self, weak webView] isSuperseded, expectation, selfPubRev, done in
+                        pubQueue.enqueueConfirmedWriteWithExpectation(ticket: claimedTicket, to: destination) { [weak self, weak webView, weak capturedHostWindow] isSuperseded, expectation, selfPubRev, done in
                             guard !isSuperseded(), activeToken.tryClaimForWrite() else {
                                 done(isSuperseded() ? .superseded : .cancelled, nil)
                                 DispatchQueue.main.async {
@@ -668,7 +734,7 @@ final class DiagramExportBridge {
                                 }
                                 return
                             }
-                            let hostWindow: NSWindow? = Thread.isMainThread ? webView?.window : nil
+                            let hostWindow: NSWindow? = capturedHostWindow
                             resolveEffectiveExpectationAsync(
                                 targetURL: destination,
                                 expectation: expectation,
@@ -752,6 +818,62 @@ final class DiagramExportBridge {
             emitReply("failed")
             guard let targetView = weakNoticeContainer ?? view, isCurrent(), self.scope == generation else { return }
             let incident = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), useCachedPreferences: quickLook)
+            if let pubErr = error as? DestinationPublicationError,
+               let preservedURL = pubErr.preservedConflictFileURL {
+                let isHidden = pubErr.isPreservedConflictHidden
+                let title = isHidden ? "Save Preserved Copy…" : "Reveal Preserved Copy"
+                let guidance = isHidden
+                    ? "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it."
+                    : "Another save changed the destination during export. The other saved file was preserved alongside it."
+                let revealHandler = self.revealPreservedFileHandlerForTesting ?? { url in
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+                let destProvider = self.saveDestinationProviderForTesting
+                let exportExt = request.action
+                weak var weakWindow = view?.window
+                let recoverAction: () -> Void = {
+                    if !isHidden {
+                        revealHandler(preservedURL)
+                        return
+                    }
+                    let chosenURL: URL?
+                    if let destProvider {
+                        chosenURL = destProvider("Preserved-Copy." + exportExt)
+                    } else {
+                        let panel = NSSavePanel()
+                        panel.nameFieldStringValue = "Preserved-Copy." + exportExt
+                        panel.allowedFileTypes = [exportExt]
+                        if let w = weakWindow, w.isVisible {
+                            panel.beginSheetModal(for: w) { response in
+                                guard response == .OK, let target = panel.url else { return }
+                                if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
+                                    revealHandler(preservedURL)
+                                }
+                            }
+                            return
+                        }
+                        chosenURL = (panel.runModal() == .OK) ? panel.url : nil
+                    }
+                    guard let target = chosenURL else { return }
+                    if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
+                        revealHandler(preservedURL)
+                    }
+                }
+                self.preservedConflictObserverForTesting?(preservedURL, isHidden, title, recoverAction)
+                let attached = IncidentNotice.attach(
+                    to: targetView,
+                    incident: incident,
+                    guidance: guidance,
+                    recoveryTitle: title,
+                    recovery: recoverAction,
+                    dismissesOnRecovery: false,
+                    attemptSequence: initialSequence,
+                    noticeGroupKey: "diagram-export"
+                )
+                notice = attached
+                self.trackNotice(attached)
+                return
+            }
             let nsError = error as NSError
             let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
             let title = Self.failureRecoveryTitle(for: error, action: request.action)

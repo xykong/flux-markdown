@@ -218,11 +218,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 openFolder: openFolder,
                 onFolderOpenFailure: { [weak self] failedURL in
                     guard let self, self.documentGeneration == capturedDocGen else { return }
-                    let copyInc = self.errorRegistry.nativeFailure(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder")
+                    let folderInc = self.errorRegistry.nativeFailure(.link, reason: .resourceUnavailable, stage: "reveal-finder")
                     IncidentNotice.attachCopyLinkFailure(
                         to: self.view,
-                        incident: copyInc,
+                        incident: folderInc,
                         text: failedURL.path,
+                        guidance: DocumentFinderReveal.finderGuidanceKey,
                         recoveryTitleKey: "Copy Document Path",
                         failureMessageKey: "Could not copy the document path. Select it below to copy manually.",
                         revealSelectableImmediately: false,
@@ -231,11 +232,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 },
                 onCopyFailure: { [weak self] failedURL in
                     guard let self, self.documentGeneration == capturedDocGen else { return }
-                    let copyInc = self.errorRegistry.nativeFailure(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder")
+                    // R41 F-13: Report clipboard copy failure as `.copy` / `finder-copy-path`
+                    // with path-specific guidance rather than `.fileRead` ("Document could not be opened").
+                    let copyInc = self.errorRegistry.nativeFailure(.copy, reason: .operationFailed, stage: "finder-copy-path")
                     IncidentNotice.attachCopyLinkFailure(
                         to: self.view,
                         incident: copyInc,
                         text: failedURL.path,
+                        guidance: "Could not copy the document path. Select it below to copy manually.",
                         recoveryTitleKey: "Copy Document Path",
                         failureMessageKey: "Could not copy the document path. Select it below to copy manually.",
                         revealSelectableImmediately: true,
@@ -249,10 +253,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 action = { [weak self] in
                     guard let self, self.documentGeneration == capturedDocGen else { return }
                     if !copyWriter(url.path) {
+                        let copyInc = self.errorRegistry.nativeFailure(.copy, reason: .operationFailed, stage: "finder-copy-path")
                         IncidentNotice.attachCopyLinkFailure(
                             to: self.view,
-                            incident: revealIncident,
+                            incident: copyInc,
                             text: url.path,
+                            guidance: "Could not copy the document path. Select it below to copy manually.",
                             recoveryTitleKey: "Copy Document Path",
                             failureMessageKey: "Could not copy the document path. Select it below to copy manually.",
                             revealSelectableImmediately: true,
@@ -633,6 +639,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let unreadableImageCause: UnreadableImageCause?
         let revision: PreviewFileRevision?
         let tailSnapshot: PreviewFileReader.Snapshot?
+        /// R41 F-09: Canonical path committed alongside this rendered DOM so retargeting a symlink
+        /// never shifts native reading-position validation ahead of a committed replacement render.
+        let canonicalPath: String?
     }
     private var stagedCommittedSnapshot: StagedCommittedSnapshot?
     private var lastCommittedPreviewRevision: PreviewFileRevision?
@@ -985,6 +994,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         return activePhysicalSearchSizeProbesTotal
     }
     private var currentDocumentCanonicalPath: String?
+    /// R41 F-09: Canonical path matching the currently committed WebView DOM identity.
+    private var committedDocumentCanonicalPath: String?
+    /// R41 F-09: Pending retargeted canonical path awaiting a replacement render commit.
+    private var pendingRenderCanonicalPath: String?
     private var currentNoticeDocumentToken: UUID?
     private var hasCommittedUsableRenderForCurrentDocument = false
     /// Tracks whether the current document/revision still awaits its initial render submission so
@@ -1001,7 +1014,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var reloadContentRecoveryRetryRemaining = 0
     private var consecutiveReloadTimeouts = 0
     private var reloadStallBackoffUntil: Date?
-    private var coalescedReloadPendingForPath: (pathKey: String, force: Bool)?
+    /// R41 F-08: Preserve automatic recovery retry intent alongside `force` when coalescing behind a busy physical read slot.
+    private var coalescedReloadPendingForPath: (pathKey: String, force: Bool, isAutomaticRecoveryRetry: Bool)?
     /// Tracks physical reload reads detached by this controller (e.g. `stopFollowing()`) and any
     /// bounded, cancellable waiter for a busy physical slot so a brief prior read on the same path
     /// or global pool does not immediately fail a fresh Follow or Reload request (Q20-03, Q21-03).
@@ -1091,6 +1105,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 lastCommittedWindowStartByte = staged.windowStartByte
                 lastCommittedPreviewRevision = staged.revision ?? lastCommittedPreviewRevision
                 lastCommittedTailSnapshot = staged.tailSnapshot
+                if let committedPath = staged.canonicalPath {
+                    committedDocumentCanonicalPath = committedPath
+                    currentDocumentCanonicalPath = committedPath
+                    if pendingRenderCanonicalPath == committedPath {
+                        pendingRenderCanonicalPath = nil
+                    }
+                }
                 // Q27-02: Clear a suppressed `selection-deferred` revision ONLY once the deferred
                 // revision (or a newer one) actually commits, never when a mode switch re-renders
                 // the retained baseline revision.
@@ -3966,6 +3987,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             "uiLanguage": capturedPreferences.uiLanguage,
             "codeHighlightTheme": capturedPreferences.codeHighlightTheme,
         ]
+        let sourceCanonicalPath = pendingRenderCanonicalPath ?? currentDocumentCanonicalPath ?? currentURL?.standardizedFileURL.path
         stagedCommittedSnapshot = StagedCommittedSnapshot(
             generation: feedbackGeneration,
             renderVersion: usageRenderVersion,
@@ -3986,7 +4008,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             followSession: nil,
             unreadableImageCause: nil,
             revision: previewRevision,
-            tailSnapshot: lastTailSnapshot
+            tailSnapshot: lastTailSnapshot,
+            canonicalPath: sourceCanonicalPath
         )
         if shouldStageFeedback {
             errorRegistry.setStagedContext(
@@ -4031,7 +4054,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // showCopyButtons, defaultCopyFormat) so Source mode matches Preview on reuse and rebuild (S2-21).
         WebRendererHost.applyRenderingPreferences(to: &sourceOptionsObject, preferences: capturedPreferences)
         // Use the off-main resolved canonical path (never calling resolvingSymlinksInPath on main, Q12-12).
-        let canonicalPath = currentDocumentCanonicalPath ?? currentURL?.standardizedFileURL.path
+        let canonicalPath = sourceCanonicalPath
         sourceOptionsObject["documentId"] = canonicalPath.map { ReadingJourneyStore.documentID(canonicalPath: $0) } ?? "quicklook-doc-\(capturedDocGen)"
         if let canonicalPath, !showsTailWindow && !followState.enabled {
             sourceOptionsObject.merge(ReadingJourneyBridge.options(canonicalPath: canonicalPath)) { _, new in new }
@@ -5053,6 +5076,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingFollowReloadAfterPrepare = false
         currentURLOriginallySymlink = false
         currentDocumentCanonicalPath = nil
+        committedDocumentCanonicalPath = nil
+        pendingRenderCanonicalPath = nil
 
         windowStartByte = 0; windowEndByte = 0; windowStartLine = 0; windowStartLineUnknown = false; windowHasIncompleteTrailingSequence = false; scrollToTopAfterRender = false
         // QS-10: Reset working truncation flag & read limit alongside displayed state so a failed
@@ -5554,7 +5579,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let suppressTailReadingSave = showsTailWindow || followState.enabled
         // Snapshot ReadingJourney options using the already-resolved canonical path (ZERO main-thread
         // symlink resolution, Q12-12); if unavailable yet, resolve off-main inside the detached Task.
-        let capturedCanonicalPath = self.currentDocumentCanonicalPath
+        let capturedCanonicalPath = self.pendingRenderCanonicalPath ?? self.currentDocumentCanonicalPath
         let capturedReadingOptions: [String: Any]? = (!suppressTailReadingSave)
             ? capturedCanonicalPath.map { ReadingJourneyBridge.options(canonicalPath: $0) }
             : nil
@@ -5811,7 +5836,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 followSession: followSession,
                 unreadableImageCause: stagedUnreadableCause,
                 revision: capturedPreviewRevision,
-                tailSnapshot: capturedTailSnapshot
+                tailSnapshot: capturedTailSnapshot,
+                canonicalPath: resolvedCanonicalPath
             )
             let capturedWindowMetadata = self.currentFeedbackWindowMetadata(
                 url: capturedURL,
@@ -6036,6 +6062,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.lastCommittedPreviewContent = rawContent
                         self.lastCommittedWindowStartByte = capturedWindowStart
                         self.committedShowCopyButtons = capturedPreferences.showCopyButtons
+                        if let resolvedCanonicalPath {
+                            self.committedDocumentCanonicalPath = resolvedCanonicalPath
+                            self.currentDocumentCanonicalPath = resolvedCanonicalPath
+                            if self.pendingRenderCanonicalPath == resolvedCanonicalPath {
+                                self.pendingRenderCanonicalPath = nil
+                            }
+                        }
                     }
                     if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
                         self.stagedCommittedSnapshot = nil
@@ -6849,7 +6882,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             ReadingJourneyBridge.handle(
                 message,
                 url: currentURL,
-                canonicalPath: currentDocumentCanonicalPath,
+                canonicalPath: committedDocumentCanonicalPath ?? currentDocumentCanonicalPath,
                 generation: errorRegistry.scope.uuidString,
                 allowNavigation: false,
                 allowSave: !committedShowsTailWindow && !showsTailWindow && !followState.enabled,
@@ -6984,8 +7017,27 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let trimmedHref = href.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowerHref = trimmedHref.lowercased()
         if lowerHref.hasPrefix("http://") || lowerHref.hasPrefix("https://") {
-            if let url = URL(string: trimmedHref) {
+            if let components = URLComponents(string: trimmedHref),
+               let scheme = components.scheme?.lowercased(),
+               (scheme == "http" || scheme == "https"),
+               let host = components.host, !host.isEmpty,
+               let url = components.url {
                 openExternalHTTPURL(url)
+            } else {
+                // R41 F-17: Malformed web links (e.g. non-numeric port or unclosed IPv6 host)
+                // must surface a contextual `.link` incident with Copy Link using the original text.
+                let incident = errorRegistry.nativeFailure(.link, reason: .invalidInput, stage: "open-link")
+                IncidentNotice.attachCopyLinkFailure(
+                    to: view,
+                    incident: incident,
+                    text: trimmedHref
+                )
+                showToast(
+                    message: ErrorFeedback.text(FailureKind.link.title),
+                    hint: ErrorFeedback.text(FailureKind.link.guidance),
+                    iconName: "exclamationmark.triangle.fill",
+                    duration: 6
+                )
             }
             return
         }
@@ -7625,7 +7677,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             // user recovery or document change (Q20-04).
             return
         } else if hasUnresolvedReloadContentFailure && !lastReloadFailureOriginatedFromTail && reloadContentRecoveryRetryRemaining > 0 {
-            reloadContentRecoveryRetryRemaining -= 1
+            // R41 F-08: Consume the single recovery retry only when a physical content read
+            // actually starts (after backoff and slot-capacity guards inside reloadFromDisk).
             reloadFromDisk(onlyIfChanged: false, isAutomaticRecoveryRetry: true)
         } else { reloadFromDisk(onlyIfChanged: true) }
     }
@@ -7712,9 +7765,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let slotTracker = physicalReloadTracker
         guard slotTracker.tryAcquire(pathKey: physicalKey) else {
             // A previous physical reload read for this path (or the bounded global pool) is still
-            // blocked inside the filesystem: coalesce instead of spawning another worker (Q14-04).
-            let mergedForce = force || (coalescedReloadPendingForPath?.pathKey == physicalKey && coalescedReloadPendingForPath?.force == true)
-            coalescedReloadPendingForPath = (pathKey: physicalKey, force: mergedForce)
+            // blocked inside the filesystem: coalesce instead of spawning another worker (Q14-04),
+            // preserving automatic recovery retry intent across coalescing (R41 F-08).
+            let existing = coalescedReloadPendingForPath?.pathKey == physicalKey ? coalescedReloadPendingForPath : nil
+            let mergedForce = force || (existing?.force == true)
+            let mergedAutoRetry = !mergedForce && (isAutomaticRecoveryRetry || (existing?.isAutomaticRecoveryRetry == true))
+            coalescedReloadPendingForPath = (pathKey: physicalKey, force: mergedForce, isAutomaticRecoveryRetry: mergedAutoRetry)
             if force {
                 // Register a bounded, cancellable slot waiter bound to this document and Follow
                 // session so brief contention from an earlier head or tail read waits for capacity
@@ -7798,6 +7854,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 completion?(.cancelled)
             }
             return
+        }
+        if isAutomaticRecoveryRetry {
+            guard hasUnresolvedReloadContentFailure
+                    && !lastReloadFailureOriginatedFromTail
+                    && reloadContentRecoveryRetryRemaining > 0 else {
+                slotTracker.release(pathKey: physicalKey)
+                completion?(.cancelled)
+                return
+            }
+            reloadContentRecoveryRetryRemaining -= 1
         }
         let version = fileReadVersion.next()
         let capturedDocGen = documentGeneration
@@ -7942,7 +8008,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         let combined: ((QuickLookReloadOutcome) -> Void)? = queuedCompletions.isEmpty ? nil : { outcome in
                             for cb in queuedCompletions { cb(outcome) }
                         }
-                        self.reloadFromDisk(force: pending.force, onlyIfChanged: !pending.force, completion: combined)
+                        let nextOnlyIfChanged = !pending.force && !pending.isAutomaticRecoveryRetry
+                        self.reloadFromDisk(
+                            force: pending.force,
+                            onlyIfChanged: nextOnlyIfChanged,
+                            isAutomaticRecoveryRetry: pending.isAutomaticRecoveryRetry,
+                            completion: combined
+                        )
                     } else if wasRetiringOwnedSlot,
                               !self.retiringPhysicalReadPathKeys.values.contains(physicalKey),
                               let intent = self.pendingPhysicalSlotWaitIntent,
@@ -8033,7 +8105,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         readOwner.settle(.succeeded)
                         return
                     }
-                    if let refreshedCanonicalPath {
+                    let compareCanonicalPath = self.hasCommittedUsableRenderForCurrentDocument
+                        ? (self.committedDocumentCanonicalPath ?? self.currentDocumentCanonicalPath)
+                        : self.currentDocumentCanonicalPath
+                    let canonicalPathChanged = refreshedCanonicalPath != nil && refreshedCanonicalPath != compareCanonicalPath
+                    if !self.hasCommittedUsableRenderForCurrentDocument, let refreshedCanonicalPath {
                         self.currentDocumentCanonicalPath = refreshedCanonicalPath
                     }
                     // If a tail or head read raced with truncation, replacement, or an in-place
@@ -8153,7 +8229,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     let previous = self.hasCommittedUsableRenderForCurrentDocument ? (self.lastCommittedPreviewContent ?? self.pendingMarkdown) : self.pendingMarkdown
                     let priorTruncated = self.hasCommittedUsableRenderForCurrentDocument ? self.displayedPreviewIsTruncated : self.previewIsTruncated
                     let needsInitialRender = (self.needsInitialRenderForCurrentDocument || (!self.hasCommittedUsableRenderForCurrentDocument && revisionChanged)) && !self.isRenderBusy
-                    let needsRender = force || moved || incompleteChanged || limitKindChanged || needsInitialRender || !Self.contentBytesEqual(snapshot.content, previous) || snapshot.isTruncated != priorTruncated
+                    let needsRender = force || moved || incompleteChanged || limitKindChanged || canonicalPathChanged || needsInitialRender || !Self.contentBytesEqual(snapshot.content, previous) || snapshot.isTruncated != priorTruncated
+                    if needsRender {
+                        self.pendingRenderCanonicalPath = refreshedCanonicalPath ?? self.currentDocumentCanonicalPath
+                    } else if let refreshedCanonicalPath {
+                        self.currentDocumentCanonicalPath = refreshedCanonicalPath
+                        self.committedDocumentCanonicalPath = refreshedCanonicalPath
+                        self.pendingRenderCanonicalPath = nil
+                    }
                     // Keep currently displayed preview's truncation warning & notices intact until
                     // the replacement render actually commits so a failed replacement never strips
                     // the limit warning from a still-visible truncated document (Q22-23).
@@ -8397,6 +8480,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var isFollowPollBusyForTesting: Bool { activeFollowStatusPollToken != nil }
     internal var isWaitingLinesProbeInFlightForTesting: Bool { activeWaitingLinesProbeToken != nil }
     internal var currentDocumentCanonicalPathForTesting: String? { currentDocumentCanonicalPath }
+    internal var committedDocumentCanonicalPathForTesting: String? { committedDocumentCanonicalPath }
+    internal var reloadContentRecoveryRetryRemainingForTesting: Int { reloadContentRecoveryRetryRemaining }
     internal var hasCommittedUsableRenderForTesting: Bool { hasCommittedUsableRenderForCurrentDocument }
 
     // MARK: - Internal Testing Helpers (Round 4 & Round 5 Slice 2)

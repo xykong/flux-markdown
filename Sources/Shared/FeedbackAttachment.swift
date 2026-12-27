@@ -1709,6 +1709,42 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                     }
                     continue
                 }
+                if name.hasPrefix(".repair-") {
+                    // R41 F-15: Clean up stale interrupted `.repair-<incidentUUID>-<nonceUUID>`
+                    // directories under the journal lock after the grace interval while preserving
+                    // any sole recoverable copy whose live UUID folder is absent/unreadable.
+                    if let repairIncidentID = Self.parseRepairDirectoryIncidentID(name) {
+                        if let excludingIncidentID, repairIncidentID == excludingIncidentID { continue }
+                        if let vals = try? child.resourceValues(forKeys: [.contentModificationDateKey]),
+                           let date = vals.contentModificationDate, date < now.addingTimeInterval(-3600) {
+                            let liveReadable = (try? loadMetadata(repairIncidentID)) != nil
+                            let repairMeta = try? decodeMetadata(
+                                from: child.appendingPathComponent("job.json"),
+                                expectedID: repairIncidentID
+                            )
+                            let repairExpiredOrRevoked: Bool = {
+                                guard let repairMeta else { return true }
+                                if repairMeta.effectiveUploadState == .revoked { return true }
+                                let hasPending = repairMeta.associationPendingIssueNumber != nil
+                                    && (repairMeta.associationPendingReceiptID == nil || repairMeta.associationPendingReceiptID == repairMeta.receipt?.id)
+                                if repairMeta.linked || hasPending { return false }
+                                if let receipt = repairMeta.receipt {
+                                    return Date(timeIntervalSince1970: TimeInterval(receipt.expires_at)) < now.addingTimeInterval(-3600)
+                                }
+                                if repairMeta.effectiveUploadState == .staged {
+                                    let anchor = max(repairMeta.created, repairMeta.stagedRetryAt ?? repairMeta.created)
+                                    return anchor < now.addingTimeInterval(-7 * 86400)
+                                }
+                                return false
+                            }()
+                            if liveReadable || repairExpiredOrRevoked {
+                                try? FileManager.default.removeItem(at: child)
+                                removedAny = true
+                            }
+                        }
+                    }
+                    continue
+                }
                 guard let id = UUID(uuidString: name) else { continue }
                 if let excludingIncidentID, id == excludingIncidentID { continue }
                 guard let job = try? loadMetadata(id) else { continue }
@@ -1942,6 +1978,33 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
 
     /// Atomically verifies under the cross-process lock that the job still has the exact key,
     /// revision, `.staged` state, and no receipt before removing a local staged folder (S2-01).
+    /// Parses a strictly shaped `.repair-<incidentUUID>-<nonceUUID>` basename created by `repairMissingStagedZIP`.
+    private static func parseRepairDirectoryIncidentID(_ name: String) -> UUID? {
+        guard name.hasPrefix(".repair-") else { return nil }
+        let rest = name.dropFirst(".repair-".count)
+        let parts = rest.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 10 else { return nil }
+        let incidentStr = parts.prefix(5).joined(separator: "-")
+        let nonceStr = parts.suffix(5).joined(separator: "-")
+        guard let incidentID = UUID(uuidString: incidentStr),
+              UUID(uuidString: nonceStr) != nil else {
+            return nil
+        }
+        return incidentID
+    }
+
+    /// Removes any `.repair-<incidentUUID>-<nonceUUID>` sibling directories for an explicitly deleted job under the journal lock (R41 F-15).
+    private static func removeRepairDirectoriesLocked(for incidentID: UUID) {
+        guard let children = try? FileManager.default.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for child in children {
+            if parseRepairDirectoryIncidentID(child.lastPathComponent) == incidentID {
+                try? FileManager.default.removeItem(at: child)
+            }
+        }
+    }
+
     fileprivate static func removeStagedFolderIfMatching(incident id: UUID, expectedKey: String, expectedRevision: Int) throws -> Bool {
         let removed: Bool = try FeedbackAttachmentJournalLock.withLock(root: Self.root) {
             guard let current = try loadMetadataIfPresent(id),
@@ -1952,6 +2015,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 return false
             }
             try FileManager.default.removeItem(at: current.folder)
+            removeRepairDirectoriesLocked(for: id)
             return true
         }
         if removed { Self.postJobsDidChange(incidentID: id) }
@@ -1975,6 +2039,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 return false
             }
             try FileManager.default.removeItem(at: current.folder)
+            removeRepairDirectoriesLocked(for: id)
             return true
         }
         if removed { Self.postJobsDidChange(incidentID: id) }
@@ -2031,7 +2096,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
 
     /// Cross-process advisory lock serializing `/objects/<id>/issue` association per receipt across
     /// multiple running app instances (R40 F-07).
-    fileprivate final class AssociationLease {
+    internal final class AssociationLease {
         private let fd: Int32
         private var released = false
 
@@ -2045,9 +2110,15 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             return root.appendingPathComponent(".assoc-lease-\(suffix).lock", isDirectory: false)
         }
 
+        /// Test seam to simulate open/flock failures on the per-receipt association lease (R41 F-03).
+        static var shouldFailAcquireForTesting: ((URL, String) -> Bool)?
+
         static func acquire(root: URL, receiptID: String) -> AssociationLease? {
-            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let url = leaseURL(root: root, receiptID: receiptID)
+            if shouldFailAcquireForTesting?(url, receiptID) == true {
+                return nil
+            }
+            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW
             let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
                 guard let path else { return -1 }
@@ -2174,6 +2245,10 @@ actor FeedbackAttachmentCoordinator {
         revocationGenLock.lock()
         revocationGenerationsMap[incident, default: 0] &+= 1
         revocationGenLock.unlock()
+    }
+
+    internal static func advanceRevocationGenerationForTesting(for incident: UUID) {
+        incrementRevocationGeneration(for: incident)
     }
 
     func revocationGeneration(for incident: UUID) -> UInt64 {
@@ -2966,6 +3041,15 @@ actor FeedbackAttachmentCoordinator {
         }
     }
 
+    /// Test helper draining `prepareIOQueue` after a timed-out prepare releases its hook (R41 F-23).
+    func drainPrepareIOQueueForTesting() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            Self.prepareIOQueue.async {
+                cont.resume()
+            }
+        }
+    }
+
     func associate(incident: UUID, issue: Int, client: FeedbackAttachmentClient = FeedbackAttachmentClient()) async {
         guard issue > 0 else { return }
         await acquire(incident)
@@ -2981,17 +3065,20 @@ actor FeedbackAttachmentCoordinator {
             return
         }
 
-        // R40 F-07: Serialize association per receipt across running app instances without blocking
-        // Swift's cooperative thread pool.
-        let lease: FeedbackAttachmentJob.AssociationLease? = await withCheckedContinuation { cont in
+        // R40 F-07 & R41 F-03: Serialize association per receipt across running app instances without
+        // blocking Swift's cooperative thread pool. NEVER send an unlocked request if lease
+        // acquisition fails — leave the association retryable for the next sync.
+        guard let lease: FeedbackAttachmentJob.AssociationLease = await withCheckedContinuation({ cont in
             Self.prepareIOQueue.async {
                 cont.resume(returning: FeedbackAttachmentJob.AssociationLease.acquire(
                     root: FeedbackAttachmentJob.root,
                     receiptID: initialReceipt.id
                 ))
             }
+        }) else {
+            return
         }
-        defer { lease?.release() }
+        defer { lease.release() }
 
         guard let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident),
               job.effectiveUploadState == .uploaded,
