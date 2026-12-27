@@ -505,22 +505,54 @@ struct FeedbackFollowUpState: Codable {
                                       dp.sinceISO == sp.sinceISO,
                                       dp.firstIssueNumber == sp.firstIssueNumber,
                                       dp.firstIssueUpdatedAt == sp.firstIssueUpdatedAt {
-                                if sp.nextPage > dp.nextPage {
-                                    merged.reports[existingIdx].discoveryProgress = sp
-                                } else if sp.nextPage == dp.nextPage {
-                                    var resolved = dp
-                                    if sp.overLimit && !dp.overLimit {
-                                        resolved.overLimit = true
+                                let reconcileMatches: ([FeedbackIssue], [FeedbackIssue]) -> (issues: [FeedbackIssue], ambiguous: Bool) = { a, b in
+                                    var byNumber: [Int: FeedbackIssue] = [:]
+                                    for issue in a + b {
+                                        if byNumber[issue.number] == nil {
+                                            byNumber[issue.number] = issue
+                                        }
                                     }
-                                    if sp.ambiguous && !dp.ambiguous {
+                                    let sorted = byNumber.values.sorted { $0.number < $1.number }
+                                    return (Array(sorted.prefix(2)), sorted.count > 1)
+                                }
+                                if sp.nextPage > dp.nextPage {
+                                    var resolved = sp
+                                    let combined = reconcileMatches(dp.matchedIssues, sp.matchedIssues)
+                                    resolved.matchedIssues = combined.issues
+                                    if combined.ambiguous || dp.ambiguous {
                                         resolved.ambiguous = true
                                     }
-                                    if resolved.pendingBoundaryPage == nil, let spPage = sp.pendingBoundaryPage {
-                                        resolved.pendingBoundaryPage = spPage
-                                        resolved.pendingBoundaryLastIssueNumber = sp.pendingBoundaryLastIssueNumber
-                                        resolved.pendingBoundaryLastIssueUpdatedAt = sp.pendingBoundaryLastIssueUpdatedAt
+                                    if dp.overLimit {
+                                        resolved.overLimit = true
                                     }
                                     merged.reports[existingIdx].discoveryProgress = resolved
+                                } else if sp.nextPage == dp.nextPage {
+                                    // F-09: Reconcile distinct matched candidates at the same page
+                                    // deterministically (symmetric in A+B vs B+A), cap at 2 and mark
+                                    // multiple distinct issue numbers ambiguous; invalidate the
+                                    // checkpoint if same-page boundary evidence conflicts.
+                                    let boundariesMatch = (dp.effectivePerPage == sp.effectivePerPage)
+                                        && (dp.lastPageLastIssueNumber == sp.lastPageLastIssueNumber)
+                                        && (dp.lastPageLastIssueUpdatedAt == sp.lastPageLastIssueUpdatedAt)
+                                    if !boundariesMatch {
+                                        merged.reports[existingIdx].discoveryProgress = nil
+                                    } else {
+                                        var resolved = dp
+                                        let combined = reconcileMatches(dp.matchedIssues, sp.matchedIssues)
+                                        resolved.matchedIssues = combined.issues
+                                        if combined.ambiguous || sp.ambiguous {
+                                            resolved.ambiguous = true
+                                        }
+                                        if sp.overLimit && !dp.overLimit {
+                                            resolved.overLimit = true
+                                        }
+                                        if resolved.pendingBoundaryPage == nil, let spPage = sp.pendingBoundaryPage {
+                                            resolved.pendingBoundaryPage = spPage
+                                            resolved.pendingBoundaryLastIssueNumber = sp.pendingBoundaryLastIssueNumber
+                                            resolved.pendingBoundaryLastIssueUpdatedAt = sp.pendingBoundaryLastIssueUpdatedAt
+                                        }
+                                        merged.reports[existingIdx].discoveryProgress = resolved
+                                    }
                                 }
                             }
                         } else if loadedDiscoveryProgressFromDisk[sessionReport.incident] != sp {

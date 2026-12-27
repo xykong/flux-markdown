@@ -149,10 +149,47 @@ final class DestinationPublicationQueue {
         }
     }
 
+    /// Thread-safe, idempotent cancellation token for revision-bound replacement confirmations so
+    /// an export watchdog timeout can dismiss an open Replace sheet and release the destination
+    /// publication queue immediately without waiting for user input (F-03).
+    final class ConfirmationCancellationToken {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var handlers: [() -> Void] = []
+
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return cancelled
+        }
+
+        func onCancel(_ handler: @escaping () -> Void) {
+            lock.lock()
+            let alreadyCancelled = cancelled
+            if !alreadyCancelled {
+                handlers.append(handler)
+            }
+            lock.unlock()
+            if alreadyCancelled {
+                handler()
+            }
+        }
+
+        func cancel() {
+            lock.lock()
+            guard !cancelled else { lock.unlock(); return }
+            cancelled = true
+            let toRun = handlers
+            handlers.removeAll()
+            lock.unlock()
+            for fn in toRun { fn() }
+        }
+    }
+
     struct Ticket: Hashable {
         fileprivate let sequence: UInt64
         fileprivate let expectationBox: ExpectationBox
         fileprivate let captureTimeout: TimeInterval
+        fileprivate let reservedDeadlineUptime: TimeInterval
 
         var expectation: DestinationExpectation {
             expectationBox.immediateValue ?? .allowOverwrite
@@ -165,16 +202,19 @@ final class DestinationPublicationQueue {
             self.sequence = sequence
             self.expectationBox = ExpectationBox(immediate: expectation)
             self.captureTimeout = 0
+            self.reservedDeadlineUptime = 0
         }
 
         fileprivate init(
             sequence: UInt64,
             expectationBox: ExpectationBox,
-            captureTimeout: TimeInterval
+            captureTimeout: TimeInterval,
+            reservedDeadlineUptime: TimeInterval
         ) {
             self.sequence = sequence
             self.expectationBox = expectationBox
             self.captureTimeout = captureTimeout
+            self.reservedDeadlineUptime = reservedDeadlineUptime
         }
 
         func hash(into hasher: inout Hasher) {
@@ -304,6 +344,16 @@ final class DestinationPublicationQueue {
         return !inFlightTickets.isEmpty
     }
     private let defaultExpectationCaptureTimeout: TimeInterval = 5.0
+    /// Optional test cap on concurrent physical expectation probes (F-04).
+    var maxPhysicalExpectationProbesForTesting: Int?
+    private let defaultMaxPhysicalExpectationProbes = 8
+    private let expectationProbeCapLock = NSLock()
+    private var activePhysicalExpectationProbes = 0
+    private var cancelledTicketSequences = Set<UInt64>()
+    internal var activePhysicalExpectationProbeCountForTesting: Int {
+        expectationProbeCapLock.lock(); defer { expectationProbeCapLock.unlock() }
+        return activePhysicalExpectationProbes
+    }
     /// Optional test cap on concurrent physical destination-key resolutions (QS-03).
     var maxPhysicalKeyLookupsForTesting: Int?
     private let defaultMaxPhysicalKeyLookups = 8
@@ -414,38 +464,81 @@ final class DestinationPublicationQueue {
 
         let box = ExpectationBox()
         let timeout = max(0.05, expectationCaptureTimeoutForTesting ?? defaultExpectationCaptureTimeout)
+        let reservedDeadline = ProcessInfo.processInfo.systemUptime + timeout
         let provider = destinationExpectationProviderForTesting ?? { DestinationExpectation.capture(at: $0) }
-        expectationCaptureQueue.async {
-            let rawCaptured = provider(destinationURL)
-            let captured: DestinationExpectation
-            switch rawCaptured {
-            case .replaceExisting(let observed):
-                if let confirmedExistingRevision, confirmedExistingRevision == observed {
-                    captured = .replaceExisting(observed)
-                } else {
-                    captured = .unconfirmedExisting(observed)
-                }
-            default:
-                captured = rawCaptured
-            }
-            box.fulfill(captured)
+        let maxProbes = max(1, maxPhysicalExpectationProbesForTesting ?? defaultMaxPhysicalExpectationProbes)
+
+        // F-04: Cap physical expectation probes globally from reservation onward so repeated
+        // cancelled or timed-out saves on a stalled volume cannot accumulate unbounded blocked
+        // filesystem workers; discard cancelled work before invoking `provider`.
+        expectationProbeCapLock.lock()
+        let acquiredProbeSlot: Bool
+        if activePhysicalExpectationProbes < maxProbes {
+            activePhysicalExpectationProbes += 1
+            acquiredProbeSlot = true
+        } else {
+            acquiredProbeSlot = false
         }
-        return Ticket(sequence: seq, expectationBox: box, captureTimeout: timeout)
+        expectationProbeCapLock.unlock()
+
+        if !acquiredProbeSlot {
+            box.fulfill(.captureTimedOut)
+        } else {
+            expectationCaptureQueue.async { [weak self] in
+                guard let self else {
+                    box.fulfill(.captureTimedOut)
+                    return
+                }
+                defer {
+                    self.expectationProbeCapLock.lock()
+                    self.activePhysicalExpectationProbes = max(0, self.activePhysicalExpectationProbes - 1)
+                    self.cancelledTicketSequences.remove(seq)
+                    self.expectationProbeCapLock.unlock()
+                }
+                self.expectationProbeCapLock.lock()
+                let isAlreadyCancelled = self.cancelledTicketSequences.contains(seq)
+                self.expectationProbeCapLock.unlock()
+                if isAlreadyCancelled || ProcessInfo.processInfo.systemUptime >= reservedDeadline {
+                    box.fulfill(.captureTimedOut)
+                    return
+                }
+                let rawCaptured = provider(destinationURL)
+                let captured: DestinationExpectation
+                switch rawCaptured {
+                case .replaceExisting(let observed):
+                    if let confirmedExistingRevision, confirmedExistingRevision == observed {
+                        captured = .replaceExisting(observed)
+                    } else {
+                        captured = .unconfirmedExisting(observed)
+                    }
+                default:
+                    captured = rawCaptured
+                }
+                box.fulfill(captured)
+            }
+        }
+        return Ticket(
+            sequence: seq,
+            expectationBox: box,
+            captureTimeout: timeout,
+            reservedDeadlineUptime: reservedDeadline
+        )
     }
 
     /// Test hook for deterministic revision-bound replacement confirmation without modal UI (Q28-02, H28-04).
     /// Returning `true` approves replacing that exact observed revision; `false` cancels or declines.
     var replaceExistingConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
+    /// Asynchronous cancellable confirmation hook for testing open sheets across export watchdogs (F-03).
+    /// Receives `(url, observedRevision, reply)` and returns an optional cancellation/dismissal closure.
+    var replaceExistingConfirmationAsyncProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot, @escaping (Bool) -> Void) -> (() -> Void)?)?
 
     /// Resolves an `.unconfirmedExisting(observed)` ticket expectation using shared revision-bound
-    /// confirmation before publication (Q27-01, Q28-02, H28-04):
+    /// confirmation before publication (Q27-01, Q28-02, H28-04, F-03):
     /// - Non-`.unconfirmedExisting` expectations pass through untouched.
     /// - A file matching `selfPublishedRevision` upgrades cleanly to `.replaceExisting(observed)`.
-    /// - Otherwise, obtains revision-bound consent via `confirmationProvider` (or the queue test seam,
-    ///   or a GUI `NSAlert` sheet outside XCTest). Approval yields `.replaceExisting(observed)` so
-    ///   atomic publication still verifies the destination did not change after consent; cancellation
-    ///   yields `CocoaError(.userCancelled)` (distinct from failure) unless `rejectAsDestinationChangedOnDecline`
-    ///   is requested for callers that map declined test seams to conflict errors.
+    /// - Otherwise, obtains revision-bound consent via `confirmationProvider` (or the queue test seams,
+    ///   or a GUI `NSAlert` sheet outside XCTest) with cancellable, exactly-once completion so a
+    ///   watchdog timeout dismisses the sheet and releases the destination queue immediately.
     func resolveEffectiveExpectationAsync(
         targetURL: URL,
         expectation: DestinationExpectation,
@@ -453,34 +546,72 @@ final class DestinationPublicationQueue {
         hostWindow: NSWindow? = nil,
         confirmationProvider: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)? = nil,
         rejectAsDestinationChangedOnDecline: Bool = false,
+        cancellationToken: ConfirmationCancellationToken? = nil,
         completion: @escaping (Result<DestinationExpectation, Error>) -> Void
     ) {
+        let finishLock = NSLock()
+        var settled = false
+        let finishOnce: (Result<DestinationExpectation, Error>) -> Void = { outcome in
+            finishLock.lock()
+            guard !settled else { finishLock.unlock(); return }
+            settled = true
+            finishLock.unlock()
+            completion(outcome)
+        }
+        if cancellationToken?.isCancelled == true {
+            finishOnce(.failure(CocoaError(.userCancelled)))
+            return
+        }
         guard case .unconfirmedExisting(let observed) = expectation else {
-            completion(.success(expectation))
+            finishOnce(.success(expectation))
             return
         }
         if let selfPublishedRevision, selfPublishedRevision == observed {
-            completion(.success(.replaceExisting(observed)))
+            finishOnce(.success(.replaceExisting(observed)))
+            return
+        }
+        if confirmationProvider == nil, let asyncProvider = replaceExistingConfirmationAsyncProviderForTesting {
+            let cancelDismiss = asyncProvider(targetURL, observed) { approved in
+                if approved {
+                    finishOnce(.success(.replaceExisting(observed)))
+                } else {
+                    let err: Error = rejectAsDestinationChangedOnDecline
+                        ? DestinationPublicationError.destinationChanged
+                        : CocoaError(.userCancelled)
+                    finishOnce(.failure(err))
+                }
+            }
+            cancellationToken?.onCancel {
+                cancelDismiss?()
+                finishOnce(.failure(CocoaError(.userCancelled)))
+            }
             return
         }
         let provider = confirmationProvider ?? replaceExistingConfirmationProviderForTesting
         if let provider {
             if provider(targetURL, observed) {
-                completion(.success(.replaceExisting(observed)))
+                finishOnce(.success(.replaceExisting(observed)))
             } else {
                 let err: Error = rejectAsDestinationChangedOnDecline
                     ? DestinationPublicationError.destinationChanged
                     : CocoaError(.userCancelled)
-                completion(.failure(err))
+                finishOnce(.failure(err))
             }
             return
         }
         // Never present modal UI under XCTest; refuse unconfirmed overwrite safely (Q27-01).
         if NSClassFromString("XCTestCase") != nil {
-            completion(.failure(DestinationPublicationError.destinationChanged))
+            finishOnce(.failure(DestinationPublicationError.destinationChanged))
             return
         }
+        cancellationToken?.onCancel {
+            finishOnce(.failure(CocoaError(.userCancelled)))
+        }
         DispatchQueue.main.async {
+            if cancellationToken?.isCancelled == true {
+                finishOnce(.failure(CocoaError(.userCancelled)))
+                return
+            }
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = ErrorFeedback.text("Replace existing file?")
@@ -495,46 +626,74 @@ final class DestinationPublicationQueue {
                     ? .success(.replaceExisting(observed))
                     : .failure(CocoaError(.userCancelled))
                 DispatchQueue.global(qos: .userInitiated).async {
-                    completion(outcome)
+                    finishOnce(outcome)
                 }
             }
             if let hostWindow, hostWindow.isVisible {
+                cancellationToken?.onCancel { [weak hostWindow, weak alertWindow = alert.window] in
+                    DispatchQueue.main.async {
+                        if let hostWindow, let alertWindow {
+                            hostWindow.endSheet(alertWindow, returnCode: .cancel)
+                        }
+                        finishOnce(.failure(CocoaError(.userCancelled)))
+                    }
+                }
                 alert.beginSheetModal(for: hostWindow, completionHandler: finish)
             } else {
+                cancellationToken?.onCancel {
+                    DispatchQueue.main.async {
+                        NSApp.abortModal()
+                        finishOnce(.failure(CocoaError(.userCancelled)))
+                    }
+                }
                 finish(alert.runModal())
             }
         }
     }
 
     /// Synchronous off-main wrapper around `resolveEffectiveExpectationAsync` for background
-    /// destination publication workers already serialized off the main thread (Q28-02, H28-04).
+    /// destination publication workers already serialized off the main thread (Q28-02, H28-04, F-03).
     func resolveEffectiveExpectationOffMain(
         targetURL: URL,
         expectation: DestinationExpectation,
         selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot?,
         hostWindow: NSWindow? = nil,
         confirmationProvider: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)? = nil,
-        rejectAsDestinationChangedOnDecline: Bool = false
+        rejectAsDestinationChangedOnDecline: Bool = false,
+        cancellationToken: ConfirmationCancellationToken? = nil
     ) -> Result<DestinationExpectation, Error> {
         let sem = DispatchSemaphore(value: 0)
+        let boxLock = NSLock()
         var resolved: Result<DestinationExpectation, Error> = .failure(DestinationPublicationError.destinationChanged)
+        var signalled = false
         resolveEffectiveExpectationAsync(
             targetURL: targetURL,
             expectation: expectation,
             selfPublishedRevision: selfPublishedRevision,
             hostWindow: hostWindow,
             confirmationProvider: confirmationProvider,
-            rejectAsDestinationChangedOnDecline: rejectAsDestinationChangedOnDecline
+            rejectAsDestinationChangedOnDecline: rejectAsDestinationChangedOnDecline,
+            cancellationToken: cancellationToken
         ) { outcome in
+            boxLock.lock()
+            guard !signalled else { boxLock.unlock(); return }
+            signalled = true
             resolved = outcome
+            boxLock.unlock()
             sem.signal()
         }
         sem.wait()
+        boxLock.lock()
+        defer { boxLock.unlock() }
         return resolved
     }
 
     /// Retires an unused ticket that aborted before reaching destination publication.
     func cancelTicket(_ ticket: Ticket, outcome: PublicationOutcome = .cancelled) {
+        expectationProbeCapLock.lock()
+        cancelledTicketSequences.insert(ticket.sequence)
+        expectationProbeCapLock.unlock()
+        ticket.expectationBox.fulfill(.captureTimedOut)
         lock.lock()
         if inFlightTickets.remove(ticket.sequence) != nil {
             recordOutcomeLocked(outcome)
@@ -570,7 +729,16 @@ final class DestinationPublicationQueue {
         lock.unlock()
         let expectationBox = ticket.expectationBox
         let effectiveBudget = max(0.05, ticket.captureTimeout > 0 ? ticket.captureTimeout : (expectationCaptureTimeoutForTesting ?? defaultExpectationCaptureTimeout))
-        let deadlineUptime = ProcessInfo.processInfo.systemUptime + effectiveBudget
+        let enqueueNow = ProcessInfo.processInfo.systemUptime
+        // F-04: Carry the absolute deadline started at `reserveTicket(for:)` across any in-flight
+        // expectation wait AND key lookup, while giving an already-resolved fast probe a clean
+        // bounded key-lookup window after lengthy export preparation.
+        let expectationDeadlineUptime = ticket.reservedDeadlineUptime > 0
+            ? ticket.reservedDeadlineUptime
+            : (enqueueNow + effectiveBudget)
+        let deadlineUptime = (expectationBox.immediateValue != nil)
+            ? (enqueueNow + effectiveBudget)
+            : expectationDeadlineUptime
         let resolver = canonicalPathResolverForTesting
         let caseOverride = volumeCaseSensitiveOverrideForTesting
 

@@ -3457,7 +3457,9 @@ enum MarkdownImageDataCollector {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return false }
             let lower = trimmed.lowercased()
-            if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("data:") {
+            // F-10: Exclude protocol-relative remote URLs (`//cdn.example.org/...`) alongside
+            // explicit http/https/data schemes, matching filesystem collection exactly.
+            if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("data:") || lower.hasPrefix("//") {
                 return false
             }
             return true

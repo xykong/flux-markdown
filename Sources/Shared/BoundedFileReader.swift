@@ -80,8 +80,6 @@ enum PrivateFileWriter {
         return BoundedFileReader.FileRevisionSnapshot(st)
     }
 
-    private static let maxPreSwapContentVerifyBytes: UInt64 = 32 * 1024 * 1024
-
     private static func sha256(of data: Data) -> Data {
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
         data.withUnsafeBytes { raw in
@@ -172,7 +170,10 @@ enum PrivateFileWriter {
             throw DestinationPublicationError.destinationChanged
         }
         var capturedDigest: Data? = nil
-        if modeType == S_IFREG, liveRev.size <= maxPreSwapContentVerifyBytes {
+        if modeType == S_IFREG {
+            // F-01: Stream SHA-256 with bounded 64 KiB memory for EVERY approved regular target
+            // (including > 32 MiB PDFs) so a concurrent same-size / mtime-preserved in-place edit
+            // between pre-check and RENAME_SWAP is never silently unlinked without verification.
             let fd = destinationURL.withUnsafeFileSystemRepresentation { p -> Int32 in
                 guard let p else { return -1 }
                 return Darwin.open(p, O_RDONLY | O_NOFOLLOW)
@@ -214,7 +215,8 @@ enum PrivateFileWriter {
         guard revisionMatchesApprovedAfterSwap(displacedRev, approved: approved.revision) else {
             return false
         }
-        if let expectedDigest = approved.digest {
+        if approved.modeType == S_IFREG {
+            guard let expectedDigest = approved.digest else { return false }
             let fd = displacedURL.withUnsafeFileSystemRepresentation { p -> Int32 in
                 guard let p else { return -1 }
                 return Darwin.open(p, O_RDONLY | O_NOFOLLOW)

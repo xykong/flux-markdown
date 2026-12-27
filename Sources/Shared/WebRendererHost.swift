@@ -622,6 +622,10 @@ final class PDFPrintOperationRunner: NSObject {
         self.completion = completion
     }
 
+    /// F-03: Cancels any open revision-bound Replace sheet and unblocks the destination queue
+    /// immediately when the export watchdog or caller cancels this runner.
+    private let replaceConfirmationCancellation = DestinationPublicationQueue.ConfirmationCancellationToken()
+
     private func claimDestinationTicket() -> DestinationPublicationQueue.Ticket? {
         identityLock.lock()
         defer { identityLock.unlock() }
@@ -676,9 +680,11 @@ final class PDFPrintOperationRunner: NSObject {
         ticketOutcome: DestinationPublicationQueue.PublicationOutcome = .cancelled,
         completion: (() -> Void)? = nil
     ) {
-        // Claim cancellation and release the unused destination ticket synchronously with the
-        // exact caller outcome (`.failed` on timeout vs `.cancelled` on ordinary cancel), then
+        // Claim cancellation, abort any open Replace confirmation sheet so the destination queue
+        // unblocks immediately (F-03), and release the unused destination ticket synchronously with
+        // the exact caller outcome (`.failed` on timeout vs `.cancelled` on ordinary cancel), then
         // dispatch staging file deletion off main and signal `completion` AFTER removal finishes (H14, H9-18, Q13-12, H13-09, H16-10, H18-15).
+        replaceConfirmationCancellation.cancel()
         releaseDestinationTicketIfUnused(outcome: ticketOutcome)
         guard arbiter.tryCancelBeforeCommit() || arbiter.isCancelled else {
             completion?()
@@ -856,7 +862,8 @@ final class PDFPrintOperationRunner: NSObject {
                         expectation: candidateExpectation,
                         selfPublishedRevision: selfPublishedRevision,
                         hostWindow: self.hostWindow,
-                        confirmationProvider: self.replaceConfirmationProvider
+                        confirmationProvider: self.replaceConfirmationProvider,
+                        cancellationToken: self.replaceConfirmationCancellation
                     )
                     switch resolved {
                     case .success(let confirmed):

@@ -829,9 +829,25 @@ public class AppearancePreference: ObservableObject {
         _ = applyObservedSnapshot(cached.snapshot)
         sharedStore.refreshAsyncWithRevision(timeout: timeout) { [weak self] changed, refreshedSnap, refreshedRev, timedOut in
             guard let self, !timedOut else { return }
-            let appliedChange = self.applyObservedSnapshot(refreshedSnap)
-            if changed || appliedChange {
-                onRefreshed?(refreshedSnap, refreshedRev)
+            // F-06: Recheck the live store revision on the main thread before applying any
+            // observation side effect (language bundle switch, diagnostic history) so a queued
+            // callback from an earlier read never reverses a newer local user selection.
+            let latest = self.sharedStore.cachedSnapshotWithRevision()
+            let effectiveSnap: [String: Any]
+            let effectiveRev: UInt64
+            let supersededByNewer: Bool
+            if refreshedRev < latest.revision {
+                effectiveSnap = latest.snapshot
+                effectiveRev = latest.revision
+                supersededByNewer = true
+            } else {
+                effectiveSnap = refreshedSnap
+                effectiveRev = refreshedRev
+                supersededByNewer = false
+            }
+            let appliedChange = self.applyObservedSnapshot(effectiveSnap)
+            if (changed && !supersededByNewer) || appliedChange {
+                onRefreshed?(effectiveSnap, effectiveRev)
             }
         }
         return cached

@@ -87,6 +87,10 @@ public class SharedPreferenceStore {
     /// commit so a slow async refresh that read older bytes before a save can NEVER roll back the
     /// completed save in memory (Q29-17).
     private var mutationEpoch: UInt64 = 0
+    /// F-05: Monotonic epoch advanced on every authoritative disk load (synchronous or async,
+    /// including trust-state transitions with equal values) so a delayed background refresh can
+    /// never overwrite a newer synchronous `snapshot()` read.
+    private var authoritativeDiskLoadEpoch: UInt64 = 0
     private var dirtyValues: [String: Any] = [:]
     private var dirtyRemovals: Set<String> = []
     private var dirtyKeyRevisions: [String: UInt64] = [:]
@@ -815,6 +819,7 @@ public class SharedPreferenceStore {
         }
         let changed = !Self.plistDictionariesEqual(cache, loaded)
         cache = loaded
+        authoritativeDiskLoadEpoch &+= 1
         if changed {
             cacheRevision &+= 1
         }
@@ -869,8 +874,8 @@ public class SharedPreferenceStore {
         let reader = diskDataReaderForTesting
         let hook = afterDiskReadBeforeFingerprintCapture
         let afterFinalHook = afterFinalFingerprintBeforeCommitForTesting
-        let (currentState, backoffUntil, lastTransientFP, startMutationEpoch): (SnapshotState, TimeInterval, FileFingerprint?, UInt64) = queue.sync {
-            (snapshotState, transientRetryBackoffUntil, lastTransientFailureFingerprint, mutationEpoch)
+        let (currentState, backoffUntil, lastTransientFP, startMutationEpoch, startDiskLoadEpoch): (SnapshotState, TimeInterval, FileFingerprint?, UInt64, UInt64) = queue.sync {
+            (snapshotState, transientRetryBackoffUntil, lastTransientFailureFingerprint, mutationEpoch, authoritativeDiskLoadEpoch)
         }
 
         refreshIOQueue.async { [weak self] in
@@ -916,10 +921,11 @@ public class SharedPreferenceStore {
             afterFinalHook?()
 
             let (changed, updatedSnap, updatedRev, waiters, runAgain): (Bool, [String: Any], UInt64, [AsyncRefreshWaiter], Bool) = self.queue.sync {
-                // Q29-17: If a local write, synchronize, or migration committed while this refresh
-                // was in flight, DISCARD the stale disk snapshot instead of rolling back memory,
-                // and schedule a fresh refresh pass for waiters so no callback observes stale data.
-                if self.mutationEpoch != startMutationEpoch {
+                // Q29-17 & F-05: If a local write, synchronize, migration, OR newer synchronous
+                // disk observation committed while this background refresh was in flight, DISCARD
+                // the stale disk snapshot instead of rolling back memory, and schedule a fresh
+                // pass so no waiter observes regressed preferences.
+                if self.mutationEpoch != startMutationEpoch || self.authoritativeDiskLoadEpoch != startDiskLoadEpoch {
                     let deferredWaiters = self.activeRefreshWaiters
                     self.activeRefreshWaiters = deferredWaiters + self.nextRefreshWaiters
                     self.nextRefreshWaiters.removeAll()

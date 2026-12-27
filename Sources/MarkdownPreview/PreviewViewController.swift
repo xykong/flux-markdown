@@ -1499,8 +1499,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.suppressedAutoReloadFailureSignature = capturedSig
                 self.lastReloadFailureOriginatedFromTail = false
                 self.hasUnresolvedReloadContentFailure = false
-                self.failedContentRevision = nil
-                self.failedContentOriginatedFromTail = false
+                // F-11: Preserve `failedContentRevision` & `failedContentOriginatedFromTail` on
+                // notice dismissal so unchanged invalid bytes stay metadata-only until a new
+                // disk revision arrives or the user triggers an explicit manual Reload.
                 self.reloadContentRecoveryRetryRemaining = 0
             }
         } else if kind == .previewLimit || kind == .previewLimitBeyondApp {
@@ -4569,10 +4570,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // size or failed read.
         switch previewFileSizeState {
         case .unstable(let lastObserved):
-            // Q34-02: When content reads are suppressed for a known failing revision (e.g. >32 MiB
-            // unreadable encoding), settle Find with ONE bounded metadata-only size probe instead
-            // of waiting indefinitely on no-snapshot unchanged metadata polls.
-            if hasUnresolvedReloadContentFailure && failedContentRevision != nil {
+            // Q34-02 & F-11: When content reads are suppressed for a known failing revision
+            // (even after the reload notice was dismissed), settle Find with ONE bounded
+            // metadata-only size probe instead of waiting indefinitely on no-snapshot polls.
+            if failedContentRevision != nil {
                 pendingSearchRequest = false
                 pendingSearchRequestBoundToDocument = false
                 let deadline = ensureSearchRequestDeadline()
@@ -7813,7 +7814,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // Similarly, if the user explicitly dismissed the `selection-deferred` notice for a specific
         // revision, skip routine unchanged polls for that exact dismissed revision until a newer
         // edit arrives on disk or the user clicks Reload (Q26-15, Q27-02).
-        let skipUnchangedFailedRev: PreviewFileRevision? = (!force && onlyIfChanged && hasUnresolvedReloadContentFailure && reloadContentRecoveryRetryRemaining == 0 && failedContentOriginatedFromTail == following)
+        let skipUnchangedFailedRev: PreviewFileRevision? = (!force && onlyIfChanged && failedContentRevision != nil && reloadContentRecoveryRetryRemaining == 0 && failedContentOriginatedFromTail == following)
             ? failedContentRevision
             : ((!force && onlyIfChanged) ? dismissedDeferredRevision : nil)
         let previousTailSnapshot = following ? lastTailSnapshot : nil
