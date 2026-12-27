@@ -4,9 +4,32 @@ import WebKit
 @main
 struct SeparateCallProbeMain {
     static func main() {
+        guard CommandLine.arguments.count >= 5 else {
+            fputs("Probe failed during stage=parse-arguments: expected <url> <bundle-root> <script-path> <source-path> [timeout]\n", stderr)
+            exit(2)
+        }
+        guard let startURL = URL(string: CommandLine.arguments[1]) else {
+            fputs("Probe failed during stage=parse-arguments: invalid start URL\n", stderr)
+            exit(2)
+        }
+        let bundleRoot = URL(fileURLWithPath: CommandLine.arguments[2])
+        let scriptText: String
+        do {
+            scriptText = try String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)
+        } catch {
+            fputs("Probe failed during stage=read-workload-script: \(error)\n", stderr)
+            exit(2)
+        }
+        let sourceText: String
+        do {
+            sourceText = try String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
+        } catch {
+            fputs("Probe failed during stage=read-source-fixture: \(error)\n", stderr)
+            exit(2)
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
-        let probe = Probe()
+        let probe = Probe(startURL: startURL, bundleRoot: bundleRoot, script: scriptText, source: sourceText)
         probe.start()
         withExtendedLifetime(probe) {
             app.run()
@@ -20,14 +43,23 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var invocation = 0
     var didStart = false
     var invocationResults: [[String: Any]] = []
-    let script = try! String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)
-    let source = try! String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
+    let startURL: URL
+    let bundleRoot: URL
+    let script: String
+    let source: String
+    init(startURL: URL, bundleRoot: URL, script: String, source: String) {
+        self.startURL = startURL
+        self.bundleRoot = bundleRoot
+        self.script = script
+        self.source = source
+        super.init()
+    }
     func start() {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.userContentController.add(self, name: "trace")
         config.userContentController.addUserScript(WKUserScript(source: "window.addEventListener('error',e=>window.webkit.messageHandlers.trace.postMessage(String(e.message)));window.addEventListener('securitypolicyviolation',e=>window.webkit.messageHandlers.trace.postMessage('CSP '+e.blockedURI+' '+e.violatedDirective));window.addEventListener('unhandledrejection',e=>window.webkit.messageHandlers.trace.postMessage(String(e.reason)));console.warn=console.error=(...x)=>window.webkit.messageHandlers.trace.postMessage(x.map(String).join(' '));", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        config.setURLSchemeHandler(RendererBundleSchemeHandler(rootDirectory: URL(fileURLWithPath: CommandLine.arguments[2])), forURLScheme: "flux-renderer")
+        config.setURLSchemeHandler(RendererBundleSchemeHandler(rootDirectory: bundleRoot), forURLScheme: "flux-renderer")
         view = WKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 900), configuration: config)
         view.navigationDelegate = self
         if ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_WINDOW"] == "1" {
@@ -50,7 +82,7 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             }
             hostWindow = window
         }
-        view.load(URLRequest(url: URL(string: CommandLine.arguments[1])!))
+        view.load(URLRequest(url: startURL))
         let timeout = CommandLine.arguments.count > 5 ? Double(CommandLine.arguments[5]) ?? 45 : 45
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { fputs("Probe timeout\n", stderr); exit(2) }
     }

@@ -258,7 +258,17 @@ my $pid = fork();
 die "fork failed: $!\n" unless defined $pid;
 if ($pid == 0) {
     close($gate_w);
-    POSIX::close(7);
+    # R41 F-04: Preserve FD 7 strictly for verified native global-lock handoff when explicitly
+    # requested by reconcile_dev_editor_baseline_roles; close FD 7 for all other children!
+    my $inherit_fd = defined($ENV{FLUX_QL_GLOBAL_LOCK_INHERITED_FD}) ? $ENV{FLUX_QL_GLOBAL_LOCK_INHERITED_FD} : "";
+    if ($inherit_fd ne "7") {
+        POSIX::close(7);
+    } else {
+        my $fd_flags = POSIX::fcntl(7, POSIX::F_GETFD, 0);
+        if (defined($fd_flags) && ($fd_flags & POSIX::FD_CLOEXEC)) {
+            POSIX::fcntl(7, POSIX::F_SETFD, $fd_flags & ~POSIX::FD_CLOEXEC);
+        }
+    }
     POSIX::close(8);
     POSIX::close(9);
     POSIX::setpgid(0, 0);
@@ -2650,7 +2660,13 @@ reconcile_dev_editor_baseline_roles() {
         [ -n "$helper_bin" ] && [ -x "$helper_bin" ] || return 1
         local rec_out="$work_dir/editor-reconcile.out"
         local rec_rc=0
-        run_bounded_cmd "$rec_out" "$helper_bin" --reconcile-editor-state "$baseline_file" || rec_rc=$?
+        # R41 F-04: Pass our held global Quick Look repair lock (FD 7) via verified lock handoff
+        # so the native helper does not deadlock against install.sh while keeping external repairs serialized.
+        if [ "$QL_NATIVE_REPAIR_LOCK_ACQUIRED" = true ]; then
+            FLUX_QL_GLOBAL_LOCK_INHERITED_FD=7 run_bounded_cmd "$rec_out" "$helper_bin" --reconcile-editor-state "$baseline_file" || rec_rc=$?
+        else
+            run_bounded_cmd "$rec_out" "$helper_bin" --reconcile-editor-state "$baseline_file" || rec_rc=$?
+        fi
         rm -f "$rec_out" || true
         return "$rec_rc"
     fi
@@ -3625,7 +3641,45 @@ PY_TXN_REC
         return 1
     fi
 
-    if [ "$TXN_EDITOR_RESTORE_PENDING" = "true" ]; then
+    # R41 F-06: Complete ALL pending LaunchServices/Quick Look re-registration FIRST before
+    # reconciling default Markdown editors or retiring the staged helper bundle so a late
+    # `lsregister -f` takeover can never survive after editor reconciliation has already cleared!
+    if [ "$TXN_REREG_PENDING" = "true" ]; then
+        if [ -d "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" ]; then
+            local rec_tmp
+            rec_tmp=$(mktemp -d "${TMPDIR:-/tmp}/flux-txn-rec.XXXXXX")
+            local ls_rc=0 pk_rc=0
+            run_bounded_cmd "$rec_tmp/rereg-ls.out" "$LSREGISTER_BIN" -f "$TARGET_APP" || ls_rc=$?
+            if [ "$ls_rc" -eq 0 ]; then
+                run_bounded_cmd "$rec_tmp/rereg-pk.out" "$PLUGINKIT_BIN" -a "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" || pk_rc=$?
+            fi
+            rm -rf "$rec_tmp" || true
+            if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
+                TXN_REREG_PENDING=false
+                # B22-05: Checkpoint cleared reregister_pending immediately BEFORE editor/preference rollback!
+                if ! write_rollback_txn_verified "false" "false" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
+                    "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
+                    "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
+                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
+                    "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
+                    all_post_ok=false
+                    echo "❌ Failed to checkpoint completed re-registration in $TXN_FILE; retaining recovery state." >&2
+                fi
+            else
+                all_post_ok=false
+                echo "❌ Interrupted rollback re-registration failed (ls=$ls_rc, pk=$pk_rc); retaining $TXN_FILE." >&2
+            fi
+        else
+            TXN_REREG_PENDING=false
+            write_rollback_txn_verified "false" "false" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
+                "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
+                "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
+                "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
+                "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || all_post_ok=false
+        fi
+    fi
+
+    if [ "$TXN_REREG_PENDING" != "true" ] && [ "$TXN_EDITOR_RESTORE_PENDING" = "true" ]; then
         if verify_editor_baseline_snapshot "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_OWNER_UID"; then
             local rec_ed_helper=""
             rec_ed_helper=$(resolve_verified_editor_reconcile_helper "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" "$TXN_STAGE_DIR" "$TXN_BACKUP_ID" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || true)
@@ -3658,7 +3712,7 @@ PY_TXN_REC
         fi
     fi
 
-    if [ "$TXN_EDITOR_RESTORE_PENDING" != "true" ] && [ -n "$TXN_ROLLBACK_SLOT" ] && { [ -e "$TXN_ROLLBACK_SLOT" ] || [ -L "$TXN_ROLLBACK_SLOT" ]; }; then
+    if [ "$TXN_REREG_PENDING" != "true" ] && [ "$TXN_EDITOR_RESTORE_PENDING" != "true" ] && [ -n "$TXN_ROLLBACK_SLOT" ] && { [ -e "$TXN_ROLLBACK_SLOT" ] || [ -L "$TXN_ROLLBACK_SLOT" ]; }; then
         local rb_slot_pdir
         rb_slot_pdir=$(/usr/bin/dirname "$TXN_ROLLBACK_SLOT")
         local rb_slot_pid=""
@@ -3666,41 +3720,6 @@ PY_TXN_REC
         if ! remove_verified_bundle_quarantined "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" "$rb_slot_pdir" "$rb_slot_pid"; then
             all_post_ok=false
             echo "❌ Refusing to remove rollback slot $TXN_ROLLBACK_SLOT: quarantined identity verification failed (expected staged_id=${TXN_STAGED_ID:-empty}); preserving $TXN_ROLLBACK_SLOT and $TXN_FILE untouched." >&2
-        fi
-    fi
-
-    if [ "$TXN_REREG_PENDING" = "true" ]; then
-        if [ -d "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" ]; then
-            local rec_tmp
-            rec_tmp=$(mktemp -d "${TMPDIR:-/tmp}/flux-txn-rec.XXXXXX")
-            local ls_rc=0 pk_rc=0
-            run_bounded_cmd "$rec_tmp/rereg-ls.out" "$LSREGISTER_BIN" -f "$TARGET_APP" || ls_rc=$?
-            if [ "$ls_rc" -eq 0 ]; then
-                run_bounded_cmd "$rec_tmp/rereg-pk.out" "$PLUGINKIT_BIN" -a "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" || pk_rc=$?
-            fi
-            rm -rf "$rec_tmp" || true
-            if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
-                TXN_REREG_PENDING=false
-                # B22-05: Checkpoint cleared reregister_pending immediately BEFORE preference rollback!
-                if ! write_rollback_txn_verified "false" "false" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
-                    "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
-                    "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
-                    "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
-                    all_post_ok=false
-                    echo "❌ Failed to checkpoint completed re-registration in $TXN_FILE; retaining recovery state." >&2
-                fi
-            else
-                all_post_ok=false
-                echo "❌ Interrupted rollback re-registration failed (ls=$ls_rc, pk=$pk_rc); retaining $TXN_FILE." >&2
-            fi
-        else
-            TXN_REREG_PENDING=false
-            write_rollback_txn_verified "false" "false" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
-                "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
-                "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
-                "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || all_post_ok=false
         fi
     fi
 
@@ -4733,9 +4752,14 @@ PY_RESTORE_EXCL
                 keep_stage=true
                 echo "⚠️  Skipping Quick Look preference and election rollback due to unresolved child process ownership; preserving staging directory $STAGE_DIR" >&2
             else
-                # F-07 & R40 F-01: Restore any FluxMarkdown default-editor takeover captured before lsregister
-                # BEFORE deleting pending_cleanup_slot so the verified staged helper remains available even on fresh installs!
-                if [ "${rb_editor_pending:-false}" = true ]; then
+                # F-07, R40 F-01 & R41 F-06: Only reconcile and clear editor recovery AFTER
+                # rollback re-registration (`rb_rereg_pending`) has finished! If re-registration
+                # is still pending, retain `rb_editor_pending=true` and `pending_cleanup_slot` so
+                # the retry reconciles editors AFTER the final `lsregister -f` completes.
+                if [ "${rb_rereg_pending:-false}" = true ] && [ "${rb_editor_pending:-false}" = true ]; then
+                    keep_stage=true
+                    rb_txn_active=true
+                elif [ "${rb_editor_pending:-false}" = true ]; then
                     if verify_editor_baseline_snapshot "$DEV_EDITOR_BASELINE_FILE" "$DEV_EDITOR_BASELINE_ID" "$DEV_EDITOR_BASELINE_SHA256" "$STAGE_DIR" "$STAGE_DIR_ID" "$rb_uid"; then
                         local rb_ed_helper=""
                         rb_ed_helper=$(resolve_verified_editor_reconcile_helper "${pending_cleanup_slot:-$rollback_slot}" "$STAGED_OBJECT_ID" "$STAGE_DIR" "$INITIAL_TARGET_ID" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}" || true)
@@ -4770,8 +4794,8 @@ PY_RESTORE_EXCL
                         echo "⚠️  Default Markdown editor baseline snapshot failed identity verification during rollback; retaining $TXN_FILE untouched." >&2
                     fi
                 fi
-                # B23-02 & R40 F-01: Remove pending_cleanup_slot ONLY after editor restoration is no longer pending!
-                if [ "${rb_editor_pending:-false}" != true ] && [ -n "$pending_cleanup_slot" ] && { [ -e "$pending_cleanup_slot" ] || [ -L "$pending_cleanup_slot" ]; }; then
+                # B23-02, R40 F-01 & R41 F-06: Remove pending_cleanup_slot ONLY after BOTH re-registration and editor restoration are no longer pending!
+                if [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_editor_pending:-false}" != true ] && [ -n "$pending_cleanup_slot" ] && { [ -e "$pending_cleanup_slot" ] || [ -L "$pending_cleanup_slot" ]; }; then
                     local rm_slot_rc=0
                     remove_verified_bundle_quarantined "$pending_cleanup_slot" "$STAGED_OBJECT_ID" "$STAGE_DIR" "$STAGE_DIR_ID" || rm_slot_rc=$?
                     if [ "$rm_slot_rc" -ne 0 ]; then
@@ -5168,10 +5192,20 @@ def checkpoint_if_same_tx() -> None:
     try:
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, encoded)
+            # R41 F-08: Loop full byte count with zero-progress guard, then verify complete
+            # temp file contents before atomically replacing the live ledger!
+            view = memoryview(encoded)
+            total_written = 0
+            while total_written < len(encoded):
+                written = os.write(fd, view[total_written:])
+                if written <= 0:
+                    raise OSError("short or zero-progress write while checkpointing native ledger")
+                total_written += written
             os.fsync(fd)
         finally:
             os.close(fd)
+        if tmp_path.read_bytes() != encoded:
+            raise OSError("checkpoint temporary file verification mismatch")
         os.replace(tmp_path, ledger_path)
     except OSError as exc:
         try:
@@ -5197,20 +5231,36 @@ if state == "committed":
 if state != "active":
     sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported transactionState {state!r}; open FluxMarkdown to reconcile before installing.")
 
-# B07: Validate complete native schema-2 fields (matching QuickLookRegistration.swift) BEFORE mutating anything!
+# B07 & R41 F-14: Validate complete active schema-2 fields upfront (matching QuickLookRegistration.swift's
+# validateCompleteActiveV2Ledger), including preEditors/preEditorRoles even when editorsRestored=true
+# and election dependencies whenever wrotePluginElection=true or pluginElectionRollbackState=='pending'!
 editors_restored = obj.get("editorsRestored")
 if type(editors_restored) is not bool:
     sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has missing/invalid editorsRestored; open FluxMarkdown to reconcile before installing.")
 
+has_pre_roles = "preEditorRoles" in obj and obj.get("preEditorRoles") is not None
+has_pre_editors = "preEditors" in obj and obj.get("preEditors") is not None
+pre_editors = obj.get("preEditors") if has_pre_editors else None
+pre_roles = obj.get("preEditorRoles") if has_pre_roles else None
+if has_pre_editors:
+    if not isinstance(pre_editors, dict):
+        sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditors.")
+    for k, v in pre_editors.items():
+        if not isinstance(k, str) or not k or not isinstance(v, str):
+            sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditors value.")
+if has_pre_roles:
+    if not isinstance(pre_roles, dict):
+        sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditorRoles.")
+    for k, role_map in pre_roles.items():
+        if not isinstance(k, str) or not k or not isinstance(role_map, dict):
+            sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditorRoles entry.")
+        for rk, v in role_map.items():
+            if not isinstance(rk, str) or not rk or not isinstance(v, str):
+                sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditorRoles value.")
+
 # Check whether un-restored default-editor changes remain pending in the interrupted GUI ledger.
-# Swift writes `editorsRestored = false` BEFORE `lsregister -f` and sets it to `true` only after
-# restoring default Markdown editors.
 if not editors_restored:
-    has_pre_roles = "preEditorRoles" in obj
-    has_pre_editors = "preEditors" in obj
-    pre_editors = obj.get("preEditors")
-    pre_roles = obj.get("preEditorRoles")
-    if (not has_pre_roles and not has_pre_editors) or (has_pre_editors and not isinstance(pre_editors, dict)) or (has_pre_roles and not isinstance(pre_roles, dict)):
+    if not has_pre_roles and not has_pre_editors:
         sys.exit(
             f"❌ Native Quick Look repair ledger {ledger_path} has incomplete or malformed pre-editor baselines while editorsRestored=false; "
             "launch FluxMarkdown once to finish reconciliation before running scripts/install.sh."
@@ -5218,17 +5268,11 @@ if not editors_restored:
     has_non_self_editor = False
     if isinstance(pre_editors, dict):
         for v in pre_editors.values():
-            if not isinstance(v, str):
-                sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditors value.")
             if v and v.lower() != app_id.lower():
                 has_non_self_editor = True
     if isinstance(pre_roles, dict):
         for role_map in pre_roles.values():
-            if not isinstance(role_map, dict):
-                sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditorRoles entry.")
             for v in role_map.values():
-                if not isinstance(v, str):
-                    sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditorRoles value.")
                 if v and v.lower() != app_id.lower():
                     has_non_self_editor = True
     if has_non_self_editor:
@@ -5251,7 +5295,7 @@ for bool_field in (
 
 rollback_state = obj.get("pluginElectionRollbackState")
 if schema_ver >= 2:
-    if rollback_state not in ("unknown", "not-needed", "pending", "retired", "rolled-back", "already-settled", "preserved-external"):
+    if rollback_state not in ("unknown", "not-needed", "pending", "committed", "retired", "retired-ledger-failed", "rolled-back", "already-settled", "preserved-external"):
         sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported pluginElectionRollbackState {rollback_state!r}.")
     if "priorPluginElection" in obj and obj.get("priorPluginElection") is not None:
         if obj.get("priorPluginElection") not in ("unknown", "enabled", "disabled", "default", "absent", "unmatched", "ambiguous"):
@@ -5260,7 +5304,7 @@ if schema_ver >= 2:
     if rollback_state == "unknown":
         if not (obj.get("wrotePluginElection") is False and obj.get("priorPluginElection") == "unknown"):
             sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported pluginElectionRollbackState {rollback_state!r}.")
-    # F-04: Match native validateCompleteActiveV2Ledger dependent baseline checks on v2!
+    # F-04 & R41 F-14: Match native validateCompleteActiveV2Ledger dependent checks on v2!
     if obj.get("hasPreUserHasOrdered") is True:
         if type(obj.get("preUserHasOrdered")) is not bool:
             sys.exit(f"❌ Native ledger {ledger_path} has invalid preUserHasOrdered; refusing partial reconciliation.")
@@ -5272,6 +5316,12 @@ if schema_ver >= 2:
             sys.exit(f"❌ Native ledger {ledger_path} has invalid preDisplayOrder; refusing partial reconciliation.")
     elif obj.get("preDisplayOrder") is not None:
         sys.exit(f"❌ Native ledger {ledger_path} has contradictory preDisplayOrder; refusing partial reconciliation.")
+    if obj.get("wrotePluginElection") is True or rollback_state == "pending":
+        if obj.get("priorPluginElection") not in ("disabled", "default", "absent"):
+            sys.exit(f"❌ Native schema-2 ledger {ledger_path} has invalid priorPluginElection {obj.get('priorPluginElection')!r}; refusing reconciliation.")
+        v2_ext_path = obj.get("expectedExtensionPath")
+        if not isinstance(v2_ext_path, str) or not v2_ext_path.startswith("/"):
+            sys.exit(f"❌ Native schema-2 ledger {ledger_path} lacks valid absolute expectedExtensionPath; refusing reconciliation.")
 
 # B-04 & F-04: Validate ALL dependent active-ledger fields, baselines, election rollback path,
 # and written values UPFRONT before ANY preference/pluginkit write!
@@ -5352,7 +5402,14 @@ def export_ql_prefs(label: str) -> dict:
 # 1. Reconcile userHasOrdered if owned by the interrupted GUI repair.
 if need_user_ordered:
     live = export_ql_prefs("reconcile-userHasOrdered")
-    live_flag = live.get("userHasOrdered")
+    # R41 F-09: Distinguish absent, valid boolean, and wrong-typed/unreadable live values so
+    # malformed live preferences never silently retire outstanding recovery work!
+    if "userHasOrdered" in live:
+        live_flag = live["userHasOrdered"]
+        if type(live_flag) is not bool:
+            sys.exit(f"❌ Live Quick Look userHasOrdered has unexpected non-boolean type {type(live_flag).__name__}; retaining native ledger {ledger_path}.")
+    else:
+        live_flag = None
     if live_flag is True:
         if has_pre_flag:
             w_rc, _, w_err = run_bounded([defaults_bin, "write", domain, "userHasOrdered", "-bool", "true" if pre_flag else "false"])
@@ -5385,7 +5442,14 @@ if need_display_order:
         base_list = pre_order if has_pre_order else []
         intended_order = [ext_id] + [item for item in base_list if item != ext_id]
     live = export_ql_prefs("reconcile-displayOrder")
-    live_order = live.get("displayOrder")
+    # R41 F-09: Reject wrong-typed live displayOrder (non-list or non-string elements) as unreadable
+    # and retain the ledger instead of treating it as an intentional third-party edit!
+    if "displayOrder" in live:
+        live_order = live["displayOrder"]
+        if not isinstance(live_order, list) or not all(isinstance(x, str) for x in live_order):
+            sys.exit(f"❌ Live Quick Look displayOrder has unexpected non-string-array type {type(live_order).__name__}; retaining native ledger {ledger_path}.")
+    else:
+        live_order = None
     if live_order == intended_order:
         if has_pre_order:
             if pre_order:
@@ -6222,8 +6286,11 @@ if [ ! -f "$REG_ACK_FILE" ] || ! /usr/bin/grep -Fqx "flux_register_only_ack=$REG
 fi
 rm -f "$REG_ACK_FILE" || true
 
-# F-07, R40 F-01 & R40 F-02: Before committing, restore ONLY FluxMarkdown takeovers and verify
-# role-aware editor preservation whenever --set-default-editor was omitted!
+# F-07, R40 F-01, R40 F-02 & R41 F-05: Before committing, restore ONLY FluxMarkdown takeovers
+# and verify role-aware editor preservation whenever --set-default-editor was omitted.
+# For a verified pending third-party baseline (`DEV_EDITOR_RESTORE_PENDING=true`), NEVER commit
+# the install or delete the journal/helper when restoration fails — abort nonzero so rollback
+# or retry recovers the prior roles!
 if [ "$SET_DEFAULT_EDITOR" != true ]; then
     if [ "$DEV_EDITOR_BASELINE_MODE" = "native-roles" ] && [ -n "$DEV_EDITOR_BASELINE_FILE" ] && [ -f "$DEV_EDITOR_BASELINE_FILE" ] \
         && verify_editor_baseline_snapshot "$DEV_EDITOR_BASELINE_FILE" "$DEV_EDITOR_BASELINE_ID" "$DEV_EDITOR_BASELINE_SHA256" "$STAGE_DIR" "$STAGE_DIR_ID" "$(id -u)"; then
@@ -6242,9 +6309,17 @@ if [ "$SET_DEFAULT_EDITOR" != true ]; then
             exit 125
         else
             DEV_EDITOR_PRESERVATION_STATE="unconfirmed"
+            if [ "$DEV_EDITOR_RESTORE_PENDING" = true ]; then
+                echo "❌ Failed to restore prior default Markdown editor associations (rc=$DEV_ED_REC_RC); aborting commit and preserving retryable recovery state." >&2
+                exit 1
+            fi
         fi
     else
         DEV_EDITOR_PRESERVATION_STATE="unconfirmed"
+        if [ "$DEV_EDITOR_RESTORE_PENDING" = true ]; then
+            echo "❌ Verified default Markdown editor baseline snapshot is missing or altered before commit; aborting commit and preserving recovery state." >&2
+            exit 1
+        fi
     fi
 fi
 

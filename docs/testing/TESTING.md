@@ -85,14 +85,14 @@ graph TD;
 
 #### Quick Test
 
-1. **Open the fixture**:
+1. **Reveal the fixture in Finder**:
    ```bash
-   open -a Finder Tests/fixtures/zoom-test.md
+   open -R Tests/fixtures/zoom-test.md
    ```
 
 2. **Preview with QuickLook**:
-   - Select `test-zoom.md` in Finder
-   - Press `Space` to open QuickLook preview
+   - In Finder, confirm `zoom-test.md` is selected
+   - Press `Space` explicitly to open the QuickLook preview window
 
 3. **Test zoom methods**:
    
@@ -112,23 +112,18 @@ graph TD;
 
 #### Debug with Logs
 
-To debug, you can stream logs directly:
+In a separate terminal window, monitor Quick Look / Host App logs while you open and zoom `Tests/fixtures/zoom-test.md` in Finder:
 
 ```bash
 log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
 ```
 
-This will:
-1. Open the test file in QuickLook
-2. Start monitoring logs for keyboard and zoom events
-3. Show you real-time log output
+Note that `log stream` only monitors real-time logs — it does not open Finder or start a QuickLook preview. Run `open -R Tests/fixtures/zoom-test.md` and press `Space` in Finder separately to trigger zoom events.
 
 Look for these log messages:
+- `readingZoom in` / `readingZoom out` / `readingZoom reset` - Native zoom step called on the reading column
 - `Local event monitor triggered` - Event captured by monitor
 - `handleKeyDownEvent` - Event processed by handler
-- `Zoom In/Out/Reset triggered` - Zoom function called
-- `WebView keyDown` - WebView received the event
-- `Zoom level set to` - JavaScript applied the zoom
 
 #### Expected Behavior
 

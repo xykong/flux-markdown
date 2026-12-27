@@ -112,6 +112,8 @@ FluxMarkdown incluye una ventana de Configuración dedicada para personalizar tu
 | `Cmd` + `Shift` + `M` | Alternar Vista Previa / Código Fuente (por ventana) |
 | `Cmd` + `R` | Recargar archivo desde disco |
 | `Cmd` + `[` / `]` | Navegar Atrás / Adelante en el historial de lectura |
+| `Ctrl` + `Tab` / `Ctrl` + `Shift` + `Tab` | Alternar pestañas abiertas por orden de uso más reciente (`Esc` cancela; configurable en Configuración → General) |
+| `Cmd` + `Shift` + `[` / `]` | Mostrar pestaña Anterior / Siguiente en el orden de la barra de pestañas (conserva atajos personalizados de macOS) |
 | `Cmd` + `+` / `-` / `0` | Zoom in / out / reset |
 | `Cmd` + `Opt` + `C` | Copiar ruta del documento |
 | `Cmd` + `Shift` + `E` | Exportar como HTML |

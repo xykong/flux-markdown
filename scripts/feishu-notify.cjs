@@ -119,9 +119,12 @@ async function resolveTrustedReviewEvent({ run, event, expectedRepo, github }) {
       }
       const reviewAuthor = review.user?.login || 'GitHub';
       const effectiveAction = action || 'submitted';
-      const isDismissed = effectiveAction === 'dismissed' || String(review.state || '').toUpperCase() === 'DISMISSED';
+      // R41 F-18: Select actor strictly from the captured event action (`effectiveAction`),
+      // NEVER attributing a delayed `submitted`/`edited` notification to a later dismisser
+      // merely because the live API state is now `DISMISSED`.
+      const isDismissedAction = effectiveAction === 'dismissed';
       const isEdited = effectiveAction === 'edited';
-      const dismissalActor = isDismissed
+      const dismissalActor = isDismissedAction
         ? await findReviewDismissalActor({ github, owner, repo, prNumber, reviewId })
         : null;
       return {
@@ -129,7 +132,7 @@ async function resolveTrustedReviewEvent({ run, event, expectedRepo, github }) {
         payload: {
           action: effectiveAction,
           repository: trustedRepo,
-          sender: isDismissed
+          sender: isDismissedAction
             ? (dismissalActor ? { login: dismissalActor } : undefined)
             : (isEdited ? undefined : { login: reviewAuthor }),
           pull_request: trustedPR,
@@ -274,30 +277,41 @@ function buildMessage(event, payload, mention = '') {
   }
   if (payload.review) {
     const reviewActions = { submitted: '已提交', edited: '已修改', dismissed: '已驳回' };
+    const effectiveAction = payload.action || 'submitted';
     const reviewActionText = payload.action
       ? (reviewActions[payload.action] || clean(payload.action, 80))
       : '已提交';
-    action = `审核 ${clean(payload.review.state, 80)}（${reviewActionText}）`;
+    const isDismissedAction = effectiveAction === 'dismissed';
+    const isEdited = effectiveAction === 'edited';
+    const isCurrentlyDismissed = String(payload.review.state || '').toUpperCase() === 'DISMISSED';
+    // R41 F-18: When a delayed `submitted`/`edited` event is observed after a later dismissal,
+    // show the current API state separately instead of implying the earlier event was a dismissal
+    // or attributing it to the moderator who later dismissed the review.
+    if (!isDismissedAction && isCurrentlyDismissed) {
+      action = `审核${reviewActionText}（当前状态：DISMISSED，原始状态未核实）`;
+    } else {
+      action = `审核 ${clean(payload.review.state, 80)}（${reviewActionText}）`;
+    }
     detail = payload.review.body;
     link = payload.review.html_url || link;
-    const isDismissed = payload.action === 'dismissed' || String(payload.review.state || '').toUpperCase() === 'DISMISSED';
-    const isEdited = payload.action === 'edited';
     const isUnverified = Boolean(payload.review.unverified) || String(payload.review.state || '').toLowerCase() === 'unverified';
-    const reviewAuthor = payload.review.author || payload.review.user?.login || (!isDismissed && !isEdited && !isUnverified ? payload.sender?.login : '');
+    const reviewAuthor = payload.review.author || payload.review.user?.login || (!isDismissedAction && !isEdited && !isUnverified ? payload.sender?.login : '');
     const verifiedEditor = isEdited
       ? (payload.review.editor || (payload.review.editor === undefined && payload.sender?.login ? payload.sender.login : ''))
       : '';
-    const dismissalActor = payload.review.dismissalActor || (isDismissed && payload.review.author && payload.sender?.login ? payload.sender.login : '');
+    const dismissalActor = isDismissedAction
+      ? (payload.review.dismissalActor || (payload.review.author && payload.sender?.login ? payload.sender.login : ''))
+      : '';
     actorLines = [];
     if (reviewAuthor) {
       actorLines.push(`审核作者：${clean(reviewAuthor, 100)}`);
-    } else if (isUnverified || !isDismissed) {
+    } else if (isUnverified || !isDismissedAction) {
       actorLines.push('审核作者：未核实');
     }
     if (isEdited) {
       actorLines.push(verifiedEditor ? `编辑者：${clean(verifiedEditor, 100)}` : '编辑者：未核实');
     }
-    if (isDismissed && dismissalActor) {
+    if (isDismissedAction && dismissalActor) {
       actorLines.push(`操作者：${clean(dismissalActor, 100)}`);
     }
     if (actorLines.length === 0) {

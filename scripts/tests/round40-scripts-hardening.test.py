@@ -148,11 +148,30 @@ def _role_aware_helper_script(
     )
 
 
+def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip all inherited GIT_* vars and isolate config/transport for disposable fixture repos (R41 F-01)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    })
+    if extra:
+        env.update(extra)
+    return env
+
+
 def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    clean_env = _clean_git_env(env)
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
-        env=env,
+        env=clean_env,
         capture_output=True,
         text=True,
         check=True,
@@ -699,20 +718,29 @@ console.log('F09_OK');
         self.assertIn("F09_OK", res.stdout)
 
     # ------------------------------------------------------------------
-    # F-10 (P2): Pending CHANGELOG & rendered Markdown + Sparkle HTML
-    # reflect Quick Look's actual 32 images, 8 MiB each and 8 MiB combined limit.
+    # F-10 (P2) & R41 F-12: Rendered Markdown + Sparkle HTML preserve Quick Look's
+    # 32 images / 8 MiB combined budget using a fixed fixture (never breaking after
+    # a release bump!) while checking the live CHANGELOG across [Unreleased] or released sections.
     # ------------------------------------------------------------------
     def test_f10_changelog_and_rendered_notes_state_quicklook_8mib_combined_budget(self):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("32 images, 8 MiB each and 8 MiB combined", changelog)
         self.assertNotIn("32 images / 64 MiB", changelog)
 
+        fixed_changelog = (
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n"
+            "### Fixed\n"
+            "- **Quick Look local images**: Enforce the 32 images, 8 MiB each and 8 MiB combined budget consistently.\n\n"
+            "## [1.45.0] - 2026-10-01\n\n"
+            "### Fixed\n"
+            "- Prior release entry.\n"
+        )
         render_js = str((ROOT / "scripts" / "render-release-notes.cjs").resolve())
         probe = f"""
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const {{ extractUnreleasedAndBump, renderReleaseNotes, verifyReleaseNotesParity }} = require({json.dumps(render_js)});
-const raw = fs.readFileSync({json.dumps(str(ROOT / "CHANGELOG.md"))}, 'utf8');
+const raw = {json.dumps(fixed_changelog)};
 const {{ notesMarkdown, updatedChangelog }} = extractUnreleasedAndBump(raw, '9.99.9999', '2026-12-27');
 verifyReleaseNotesParity(notesMarkdown, updatedChangelog, '9.99.9999');
 const html = renderReleaseNotes(updatedChangelog, '9.99.9999');
@@ -720,6 +748,11 @@ assert.ok(notesMarkdown.includes('32 images, 8 MiB each and 8 MiB combined'), 'M
 assert.ok(!notesMarkdown.includes('32 images / 64 MiB'), 'Markdown notes still advertise 64 MiB');
 assert.ok(html.includes('32 images, 8 MiB each and 8 MiB combined'), 'Sparkle HTML missing 8 MiB combined text');
 assert.ok(!html.includes('32 images / 64 MiB'), 'Sparkle HTML still advertises 64 MiB');
+// Also verify next-cycle bump after a release transition succeeds with an unrelated new entry!
+const nextCycle = updatedChangelog.replace('## [Unreleased]\\n', '## [Unreleased]\\n\\n### Fixed\\n- Next cycle item.\\n');
+const {{ notesMarkdown: nextNotes, updatedChangelog: nextLog }} = extractUnreleasedAndBump(nextCycle, '9.100.10000', '2026-12-28');
+verifyReleaseNotesParity(nextNotes, nextLog, '9.100.10000');
+assert.ok(nextLog.includes('32 images, 8 MiB each and 8 MiB combined'), 'Released entry must survive next-cycle bump');
 console.log('F10_OK');
 """
         res = subprocess.run(["node", "-e", probe], capture_output=True, text=True, timeout=15)
@@ -780,9 +813,10 @@ console.log('F10_OK');
             self.assertGreater(out_ok.stat().st_size, 2 * 1024 * 1024)
 
     # ------------------------------------------------------------------
-    # F-12 (P3): Homebrew finalizer and handoff retirement reject
-    # duplicate JSON keys in completion receipts in BOTH key orders,
-    # leaving the publication checkpoint pending!
+    # F-12 (P3), R41 F-01 & R41 F-13: Homebrew finalizer and handoff retirement
+    # run in a disposable checkout with isolated GIT_* env + real HOMEBREW_TAP_DIR,
+    # reject duplicate JSON keys in BOTH orders with an explicit diagnostic, AND
+    # succeed on a valid receipt positive control without touching the caller's repo/tap!
     # ------------------------------------------------------------------
     def test_f12_homebrew_finalizer_and_retirement_reject_duplicate_receipt_keys(self):
         ver = "1.70.999"
@@ -791,29 +825,37 @@ console.log('F10_OK');
 
         with tempfile.TemporaryDirectory(prefix="flux-r40-f12-") as d:
             tmp = Path(d)
-            art = tmp / "artifacts"
-            art.mkdir()
+            # Build disposable FluxMarkdown checkout so publish-release.sh reads build/artifacts
+            # strictly inside `tmp` and never touches the caller checkout or sibling tap!
+            checkout = tmp / "checkout"
+            (checkout / "scripts").mkdir(parents=True)
+            art = checkout / "build" / "artifacts"
+            art.mkdir(parents=True)
+            for script_name in ("publish-release.sh", "release-repo-guard.sh"):
+                shutil.copy2(ROOT / "scripts" / script_name, checkout / "scripts" / script_name)
+            _git(checkout, "init", "-b", "master")
+            (checkout / "README.md").write_text("# Disposable checkout\n", encoding="utf-8")
+            _git(checkout, "add", "README.md")
+            _git(checkout, "commit", "-m", "init disposable checkout")
 
             # Build isolated bare canonical remote + local tap clone with valid casks for v1.70.999.
-            git_env = dict(
-                os.environ,
-                GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
-                GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com",
-            )
             bare = tmp / "remote.git"
-            _git(tmp, "init", "--bare", "-b", "master", str(bare), env=git_env)
+            _git(tmp, "init", "--bare", "-b", "master", str(bare))
             tap = tmp / "homebrew-tap"
-            _git(tmp, "clone", str(bare), str(tap), env=git_env)
+            _git(tmp, "clone", str(bare), str(tap))
+            # R41 F-01: Verify tap worktree and git-dir before writing or staging!
+            self.assertEqual(os.path.realpath(_git(tap, "rev-parse", "--show-toplevel").stdout.strip()), os.path.realpath(tap))
+            self.assertEqual(os.path.realpath(_git(tap, "rev-parse", "--absolute-git-dir").stdout.strip()), os.path.realpath(tap / ".git"))
             (tap / "Casks").mkdir()
             (tap / "Drafts").mkdir()
             tap_rb = f'cask "flux-markdown" do\n  version "{ver}"\n  sha256 "{dmg_sha}"\nend\n'
             off_rb = f'cask "flux-markdown" do\n  version "{ver}"\n  sha256 "{dmg_sha}"\nend\n'
             (tap / "Casks" / "flux-markdown.rb").write_text(tap_rb, encoding="utf-8")
             (tap / "Drafts" / "flux-markdown-official.rb").write_text(off_rb, encoding="utf-8")
-            _git(tap, "add", ".", env=git_env)
-            _git(tap, "commit", "-m", f"Update to {ver}", env=git_env)
-            _git(tap, "push", "origin", "master", env=git_env)
-            rem_oid = _git(tap, "rev-parse", "HEAD", env=git_env).stdout.strip()
+            _git(tap, "add", ".")
+            _git(tap, "commit", "-m", f"Update to {ver}")
+            _git(tap, "push", "origin", "master")
+            rem_oid = _git(tap, "rev-parse", "HEAD").stdout.strip()
             tap_sha = hashlib.sha256(tap_rb.encode("utf-8")).hexdigest()
             off_sha = hashlib.sha256(off_rb.encode("utf-8")).hexdigest()
 
@@ -870,8 +912,8 @@ console.log('F10_OK');
                 ),
             }
 
-            # Point publish-release.sh --finalize-homebrew at our isolated tap via a git wrapper
-            # that reports canonical origin URL on `remote get-url` while delegating all other commands!
+            # Point publish-release.sh --finalize-homebrew at our isolated tap via the REAL
+            # `HOMEBREW_TAP_DIR` variable and a git wrapper reporting canonical origin URL on `remote get-url`!
             real_git = shutil.which("git")
             assert real_git is not None
             fake_bin = tmp / "fake-bin"
@@ -884,13 +926,10 @@ console.log('F10_OK');
                 "fi\n"
                 f'exec "{real_git}" "$@"\n',
             )
-            fin_env = dict(
-                os.environ,
-                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
-                FLUX_HOMEBREW_TAP_DIR=str(tap),
-                FLUX_ARTIFACTS_DIR=str(art),
-                PYTHONDONTWRITEBYTECODE="1",
-            )
+            fin_env = _clean_git_env({
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "HOMEBREW_TAP_DIR": str(tap),
+            })
 
             # Extract PY_CHK_PENDING_RETIRE snippet from scripts/update-homebrew-cask.sh to test directly too!
             upd_text = (ROOT / "scripts" / "update-homebrew-cask.sh").read_text(encoding="utf-8")
@@ -904,10 +943,12 @@ console.log('F10_OK');
                 rec_path.write_text(raw_rec, encoding="utf-8")
 
                 r_fin = subprocess.run(
-                    ["bash", str(ROOT / "scripts/publish-release.sh"), "--finalize-homebrew", ver],
-                    cwd=str(ROOT), env=fin_env, capture_output=True, text=True, timeout=30,
+                    ["bash", str(checkout / "scripts/publish-release.sh"), "--finalize-homebrew", ver],
+                    cwd=str(checkout), env=fin_env, capture_output=True, text=True, timeout=30,
                 )
                 self.assertNotEqual(r_fin.returncode, 0, f"F-12 ({label}): finalizer must reject duplicate receipt keys")
+                combined_fin = r_fin.stdout + "\n" + r_fin.stderr
+                self.assertIn("duplicate JSON key", combined_fin, f"F-13 ({label}): expected duplicate-key diagnostic, got:\n{combined_fin}")
                 cp_after = json.loads(cp_path.read_text(encoding="utf-8"))
                 self.assertEqual(cp_after["homebrew"], "pending", f"F-12 ({label}): checkpoint must remain pending")
 
@@ -916,9 +957,32 @@ console.log('F10_OK');
                 cp_path.write_text(json.dumps(cp_done, indent=2, sort_keys=True) + "\n", encoding="utf-8")
                 r_ret = subprocess.run(
                     [sys.executable, "-c", retire_py, str(art), ver, mf_sha, rem_oid, tap_sha, off_sha, "xykong/homebrew-tap", "1"],
+                    env=_clean_git_env(),
                     capture_output=True, text=True,
                 )
                 self.assertNotEqual(r_ret.returncode, 0, f"F-12 ({label}): handoff retirement must reject duplicate receipt keys")
+
+            # Positive control (R41 F-13): valid receipt in the disposable checkout MUST finalize cleanly!
+            valid_receipt = {
+                "version": ver,
+                "tap_repo": "xykong/homebrew-tap",
+                "canonical_origin_verified": True,
+                "local_test_origin": False,
+                "manifest_sha256": mf_sha,
+                "dmg_sha256": dmg_sha,
+                "remote_master_oid": rem_oid,
+                "rendered_tap_sha256": tap_sha,
+                "rendered_official_sha256": off_sha,
+            }
+            cp_path.write_text(json.dumps(cp_initial, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            rec_path.write_text(json.dumps(valid_receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            r_ok = subprocess.run(
+                ["bash", str(checkout / "scripts/publish-release.sh"), "--finalize-homebrew", ver],
+                cwd=str(checkout), env=fin_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_ok.returncode, 0, f"R41 F-13 positive control failed:\n{r_ok.stdout}\n{r_ok.stderr}")
+            cp_final = json.loads(cp_path.read_text(encoding="utf-8"))
+            self.assertEqual(cp_final["homebrew"], "complete")
 
     # ------------------------------------------------------------------
     # F-13 (P3): User & testing docs name MathJax 4, use $$ or ```math

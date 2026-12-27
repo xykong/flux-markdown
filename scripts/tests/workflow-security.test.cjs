@@ -1528,4 +1528,13 @@ test('R40 F-08: label-merged-pr checks uncertainty qualifiers on both sides befo
   assert.deepEqual(await runBody('Fixes #27 (on macOS 11.0).'), [27]);
   assert.deepEqual(await runBody('Fixes #27 where scrolling could lag.'), [27]);
   assert.deepEqual(await runBody('Fixes #27. Maybe refactor tests later.'), [27]);
+
+  // R41 F-19: Explicit future/follow-up/TODO deferral clauses must NOT label deferred issues,
+  // while an adjacent affirmative clause still labels only the actually fixed issue!
+  assert.deepEqual(await runBody('TODO: fix #9'), []);
+  assert.deepEqual(await runBody('We need a follow-up PR to fix #17.'), []);
+  assert.deepEqual(await runBody('A future PR will fix #55.'), []);
+  assert.deepEqual(await runBody('We need a follow-up PR to fix #17. Fixes #27.'), [27]);
+  assert.deepEqual(await runBody('TODO: fix #9; Fixes #27.'), [27]);
+  assert.deepEqual(await runBody('A future PR will fix #55, but this PR fixes #27.'), [27]);
 });

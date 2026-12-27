@@ -844,4 +844,5 @@ if [ -n "$probe_file" ]; then
 fi
 printf '%s\n' 'selected_preview_provider=unknown' \
     'Note: registration/order/association do not prove which provider Finder actually selected.' \
+    'Note: rendered Markdown formatting alone is an observation (another provider can render the same heading/bold text); matching stage and nonce logs are required for attribution.' \
     'Note: Gatekeeper rejection of an ad-hoc development build alone does not establish the cause.'

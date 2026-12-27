@@ -1478,17 +1478,8 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         allowed.formUnion(MarkdownImageDataCollector.referencedLocalImageURLs(
             from: markdownURL, content: "![ok](<\(absolutePNG.path)>)", absoluteImageFolders: [imageDirectory]))
         let invalidImage = imageDirectory.appendingPathComponent("invalid.png")
-        try! Data("invalid image bytes".utf8).write(to: invalidImage)
-        allowed.insert(invalidImage)
-        // Special-path, query/fragment, HTML entity, <picture> (distinct 2x1 dark vs 1x1 light), srcset-comma, and BMP fixtures.
         let specialDir = imageDirectory.appendingPathComponent("C# 100% notes", isDirectory: true)
-        try! FileManager.default.createDirectory(at: specialDir, withIntermediateDirectories: true)
         let specialPNG = specialDir.appendingPathComponent("inside.png")
-        try! png1x1.write(to: specialPNG)
-        for name in ["screenshot #1.png", "a&b.png", "light.png", "fig,blue.png"] {
-            try! png1x1.write(to: imageDirectory.appendingPathComponent(name))
-        }
-        try! png2x1.write(to: imageDirectory.appendingPathComponent("dark.png"))
         let sampleBMP = Data([
             0x42,0x4D,0x3A,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x36,0x00,0x00,0x00,0x28,0x00,
             0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x18,0x00,0x00,0x00,
@@ -1496,7 +1487,20 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF,0x00
         ])
         let bmpURL = imageDirectory.appendingPathComponent("sample.bmp")
-        try! sampleBMP.write(to: bmpURL)
+        do {
+            try Data("invalid image bytes".utf8).write(to: invalidImage)
+            // Special-path, query/fragment, HTML entity, <picture> (distinct 2x1 dark vs 1x1 light), srcset-comma, and BMP fixtures.
+            try FileManager.default.createDirectory(at: specialDir, withIntermediateDirectories: true)
+            try png1x1.write(to: specialPNG)
+            for name in ["screenshot #1.png", "a&b.png", "light.png", "fig,blue.png"] {
+                try png1x1.write(to: imageDirectory.appendingPathComponent(name))
+            }
+            try png2x1.write(to: imageDirectory.appendingPathComponent("dark.png"))
+            try sampleBMP.write(to: bmpURL)
+        } catch {
+            failProbe("Failed to write integration image fixtures: \(error)")
+        }
+        allowed.insert(invalidImage)
         let specialMD = """
         ![hash](<screenshot #1.png>)
         <img src="a&amp;b.png">

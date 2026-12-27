@@ -8,7 +8,7 @@ body:
       label: Component
       description: Which part of FluxMarkdown is affected?
       options:
-        - renderer (Markdown display, syntax highlighting, Mermaid, KaTeX, RTL)
+        - renderer (Markdown display, syntax highlighting, Mermaid, MathJax 4, Typst, RTL)
         - quicklook (QuickLook extension, file watching, gestures, scroll)
         - pdf-export (PDF / HTML export)
         - window (window sizing, positioning, appearance)

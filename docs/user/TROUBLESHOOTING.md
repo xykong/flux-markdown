@@ -84,7 +84,8 @@ killall Finder
 
 #### 方法 2: 使用 qlmanage 命令行测试
 ```bash
-# 直接通过 qlmanage 调用扩展（绕过注册机制）
+# 通过系统 Quick Look 服务请求预览文件（仍受当前注册与提供者选择影响；
+# 仅看到格式化 Markdown 渲染结果并不足以证明由 FluxMarkdown 提供，需结合诊断会话中的阶段/nonce 日志确认）
 qlmanage -p Tests/fixtures/feature-validation.md
 ```
 

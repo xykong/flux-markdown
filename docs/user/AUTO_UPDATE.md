@@ -50,21 +50,28 @@ Sparkle 需要访问 `appcast.xml` 来检查更新。
 
 请始终遵循 [发布操作手册](../release/RELEASE_RUNBOOK.md)（B 节与 C 节）：
 
-1. 准备带 manifest 绑定的版本产物：
+1. 准备带 manifest 绑定的版本产物，并保留校验通过的目标版本号：
    ```bash
    RELEASE_REMOTE_BUILD=1 RELEASE_PREPARE_ONLY=1 make release minor
+   release_version="$(cat .version)"
    ```
-2. 验证最终产物、权限与签名后，由发布器按顺序公开 GitHub Release、回读下载的公开 DMG 字节/长度/Ed25519 签名，再原子提交并推送 `appcast.xml`：
+2. 验证最终产物、权限与签名后，携带校验通过的 `--expected-version "$release_version"` 调用发布器，按顺序公开 GitHub Release、回读下载的公开 DMG 字节/长度/Ed25519 签名，再原子提交并推送 `appcast.xml`（先检查发布器退出码，非零失败时不直接假定检查点已完成）：
    ```bash
-   ./scripts/publish-release.sh
+   publish_rc=0
+   ./scripts/publish-release.sh --expected-version "$release_version" || publish_rc=$?
+   if [ "$publish_rc" -ne 0 ]; then
+     echo "发布失败（退出码 ${publish_rc}），先排查失败原因后再读取 build/artifacts/publication-checkpoint-v${release_version}.json" >&2
+     exit "$publish_rc"
+   fi
    ```
 
 ### 2.2 本地预览（仅本地验证，勿直接推送）
 
-若仅需在本地预演 `appcast.xml` XML 结构与签名生成（不向公开更新源推送），可对指定版本的 manifest 绑定 DMG 运行（例如 `build/artifacts/v<version>/FluxMarkdown.dmg`）：
+若仅需在本地预演 `appcast.xml` XML 结构与签名生成（不向公开更新源推送），请先明确设置已验证的 `release_version` 变量并对带引号的 manifest 绑定 DMG 路径运行：
 
 ```bash
-./scripts/generate-appcast.sh --from-tag --require-packaged-key build/artifacts/v<version>/FluxMarkdown.dmg
+release_version="1.25.310" # 替换为实际已验证的版本号
+./scripts/generate-appcast.sh --from-tag --require-packaged-key "build/artifacts/v${release_version}/FluxMarkdown.dmg"
 ```
 
 预览完成后恢复未发布的本地改动，待公开资产与 manifest 校验通过后再经由 `scripts/publish-release.sh` 发布。

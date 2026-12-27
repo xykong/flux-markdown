@@ -364,11 +364,27 @@ output_sent=$(cd -P -- "$output" && pwd -P && printf 'x') || { echo 'Cannot phys
 output="${output_sent%$'\nx'}"
 raw="$output/raw";safe="$output/shareable"
 mkdir "$raw" "$safe" || exit 1
-self_token=$(/usr/bin/uuidgen);finder_token=$(/usr/bin/uuidgen);finder_nonce=$(/usr/bin/uuidgen)
+uuidgen_bin="${FLUX_UUIDGEN_BIN:-/usr/bin/uuidgen}"
+generate_valid_uuid() {
+ local val=""
+ val=$("$uuidgen_bin" 2>/dev/null || true)
+ [[ "$val" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
+ printf '%s' "$val"
+}
+self_token=$(generate_valid_uuid) || { echo 'Cannot generate diagnostic self-test token; verify /usr/bin/uuidgen or retry.' >&2; exit 1; }
+finder_token=$(generate_valid_uuid) || { echo 'Cannot generate diagnostic Finder token; verify /usr/bin/uuidgen or retry.' >&2; exit 1; }
+finder_nonce=$(generate_valid_uuid) || { echo 'Cannot generate diagnostic nonce; verify /usr/bin/uuidgen or retry.' >&2; exit 1; }
 # Use the same nonce-bearing filename and comment convention as QuickLookSelfTest so
 # PreviewViewController actually verifies the rendered fixture DOM before logging `rendered` (B11-25).
 fixture="$output/flux-quicklook-probe-$finder_token--$finder_nonce.md"
-printf '# FluxMarkdown Quick Look Test\n\n**Rendered Markdown** confirms the extension was selected.\n\nThis temporary document contains no personal data.\n\n<!-- flux-probe-nonce:%s -->\n' "$finder_nonce" > "$fixture"
+fixture_body=$(printf '# FluxMarkdown Quick Look Test\n\n**Rendered Markdown** is an observation only (another provider can render the same heading and bold text); matching stage and nonce log evidence is required to confirm which provider rendered it.\n\nThis temporary document contains no personal data.\n\n<!-- flux-probe-nonce:%s -->\n' "$finder_nonce")
+if ! printf '%s\n' "$fixture_body" > "$fixture" 2>/dev/null \
+ || [ ! -s "$fixture" ] \
+ || ! /usr/bin/grep -Fq "<!-- flux-probe-nonce:$finder_nonce -->" "$fixture" 2>/dev/null; then
+ /bin/rm -f "$fixture" 2>/dev/null || true
+ echo 'Cannot create diagnostic test document; free disk space or supply a writable --output directory.' >&2
+ exit 1
+fi
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist" 2>/dev/null || echo unknown)
 build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist" 2>/dev/null || echo unknown)
 stream_state=unavailable;self_state=skipped;baseline_state=not-run;baseline_exit=""
@@ -1400,7 +1416,7 @@ finish(){
  cat > "$safe/README.txt" <<'TXT'
 Review report.json and collection-health.txt before sharing this archive in your existing GitHub issue.
 This archive contains allowlisted environment, registration, process-presence and UUID-correlated stage evidence only.
-Self-test and the intended Finder fixture are independent. The fixture UUID does not identify its host: Finder may invoke a compact preview before Space. Inspect each attempt/context separately. Process presence and absent logs do not establish provider selection or root cause.
+Self-test and the intended Finder fixture are independent. The fixture UUID does not identify its host: Finder may invoke a compact preview before Space. Inspect each attempt/context separately. Rendered Markdown formatting alone is an observation (another provider can render the same heading and bold text); matching stage and nonce log evidence is required for provider attribution. Process presence and absent logs do not establish provider selection or root cause.
 A rendered stage verifies fixture DOM, not physical screen presentation; the observed outcome is recorded separately.
 Raw logs, paths, document content and credentials are excluded. Raw evidence remains in the local raw folder; do not upload it.
 No report has been sent. GitHub requires sign-in and a final user submission. Keep this folder if upload fails and retry attaching the same ZIP.

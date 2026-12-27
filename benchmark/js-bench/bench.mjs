@@ -478,16 +478,37 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   return { outPath, latestPath };
 }
 
+// R41 F-20: Bounded single page-close helper preventing double close() calls and unbounded stalls!
+export async function closePageBounded(page, closeTimeoutMs = 2000) {
+  if (!page || typeof page.close !== 'function') return;
+  if (page.__fluxCloseAttempted) return;
+  page.__fluxCloseAttempted = true;
+  let timer = null;
+  try {
+    await Promise.race([
+      Promise.resolve(page.close()).catch(() => {}),
+      new Promise((resolveClose) => {
+        timer = setTimeout(resolveClose, closeTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 // ─── Run one fixture on an existing page ─────────────────────────────────────
-// R40 F-09: Bound every benchmark render sample with a Node-side deadline so a stalled
-// renderMarkdown() promise closes the affected page and fails cleanly with fixture + iteration!
+// R40 F-09 & R41 F-20: Bound instrumentation AND render under one Node-side deadline, performing
+// at most ONE bounded close on timeout so stalled evaluate() or close() can never hang the runner!
 export async function measureOnPage(page, fixtureContent, fixtureName, measureOptions = {}) {
   const iterationLabel = String(measureOptions?.iterationLabel || 'sample');
   const rawTimeout = measureOptions?.timeoutMs ?? DEFAULT_SAMPLE_TIMEOUT_MS;
   const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_SAMPLE_TIMEOUT_MS;
+  const closeTimeoutMs = Number.isFinite(measureOptions?.closeTimeoutMs) && measureOptions.closeTimeoutMs > 0
+    ? measureOptions.closeTimeoutMs
+    : 2000;
 
   const sampleWork = (async () => {
-    // Inject instrumentation if not done
+    // Inject instrumentation under the sample deadline if not done
     const instrumented = await page.evaluate(() => window.__benchmarkInstrumented === true);
     if (!instrumented) {
       await page.evaluate(INSTRUMENT_SCRIPT);
@@ -525,12 +546,7 @@ export async function measureOnPage(page, fixtureContent, fixtureName, measureOp
     if (timedOut) {
       // Prevent an unhandled rejection if closing the page rejects the pending evaluate() call.
       sampleWork.catch(() => {});
-      if (page && typeof page.close === 'function') {
-        await Promise.race([
-          Promise.resolve(page.close()).catch(() => {}),
-          new Promise((resolveClose) => setTimeout(resolveClose, 2000)),
-        ]);
-      }
+      await closePageBounded(page, closeTimeoutMs);
     }
     throw err;
   } finally {
@@ -544,19 +560,25 @@ export async function measureOnPage(page, fixtureContent, fixtureName, measureOp
 }
 
 // ─── Wait for renderer to be ready ───────────────────────────────────────────
-async function waitForRenderer(page) {
+async function waitForRenderer(page, timeoutMs = 15000) {
   await page.waitForFunction(
     () => typeof window.renderMarkdown === 'function',
-    { timeout: 15000 }
+    { timeout: timeoutMs }
   );
   // Extra settle time for any async initialization in index.ts
   await page.waitForTimeout(100);
 }
 
 // ─── Benchmark a single fixture ──────────────────────────────────────────────
-async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureName) {
+export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureName, runtimeOptions = {}) {
   const content = readFileSync(fixturePath, 'utf8');
   const contentLengthKB = (Buffer.byteLength(content, 'utf8') / 1024).toFixed(1);
+  const sampleTimeoutMs = runtimeOptions?.timeoutMs ?? DEFAULT_SAMPLE_TIMEOUT_MS;
+  const closeTimeoutMs = runtimeOptions?.closeTimeoutMs ?? 2000;
+  const coldWarmupRuns = runtimeOptions?.coldWarmupRuns ?? COLD_WARMUP_RUNS;
+  const coldBenchRuns = runtimeOptions?.coldBenchRuns ?? COLD_BENCH_RUNS;
+  const warmupRuns = runtimeOptions?.warmupRuns ?? WARMUP_RUNS;
+  const benchRuns = runtimeOptions?.benchRuns ?? BENCH_RUNS;
 
   console.log(`\n  📄 ${fixtureName} (${contentLengthKB} KB)`);
 
@@ -565,53 +587,63 @@ async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureName) {
   const allRuns = [];
 
   // ── COLD runs (new page per iteration; B32-27: decouple cold sample count from warmup!) ──
-  console.log(`     Cold runs (${COLD_WARMUP_RUNS} browser warmup + ${COLD_BENCH_RUNS} measured)...`);
-  const coldTotal = COLD_WARMUP_RUNS + COLD_BENCH_RUNS;
+  console.log(`     Cold runs (${coldWarmupRuns} browser warmup + ${coldBenchRuns} measured)...`);
+  const coldTotal = coldWarmupRuns + coldBenchRuns;
   for (let i = 0; i < coldTotal; i++) {
-    const tag = i < COLD_WARMUP_RUNS ? `cold-warmup-${i}` : `cold-${i - COLD_WARMUP_RUNS}`;
+    const tag = i < coldWarmupRuns ? `cold-warmup-${i}` : `cold-${i - coldWarmupRuns}`;
     const page = await browser.newPage();
     let result;
     try {
-      await page.goto(baseUrl);
-      await waitForRenderer(page);
-      await page.evaluate(INSTRUMENT_SCRIPT);
+      await page.goto(baseUrl, { timeout: sampleTimeoutMs });
+      await waitForRenderer(page, sampleTimeoutMs);
 
-      result = await measureOnPage(page, content, fixtureName, { iterationLabel: tag });
+      result = await measureOnPage(page, content, fixtureName, {
+        iterationLabel: tag,
+        timeoutMs: sampleTimeoutMs,
+        closeTimeoutMs,
+      });
     } finally {
-      await page.close().catch(() => {});
+      await closePageBounded(page, closeTimeoutMs);
     }
 
-    if (i >= COLD_WARMUP_RUNS) {
+    if (i >= coldWarmupRuns) {
       coldSamples.push(result.t_js_total_ms);
-      allRuns.push({ run_type: 'cold', iteration: i - COLD_WARMUP_RUNS, ...result });
+      allRuns.push({ run_type: 'cold', iteration: i - coldWarmupRuns, ...result });
     }
 
     process.stdout.write(`     [${tag}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
   }
 
   // ── WARM runs (same page, multiple renders) ──────────────────────────────
-  console.log(`     Warm runs (${WARMUP_RUNS} warmup + ${BENCH_RUNS} measured)...`);
+  console.log(`     Warm runs (${warmupRuns} warmup + ${benchRuns} measured)...`);
   const warmPage = await browser.newPage();
   try {
-    await warmPage.goto(baseUrl);
-    await waitForRenderer(warmPage);
-    await warmPage.evaluate(INSTRUMENT_SCRIPT);
+    await warmPage.goto(baseUrl, { timeout: sampleTimeoutMs });
+    await waitForRenderer(warmPage, sampleTimeoutMs);
 
     // Warmup on the warm page
-    for (let i = 0; i < WARMUP_RUNS; i++) {
-      const result = await measureOnPage(warmPage, content, fixtureName, { iterationLabel: `warmup-${i}` });
+    for (let i = 0; i < warmupRuns; i++) {
+      const result = await measureOnPage(warmPage, content, fixtureName, {
+        iterationLabel: `warmup-${i}`,
+        timeoutMs: sampleTimeoutMs,
+        closeTimeoutMs,
+      });
       process.stdout.write(`     [warmup-${i}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
     }
 
     // Measured warm runs
-    for (let i = 0; i < BENCH_RUNS; i++) {
-      const result = await measureOnPage(warmPage, content, fixtureName, { iterationLabel: `warm-${i}` });
+    for (let i = 0; i < benchRuns; i++) {
+      const result = await measureOnPage(warmPage, content, fixtureName, {
+        iterationLabel: `warm-${i}`,
+        timeoutMs: sampleTimeoutMs,
+        closeTimeoutMs,
+      });
       warmSamples.push(result.t_js_total_ms);
       allRuns.push({ run_type: 'warm', iteration: i, ...result });
       process.stdout.write(`     [warm-${i}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
     }
   } finally {
-    await warmPage.close().catch(() => {});
+    await closePageBounded(warmPage, closeTimeoutMs);
   }
 
   const mermaidCount = allRuns.find(r => r.run_type === 'warm')?.mermaid_count ?? 0;
@@ -692,8 +724,24 @@ async function main() {
       results.push(result);
     }
   } finally {
-    await browser.close();
-    server.close();
+    // R41 F-20: Bound browser.close() and guarantee HTTP server shutdown even if Chromium stalls!
+    try {
+      let browserCloseTimer = null;
+      await Promise.race([
+        Promise.resolve(browser.close()).catch(() => {}),
+        new Promise((resolveClose) => {
+          browserCloseTimer = setTimeout(resolveClose, 5000);
+        }),
+      ]).finally(() => {
+        if (browserCloseTimer !== null) clearTimeout(browserCloseTimer);
+      });
+    } finally {
+      try {
+        server.close();
+      } catch {
+        // best-effort shutdown
+      }
+    }
   }
 
   // ── Summary table ──────────────────────────────────────────────────────

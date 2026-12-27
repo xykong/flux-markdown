@@ -2898,7 +2898,55 @@ PY_READ_DMG_SHA
 TMP_SHARED_DMG=$(mktemp "build/artifacts/.FluxMarkdown.dmg.XXXXXX")
 cp -f "$VERSIONED_DMG_PATH" "$TMP_SHARED_DMG"
 mv -f "$TMP_SHARED_DMG" "$DMG_PATH"
-cp -f release_notes_tmp.md "$VERSIONED_ARTIFACT_DIR/release_notes.md"
+# R41 F-02: Stage release_notes.md beside the destination, refuse unexpected destination types
+# (symlinks/directories), verify frozen SHA-256 digest, and atomically replace directory entry
+# so hard links or symlinks at destination can never corrupt external files!
+python3 - "release_notes_tmp.md" "$VERSIONED_ARTIFACT_DIR/release_notes.md" <<'PY_STAGE_RELEASE_NOTES'
+import hashlib, os, stat, sys, tempfile
+from pathlib import Path
+
+src_path = Path(sys.argv[1])
+dst_path = Path(sys.argv[2])
+
+try:
+    src_st = os.lstat(src_path)
+except OSError as exc:
+    sys.exit(f"❌ Missing release notes source {src_path}: {exc}")
+if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
+    sys.exit(f"❌ Refusing non-regular release notes source {src_path}")
+
+if os.path.lexists(dst_path):
+    dst_st = os.lstat(dst_path)
+    if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode):
+        sys.exit(f"❌ Refusing unexpected destination type at {dst_path} (symlink or non-regular file)")
+
+raw = src_path.read_bytes()
+expected_sha = hashlib.sha256(raw).hexdigest()
+fd, tmp_name = tempfile.mkstemp(prefix=".release_notes.md.", suffix=".tmp", dir=str(dst_path.parent))
+tmp_path = Path(tmp_name)
+try:
+    try:
+        view = memoryview(raw)
+        total = 0
+        while total < len(raw):
+            n = os.write(fd, view[total:])
+            if n <= 0:
+                raise OSError("short write staging release_notes.md")
+            total += n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    staged_sha = hashlib.sha256(tmp_path.read_bytes()).hexdigest()
+    if staged_sha != expected_sha:
+        raise OSError(f"staged release_notes.md digest mismatch ({staged_sha} != {expected_sha})")
+    os.replace(tmp_path, dst_path)
+except Exception as exc:
+    try:
+        tmp_path.unlink()
+    except OSError:
+        pass
+    sys.exit(f"❌ Failed to stage release notes to {dst_path}: {exc}")
+PY_STAGE_RELEASE_NOTES
 
 echo "📦 Building MacPorts source tarball..."
 MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz"

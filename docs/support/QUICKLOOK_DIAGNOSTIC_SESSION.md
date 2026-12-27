@@ -65,6 +65,9 @@ own helper processes, never a pre-existing app, Finder or extension process.
   never combine one attempt's preparation with another's completion.
 - `rendered` means the matching extension completed a current render and verified
   the expected visible DOM. It does not prove physical screen presentation.
+  Conversely, seeing rendered Markdown formatting on screen is an observation only
+  (another Quick Look provider can render the same heading and bold text); matching
+  stage and nonce log evidence is required to confirm provider attribution.
   Compare the independently supplied `observed` outcome; a discrepancy is evidence
   to investigate, not a reason to overwrite the user's observation.
 - `identity-mismatch` records another executable/version/build; no private path is

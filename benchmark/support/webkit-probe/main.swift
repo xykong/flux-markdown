@@ -22,8 +22,17 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var view: WKWebView!
     var hostWindow: NSWindow?
     var watchdogTimer: DispatchSourceTimer?
-    let script = try! String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)
-    let source = try! String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
+    let startURL: URL
+    let bundleRoot: URL
+    let script: String
+    let source: String
+    init(startURL: URL, bundleRoot: URL, script: String, source: String) {
+        self.startURL = startURL
+        self.bundleRoot = bundleRoot
+        self.script = script
+        self.source = source
+        super.init()
+    }
     func armIndependentWatchdog() {
         // B33-27: Install an independent non-main-queue GCD watchdog BEFORE constructing WKWebView
         // so startup stalls or a blocked main queue cannot defeat the probe timeout!
@@ -71,7 +80,7 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             config.userContentController.add(self, name: "errorFeedback")
         }
         config.userContentController.addUserScript(WKUserScript(source: "window.addEventListener('error',e=>window.webkit.messageHandlers.trace.postMessage(String(e.message)));window.addEventListener('securitypolicyviolation',e=>window.webkit.messageHandlers.trace.postMessage('CSP '+e.blockedURI+' '+e.violatedDirective));window.addEventListener('unhandledrejection',e=>window.webkit.messageHandlers.trace.postMessage(String(e.reason)));console.warn=console.error=(...x)=>window.webkit.messageHandlers.trace.postMessage(x.map(String).join(' '));", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        config.setURLSchemeHandler(ProbeSchemeHandler(root: URL(fileURLWithPath: CommandLine.arguments[2])), forURLScheme: "flux-renderer")
+        config.setURLSchemeHandler(ProbeSchemeHandler(root: bundleRoot), forURLScheme: "flux-renderer")
         let width = Double(ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_WIDTH"] ?? "960") ?? 0
         guard width.isFinite, (240...1920).contains(width) else {
             fputs("Probe width must be between 240 and 1920 points\n", stderr)
@@ -107,7 +116,7 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             }
             hostWindow = window
         }
-        view.load(URLRequest(url: URL(string: CommandLine.arguments[1])!))
+        view.load(URLRequest(url: startURL))
     }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "errorFeedback" {
@@ -164,6 +173,29 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { fputs("\(error)\n",stderr); exit(1) }
 }
-let probe = Probe()
+guard CommandLine.arguments.count >= 5 else {
+    fputs("Probe failed during stage=parse-arguments: expected <url> <bundle-root> <script-path> <source-path> [timeout]\n", stderr)
+    exit(2)
+}
+guard let probeStartURL = URL(string: CommandLine.arguments[1]) else {
+    fputs("Probe failed during stage=parse-arguments: invalid start URL\n", stderr)
+    exit(2)
+}
+let probeBundleRoot = URL(fileURLWithPath: CommandLine.arguments[2])
+let probeScript: String
+do {
+    probeScript = try String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)
+} catch {
+    fputs("Probe failed during stage=read-workload-script: \(error)\n", stderr)
+    exit(2)
+}
+let probeSource: String
+do {
+    probeSource = try String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
+} catch {
+    fputs("Probe failed during stage=read-source-fixture: \(error)\n", stderr)
+    exit(2)
+}
+let probe = Probe(startURL: probeStartURL, bundleRoot: probeBundleRoot, script: probeScript, source: probeSource)
 probe.start()
 app.run()

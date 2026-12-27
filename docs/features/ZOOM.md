@@ -40,7 +40,7 @@ All methods work:
 
 - **Zoom Range**: 0.5x to 3.0x with 0.1 increments
 - **Persistent**: Zoom level is saved and restored across sessions
-- **Smooth Scaling**: CSS transform for high-quality rendering
+- **Reading-Column CSS `zoom`**: Scales `#markdown-preview` with `zoom` and `width: auto` while keeping application chrome at 100% and diagram controls counter-scaled via `--diagram-controls-zoom`
 - **Multiple Input Methods**: Keyboard, mouse wheel, and trackpad gestures
 
 ## Implementation Overview
@@ -49,58 +49,39 @@ All methods work:
 
 The zoom functionality is implemented using a hybrid approach:
 
-1. **Web Renderer (TypeScript)**: Primary zoom handling for responsiveness
-2. **Swift Integration**: Event capture and preferences storage
-3. **CSS Transform**: Smooth visual scaling
+1. **Swift Native WebView (`Sources/Shared/NativeMagnifyingWebView.swift`)**: Captures zoom commands/gestures, tracks `readingZoom` + `userZoomRevision`, and invokes `window.stepReadingZoom` / `window.requestZoomLevel`
+2. **Web Renderer Reading Zoom (`web-renderer/src/reading-zoom.ts`)**: Applies CSS `zoom` to `#markdown-preview`, maintains scroll anchoring, and counter-scales diagram controls
+3. **Quick Look & Preferences Integration (`Sources/MarkdownPreview/PreviewViewController.swift`, `Sources/Shared/AppearancePreference.swift`)**: Routes menu/key/wheel/pinch actions to `webView.stepReadingZoom(...)` and persists the zoom level
 
 ### Key Components
 
-#### 1. Web Renderer (`web-renderer/src/index.ts`)
+#### 1. Web Renderer (`web-renderer/src/reading-zoom.ts`)
 
-The zoom functionality is primarily handled in the web renderer:
+`applyReadingZoom(level, point, options)` updates `#markdown-preview` directly, explicitly clearing any legacy `transform` and keeping `width: auto` so WebKit computes layout in the zoomed element's units without double-scaling:
 
 ```typescript
-// Keyboard event listener in the web page
-document.addEventListener('keydown', (e: KeyboardEvent) => {
-    if (e.metaKey || e.ctrlKey) {
-        if (e.key === '+' || e.key === '=') {
-            // Zoom in
-        } else if (e.key === '-' || e.key === '_') {
-            // Zoom out
-        } else if (e.key === '0') {
-            // Reset zoom
-        }
-    }
-});
+// web-renderer/src/reading-zoom.ts
+root.style.transform = '';
+root.style.transformOrigin = '';
+root.style.setProperty('zoom', String(zoom));
+root.style.setProperty('--diagram-controls-zoom', String(1 / zoom));
+root.style.setProperty('width', 'auto');
+if (zoom === 1) document.documentElement.style.removeProperty('--zoom-scale');
+else document.documentElement.style.setProperty('--zoom-scale', String(zoom));
 ```
 
-CSS transform is used for smooth zooming:
-```typescript
-outputDiv.style.transform = `scale(${level})`;
-outputDiv.style.transformOrigin = 'top left';
-outputDiv.style.width = `${100 / level}%`;
-```
+- At **150% (`1.5`)**: `transform: ""`, `transformOrigin: ""`, `zoom: "1.5"`, `--diagram-controls-zoom: "0.6666666666666666"`, `width: "auto"`, and `--zoom-scale: "1.5"` on `document.documentElement`.
+- On **Reset (`1.0`)**: `transform: ""`, `transformOrigin: ""`, `zoom: "1"`, `--diagram-controls-zoom: "1"`, `width: "auto"`, and `--zoom-scale` is removed from `document.documentElement`.
 
-#### 2. Swift Integration (`Sources/MarkdownPreview/PreviewViewController.swift`)
+#### 2. Swift Integration (`Sources/Shared/NativeMagnifyingWebView.swift` & `Sources/MarkdownPreview/PreviewViewController.swift`)
 
-Enhanced `InteractiveWebView` to accept keyboard focus and handle events:
+`NativeMagnifyingWebView` drives reading-column zoom while leaving native chrome at 100%, and `PreviewViewController` routes zoom actions through `webView.stepReadingZoom(...)`:
 
 ```swift
-class InteractiveWebView: WKWebView {
-    override var acceptsFirstResponder: Bool {
-        return true
-    }
-    
-    override func becomeFirstResponder() -> Bool {
-        return true
-    }
-    
-    override func scrollWheel(with event: NSEvent) {
-        if event.modifierFlags.contains(.command) {
-            // CMD + scroll wheel = zoom
-        }
-    }
-}
+// Sources/Shared/NativeMagnifyingWebView.swift
+webView.stepReadingZoom(0.1)   // calls window.stepReadingZoom?.(0.1)
+webView.stepReadingZoom(-0.1)  // calls window.stepReadingZoom?.(-0.1)
+webView.stepReadingZoom(nil)   // resets reading zoom to 1.0
 ```
 
 #### 3. Preferences Storage (`Sources/Shared/AppearancePreference.swift`)
@@ -133,42 +114,36 @@ Multiple event capture mechanisms ensure reliability:
 
 ### Event Flow
 
-1. User performs zoom action (keyboard/scroll/gesture)
-2. Event is captured by appropriate handler
-3. Zoom level is calculated and validated (0.5x - 3.0x range)
-4. CSS transform is applied to content
-5. Zoom level is logged back to Swift via message handler
-6. Swift saves the zoom level to UserDefaults for persistence
+1. User performs a zoom action (keyboard shortcut, `Cmd` + scroll wheel, or trackpad pinch)
+2. `NativeMagnifyingWebView` / `PreviewViewController` captures the event and calls `stepReadingZoom` or sets `readingZoom` (`window.requestZoomLevel`)
+3. `web-renderer/src/reading-zoom.ts` clamps the level to `0.5`–`3.0`, clears `transform`/`transformOrigin`, applies CSS `zoom` with `width: auto` on `#markdown-preview`, sets `--diagram-controls-zoom` to `1 / zoom`, updates `--zoom-scale`, and preserves the reading scroll anchor
+4. `NativeMagnifyingWebView` adopts the confirmed zoom level and persists it through `AppearancePreference.zoomLevel`
 
 ## Testing
 
 ### Quick Test
 
 ```bash
-open -a Finder Tests/fixtures/zoom-test.md
-# Select file and press Space
-# Try: Hold CMD + Scroll, Pinch, or CMD + '+'
+open -R Tests/fixtures/zoom-test.md
 ```
+
+1. Confirm `zoom-test.md` is selected in Finder, then press `Space` explicitly to open QuickLook.
+2. Try `Cmd` + scroll wheel, trackpad pinch, or `Cmd` + `+` / `-` / `0`.
 
 ### Debug Mode
 
-Stream logs to see real-time output:
+In a separate terminal window, stream logs while you open and zoom `Tests/fixtures/zoom-test.md` in Finder:
 
 ```bash
 log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
 ```
 
-This will:
-1. Open the test file in QuickLook
-2. Start monitoring logs for keyboard and zoom events
-3. Show real-time log output
+Note that `log stream` only monitors real-time logs — it does not open Finder or start a QuickLook preview. Run `open -R Tests/fixtures/zoom-test.md` and press `Space` in Finder separately.
 
 Look for these log messages:
+- `readingZoom in` / `readingZoom out` / `readingZoom reset` - Native zoom step triggered
 - `performKeyEquivalent called` - Event intercepted before system
 - `handleKeyDownEvent` - Event being processed
-- `Zoom In/Out/Reset triggered` - Zoom function executed
-- `WebView scrollWheel with CMD` - Scroll zoom triggered
-- `Zoom level set to X` - JavaScript applied the zoom
 
 ### Expected Behavior
 

@@ -47,7 +47,7 @@ jobs:
               '  question       - User asking how something works',
               '',
               'COMPONENT (pick all that apply, can be empty):',
-              '  renderer       - Markdown rendering (syntax highlighting, Mermaid, KaTeX, RTL, TOC, etc.)',
+              '  renderer       - Markdown rendering (syntax highlighting, Mermaid, MathJax 4, Typst, RTL, TOC, etc.; legacy KaTeX reports also belong here)',
               '  quicklook      - macOS QuickLook extension integration, file watching, scroll, gestures',
               '  pdf-export     - PDF or HTML export functionality',
               '  window         - Window sizing, positioning, appearance',

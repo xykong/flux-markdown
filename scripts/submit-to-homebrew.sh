@@ -333,9 +333,21 @@ if ! gh repo view "$GITHUB_USER/homebrew-cask" &>/dev/null 2>&1; then
     sleep 5
 fi
 
+# R41 F-11: Strip inherited repository-routing Git environment variables before cloning and
+# throughout fork operations so an exported GIT_DIR/GIT_WORK_TREE can never target the caller repo!
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX
+
 echo "📥 Cloning your fork..."
 gh repo clone "$GITHUB_USER/homebrew-cask" "$WORK_DIR/homebrew-cask"
 cd "$WORK_DIR/homebrew-cask"
+
+EXPECTED_CLONE_ROOT=$(cd -P "$WORK_DIR/homebrew-cask" && pwd -P)
+ACTUAL_TOPLEVEL=$(git rev-parse --show-toplevel 2>/dev/null || true)
+ACTUAL_GIT_DIR=$(git rev-parse --absolute-git-dir 2>/dev/null || true)
+if [ "$ACTUAL_TOPLEVEL" != "$EXPECTED_CLONE_ROOT" ] || [ "$ACTUAL_GIT_DIR" != "$EXPECTED_CLONE_ROOT/.git" ]; then
+    echo "❌ Error: Isolated clone repository verification failed (toplevel=$ACTUAL_TOPLEVEL, git-dir=$ACTUAL_GIT_DIR, expected=$EXPECTED_CLONE_ROOT)." >&2
+    exit 1
+fi
 
 # Configure and verify trusted upstream remote, then branch DIRECTLY from upstream/master
 # so independent commits on a diverged fork master can NEVER enter the submission PR.

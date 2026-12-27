@@ -422,3 +422,76 @@ test('B-18: PR review notifications distinguish submitted, edited, and dismissed
   assert.match(dismissedMsg, /审核作者：original-reviewer/);
   assert.match(dismissedMsg, /操作者：dismiss-maintainer/);
 });
+
+test('R41 F-18: delayed submitted and edited events observed after later dismissal never attribute earlier actions to dismisser', async () => {
+  const run = {
+    id: 9041,
+    event: 'pull_request_review',
+    repository: { full_name: 'xykong/flux-markdown' },
+    pull_requests: [{ number: 410 }],
+  };
+  let timelineCalls = 0;
+  const githubLaterDismissed = {
+    rest: {
+      pulls: {
+        get: async () => ({ data: { number: 410, title: 'PR 410', html_url: `${repository.html_url}/pull/410` } }),
+        getReview: async () => ({
+          data: {
+            id: 4101,
+            user: { login: 'reviewAuthor' },
+            state: 'DISMISSED',
+            body: 'Review body',
+            html_url: `${repository.html_url}/pull/410#pullrequestreview-4101`,
+          },
+        }),
+      },
+      issues: {
+        listEventsForTimeline: async () => {
+          timelineCalls += 1;
+          return {
+            data: [
+              { event: 'review_dismissed', actor: { login: 'moderator' }, dismissed_review: { review_id: 4101 } },
+            ],
+          };
+        },
+      },
+    },
+  };
+
+  const replay = async (action) => {
+    const resolved = await resolveTrustedReviewEvent({
+      run,
+      expectedRepo: 'xykong/flux-markdown',
+      github: githubLaterDismissed,
+      event: {
+        runId: 9041,
+        eventName: 'pull_request_review',
+        payload: {
+          action,
+          repository,
+          sender: { login: 'untrusted-sender' },
+          pull_request: { number: 410, html_url: `${repository.html_url}/pull/410` },
+          review: { id: 4101, html_url: `${repository.html_url}/pull/410#pullrequestreview-4101` },
+        },
+      },
+    });
+    return buildMessage(resolved.eventName, resolved.payload).content.text;
+  };
+
+  const submittedText = await replay('submitted');
+  const editedText = await replay('edited');
+  assert.equal(timelineCalls, 0, 'submitted/edited events must not query or attribute the later dismisser');
+  assert.match(submittedText, /审核已提交（当前状态：DISMISSED，原始状态未核实）/);
+  assert.match(submittedText, /审核作者：reviewAuthor/);
+  assert.doesNotMatch(submittedText, /操作者：moderator/);
+  assert.match(editedText, /审核已修改（当前状态：DISMISSED，原始状态未核实）/);
+  assert.match(editedText, /审核作者：reviewAuthor/);
+  assert.match(editedText, /编辑者：未核实/);
+  assert.doesNotMatch(editedText, /操作者：moderator/);
+
+  const dismissedText = await replay('dismissed');
+  assert.equal(timelineCalls, 1, 'dismissed event must query timeline for dismissal actor');
+  assert.match(dismissedText, /审核 DISMISSED（已驳回）/);
+  assert.match(dismissedText, /审核作者：reviewAuthor/);
+  assert.match(dismissedText, /操作者：moderator/);
+});

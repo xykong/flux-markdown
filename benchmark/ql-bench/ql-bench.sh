@@ -475,10 +475,25 @@ try:
         detail = (err or b"").decode("utf-8", "replace").strip()
         sys.stderr.write(f"ERROR: qlmanage -t failed (rc={proc.returncode}) for {filepath}: {detail}\n")
         raise SystemExit(1)
-    # B34-39: Decode candidate PNG thumbnails outside the timed interval, verifying signature,
-    # IHDR positive dimensions, chunk CRCs, decompressible IDAT scanline payload, and IEND!
+    # B34-39 & R41 F-21: Decode candidate PNG thumbnails outside the timed interval with bounded
+    # file size, bounded dimensions, bounded streaming inflate (preventing zlib bombs), chunk CRCs,
+    # scanline filter validation, AND full PLTE + decoded palette-index verification for color type 3!
     def validate_png_thumbnail(png_path: Path) -> tuple[bool, str]:
         import struct, zlib
+        max_png_file_bytes = 16 * 1024 * 1024
+        max_dim = 8192
+        max_pixels = 16_777_216
+        max_decoded_bytes = 64 * 1024 * 1024
+        try:
+            st_png = os.lstat(png_path)
+        except OSError as exc:
+            return (False, f"cannot stat PNG ({exc})")
+        if not stat.S_ISREG(st_png.st_mode):
+            return (False, "not a regular file")
+        if st_png.st_size < 33:
+            return (False, "missing or truncated PNG signature")
+        if st_png.st_size > max_png_file_bytes:
+            return (False, f"PNG file size {st_png.st_size} exceeds bound {max_png_file_bytes}")
         raw = png_path.read_bytes()
         if len(raw) < 33 or raw[:8] != b"\x89PNG\r\n\x1a\n":
             return (False, "missing or truncated PNG signature")
@@ -487,6 +502,8 @@ try:
         bit_depth = color_type = interlace = 0
         saw_ihdr = False
         saw_iend = False
+        saw_idat = False
+        plte_entries = None
         idat_parts = []
         valid_depths = {0: {1, 2, 4, 8, 16}, 2: {8, 16}, 3: {1, 2, 4, 8}, 4: {8, 16}, 6: {8, 16}}
         channels_by_type = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
@@ -508,12 +525,25 @@ try:
                 width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", cdata)
                 if width <= 0 or height <= 0:
                     return (False, f"non-positive dimensions {width}x{height}")
+                if width > max_dim or height > max_dim or (width * height) > max_pixels:
+                    return (False, f"PNG dimensions {width}x{height} exceed bounds")
                 if color_type not in valid_depths or bit_depth not in valid_depths[color_type]:
                     return (False, f"invalid PNG color_type={color_type}/bit_depth={bit_depth}")
                 if comp != 0 or flt != 0 or interlace not in (0, 1):
                     return (False, f"invalid PNG header flags comp={comp}/flt={flt}/interlace={interlace}")
                 saw_ihdr = True
+            elif ctype == b"PLTE":
+                if plte_entries is not None:
+                    return (False, "duplicate PLTE chunk")
+                if saw_idat:
+                    return (False, "PLTE chunk appears after IDAT")
+                if length == 0 or (length % 3) != 0 or length > 768:
+                    return (False, f"invalid PLTE length {length}")
+                plte_entries = length // 3
+                if color_type == 3 and plte_entries > (1 << bit_depth):
+                    return (False, f"PLTE entry count {plte_entries} exceeds 2^{bit_depth}")
             elif ctype == b"IDAT":
+                saw_idat = True
                 idat_parts.append(cdata)
             elif ctype == b"IEND":
                 if length != 0:
@@ -522,24 +552,17 @@ try:
                 break
         if not saw_ihdr or not saw_iend or not idat_parts:
             return (False, "incomplete PNG stream (missing IHDR, IDAT, or IEND)")
-        try:
-            pixels = zlib.decompress(b"".join(idat_parts))
-        except zlib.error as exc:
-            return (False, f"corrupt IDAT stream ({exc})")
+        if color_type == 3 and plte_entries is None:
+            return (False, "indexed PNG (color_type=3) missing required PLTE palette")
+
         bpp = channels_by_type[color_type] * bit_depth
+        # Compute exact expected decoded byte length BEFORE decompressing!
+        passes = []
         if interlace == 0:
             row_bytes = (width * bpp + 7) // 8
-            stride = 1 + row_bytes
-            expected_len = height * stride
-            if len(pixels) != expected_len:
-                return (False, f"decoded pixel buffer length {len(pixels)} != expected {expected_len}")
-            # B35-17: Validate EVERY scanline filter byte is in the PNG spec range 0..4!
-            for row_idx in range(height):
-                fbyte = pixels[row_idx * stride]
-                if fbyte > 4:
-                    return (False, f"invalid PNG scanline filter byte {fbyte} at row {row_idx}")
+            passes.append((width, height, row_bytes))
+            expected_len = height * (1 + row_bytes)
         else:
-            # B35-17: Validate exact Adam7 pass dimensions, total byte count, AND every scanline filter byte!
             adam7 = (
                 (0, 0, 8, 8),
                 (0, 4, 8, 8),
@@ -549,24 +572,99 @@ try:
                 (0, 1, 2, 2),
                 (1, 0, 2, 1),
             )
-            offset = 0
-            for pass_idx, (r0, c0, r_step, c_step) in enumerate(adam7):
+            expected_len = 0
+            for r0, c0, r_step, c_step in adam7:
                 p_h = (height - r0 + r_step - 1) // r_step if height > r0 else 0
                 p_w = (width - c0 + c_step - 1) // c_step if width > c0 else 0
                 if p_h == 0 or p_w == 0:
                     continue
                 p_row_bytes = (p_w * bpp + 7) // 8
-                p_stride = 1 + p_row_bytes
-                pass_len = p_h * p_stride
-                if offset + pass_len > len(pixels):
-                    return (False, f"truncated Adam7 pass {pass_idx + 1} (need {offset + pass_len}, have {len(pixels)})")
-                for row_idx in range(p_h):
-                    fbyte = pixels[offset + row_idx * p_stride]
-                    if fbyte > 4:
-                        return (False, f"invalid Adam7 pass {pass_idx + 1} filter byte {fbyte} at row {row_idx}")
-                offset += pass_len
-            if offset != len(pixels):
-                return (False, f"decoded Adam7 pixel buffer length {len(pixels)} != expected {offset}")
+                passes.append((p_w, p_h, p_row_bytes))
+                expected_len += p_h * (1 + p_row_bytes)
+        if expected_len > max_decoded_bytes:
+            return (False, f"expected decoded PNG payload {expected_len} exceeds bound {max_decoded_bytes}")
+
+        # Bounded streaming inflate: never allocate more than expected_len + 1 bytes!
+        decomp = zlib.decompressobj()
+        out_chunks = []
+        total_out = 0
+        try:
+            for part in idat_parts:
+                remaining = (expected_len + 1) - total_out
+                if remaining <= 0:
+                    return (False, f"decoded PNG payload exceeds expected {expected_len} bytes")
+                chunk = decomp.decompress(part, remaining)
+                total_out += len(chunk)
+                if total_out > expected_len or decomp.unconsumed_tail:
+                    return (False, f"decoded PNG payload exceeds expected {expected_len} bytes")
+                out_chunks.append(chunk)
+            tail = decomp.flush((expected_len + 1) - total_out)
+            total_out += len(tail)
+            if total_out > expected_len or not decomp.eof:
+                return (False, f"corrupt or excess IDAT stream (len={total_out}, expected={expected_len}, eof={decomp.eof})")
+            out_chunks.append(tail)
+        except zlib.error as exc:
+            return (False, f"corrupt IDAT stream ({exc})")
+        pixels = b"".join(out_chunks)
+        if len(pixels) != expected_len:
+            return (False, f"decoded pixel buffer length {len(pixels)} != expected {expected_len}")
+
+        def paeth(a: int, b: int, c: int) -> int:
+            p = a + b - c
+            pa = abs(p - a)
+            pb = abs(p - b)
+            pc = abs(p - c)
+            if pa <= pb and pa <= pc:
+                return a
+            return b if pb <= pc else c
+
+        offset = 0
+        filter_bpp = max(1, bpp // 8)
+        for pass_idx, (p_w, p_h, p_row_bytes) in enumerate(passes):
+            stride = 1 + p_row_bytes
+            prev_row = bytearray(p_row_bytes)
+            for row_idx in range(p_h):
+                fbyte = pixels[offset]
+                if fbyte > 4:
+                    return (False, f"invalid PNG scanline filter byte {fbyte} at pass {pass_idx + 1} row {row_idx}")
+                if color_type == 3:
+                    raw_row = pixels[offset + 1:offset + stride]
+                    recon = bytearray(p_row_bytes)
+                    for i in range(p_row_bytes):
+                        x = raw_row[i]
+                        a = recon[i - filter_bpp] if i >= filter_bpp else 0
+                        b = prev_row[i]
+                        c = prev_row[i - filter_bpp] if i >= filter_bpp else 0
+                        if fbyte == 0:
+                            val = x
+                        elif fbyte == 1:
+                            val = (x + a) & 0xFF
+                        elif fbyte == 2:
+                            val = (x + b) & 0xFF
+                        elif fbyte == 3:
+                            val = (x + ((a + b) >> 1)) & 0xFF
+                        else:
+                            val = (x + paeth(a, b, c)) & 0xFF
+                        recon[i] = val
+                    prev_row = recon
+                    # Verify every decoded palette index is within [0, plte_entries - 1]!
+                    if bit_depth == 8:
+                        for px in range(p_w):
+                            if recon[px] >= plte_entries:
+                                return (False, f"palette index {recon[px]} out of range (PLTE has {plte_entries} entries)")
+                    else:
+                        mask = (1 << bit_depth) - 1
+                        per_byte = 8 // bit_depth
+                        px = 0
+                        for byte_val in recon:
+                            for shift_idx in range(per_byte - 1, -1, -1):
+                                if px >= p_w:
+                                    break
+                                idx_val = (byte_val >> (shift_idx * bit_depth)) & mask
+                                if idx_val >= plte_entries:
+                                    return (False, f"palette index {idx_val} out of range (PLTE has {plte_entries} entries)")
+                                px += 1
+                offset += stride
         return (True, f"{width}x{height}")
 
     valid_pngs = []
@@ -621,14 +719,42 @@ PYEOF
     return "$rc"
 }
 
-# ─── Python stats (portable, no jq needed) ────────────────────────────────────
+# ─── Python stats (portable, streamed from file/stdin — R41 F-22 avoids argv E2BIG!) ──
 compute_stats_json() {
-    local samples_csv="$1"
-    python3 - "$samples_csv" <<'PYEOF'
+    local mode="csv"
+    local src="${1:-}"
+    if [[ "$src" == "--file" ]]; then
+        mode="file"
+        src="${2:-}"
+    elif [[ "$src" == "-" ]]; then
+        mode="stdin"
+        src=""
+    fi
+    python3 - "$mode" "$src" <<'PYEOF'
 import sys, json, math
 
-csv = sys.argv[1]
-samples = [float(x) for x in csv.split(',') if x.strip()]
+mode = sys.argv[1]
+src = sys.argv[2]
+samples = []
+if mode == "file":
+    with open(src, "r", encoding="utf-8") as fh:
+        for line in fh:
+            for tok in line.replace(",", "\n").splitlines():
+                tok = tok.strip()
+                if tok:
+                    samples.append(float(tok))
+elif mode == "stdin":
+    for line in sys.stdin:
+        for tok in line.replace(",", "\n").splitlines():
+            tok = tok.strip()
+            if tok:
+                samples.append(float(tok))
+else:
+    for tok in src.split(","):
+        tok = tok.strip()
+        if tok:
+            samples.append(float(tok))
+
 if not samples:
     print('{}')
     sys.exit(0)
@@ -671,8 +797,12 @@ benchmark_fixture() {
     log ""
     log "  📄 $fixture_name (${size_kb}KB)"
 
-    local cold_samples=()
-    local warm_samples=()
+    local cold_count=0
+    local warm_count=0
+    local cold_samples_file="$TEMP_DIR/.cold-samples.txt"
+    local warm_samples_file="$TEMP_DIR/.warm-samples.txt"
+    : > "$cold_samples_file"
+    : > "$warm_samples_file"
 
     local cold_out="$TEMP_DIR/cold"
     local ms_file="$TEMP_DIR/.last-sample-ms"
@@ -696,7 +826,8 @@ benchmark_fixture() {
         else
             idx=$((i - cold_warmup))
             log "     [cold-${idx}] ${ms}ms"
-            cold_samples+=("$ms")
+            printf '%s\n' "$ms" >> "$cold_samples_file"
+            cold_count=$((cold_count + 1))
             if ((idx + 1 >= BENCH_RUNS)); then break; fi
         fi
     done
@@ -727,20 +858,19 @@ benchmark_fixture() {
         fi
         rm -f "$warm_out"/*.png 2>/dev/null || true
         log "     [warm-${i}] ${ms}ms"
-        warm_samples+=("$ms")
+        printf '%s\n' "$ms" >> "$warm_samples_file"
+        warm_count=$((warm_count + 1))
     done
 
-    if (( ${#cold_samples[@]} != BENCH_RUNS || ${#warm_samples[@]} != BENCH_RUNS )); then
-        log "ERROR: Sample count mismatch for $fixture_name (cold=${#cold_samples[@]}, warm=${#warm_samples[@]}, expected=$BENCH_RUNS)"
+    if (( cold_count != BENCH_RUNS || warm_count != BENCH_RUNS )); then
+        log "ERROR: Sample count mismatch for $fixture_name (cold=${cold_count}, warm=${warm_count}, expected=$BENCH_RUNS)"
         return 1
     fi
 
-    local cold_csv warm_csv cold_stats warm_stats
-    cold_csv=$(IFS=','; echo "${cold_samples[*]}")
-    warm_csv=$(IFS=','; echo "${warm_samples[*]}")
-
-    cold_stats=$(compute_stats_json "$cold_csv") || return $?
-    warm_stats=$(compute_stats_json "$warm_csv") || return $?
+    local cold_stats warm_stats
+    cold_stats=$(compute_stats_json --file "$cold_samples_file") || return $?
+    warm_stats=$(compute_stats_json --file "$warm_samples_file") || return $?
+    rm -f "$cold_samples_file" "$warm_samples_file" || true
 
     # B-16: Serialize each fixture row as structured JSON (never `|`-delimited text) using the
     # fixture-root-relative path as the unique identifier so nested directories and filenames with `|`
