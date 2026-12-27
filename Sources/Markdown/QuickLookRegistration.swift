@@ -26,6 +26,7 @@ enum CLIArgumentMode: Equatable {
     case gui
     case registerOnly
     case defaultMDState
+    case defaultMDRoles
     case reconcileEditorState(baselinePath: String)
     case repairQuickLook(editorStateJSON: String?)
     case quickLookDiagnostics
@@ -37,6 +38,7 @@ enum CLIArgumentMode: Equatable {
 enum CLIArgumentRouter {
     private static let knownModes: Set<String> = [
         "--default-md-state",
+        "--default-md-roles",
         "--reconcile-editor-state",
         "--repair-quicklook",
         "--quicklook-diagnostics",
@@ -136,7 +138,7 @@ enum CLIArgumentRouter {
                         return .invalid(message: "Usage: FluxMarkdown --reconcile-editor-state <path>", mode: "--reconcile-editor-state")
                     case "--quicklook-self-test":
                         return .invalid(message: "Usage: FluxMarkdown --quicklook-self-test [--probe-token <uuid>]", mode: "--quicklook-self-test")
-                    case "--default-md-state", "--quicklook-diagnostics", "--register-only":
+                    case "--default-md-state", "--default-md-roles", "--quicklook-diagnostics", "--register-only":
                         return .invalid(message: "Unexpected arguments for \(flagName)", mode: flagName)
                     case "--editor-state", "--probe-token":
                         return .invalid(message: "Option \(flagName) requires a mode flag")
@@ -156,6 +158,9 @@ enum CLIArgumentRouter {
         case "--default-md-state":
             guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --default-md-state", mode: first) }
             return .defaultMDState
+        case "--default-md-roles":
+            guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --default-md-roles", mode: first) }
+            return .defaultMDRoles
         case "--reconcile-editor-state":
             guard rest.count == 1, !rest[0].isEmpty else {
                 return .invalid(message: "Usage: FluxMarkdown --reconcile-editor-state <path>", mode: "--reconcile-editor-state")
@@ -549,6 +554,11 @@ enum QuickLookRegistration {
         case unrepresentable(types: [String])
     }
 
+    enum EditorRoleStateCaptureResult: Equatable {
+        case valid([String: [String: String]])
+        case unrepresentable(types: [String])
+    }
+
     /// Captures the default Markdown editor snapshot using the EXACT same validation grammar as
     /// `--repair-quicklook` so `--default-md-state` never emits JSON that repair will reject (H24-28).
     /// Absent handlers are omitted cleanly; handlers outside the dotted <=128-byte grammar fail explicitly.
@@ -562,6 +572,89 @@ enum QuickLookRegistration {
             return .unrepresentable(types: invalidTypes)
         }
         return .valid(raw)
+    }
+
+    /// Captures per-role (`all`, `viewer`, `editor`) default Markdown handlers across all supported
+    /// Markdown UTIs so split viewer/editor configurations are never flattened (R40 build_scripts_tests F-02).
+    static func editorRoleState(
+        roleHandlers: (String) -> EditorRoleHandlers = currentRoleHandlers,
+        handlers: [[String: Any]] = savedEditorHandlers()
+    ) -> [String: [String: String]] {
+        var result: [String: [String: String]] = [:]
+        let appIdentifier = "com.xykong.Markdown"
+        for type in types {
+            let entries = handlers.filter { ($0["LSHandlerContentType"] as? String) == type }
+            let explicitSelf = entries.contains {
+                ($0["LSHandlerRoleAll"] as? String)?.caseInsensitiveCompare(appIdentifier) == .orderedSame
+            }
+            let savedRoles = entries.flatMap { entry in
+                ["LSHandlerRoleAll", "LSHandlerRoleViewer", "LSHandlerRoleEditor", "LSHandlerRoleShell"].compactMap { entry[$0] }
+            }
+            if explicitSelf && savedRoles.allSatisfy({ ($0 as? String)?.caseInsensitiveCompare(appIdentifier) == .orderedSame }) {
+                result[type] = [
+                    "all": appIdentifier,
+                    "viewer": appIdentifier,
+                    "editor": appIdentifier,
+                ]
+                continue
+            }
+            let live = roleHandlers(type)
+            var roleMap: [String: String] = [:]
+            if let all = live.all { roleMap["all"] = all }
+            if let viewer = live.viewer { roleMap["viewer"] = viewer }
+            if let editor = live.editor { roleMap["editor"] = editor }
+            if !roleMap.isEmpty {
+                result[type] = roleMap
+            }
+        }
+        return result
+    }
+
+    static func captureValidatedEditorRoleState(
+        roleHandlers: (String) -> EditorRoleHandlers = currentRoleHandlers,
+        handlers: [[String: Any]] = savedEditorHandlers()
+    ) -> EditorRoleStateCaptureResult {
+        let raw = editorRoleState(roleHandlers: roleHandlers, handlers: handlers)
+        let invalidTypes = raw.keys.filter { uti in
+            guard types.contains(uti), let roleMap = raw[uti] else { return true }
+            return !roleMap.allSatisfy { roleName, bundleID in
+                ["all", "viewer", "editor"].contains(roleName) && isValidBundleIdentifier(bundleID)
+            }
+        }.sorted()
+        guard invalidTypes.isEmpty else {
+            return .unrepresentable(types: invalidTypes)
+        }
+        return .valid(raw)
+    }
+
+    /// Parses either a legacy flat `[uti: bundleID]` `--editor-state` JSON object or a role-aware
+    /// `{"format":"role-handlers","schemaVersion":1,"roles":{...}}` payload (R40 F-02).
+    static func parseExplicitEditorStateArgument(
+        _ json: String
+    ) -> (flatEditors: [String: String]?, roleMap: [String: [String: String]]?)? {
+        guard let data = json.data(using: .utf8),
+              let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let format = rawObj["format"] as? String, format == "role-handlers" {
+            guard Set(rawObj.keys) == Set(["format", "schemaVersion", "roles"]),
+                  strictInt(rawObj["schemaVersion"]) == 1,
+                  let roles = rawObj["roles"] as? [String: [String: String]],
+                  validEditorRoleMap(roles) else {
+                return nil
+            }
+            var flat: [String: String] = [:]
+            for (uti, roleDict) in roles {
+                if let primary = roleDict["all"] ?? roleDict["editor"] ?? roleDict["viewer"] {
+                    flat[uti] = primary
+                }
+            }
+            return (flatEditors: flat, roleMap: roles)
+        }
+        guard let flat = rawObj as? [String: String], validEditorState(flat) else {
+            return nil
+        }
+        return (flatEditors: flat, roleMap: nil)
     }
 
     struct EditorRoleHandlers: Equatable {
@@ -1182,10 +1275,15 @@ enum QuickLookRegistration {
         }
     }
 
+    private enum CoordinatedLedgerLockScope: Equatable {
+        case global
+        case ledger
+    }
+
     private enum CoordinatedLedgerLockOutcome<T> {
         case acquired(T)
-        case lockBusy
-        case lockFailed
+        case lockBusy(scope: CoordinatedLedgerLockScope)
+        case lockFailed(scope: CoordinatedLedgerLockScope)
     }
 
     private static func withCoordinatedLedgerLock<T>(
@@ -1205,7 +1303,7 @@ enum QuickLookRegistration {
         // (when distinct) in fixed canonical order under one shared monotonic deadline (H17-09, H17-10).
         let globalMutex = inProcessTimedLock(for: globalLockURL)
         guard globalMutex.lock(until: deadlineUptimeNs) else {
-            return .lockBusy
+            return .lockBusy(scope: .global)
         }
         defer { globalMutex.unlock() }
 
@@ -1214,9 +1312,9 @@ enum QuickLookRegistration {
         case .acquired(let fd):
             globalFD = fd
         case .busy:
-            return .lockBusy
+            return .lockBusy(scope: .global)
         case .failed:
-            return .lockFailed
+            return .lockFailed(scope: .global)
         }
         defer {
             _ = flock(globalFD, LOCK_UN)
@@ -1226,7 +1324,7 @@ enum QuickLookRegistration {
         if perLedgerLockURL.path != globalLockURL.path {
             let ledgerMutex = inProcessTimedLock(for: perLedgerLockURL)
             guard ledgerMutex.lock(until: deadlineUptimeNs) else {
-                return .lockBusy
+                return .lockBusy(scope: .ledger)
             }
             defer { ledgerMutex.unlock() }
 
@@ -1235,9 +1333,9 @@ enum QuickLookRegistration {
             case .acquired(let fd):
                 ledgerFD = fd
             case .busy:
-                return .lockBusy
+                return .lockBusy(scope: .ledger)
             case .failed:
-                return .lockFailed
+                return .lockFailed(scope: .ledger)
             }
             defer {
                 _ = flock(ledgerFD, LOCK_UN)
@@ -2218,6 +2316,7 @@ enum QuickLookRegistration {
     static func repair(
         appURL: URL,
         explicitEditors: [String: String]? = nil,
+        explicitEditorRoles: [String: [String: String]]? = nil,
         captureEditors: () -> [String: String] = { editorState() },
         currentEditorProvider: (String) -> String? = currentEditor,
         setEditorProvider: (String, String) -> OSStatus = setEditor,
@@ -2235,6 +2334,9 @@ enum QuickLookRegistration {
         let extensionURL = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
         let appIdentifier = "com.xykong.Markdown"
         if let explicitEditors, !validEditorState(explicitEditors) {
+            result.errors.append("invalid-app-or-editor-state"); return result
+        }
+        if let explicitEditorRoles, !validEditorRoleMap(explicitEditorRoles) {
             result.errors.append("invalid-app-or-editor-state"); return result
         }
         guard appURL.isFileURL, appURL.pathExtension == "app",
@@ -2285,6 +2387,7 @@ enum QuickLookRegistration {
                 extensionURL: extensionURL,
                 appIdentifier: appIdentifier,
                 explicitEditors: explicitEditors,
+                explicitEditorRoles: explicitEditorRoles,
                 captureEditors: captureEditors,
                 currentEditorProvider: currentEditorProvider,
                 setEditorProvider: setEditorProvider,
@@ -2317,6 +2420,7 @@ enum QuickLookRegistration {
         extensionURL: URL,
         appIdentifier: String,
         explicitEditors: [String: String]?,
+        explicitEditorRoles: [String: [String: String]]? = nil,
         captureEditors: () -> [String: String],
         currentEditorProvider: (String) -> String?,
         setEditorProvider: (String, String) -> OSStatus,
@@ -2457,6 +2561,20 @@ enum QuickLookRegistration {
         }
 
         func computeUnifiedRoleTargets(for uti: String, targets: [String: String]) -> EditorRoleHandlers {
+            if let explicitRoles = explicitEditorRoles?[uti] {
+                let pre = preRegisterRoles[uti]
+                func resolveRole(saved: String?, live: String?) -> String? {
+                    if preserveConcurrentExplicitEditors, let live, !isSelfApp(live), !sameApp(live, saved) {
+                        return live
+                    }
+                    return saved ?? live
+                }
+                return EditorRoleHandlers(
+                    all: resolveRole(saved: explicitRoles["all"], live: pre?.all),
+                    viewer: resolveRole(saved: explicitRoles["viewer"], live: pre?.viewer),
+                    editor: resolveRole(saved: explicitRoles["editor"], live: pre?.editor)
+                )
+            }
             if explicitSelfTypes.contains(uti) {
                 return EditorRoleHandlers(all: appIdentifier, viewer: appIdentifier, editor: appIdentifier)
             }
@@ -2498,7 +2616,7 @@ enum QuickLookRegistration {
         }
 
         var serializedPreEditorRoles: [String: [String: String]] = [:]
-        for uti in types where preRegisterRoles[uti] != nil || explicitSelfTypes.contains(uti) {
+        for uti in types where preRegisterRoles[uti] != nil || explicitSelfTypes.contains(uti) || explicitEditorRoles?[uti] != nil {
             let unified = computeUnifiedRoleTargets(for: uti, targets: effectiveLedgerEditors)
             var dict: [String: String] = [:]
             if let a = unified.all { dict["all"] = a }
@@ -3678,26 +3796,48 @@ enum QuickLookRegistration {
         }
 
         let lockOutcome = withCoordinatedLedgerLock(for: baselineURL, createParentDirectory: false) { () -> EditorBaselineReconcileOutcome in
-            let data: Data
+            let rawObj: [String: Any]
             switch readBoundedLedgerFile(at: baselineURL) {
             case .data(let loaded):
-                data = loaded
-            case .missing, .unreadable:
+                guard let parsed = try? JSONSerialization.jsonObject(with: loaded) as? [String: Any] else {
+                    return .failed(stage: "reconcile-read-baseline", reason: .invalidInput)
+                }
+                rawObj = parsed
+            case .missing:
                 return .failed(stage: "reconcile-read-baseline", reason: .operationFailed)
-            }
-            guard let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return .failed(stage: "reconcile-read-baseline", reason: .invalidInput)
+            case .unreadable:
+                // R40 F-05: Share the bounded 2 MiB valid legacy schema-2 recovery reader with
+                // `--reconcile-editor-state` while keeping the 256 KiB cap for flat, role-handlers,
+                // schema-1, invalid, or >2 MiB files.
+                guard case .data(let legacyData) = readBoundedLedgerFile(at: baselineURL, maxBytes: maxLegacyOversizedLedgerRecoveryBytes),
+                      let legacyJSON = try? JSONSerialization.jsonObject(with: legacyData) as? [String: Any],
+                      strictInt(legacyJSON["schemaVersion"]) == 2,
+                      let legacyTxID = legacyJSON["transactionID"] as? String, !legacyTxID.isEmpty,
+                      ((legacyJSON["transactionState"] as? String) == "committed" || validateCompleteActiveV2Ledger(legacyJSON)) else {
+                    return .failed(stage: "reconcile-read-baseline", reason: .operationFailed)
+                }
+                rawObj = legacyJSON
             }
 
+            let isRoleHandlersBaseline = (rawObj["format"] as? String) == "role-handlers"
             let ledgerKeys: Set<String> = [
                 "schemaVersion", "transactionID", "transactionState",
                 "editorsRestored", "preEditorRoles", "preEditors"
             ]
-            let isLedgerObject = !ledgerKeys.isDisjoint(with: rawObj.keys)
+            let isLedgerObject = !isRoleHandlersBaseline && !ledgerKeys.isDisjoint(with: rawObj.keys)
 
             let decodedRoles: [String: [String: String]]?
             let decodedLegacy: [String: String]?
-            if isLedgerObject {
+            if isRoleHandlersBaseline {
+                guard Set(rawObj.keys) == Set(["format", "schemaVersion", "roles"]),
+                      strictInt(rawObj["schemaVersion"]) == 1,
+                      let roles = rawObj["roles"] as? [String: [String: String]],
+                      validEditorRoleMap(roles) else {
+                    return .failed(stage: "reconcile-read-baseline", reason: .invalidInput)
+                }
+                decodedRoles = roles
+                decodedLegacy = nil
+            } else if isLedgerObject {
                 let classification = classifyRepairLedgerRecord(rawObj)
                 switch classification {
                 case .unsupportedSchema, .invalid:
@@ -3819,10 +3959,12 @@ enum QuickLookRegistration {
         switch lockOutcome {
         case .acquired(let result):
             return result
-        case .lockBusy:
-            return .failed(stage: "reconcile-lock-busy", reason: .operationFailed)
-        case .lockFailed:
-            return .failed(stage: "reconcile-lock-failed", reason: .operationFailed)
+        case .lockBusy(let scope):
+            let stage = (scope == .global) ? "reconcile-global-lock-busy" : "reconcile-lock-busy"
+            return .failed(stage: stage, reason: .operationFailed)
+        case .lockFailed(let scope):
+            let stage = (scope == .global) ? "reconcile-global-lock-failed" : "reconcile-lock-failed"
+            return .failed(stage: stage, reason: .operationFailed)
         }
     }
 
@@ -3842,10 +3984,14 @@ enum QuickLookRegistration {
         ) == .succeeded
     }
 
-    static func repairCurrentApp(editors: [String: String]? = nil) -> QuickLookRepairResult {
+    static func repairCurrentApp(
+        editors: [String: String]? = nil,
+        editorRoles: [String: [String: String]]? = nil
+    ) -> QuickLookRepairResult {
         repair(
             appURL: Bundle.main.bundleURL,
             explicitEditors: editors,
+            explicitEditorRoles: editorRoles,
             roleHandlersProvider: { currentRoleHandlers($0) },
             setRoleHandlerProvider: { setRoleHandler($0, role: $1, $2) }
         )

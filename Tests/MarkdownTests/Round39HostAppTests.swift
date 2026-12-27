@@ -401,8 +401,12 @@ final class Round39HostAppTests: XCTestCase {
         XCTAssertTrue(waitUntil { !win.isSpillSaveInFlightForTesting && !FeedbackMaterialWindow.hasOpenRetainedWindow(for: id) })
         XCTAssertTrue(FeedbackMaterialWindow.hasClosedVerifiedBacking(for: id))
 
-        // 1. Quit with UNCHANGED parent A -> must skip write AND keep active B & alternate A byte-for-byte intact!
-        let wroteOnUnchanged = FeedbackMaterialWindow.persistGeneralDraftOnTermination(
+        // 1. Quit with UNCHANGED parent A -> revalidates on-disk backing without rewriting AND keeps active B & alternate A byte-for-byte intact (F-03, R40 F-03)!
+        let filesBeforeUnchanged = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }
+        XCTAssertEqual(filesBeforeUnchanged.count, 1)
+        let revBeforeUnchanged = try XCTUnwrap(PrivateFileWriter.lstatRevision(at: filesBeforeUnchanged[0]))
+        let scheduledOnUnchanged = FeedbackMaterialWindow.persistGeneralDraftOnTermination(
             incidentID: id,
             notes: parentDraft.notes,
             notesEditRevision: parentDraft.textEditRevision,
@@ -413,11 +417,13 @@ final class Round39HostAppTests: XCTestCase {
             userEditedDiagnostics: parentDraft.userEditedDiagnostics,
             customDiagnostics: parentDraft.customDiagnostics
         )
-        XCTAssertFalse(wroteOnUnchanged, "F-03: Unchanged parent A already matching retained alternate must skip rewrite")
+        XCTAssertTrue(scheduledOnUnchanged, "R40 F-03: Unchanged parent A revalidates backing file on disk under lock")
+        XCTAssertTrue(waitUntil { !FeedbackMaterialWindow.hasPendingSpillSaves })
 
         let files1 = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }
         XCTAssertEqual(files1.count, 1)
+        XCTAssertEqual(PrivateFileWriter.lstatRevision(at: files1[0]), revBeforeUnchanged, "F-03: Unchanged parent A must reuse intact backing without rewriting")
         let decoded1 = try JSONDecoder().decode(FeedbackMaterialWindow.PreservedMaterialState.self, from: Data(contentsOf: files1[0]))
         XCTAssertEqual(decoded1.sampleSlot.text, "SAMPLE_BODY_B")
         XCTAssertEqual(decoded1.notes, "NOTES_B_REV2", "F-03: Active B's notes must survive quit intact")

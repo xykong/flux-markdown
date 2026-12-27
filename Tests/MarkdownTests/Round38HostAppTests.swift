@@ -677,9 +677,10 @@ final class Round38HostAppTests: XCTestCase {
         let filesAfterQuit1 = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }
         XCTAssertEqual(filesAfterQuit1.count, 1)
+        let revAfterQuit1 = try XCTUnwrap(PrivateFileWriter.lstatRevision(at: filesAfterQuit1[0]))
 
-        // Quit #2 and #3 with unchanged parent -> no redundant writes and still exactly 1 file!
-        XCTAssertFalse(FeedbackMaterialWindow.persistGeneralDraftOnTermination(
+        // Quit #2 and #3 with unchanged parent -> revalidates on-disk backing without rewriting and keeps exactly 1 intact file (H-07, R40 F-03)!
+        XCTAssertTrue(FeedbackMaterialWindow.persistGeneralDraftOnTermination(
             incidentID: id,
             notes: "PARENT_NOTES_V1",
             notesEditRevision: 2,
@@ -690,9 +691,11 @@ final class Round38HostAppTests: XCTestCase {
             userEditedDiagnostics: false,
             customDiagnostics: nil
         ))
+        XCTAssertTrue(waitUntil { !FeedbackMaterialWindow.hasPendingSpillSaves })
         let filesAfterQuit2 = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }
         XCTAssertEqual(filesAfterQuit2.count, 1, "H-07: Unchanged retry must NOT create duplicate conflict files")
+        XCTAssertEqual(PrivateFileWriter.lstatRevision(at: filesAfterQuit2[0]), revAfterQuit1, "R40 F-03: Intact backing must be reused without rewriting")
 
         // Quit #4 WITH a parent edit -> atomically replaces verified backing (still 1 file, containing BOTH sample + V2 notes!).
         XCTAssertTrue(FeedbackMaterialWindow.persistGeneralDraftOnTermination(

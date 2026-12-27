@@ -3817,7 +3817,8 @@ struct MarkdownWebView: NSViewRepresentable {
             lastShowCopyButtons = showCopyButtons
             lastNativeToolbarWidth = nativeToolbarWidth
 
-            let isStandaloneMermaid = (viewMode == .preview && fileURL?.pathExtension.lowercased() == "mmd")
+            let isStandaloneMermaidFile = (fileURL?.pathExtension.lowercased() == "mmd")
+            let hasVirtualMermaidWrapper = (viewMode == .preview && isStandaloneMermaidFile)
             let preparedContent = WebRendererHost.prepareRenderContent(content, for: fileURL, isSourceView: viewMode == .source)
             guard let contentData = try? JSONSerialization.data(withJSONObject: [preparedContent], options: []),
                   let contentJsonArray = String(data: contentData, encoding: .utf8) else {
@@ -4272,10 +4273,11 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                     }
 
-                    // H35-07: Freeze captured format and `.head` vs `.full` window scope when
-                    // staging feedback context so truncated >500 KiB TSV captures are labeled and
-                    // packaged accurately as partial previews rather than full documents.
-                    let stagedFormat: FeedbackDocumentFormat = isStandaloneMermaid
+                    // H35-07 & R40 F-07: Freeze captured format from the document URL independently
+                    // of Preview's virtual Markdown fence wrapper so Source view inline failures
+                    // still package standalone `.mmd` files as `document.mmd` with Mermaid metadata,
+                    // while wrapper line offsets apply only in Preview where the fence is injected.
+                    let stagedFormat: FeedbackDocumentFormat = isStandaloneMermaidFile
                         ? .mermaid
                         : (fileURL?.pathExtension.lowercased() == "tsv" ? .tsv : .markdown)
                     let stagedScope: FeedbackPreviewWindowScope = capturedTruncated ? .head : .full
@@ -4283,7 +4285,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         forGeneration: feedbackGeneration,
                         sourceContext: { (content, fileURL) },
                         sourceLineOffset: nil,
-                        sourceVirtualWrapperLines: isStandaloneMermaid ? { (leading: 1, trailing: 1) } : nil,
+                        sourceVirtualWrapperLines: hasVirtualMermaidWrapper ? { (leading: 1, trailing: 1) } : nil,
                         sourceWindowMetadata: { (format: stagedFormat, scope: stagedScope, startLineUnknown: false) },
                         captureSettingsOverrides: nil
                     )

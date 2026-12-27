@@ -201,13 +201,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         var customDiagnostics: String?
         var notes: String
         var textEditRevision: UInt64
+        /// True when `notes` was automatically copied/synced from the parent general report rather
+        /// than retained as an independent Keep Both version (R40 F-01).
+        var notesCopiedFromParent: Bool = true
         var alternateSnapshot: RetainedConflictSnapshot? = nil
         var additionalAlternates: [RetainedConflictSnapshot] = []
 
         enum CodingKeys: String, CodingKey {
             case stateVersion, activeSnapshotID, liveParentOwnerSnapshotID, sampleSlot, documentSlot, previousDocumentSlot
             case activeModeIndex, includeDiagnostics, diagnosticsEditRevision, diagnosticsContentRevision
-            case explicitDiagnosticsChoice, userEditedDiagnostics, customDiagnostics, notes, textEditRevision
+            case explicitDiagnosticsChoice, userEditedDiagnostics, customDiagnostics, notes, textEditRevision, notesCopiedFromParent
             case alternateSnapshot, additionalAlternates
         }
 
@@ -227,6 +230,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             customDiagnostics: String?,
             notes: String,
             textEditRevision: UInt64,
+            notesCopiedFromParent: Bool = true,
             alternateSnapshot: RetainedConflictSnapshot? = nil,
             additionalAlternates: [RetainedConflictSnapshot] = []
         ) {
@@ -245,6 +249,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             self.customDiagnostics = customDiagnostics
             self.notes = notes
             self.textEditRevision = textEditRevision
+            self.notesCopiedFromParent = notesCopiedFromParent
             self.alternateSnapshot = alternateSnapshot
             self.additionalAlternates = additionalAlternates
         }
@@ -266,6 +271,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             customDiagnostics = try c.decodeIfPresent(String.self, forKey: .customDiagnostics)
             notes = try c.decode(String.self, forKey: .notes)
             textEditRevision = try c.decode(UInt64.self, forKey: .textEditRevision)
+            if let decodedCopied = try c.decodeIfPresent(Bool.self, forKey: .notesCopiedFromParent) {
+                notesCopiedFromParent = decodedCopied
+            } else if let ownerID = liveParentOwnerSnapshotID, let activeID = activeSnapshotID {
+                notesCopiedFromParent = (ownerID == activeID)
+            } else {
+                notesCopiedFromParent = true
+            }
             alternateSnapshot = try c.decodeIfPresent(RetainedConflictSnapshot.self, forKey: .alternateSnapshot)
             additionalAlternates = try c.decodeIfPresent([RetainedConflictSnapshot].self, forKey: .additionalAlternates) ?? []
         }
@@ -300,7 +312,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 userEditedDiagnostics: userEditedDiagnostics,
                 customDiagnostics: customDiagnostics,
                 notes: notes,
-                textEditRevision: textEditRevision
+                textEditRevision: textEditRevision,
+                notesCopiedFromParent: notesCopiedFromParent
             )
         }
 
@@ -1613,18 +1626,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             return persistUnsavedStateOnTermination(for: incidentID, state: merged)
         }
         if let backing = closedVerifiedBackingByIncident[incidentID] {
-            if backing.matchesParentMetadata(
-                notes: notes,
-                notesEditRevision: notesEditRevision,
-                includeDiagnostics: includeDiagnostics,
-                diagnosticsEditRevision: diagnosticsEditRevision,
-                diagnosticsContentRevision: diagnosticsContentRevision,
-                explicitDiagnosticsChoice: explicitDiagnosticsChoice,
-                userEditedDiagnostics: userEditedDiagnostics,
-                customDiagnostics: customDiagnostics
-            ) {
-                return false
-            }
+            // R40 F-03: Always revalidate the cached backing file on disk under `.spill.lock`
+            // even when parent metadata matches so a file that disappeared or changed after an
+            // earlier cancelled quit is saved again (or preserved if diverged) instead of skipping.
             let parentOverlay = mergedStateForGeneralDraftTermination(
                 incidentID: incidentID,
                 notes: notes,
@@ -1682,6 +1686,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             if notesEditRevision > s.textEditRevision || (notesEditRevision == s.textEditRevision && !utf8Equal(s.notes, notes)) {
                 s.notes = notes
                 s.textEditRevision = notesEditRevision
+                s.notesCopiedFromParent = true
                 changed = true
             }
             if diagnosticsEditRevision > s.diagnosticsEditRevision || (diagnosticsEditRevision == s.diagnosticsEditRevision && (s.includeDiagnostics != includeDiagnostics || (explicitDiagnosticsChoice && !s.explicitDiagnosticsChoice))) {
@@ -2014,6 +2019,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             var useExclusive = true
             let useInterprocessLock = (reader == nil && writer == nil && remover == nil && enumerator == nil)
 
+            var backingVerificationStatus: RetirableVerification? = nil
             if let backing = mergeClosedBacking {
                 let backingURL = dir.appendingPathComponent(backing.filename)
                 let expected = RetirableSpillIdentity(
@@ -2022,7 +2028,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 )
                 var loadedMatchedBacking: PreservedMaterialState? = nil
                 let loadBackingWork = {
-                    if Self.verifyRetirableSpillFile(at: backingURL, expected: expected, maxTotalBytes: maxTotal, reader: reader) == .matches,
+                    let status = Self.verifyRetirableSpillFile(at: backingURL, expected: expected, maxTotalBytes: maxTotal, reader: reader)
+                    backingVerificationStatus = status
+                    if status == .matches,
                        case .restored(let diskState, _, _) = Self.loadSpillStateOnWorker(at: backingURL, maxTotalBytes: maxTotal, reader: reader) {
                         loadedMatchedBacking = diskState
                     }
@@ -2035,9 +2043,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     loadBackingWork()
                 }
                 if var diskState = loadedMatchedBacking {
-                    // H35-05 & F-03: Preserve verified material slots and reconcile parent edits
+                    // H35-05, F-03 & R40 F-03: Preserve verified material slots and reconcile parent edits
                     // against the FULL saved state using snapshot ownership; skip rewriting when
-                    // the verified backing already carries matching parent metadata!
+                    // the verified backing on disk already carries matching parent metadata!
                     let overlayChanged = Self.applyParentOverlay(
                         to: &diskState,
                         notes: state.notes,
@@ -2077,7 +2085,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     expectedIdentities = [backing.filename: expected]
                     preferredTargetName = backing.filename
                     useExclusive = false
-                } else {
+                } else if backingVerificationStatus != .absent {
+                    // R40 F-03: Preserve an externally modified or unreadable backing file while
+                    // saving our in-memory draft to a fresh exclusive versioned file.
                     effectiveProtected.insert(backing.filename)
                 }
             }
@@ -2114,6 +2124,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
             DispatchQueue.main.async {
                 let wrote = (wroteURL != nil)
+                if !wrote, let status = backingVerificationStatus, status != .matches {
+                    Self.closedVerifiedBackingByIncident.removeValue(forKey: id)
+                }
                 if let wroteURL {
                     Self.incidentsWithSpillFiles.insert(id)
                     if !unexpectedSiblings.isEmpty {
@@ -2187,7 +2200,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                   !hasOpenRetainedWindow(for: id),
                   activeStandaloneTerminationSpillByIncident[id] == nil,
                   pendingFollowUpTerminationSpillByIncident[id] == nil,
-                  !incidentsWithSpillFiles.contains(id) else { continue }
+                  spillingEvictedStates[id] == nil,
+                  (unresolvedFailedSpillByIncident[id] != nil || !incidentsWithSpillFiles.contains(id)) else { continue }
             let hasContent = !state.sampleSlot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || (state.documentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)
                 || (state.previousDocumentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)
@@ -2494,6 +2508,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let persistentMaterialVersionDigest: String
         let selectedResourceNames: [String]
         let hasDistinctAlternateDiagnostics: Bool
+        let hasUncoveredIndependentNotes: Bool
         let exportedInventory: ExportedMaterialInventory
         var hasSelectedResources: Bool { !selectedResourceNames.isEmpty }
     }
@@ -2581,6 +2596,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         func buildSupplement(
             from states: [PreservedMaterialState],
+            skippedAdoptedDiskStates: [PreservedMaterialState] = [],
             diskEntries: [ExportedMaterialInventory.DiskEntry] = []
         ) -> MaterialExportSupplement {
             var sections: [String] = []
@@ -2663,17 +2679,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 _ heading: String,
                 _ rawNotes: String,
                 noteEditRevision: UInt64,
-                isAlternateSnapshot: Bool,
                 isAutoCopiedParentNotes: Bool
             ) {
-                // H33-07 & H34-01: Suppress superseded older copies of the parent note from the
-                // primary saved material state AND from automatically archived displaced-document
-                // alternates (`isAutoCopiedParentNotes == true`) so partial redaction or clearing
-                // of parent notes never reinserts removed text on export. Only independently
-                // retained Keep Both conflict alternates (`isAlternateSnapshot && !isAutoCopiedParentNotes`)
-                // remain included when parent notes still have content (H20-04).
+                // H33-07, H34-01 & R40 F-01: Suppress superseded older copies of the parent note
+                // (`isAutoCopiedParentNotes == true`, whether currently active or rotated into an
+                // alternate) so partial redaction or clearing of parent notes never reinserts
+                // removed text on export. Independently retained Keep Both notes
+                // (`isAutoCopiedParentNotes == false`, whether alternate OR rotated into active
+                // view via Switch Saved Draft) remain included when parent notes have content.
                 if let parentNotesEditRevision, noteEditRevision < parentNotesEditRevision {
-                    if !isAlternateSnapshot || isAutoCopiedParentNotes || !parentNotesHasContent {
+                    if isAutoCopiedParentNotes || !parentNotesHasContent {
                         return
                     }
                 }
@@ -2686,7 +2701,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 appendSlot("\(prefix)Failed fragment", st.sampleSlot)
                 appendSlot("\(prefix)Complete document", st.documentSlot)
                 appendSlot("\(prefix)Previous document", st.previousDocumentSlot)
-                appendUniqueNotes("\(prefix)Notes", st.notes, noteEditRevision: st.textEditRevision, isAlternateSnapshot: false, isAutoCopiedParentNotes: true)
+                appendUniqueNotes(
+                    "\(prefix)Notes",
+                    st.notes,
+                    noteEditRevision: st.textEditRevision,
+                    isAutoCopiedParentNotes: st.notesCopiedFromParent
+                )
                 checkAlternateDiagnostics(
                     includeDiag: st.includeDiagnostics,
                     userEditedDiag: st.userEditedDiagnostics,
@@ -2702,7 +2722,6 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         "\(altPrefix)Notes",
                         alt.notes,
                         noteEditRevision: alt.textEditRevision,
-                        isAlternateSnapshot: true,
                         isAutoCopiedParentNotes: alt.notesCopiedFromParent
                     )
                     checkAlternateDiagnostics(
@@ -2711,6 +2730,24 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         customDiag: alt.customDiagnostics,
                         isAlternateSnapshot: true
                     )
+                }
+            }
+            // R40 F-01: Require coverage of EVERY non-empty independent note (across both active
+            // snapshots, retained alternates, and any skipped matching adopted disk backing) before
+            // Save Oldest Draft cleanup is permitted to close the editor or remove backing files.
+            var hasUncoveredIndependentNotes = false
+            for st in states + skippedAdoptedDiskStates {
+                if !st.notesCopiedFromParent && !st.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if !seenNotes.contains(Self.textCoverageSignature(st.notes)) {
+                        hasUncoveredIndependentNotes = true
+                    }
+                }
+                for alt in st.allAlternates {
+                    if !alt.notesCopiedFromParent && !alt.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if !seenNotes.contains(Self.textCoverageSignature(alt.notes)) {
+                            hasUncoveredIndependentNotes = true
+                        }
+                    }
                 }
             }
             // Diagnostic exclusions are strictly preserved: never emit diagnostics sections here (H22-35).
@@ -2726,6 +2763,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 persistentMaterialVersionDigest: persistentDigest,
                 selectedResourceNames: selectedNames,
                 hasDistinctAlternateDiagnostics: hasDistinctAlternateDiag,
+                hasUncoveredIndependentNotes: hasUncoveredIndependentNotes,
                 exportedInventory: ExportedMaterialInventory(
                     persistentMaterialVersionDigest: persistentDigest,
                     diskEntries: diskEntries
@@ -2804,6 +2842,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             do {
                 let urls = try Self.listIncidentSpillURLsOnWorker(for: incidentID, in: dir, enumerator: enumerator)
                 var diskStates: [PreservedMaterialState] = []
+                var skippedAdoptedDiskStates: [PreservedMaterialState] = []
                 var capturedDiskEntries: [ExportedMaterialInventory.DiskEntry] = []
                 for url in urls {
                     settleLock.lock()
@@ -2826,6 +2865,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             && decoded.stateVersion != nil
                             && adoptedSlotVersions[name] == decoded.stateVersion
                         if isLiveAdoptedBacking {
+                            skippedAdoptedDiskStates.append(decoded)
                             capturedDiskEntries.append(ExportedMaterialInventory.DiskEntry(
                                 filename: name,
                                 stateVersion: decoded.stateVersion,
@@ -2848,7 +2888,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 let isLate = settled
                 settleLock.unlock()
                 if isLate { return }
-                let built = buildSupplement(from: combined, diskEntries: capturedDiskEntries)
+                let built = buildSupplement(
+                    from: combined,
+                    skippedAdoptedDiskStates: skippedAdoptedDiskStates,
+                    diskEntries: capturedDiskEntries
+                )
                 settleLock.lock()
                 guard !settled else {
                     settleLock.unlock()
@@ -5229,6 +5273,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     var spillRecoveryIncidentForTesting: ErrorIncident? { spillRecoveryIncident }
     func clickRetrySpillRestoreForTesting() { retrySpillRestore() }
     func savePlainTextDraftForTesting(completion: ((Bool) -> Void)? = nil) { savePlainTextDraft(completion: completion) }
+    func saveReportDraftForTesting(completion: ((Bool) -> Void)? = nil) { saveReportDraft(completion: completion) }
     var isSaveEnabledForTesting: Bool { saveButton.isEnabled }
     var isShowZIPEnabledForTesting: Bool { showZIPButton.isEnabled }
     var isOpenPageEnabledForTesting: Bool { openPageButton.isEnabled }
@@ -5508,6 +5553,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             customDiagnostics: draft.customDiagnostics,
             notes: draft.notes,
             textEditRevision: draft.textEditRevision,
+            notesCopiedFromParent: activeNotesCopiedFromParent,
             alternateSnapshot: retainedAlternates.first,
             additionalAlternates: Array(retainedAlternates.dropFirst())
         )
@@ -5551,7 +5597,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 protectedIncidentFilenames: protectedForEvicted
             )
             Self.spillingEvictedStates[evictedID] = evictedState
-            Self.incidentsWithSpillFiles.insert(evictedID)
+            // R40 F-04: Do NOT insert `evictedID` into `incidentsWithSpillFiles` before the write
+            // actually succeeds; otherwise a failed eviction restored to RAM stays excluded from
+            // quit retries even after storage recovers!
             let pendingCleanupDebt = Self.pendingSiblingCleanupFilenames(for: evictedID)
             let arbiter = Self.beginSpillCommitArbiter(for: evictedID)
             let saveToken = Self.beginTrackedSpillSave(for: evictedID)
@@ -5842,9 +5890,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             } else if preserved.userEditedDiagnostics && preserved.diagnosticsContentRevision == draft.diagnosticsContentRevision {
                 draft.userEditedDiagnostics = true
             }
-            if preserved.textEditRevision > draft.textEditRevision {
+            let activeIsIndependentAlternate = !preserved.allAlternates.isEmpty
+                && self.liveParentOwnerSnapshotID != nil
+                && self.liveParentOwnerSnapshotID != self.activeSnapshotID
+            if preserved.textEditRevision > draft.textEditRevision || activeIsIndependentAlternate {
                 draft.restoreNotes(preserved.notes)
                 draft.textEditRevision = preserved.textEditRevision
+                self.activeNotesCopiedFromParent = preserved.notesCopiedFromParent
+            } else {
+                self.activeNotesCopiedFromParent = true
             }
         } else {
             self.liveParentOwnerSnapshotID = self.activeSnapshotID
@@ -7307,7 +7361,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         userEditedDiagnostics: self.draft.userEditedDiagnostics,
                         customDiagnostics: self.draft.customDiagnostics,
                         notes: self.draft.notes,
-                        textEditRevision: self.draft.textEditRevision
+                        textEditRevision: self.draft.textEditRevision,
+                        notesCopiedFromParent: self.activeNotesCopiedFromParent
                     )
 
                     var winningIncludeDiagnostics = self.draft.includeDiagnostics
@@ -7318,6 +7373,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     var winningDiagContentRev = self.draft.diagnosticsContentRevision
                     var winningNotes = self.draft.notes
                     var winningTextEditRev = self.draft.textEditRevision
+                    var winningNotesCopiedFromParent = self.activeNotesCopiedFromParent
 
                     for item in restoredItems {
                         let st = item.state
@@ -7336,6 +7392,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         if st.textEditRevision > winningTextEditRev {
                             winningNotes = st.notes
                             winningTextEditRev = st.textEditRevision
+                            winningNotesCopiedFromParent = Self.utf8Equal(st.notes, originalLiveSnap.notes)
+                                ? self.activeNotesCopiedFromParent
+                                : false
                         }
                     }
 
@@ -7352,7 +7411,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         userEditedDiagnostics: winningUserEditedDiag,
                         customDiagnostics: winningCustomDiagnostics,
                         notes: winningNotes,
-                        textEditRevision: winningTextEditRev
+                        textEditRevision: winningTextEditRev,
+                        notesCopiedFromParent: winningNotesCopiedFromParent
                     )
                     var mergedAlternates: [RetainedConflictSnapshot] = []
                     var requiredDistinctSnapshots: [RetainedConflictSnapshot] = [currentSnap]
@@ -7370,7 +7430,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         appendUnique(existing)
                     }
                     for item in restoredItems {
-                        for snap in item.state.allDistinctSnapshots() {
+                        var primarySnap = item.state.asConflictSnapshot()
+                        // R40 F-01: A distinct disk version kept via Keep Both retains independent
+                        // note provenance (`notesCopiedFromParent = false`), while preserving
+                        // auto-copied flags on any nested displaced-document alternates.
+                        if !primarySnap.matchesContent(of: currentSnap) {
+                            primarySnap.notesCopiedFromParent = false
+                        }
+                        appendUnique(primarySnap)
+                        for snap in item.state.allAlternates {
                             appendUnique(snap)
                         }
                     }
@@ -7403,6 +7471,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         customDiagnostics: winningCustomDiagnostics,
                         notes: winningNotes,
                         textEditRevision: winningTextEditRev,
+                        notesCopiedFromParent: winningNotesCopiedFromParent,
                         alternateSnapshot: mergedAlternates.first,
                         additionalAlternates: Array(mergedAlternates.dropFirst())
                     )
@@ -7448,6 +7517,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         if !notesChanged {
                             self.draft.restoreNotes(winningNotes)
                             self.draft.textEditRevision = winningTextEditRev
+                            self.activeNotesCopiedFromParent = winningNotesCopiedFromParent
                         }
                         self.commitCurrentEditorText()
                         let liveActiveSnap = RetainedConflictSnapshot(
@@ -9653,7 +9723,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }()
         guard acquiredPhysicalSlot else {
             let busyErr = NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))
-            setStatus(.key("Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample.", tone: .error))
+            setStatus(.key("Other ZIP preparations are already in progress. Wait a moment and retry.", tone: .error))
             recordOperationFailure(ErrorFeedback.capture(.fileRead, error: busyErr, reason: .operationFailed, stage: "material-package"))
             updateActionAvailability()
             return
@@ -10149,7 +10219,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 case .failure(let error):
                     if isLatestAttempt {
                         self.setStatus(.key("Could not save the draft text. Choose another save location or keep this window open.", tone: .error))
-                        self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: error, stage: "material-plain-save"))
+                        self.recordOperationFailure(ErrorFeedback.capture(.fileSave, error: error, stage: "material-plain-save"))
                     }
                     completion?(false)
                 }
@@ -10274,7 +10344,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         plainTextSaveAttemptID &+= 1
         let capturedSaveAttempt = plainTextSaveAttemptID
-        let capturedSelectionRev = resourceSelectionRevision
+        let capturedEditFingerprint = currentPersistedEditFingerprint()
         let capturedErrorRev = operationFailureRevision
         let expectedData = Data(reportText.utf8)
         let customWriter = plainTextFileWriterForTesting
@@ -10352,7 +10422,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 switch writeResult {
                 case .success:
                     if isLatestAttempt && self.operationFailureRevision == capturedErrorRev {
-                        if self.resourceSelectionRevision == capturedSelectionRev {
+                        // R40 F-08: Pull latest live parent edits and compare the FULL edit
+                        // fingerprint (notes + diagnostics + selection) before certifying success!
+                        _ = self.syncFromLiveParent()
+                        if self.currentPersistedEditFingerprint() == capturedEditFingerprint {
                             self.clearOperationFailure()
                             self.setStatus(.key("Saved report copy locally.", tone: .success))
                         } else {
@@ -10363,7 +10436,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 case .failure(let error):
                     if isLatestAttempt {
                         self.setStatus(.key("Could not save the report copy. Choose another save location or keep this window open.", tone: .error))
-                        self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: error, stage: "material-plain-save"))
+                        self.recordOperationFailure(ErrorFeedback.capture(.fileSave, error: error, stage: "material-plain-save"))
                     }
                     completion?(false)
                 }
@@ -10399,7 +10472,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             if case .indeterminate(let err) = budgetOutcome { return err }
             return nil
         }()
-        let incident = ErrorFeedback.capture(.fileRead, error: capturedError, stage: "material-spill-save")
+        let incident = ErrorFeedback.capture(.fileSave, error: capturedError, stage: "material-spill-save")
         let incidentDraft = IncidentDraft(incident)
         incidentDraft.includeDocument = false
         incidentDraft.materialContext = nil

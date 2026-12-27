@@ -45,6 +45,25 @@ case .defaultMDState:
         exit(2)
     }
 
+case .defaultMDRoles:
+    let lang = AppearancePreference.readOnlyUILanguage()
+    switch QuickLookRegistration.captureValidatedEditorRoleState() {
+    case .valid(let roles):
+        let exitCode = try CLITerminalIO.deliverDefaultMDRolesResult(
+            roles: roles,
+            languagePreference: lang
+        )
+        exit(exitCode)
+    case .unrepresentable(let invalidTypes):
+        let errText = CLIErrorGuidance.formatUnrepresentableEditorState(
+            invalidTypes: invalidTypes,
+            stage: "default-md-roles-capture",
+            languagePreference: lang
+        )
+        _ = CLITerminalIO.writeBounded(Data(errText.utf8), to: STDERR_FILENO)
+        exit(2)
+    }
+
 case .reconcileEditorState(let baselinePath):
     let lang = AppearancePreference.readOnlyUILanguage()
     switch QuickLookRegistration.reconcileEditorBaselineDetailed(from: URL(fileURLWithPath: baselinePath)) {
@@ -64,18 +83,18 @@ case .repairQuickLook(let editorStateJSON):
     let lang = AppearancePreference.readOnlyUILanguage()
     LocalizationManager.bootstrapInProcess(initialPreference: lang)
     var editors: [String: String]?
+    var editorRoles: [String: [String: String]]?
     if let json = editorStateJSON {
-        guard let data = json.data(using: .utf8),
-              let state = try? JSONSerialization.jsonObject(with: data) as? [String: String],
-              QuickLookRegistration.validEditorState(state) else {
+        guard let parsed = QuickLookRegistration.parseExplicitEditorStateArgument(json) else {
             // Use localized validation-stage Quick Look incident guidance without echoing supplied JSON (H10-29).
             let errText = CLIErrorGuidance.formatInvalidEditorState(languagePreference: lang)
             _ = CLITerminalIO.writeBounded(Data(errText.utf8), to: STDERR_FILENO)
             exit(2)
         }
-        editors = state
+        editors = parsed.flatEditors
+        editorRoles = parsed.roleMap
     }
-    let result = QuickLookRegistration.repairCurrentApp(editors: editors)
+    let result = QuickLookRegistration.repairCurrentApp(editors: editors, editorRoles: editorRoles)
     let stdoutPayload = Data("editor_verification=\(result.editorVerificationStatus.rawValue)\n".utf8)
     var stderrString = ""
     for error in result.errors { stderrString += error + "\n" }

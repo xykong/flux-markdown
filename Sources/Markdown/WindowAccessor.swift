@@ -790,6 +790,8 @@ struct WindowAccessor: NSViewRepresentable {
     }
     
     static var startupPersistenceSettlementDelayForTesting: TimeInterval?
+    /// Test hook intercepting persisted window frames so XCTests never mutate live `UserDefaults.standard` (R40 F-12).
+    static var framePersistenceHandlerForTesting: ((CGRect) -> Void)?
 
     class Coordinator: NSObject {
         enum StartupPhase {
@@ -922,17 +924,27 @@ struct WindowAccessor: NSViewRepresentable {
 
             observers.append(center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self, weak window] _ in
                 MainActor.assumeIsolated {
-                    self?.isFullScreenTransitionInProgress = false
+                    guard let self else { return }
+                    self.isFullScreenTransitionInProgress = false
                     // Reattempt any deferred search placement now that the window left full screen (H9-06).
+                    // R40 F-12: Keep an already-settled window settled (the deferred placement already
+                    // applied synchronously), and if startup was still unsettled, rearm settlement for
+                    // the current attachment so subsequent `didResize`-only resizes still persist.
                     if let window,
-                       let targetURL = self?.currentFileURL ?? WindowAccessor.deferredSearchPlacements.object(forKey: window)?.url {
-                        let applied = WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL, ownerID: self?.attachmentID)
+                       let targetURL = self.currentFileURL ?? WindowAccessor.deferredSearchPlacements.object(forKey: window)?.url {
+                        let applied = WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL, ownerID: self.attachmentID)
                         if let applied {
-                            self?.adoptOwnedFrameVersion(WindowAccessor.frameVersions.object(forKey: window))
-                            self?.startupPhase = .restoring(targetFrame: applied)
+                            self.adoptOwnedFrameVersion(WindowAccessor.frameVersions.object(forKey: window))
+                            if case .settled = self.startupPhase {
+                                // Already settled: stay settled so later non-live resizes persist.
+                            } else {
+                                self.startupPhase = .restoring(targetFrame: applied)
+                                let settleDelay = WindowAccessor.startupPersistenceSettlementDelayForTesting ?? 1.0
+                                self.settleStartupPersistenceGate(after: settleDelay, for: window, epoch: self.attachmentEpoch)
+                            }
                         }
                     }
-                    self?.saveFrame()
+                    self.saveFrame()
                 }
             })
 
@@ -1010,6 +1022,10 @@ struct WindowAccessor: NSViewRepresentable {
             ) else { return }
             guard WindowAccessor.isFrameValidForRestore(window.frame) else { return }
             guard shouldPersistCurrentFrame(window.frame) else { return }
+            if let testSink = WindowAccessor.framePersistenceHandlerForTesting {
+                testSink(window.frame)
+                return
+            }
             AppearancePreference.shared.hostWindowFrame = window.frame
         }
 

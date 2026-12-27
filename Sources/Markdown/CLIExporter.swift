@@ -1871,6 +1871,7 @@ enum CLIErrorGuidance {
                     || mode == "--quicklook-self-test"
                     || mode == "--quicklook-diagnostics"
                     || mode == "--default-md-state"
+                    || mode == "--default-md-roles"
                     || mode == "--register-only" {
             // H34-16 & H-04: Distinguish each rejected Quick Look CLI mode with its own validation
             // stage and mode-specific retry command so reconciliation or self-test argument errors
@@ -1890,6 +1891,9 @@ enum CLIErrorGuidance {
             case "--default-md-state":
                 validationStage = "default-state-validate-arguments"
                 nextStepKey = "Check the command syntax and retry `FluxMarkdown --default-md-state` with no extra arguments."
+            case "--default-md-roles":
+                validationStage = "default-roles-validate-arguments"
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --default-md-roles` with no extra arguments."
             case "--register-only":
                 validationStage = "register-validate-arguments"
                 nextStepKey = "Check the command syntax and retry `FluxMarkdown --register-only` with no extra arguments."
@@ -1961,8 +1965,12 @@ enum CLIErrorGuidance {
         incident.reason = reason
         let nextStepKey: String
         switch stage {
+        case "reconcile-global-lock-busy":
+            nextStepKey = "Another Quick Look repair or editor reconciliation is currently holding the global lock in Application Support. Wait a moment and retry `FluxMarkdown --reconcile-editor-state <path>`."
         case "reconcile-lock-busy":
             nextStepKey = "Another Quick Look repair or editor reconciliation is currently holding the lock. Wait a moment and retry `FluxMarkdown --reconcile-editor-state <path>`."
+        case "reconcile-global-lock-failed":
+            nextStepKey = "Could not create or open the global Quick Look repair lock in Application Support. Check disk space and permissions in Application Support, then retry `FluxMarkdown --reconcile-editor-state <path>`."
         case "reconcile-lock-failed":
             nextStepKey = "Could not create or open the lock file beside the editor baseline. Check that the folder is writable and no directory or conflicting item exists at the lock path, then retry `FluxMarkdown --reconcile-editor-state <path>`."
         case "reconcile-restore-failed":
@@ -2015,17 +2023,18 @@ enum CLIErrorGuidance {
         """
     }
 
-    /// Formats localized guidance when `--default-md-state` observes a system handler outside the
-    /// dotted <=128-byte grammar accepted by `--repair-quicklook` (H24-28).
+    /// Formats localized guidance when `--default-md-state` or `--default-md-roles` observes a
+    /// system handler outside the dotted <=128-byte grammar accepted by `--repair-quicklook` (H24-28, R40 F-10).
     static func formatUnrepresentableEditorState(
         invalidTypes: [String],
+        stage: String = "default-md-state-capture",
         languagePreference: String? = nil
     ) -> String {
         var incident = ErrorIncident(
             kind: .quickLook,
             source: .cli,
             environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
-            stage: "default-md-state-capture"
+            stage: stage
         )
         incident.reason = .invalidInput
         let header = localized(
@@ -2033,7 +2042,7 @@ enum CLIErrorGuidance {
             languagePreference: languagePreference
         )
         let nextStep = localized(
-            "Run `FluxMarkdown --repair-quicklook` without `--editor-state` so FluxMarkdown preserves your current default editors directly.",
+            "Check your default Markdown apps in Finder (Get Info > Open With) and select a standard app before retrying `FluxMarkdown --default-md-state` or `FluxMarkdown --repair-quicklook`.",
             languagePreference: languagePreference
         )
         let nextLabel = localized("Next step:", languagePreference: languagePreference)
@@ -2042,7 +2051,7 @@ enum CLIErrorGuidance {
         let typeList = invalidTypes.joined(separator: ", ")
         return """
         \(header)
-        Stage: default-md-state-capture (\(typeList))
+        Stage: \(stage) (\(typeList))
         \(nextLabel) \(nextStep)
         \(reportLabel) \(incident.feedbackURL().absoluteString)
         \(summaryLabel)
@@ -2585,6 +2594,36 @@ enum CLITerminalIO {
         budgetSeconds: TimeInterval = 2.0
     ) throws -> Int32 {
         let data = try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
+        return deliverMandatoryStdoutResult(
+            operationExitCode: 0,
+            stdout: data,
+            stderr: nil,
+            stdoutDeliveryFailureNotice: CLIErrorGuidance.localized(
+                "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again.",
+                languagePreference: languagePreference
+            ),
+            stdoutFD: stdoutFD,
+            stderrFD: stderrFD,
+            budgetSeconds: budgetSeconds
+        )
+    }
+
+    /// Delivers the role-aware JSON payload for `--default-md-roles` with localized stderr guidance
+    /// if stdout cannot be written (R40 build_scripts_tests F-02).
+    @discardableResult
+    static func deliverDefaultMDRolesResult(
+        roles: [String: [String: String]],
+        languagePreference: String?,
+        stdoutFD: Int32 = STDOUT_FILENO,
+        stderrFD: Int32 = STDERR_FILENO,
+        budgetSeconds: TimeInterval = 2.0
+    ) throws -> Int32 {
+        let payload: [String: Any] = [
+            "format": "role-handlers",
+            "schemaVersion": 1,
+            "roles": roles,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         return deliverMandatoryStdoutResult(
             operationExitCode: 0,
             stdout: data,
