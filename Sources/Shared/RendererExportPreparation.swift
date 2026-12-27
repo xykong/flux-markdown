@@ -754,22 +754,32 @@ enum HTMLExportAssembler {
             planned.append(PlannedReplacement(range: tokenRange, value: slotEscaped))
         }
 
-        // Verify every `<picture>` group retained at least one usable representation, and backfill
-        // an unavailable `<img src>` fallback inside that `<picture>` with the surviving selected
-        // representation when within byte budget (W14-05).
+        // Verify every `<picture>` group retained at least one usable representation, and require
+        // backfilling an unavailable `<img src>` fallback inside that `<picture>` with the surviving
+        // selected representation within byte budget so conditional `<source media="...">` images
+        // never export with an empty `src=""` fallback (W14-05, R44 F-04).
         for gid in groupOrder {
             if groupHadUsable[gid] != true {
                 return .failure(groupFirstFailure[gid] ?? .missingResource)
             }
-            if let emptyIdx = groupEmptySrcPlannedIndex[gid], let bestURI = groupBestDataURI[gid] {
+            if let emptyIdx = groupEmptySrcPlannedIndex[gid] {
+                guard let bestURI = groupBestDataURI[gid] else {
+                    return .failure(groupFirstFailure[gid] ?? .missingResource)
+                }
                 let remainingBudget = maxTotalOutputBytes - totalBytes
-                if remainingBudget > 0,
-                   case .success(let escapedFallback) = escapeHTMLAttributeBounded(bestURI, maxBytes: remainingBudget, shouldCancel: shouldCancel) {
+                guard remainingBudget > 0 else {
+                    return .failure(.budgetExceeded)
+                }
+                switch escapeHTMLAttributeBounded(bestURI, maxBytes: remainingBudget, shouldCancel: shouldCancel) {
+                case .success(let escapedFallback):
                     let (nextTotal, ov) = totalBytes.addingReportingOverflow(escapedFallback.utf8.count)
-                    if !ov && nextTotal <= maxTotalOutputBytes {
-                        planned[emptyIdx] = PlannedReplacement(range: planned[emptyIdx].range, value: escapedFallback)
-                        totalBytes = nextTotal
+                    guard !ov && nextTotal <= maxTotalOutputBytes else {
+                        return .failure(.budgetExceeded)
                     }
+                    planned[emptyIdx] = PlannedReplacement(range: planned[emptyIdx].range, value: escapedFallback)
+                    totalBytes = nextTotal
+                case .failure(let escapeFailure):
+                    return .failure(escapeFailure)
                 }
             }
         }

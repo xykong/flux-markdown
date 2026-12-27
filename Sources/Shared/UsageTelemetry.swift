@@ -86,8 +86,12 @@ final class UsageTelemetry {
     private let streamDelegate = BoundedTelemetrySessionDelegate(maxResponseBytes: 64 * 1024)
     private let taskLock = NSLock()
     private var task: URLSessionDataTask?
-    private var nextBrokerWake = Date.distantPast
+    private var nextBrokerWakeUptime: TimeInterval = -.infinity
     private var brokerPending = false
+    /// Injectable wall and monotonic clocks (and broker trigger) for deterministic clock-jump tests (R44 F-09).
+    var clockForTesting: (() -> Date)?
+    var monotonicClockForTesting: (() -> TimeInterval)?
+    var brokerFlushHandlerForTesting: ((@escaping (Bool) -> Void) -> Void)?
     /// Test hook invoked after creating the suspended upload task and before acquiring the final opt-out gate.
     var beforeResumeHook: (() -> Void)?
 
@@ -643,16 +647,22 @@ final class UsageTelemetry {
         }
     }
     private func wakeUploadBroker() {
-        let now = Date()
-        guard !brokerPending, now >= nextBrokerWake,
+        let now = clockForTesting?() ?? Date()
+        let uptime = monotonicClockForTesting?() ?? ProcessInfo.processInfo.systemUptime
+        guard !brokerPending, uptime >= nextBrokerWakeUptime,
               transaction({ state in
                   state.pruneExpired(at: now)
                   return state.enabled && now >= state.nextAttempt && state.hasPendingUpload(at: now)
               }) == true else { return }
-        brokerPending = true; nextBrokerWake = now.addingTimeInterval(60)
-        SearchLaunchClient.flushUsage { _ in
+        brokerPending = true
+        nextBrokerWakeUptime = uptime + 60
+        let flushBroker = brokerFlushHandlerForTesting ?? { SearchLaunchClient.flushUsage(completion: $0) }
+        flushBroker { _ in
             self.queue.async { self.brokerPending = false }
         }
+    }
+    func wakeUploadBrokerForTesting() {
+        queue.sync { self.wakeUploadBroker() }
     }
     func flush(now: Date = Date(), completion: @escaping (Bool) -> Void) {
         queue.async { self.uploadIfDue(now: now, completion: completion) }
@@ -690,7 +700,8 @@ final class UsageTelemetry {
                 self.taskLock.unlock()
                 if error == nil, upload.schema_version == 4,
                    [404, 405, 501].contains(response?.statusCode ?? 0) {
-                    self.transaction { $0.markV4Unsupported(upload, at: Date()) }
+                    let retryNow = self.clockForTesting?() ?? Date()
+                    self.transaction { $0.markV4Unsupported(upload, at: retryNow) }
                     finishOnce(false); return
                 }
                 guard error == nil, response?.statusCode == 200,

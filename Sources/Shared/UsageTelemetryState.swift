@@ -138,6 +138,22 @@ struct UsageTelemetryState: Codable {
     }
     var hasPendingLifecycle: Bool { lifecycle != nil && !lifecycleAcknowledged }
     static let retentionWindowSeconds: Int64 = 90 * 86400
+    static let maxAttemptInterval: TimeInterval = 3600
+    static let maxV4RetryInterval: TimeInterval = 86400
+
+    /// R44 F-09: Rebase impossible future retry deadlines (written when the wall clock was ahead
+    /// and later corrected) to at most one normal interval from `now`. Invoked under the shared
+    /// file lock so the correction persists once and repeated checks never slide it forward.
+    mutating func clampFutureDeadlines(at now: Date) {
+        let maxNextAttempt = now.addingTimeInterval(Self.maxAttemptInterval)
+        if nextAttempt > maxNextAttempt {
+            nextAttempt = maxNextAttempt
+        }
+        let maxV4Retry = now.addingTimeInterval(Self.maxV4RetryInterval)
+        if v4RetryAfter > maxV4Retry {
+            v4RetryAfter = maxV4Retry
+        }
+    }
 
     /// Strict 90-day local retention predicate: a UTC day bucket is eligible only while its
     /// UTC day start is within `now - 90 days` (never admitting an extra partial UTC day).
@@ -188,6 +204,7 @@ struct UsageTelemetryState: Codable {
             lifecycleAcknowledged = true
             lifecycleRejection = "expired_local"
         }
+        clampFutureDeadlines(at: now)
     }
     mutating func setEnabled(_ value: Bool) {
         guard value != enabled else { return }
@@ -281,7 +298,7 @@ struct UsageTelemetryState: Codable {
         var dirty = Array(buckets.filter { $0.sequence > $0.acknowledged }.prefix(50))
         if dirty.isEmpty, hasPendingLifecycle, version == 4, let anchor = buckets.last { dirty = [anchor] }
         guard !dirty.isEmpty else { return nil }
-        nextAttempt = now.addingTimeInterval(3600)
+        nextAttempt = now.addingTimeInterval(Self.maxAttemptInterval)
         #if arch(arm64)
         let architecture = "arm64"
         #else
@@ -315,7 +332,7 @@ struct UsageTelemetryState: Codable {
     }
     mutating func markV4Unsupported(_ upload: UsageUpload, at now: Date) {
         guard enabled, upload.installation_id == installationID, upload.schema_version == 4 else { return }
-        v4RetryAfter = now.addingTimeInterval(86400)
+        v4RetryAfter = now.addingTimeInterval(Self.maxV4RetryInterval)
     }
 
 }

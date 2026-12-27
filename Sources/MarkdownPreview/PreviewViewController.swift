@@ -149,6 +149,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var pendingHandshakeReloadCompletions: [(QuickLookReloadOutcome) -> Void] = []
     private var lastCommittedPreviewContent: String? = nil
     private var lastCommittedWindowStartByte: UInt64 = 0
+    private var lastCommittedWindowOmitsLeadingContent = false
     private var rendererNeedsReload = false
     /// R42 F-03: Unknown (`nil`) until `isSymbolicLink` has been sampled for this document so a
     /// pre-metadata prepare timeout does not treat an originally selected symlink as a regular file.
@@ -646,6 +647,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let isSameScopeAppend: Bool
         let content: String
         let windowStartByte: UInt64
+        let windowOmitsLeadingContent: Bool
         let windowEndByte: UInt64
         let windowStartLine: Int
         let windowStartLineUnknown: Bool
@@ -654,6 +656,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let isTruncated: Bool
         let hasIncompleteTrailingSequence: Bool
         let showCopyButtons: Bool
+        /// R44 F-03: Exact preference snapshot and monotonic revision submitted with this render so
+        /// committed preference state advances ONLY when the DOM actually commits.
+        let renderingPreferences: WebRendererHost.RenderingPreferences
+        let renderingPreferenceRevision: UInt64
         let imageResourceGeneration: Int?
         let retiresImageResources: Bool
         let isAutomaticFollowTail: Bool
@@ -680,12 +686,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// so routine background polls do not immediately re-trigger the exact same dismissed revision
     /// while manual Reload or any newer revision on disk still loads immediately (Q26-15, Q27-02).
     private var dismissedDeferredRevision: PreviewFileRevision?
+    /// R44 F-03: Tracks the highest preference revision whose render was deferred/cancelled while
+    /// text remained selected so routine polls do not spin while selection stays active, yet any
+    /// later preference update (even font-size-only) compares against committed DOM preferences.
+    private var suppressedDeferredPreferenceRevision: UInt64?
+    private var dismissedDeferredPreferenceRevision: UInt64?
     /// Tracks an automatic Follow tail render while off-main image analysis is still running so
     /// stopping Follow immediately cancels it and restores committed display state (Q27-03).
     private var activeFollowTailAnalysis: (renderVersion: Int, followSession: UUID)?
     private var lastSubmittedRenderingPreferences: WebRendererHost.RenderingPreferences?
     private var lastSubmittedRenderingDocGen: Int?
     private var lastSubmittedRenderingPreferenceRevision: UInt64 = 0
+    private var lastCommittedRenderingPreferences: WebRendererHost.RenderingPreferences?
+    private var lastCommittedRenderingDocGen: Int?
+    private var lastCommittedRenderingPreferenceRevision: UInt64 = 0
     private var inFlightCapturedRenderingPreferences: WebRendererHost.RenderingPreferences?
     private var inFlightCapturedRenderingDocGen: Int?
     private var inFlightCapturedRenderingPreferenceRevision: UInt64 = 0
@@ -1043,7 +1057,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var failedContentOriginatedFromTail = false
     private var reloadContentRecoveryRetryRemaining = 0
     private var consecutiveReloadTimeouts = 0
-    private var reloadStallBackoffUntil: Date?
+    /// R44 F-08: Monotonic uptime deadline for automatic reload backoff so wall-clock adjustments
+    /// backward can never suspend active Follow updates for hours.
+    private var reloadStallBackoffUntilUptime: TimeInterval?
+    /// Injectable monotonic elapsed clock (`systemUptime`) for deterministic backoff tests (R44 F-08).
+    internal var monotonicTimeProviderForTesting: (() -> TimeInterval)?
+    private func currentMonotonicUptime() -> TimeInterval {
+        monotonicTimeProviderForTesting?() ?? ProcessInfo.processInfo.systemUptime
+    }
     /// R41 F-08, R42 F-04, R42 F-08: Bind coalesced reloads and slot waiters to their owning
     /// document, Follow session, and unstable-resample attempt so cancelled/suspended Follow
     /// sessions cannot restart disk updates and slot contention never resets resample counts.
@@ -1145,8 +1166,23 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 let previousCommittedRevision = lastCommittedPreviewRevision
                 lastCommittedPreviewContent = staged.content
                 lastCommittedWindowStartByte = staged.windowStartByte
+                lastCommittedWindowOmitsLeadingContent = staged.windowOmitsLeadingContent
                 lastCommittedPreviewRevision = staged.revision ?? lastCommittedPreviewRevision
                 lastCommittedTailSnapshot = staged.tailSnapshot
+                lastCommittedRenderingPreferences = staged.renderingPreferences
+                lastCommittedRenderingDocGen = documentGeneration
+                lastCommittedRenderingPreferenceRevision = max(
+                    lastCommittedRenderingPreferenceRevision,
+                    staged.renderingPreferenceRevision
+                )
+                if let supPrefRev = suppressedDeferredPreferenceRevision,
+                   staged.renderingPreferenceRevision >= supPrefRev {
+                    suppressedDeferredPreferenceRevision = nil
+                    dismissedDeferredPreferenceRevision = nil
+                } else if let disPrefRev = dismissedDeferredPreferenceRevision,
+                          staged.renderingPreferenceRevision >= disPrefRev {
+                    dismissedDeferredPreferenceRevision = nil
+                }
                 if let committedPath = staged.canonicalPath {
                     committedDocumentCanonicalPath = committedPath
                     currentDocumentCanonicalPath = committedPath
@@ -1178,6 +1214,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 committedShowCopyButtons = staged.showCopyButtons
                 displayedPreviewIsTruncated = staged.isTruncated
                 displayedWindowStartByte = staged.windowStartByte
+                displayedWindowOmitsLeadingContent = staged.windowOmitsLeadingContent
                 displayedWindowEndByte = staged.windowEndByte
                 displayedWindowStartLine = staged.windowStartLine
                 displayedWindowStartLineUnknown = staged.windowStartLineUnknown
@@ -1402,7 +1439,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if clearFollowStatus {
             pendingFollowStatusNoticeResolution = false
         }
-        let preserveSelectionDeferred = (suppressedDeferredRevision != nil)
+        let preserveSelectionDeferred = (suppressedDeferredRevision != nil || suppressedDeferredPreferenceRevision != nil)
         // Keep active feedback fallback overlays, unresolved `follow-status` notices,
         // unresolved `selection-deferred` notices, and unresolved handoff/Finder notices
         // intact across ordinary/mode-switch renders until explicitly resolved or dismissed (Q10-04, Q20-04, Q27-02, Q29-11, Q31-06).
@@ -1869,6 +1906,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             kind: kind,
                             isLimitNotice: isLimitNotice,
                             preferFinderOnLimit: preferFinderOnLimit,
+                            noticeAttemptID: noticeAttemptID,
                             onSuccess: onSuccess
                         )
                     },
@@ -2217,6 +2255,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
     private var windowStartByte: UInt64 = 0
+    private var windowOmitsLeadingContent = false
     private var windowEndByte: UInt64 = 0
     private var windowStartLine = 0
     private var windowStartLineUnknown = false
@@ -2225,6 +2264,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// a failed candidate replacement render never drops the visible preview's limit warning (Q22-23).
     private var displayedPreviewIsTruncated = false
     private var displayedWindowStartByte: UInt64 = 0
+    private var displayedWindowOmitsLeadingContent = false
     private var displayedWindowEndByte: UInt64 = 0
     private var displayedWindowStartLine: Int = 0
     private var displayedWindowStartLineUnknown: Bool = false
@@ -2292,6 +2332,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             unstableSearchRecheckAttempts = 0
         }
         windowStartByte = snapshot.startByte
+        windowOmitsLeadingContent = snapshot.omitsLeadingContent
         windowEndByte = snapshot.displayedEndByte
         windowStartLine = snapshot.startLine
         windowStartLineUnknown = snapshot.prefixScanBounded
@@ -2302,6 +2343,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             lastCommittedTailSnapshot = snapshot.tailCheckpoint != nil ? snapshot : nil
             displayedPreviewIsTruncated = snapshot.isTruncated
             displayedWindowStartByte = snapshot.startByte
+            displayedWindowOmitsLeadingContent = snapshot.omitsLeadingContent
             displayedWindowEndByte = snapshot.displayedEndByte
             displayedWindowStartLine = snapshot.startLine
             displayedWindowStartLineUnknown = snapshot.prefixScanBounded
@@ -2739,6 +2781,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             pendingMarkdown = committedContent
         }
         windowStartByte = displayedWindowStartByte
+        windowOmitsLeadingContent = displayedWindowOmitsLeadingContent
         windowEndByte = displayedWindowEndByte
         windowStartLine = displayedWindowStartLine
         windowStartLineUnknown = displayedWindowStartLineUnknown
@@ -3214,6 +3257,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         lastSubmittedRenderingPreferences = nil
         lastSubmittedRenderingDocGen = nil
         lastSubmittedRenderingPreferenceRevision = 0
+        lastCommittedRenderingPreferences = nil
+        lastCommittedRenderingDocGen = nil
+        lastCommittedRenderingPreferenceRevision = 0
         fontSizeUpdateToken &+= 1
         inFlightFontSizeUpdate = nil
         fontSizeFallbackRetriedRevision = nil
@@ -3236,6 +3282,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         suppressedDeferredRevision = nil
         suppressedDeferredBaselineRevision = nil
         dismissedDeferredRevision = nil
+        suppressedDeferredPreferenceRevision = nil
+        dismissedDeferredPreferenceRevision = nil
         activeFollowTailAnalysis = nil
         _ = errorRegistry.beginDocument()
         if isViewLoaded {
@@ -3367,6 +3415,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         cancelActiveRead()
         lastCommittedPreviewContent = nil
         lastCommittedWindowStartByte = 0
+        lastCommittedWindowOmitsLeadingContent = false
+        lastCommittedRenderingPreferences = nil
+        lastCommittedRenderingDocGen = nil
+        lastCommittedRenderingPreferenceRevision = 0
         hasCommittedUsableRenderForCurrentDocument = false
         needsInitialRenderForCurrentDocument = false
         lastReloadFailureOriginatedFromTail = false
@@ -3883,7 +3935,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         } else {
             baseline = nil
         }
-        guard let baseline, refreshedRev > baseline.revision else { return }
+        let blockedDeferredPrefRev = max(
+            self.suppressedDeferredPreferenceRevision ?? 0,
+            self.dismissedDeferredPreferenceRevision ?? 0
+        )
+        guard let baseline, refreshedRev > max(baseline.revision, blockedDeferredPrefRev) else { return }
         let submitted = baseline.prefs
         let refreshedBaseFont = AppearancePreference.validatedBaseFontSize(refreshedPrefs["baseFontSize"])
         let refreshedFinderFont = AppearancePreference.validatedFinderPaneFontSize(refreshedPrefs["finderPaneFontSize"])
@@ -3899,10 +3955,27 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             if self.lastSubmittedRenderingDocGen == capturedDocGen {
                 self.lastSubmittedRenderingPreferenceRevision = max(self.lastSubmittedRenderingPreferenceRevision, refreshedRev)
             }
+            if self.lastCommittedRenderingDocGen == capturedDocGen,
+               self.lastCommittedRenderingPreferences == refreshedRendering {
+                self.lastCommittedRenderingPreferenceRevision = max(self.lastCommittedRenderingPreferenceRevision, refreshedRev)
+                if let supPrefRev = self.suppressedDeferredPreferenceRevision, refreshedRev >= supPrefRev {
+                    self.suppressedDeferredPreferenceRevision = nil
+                    self.dismissedDeferredPreferenceRevision = nil
+                    if self.suppressedDeferredRevision == nil {
+                        for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice })
+                            where !notice.isFallbackOverlay && notice.incidentForTesting.stage == "selection-deferred" {
+                            notice.removeFromSuperview()
+                        }
+                    }
+                }
+            }
             return
         }
 
-        if (refreshedRendering.differsOnlyInFontSize(from: submitted) || reversesInFlightFontUpdate),
+        let displayedBaseline = self.lastCommittedRenderingDocGen == capturedDocGen
+            ? (self.lastCommittedRenderingPreferences ?? submitted)
+            : submitted
+        if (refreshedRendering.differsOnlyInFontSize(from: displayedBaseline) || reversesInFlightFontUpdate),
            self.hasCommittedUsableRenderForCurrentDocument,
            !self.isRenderBusy,
            self.lastSubmittedRenderingDocGen == capturedDocGen {
@@ -3934,6 +4007,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if applied {
                         self.lastSubmittedRenderingPreferences = refreshedRendering
                         self.lastSubmittedRenderingPreferenceRevision = max(self.lastSubmittedRenderingPreferenceRevision, refreshedRev)
+                        if self.lastCommittedRenderingDocGen == capturedDocGen {
+                            self.lastCommittedRenderingPreferences = refreshedRendering
+                            self.lastCommittedRenderingPreferenceRevision = max(self.lastCommittedRenderingPreferenceRevision, refreshedRev)
+                        }
                         self.fontSizeFallbackRetriedRevision = nil
                         // Q31-13: Record confirmed in-place font update on the active scope for FUTURE
                         // incidents while keeping already-recorded incidents completely immutable.
@@ -3977,8 +4054,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func reconcileCachedPreferencesIfNeeded() -> Bool {
         guard isWebViewLoaded, pendingMarkdown != nil, !isRenderBusy else { return false }
         let (cachedSnap, cachedRev) = appearancePreferences.cachedSharedSnapshotWithRevision()
+        let blockedDeferredPrefRev = max(
+            suppressedDeferredPreferenceRevision ?? 0,
+            dismissedDeferredPreferenceRevision ?? 0
+        )
         guard lastSubmittedRenderingDocGen == documentGeneration,
-              cachedRev > lastSubmittedRenderingPreferenceRevision else { return false }
+              cachedRev > max(lastSubmittedRenderingPreferenceRevision, blockedDeferredPrefRev) else { return false }
         // QS-11: When Follow is paused or has waiting lines, apply native toolbar/notice label
         // updates without triggering a disruptive re-render that could lose selection or commit waiting lines.
         if followState.enabled && (followState.paused || followState.linesWaiting) {
@@ -4008,10 +4089,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         self.pendingPreferenceReRenderNeeded = false
+        let effectiveHandledPrefRev = max(
+            self.lastSubmittedRenderingPreferenceRevision,
+            self.suppressedDeferredPreferenceRevision ?? 0,
+            self.dismissedDeferredPreferenceRevision ?? 0
+        )
         if let latest = self.latestRefreshedPreferencesForDoc,
            latest.docGen == capturedDocGen,
            self.lastSubmittedRenderingDocGen == capturedDocGen,
-           latest.revision <= self.lastSubmittedRenderingPreferenceRevision {
+           latest.revision <= effectiveHandledPrefRev {
             return
         }
         self.renderCurrentMode(force: false)
@@ -4132,12 +4218,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         ]
         let sourceCanonicalPath = pendingRenderCanonicalPath ?? currentDocumentCanonicalPath ?? currentURL?.standardizedFileURL.path
         let sourceCanonicalBaseDirectory = pendingRenderCanonicalBaseDirectory ?? currentDocumentCanonicalBaseDirectory
+        let capturedWindowOmitsLeadingContent = windowOmitsLeadingContent
         stagedCommittedSnapshot = StagedCommittedSnapshot(
             generation: feedbackGeneration,
             renderVersion: usageRenderVersion,
             isSameScopeAppend: false,
             content: content,
             windowStartByte: windowStartByte,
+            windowOmitsLeadingContent: capturedWindowOmitsLeadingContent,
             windowEndByte: capturedWindowEnd,
             windowStartLine: capturedLineOffset,
             windowStartLineUnknown: capturedWindowLineUnknown,
@@ -4146,6 +4234,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             isTruncated: previewIsTruncated,
             hasIncompleteTrailingSequence: capturedHasIncompleteTrailing,
             showCopyButtons: capturedPreferences.showCopyButtons,
+            renderingPreferences: capturedPreferences,
+            renderingPreferenceRevision: capturedPrefRevision,
             imageResourceGeneration: nil,
             retiresImageResources: true,
             isAutomaticFollowTail: false,
@@ -4184,10 +4274,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             "deferForSelection": deferForSelection,
             "selectionCopy": SelectionCopyBridge.enabled(expanded: capturedPreviewMode != .compact, visible: true, fileExtension: currentURL?.pathExtension),
         ]
-        // Pass active tail window line offset, bounded-unknown line flag, and byte-offset flag so
-        // Source view never labels a followed tail as line 1 or treats middle-of-file `---` as
-        // YAML front matter (Q7-10, Q8-04, Q9-09).
-        if windowStartByte > 0 {
+        // Pass active tail window line offset, bounded-unknown line flag, and byte-offset flag ONLY
+        // when actual document content (beyond any leading BOM) was omitted so Source view never
+        // labels a followed tail as line 1 or treats middle-of-file `---` as YAML front matter
+        // while preserving front matter on BOM-only cuts (Q7-10, Q8-04, Q9-09, R44 F-10).
+        if capturedWindowOmitsLeadingContent {
             if capturedWindowLineUnknown {
                 sourceOptionsObject["sourceLineStartUnknown"] = true
             } else if capturedLineOffset > 0 {
@@ -4353,7 +4444,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     // Commit the source owner's window offset and usable-render marker so failed polls
                     // never rebuild an already-visible Source view (Q9-08, Q12-07).
                     self.lastCommittedWindowStartByte = sourceOwner.submittedWindowStartByte
+                    self.lastCommittedWindowOmitsLeadingContent = capturedWindowOmitsLeadingContent
                     self.committedShowCopyButtons = capturedPreferences.showCopyButtons
+                    self.lastCommittedRenderingPreferences = capturedPreferences
+                    self.lastCommittedRenderingDocGen = capturedDocGen
+                    self.lastCommittedRenderingPreferenceRevision = max(
+                        self.lastCommittedRenderingPreferenceRevision,
+                        capturedPrefRevision
+                    )
+                    if let supPrefRev = self.suppressedDeferredPreferenceRevision,
+                       capturedPrefRevision >= supPrefRev {
+                        self.suppressedDeferredPreferenceRevision = nil
+                        self.dismissedDeferredPreferenceRevision = nil
+                    }
                     self.hasCommittedUsableRenderForCurrentDocument = true
                     self.commitDOMGeneration(feedbackGeneration)
                     activeWebView.isHidden = false
@@ -5190,6 +5293,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         lastSubmittedRenderingPreferences = nil
         lastSubmittedRenderingDocGen = nil
         lastSubmittedRenderingPreferenceRevision = 0
+        lastCommittedRenderingPreferences = nil
+        lastCommittedRenderingDocGen = nil
+        lastCommittedRenderingPreferenceRevision = 0
         fontSizeUpdateToken &+= 1
         inFlightFontSizeUpdate = nil
         fontSizeFallbackRetriedRevision = nil
@@ -5211,6 +5317,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         suppressedDeferredRevision = nil
         suppressedDeferredBaselineRevision = nil
         dismissedDeferredRevision = nil
+        suppressedDeferredPreferenceRevision = nil
+        dismissedDeferredPreferenceRevision = nil
         activeFollowTailAnalysis = nil
         let (observedPrefs, observedPrefRev) = appearancePreferences.observePreferenceChangesNonBlockingWithRevision { [weak self] refreshedPrefs, refreshedRev in
             self?.reconcileRefreshedPreferences(refreshedPrefs, revision: refreshedRev, forDocGen: capturedDocGen)
@@ -5242,11 +5350,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         committedDocumentCanonicalBaseDirectory = nil
         pendingRenderCanonicalBaseDirectory = nil
 
-        windowStartByte = 0; windowEndByte = 0; windowStartLine = 0; windowStartLineUnknown = false; windowHasIncompleteTrailingSequence = false; scrollToTopAfterRender = false
+        windowStartByte = 0; windowOmitsLeadingContent = false; windowEndByte = 0; windowStartLine = 0; windowStartLineUnknown = false; windowHasIncompleteTrailingSequence = false; scrollToTopAfterRender = false
         // QS-10: Reset working truncation flag & read limit alongside displayed state so a failed
         // next document never inherits the prior preview's 52pt inset or truncation banner on resize.
         previewIsTruncated = false; previewReadLimit = MarkdownPreviewPolicy.previewLimit
-        displayedPreviewIsTruncated = false; displayedWindowStartByte = 0; displayedWindowEndByte = 0; displayedWindowStartLine = 0; displayedWindowStartLineUnknown = false; displayedPreviewFileSize = 0; displayedReadLimit = MarkdownPreviewPolicy.previewLimit; displayedHasIncompleteTrailingSequence = false
+        displayedPreviewIsTruncated = false; displayedWindowStartByte = 0; displayedWindowOmitsLeadingContent = false; displayedWindowEndByte = 0; displayedWindowStartLine = 0; displayedWindowStartLineUnknown = false; displayedPreviewFileSize = 0; displayedReadLimit = MarkdownPreviewPolicy.previewLimit; displayedHasIncompleteTrailingSequence = false
         previewFileSize = 0
         windowObservedFileSize = 0
         previewFileSizeState = .unknown
@@ -5266,6 +5374,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         unstableSearchRecheckAttempts = 0
         lastCommittedPreviewContent = nil
         lastCommittedWindowStartByte = 0
+        lastCommittedWindowOmitsLeadingContent = false
         dismissedLimitIncidentKind = nil
         previewReadEpoch &+= 1
         fullScreenTransitionWindowID = nil
@@ -5278,7 +5387,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         failedContentOriginatedFromTail = false
         reloadContentRecoveryRetryRemaining = 0
         consecutiveReloadTimeouts = 0
-        reloadStallBackoffUntil = nil
+        reloadStallBackoffUntilUptime = nil
         coalescedReloadPendingForPath = nil
         cancelRetiringPhysicalReadWait(outcome: .cancelled)
         followSuspendedByStatusProbeFailure = false
@@ -5763,6 +5872,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedTailSnapshot = lastTailSnapshot
         let capturedFollowCapability = followEligible
         let capturedWindowStart = windowStartByte
+        let capturedWindowOmitsLeadingContent = windowOmitsLeadingContent
         let capturedWindowLine = windowStartLine
         let capturedWindowLineUnknown = windowStartLineUnknown
         let capturedCanOpenInHostApp = !isObservedBeyondAppLimit
@@ -5886,7 +5996,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                let previousCommitted = self.lastCommittedPreviewContent,
                (!Self.contentBytesEqual(previousCommitted, rawContent)
                 || self.lastCommittedWindowStartByte != capturedWindowStart
+                || self.lastCommittedWindowOmitsLeadingContent != capturedWindowOmitsLeadingContent
                 || self.lastSubmittedRenderingPreferences != capturedPreferences
+                || self.lastCommittedRenderingPreferences != capturedPreferences
                 || self.errorRegistry.hasStagedScope) {
                 feedbackGeneration = self.errorRegistry.stageDocument()
             } else {
@@ -6021,6 +6133,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 isSameScopeAppend: isSameScopeAppend,
                 content: rawContent,
                 windowStartByte: capturedWindowStart,
+                windowOmitsLeadingContent: capturedWindowOmitsLeadingContent,
                 windowEndByte: capturedWindowEnd,
                 windowStartLine: capturedWindowLine,
                 windowStartLineUnknown: capturedWindowLineUnknown,
@@ -6029,6 +6142,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 isTruncated: capturedTruncated,
                 hasIncompleteTrailingSequence: capturedHasIncompleteTrailing,
                 showCopyButtons: capturedPreferences.showCopyButtons,
+                renderingPreferences: capturedPreferences,
+                renderingPreferenceRevision: capturedPrefRevision,
                 imageResourceGeneration: stagedImageGen,
                 retiresImageResources: false,
                 isAutomaticFollowTail: isAutomaticFollowTail,
@@ -6170,6 +6285,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         // update: discard staging, restore displayed revision/offsets and usage readiness,
                         // and keep the waiting cue (Q24-03, Q25-02, Q25-08, Q25-09, Q28-09).
                         self.discardStagedCandidate(generation: feedbackGeneration, renderVersion: capturedRenderVersion)
+                        if self.lastCommittedRenderingDocGen == capturedDocGen,
+                           let committedPrefs = self.lastCommittedRenderingPreferences {
+                            self.lastSubmittedRenderingPreferences = committedPrefs
+                            self.lastSubmittedRenderingPreferenceRevision = self.lastCommittedRenderingPreferenceRevision
+                        }
                         if isAutomaticFollowTail, self.followState.enabled, self.followState.session == followSession {
                             self.followState.paused = true
                             self.restorePausedFollowPreviewState(
@@ -6261,7 +6381,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if self.errorRegistry.scope.uuidString == feedbackGeneration {
                         self.lastCommittedPreviewContent = rawContent
                         self.lastCommittedWindowStartByte = capturedWindowStart
+                        self.lastCommittedWindowOmitsLeadingContent = capturedWindowOmitsLeadingContent
                         self.committedShowCopyButtons = capturedPreferences.showCopyButtons
+                        self.lastCommittedRenderingPreferences = capturedPreferences
+                        self.lastCommittedRenderingDocGen = capturedDocGen
+                        self.lastCommittedRenderingPreferenceRevision = max(
+                            self.lastCommittedRenderingPreferenceRevision,
+                            capturedPrefRevision
+                        )
+                        if let supPrefRev = self.suppressedDeferredPreferenceRevision,
+                           capturedPrefRevision >= supPrefRev {
+                            self.suppressedDeferredPreferenceRevision = nil
+                            self.dismissedDeferredPreferenceRevision = nil
+                        }
                         if let resolvedCanonicalPath {
                             self.committedDocumentCanonicalPath = resolvedCanonicalPath
                             self.currentDocumentCanonicalPath = resolvedCanonicalPath
@@ -6426,7 +6558,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             fallbackOptions["followFile"] = capturedFollowCapability
             fallbackOptions["canOpenInHostApp"] = capturedCanOpenInHostApp
             if effectiveAppended != nil { fallbackOptions["followAppendBase"] = baseLength }
-            if capturedWindowStart > 0 {
+            if capturedWindowOmitsLeadingContent {
                 if capturedWindowLineUnknown {
                     fallbackOptions["sourceLineStartUnknown"] = true
                 } else {
@@ -6551,14 +6683,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 options["followFile"] = capturedFollowCapability
                 options["canOpenInHostApp"] = capturedCanOpenInHostApp
                 if effectiveAppended != nil { options["followAppendBase"] = baseLength }
-                if capturedWindowStart > 0 {
+                if capturedWindowOmitsLeadingContent {
                     if capturedWindowLineUnknown {
                         // Bounded tail lookback does not know the absolute starting line (Q9-09).
                         options["sourceLineStartUnknown"] = true
                     } else {
                         options["sourceLineStart"] = capturedWindowLine
                     }
-                    // Explicitly indicate a non-zero byte slice even when bounded prefix scan left startLine == 0 (Q8-04).
+                    // Explicitly indicate omitted leading text (excluding BOM-only offsets) even when bounded prefix scan left startLine == 0 (Q8-04, R44 F-10).
                     options["windowStartsAfterByteZero"] = true
                 }
                 options["selectionCopy"] = SelectionCopyBridge.enabled(expanded: capturedPreviewMode != .compact, visible: true, fileExtension: capturedURL?.pathExtension)
@@ -6584,7 +6716,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                 limits: .default,
                                 includeInlinePayload: true,
                                 readableRoots: MarkdownImageDataCollector.quickLookReadableRoots,
-                                stripLeadingFrontMatter: capturedWindowStart == 0 && !capturedWindowLineUnknown,
+                                stripLeadingFrontMatter: !capturedWindowOmitsLeadingContent && !capturedWindowLineUnknown,
                                 canonicalBaseDirectoryOverride: resolvedCanonicalBaseDirectory,
                                 shouldCancel: isObsolete
                             )
@@ -6786,21 +6918,36 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         return
                     }
                     let deferredCandidateRevision = self.stagedCommittedSnapshot?.revision ?? self.previewRevision
+                    let deferredCandidatePrefRevision = self.stagedCommittedSnapshot?.renderingPreferenceRevision ?? self.lastSubmittedRenderingPreferenceRevision
+                    let deferredCandidatePrefs = self.stagedCommittedSnapshot?.renderingPreferences ?? self.lastSubmittedRenderingPreferences
                     self.activeRenderOwner = nil
                     _ = self.renderVersion.next()
                     self.clearRenderBusy(token: capturedRenderVersion)
                     if discardStagedOnTimeout {
                         self.discardStagedCandidate(generation: feedbackGeneration)
                     }
-                    // Q27-02: ALWAYS restore `previewRevision` and `lastTailSnapshot` to the last
-                    // committed revision (whether Follow is enabled or not!) and track the
-                    // suppressed candidate revision so switching modes on the retained revision A
-                    // neither hides the `selection-deferred` notice nor makes future polls skip B!
+                    // Q27-02 & R44 F-03: ALWAYS restore `previewRevision`, `lastTailSnapshot`, and
+                    // submitted preference baseline to the last committed state so a cancelled
+                    // preference update never becomes the baseline for subsequent font-only updates,
+                    // while tracking the suppressed preference revision so unchanged polls do not spin.
                     let baselineRevision = self.lastCommittedPreviewRevision
                     if let deferredCandidateRevision, deferredCandidateRevision != baselineRevision {
                         self.suppressedDeferredRevision = deferredCandidateRevision
                         self.suppressedDeferredBaselineRevision = baselineRevision
                         self.dismissedDeferredRevision = nil
+                    }
+                    if self.lastCommittedRenderingDocGen == capturedDocGen,
+                       let committedPrefs = self.lastCommittedRenderingPreferences {
+                        self.lastSubmittedRenderingPreferences = committedPrefs
+                        self.lastSubmittedRenderingPreferenceRevision = self.lastCommittedRenderingPreferenceRevision
+                        if deferredCandidatePrefs != committedPrefs
+                            || deferredCandidatePrefRevision > self.lastCommittedRenderingPreferenceRevision {
+                            self.suppressedDeferredPreferenceRevision = max(
+                                self.suppressedDeferredPreferenceRevision ?? 0,
+                                deferredCandidatePrefRevision
+                            )
+                            self.dismissedDeferredPreferenceRevision = nil
+                        }
                     }
                     self.restoreCommittedDisplayStateAfterCancelledUpdate()
                     let deferredIncident = self.errorRegistry.nativeFailure(
@@ -6826,6 +6973,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             self.dismissedDeferredRevision = self.suppressedDeferredRevision
                             self.suppressedDeferredRevision = nil
                             self.suppressedDeferredBaselineRevision = nil
+                            if let supPrefRev = self.suppressedDeferredPreferenceRevision {
+                                self.dismissedDeferredPreferenceRevision = max(
+                                    self.dismissedDeferredPreferenceRevision ?? 0,
+                                    supPrefRev
+                                )
+                                self.suppressedDeferredPreferenceRevision = nil
+                            }
                         }
                     )
                     owner.settle(.cancelled)
@@ -7268,16 +7422,33 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         let trimmedHref = href.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowerHref = trimmedHref.lowercased()
-        if lowerHref.hasPrefix("http://") || lowerHref.hasPrefix("https://") {
-            if let components = URLComponents(string: trimmedHref),
+        let isExplicitWebLink = lowerHref.hasPrefix("http://") || lowerHref.hasPrefix("https://")
+        let isSchemeRelativeWebLink = trimmedHref.hasPrefix("//")
+        if isExplicitWebLink || isSchemeRelativeWebLink {
+            let candidateWebHref: String?
+            if isSchemeRelativeWebLink {
+                // R44 F-07: Normalize valid scheme-relative URLs (`//example.org/guide`) via the
+                // shared non-local classifier to HTTPS instead of routing them to local-file recovery.
+                switch LinkNavigation.classifyNonLocalHref(trimmedHref) {
+                case .externalURL(let normalizedURL):
+                    candidateWebHref = normalizedURL.absoluteString
+                default:
+                    candidateWebHref = nil
+                }
+            } else {
+                candidateWebHref = trimmedHref
+            }
+            if let candidateWebHref,
+               let components = URLComponents(string: candidateWebHref),
                let scheme = components.scheme?.lowercased(),
                (scheme == "http" || scheme == "https"),
                let host = components.host, !host.isEmpty,
                let url = components.url {
                 openExternalHTTPURL(url)
             } else {
-                // R41 F-17: Malformed web links (e.g. non-numeric port or unclosed IPv6 host)
-                // must surface a contextual `.link` incident with Copy Link using the original text.
+                // R41 F-17 & R44 F-07: Malformed web links (e.g. non-numeric port, unclosed IPv6
+                // host, or malformed `///...` / `//` scheme-relative href) must surface a contextual
+                // `.link` incident with Copy Link using the original text.
                 let incident = errorRegistry.nativeFailure(.link, reason: .invalidInput, stage: "open-link")
                 IncidentNotice.attachCopyLinkFailure(
                     to: view,
@@ -7975,7 +8146,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         if force {
-            reloadStallBackoffUntil = nil
+            reloadStallBackoffUntilUptime = nil
             // Refresh shared preference snapshot off-main without blocking UI/read scheduling
             // while preserving any session-local theme override (S5-32, Q13-18, Q23-05, Q26-01).
             let capturedDocGenForPrefs = documentGeneration
@@ -8020,7 +8191,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
             return
         }
-        if !force, let backoffUntil = reloadStallBackoffUntil, Date() < backoffUntil {
+        if !force, let backoffUntilUptime = reloadStallBackoffUntilUptime, currentMonotonicUptime() < backoffUntilUptime {
             completion?(.cancelled)
             return
         }
@@ -8141,7 +8312,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         if self.coalescedReloadPendingForPath?.pathKey == physicalKey {
                             self.coalescedReloadPendingForPath = nil
                         }
-                        self.reloadStallBackoffUntil = nil
+                        self.reloadStallBackoffUntilUptime = nil
                         let combined: ((QuickLookReloadOutcome) -> Void)? = queuedCompletions.isEmpty ? nil : { outcome in
                             for cb in queuedCompletions { cb(outcome) }
                         }
@@ -8206,7 +8377,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.consecutiveReloadTimeouts = min(self.consecutiveReloadTimeouts + 1, 6)
             let backoffBase = min(readTimeout, 2.0)
             let backoffDelay = min(30.0, backoffBase * pow(2.0, Double(self.consecutiveReloadTimeouts - 1)))
-            self.reloadStallBackoffUntil = Date().addingTimeInterval(backoffDelay)
+            self.reloadStallBackoffUntilUptime = self.currentMonotonicUptime() + backoffDelay
             let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
             let queuedForced = readOwner.takeQueuedForcedReload()
             if queuedForced.requested || !queuedForced.completions.isEmpty {
@@ -8340,7 +8511,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             for cb in queuedCompletions { cb(.cancelled) }
                             return
                         }
-                        self.reloadStallBackoffUntil = nil
+                        self.reloadStallBackoffUntilUptime = nil
                         let combined: ((QuickLookReloadOutcome) -> Void)? = queuedCompletions.isEmpty ? nil : { outcome in
                             for cb in queuedCompletions { cb(outcome) }
                         }
@@ -8407,7 +8578,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 do {
                     guard let snapshot = try result.get() else {
                         self.consecutiveReloadTimeouts = 0
-                        self.reloadStallBackoffUntil = nil
+                        self.reloadStallBackoffUntilUptime = nil
                         // Never let an unchanged metadata poll dismiss an unresolved content-read
                         // failure or tail/Follow failure until an actual content read succeeds or
                         // the user explicitly dismisses the notice (Q11-02, Q12-07, Q12-15, Q14-03).
@@ -8523,7 +8694,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         // single persistent reload incident with recovery and reporting (Q16-03, Q18-01).
                         self.consecutiveReloadTimeouts = min(self.consecutiveReloadTimeouts + 1, 6)
                         let backoffDelay = min(30.0, 2.0 * pow(2.0, Double(self.consecutiveReloadTimeouts - 1)))
-                        self.reloadStallBackoffUntil = Date().addingTimeInterval(backoffDelay)
+                        self.reloadStallBackoffUntilUptime = self.currentMonotonicUptime() + backoffDelay
                         if self.pendingSearchRequest {
                             self.pendingSearchRequest = false
                             self.pendingSearchRequestBoundToDocument = false
@@ -8542,7 +8713,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         return
                     }
                     self.consecutiveReloadTimeouts = 0
-                    self.reloadStallBackoffUntil = nil
+                    self.reloadStallBackoffUntilUptime = nil
                     // Retain an unresolved Follow tail error across automatic head reads until a valid
                     // tail is read, the user explicitly chooses Reload/head, or dismisses the notice (Q16-02).
                     let clearsPendingTailFailure = following || force
@@ -8559,12 +8730,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                     if self.pollingTimer == nil { self.startFileMonitoring() }
                     let compareStartByte = self.hasCommittedUsableRenderForCurrentDocument ? self.displayedWindowStartByte : self.windowStartByte
+                    let compareOmitsLeadingContent = self.hasCommittedUsableRenderForCurrentDocument ? self.displayedWindowOmitsLeadingContent : self.windowOmitsLeadingContent
                     let compareEndByte = self.hasCommittedUsableRenderForCurrentDocument ? self.displayedWindowEndByte : self.windowEndByte
                     let compareStartLine = self.hasCommittedUsableRenderForCurrentDocument ? self.displayedWindowStartLine : self.windowStartLine
                     let compareStartLineUnknown = self.hasCommittedUsableRenderForCurrentDocument ? self.displayedWindowStartLineUnknown : self.windowStartLineUnknown
                     let compareIncomplete = self.hasCommittedUsableRenderForCurrentDocument ? self.displayedHasIncompleteTrailingSequence : self.windowHasIncompleteTrailingSequence
                     let compareFileSize = self.hasCommittedUsableRenderForCurrentDocument ? self.displayedPreviewFileSize : self.previewFileSize
                     let moved = snapshot.startByte != compareStartByte
+                        || snapshot.omitsLeadingContent != compareOmitsLeadingContent
                         || snapshot.startLine != compareStartLine
                         || snapshot.prefixScanBounded != compareStartLineUnknown
                     let incompleteChanged = snapshot.hasIncompleteTrailingSequence != compareIncomplete
@@ -8842,6 +9015,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
 
     internal var isFollowPollBusyForTesting: Bool { activeFollowStatusPollToken != nil }
+    internal var isRenderBusyForTesting: Bool { isRenderBusy }
     internal var isWaitingLinesProbeInFlightForTesting: Bool { activeWaitingLinesProbeToken != nil }
     internal var currentDocumentCanonicalPathForTesting: String? { currentDocumentCanonicalPath }
     internal var committedDocumentCanonicalPathForTesting: String? { committedDocumentCanonicalPath }
@@ -9076,14 +9250,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var windowStartLineUnknownForTesting: Bool { windowStartLineUnknown }
     internal var committedWindowStartByteForTesting: UInt64 { lastCommittedWindowStartByte }
 
-    internal func setWindowOffsetsForTesting(startByte: UInt64, startLine: Int, lineUnknown: Bool = false) {
+    internal func setWindowOffsetsForTesting(startByte: UInt64, startLine: Int, lineUnknown: Bool = false, omitsLeadingContent: Bool? = nil) {
         windowStartByte = startByte
+        windowOmitsLeadingContent = omitsLeadingContent ?? (startByte > 0)
         windowStartLine = startLine
         windowStartLineUnknown = lineUnknown
     }
 
-    internal func setCommittedWindowStartByteForTesting(_ startByte: UInt64) {
+    internal func setCommittedWindowStartByteForTesting(_ startByte: UInt64, omitsLeadingContent: Bool? = nil) {
         lastCommittedWindowStartByte = startByte
+        lastCommittedWindowOmitsLeadingContent = omitsLeadingContent ?? (startByte > 0)
     }
 
     internal func markCommittedVisibleRenderForTesting() {
@@ -9185,6 +9361,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if self.hasCommittedUsableRenderForCurrentDocument {
             self.windowStartByte = self.displayedWindowStartByte
+            self.windowOmitsLeadingContent = self.displayedWindowOmitsLeadingContent
             self.windowEndByte = self.displayedWindowEndByte
             self.windowStartLine = self.displayedWindowStartLine
             self.windowStartLineUnknown = self.displayedWindowStartLineUnknown

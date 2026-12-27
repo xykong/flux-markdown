@@ -535,14 +535,18 @@ final class IncidentNotice: NSView {
         }
     }
 
-    private func makeHostBoundTrackingPendingPresenter() -> (IncidentDraft) -> Void {
+    private func makeHostBoundTrackingPendingPresenter(retireDirectLaunchFailure: Bool = false) -> (IncidentDraft) -> Void {
         weak let hostView = superview
         let capturedToken = Self.documentToken(for: hostView)
         let flag = dismissalFlag
         return { pendingDraft in
             guard let hostView, !flag.dismissed else { return }
             guard Self.documentToken(for: hostView) == capturedToken else { return }
-            Self.trackingPendingWarning(in: hostView, draft: pendingDraft)
+            Self.trackingPendingWarning(
+                in: hostView,
+                draft: pendingDraft,
+                retireDirectLaunchFailure: retireDirectLaunchFailure
+            )
         }
     }
 
@@ -583,13 +587,13 @@ final class IncidentNotice: NSView {
 
     @objc private func report() {
         let onFailure = makeHostBoundFailurePresenter(transport: .directGitHub)
-        let onTrackingPending = makeHostBoundTrackingPendingPresenter()
+        let onTrackingPending = makeHostBoundTrackingPendingPresenter(retireDirectLaunchFailure: true)
         let onConfirmed = makeHostBoundConfirmedHandler()
         ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending, onConfirmed: onConfirmed)
     }
     @objc private func review() {
         let onFailure = makeHostBoundFailurePresenter(transport: .hostReview)
-        let onTrackingPending = makeHostBoundTrackingPendingPresenter()
+        let onTrackingPending = makeHostBoundTrackingPendingPresenter(retireDirectLaunchFailure: false)
         // Q35-03 & R43 F-09: Never pass `onConfirmed` from a GitHub-launch fallback or
         // reply-tracking warning overlay; ONLY confirm-update/dismiss a failed Review fallback
         // when its own Review Feedback retry succeeds for the same incident and document token.
@@ -875,7 +879,11 @@ final class IncidentNotice: NSView {
 
     /// Non-destructive inline notice surfaced when GitHub opened successfully from a one-click
     /// report, yet automatic reply-tracking marker registration failed or timed out (Q23-17).
-    static func trackingPendingWarning(in view: NSView, draft: IncidentDraft) {
+    static func trackingPendingWarning(
+        in view: NSView,
+        draft: IncidentDraft,
+        retireDirectLaunchFailure: Bool = false
+    ) {
         let statusKey = "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report."
         let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text(statusKey))
         weak var mountedNotice: IncidentNotice?
@@ -923,7 +931,7 @@ final class IncidentNotice: NSView {
         notice.contentStack.insertArrangedSubview(status, at: 0)
         status.widthAnchor.constraint(equalTo: notice.contentStack.widthAnchor).isActive = true
         notice.updatePreferredScrollHeight()
-        mount(notice, in: view, preserveOtherKinds: true)
+        mount(notice, in: view, preserveOtherKinds: true, retireDirectLaunchFailure: retireDirectLaunchFailure)
     }
 
     /// Returns the localized fallback status key distinguishing direct GitHub browser launches
@@ -1317,7 +1325,12 @@ final class IncidentNotice: NSView {
         return limitGroup.contains(lhs.failureKind) && limitGroup.contains(rhs.failureKind)
     }
 
-    private static func mount(_ notice: IncidentNotice, in view: NSView, preserveOtherKinds: Bool) {
+    private static func mount(
+        _ notice: IncidentNotice,
+        in view: NSView,
+        preserveOtherKinds: Bool,
+        retireDirectLaunchFailure: Bool = false
+    ) {
         let hostKey = ObjectIdentifier(view)
         suppressedVisibilityHostDepth[hostKey, default: 0] += 1
         defer {
@@ -1338,6 +1351,18 @@ final class IncidentNotice: NSView {
             // unrelated fallbacks (e.g. a failed Review handoff) never wipe the marker-only retry.
             for old in existing where old.isTrackingPendingOverlay && old.draft.incident.id == notice.draft.incident.id {
                 old.removeFromSuperview()
+            }
+            // R44 F-05: When direct GitHub browser launch succeeded with reply tracking pending,
+            // retire only the obsolete direct-launch failure fallback for the SAME incident so
+            // confirming tracking never resurfaces "could not be opened", while keeping independent
+            // Review fallbacks and other incident IDs intact.
+            if retireDirectLaunchFailure {
+                for old in existing where old.isFallbackOverlay
+                    && !old.isTrackingPendingOverlay
+                    && old.fallbackTransport == .directGitHub
+                    && old.draft.incident.id == notice.draft.incident.id {
+                    old.removeFromSuperview()
+                }
             }
             for prior in view.subviews.compactMap({ $0 as? IncidentNotice }) {
                 prior.isHidden = true
@@ -1454,6 +1479,11 @@ final class IncidentNotice: NSView {
         let guidance: String
         let recoveryTitle: String?
         let recovery: (() -> Void)?
+        final class HandoffRevealState {
+            weak var notice: IncidentNotice?
+            var attempt: UInt64 = 0
+        }
+        let revealState = HandoffRevealState()
         if let fileURL {
             guidance = isOversized
                 ? PreviewLimitNotice.revealGuidance
@@ -1464,6 +1494,25 @@ final class IncidentNotice: NSView {
             let capturedToken = Self.documentToken(for: view)
             weak var weakView = view
             recovery = {
+                // R44 F-06: Bind Reveal in Finder inspection and completion to the originating
+                // `open-document` notice, its active attempt counter, and the host document token
+                // so closing or replacing the notice cancels Finder activation and late errors,
+                // while `.revealed` removes this exact obsolete handoff notice.
+                guard let hostView = weakView,
+                      let originNotice = revealState.notice,
+                      !originNotice.dismissalFlag.dismissed,
+                      originNotice.superview === hostView,
+                      Self.documentToken(for: hostView) == capturedToken else { return }
+                revealState.attempt &+= 1
+                let capturedAttempt = revealState.attempt
+                let isRevealCurrent: () -> Bool = { [weak weakView] in
+                    guard let hostView = weakView,
+                          let activeNotice = revealState.notice,
+                          !activeNotice.dismissalFlag.dismissed,
+                          activeNotice.superview === hostView,
+                          revealState.attempt == capturedAttempt else { return false }
+                    return Self.documentToken(for: hostView) == capturedToken
+                }
                 // Use generation-bound asynchronous reveal with explicit missing-parent / copy-path /
                 // selectable-text fallback instead of fire-and-forget activateFileViewerSelecting (Q22-35).
                 let inspector = Self.revealInspectorForTesting ?? { DocumentFinderReveal.inspect($0) }
@@ -1473,14 +1522,17 @@ final class IncidentNotice: NSView {
                 let realPathWriter: (String) -> Bool = copyWriter ?? { SafePasteboard.write($0) }
                 DocumentFinderReveal.revealAsync(
                     fileURL,
-                    isCurrent: { [weak weakView] in
-                        guard let hostView = weakView else { return false }
-                        return Self.documentToken(for: hostView) == capturedToken
-                    },
+                    isCurrent: isRevealCurrent,
                     inspector: inspector,
                     activateFileViewer: activate
                 ) { outcome in
-                    guard let hostView = weakView, Self.documentToken(for: hostView) == capturedToken else { return }
+                    guard isRevealCurrent(),
+                          let hostView = weakView,
+                          let activeNotice = revealState.notice else { return }
+                    if outcome == .revealed {
+                        activeNotice.removeFromSuperview()
+                        return
+                    }
                     guard let failure = DocumentFinderReveal.failurePresentation(
                         for: outcome,
                         originalURL: fileURL,
@@ -1554,7 +1606,7 @@ final class IncidentNotice: NSView {
             recoveryTitle = retryOpen != nil ? "Open in FluxMarkdown" : nil
             recovery = retryOpen
         }
-        return attach(
+        let attached = attach(
             to: view,
             incident: incident,
             guidance: guidance,
@@ -1562,8 +1614,13 @@ final class IncidentNotice: NSView {
             recovery: recovery,
             dismissesOnRecovery: false,
             preserveOtherKinds: true,
+            onDismiss: {
+                revealState.attempt &+= 1
+            },
             noticeGroupKey: "open-document"
         )
+        revealState.notice = attached
+        return attached
     }
 
     /// Attaches an inline destination-failure notice whose copy recovery checks pasteboard

@@ -2417,6 +2417,12 @@ enum PreviewFileReader {
         /// For a tail window: where it starts in the file, and how many lines precede it.
         var startByte: UInt64 = 0
         var startLine = 0
+        /// Length in bytes of a leading BOM present at byte 0 of the file (0 when absent).
+        /// Used to distinguish BOM-only tail offsets (`startByte == leadingBOMBytes`, zero text omitted)
+        /// from genuine mid-document tail slices without altering raw byte counts (R44 F-10).
+        var leadingBOMBytes: UInt64 = 0
+        /// True only when bytes of actual document text (after any leading BOM) were omitted before `startByte`.
+        var omitsLeadingContent: Bool { startByte > leadingBOMBytes }
         var tailCheckpoint: TailScanCheckpoint? = nil
         /// Diagnostic metric: bytes scanned while locating the tail window start.
         var bytesScanned: UInt64 = 0
@@ -2915,6 +2921,10 @@ enum PreviewFileReader {
             finder.finalizeEOF(hasTrailingVisibleBytes: scanner.hasNonWhitespaceOnCurrentLine)
         }
         func resolveChosenWindow(_ candidate: (byte: UInt64, line: Int)?) throws -> (chosen: (byte: UInt64, line: Int), cutMidLine: Bool) {
+            let utf8BOM: UInt64 = ((detectedEncoding == nil || detectedEncoding == .utf8) && headerSample.starts(with: [0xEF, 0xBB, 0xBF])) ? 3 : 0
+            if utf8BOM > 0 && cut > 0 && cut <= utf8BOM {
+                return ((utf8BOM, 0), false)
+            }
             var resolved: (byte: UInt64, line: Int) = cut == 0 ? (0, 0) : candidate ?? (cut, -1)
             let isMidLine = resolved.line < 0
             if isMidLine {
@@ -3294,12 +3304,14 @@ enum PreviewFileReader {
                 }
             }
 
+            let utf8BOMBytes: UInt64 = (finalEncoding == .utf8 && headerSample.starts(with: [0xEF, 0xBB, 0xBF])) ? 3 : 0
             return Snapshot(
                 content: decodedText,
                 isTruncated: false,
                 revision: revision,
                 startByte: chosen.byte,
                 startLine: prefixScanBounded ? 0 : chosen.line,
+                leadingBOMBytes: utf8BOMBytes,
                 tailCheckpoint: tailStability.changedDuringRead ? nil : checkpoint,
                 bytesScanned: bytesReadForScan,
                 prefixScanBounded: prefixScanBounded,
@@ -3643,6 +3655,7 @@ enum PreviewFileReader {
             revision: revision,
             startByte: chosen.byte,
             startLine: prefixScanBounded ? 0 : chosen.line,
+            leadingBOMBytes: bom,
             tailCheckpoint: nil,
             bytesScanned: bytesScanned,
             prefixScanBounded: prefixScanBounded,
