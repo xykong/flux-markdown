@@ -563,6 +563,7 @@ final class DestinationPublicationQueue {
         let mySeq = ticket.sequence
         let rawPathKey = url.standardizedFileURL.path
         lock.lock()
+        let alreadySupersededAtEnqueue = mySeq < (enqueuedHighWaterByRawPath[rawPathKey] ?? 0)
         if mySeq > (enqueuedHighWaterByRawPath[rawPathKey] ?? 0) {
             enqueuedHighWaterByRawPath[rawPathKey] = mySeq
         }
@@ -653,11 +654,8 @@ final class DestinationPublicationQueue {
             }
 
             self.lock.lock()
-            let existingHigh = max(
-                self.highWaterByKey[destKey] ?? 0,
-                self.enqueuedHighWaterByRawPath[rawPathKey] ?? 0
-            )
-            if mySeq < existingHigh {
+            let existingHigh = self.highWaterByKey[destKey] ?? 0
+            if alreadySupersededAtEnqueue || mySeq < existingHigh {
                 self.lock.unlock()
                 // Q30-13: Keep superseded ticket registered in `inFlightTickets` until its caller
                 // settles cleanup and signals completion so `waitUntilDrained` never reports idle
@@ -695,10 +693,7 @@ final class DestinationPublicationQueue {
             let isSuperseded: () -> Bool = { [weak self] in
                 guard let self else { return true }
                 self.lock.lock()
-                let latest = max(
-                    self.highWaterByKey[destKey] ?? mySeq,
-                    self.enqueuedHighWaterByRawPath[rawPathKey] ?? mySeq
-                )
+                let latest = self.highWaterByKey[destKey] ?? mySeq
                 self.lock.unlock()
                 return mySeq < latest
             }
