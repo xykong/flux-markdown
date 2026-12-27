@@ -1518,11 +1518,39 @@ baseline() {
       if crash_count_out=$(/usr/bin/perl -e '
         use strict;
         use warnings;
-        open(my $fh, "<:raw", $ARGV[0]) or exit 2;
-        local $/ = undef;
-        my $data = <$fh>;
+        use Fcntl qw(:DEFAULT :mode);
+        my ($path, $expected_max) = @ARGV;
+        $expected_max = 32768 unless defined $expected_max;
+        sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW) or exit 2;
+        my @st = stat($fh);
+        if (!@st || !S_ISREG($st[2])) {
+          close($fh);
+          exit 2;
+        }
+        my $size = $st[7];
+        if ($size >= $expected_max) {
+          close($fh);
+          exit 3;
+        }
+        my $data = "";
+        while (1) {
+          my $n = sysread($fh, my $buf, 8192);
+          if (!defined $n) {
+            next if $!{EINTR};
+            close($fh);
+            exit 2;
+          }
+          last if $n == 0;
+          $data .= $buf;
+          if (length($data) >= $expected_max) {
+            close($fh);
+            exit 3;
+          }
+        }
         close($fh) or exit 2;
-        $data = "" unless defined $data;
+        if (length($data) != $size) {
+          exit 2;
+        }
         if (length($data) == 0) {
           print "0\n";
           exit 0;
@@ -1534,7 +1562,7 @@ baseline() {
         my @recs = grep { length($_) > 0 } split(/\0/, $data);
         print scalar(@recs), "\n";
         exit 0;
-      ' -- "$raw/crash-index.txt" 2>/dev/null); then
+      ' -- "$raw/crash-index.txt" 32768 2>/dev/null); then
         printf 'recentCrashMetadataRecords=%s\n' "$crash_count_out" >> "$safe/environment.txt"
       else
         local cc_rc=$?

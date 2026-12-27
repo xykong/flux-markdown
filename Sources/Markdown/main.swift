@@ -45,6 +45,10 @@ case .defaultMDState:
         exit(2)
     }
 
+case .reconcileEditorState(let baselinePath):
+    let ok = QuickLookRegistration.reconcileEditorBaseline(from: URL(fileURLWithPath: baselinePath))
+    exit(ok ? 0 : 1)
+
 case .repairQuickLook(let editorStateJSON):
     let lang = AppearancePreference.readOnlyUILanguage()
     LocalizationManager.bootstrapInProcess(initialPreference: lang)

@@ -7,13 +7,47 @@ if [[ $# -ne 2 ]]; then
 fi
 ISSUE64_APP_RAW="$1"
 ISSUE64_EXPORT_RAW="$2"
-# B16-23, B18-19, B22-57 & B33-02: Resolve candidate app, output directory, and provenance ONCE
-# against the caller's physical working directory, verify the exact physical output path against
-# BOTH the repo checkout and candidate app bundle (including symlink-plus-`..` traversal), create
-# the directory exclusively, and pass that exact resolved absolute path through losslessly!
+# B16-23, B18-19, B22-57, B33-02 & B08: Resolve candidate app, output directory, and provenance ONCE
+# against the caller's physical working directory, match existing ancestors to protected roots by
+# `(st_dev, st_ino)` (catching case-insensitive APFS aliases like `source.app/Evidence` under `Source.app`),
+# create the directory exclusively, re-verify the created path by inode, and pass through losslessly!
 RESOLVED_CALLER_PATHS=$(python3 - "$PROJECT_ROOT" "$ISSUE64_APP_RAW" "$ISSUE64_EXPORT_RAW" "${FLUX_CANDIDATE_PROVENANCE_JSON:-}" <<'PY_RESOLVE_CALLER'
 import os, shlex, subprocess, sys
 from pathlib import Path
+
+def file_id(p: Path):
+    try:
+        st = os.stat(p)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+def existing_ancestor_chain(p: Path):
+    chain = []
+    cur = p
+    while True:
+        fid = file_id(cur)
+        if fid is not None:
+            chain.append((cur, fid))
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return chain
+
+def relative_via_inode(target: Path, root: Path):
+    root_id = file_id(root)
+    if root_id is None:
+        return None
+    parts_after = []
+    cur = target
+    while True:
+        fid = file_id(cur)
+        if fid == root_id:
+            return Path(*reversed(parts_after)) if parts_after else Path(".")
+        if cur.parent == cur:
+            return None
+        parts_after.append(cur.name)
+        cur = cur.parent
 
 repo_root = Path(os.path.realpath(sys.argv[1]))
 raw_app, raw_out, raw_prov = sys.argv[2:5]
@@ -22,12 +56,17 @@ cwd = Path(os.path.realpath(os.getcwd()))
 out_p = Path(raw_out).expanduser()
 abs_out = (out_p if out_p.is_absolute() else (cwd / out_p)).resolve()
 
-# Reject output inside repo checkout unless gitignored (check upfront before app existence)!
+# Reject output inside repo checkout unless gitignored (checking both path & inode identity)!
 try:
     rel = abs_out.relative_to(repo_root)
 except ValueError:
-    rel = None
+    rel = relative_via_inode(abs_out, repo_root)
 if rel is not None:
+    if str(rel) == ".":
+        sys.stderr.write(
+            f"❌ Output directory '{raw_out}' aliases the repository checkout root; refusing to write.\n"
+        )
+        raise SystemExit(2)
     chk = subprocess.run(
         ['git', '-C', str(repo_root), 'check-ignore', '-q', '--no-index', str(rel)],
         stdout=subprocess.DEVNULL,
@@ -46,9 +85,19 @@ abs_app = Path(os.path.realpath(str(app_p if app_p.is_absolute() else (cwd / app
 if not abs_app.is_dir():
     sys.stderr.write(f"❌ Candidate app bundle not found at caller-resolved path: {abs_app} (input={raw_app!r})\n")
     raise SystemExit(2)
+app_id = file_id(abs_app)
+out_anc_ids = {fid for _, fid in existing_ancestor_chain(abs_out)}
+app_anc_ids = {fid for _, fid in existing_ancestor_chain(abs_app)}
+out_self_id = file_id(abs_out)
 
-# Reject output equal to, inside, or enclosing the candidate application bundle!
-if abs_out == abs_app or abs_app in abs_out.parents or abs_out in abs_app.parents:
+# Reject output equal to, inside, or enclosing the candidate application bundle (including case aliases)!
+if (
+    abs_out == abs_app
+    or abs_app in abs_out.parents
+    or abs_out in abs_app.parents
+    or (app_id is not None and app_id in out_anc_ids)
+    or (out_self_id is not None and out_self_id in app_anc_ids)
+):
     sys.stderr.write(
         f"❌ Output directory '{raw_out}' ({abs_out}) overlaps candidate application bundle '{abs_app}'; "
         f"refusing to write evidence inside or over the candidate app.\n"
@@ -69,7 +118,18 @@ except OSError as exc:
     raise SystemExit(2)
 
 verified_out = Path(os.path.realpath(str(abs_out)))
-if verified_out != abs_out or verified_out == abs_app or abs_app in verified_out.parents or verified_out in abs_app.parents:
+ver_anc_ids = {fid for _, fid in existing_ancestor_chain(verified_out)}
+if (
+    verified_out != abs_out
+    or verified_out == abs_app
+    or abs_app in verified_out.parents
+    or verified_out in abs_app.parents
+    or (app_id is not None and app_id in ver_anc_ids)
+):
+    try:
+        os.rmdir(abs_out)
+    except OSError:
+        pass
     sys.stderr.write(
         f"❌ Created output directory '{abs_out}' resolved unexpectedly to '{verified_out}'; refusing to write.\n"
     )

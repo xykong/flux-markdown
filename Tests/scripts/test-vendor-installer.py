@@ -272,6 +272,9 @@ elif cmd == "delete":
             f'{mutate_cmd}'
             'printf \'%s\\nMID=%s\\n\' "$*" "$MID_ORDER" > "$FLUX_TEST_RECEIPT"\n'
             f'exit {"42" if failure else "0"};;\n'
+            '--reconcile-editor-state)\n'
+            '  [ "$#" -eq 2 ] && [ -f "$2" ] || exit 2\n'
+            '  exit 0;;\n'
             '--register-only)\n'
             '  if [ "$#" -ne 1 ] || [ -z "${FLUX_REGISTER_ONLY_ACK_TOKEN:-}" ]; then exit 2; fi\n'
             '  printf "flux_register_only_ack=%s\\n" "$FLUX_REGISTER_ONLY_ACK_TOKEN"\n'
@@ -293,6 +296,7 @@ elif cmd == "delete":
             'FLUX_PLUGINKIT_BIN',
             'FLUX_REGISTER_ONLY_ACK_TOKEN',
             'FLUX_LOCK_CONTENTION_FILE',
+            'FLUX_EDITOR_RECONCILE_BIN',
         }
         stripped_prefixes = (
             'FLUX_TEST_',
@@ -306,6 +310,8 @@ elif cmd == "delete":
         env.update(
             FLUX_QL_USER_LOCK_FILE=str(self.ql_user_lock_file),
             FLUX_QL_USER_COMMIT_STATE_FILE=str(self.ql_user_commit_state_file),
+            FLUX_QL_NATIVE_REPAIR_LOCK_FILE=str(self.base / 'QuickLookRepairGlobal.lock'),
+            FLUX_QL_NATIVE_GUI_LEDGER_FILE=str(self.base / 'QuickLookRepairLedger.json'),
         )
         for k, v in overrides.items():
             if v is None:
@@ -653,6 +659,7 @@ elif cmd == "delete":
                                 f'#!/bin/bash\n'
                                 f'case "$1" in\n'
                                 f'--default-md-state) printf \'%s\' \'{{"net.daringfireball.markdown":"com.example.Editor"}}\';;\n'
+                                f'--reconcile-editor-state) [ "$#" -eq 2 ] && [ -f "$2" ] && exit 0 || exit 2;;\n'
                                 f'--repair-quicklook)\n'
                                 f'  if [ ! -f "{fired_flag}" ]; then\n'
                                 f'    i=0\n'

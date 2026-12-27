@@ -33,14 +33,14 @@ Use Sparkle's `sign_update` tool (automatically finds the key in Keychain):
 
 ```bash
 # The sign_update tool is located in DerivedData after building
-~/Library/Developer/Xcode/DerivedData/MarkdownPreviewEnhanced-*/SourcePackages/artifacts/sparkle/Sparkle/bin/sign_update \
-  build/artifacts/MarkdownPreviewEnhanced.dmg
+~/Library/Developer/Xcode/DerivedData/FluxMarkdown-*/SourcePackages/artifacts/sparkle/Sparkle/bin/sign_update \
+  build/artifacts/v<version>/FluxMarkdown.dmg
 ```
 
-Or use the wrapper script:
+Or use the wrapper script with the manifest-bound versioned DMG (local preview only; formal publication runs through `scripts/publish-release.sh`):
 
 ```bash
-./scripts/generate-appcast.sh build/artifacts/MarkdownPreviewEnhanced.dmg
+./scripts/generate-appcast.sh --from-tag --require-packaged-key build/artifacts/v<version>/FluxMarkdown.dmg
 ```
 
 ### Generating New Keys

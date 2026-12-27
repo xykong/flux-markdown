@@ -86,21 +86,23 @@ macOS 11 最低目标、嵌套签名和权限。远程下载脚本已有这些�
 记录本次实际执行的安装或升级测试；未执行的项目写明限制。若准备后的内容必须改动，
 先明确它属于新产物还是仅发布后元数据纠错；不能覆盖 manifest 掩盖不一致。
 
-## C. 发布渠道并处理非交互 Homebrew 提交
+## C. 发布当前版本与历史 Homebrew 恢复
 
-使用条件语句捕获发布脚本返回码，确保非零退出（例如预期的 Homebrew 非交互退出 2）不会跳过状态与按版本检查点读取，同时保留实际退出码供后续分支判断：
+**发布当前 checkout 的新版本**（使用 `--expected-version` 在 checkout 锁内校验 `.version`，防止误将已前进的新版本推广到外部渠道；同时用条件语句捕获发布脚本返回码，确保非零退出例如预期的 Homebrew 非交互退出 2 不会跳过状态与按版本检查点读取）：
 
 ```bash
 set -euo pipefail
-release_version=$(tr -d '[:space:]' < .version)  # 如在恢复历史未完成版本，显式指定该版本号
+release_version=$(tr -d '[:space:]' < .version)
 publish_rc=0
-./scripts/publish-release.sh || publish_rc=$?
+./scripts/publish-release.sh --expected-version "$release_version" || publish_rc=$?
 echo "publish_rc=$publish_rc"
 cat build/artifacts/publication-status.txt
 if [ -f "build/artifacts/publication-checkpoint-v${release_version}.json" ]; then
   cat "build/artifacts/publication-checkpoint-v${release_version}.json"
 fi
 ```
+
+> 恢复历史未完成版本的 Homebrew 渠道时，**严禁**运行无版本限定的 `./scripts/publish-release.sh`（该命令始终读取当前 `.version`）：若存在匹配的交接文件 `../homebrew-tap/.flux-cask-pending-v<version>.json`，请直接运行下方按版本受保护的 `--resume-manual <version>`；若已确认推送并写入 `homebrew-verified-v<version>.json`，请运行 `./scripts/publish-release.sh --finalize-homebrew <version>` 完成检查点闭环。
 
 按实际返回码与按版本检查点区分处理（脚本先验证签名/manifest，再公开 GitHub，推送 Sparkle，最后处理 Homebrew；后续失败不能说“全部没发布”，也不能说“全部成功”）：
 
@@ -291,7 +293,7 @@ python3 scripts/verify-release-correction.py verify-release-readback --dir "$cor
 | --- | --- |
 | 已有版本/标签，准备失败且尚未发布附件 | 确认 notes、标签版本及 build inputs 未变化，用下方 resume；不重新 bump |
 | GitHub/Sparkle 已成功，Homebrew 返回退出 2 且存在对应交接文件 | 确认 `../homebrew-tap/.flux-cask-pending-v<version>.json` 存在后，按 C 节运行 `./scripts/update-homebrew-cask.sh --resume-manual <version>` 与 `verify-release-correction.py verify-homebrew` |
-| GitHub/Sparkle 已成功，Homebrew 返回退出 3（本地已有匹配提交待推送） | 核对 `../homebrew-tap` 本地提交与远端状态，完成推送后再执行发布脚本回读闭环；不盲目调用 `--resume-manual` |
+| GitHub/Sparkle 已成功，Homebrew 返回退出 3（本地已有匹配提交待推送） | 核对 `../homebrew-tap` 本地提交与远端状态，完成推送后按当前版本执行 `./scripts/publish-release.sh --expected-version <version>`（或历史版本已具备 `homebrew-verified-v<version>.json` 时执行 `./scripts/publish-release.sh --finalize-homebrew <version>`）回读闭环；不盲目调用 `--resume-manual` |
 | GitHub/Sparkle 已成功，Homebrew 返回退出 4 或 5（远端分叉或预检失败） | 此时无待续跑交接文件；先解决 tap 分叉或版本/校验不匹配，再重试更新并回读 |
 | 缺少签名工具或密钥 | 修复实际签名条件；不跳过 Sparkle 后宣布成功 |
 | notes 或附件与 manifest 不一致 | 保留现场并调查；不重写 manifest 让错误产物通过 |

@@ -910,6 +910,8 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
     function walkInline(inlineTok, targetScope) {
         if (!inlineTok || !Array.isArray(inlineTok.children)) return;
         let activeHref = null;
+        let activeLinkIdx = null;
+        let nextLinkIdx = 0;
         let activeText = '';
         let activeHasProseText = false;
         let activeHasAttributionCode = false;
@@ -917,35 +919,39 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
         const itemLinks = [];
         const itemProseHandles = [];
         const itemIssueRefs = [];
+        // B12 & B11: Build a contiguous visible-character stream with per-character link ownership
+        // across adjacent inline/formatting tokens so `[@ali](https://github.com/ali)ce` and
+        // `[@ali](https://github.com/ali)**ce**` are evaluated as the complete visible handle `@alice`
+        // (whose single profile anchor must span all visible characters!), AND track character spans
+        // of every anchor so per-clause credit checks validate each explicit credit independently!
+        let visibleStream = '';
+        const visibleCharMeta = [];
+        const itemLinkSpans = [];
+        let activeLinkSpanStart = 0;
         const handleRe = /(?:^|[^A-Za-z0-9._%+-])(@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})))(?![A-Za-z0-9-])/g;
         for (let ci = 0; ci < inlineTok.children.length; ci++) {
             const c = inlineTok.children[ci];
             if (c.type === 'link_open') {
                 activeHref = c.attrGet('href') || '';
+                activeLinkIdx = nextLinkIdx++;
+                activeLinkSpanStart = visibleStream.length;
                 activeText = '';
                 activeHasProseText = false;
                 activeHasAttributionCode = false;
             } else if (c.type === 'link_close') {
                 if (activeHref !== null) {
-                    // B07 & B08: Evaluate combined visible child text across formatting (`[@ali**ce**](...)`)
-                    // as ONE complete anchor label so split emphasis never truncates handle or issue checks!
                     const trimmedLabel = activeText.trim();
                     const pair = { text: trimmedLabel, href: activeHref };
                     links.push(pair);
                     itemLinks.push(pair);
+                    itemLinkSpans.push({
+                        text: trimmedLabel,
+                        href: activeHref,
+                        start: activeLinkSpanStart,
+                        end: visibleStream.length,
+                    });
                     const foundHandles = trimmedLabel.match(/@[A-Za-z0-9][A-Za-z0-9-]*/g) || [];
                     for (const h of foundHandles) handles.add(h);
-                    if (activeHasProseText || activeHasAttributionCode || normalizeGitHubProfileUsername(activeHref)) {
-                        handleRe.lastIndex = 0;
-                        let hm;
-                        while ((hm = handleRe.exec(trimmedLabel)) !== null) {
-                            itemProseHandles.push({
-                                handle: hm[1],
-                                username: hm[2].toLowerCase(),
-                                linkedHref: activeHref,
-                            });
-                        }
-                    }
                     if (activeHasProseText || looksLikeGitHubIssueOrPRUrl(activeHref)) {
                         for (const ref of extractIssueRefsFromText(trimmedLabel)) {
                             itemIssueRefs.push({
@@ -956,56 +962,46 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
                     }
                 }
                 activeHref = null;
+                activeLinkIdx = null;
                 activeText = '';
                 activeHasProseText = false;
                 activeHasAttributionCode = false;
+            } else if (c.type === 'softbreak' || c.type === 'hardbreak') {
+                visibleStream += ' ';
+                visibleCharMeta.push({ linkIdx: activeLinkIdx, href: activeHref, isCode: false, isAttrCode: false });
+                plainText += ' ';
             } else if (c.type === 'text' || c.type === 'code_inline') {
+                const isCode = (c.type === 'code_inline');
+                const isAttrCode = isCode && isAttributionCodeSpan(inlineTok.children, ci);
+                const chunk = String(c.content || '');
+                for (let k = 0; k < chunk.length; k++) {
+                    visibleStream += chunk[k];
+                    visibleCharMeta.push({ linkIdx: activeLinkIdx, href: activeHref, isCode, isAttrCode });
+                }
                 if (activeHref !== null) {
-                    activeText += c.content;
-                    if (c.type === 'text') {
+                    activeText += chunk;
+                    if (!isCode) {
                         activeHasProseText = true;
-                        const rawAnchorMatch = c.content.match(/<\s*a\b[^>]*>/i);
+                        const rawAnchorMatch = chunk.match(/<\s*a\b[^>]*>/i);
                         if (rawAnchorMatch) {
                             rawHtmlAnchorSnippets.push(rawAnchorMatch[0]);
                         }
-                    } else if (isAttributionCodeSpan(inlineTok.children, ci)) {
+                    } else if (isAttrCode) {
                         activeHasAttributionCode = true;
                     }
-                    plainText += ' ' + c.content;
+                    plainText += ' ' + chunk;
                 } else {
-                    plainText += ' ' + c.content;
-                    const found = c.content.match(/@[A-Za-z0-9][A-Za-z0-9-]*/g) || [];
+                    plainText += ' ' + chunk;
+                    const found = chunk.match(/@[A-Za-z0-9][A-Za-z0-9-]*/g) || [];
                     for (const h of found) handles.add(h);
-                    if (c.type === 'text') {
-                        const rawAnchorMatch = c.content.match(/<\s*a\b[^>]*>/i);
+                    if (!isCode) {
+                        const rawAnchorMatch = chunk.match(/<\s*a\b[^>]*>/i);
                         if (rawAnchorMatch) {
                             rawHtmlAnchorSnippets.push(rawAnchorMatch[0]);
                         }
-                        handleRe.lastIndex = 0;
-                        let hm;
-                        while ((hm = handleRe.exec(c.content)) !== null) {
-                            itemProseHandles.push({
-                                handle: hm[1],
-                                username: hm[2].toLowerCase(),
-                                linkedHref: null,
-                            });
-                        }
-                        for (const ref of extractIssueRefsFromText(c.content)) {
+                        for (const ref of extractIssueRefsFromText(chunk)) {
                             itemIssueRefs.push({
                                 ...ref,
-                                linkedHref: null,
-                            });
-                        }
-                    } else if (isAttributionCodeSpan(inlineTok.children, ci)) {
-                        // B35-28: Treat code-formatted `@username` inside explicit attribution phrases
-                        // (e.g. "reported by `@alice`") as an attribution handle requiring a clickable
-                        // profile anchor, while preserving ordinary code examples (`@scope/pkg`, `$HOME @inside`).
-                        handleRe.lastIndex = 0;
-                        let hm;
-                        while ((hm = handleRe.exec(c.content)) !== null) {
-                            itemProseHandles.push({
-                                handle: hm[1],
-                                username: hm[2].toLowerCase(),
                                 linkedHref: null,
                             });
                         }
@@ -1013,8 +1009,43 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
                 }
             }
         }
+        // B12: Evaluate EVERY visible `@handle` across the full concatenated visible stream so
+        // trailing characters outside the profile anchor (`[@ali](.../ali)ce`, `[@ali](.../ali)**ce**`)
+        // are recognized as part of `@alice` and rejected for lacking a single spanning profile link!
+        handleRe.lastIndex = 0;
+        let hm;
+        while ((hm = handleRe.exec(visibleStream)) !== null) {
+            const fullHandle = hm[1];
+            const username = hm[2].toLowerCase();
+            const handleStart = hm.index + hm[0].length - fullHandle.length;
+            const handleEnd = handleStart + fullHandle.length;
+            const metas = visibleCharMeta.slice(handleStart, handleEnd);
+            const allOrdinaryCode = metas.every(m => m.isCode && !m.isAttrCode && m.linkIdx === null);
+            if (allOrdinaryCode) {
+                continue;
+            }
+            handles.add(fullHandle);
+            const firstLinkIdx = metas[0] ? metas[0].linkIdx : null;
+            const singleSpanningLink =
+                firstLinkIdx !== null && metas.every(m => m.linkIdx === firstLinkIdx);
+            itemProseHandles.push({
+                handle: fullHandle,
+                username,
+                linkedHref: singleSpanningLink ? metas[0].href : null,
+            });
+        }
         const renderedHtml = mdSafe.renderer.renderInline(inlineTok.children, mdSafe.options, {});
         if (targetScope) {
+            const baseOffset = targetScope.visibleStream.length > 0 ? targetScope.visibleStream.length + 1 : 0;
+            if (baseOffset > 0) targetScope.visibleStream += ' ';
+            targetScope.visibleStream += visibleStream;
+            for (const sp of itemLinkSpans) {
+                targetScope.linkSpans.push({
+                    ...sp,
+                    start: sp.start + baseOffset,
+                    end: sp.end + baseOffset,
+                });
+            }
             targetScope.renderedParts.push(renderedHtml);
             targetScope.plainParts.push(plainText);
             targetScope.handles.push(...itemProseHandles);
@@ -1024,6 +1055,8 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
             proseHandleAudits.push({
                 renderedHtml,
                 plainText: plainText.trim(),
+                visibleStream,
+                linkSpans: itemLinkSpans,
                 handles: itemProseHandles,
                 issueRefs: itemIssueRefs,
                 links: itemLinks,
@@ -1071,6 +1104,8 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
             listItemStack.push({
                 renderedParts: [],
                 plainParts: [],
+                visibleStream: '',
+                linkSpans: [],
                 handles: [],
                 issueRefs: [],
                 links: [],
@@ -1086,6 +1121,8 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
                     proseHandleAudits.push({
                         renderedHtml: scope.renderedParts.join('\n'),
                         plainText: combinedPlain,
+                        visibleStream: scope.visibleStream,
+                        linkSpans: scope.linkSpans,
                         handles: scope.handles,
                         issueRefs: scope.issueRefs,
                         links: scope.links,
@@ -1282,15 +1319,26 @@ function validateClickableCreditAnchors(semantics, sparkleHtml, version) {
                 );
             }
         }
-        // B35-28 & B07: Explicit reporter/contributor credits MUST include BOTH a clickable GitHub
-        // profile anchor whose visible text carries the complete matching `@username` AND a valid
-        // clickable GitHub issue or PR anchor in that change item!
+        // B35-28, B07 & B11: Explicit reporter/contributor credits MUST validate EVERY profile
+        // anchor and EVERY explicit human credit clause independently so one valid contributor
+        // (`[@bob](.../bob)`) can never mask an invalid reporter (`[Alice](.../mallory)`) or omit
+        // its associated issue/PR link!
         if (audit.requiresCompleteAttribution) {
             const matchesCompleteProfileAnchor = (a) => {
                 const user = normalizeGitHubProfileUsername(a.href);
                 if (!user) return false;
                 return anchorTextContainsExactHandle(a.text, `@${user}`);
             };
+            // B11-1: Every GitHub profile anchor inside an explicit-credit item MUST carry a complete matching @username!
+            for (const anchor of itemAnchors) {
+                const profileUser = normalizeGitHubProfileUsername(anchor.href);
+                if (profileUser && !anchorTextContainsExactHandle(anchor.text, `@${profileUser}`)) {
+                    throw new Error(
+                        `Explicit reporter/contributor attribution in v${version} (${JSON.stringify(audit.plainText.slice(0, 120))}) ` +
+                        `contains GitHub profile link ${anchor.href} whose visible text ${JSON.stringify(anchor.text)} lacks a complete matching @${profileUser} handle.`
+                    );
+                }
+            }
             const hasItemProfileAnchor = itemAnchors.some(matchesCompleteProfileAnchor);
             const hasSparkleProfileAnchor = allAnchors.some(matchesCompleteProfileAnchor);
             if (!hasItemProfileAnchor || !hasSparkleProfileAnchor) {
@@ -1306,6 +1354,67 @@ function validateClickableCreditAnchors(semantics, sparkleHtml, version) {
                     `Explicit reporter/contributor attribution in v${version} (${JSON.stringify(audit.plainText.slice(0, 120))}) ` +
                     'is missing a clickable GitHub issue or PR link (e.g. [#42](https://github.com/xykong/flux-markdown/issues/42)).'
                 );
+            }
+            // B11-2: Check EVERY explicit human credit clause independently (e.g. `reported by ...`,
+            // `implemented by ...`, `contributed by ...`, `thanks to ...`)!
+            const vStream = String(audit.visibleStream || '');
+            const lSpans = Array.isArray(audit.linkSpans) ? audit.linkSpans : [];
+            const creditClauseRe = /(?:\b(?:reported|filed|raised|contributed|authored|submitted|implemented|fixed|co-authored)\s+by\b|\b(?:special\s+|many\s+)?thanks?\s+to\b|\bthank\s+you\s+to\b|\bcredit(?:s|ed)?\s+to\b|\bshout[- ]?out\s+to\b|(?:感谢|致谢|鸣谢))/gi;
+            const clauseStarts = [];
+            let cm;
+            while ((cm = creditClauseRe.exec(vStream)) !== null) {
+                const afterCue = vStream.slice(cm.index + cm[0].length);
+                if (SOFTWARE_AGENT_AFTER_CREDIT_RE.test(afterCue)) {
+                    continue;
+                }
+                const cueLower = cm[0].toLowerCase();
+                // Ignore non-human technical `fixed by <verb-ing>/clearing/...` unless followed by a handle or profile link in its span.
+                clauseStarts.push({
+                    start: cm.index,
+                    cueEnd: cm.index + cm[0].length,
+                    cue: cueLower,
+                    isFixedBy: /^fixed\s+by$/.test(cueLower),
+                    isReporterCue: /^(?:reported|filed|raised)\s+by$/.test(cueLower),
+                    isImplCue: /^(?:implemented|contributed|authored|submitted|co-authored|fixed)\s+by$/.test(cueLower),
+                });
+            }
+            const humanClauses = [];
+            for (let k = 0; k < clauseStarts.length; k++) {
+                const cur = clauseStarts[k];
+                const end = (k + 1 < clauseStarts.length) ? clauseStarts[k + 1].start : vStream.length;
+                const sliceSpans = lSpans.filter(s => s.start >= cur.start && s.end <= end);
+                if (cur.isFixedBy) {
+                    const sliceText = vStream.slice(cur.cueEnd, end);
+                    const hasHandleOrProfile = /@[A-Za-z0-9]/.test(sliceText)
+                        || sliceSpans.some(s => Boolean(normalizeGitHubProfileUsername(s.href)));
+                    if (!hasHandleOrProfile) continue;
+                }
+                humanClauses.push({ ...cur, end, spans: sliceSpans });
+            }
+            if (humanClauses.length >= 2) {
+                const firstClauseStart = humanClauses[0].start;
+                const hasSharedLeadingIssueOrPR = lSpans.some(
+                    s => s.end <= firstClauseStart && Boolean(parseGitHubIssueOrPRUrl(s.href))
+                );
+                for (const cl of humanClauses) {
+                    const clauseHasValidProfile = cl.spans.some(s => {
+                        const u = normalizeGitHubProfileUsername(s.href);
+                        return Boolean(u) && anchorTextContainsExactHandle(s.text, `@${u}`);
+                    });
+                    if (!clauseHasValidProfile) {
+                        throw new Error(
+                            `Explicit credit clause ${JSON.stringify(vStream.slice(cl.start, cl.end).trim())} in v${version} ` +
+                            'is missing its own clickable GitHub profile link with a complete matching @username.'
+                        );
+                    }
+                    const clauseHasIssueOrPR = cl.spans.some(s => Boolean(parseGitHubIssueOrPRUrl(s.href)));
+                    if (!clauseHasIssueOrPR && !hasSharedLeadingIssueOrPR) {
+                        throw new Error(
+                            `Explicit credit clause ${JSON.stringify(vStream.slice(cl.start, cl.end).trim())} in v${version} ` +
+                            'is missing its own associated clickable GitHub issue or PR link.'
+                        );
+                    }
+                }
             }
         }
         for (const link of audit.links) {

@@ -233,6 +233,30 @@ def main():
     try:
         directory = Path(folder)
         executable = directory / "probe"
+        def check_supervised_step(step_res: dict, step_label: str, timeout_label: str) -> None:
+            nonlocal preserve_folder
+            if step_res["cleanup"] == "unresolved":
+                preserve_folder = True
+                sys.stderr.write(
+                    f"{step_label}: process group pgid={step_res['pgid']} remained unresolved; preserving {folder}\n"
+                )
+                sys.exit(125)
+            if step_res["interrupted_sig"]:
+                sys.exit(128 + step_res["interrupted_sig"])
+            if step_res["timed_out"]:
+                raise RuntimeError(
+                    f"{step_label}: timed out after {timeout_label}: {step_res['stderr'].strip()}"
+                )
+            # B19: Require natural process-group completion for BOTH compilation and probes!
+            if step_res["cleanup"] == "forced-cleanup":
+                raise RuntimeError(
+                    f"{step_label}: required forced cleanup of surviving descendants: {step_res['stderr'].strip()}"
+                )
+            if step_res["returncode"]:
+                raise RuntimeError(
+                    f"{step_label} failed (rc={step_res['returncode']}): {step_res['stderr'].strip()}"
+                )
+
         compile_res = run_probe_bounded(
             ["swiftc", str(ROOT / "Tests/Support/TestWindowPolicy.swift"),
              str(ROOT / "Sources/Shared/RendererBundleSchemeHandler.swift"),
@@ -240,14 +264,7 @@ def main():
             env=os.environ.copy(),
             timeout_s=180.0,
         )
-        if compile_res["cleanup"] == "unresolved":
-            preserve_folder = True
-            sys.stderr.write(f"swiftc process group pgid={compile_res['pgid']} remained unresolved; preserving {folder}\n")
-            sys.exit(125)
-        if compile_res["interrupted_sig"]:
-            sys.exit(128 + compile_res["interrupted_sig"])
-        if compile_res["timed_out"] or compile_res["returncode"]:
-            raise RuntimeError(f"swiftc failed (rc={compile_res['returncode']}): {compile_res['stderr'].strip()}")
+        check_supervised_step(compile_res, "swiftc", "180s")
         script = directory / "measure.js"
         script.write_text(f"const mode = {json.dumps(args.mode)};\n" +
                           Path(__file__).with_name("measure.js").read_text())
@@ -267,24 +284,7 @@ def main():
                     env=env,
                     timeout_s=args.timeout,
                 )
-                if res["cleanup"] == "unresolved":
-                    preserve_folder = True
-                    sys.stderr.write(
-                        f"{label}, repetition {run + 1}: probe process group pgid={res['pgid']} remained unresolved; preserving {folder}\n"
-                    )
-                    sys.exit(125)
-                if res["interrupted_sig"]:
-                    sys.exit(128 + res["interrupted_sig"])
-                if res["timed_out"]:
-                    raise RuntimeError(
-                        f"{label}, repetition {run + 1}: probe timed out after {args.timeout:g}s: {res['stderr'].strip()}"
-                    )
-                if res["cleanup"] == "forced-cleanup":
-                    raise RuntimeError(
-                        f"{label}, repetition {run + 1}: probe required forced cleanup of surviving descendants: {res['stderr'].strip()}"
-                    )
-                if res["returncode"]:
-                    raise RuntimeError(f"{label}, repetition {run + 1}: {res['stderr'].strip()}")
+                check_supervised_step(res, f"{label}, repetition {run + 1}: probe", f"{args.timeout:g}s")
                 row = json.loads(res["stdout"])
                 rows.append(dict(label=label, run=run + 1, **row))
         print(json.dumps(dict(fixture=args.case, mode=args.mode, samples=rows), indent=2))

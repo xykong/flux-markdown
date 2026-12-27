@@ -1069,42 +1069,57 @@ jobs:
                 // that do NOT contain an issue reference BEFORE scanning for sentence/clause
                 // punctuation `.` so neither arbitrary qualifiers nor dots in versions like `11.0`
                 // sever a negation from its verb while keeping affirmative contrast clauses intact!
-                const tokenizedPrefix = rawPrefix
+                const protectNumericDots = (str) => {
+                  let out = str;
+                  let prev;
+                  do {
+                    prev = out;
+                    out = out.replace(/(\d)\.(\d)/g, '$1_$2');
+                  } while (out !== prev);
+                  return out;
+                };
+                const tokenizedPrefix = protectNumericDots(rawPrefix
                   .replace(
                     /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
                     '#$1'
                   )
                   .replace(/\([^()]{1,80}\)/g, m => (/#\d+\b/.test(m) ? m : ' '))
-                  .replace(/[ \t]{2,}/g, ' ');
-                // Restrict negation check to the current sentence/clause (splitting on `.`, `;`, `!`, `?`).
+                  .replace(/[ \t]{2,}/g, ' '));
+                // Restrict negation check to the current sentence/clause (splitting on `.`, `;`, `!`, `?`
+                // and full-width `。`, `；`, `！`, `？`, with numeric decimals like `11.0` protected).
                 // Comma-separated medial items (`does not fix #10, resolve #11, or close #12`) inherit
                 // negation ONLY when the same sentence continues into an explicit `, or/nor <verb> #<num>`
                 // series (or `, and <base-verb> #<num>` under a shared negative auxiliary), preserving
                 // affirmative comma clauses (`Does not fix #99, closes #46`) and finite predicates
-                // (`This no longer closes #47 and fixes #48`) (B9-33, B12-23, B18-20, B25-27).
+                // (`This no longer closes #47 and fixes #48`) (B9-33, B12-23, B18-20, B25-27, B13).
                 const clauseSep = Math.max(
                   tokenizedPrefix.lastIndexOf('.'),
                   tokenizedPrefix.lastIndexOf(';'),
                   tokenizedPrefix.lastIndexOf('!'),
-                  tokenizedPrefix.lastIndexOf('?')
+                  tokenizedPrefix.lastIndexOf('?'),
+                  tokenizedPrefix.lastIndexOf('。'),
+                  tokenizedPrefix.lastIndexOf('；'),
+                  tokenizedPrefix.lastIndexOf('！'),
+                  tokenizedPrefix.lastIndexOf('？')
                 );
                 const prefix = clauseSep >= 0 ? tokenizedPrefix.slice(clauseSep + 1) : tokenizedPrefix;
                 const rawSuffix = paragraph.slice(match.index + match[0].length, match.index + match[0].length + 240);
-                const tokenizedSuffix = rawSuffix
+                const tokenizedSuffix = protectNumericDots(rawSuffix
                   .replace(
                     /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
                     '#$1'
                   )
                   .replace(/\([^()]{1,80}\)/g, m => (/#\d+\b/.test(m) ? m : ' '))
-                  .replace(/[ \t]{2,}/g, ' ');
-                const suffixEnd = tokenizedSuffix.search(/[.;!?]/);
+                  .replace(/[ \t]{2,}/g, ' '));
+                const suffixEnd = tokenizedSuffix.search(/[.;!?。；！？]/);
                 const sentenceSuffix = suffixEnd >= 0 ? tokenizedSuffix.slice(0, suffixEnd) : tokenizedSuffix;
                 const sentenceTerminator = suffixEnd >= 0 ? tokenizedSuffix[suffixEnd] : '';
-                // B10: Exclude interrogative sentences (`Does this fix #42?`, `Fixes #42?`) and
-                // clause-local explicitly uncertain/speculative statements (`Could/Might/May this
-                // fix #42`, `not sure whether this fixes #42`, `maybe fixes #42`) while keeping
-                // affirmative clauses elsewhere in the same body labeled!
-                if (sentenceTerminator === '?') {
+                // B10 & B13: Exclude interrogative clauses (`Does this fix #42?`, `Fixes #4 on macOS 11.0?`,
+                // `Fixes #21？`) and clause-local uncertain/speculative statements while scoping the
+                // question mark to the current contrast clause so `Fixes #10, but does this fix #11?`
+                // labels #10 and suppresses #11!
+                const contrastBeforeTerminator = /(?:,\s*)?\b(?:but|however|instead|rather)\b/i.test(sentenceSuffix);
+                if ((sentenceTerminator === '?' || sentenceTerminator === '？') && !contrastBeforeTerminator) {
                   continue;
                 }
                 const uncertainClausePrefix = (() => {

@@ -50,8 +50,8 @@ HTTP 429/5xx 最多尝试三次，每次请求有超时。网络超时或不明�
 缓存被清理、驱逐或超过保留期时，定时运行（`initialize_baseline=false`）不会自动重建基线，
 而是直接失败以避免静默漏报或重复发送；恢复前需先人工核对上游申请与群内历史消息，再手动触发
 工作流并设置 `initialize_baseline=true` 重建经确认的基线（空窗期事件需人工确认）。
-投递前写入 pending；失败或响应不明确时保留 pending，后续定时运行停止发送，避免盲目重复。
-恢复时先在群里核对 pending 链接，并从失败运行日志确认该条记录的精确 `generation` 与 `pending_id`：
+投递前写入 pending 并在发起外发投递（含重试）前于日志输出已校验的 `generation`、`pending_id` 与公开目标链接（不含密钥或消息正文）；失败或响应不明确时保留 pending，后续定时运行停止发送，避免盲目重复。
+恢复时先在群里核对 pending 链接，并从失败运行日志（或本轮保存的 pending checkpoint artifact / 下次定时运行的未结 pending 检查错误）确认该条记录的精确 `generation` 与 `pending_id`：
 确认收到后通过手动触发工作流设置 `resolve_pending=delivered`（连同精确的 `pending_generation`
 与 `pending_id`）核销并推进游标；确认未收到则使用 `resolve_pending=retry`（或 `reprepare`）
 配合精确的 `pending_generation` 与 `pending_id` 重试，不要手动编辑或重传 cache 文件。

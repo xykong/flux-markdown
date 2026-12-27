@@ -158,16 +158,56 @@ sys.exit(0)
 """)
     if duti_stub_body:
         _make_executable(stub_bin / "duti", duti_stub_body)
+    else:
+        # B04: Fail loudly if an isolated preservation test ever tries to invoke real `duti`!
+        _make_executable(
+            stub_bin / "duti",
+            "#!/bin/sh\necho 'REFUSING real duti call in isolated test' >&2\nexit 99\n",
+        )
+    # B04: Install a fail-on-call `swift` stub so no test can invoke LSSetDefaultRoleHandlerForContentType!
+    _make_executable(
+        stub_bin / "swift",
+        "#!/bin/sh\necho 'REFUSING real swift setter call in isolated test' >&2\nexit 99\n",
+    )
 
-    env = os.environ.copy()
+    # B04: Construct environment strictly from an allowlist so inherited FLUX_SET_DEFAULT_EDITOR=1
+    # or inherited FLUX_QL_* state/ledger/lock overrides can NEVER leak out of the fixture!
+    app_support = home / "Library" / "Application Support" / "FluxMarkdown"
+    app_support.mkdir(parents=True, exist_ok=True)
+    env = {}
+    for k in ("LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME"):
+        if k in os.environ:
+            env[k] = os.environ[k]
     env["HOME"] = str(home)
-    env["PATH"] = f"{stub_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+    env["TMPDIR"] = str(tmp)
+    env["PATH"] = f"{stub_bin}:/usr/bin:/bin:/usr/sbin:/sbin"
     env["FLUX_INSTALL_APPDIR"] = str(app_dir)
     env["FLUX_DEFAULTS_BIN"] = str(defaults_stub)
     env["FLUX_PLUGINKIT_BIN"] = str(pluginkit_stub)
     env["FLUX_LSREGISTER_BIN"] = str(lsregister_stub)
-    env["FLUX_QL_USER_LOCK_FILE"] = str(home / "Library" / "Application Support" / "FluxMarkdown" / "ql-transaction.flock")
+    env["FLUX_QL_USER_LOCK_FILE"] = str(app_support / "ql-transaction.flock")
+    env["FLUX_QL_USER_COMMIT_STATE_FILE"] = str(app_support / "ql-commit-state.json")
+    env["FLUX_QL_NATIVE_REPAIR_LOCK_FILE"] = str(app_support / "QuickLookRepairGlobal.lock")
+    env["FLUX_QL_NATIVE_GUI_LEDGER_FILE"] = str(app_support / "QuickLookRepairLedger.json")
     return env, ql_plist, app_dir
+
+
+def _isolated_git_env(tmp: Path) -> dict[str, str]:
+    """B03: Build a fully isolated Git environment clearing ALL inherited GIT_* routing/index/config
+    variables so temporary repo fixtures can NEVER touch the caller's repository."""
+    home = tmp / "git-home"
+    xdg = tmp / "git-xdg"
+    home.mkdir(parents=True, exist_ok=True)
+    xdg.mkdir(parents=True, exist_ok=True)
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("GIT_") and k not in ("HOME", "XDG_CONFIG_HOME")
+    }
+    env["HOME"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(xdg)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    return env
 
 
 class Round36ScriptsHardeningTests(unittest.TestCase):
@@ -182,14 +222,15 @@ class Round36ScriptsHardeningTests(unittest.TestCase):
             src_app = _make_fake_app(tmp / "src" / "FluxMarkdown.app")
 
             # Simulate interrupted GUI repair leaving active QuickLookRepairLedger.json
-            # after changing [Other, Flux] -> [Flux, Other] and setting userHasOrdered=true.
+            # using Swift's canonical schema-2 keys (`transactionState`, `wrotePluginElection`, etc.).
             ledger_dir = Path(env["HOME"]) / "Library" / "Application Support" / "FluxMarkdown"
             ledger_dir.mkdir(parents=True, exist_ok=True)
             ledger_file = ledger_dir / "QuickLookRepairLedger.json"
             ledger_file.write_text(json.dumps({
                 "schemaVersion": 2,
-                "state": "active",
+                "transactionState": "active",
                 "transactionID": "gui-tx-b01",
+                "expectedExtensionPath": str(app_dir / "FluxMarkdown.app" / "Contents" / "PlugIns" / "MarkdownPreview.appex"),
                 "editorsRestored": True,
                 "hasPreDisplayOrder": True,
                 "preDisplayOrder": ["com.other.QuickLook", "com.xykong.Markdown.QuickLook"],
@@ -197,16 +238,16 @@ class Round36ScriptsHardeningTests(unittest.TestCase):
                 "wroteDisplayOrder": True,
                 "writtenDisplayOrder": ["com.xykong.Markdown.QuickLook", "com.other.QuickLook"],
                 "hasPreUserHasOrdered": False,
-                "preUserHasOrdered": None,
                 "userHasOrderedIntent": True,
                 "wroteUserHasOrdered": True,
                 "writtenUserHasOrdered": True,
-                "electionIntent": False,
-                "wroteElection": False,
+                "priorPluginElection": "default",
+                "wrotePluginElection": False,
+                "pluginElectionRollbackState": "not-needed",
             }), encoding="utf-8")
 
             res = subprocess.run(
-                ["bash", str(ROOT / "scripts" / "install.sh"), "Release", "true", "release", str(src_app)],
+                ["bash", str(ROOT / "scripts" / "install.sh"), "--preserve-default-editor", "Release", "true", "release", str(src_app)],
                 cwd=str(ROOT),
                 env=env,
                 capture_output=True,
@@ -236,10 +277,17 @@ class Round36ScriptsHardeningTests(unittest.TestCase):
         self.assertNotIn("SPARKLE_PUSH_COMMIT=$(git rev-parse --verify HEAD)", pub_txt)
 
         with tempfile.TemporaryDirectory(prefix="flux-b02-") as d:
-            repo = Path(d) / "repo"
+            tmp = Path(d)
+            git_env = _isolated_git_env(tmp)
+            repo = tmp / "repo"
             repo.mkdir()
             def git(*args):
-                return subprocess.check_output(["git", *args], cwd=str(repo), text=True).strip()
+                return subprocess.check_output(
+                    ["git", "-c", "core.hooksPath=/dev/null", *args],
+                    cwd=str(repo),
+                    env=git_env,
+                    text=True,
+                ).strip()
 
             git("init", "-b", "master")
             git("config", "user.name", "Tester")
@@ -266,6 +314,7 @@ class Round36ScriptsHardeningTests(unittest.TestCase):
             pf_res = subprocess.run(
                 [sys.executable, "-c", m_pf.group(1), "v1.1.0", pf_sha, approved_oid],
                 cwd=str(repo),
+                env=git_env,
                 capture_output=True,
                 text=True,
             )
@@ -286,6 +335,7 @@ class Round36ScriptsHardeningTests(unittest.TestCase):
                     "chore(sparkle): update appcast.xml for v1.1.0", str(ROOT / "scripts"), approved_oid,
                 ],
                 cwd=str(repo),
+                env=git_env,
                 capture_output=True,
                 text=True,
             )
@@ -364,22 +414,44 @@ class Round36ScriptsHardeningTests(unittest.TestCase):
                 sha_a = hashlib.sha256(b"DMG-A-BYTES").hexdigest()
                 # Shared DMG belongs to newer release B!
                 (art / "FluxMarkdown.dmg").write_bytes(b"DMG-B-DIFFERENT")
-                (art / "release-manifest-v1.2.3.json").write_text(json.dumps({
+                manifest_path = art / "release-manifest-v1.2.3.json"
+                manifest_bytes = json.dumps({
                     "version": "1.2.3",
-                    "artifacts": {"dmg": {"path": str(dmg_a), "sha256": sha_a}},
-                }), encoding="utf-8")
+                    "dmg_path": str(dmg_a),
+                    "sha256": {str(dmg_a): sha_a},
+                }).encode("utf-8")
+                manifest_path.write_bytes(manifest_bytes)
+                manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
                 cask_body = f'cask "flux-markdown" do\n  version "1.2.3"\n  sha256 "{sha_a}"\nend\n'
-                (tap / "Casks" / "flux-markdown.rb").write_text(cask_body, encoding="utf-8")
-                (tap / "Drafts" / "flux-markdown-official.rb").write_text(cask_body, encoding="utf-8")
-                (art / "publication-checkpoint-v1.2.3.json").write_text(json.dumps({"version": "1.2.3", "homebrew": "complete"}), encoding="utf-8")
+                cask_bytes = cask_body.encode("utf-8")
+                cask_sha = hashlib.sha256(cask_bytes).hexdigest()
+                (tap / "Casks" / "flux-markdown.rb").write_bytes(cask_bytes)
+                (tap / "Drafts" / "flux-markdown-official.rb").write_bytes(cask_bytes)
+                (art / "publication-checkpoint-v1.2.3.json").write_text(json.dumps({
+                    "version": "1.2.3",
+                    "manifest_sha256": manifest_sha,
+                    "github": "complete",
+                    "sparkle": "complete",
+                    "homebrew": "complete",
+                }), encoding="utf-8")
                 # Missing verified receipt must fail even under PYTHONOPTIMIZE=1!
                 r4 = subprocess.run(
                     [sys.executable, str(helper), "verify-homebrew", "--version", "1.2.3", "--tap-dir", str(tap), "--artifacts-dir", str(art)],
                     env=env, capture_output=True, text=True,
                 )
                 self.assertNotEqual(r4.returncode, 0, f"B03 opt={opt}: missing verified receipt must fail")
-                # With valid receipt, must PASS against manifest-bound DMG A even while shared FluxMarkdown.dmg holds B!
-                (art / "homebrew-verified-v1.2.3.json").write_text(json.dumps({"version": "1.2.3", "sha256": sha_a}), encoding="utf-8")
+                # With valid canonical receipt, must PASS against manifest-bound DMG A even while shared FluxMarkdown.dmg holds B!
+                (art / "homebrew-verified-v1.2.3.json").write_text(json.dumps({
+                    "version": "1.2.3",
+                    "tap_repo": "xykong/homebrew-tap",
+                    "canonical_origin_verified": True,
+                    "local_test_origin": False,
+                    "manifest_sha256": manifest_sha,
+                    "dmg_sha256": sha_a,
+                    "remote_master_oid": "a" * 40,
+                    "rendered_tap_sha256": cask_sha,
+                    "rendered_official_sha256": cask_sha,
+                }), encoding="utf-8")
                 r5 = subprocess.run(
                     [sys.executable, str(helper), "verify-homebrew", "--version", "1.2.3", "--tap-dir", str(tap), "--artifacts-dir", str(art)],
                     env=env, capture_output=True, text=True,

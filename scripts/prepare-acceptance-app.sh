@@ -11,10 +11,10 @@ case "$configuration" in
     *) echo 'Configuration must be Debug or Release' >&2; exit 2 ;;
 esac
 [ ! -e "$output_app" ] && [ ! -L "$output_app" ] || { echo 'Output already exists' >&2; exit 2; }
-# B28-06 & B12: Resolve prospective output against existing ancestors BEFORE any mkdir, reject
-# any `..` traversal following a missing component (which would cause `mkdir -p` on the raw path
-# to create directories inside Source.app before traversing back out!), reject equality/overlap
-# with the source bundle, and emit validated canonical parent + basename for ALL filesystem writes!
+# B28-06, B12 & B08: Resolve prospective output against existing ancestors BEFORE any mkdir, reject
+# any `..` traversal following a missing component, match existing ancestors to protected roots by
+# `(st_dev, st_ino)` (catching case-insensitive APFS aliases like `source.app` vs `Source.app`),
+# and re-verify the actual parent inode chain AFTER mkdir before staging!
 CANONICAL_OUTPUT_PAIR=$(python3 - "$source_app" "$output_app" <<'PY_CHK_OVERLAP'
 import os, sys
 from pathlib import Path
@@ -23,13 +23,33 @@ def reject_newlines(val: str, label: str) -> None:
     if "\n" in val or "\r" in val:
         sys.exit(f"Invalid {label}: path must not contain newline or carriage return characters")
 
-def resolve_prospective(raw: str) -> Path:
+def file_id(p: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(p)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+def ancestor_ids(p: Path) -> set[tuple[int, int]]:
+    ids: set[tuple[int, int]] = set()
+    cur = p
+    while True:
+        fid = file_id(cur)
+        if fid is not None:
+            ids.add(fid)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return ids
+
+def resolve_prospective(raw: str) -> tuple[Path, Path]:
     reject_newlines(raw, "output path")
     expanded = os.path.expanduser(raw)
     if not os.path.isabs(expanded):
         expanded = os.path.join(os.getcwd(), expanded)
     parts = [part for part in expanded.split("/") if part and part != "."]
     cur = Path("/")
+    deepest_existing = Path("/")
     saw_missing = False
     for part in parts:
         if part == "..":
@@ -39,16 +59,18 @@ def resolve_prospective(raw: str) -> Path:
                     "pass a clean target path without parent traversal through nonexistent directories."
                 )
             cur = cur.parent
+            deepest_existing = cur
             continue
         nxt = cur / part
         if not saw_missing and (nxt.exists() or nxt.is_symlink()):
             cur = nxt.resolve()
+            deepest_existing = cur
         else:
             saw_missing = True
             cur = nxt
     resolved = Path(os.path.normpath(str(cur)))
     reject_newlines(str(resolved), "resolved output path")
-    return resolved
+    return resolved, deepest_existing
 
 src_raw, out_raw = sys.argv[1:3]
 reject_newlines(src_raw, "source path")
@@ -58,8 +80,20 @@ if not src_path.is_absolute():
 if not src_path.is_dir():
     sys.exit(f"Source app bundle does not exist: {src_raw}")
 src_real = src_path.resolve()
-out_real = resolve_prospective(out_raw)
-if out_real == src_real or src_real in out_real.parents or out_real in src_real.parents:
+src_id = file_id(src_real)
+if src_id is None:
+    sys.exit(f"Could not stat source app bundle: {src_raw}")
+out_real, deepest_existing = resolve_prospective(out_raw)
+out_anc_ids = ancestor_ids(deepest_existing)
+src_anc_ids = ancestor_ids(src_real)
+out_self_id = file_id(out_real)
+if (
+    out_real == src_real
+    or src_real in out_real.parents
+    or out_real in src_real.parents
+    or src_id in out_anc_ids
+    or (out_self_id is not None and out_self_id in src_anc_ids)
+):
     sys.exit(f"Output path {out_raw!r} ({out_real}) overlaps source bundle {src_raw!r} ({src_real}); refusing to write inside source.")
 if out_real.exists() or out_real.is_symlink():
     sys.exit("Output already exists")
@@ -73,6 +107,22 @@ output_parent=$(printf '%s\n' "$CANONICAL_OUTPUT_PAIR" | sed -n '1p')
 output_name=$(printf '%s\n' "$CANONICAL_OUTPUT_PAIR" | sed -n '2p')
 output_app="${output_parent%/}/${output_name}"
 mkdir -p "$output_parent"
+# B08: Re-verify actual created parent's device/inode ancestor chain before creating staging dir!
+python3 - "$source_app" "$output_parent" <<'PY_RECHK_PARENT'
+import os, sys
+from pathlib import Path
+
+src_st = os.stat(Path(sys.argv[1]).expanduser().resolve())
+src_id = (src_st.st_dev, src_st.st_ino)
+cur = Path(sys.argv[2]).resolve()
+while True:
+    st = os.stat(cur)
+    if (st.st_dev, st.st_ino) == src_id:
+        sys.exit(f"Actual output parent {sys.argv[2]!r} aliases or sits inside source bundle {sys.argv[1]!r}; refusing staging.")
+    if cur.parent == cur:
+        break
+    cur = cur.parent
+PY_RECHK_PARENT
 stage_dir=""
 entitlements=""
 cleanup() {

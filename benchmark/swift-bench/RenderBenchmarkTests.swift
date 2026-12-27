@@ -473,75 +473,7 @@ final class RenderBenchmarkTests: XCTestCase {
         fixturesDir.deletingLastPathComponent().appendingPathComponent("results")
     }
 
-    // MARK: - Tests
-
-    func testB15_FulfilledErrorRenderIsRejectedByBenchmarkHarness() async throws {
-        let harness = BenchmarkWebViewHarness()
-        defer { harness.dispose() }
-        try await harness.loadAndWaitForReady()
-        // Override window.renderMarkdown to simulate the exact fulfilled-error sequence
-        // (`ERROR` log + `renderStatus = 'failed'` + `.render-error` DOM + resolved promise).
-        _ = try await harness.webView.evaluateJavaScript("""
-            window.renderMarkdown = async function() {
-                window.webkit.messageHandlers.logger.postMessage('[renderMarkdown:99] START');
-                window.webkit.messageHandlers.logger.postMessage('[renderMarkdown:99] ERROR');
-                window.lastRenderStatus = () => ({ status: 'failed', generation: 99, mode: 'preview', tsvLimited: false, tsvTruncated: false, frontMatterTruncated: false });
-                const root = document.getElementById('markdown-preview');
-                if (root) root.innerHTML = '<div class="render-error"><h3>Rendering Error</h3></div>';
-            };
-            true;
-        """)
-        do {
-            _ = try await harness.renderMarkdown("# Should fail")
-            XCTFail("B15: Fulfilled error-page render must be rejected by BenchmarkWebViewHarness")
-        } catch let error as NSError {
-            XCTAssertEqual(error.domain, "Benchmark")
-            XCTAssertEqual(error.code, 10)
-        }
-    }
-
-    func testB20_AtomicBenchmarkWritePreservesPriorLatestAndCreatesUniqueArchives() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("flux-b20-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-
-        let originalLatest = Data("{\"meta\":{\"layer\":\"swift\"},\"results\":[{\"fixture\":\"01.md\"}]}\n".utf8)
-        let latestURL = tmpDir.appendingPathComponent("swift-bench-latest.json")
-        try originalLatest.write(to: latestURL)
-
-        // 1. Injected write failure while replacing latest must preserve prior latest file byte-for-byte!
-        var writeCalls = 0
-        XCTAssertThrowsError(try Self.writeBenchmarkReportAtomically(
-            data: Data("{\"new\":true}\n".utf8),
-            resultsDir: tmpDir,
-            prefix: "swift-bench",
-            timestamp: "2026-12-27_12-00-00",
-            writeToFD: { fd, bytes in
-                writeCalls += 1
-                if writeCalls == 2 {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
-                }
-                try bytes.withUnsafeBytes { buf in
-                    if let base = buf.baseAddress {
-                        _ = Darwin.write(fd, base, bytes.count)
-                    }
-                }
-            }
-        ))
-        XCTAssertEqual(try Data(contentsOf: latestURL), originalLatest,
-                       "B20: Failed latest replacement must leave previous swift-bench-latest.json intact")
-
-        // 2. Two writes within the exact same timestamp second must produce distinct archive files!
-        let payloadA = Data("{\"run\":\"A\"}\n".utf8)
-        let payloadB = Data("{\"run\":\"B\"}\n".utf8)
-        let resA = try Self.writeBenchmarkReportAtomically(data: payloadA, resultsDir: tmpDir, prefix: "swift-bench", timestamp: "2026-12-27_12-00-00")
-        let resB = try Self.writeBenchmarkReportAtomically(data: payloadB, resultsDir: tmpDir, prefix: "swift-bench", timestamp: "2026-12-27_12-00-00")
-        XCTAssertNotEqual(resA.archiveURL.lastPathComponent, resB.archiveURL.lastPathComponent)
-        XCTAssertEqual(try Data(contentsOf: resA.archiveURL), payloadA)
-        XCTAssertEqual(try Data(contentsOf: resB.archiveURL), payloadB)
-        XCTAssertEqual(try Data(contentsOf: resB.latestURL), payloadB)
-    }
+    // MARK: - Tests (deterministic harness/writer regressions live in RenderBenchmarkHarnessTests, B20)
 
     func testBenchmarkAllFixtures() async throws {
         let fm = FileManager.default
@@ -708,10 +640,14 @@ final class RenderBenchmarkTests: XCTestCase {
         resultsDir: URL,
         prefix: String,
         timestamp: String,
-        writeToFD: ((Int32, Data) throws -> Void)? = nil
+        writeToFD: ((Int32, Data) throws -> Void)? = nil,
+        closeFD: ((Int32) -> Int32)? = nil,
+        renamePath: ((String, String) -> Int32)? = nil
     ) throws -> (archiveURL: URL, latestURL: URL) {
         let fm = FileManager.default
         try fm.createDirectory(at: resultsDir, withIntermediateDirectories: true)
+        let doClose = closeFD ?? { Darwin.close($0) }
+        let doRename = renamePath ?? { Darwin.rename($0, $1) }
 
         func writeAllAndFsync(fd: Int32, bytes: Data) throws {
             if let writeToFD {
@@ -727,6 +663,9 @@ final class RenderBenchmarkTests: XCTestCase {
                         if errno == EINTR { continue }
                         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                     }
+                    if n == 0 {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                    }
                     written += n
                 }
             }
@@ -735,27 +674,38 @@ final class RenderBenchmarkTests: XCTestCase {
             }
         }
 
+        // B22: Scope each file descriptor strictly to write+sync+close so rename errors NEVER
+        // close the same descriptor twice!
+        func writeSyncedFileExclusively(at url: URL) throws {
+            let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+            if fd < 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            do {
+                try writeAllAndFsync(fd: fd, bytes: data)
+            } catch {
+                _ = doClose(fd)
+                try? fm.removeItem(at: url)
+                throw error
+            }
+            if doClose(fd) != 0 {
+                let errCode = errno
+                try? fm.removeItem(at: url)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errCode))
+            }
+        }
+
         let pid = ProcessInfo.processInfo.processIdentifier
         var archiveURL: URL?
         for _ in 0..<8 {
             let uniq = UUID().uuidString.prefix(8).lowercased()
             let candidate = resultsDir.appendingPathComponent("\(prefix)-\(timestamp)-\(pid)-\(uniq).json")
-            let fd = Darwin.open(candidate.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
-            if fd < 0 {
-                if errno == EEXIST { continue }
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-            }
             do {
-                try writeAllAndFsync(fd: fd, bytes: data)
-                if Darwin.close(fd) != 0 {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-                }
+                try writeSyncedFileExclusively(at: candidate)
                 archiveURL = candidate
                 break
-            } catch {
-                _ = Darwin.close(fd)
-                try? fm.removeItem(at: candidate)
-                throw error
+            } catch let err as NSError where err.domain == NSPOSIXErrorDomain && err.code == Int(EEXIST) {
+                continue
             }
         }
         guard let outURL = archiveURL else {
@@ -764,22 +714,11 @@ final class RenderBenchmarkTests: XCTestCase {
 
         let latestURL = resultsDir.appendingPathComponent("\(prefix)-latest.json")
         let tmpLatestURL = resultsDir.appendingPathComponent(".\(prefix)-latest.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
-        let tmpFD = Darwin.open(tmpLatestURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
-        if tmpFD < 0 {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        do {
-            try writeAllAndFsync(fd: tmpFD, bytes: data)
-            if Darwin.close(tmpFD) != 0 {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-            }
-            if Darwin.rename(tmpLatestURL.path, latestURL.path) != 0 {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-            }
-        } catch {
-            _ = Darwin.close(tmpFD)
+        try writeSyncedFileExclusively(at: tmpLatestURL)
+        if doRename(tmpLatestURL.path, latestURL.path) != 0 {
+            let errCode = errno
             try? fm.removeItem(at: tmpLatestURL)
-            throw error
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errCode))
         }
         return (outURL, latestURL)
     }

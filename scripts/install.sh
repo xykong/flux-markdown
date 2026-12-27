@@ -4669,9 +4669,12 @@ except Exception as exc:
 if not isinstance(obj, dict):
     sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} root is not a JSON object.")
 
-state = obj.get("state")
+state = obj.get("transactionState")
+schema_ver = obj.get("schemaVersion", 1)
+if not isinstance(schema_ver, int) or isinstance(schema_ver, bool) or schema_ver not in (1, 2):
+    sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported schemaVersion {schema_ver!r}; open FluxMarkdown to reconcile before installing.")
 tx_id = obj.get("transactionID")
-if tx_id is not None and not isinstance(tx_id, str):
+if not isinstance(tx_id, str) or not tx_id:
     sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has invalid transactionID.")
 
 def current_tx_id_matches() -> bool:
@@ -4703,29 +4706,64 @@ if state == "committed":
     sys.exit(0)
 
 if state != "active":
-    sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported state {state!r}; open FluxMarkdown to reconcile before installing.")
+    sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported transactionState {state!r}; open FluxMarkdown to reconcile before installing.")
+
+# B07: Validate complete native schema-2 fields (matching QuickLookRegistration.swift) BEFORE mutating anything!
+editors_restored = obj.get("editorsRestored")
+if type(editors_restored) is not bool:
+    sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has missing/invalid editorsRestored; open FluxMarkdown to reconcile before installing.")
 
 # Check whether un-restored default-editor changes remain pending in the interrupted GUI ledger.
-editors_restored = obj.get("editorsRestored") is True
+# Swift writes `editorsRestored = false` BEFORE `lsregister -f` and sets it to `true` only after
+# restoring default Markdown editors.
 if not editors_restored:
-    has_non_self_editor = False
+    has_pre_roles = "preEditorRoles" in obj
+    has_pre_editors = "preEditors" in obj
     pre_editors = obj.get("preEditors")
+    pre_roles = obj.get("preEditorRoles")
+    if (not has_pre_roles and not has_pre_editors) or (has_pre_editors and not isinstance(pre_editors, dict)) or (has_pre_roles and not isinstance(pre_roles, dict)):
+        sys.exit(
+            f"❌ Native Quick Look repair ledger {ledger_path} has incomplete or malformed pre-editor baselines while editorsRestored=false; "
+            "launch FluxMarkdown once to finish reconciliation before running scripts/install.sh."
+        )
+    has_non_self_editor = False
     if isinstance(pre_editors, dict):
         for v in pre_editors.values():
-            if isinstance(v, str) and v and v.lower() != app_id.lower():
+            if not isinstance(v, str):
+                sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditors value.")
+            if v and v.lower() != app_id.lower():
                 has_non_self_editor = True
-    pre_roles = obj.get("preEditorRoles")
     if isinstance(pre_roles, dict):
         for role_map in pre_roles.values():
-            if isinstance(role_map, dict):
-                for v in role_map.values():
-                    if isinstance(v, str) and v and v.lower() != app_id.lower():
-                        has_non_self_editor = True
-    if (obj.get("lsregisterIntent") is True or obj.get("wroteEditors") is True) and has_non_self_editor:
+            if not isinstance(role_map, dict):
+                sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditorRoles entry.")
+            for v in role_map.values():
+                if not isinstance(v, str):
+                    sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has malformed preEditorRoles value.")
+                if v and v.lower() != app_id.lower():
+                    has_non_self_editor = True
+    if has_non_self_editor:
         sys.exit(
             f"❌ An interrupted GUI Quick Look repair ({ledger_path}) has un-restored default Markdown editor records; "
             "launch FluxMarkdown once to finish reconciliation before running scripts/install.sh."
         )
+
+for bool_field in (
+    "hasPreDisplayOrder",
+    "hasPreUserHasOrdered",
+    "wroteDisplayOrder",
+    "displayOrderIntent",
+    "wroteUserHasOrdered",
+    "userHasOrderedIntent",
+    "wrotePluginElection",
+):
+    if schema_ver >= 2 and type(obj.get(bool_field)) is not bool:
+        sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} missing boolean {bool_field}; open FluxMarkdown to reconcile before installing.")
+
+rollback_state = obj.get("pluginElectionRollbackState")
+if schema_ver >= 2:
+    if rollback_state not in ("not-needed", "pending", "retired", "rolled-back", "already-settled", "preserved-external"):
+        sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported pluginElectionRollbackState {rollback_state!r}.")
 
 def export_ql_prefs(label: str) -> dict:
     rc, out, err = run_bounded([defaults_bin, "export", domain, "-"])
@@ -4814,20 +4852,78 @@ if obj.get("displayOrderIntent") is True or obj.get("wroteDisplayOrder") is True
             if "displayOrder" in rb:
                 sys.exit("❌ Failed readback verification deleting displayOrder from native ledger.")
 
-# 3. Reconcile pluginkit election if owned by the interrupted GUI repair.
-if obj.get("electionIntent") is True or obj.get("wroteElection") is True:
-    pre_elec = obj.get("preElection")
-    if pre_elec not in ("disabled", "enabled", "default", "absent", None):
-        sys.exit(f"❌ Native ledger {ledger_path} has unsupported preElection {pre_elec!r}; refusing partial reconciliation.")
-    if pre_elec == "disabled":
+# 3. Reconcile pluginkit election if owned by the interrupted GUI repair using Swift's exact
+#    `wrotePluginElection`, `pluginElectionRollbackState`, `priorPluginElection`, and path-bound
+#    `expectedExtensionPath` contract + readback verification (B07)!
+terminal_elec_states = {"not-needed", "retired", "rolled-back", "already-settled", "preserved-external"}
+elec_needs_reconcile = (rollback_state == "pending") or (
+    obj.get("wrotePluginElection") is True and rollback_state not in terminal_elec_states
+)
+if elec_needs_reconcile:
+    pre_elec = obj.get("priorPluginElection")
+    if pre_elec not in ("disabled", "default", "absent"):
+        sys.exit(f"❌ Native ledger {ledger_path} has unsupported priorPluginElection {pre_elec!r}; refusing partial reconciliation.")
+    exp_ext_path = obj.get("expectedExtensionPath")
+    if schema_ver >= 2:
+        if not isinstance(exp_ext_path, str) or not exp_ext_path.startswith("/"):
+            sys.exit(f"❌ Native schema-2 ledger {ledger_path} lacks valid absolute expectedExtensionPath; refusing election rollback.")
+    def query_copy_elections() -> list[str]:
         p_rc, p_out, _ = run_bounded([pluginkit_bin, "-m", "-v", "-i", ext_id])
         if p_rc != 0:
             sys.exit(f"❌ Could not query pluginkit election during native ledger reconciliation (rc={p_rc}).")
-        lines = [ln for ln in p_out.decode("utf-8", "replace").splitlines() if ext_id in ln]
-        if any(re.match(r"^\s*\+", ln) for ln in lines):
-            i_rc, _, i_err = run_bounded([pluginkit_bin, "-e", "ignore", "-i", ext_id])
-            if i_rc != 0:
-                sys.exit(f"❌ Failed restoring disabled Quick Look election from native ledger: {i_err.decode('utf-8', 'replace').strip()}")
+        matched: list[str] = []
+        for raw_ln in p_out.decode("utf-8", "replace").splitlines():
+            if ext_id not in raw_ln:
+                continue
+            m_line = re.match(r"^\s*([+\-!?]?)\s*\S+(?:\([^)]*\))?(?:\s+(.+?))?\s*$", raw_ln)
+            if not m_line:
+                continue
+            marker = m_line.group(1) or ""
+            path_part = (m_line.group(2) or "").strip()
+            if isinstance(exp_ext_path, str) and exp_ext_path:
+                norm_exp = os.path.realpath(exp_ext_path)
+                norm_cur = os.path.realpath(path_part) if path_part else ""
+                if path_part != exp_ext_path and norm_cur != norm_exp:
+                    continue
+            if marker == "+":
+                matched.append("enabled")
+            elif marker == "-":
+                matched.append("disabled")
+            else:
+                matched.append("default")
+        return matched
+
+    matches = query_copy_elections()
+    if len(matches) == 0:
+        if pre_elec != "absent":
+            sys.exit(f"❌ Native ledger {ledger_path}: expected extension copy {exp_ext_path!r} not found in pluginkit output.")
+    elif len(matches) > 1 or len(set(matches)) > 1:
+        sys.exit(f"❌ Native ledger {ledger_path}: ambiguous pluginkit election entries for {exp_ext_path!r}; refusing blind mutation.")
+    else:
+        cur_state = matches[0]
+        if pre_elec == "disabled":
+            if cur_state == "enabled":
+                i_rc, _, i_err = run_bounded([pluginkit_bin, "-e", "ignore", "-i", ext_id])
+                if i_rc != 0:
+                    sys.exit(f"❌ Failed restoring disabled Quick Look election from native ledger: {i_err.decode('utf-8', 'replace').strip()}")
+                rb_matches = query_copy_elections()
+                if rb_matches != ["disabled"]:
+                    sys.exit(f"❌ Failed readback verification restoring disabled Quick Look election (observed {rb_matches!r}).")
+            elif cur_state != "disabled":
+                sys.exit(f"❌ Native ledger {ledger_path}: unexpected election state {cur_state!r} for prior disabled copy.")
+        elif pre_elec in ("default", "absent"):
+            if cur_state == "disabled":
+                sys.exit(
+                    f"❌ Native ledger {ledger_path}: extension is now explicitly disabled in System Settings; "
+                    "open FluxMarkdown and choose Keep Disabled Setting before installing."
+                )
+            elif cur_state == "enabled":
+                i_rc, _, i_err = run_bounded([pluginkit_bin, "-e", "default", "-i", ext_id])
+                if i_rc != 0:
+                    sys.exit(f"❌ Failed restoring default Quick Look election from native ledger: {i_err.decode('utf-8', 'replace').strip()}")
+                rb_matches = query_copy_elections()
+                if rb_matches != ["default"]:
+                    sys.exit(f"❌ Failed readback verification restoring default Quick Look election (observed {rb_matches!r}).")
 
 unlink_if_same_tx()
 print(f"   ✓ Reconciled abandoned native GUI Quick Look repair ledger ({ledger_path.name}) before sampling baseline.")

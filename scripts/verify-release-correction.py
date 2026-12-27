@@ -41,11 +41,20 @@ def _fail(msg: str) -> None:
     raise SystemExit(1)
 
 
+def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict:
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+
 def _load_json_dict(path: Path, label: str) -> dict:
     if not path.is_file() or path.is_symlink():
         _fail(f"Missing or invalid {label}: {path}")
     try:
-        obj = json.loads(path.read_text(encoding="utf-8"))
+        obj = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_dup_pairs)
     except Exception as exc:
         _fail(f"Failed to parse {label} ({path}): {exc}")
     if not isinstance(obj, dict):
@@ -53,56 +62,94 @@ def _load_json_dict(path: Path, label: str) -> dict:
     return obj
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+def _resolve_manifest_dmg(version: str, manifest_path: Path, artifacts_dir: Path) -> tuple[Path, str, str]:
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        _fail(f"Missing or invalid release manifest: {manifest_path}")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def _resolve_manifest_dmg(version: str, manifest_path: Path, artifacts_dir: Path) -> tuple[Path, str]:
-    manifest = _load_json_dict(manifest_path, "release manifest")
+        manifest = json.loads(manifest_bytes.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
+    except Exception as exc:
+        _fail(f"Failed to parse release manifest ({manifest_path}): {exc}")
+    if not isinstance(manifest, dict):
+        _fail(f"release manifest root must be a JSON object: {manifest_path}")
     manifest_ver = str(manifest.get("version") or "").strip()
     if manifest_ver != version:
         _fail(f"Manifest version mismatch: expected {version!r}, found {manifest_ver!r} in {manifest_path}")
-    dmg_rel = None
-    expected_sha = None
+
+    # B01: Share the publisher's strict canonical manifest schema (`dmg_path` + `sha256[dmg_path]`),
+    # reject ambiguous or conflicting bindings across canonical & legacy fields, and verify file hash!
+    candidates: list[tuple[str, str, str]] = []
+    sha_map = manifest.get("sha256")
+    if sha_map is not None:
+        if not isinstance(sha_map, dict):
+            _fail(f"Release manifest {manifest_path} has non-object sha256 map")
+        explicit_dmg_path = manifest.get("dmg_path")
+        if explicit_dmg_path is not None:
+            if not isinstance(explicit_dmg_path, str) or not explicit_dmg_path.strip():
+                _fail(f"Release manifest {manifest_path} has invalid dmg_path ({explicit_dmg_path!r})")
+            dmg_key = explicit_dmg_path
+        else:
+            dmg_keys = [k for k in sha_map if isinstance(k, str) and k.endswith(".dmg")]
+            if len(dmg_keys) != 1:
+                _fail(f"Release manifest {manifest_path} has ambiguous or missing DMG sha256 entries ({dmg_keys!r})")
+            dmg_key = dmg_keys[0]
+        canonical_sha = sha_map.get(dmg_key)
+        if not (isinstance(canonical_sha, str) and re.fullmatch(r"[0-9a-f]{64}", canonical_sha)):
+            _fail(
+                f"Release manifest {manifest_path} lacks a valid 64-hex DMG sha256 for {dmg_key!r} "
+                f"(got {canonical_sha!r})"
+            )
+        candidates.append(("sha256", dmg_key, canonical_sha))
+
     artifacts = manifest.get("artifacts")
-    if isinstance(artifacts, dict):
-        dmg_entry = artifacts.get("dmg")
-        if isinstance(dmg_entry, dict):
-            dmg_rel = dmg_entry.get("path")
-            expected_sha = dmg_entry.get("sha256")
-    if not dmg_rel and isinstance(manifest.get("dmg"), dict):
-        dmg_rel = manifest["dmg"].get("path")
-        expected_sha = manifest["dmg"].get("sha256")
-    if not dmg_rel:
-        dmg_rel = manifest.get("dmg_path")
-    if not expected_sha:
-        expected_sha = manifest.get("dmg_sha256")
+    if isinstance(artifacts, dict) and isinstance(artifacts.get("dmg"), dict):
+        dmg_entry = artifacts["dmg"]
+        p = dmg_entry.get("path")
+        s = dmg_entry.get("sha256")
+        if isinstance(p, str) and p.strip() and isinstance(s, str) and re.fullmatch(r"[0-9a-f]{64}", s.strip().lower()):
+            candidates.append(("artifacts.dmg", p.strip(), s.strip().lower()))
+        else:
+            _fail(f"Release manifest {manifest_path} has malformed artifacts.dmg entry")
+    if isinstance(manifest.get("dmg"), dict):
+        dmg_entry = manifest["dmg"]
+        p = dmg_entry.get("path")
+        s = dmg_entry.get("sha256")
+        if isinstance(p, str) and p.strip() and isinstance(s, str) and re.fullmatch(r"[0-9a-f]{64}", s.strip().lower()):
+            candidates.append(("dmg", p.strip(), s.strip().lower()))
+        else:
+            _fail(f"Release manifest {manifest_path} has malformed dmg entry")
+    if manifest.get("dmg_sha256") is not None:
+        p = manifest.get("dmg_path")
+        s = manifest.get("dmg_sha256")
+        if isinstance(p, str) and p.strip() and isinstance(s, str) and re.fullmatch(r"[0-9a-f]{64}", s.strip().lower()):
+            candidates.append(("dmg_sha256", p.strip(), s.strip().lower()))
+        else:
+            _fail(f"Release manifest {manifest_path} has malformed dmg_path/dmg_sha256 fields")
 
-    if not isinstance(dmg_rel, str) or not dmg_rel.strip():
-        _fail(f"Release manifest {manifest_path} is missing bound DMG path")
-    if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha.strip().lower()):
-        _fail(f"Release manifest {manifest_path} is missing valid 64-hex DMG sha256")
-    expected_sha = expected_sha.strip().lower()
+    if not candidates:
+        _fail(f"Release manifest {manifest_path} is missing bound DMG path and valid 64-hex DMG sha256")
 
-    dmg_path = Path(dmg_rel)
-    if not dmg_path.is_absolute():
-        if not dmg_path.exists():
-            alt = artifacts_dir.parent.parent / dmg_path
-            if alt.exists():
-                dmg_path = alt
+    def _resolve_disk_path(rel_or_abs: str) -> Path:
+        p = Path(rel_or_abs)
+        if not p.is_absolute():
+            if not p.exists():
+                alt = artifacts_dir.parent.parent / p
+                if alt.exists():
+                    p = alt
+        return p
+
+    dmg_rel = candidates[0][1]
+    expected_sha = candidates[0][2]
+    resolved_first = _resolve_disk_path(dmg_rel).resolve()
+    for label, other_rel, other_sha in candidates[1:]:
+        if other_sha != expected_sha or _resolve_disk_path(other_rel).resolve() != resolved_first:
+            _fail(
+                f"Release manifest {manifest_path} has conflicting DMG bindings between "
+                f"{candidates[0][0]} and {label}"
+            )
+
+    dmg_path = _resolve_disk_path(dmg_rel)
     if not dmg_path.is_file() or dmg_path.is_symlink():
         _fail(f"Manifest-bound DMG does not exist or is a symlink: {dmg_path}")
     actual_sha = hashlib.sha256(dmg_path.read_bytes()).hexdigest()
@@ -111,14 +158,19 @@ def _resolve_manifest_dmg(version: str, manifest_path: Path, artifacts_dir: Path
             f"Manifest-bound DMG digest mismatch for v{version} ({dmg_path}): "
             f"actual={actual_sha}, manifest={expected_sha}"
         )
-    return dmg_path, expected_sha
+    return dmg_path, expected_sha, manifest_sha
 
 
 def cmd_resolve_manifest_dmg(args: argparse.Namespace) -> int:
     artifacts_dir = Path(args.artifacts_dir)
     manifest_path = Path(args.manifest) if args.manifest else (artifacts_dir / f"release-manifest-v{args.version}.json")
-    dmg_path, sha = _resolve_manifest_dmg(args.version, manifest_path, artifacts_dir)
-    print(json.dumps({"version": args.version, "dmg_path": str(dmg_path), "dmg_sha256": sha}))
+    dmg_path, sha, manifest_sha = _resolve_manifest_dmg(args.version, manifest_path, artifacts_dir)
+    print(json.dumps({
+        "version": args.version,
+        "dmg_path": str(dmg_path),
+        "dmg_sha256": sha,
+        "manifest_sha256": manifest_sha,
+    }))
     return 0
 
 
@@ -129,13 +181,16 @@ def cmd_verify_homebrew(args: argparse.Namespace) -> int:
     artifacts_dir = Path(args.artifacts_dir)
     tap_dir = Path(args.tap_dir)
     manifest_path = Path(args.manifest) if args.manifest else (artifacts_dir / f"release-manifest-v{version}.json")
-    _, checksum = _resolve_manifest_dmg(version, manifest_path, artifacts_dir)
+    _, checksum, manifest_sha = _resolve_manifest_dmg(version, manifest_path, artifacts_dir)
 
+    rendered_digests: dict[str, str] = {}
     for rel in ("Casks/flux-markdown.rb", "Drafts/flux-markdown-official.rb"):
         cask_path = tap_dir / rel
         if not cask_path.is_file() or cask_path.is_symlink():
             _fail(f"Missing cask file: {cask_path}")
-        text = cask_path.read_text(encoding="utf-8")
+        raw_bytes = cask_path.read_bytes()
+        rendered_digests[rel] = hashlib.sha256(raw_bytes).hexdigest()
+        text = raw_bytes.decode("utf-8")
         versions = re.findall(r'^\s*version "([^"]+)"', text, re.M)
         shas = re.findall(r'^\s*sha256 "([^"]+)"', text, re.M)
         if versions != [version]:
@@ -147,20 +202,42 @@ def cmd_verify_homebrew(args: argparse.Namespace) -> int:
     if pending.exists() or pending.is_symlink():
         _fail(f"Pending Homebrew handoff still exists: {pending}")
 
+    # B10: Enforce the exact canonical receipt and checkpoint contract required by finalization!
+    canonical_tap_repo = "xykong/homebrew-tap"
     verified = artifacts_dir / f"homebrew-verified-v{version}.json"
     verified_obj = _load_json_dict(verified, "Homebrew verified receipt")
     if verified_obj.get("version") != version:
         _fail(f"Homebrew verified receipt version mismatch: {verified_obj!r}")
-    receipt_sha = verified_obj.get("dmg_sha256") or verified_obj.get("sha256")
-    if receipt_sha is not None and str(receipt_sha).strip().lower() != checksum:
-        _fail(f"Homebrew verified receipt sha256 mismatch: {receipt_sha!r} != {checksum!r}")
+    rec_tap_repo = verified_obj.get("tap_repo")
+    if not isinstance(rec_tap_repo, str) or rec_tap_repo.strip().lower() != canonical_tap_repo:
+        _fail(f"Homebrew verified receipt tap_repo ({rec_tap_repo!r}) is not canonical {canonical_tap_repo!r}")
+    if verified_obj.get("canonical_origin_verified") is not True or verified_obj.get("local_test_origin") is not False:
+        _fail(f"Homebrew verified receipt {verified} was not verified against canonical remote {canonical_tap_repo}")
+    rec_mf_sha = verified_obj.get("manifest_sha256")
+    if not (isinstance(rec_mf_sha, str) and re.fullmatch(r"[0-9a-f]{64}", rec_mf_sha)) or rec_mf_sha != manifest_sha:
+        _fail(f"Homebrew verified receipt manifest_sha256 ({rec_mf_sha!r}) disagrees with manifest ({manifest_sha})")
+    rec_dmg_sha = verified_obj.get("dmg_sha256")
+    if not (isinstance(rec_dmg_sha, str) and re.fullmatch(r"[0-9a-f]{64}", rec_dmg_sha)) or rec_dmg_sha != checksum:
+        _fail(f"Homebrew verified receipt dmg_sha256 ({rec_dmg_sha!r}) disagrees with manifest ({checksum})")
+    remote_oid = verified_obj.get("remote_master_oid")
+    if not (isinstance(remote_oid, str) and re.fullmatch(r"[0-9a-f]{40}", remote_oid)):
+        _fail(f"Homebrew verified receipt {verified} has invalid remote_master_oid ({remote_oid!r})")
+    rec_tap_sha = verified_obj.get("rendered_tap_sha256")
+    if not (isinstance(rec_tap_sha, str) and re.fullmatch(r"[0-9a-f]{64}", rec_tap_sha)) or rec_tap_sha != rendered_digests["Casks/flux-markdown.rb"]:
+        _fail(f"Homebrew verified receipt rendered_tap_sha256 ({rec_tap_sha!r}) disagrees with Casks/flux-markdown.rb ({rendered_digests['Casks/flux-markdown.rb']})")
+    rec_off_sha = verified_obj.get("rendered_official_sha256")
+    if not (isinstance(rec_off_sha, str) and re.fullmatch(r"[0-9a-f]{64}", rec_off_sha)) or rec_off_sha != rendered_digests["Drafts/flux-markdown-official.rb"]:
+        _fail(f"Homebrew verified receipt rendered_official_sha256 ({rec_off_sha!r}) disagrees with Drafts/flux-markdown-official.rb ({rendered_digests['Drafts/flux-markdown-official.rb']})")
 
     checkpoint = artifacts_dir / f"publication-checkpoint-v{version}.json"
     cp = _load_json_dict(checkpoint, "publication checkpoint")
-    if cp.get("version") != version or cp.get("homebrew") != "complete":
-        _fail(f"Publication checkpoint does not record homebrew=complete for v{version}: {cp!r}")
+    if cp.get("version") != version or cp.get("manifest_sha256") != manifest_sha:
+        _fail(f"Publication checkpoint {checkpoint} does not match v{version} manifest {manifest_sha[:12]}: {cp!r}")
+    for channel in ("github", "sparkle", "homebrew"):
+        if cp.get(channel) != "complete":
+            _fail(f"Publication checkpoint {checkpoint} does not record {channel}=complete for v{version}: {cp!r}")
 
-    print(f"PASS both casks, checkpoint, and retired handoff verified for v{version}")
+    print(f"PASS both casks, canonical receipt, checkpoint, and retired handoff verified for v{version}")
     return 0
 
 

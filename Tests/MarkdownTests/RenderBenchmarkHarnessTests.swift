@@ -10,6 +10,115 @@ import WebKit
 @MainActor
 final class RenderBenchmarkHarnessTests: XCTestCase {
 
+    // MARK: - B20 & B22: Deterministic benchmark error-render rejection, atomic publish & single-close guard
+
+    func testB15_FulfilledErrorRenderIsRejectedByBenchmarkHarness() async throws {
+        let harness = BenchmarkWebViewHarness()
+        defer { harness.dispose() }
+        try await harness.loadAndWaitForReady()
+        // Override window.renderMarkdown to simulate the exact fulfilled-error sequence
+        // (`ERROR` log + `renderStatus = 'failed'` + `.render-error` DOM + resolved promise).
+        _ = try await harness.webView.evaluateJavaScript("""
+            window.renderMarkdown = async function() {
+                window.webkit.messageHandlers.logger.postMessage('[renderMarkdown:99] START');
+                window.webkit.messageHandlers.logger.postMessage('[renderMarkdown:99] ERROR');
+                window.lastRenderStatus = () => ({ status: 'failed', generation: 99, mode: 'preview', tsvLimited: false, tsvTruncated: false, frontMatterTruncated: false });
+                const root = document.getElementById('markdown-preview');
+                if (root) root.innerHTML = '<div class="render-error"><h3>Rendering Error</h3></div>';
+            };
+            true;
+        """)
+        do {
+            _ = try await harness.renderMarkdown("# Should fail")
+            XCTFail("B15: Fulfilled error-page render must be rejected by BenchmarkWebViewHarness")
+        } catch let error as NSError {
+            XCTAssertEqual(error.domain, "Benchmark")
+            XCTAssertEqual(error.code, 10)
+        }
+    }
+
+    func testB20_AtomicBenchmarkWritePreservesPriorLatestAndCreatesUniqueArchives() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-b20-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let originalLatest = Data("{\"meta\":{\"layer\":\"swift\"},\"results\":[{\"fixture\":\"01.md\"}]}\n".utf8)
+        let latestURL = tmpDir.appendingPathComponent("swift-bench-latest.json")
+        try originalLatest.write(to: latestURL)
+
+        // 1. Injected write failure while replacing latest must preserve prior latest file byte-for-byte!
+        var writeCalls = 0
+        XCTAssertThrowsError(try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+            data: Data("{\"new\":true}\n".utf8),
+            resultsDir: tmpDir,
+            prefix: "swift-bench",
+            timestamp: "2026-12-27_12-00-00",
+            writeToFD: { fd, bytes in
+                writeCalls += 1
+                if writeCalls == 2 {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+                }
+                try bytes.withUnsafeBytes { buf in
+                    if let base = buf.baseAddress {
+                        _ = Darwin.write(fd, base, bytes.count)
+                    }
+                }
+            }
+        ))
+        XCTAssertEqual(try Data(contentsOf: latestURL), originalLatest,
+                       "B20: Failed latest replacement must leave previous swift-bench-latest.json intact")
+
+        // 2. Two writes within the exact same timestamp second must produce distinct archive files!
+        let payloadA = Data("{\"run\":\"A\"}\n".utf8)
+        let payloadB = Data("{\"run\":\"B\"}\n".utf8)
+        let resA = try RenderBenchmarkTests.writeBenchmarkReportAtomically(data: payloadA, resultsDir: tmpDir, prefix: "swift-bench", timestamp: "2026-12-27_12-00-00")
+        let resB = try RenderBenchmarkTests.writeBenchmarkReportAtomically(data: payloadB, resultsDir: tmpDir, prefix: "swift-bench", timestamp: "2026-12-27_12-00-00")
+        XCTAssertNotEqual(resA.archiveURL.lastPathComponent, resB.archiveURL.lastPathComponent)
+        XCTAssertEqual(try Data(contentsOf: resA.archiveURL), payloadA)
+        XCTAssertEqual(try Data(contentsOf: resB.archiveURL), payloadB)
+        XCTAssertEqual(try Data(contentsOf: resB.latestURL), payloadB)
+    }
+
+    func testB22_RenameFailureClosesTempDescriptorExactlyOnce() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-b22-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // Occupy latest destination with a directory to force rename failure (EISDIR) after close.
+        let latestDir = tmpDir.appendingPathComponent("swift-bench-latest.json", isDirectory: true)
+        try FileManager.default.createDirectory(at: latestDir, withIntermediateDirectories: true)
+
+        var totalCloseCalls = 0
+        var closeCallsDuringOrAfterRename = 0
+        var renameAttempted = false
+        XCTAssertThrowsError(try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+            data: Data("{\"b22\":true}\n".utf8),
+            resultsDir: tmpDir,
+            prefix: "swift-bench",
+            timestamp: "2026-12-27_12-00-00",
+            closeFD: { fd in
+                totalCloseCalls += 1
+                if renameAttempted {
+                    closeCallsDuringOrAfterRename += 1
+                }
+                return Darwin.close(fd)
+            },
+            renamePath: { src, dst in
+                renameAttempted = true
+                return Darwin.rename(src, dst)
+            }
+        ))
+        XCTAssertTrue(renameAttempted, "B22: Rename must have been attempted")
+        XCTAssertEqual(totalCloseCalls, 2, "B22: Exactly 2 descriptors (archive + temp latest) must be closed once each")
+        XCTAssertEqual(closeCallsDuringOrAfterRename, 0, "B22: Rename failure must NEVER close an already-closed descriptor a second time")
+        // Verify no leftover temp files remain after failed rename!
+        let leftoverTemps = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
+            .filter { $0.hasPrefix(".swift-bench-latest.") }
+        XCTAssertTrue(leftoverTemps.isEmpty, "B22: Failed rename must clean up owned temp file")
+    }
+
     // MARK: - B31-31, B31-32 & B33-41: Swift roundtrip, async rejection, malformed payloads
 
     func testBenchmarkHarnessMeasuresSwiftRoundtripAndRejectsAsyncErrorsWithoutHanging() async throws {

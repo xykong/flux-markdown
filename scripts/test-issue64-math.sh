@@ -320,15 +320,27 @@ elif [ "$ISSUE64_GREP_RC" -ne 1 ]; then
     printf 'Failed to inspect math-resource-boundary.log (grep exit=%s)\n' "$ISSUE64_GREP_RC" >&2
     exit 1
 fi
-python3 - "$ISSUE64_RUN" <<'PY_PIN_MATH_BOUNDARY'
+python3 - "$ISSUE64_RUN" "$FROZEN_VALIDATION_DIR/scripts/issue64/verify-math-resource-http.py" <<'PY_PIN_MATH_BOUNDARY'
 from pathlib import Path
-import hashlib, json, sys
+import hashlib, importlib.util, json, sys
 out = Path(sys.argv[1])
+validator_path = Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location('verify_math_resource_http', str(validator_path))
+if spec is None or spec.loader is None:
+    raise SystemExit(f'Could not load shared MathML probe validator: {validator_path}')
+validator_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(validator_mod)
 json_bytes = (out / 'math-resource-boundary.json').read_bytes()
 log_bytes = (out / 'math-resource-boundary.log').read_bytes()
-parsed = json.loads(json_bytes.decode('utf-8'))
-if not isinstance(parsed, dict):
-    raise SystemExit('math-resource-boundary.json must be a JSON object')
+# B15: Validate complete local MathML boundary semantics (3 distinct case IDs, exact preserved
+# sources for `issue64-forbidden-math-glyph.svg`, all per-case flags, and `y=2` recovery).
+try:
+    validator_mod.validate_math_probe_payload(
+        json_bytes.decode('utf-8'),
+        resource_url='issue64-forbidden-math-glyph.svg',
+    )
+except ValueError as exc:
+    raise SystemExit(f'math-resource-boundary.json failed semantic validation: {exc}')
 if log_bytes.decode('utf-8', errors='replace').count('FORBIDDEN_MATH_RESOURCE_REQUEST') != 0:
     raise SystemExit('math-resource-boundary.log contained forbidden resource request markers')
 (out / 'math-resource-boundary-pin.json').write_text(json.dumps({
@@ -507,18 +519,29 @@ if revalidated_summary!=layout_bundle['summary']:
 report={'sourceCommit':start_pin['startCommit'],'startCommit':start_pin['startCommit'],'platform':subprocess.check_output(['sw_vers','-productVersion'],text=True).strip(),'architecture':subprocess.check_output(['uname','-m'],text=True).strip(),'bundleIndexSha256':dist_pin['bundleIndexSha256'],'frozenBundleTreeSha256':dist_pin['treeDigest'],'fixtureManifestSha256':input_pin['fixtureManifestSha256'],'mathCasesSha256':input_pin['mathCasesSha256'],'inputPayloadSha256':input_pin['inputPayloadSha256'],'production':json.loads((out/'production-summary.json').read_text()),'offline':json.loads((out/'offline.json').read_text()),'notCovered':['actual selected App/QuickLook/Finder UI','VoiceOver speech','PDF visual inspection','memory acceptance','independent reviewer sign-off']}
 report['assetClosure']={'static':static_closure,'native':native_closure,'missingGlyphDetected':{'static':True,'native':True,'module':(out/'missing-glyph-path.txt').read_text(encoding='utf-8').strip()}}
 report['resourceFailure']=json.loads((out/'resource-failure.json').read_text())
-# B35-27: Verify pinned math-resource-boundary and http-resource-boundary bytes did not drift
-# AND revalidate completion flags, positive HTTP control, and zero forbidden counts in memory
-# before writing report.json or printing PASS!
+# B35-27 & B15: Verify pinned math-resource-boundary and http-resource-boundary bytes did not drift
+# AND revalidate complete local MathML boundary semantics, HTTP completion flags, positive control,
+# and zero forbidden counts in memory before writing report.json or printing PASS!
+import importlib.util as _ilu
+_vpath = frozen_val_dir / 'scripts/issue64/verify-math-resource-http.py'
+_vspec = _ilu.spec_from_file_location('verify_math_resource_http_agg', str(_vpath))
+if _vspec is None or _vspec.loader is None:
+    raise SystemExit(f'Could not load shared MathML probe validator during aggregation: {_vpath}')
+_vmod = _ilu.module_from_spec(_vspec)
+_vspec.loader.exec_module(_vmod)
 math_boundary_pin=json.loads((out/'math-resource-boundary-pin.json').read_text(encoding='utf-8'))
 http_boundary_pin=json.loads((out/'http-resource-boundary-pin.json').read_text(encoding='utf-8'))
 math_boundary_json_bytes=(out/'math-resource-boundary.json').read_bytes()
 math_boundary_log_bytes=(out/'math-resource-boundary.log').read_bytes()
 if hashlib.sha256(math_boundary_json_bytes).hexdigest()!=math_boundary_pin['jsonSha256'] or hashlib.sha256(math_boundary_log_bytes).hexdigest()!=math_boundary_pin['logSha256']:
     raise SystemExit('math-resource-boundary evidence changed after stage completion')
-math_boundary_obj=json.loads(math_boundary_json_bytes.decode('utf-8'))
-if not isinstance(math_boundary_obj,dict):
-    raise SystemExit('math-resource-boundary.json must be a JSON object')
+try:
+    math_boundary_obj=_vmod.validate_math_probe_payload(
+        math_boundary_json_bytes.decode('utf-8'),
+        resource_url='issue64-forbidden-math-glyph.svg',
+    )
+except ValueError as exc:
+    raise SystemExit(f'math-resource-boundary.json failed semantic revalidation during aggregation: {exc}')
 sentinel_count=math_boundary_log_bytes.decode('utf-8',errors='replace').count('FORBIDDEN_MATH_RESOURCE_REQUEST')
 if sentinel_count!=0:
     raise SystemExit(f'math-resource-boundary observed {sentinel_count} forbidden resource request(s)')
@@ -650,6 +673,28 @@ if end_renderer_hashes != start_pin['rendererInputTreeHashes']:
     raise SystemExit('Renderer source/test/config inputs changed mid-run; refusing mixed-renderer report.')
 if end_dist_tree != dist_pin['treeDigest']:
     raise SystemExit('Frozen renderer dist changed mid-run; refusing mixed-bundle report.')
+# B15: Re-verify pinned local math-resource-boundary bytes & semantics immediately before PASS!
+_mb_pin = json.loads((out / 'math-resource-boundary-pin.json').read_text(encoding='utf-8'))
+_mb_bytes = (out / 'math-resource-boundary.json').read_bytes()
+_mb_log = (out / 'math-resource-boundary.log').read_bytes()
+if (
+    hashlib.sha256(_mb_bytes).hexdigest() != _mb_pin['jsonSha256']
+    or hashlib.sha256(_mb_log).hexdigest() != _mb_pin['logSha256']
+):
+    raise SystemExit('math-resource-boundary evidence changed before final PASS.')
+import importlib.util as _ilu_final
+_fspec = _ilu_final.spec_from_file_location(
+    'verify_math_resource_http_final',
+    str(frozen_val_dir / 'scripts/issue64/verify-math-resource-http.py'),
+)
+if _fspec is None or _fspec.loader is None:
+    raise SystemExit('Could not load shared MathML probe validator before final PASS.')
+_fmod = _ilu_final.module_from_spec(_fspec)
+_fspec.loader.exec_module(_fmod)
+try:
+    _fmod.validate_math_probe_payload(_mb_bytes.decode('utf-8'), resource_url='issue64-forbidden-math-glyph.svg')
+except ValueError as exc:
+    raise SystemExit(f'math-resource-boundary.json failed final semantic check: {exc}')
 if status=='failed' and any(reason in (out/'native-suite.log').read_text() for reason in [
     'Environment: native test window did not become active',
     'Environment: foreground test interaction is disabled by window policy',

@@ -1171,35 +1171,53 @@ def resolve_git_dir(repo_dir: str | Path, *, env: dict[str, str] | None = None) 
     return git_dir
 
 
+def _strip_single_newline(raw: str) -> str:
+    if raw.endswith("\r\n"):
+        return raw[:-2]
+    if raw.endswith("\n"):
+        return raw[:-1]
+    return raw
+
+
+def _resolve_literal_path(repo: Path, raw_path: str) -> Path:
+    p = Path(raw_path)
+    full = p if p.is_absolute() else (repo / p)
+    return Path(os.path.realpath(str(full)))
+
+
 def resolve_git_index_path(repo_dir: str | Path, *, env: dict[str, str] | None = None) -> Path:
-    """B31-05: Resolve the effective Git index path consistently (honoring GIT_INDEX_FILE if set
-    or falling back to `<git-dir>/index`)."""
+    """B31-05 & B09: Resolve the effective Git index path literally (never stripping spaces from
+    `GIT_INDEX_FILE` and stripping only the trailing newline delimiter from `git rev-parse`)."""
     repo = Path(repo_dir)
-    custom = (env or os.environ).get("GIT_INDEX_FILE", "").strip()
-    if custom:
-        p = Path(custom)
-        return p if p.is_absolute() else (repo / p).resolve()
-    raw = subprocess.check_output(
+    effective_env = env if env is not None else os.environ
+    custom = effective_env.get("GIT_INDEX_FILE")
+    if custom is not None and custom != "":
+        return _resolve_literal_path(repo, custom)
+    raw = _strip_single_newline(subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "--git-path", "index"],
         text=True,
         env=env,
-    ).strip()
-    p = Path(raw)
-    return p if p.is_absolute() else (repo / p).resolve()
+    ))
+    return _resolve_literal_path(repo, raw)
 
 
 def validate_default_git_index(repo_dir: str | Path, *, env: dict[str, str] | None = None, context: str = "release operation") -> Path:
-    """B32-04: Validate that `GIT_INDEX_FILE`, if set in `env`, resolves to the repository's own
-    default Git index (`<git-dir>/index`). Rejects alternate/copied index overrides so recovery
-    journals are never retired while the real checkout index stays stale."""
+    """B32-04 & B09: Validate that `GIT_INDEX_FILE`, if set in `env`, literally resolves to the
+    repository's own default Git index (`<git-dir>/index`). Rejects leading/trailing/all-whitespace
+    and alternate index overrides so Git and the atomic synchronizer always target the same file."""
     repo = Path(repo_dir)
     effective_env = dict(env) if env is not None else dict(os.environ)
     clean_env = dict(effective_env)
     clean_env.pop("GIT_INDEX_FILE", None)
-    default_idx = resolve_git_index_path(repo, env=clean_env).resolve()
-    raw_custom = effective_env.get("GIT_INDEX_FILE", "")
-    if raw_custom.strip():
-        effective_idx = resolve_git_index_path(repo, env=effective_env).resolve()
+    default_idx = resolve_git_index_path(repo, env=clean_env)
+    raw_custom = effective_env.get("GIT_INDEX_FILE")
+    if raw_custom is not None and raw_custom != "":
+        if raw_custom.strip() == "":
+            raise ValueError(
+                f"Whitespace-only GIT_INDEX_FILE={raw_custom!r} is not supported for {context} in {repo} "
+                f"(expected default index {default_idx}); unset GIT_INDEX_FILE and retry."
+            )
+        effective_idx = resolve_git_index_path(repo, env=effective_env)
         if effective_idx != default_idx:
             raise ValueError(
                 f"Custom GIT_INDEX_FILE={raw_custom!r} is not supported for {context} in {repo} "
@@ -1800,6 +1818,12 @@ def verify_live_index_reconciled(
     `(orig_idx_mode, orig_idx_oid)` stage-0 entry when `new` differs from `orig`."""
     if not allow_nondefault_index:
         validate_default_git_index(repo_dir, env=env, context="Git index reconciliation check")
+        if env is not None:
+            env = dict(env)
+            env.pop("GIT_INDEX_FILE", None)
+        else:
+            env = dict(os.environ)
+            env.pop("GIT_INDEX_FILE", None)
     stale: list[str] = []
     for rel in sorted(entries_map.keys()):
         spec = entries_map[rel]
@@ -1849,6 +1873,7 @@ def sync_git_index_entries_atomically(
     repo_path = Path(repo_dir)
     if not allow_nondefault_index:
         validate_default_git_index(repo_path, env=base_env, context="atomic Git index synchronization")
+        base_env.pop("GIT_INDEX_FILE", None)
     if not entries_map:
         return True, []
 
@@ -2129,12 +2154,13 @@ except ValueError as exc:
 PY_VAL_IDX_TO
 }
 
-# B32-04: Enforce that GIT_INDEX_FILE (if set) resolves to the target repository's own default
-# `<git-dir>/index` before any inspection, recovery, or ref update.
+# B32-04 & B09: Enforce that GIT_INDEX_FILE (if set) literally resolves to the target repository's
+# own default `<git-dir>/index` before any inspection, recovery, or ref update, then unset a
+# validated override so all subsequent subprocesses consistently target the default index.
 require_default_git_index_for_repo() {
     local repo_dir="${1:-.}"
     local context="${2:-release operation}"
-    if [ -n "${GIT_INDEX_FILE:-}" ]; then
+    if [ "${GIT_INDEX_FILE+x}" = "x" ] && [ -n "$GIT_INDEX_FILE" ]; then
         python3 - "$repo_dir" "$context" <<'PY_REQ_DEF_IDX'
 import os, sys
 ns = {}
@@ -2144,5 +2170,6 @@ try:
 except ValueError as exc:
     sys.exit(f"❌ Error: {exc}")
 PY_REQ_DEF_IDX
+        unset GIT_INDEX_FILE
     fi
 }

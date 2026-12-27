@@ -111,13 +111,17 @@ class _SignalStop(BaseException):
         self.signum = signum
 
 _in_cleanup = False
+_in_launch = False
+_launch_state = "idle"
 _deferred_sig = 0
 
 def _handle_sig(signum, _frame):
     global _deferred_sig
     if not _deferred_sig:
         _deferred_sig = signum
-    if not _in_cleanup:
+    # B16: Latch signals during BOTH Popen launch and cleanup so a signal arriving after child
+    # creation cannot unwind before `proc` is recorded and produce a false `drained` receipt!
+    if not _in_cleanup and not _in_launch:
         raise _SignalStop(signum)
 
 for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -186,19 +190,33 @@ def write_drained() -> None:
     os.replace(tmp, drained_receipt)
 
 def run_bounded(argv: list[str], label: str) -> None:
-    proc = subprocess.Popen(
-        argv,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    global _in_launch, _launch_state
+    if _deferred_sig:
+        raise _SignalStop(_deferred_sig)
+    proc = None
+    _in_launch = True
+    _launch_state = "launching"
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        _launch_state = "owned"
+    except OSError:
+        _launch_state = "idle"
+        raise
+    finally:
+        _in_launch = False
     timed_out = False
-    interrupted_sig = 0
+    interrupted_sig = _deferred_sig
     err = b""
     outcome = "unresolved"
     try:
         try:
-            _, err = proc.communicate(timeout=timeout_s)
+            if not interrupted_sig:
+                _, err = proc.communicate(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             timed_out = True
         except _SignalStop as exc:
@@ -218,6 +236,7 @@ def run_bounded(argv: list[str], label: str) -> None:
             except OSError:
                 pass
             raise SystemExit(125)
+        _launch_state = "idle"
         raise
 
     if outcome == "unresolved":
@@ -227,6 +246,7 @@ def run_bounded(argv: list[str], label: str) -> None:
         except OSError:
             pass
         raise SystemExit(125)
+    _launch_state = "idle"
     sig_out = interrupted_sig or _deferred_sig
     if sig_out:
         write_drained()
@@ -252,11 +272,16 @@ try:
     if sleep_s > 0:
         time.sleep(sleep_s)
 except _SignalStop as exc:
-    write_drained()
-    raise SystemExit(128 + exc.signum)
+    # B16: Emit drained receipt ONLY when confirmed no child launch is active/unknown!
+    if _launch_state == "idle":
+        write_drained()
+        raise SystemExit(128 + exc.signum)
+    raise SystemExit(125)
 except KeyboardInterrupt:
-    write_drained()
-    raise SystemExit(130)
+    if _launch_state == "idle":
+        write_drained()
+        raise SystemExit(130)
+    raise SystemExit(125)
 PYEOF
     if [[ -f "$UNRESOLVED_QL_GROUP_MARKER" ]] || [[ ! -f "$STEP_DRAINED_RECEIPT" ]] || [[ "$(cat "$STEP_DRAINED_RECEIPT" 2>/dev/null || true)" != "drained" ]]; then
         QL_ANY_UNRESOLVED=1
@@ -290,13 +315,17 @@ class _SignalStop(BaseException):
         self.signum = signum
 
 _in_cleanup = False
+_in_launch = False
+_launch_state = "idle"
 _deferred_sig = 0
 
 def _handle_sig(signum, _frame):
     global _deferred_sig
     if not _deferred_sig:
         _deferred_sig = signum
-    if not _in_cleanup:
+    # B16: Latch signals during BOTH Popen launch and cleanup so a signal arriving after child
+    # creation cannot unwind before `proc` is recorded and produce a false `drained` receipt!
+    if not _in_cleanup and not _in_launch:
         raise _SignalStop(signum)
 
 for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -363,23 +392,37 @@ def write_drained() -> None:
     os.replace(tmp, drained_receipt)
 
 proc = None
+_in_launch = False
+_launch_state = "idle"
 try:
+    if _deferred_sig:
+        raise _SignalStop(_deferred_sig)
     t0 = time.monotonic_ns()
-    proc = subprocess.Popen(
-        [ql_bin, "-t", "-s", size, "-o", str(sample_dir), filepath],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    _in_launch = True
+    _launch_state = "launching"
+    try:
+        proc = subprocess.Popen(
+            [ql_bin, "-t", "-s", size, "-o", str(sample_dir), filepath],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        _launch_state = "owned"
+    except OSError:
+        _launch_state = "idle"
+        raise
+    finally:
+        _in_launch = False
     timed_out = False
-    interrupted_sig = 0
+    interrupted_sig = _deferred_sig
     err = b""
     t1 = None
     outcome = "unresolved"
     try:
         try:
-            _, err = proc.communicate(timeout=timeout_s)
-            t1 = time.monotonic_ns()
+            if not interrupted_sig:
+                _, err = proc.communicate(timeout=timeout_s)
+                t1 = time.monotonic_ns()
         except subprocess.TimeoutExpired:
             timed_out = True
         except _SignalStop as exc:
@@ -393,6 +436,7 @@ try:
         if outcome == "unresolved":
             outcome = quiesce_group(proc, natural_grace_s=0.0)
         if outcome != "unresolved":
+            _launch_state = "idle"
             group_quiesced = True
             write_drained()
         else:
@@ -544,15 +588,18 @@ try:
     with open(ms_out_file, "w", encoding="utf-8") as outf:
         outf.write(f"{elapsed_ms:.3f}\n")
 except _SignalStop as exc:
-    if proc is None:
+    # B16: Only confirm quiescence & write drained receipt if confirmed no child was launched!
+    if proc is None and _launch_state == "idle":
         group_quiesced = True
         write_drained()
-    raise SystemExit(128 + exc.signum)
+        raise SystemExit(128 + exc.signum)
+    raise SystemExit(125)
 except KeyboardInterrupt:
-    if proc is None:
+    if proc is None and _launch_state == "idle":
         group_quiesced = True
         write_drained()
-    raise SystemExit(130)
+        raise SystemExit(130)
+    raise SystemExit(125)
 finally:
     if group_quiesced:
         for entry in list(sample_dir.iterdir()):
@@ -709,16 +756,28 @@ echo "  Bench runs: $BENCH_RUNS runs"
 echo "  QL reset:   qlmanage -r (before each cold run)"
 echo ""
 
-FIXTURE_FILES=()
+# B18: Finish fixture discovery and sorting with checked exit status (NUL-safe, compatible with
+# stock macOS tools) BEFORE any reset, measurement, or report publication!
+FIXTURE_LIST_FILE="$TEMP_DIR/fixtures.nul"
 if [[ -z "${FIXTURE_FILTER}" ]]; then
-    while IFS= read -r f; do
-        [[ -n "$f" ]] && FIXTURE_FILES+=("$f")
-    done < <(find "$FIXTURES_DIR" -type f \( -name "*.md" -o -name "*.tsv" \) | sort)
+    find "$FIXTURES_DIR" -type f \( -name "*.md" -o -name "*.tsv" \) -print0 > "$FIXTURE_LIST_FILE"
 else
-    while IFS= read -r f; do
-        [[ -n "$f" ]] && FIXTURE_FILES+=("$f")
-    done < <(find "$FIXTURES_DIR" -type f \( -name "*.md" -o -name "*.tsv" \) -name "*${FIXTURE_FILTER}*" | sort)
+    find "$FIXTURES_DIR" -type f \( -name "*.md" -o -name "*.tsv" \) -name "*${FIXTURE_FILTER}*" -print0 > "$FIXTURE_LIST_FILE"
 fi
+FIXTURE_SORTED_FILE="$TEMP_DIR/fixtures.sorted.nul"
+python3 - "$FIXTURE_LIST_FILE" "$FIXTURE_SORTED_FILE" <<'PY_SORT_FIXTURES'
+import sys
+from pathlib import Path
+raw = Path(sys.argv[1]).read_bytes()
+if raw and not raw.endswith(b"\x00"):
+    raise SystemExit("ERROR: Fixture discovery output was truncated (missing NUL terminator)")
+entries = sorted(p for p in raw.split(b"\x00") if p)
+Path(sys.argv[2]).write_bytes(b"".join(p + b"\x00" for p in entries))
+PY_SORT_FIXTURES
+FIXTURE_FILES=()
+while IFS= read -r -d '' f; do
+    [[ -n "$f" ]] && FIXTURE_FILES+=("$f")
+done < "$FIXTURE_SORTED_FILE"
 
 if [[ ${#FIXTURE_FILES[@]} -eq 0 ]]; then
     echo "ERROR: No fixture files found in $FIXTURES_DIR"
@@ -758,19 +817,19 @@ for row in "${fixture_results[@]}"; do
         "$fname" "$size_kb" "$cold_p50" "$cold_p95" "$warm_p50" "$warm_p95"
 done
 
-# ─── Save JSON results atomically ONLY after all fixtures succeed (B31-34) ────
+# ─── Save JSON results atomically ONLY after all fixtures succeed (B31-34, B21) ──
 TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
-OUT_FILE="$RESULTS_DIR/ql-bench-${TIMESTAMP}.json"
 LATEST_FILE="$RESULTS_DIR/ql-bench-latest.json"
 
-python3 - "$OUT_FILE" "$LATEST_FILE" "$BENCH_RUNS" "${fixture_results[@]}" <<'PYEOF'
-import datetime, json, os, sys, tempfile
+OUT_FILE=$(python3 - "$RESULTS_DIR" "$TIMESTAMP" "$LATEST_FILE" "$BENCH_RUNS" "${fixture_results[@]}" <<'PYEOF'
+import datetime, errno, json, os, secrets, sys, tempfile
 from pathlib import Path
 
-out_file = Path(sys.argv[1])
-latest_file = Path(sys.argv[2])
-expected_runs = int(sys.argv[3])
-rows = sys.argv[4:]
+results_dir = Path(sys.argv[1])
+ts = sys.argv[2]
+latest_file = Path(sys.argv[3])
+expected_runs = int(sys.argv[4])
+rows = sys.argv[5:]
 results = []
 for row in rows:
     parts = row.split('|', 3)
@@ -806,13 +865,43 @@ report = {
 }
 payload = (json.dumps(report, indent=2) + "\n").encode("utf-8")
 
-def write_atomic(target: Path, data: bytes) -> None:
-    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+def write_temp_synced(parent: Path, prefix: str, data: bytes) -> str:
+    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(parent))
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return tmp
+
+def publish_exclusive_archive(parent: Path, stem: str, data: bytes) -> Path:
+    # B21: Write completed synced temp file, then publish exclusively via collision-resistant
+    # suffix + hard-link (`os.link` fails atomically with EEXIST without overwriting any same-second archive).
+    tmp = write_temp_synced(parent, f".{stem}.", data)
+    try:
+        for _ in range(16):
+            candidate = parent / f"{stem}-{os.getpid()}-{secrets.token_hex(4)}.json"
+            try:
+                os.link(tmp, candidate)
+                return candidate
+            except FileExistsError:
+                continue
+        raise RuntimeError(f"Could not allocate unique archive filename in {parent}")
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+def write_atomic(target: Path, data: bytes) -> None:
+    tmp = write_temp_synced(target.parent, f".{target.name}.", data)
+    try:
         os.replace(tmp, target)
     except BaseException:
         try:
@@ -821,9 +910,11 @@ def write_atomic(target: Path, data: bytes) -> None:
             pass
         raise
 
-write_atomic(out_file, payload)
+archive_path = publish_exclusive_archive(results_dir, f"ql-bench-{ts}", payload)
 write_atomic(latest_file, payload)
+print(str(archive_path))
 PYEOF
+)
 
 echo ""
 echo "  ✅ Results saved to:"

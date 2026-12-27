@@ -209,7 +209,7 @@ class LifecycleTests(unittest.TestCase):
                 'echo "- installedCopyElection: unknown"',
                 'echo "- registeredCopies: unknown"',
                 'echo "- otherRegisteredCopies: unknown"',
-                'echo "- pendingRepairLedger: present"',
+                'echo "- pendingRepairLedger: active"',
                 'exit 0',
             ]) + '\n'
             a=self.app(p, cli_body)
@@ -225,6 +225,55 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(report['baseline']['installedCopyElection'],'unknown')
             self.assertEqual(report['baseline']['registeredCopies'],'unknown')
             self.assertEqual(report['baseline']['otherRegisteredCopies'],'unknown')
-            self.assertEqual(report['baseline']['pendingRepairLedger'],'present')
+            self.assertEqual(report['baseline']['pendingRepairLedger'],'active')
+
+    def test_native_pending_ledger_and_election_allowlists(self):
+        # B14: Every real native pendingRepairLedger & installedCopyElection value must survive
+        # sanitization, while non-native unexpected values must be rejected.
+        for ledger_val in ('none', 'active', 'committed', 'unreadable', 'unsupported', 'unknown'):
+            with tempfile.TemporaryDirectory(prefix='SECRET-') as d:
+                p=Path(d)
+                cli_body='\n'.join([
+                    'echo "- diagnosticSessionSchema: 2"',
+                    'echo "- signature: valid"',
+                    'echo "- registrationQuery: ok"',
+                    'echo "- installedCopyElection: unmatched"',
+                    f'echo "- pendingRepairLedger: {ledger_val}"',
+                    'exit 0',
+                ]) + '\n'
+                a=self.app(p, cli_body)
+                r=subprocess.run(self.command(p,a),capture_output=True,text=True,timeout=15)
+                self.assertEqual(r.returncode,0,r.stderr)
+                _,report=self.check_zip(p)
+                self.assertEqual(report['baseline']['pendingRepairLedger'], ledger_val)
+                self.assertEqual(report['baseline']['installedCopyElection'], 'unmatched')
+        for elec_val in ('enabled', 'disabled', 'default', 'absent', 'unmatched', 'ambiguous', 'unknown'):
+            with tempfile.TemporaryDirectory(prefix='SECRET-') as d:
+                p=Path(d)
+                cli_body='\n'.join([
+                    'echo "- diagnosticSessionSchema: 2"',
+                    f'echo "- installedCopyElection: {elec_val}"',
+                    'echo "- pendingRepairLedger: none"',
+                    'exit 0',
+                ]) + '\n'
+                a=self.app(p, cli_body)
+                r=subprocess.run(self.command(p,a),capture_output=True,text=True,timeout=15)
+                self.assertEqual(r.returncode,0,r.stderr)
+                _,report=self.check_zip(p)
+                self.assertEqual(report['baseline']['installedCopyElection'], elec_val)
+        with tempfile.TemporaryDirectory(prefix='SECRET-') as d:
+            p=Path(d)
+            cli_body='\n'.join([
+                'echo "- diagnosticSessionSchema: 2"',
+                'echo "- installedCopyElection: bogus-election"',
+                'echo "- pendingRepairLedger: present"',
+                'exit 0',
+            ]) + '\n'
+            a=self.app(p, cli_body)
+            r=subprocess.run(self.command(p,a),capture_output=True,text=True,timeout=15)
+            self.assertEqual(r.returncode,0,r.stderr)
+            _,report=self.check_zip(p)
+            self.assertNotIn('pendingRepairLedger', report['baseline'])
+            self.assertNotIn('installedCopyElection', report['baseline'])
 
 if __name__=='__main__':unittest.main()

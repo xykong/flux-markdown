@@ -331,33 +331,75 @@ export function validatePhaseTimings(result, fixtureName) {
   }
 }
 
-// B20: Serialize once, write archive exclusively with collision-resistant suffix, and replace
-// `*-latest.json` atomically via same-directory temp file + fsync + rename so prior latest data
-// survives disk exhaustion or interruption!
+// B20, B17 & B22: Encode once to a UTF-8 Buffer, loop writeSync over the entire unwritten suffix
+// rejecting zero-byte stalls, scope fd lifetime strictly to write+fsync (never double-closing on
+// rename failure!), publish exclusive archives from completed temp files so a failed write never
+// leaves a truncated archive behind, and atomically replace `*-latest.json`.
+export function writeAllAndFsyncSync(fd, buf, io = {}) {
+  const doWrite = io.writeSync || writeSync;
+  const doFsync = io.fsyncSync || fsyncSync;
+  let offset = 0;
+  while (offset < buf.length) {
+    const written = doWrite(fd, buf, offset, buf.length - offset);
+    if (!Number.isInteger(written) || written <= 0) {
+      throw new Error(`Short/zero-progress writeSync while persisting benchmark report (written=${written}, offset=${offset}/${buf.length})`);
+    }
+    offset += written;
+  }
+  doFsync(fd);
+}
+
 export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = {}) {
   mkdirSync(resultsDir, { recursive: true });
   const payload = JSON.stringify(report, null, 2);
+  const payloadBuf = Buffer.from(payload, 'utf8');
   const timestamp = (report?.meta?.timestamp || new Date().toISOString())
     .slice(0, 19).replace('T', '_').replace(/:/g, '-');
-  const writeExclusive = ioHooks.writeExclusive || ((filePath, text) => {
-    const fd = openSync(filePath, 'wx', 0o644);
+  const doOpen = ioHooks.openSync || openSync;
+  const doClose = ioHooks.closeSync || closeSync;
+  const doRename = ioHooks.renameSync || renameSync;
+  const doUnlink = ioHooks.unlinkSync || unlinkSync;
+
+  const writeCompleteTempFile = (tmpPath) => {
+    const fd = doOpen(tmpPath, 'wx', 0o644);
     try {
-      writeSync(fd, text, 0, 'utf8');
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+      writeAllAndFsyncSync(fd, payloadBuf, ioHooks);
+    } catch (err) {
+      try { doClose(fd); } catch {}
+      try { doUnlink(tmpPath); } catch {}
+      throw err;
+    }
+    // Single close owner: close BEFORE any rename/link so a rename failure NEVER double-closes fd (B22)!
+    try {
+      doClose(fd);
+    } catch (err) {
+      try { doUnlink(tmpPath); } catch {}
+      throw err;
+    }
+  };
+
+  const writeExclusive = ioHooks.writeExclusive || ((filePath) => {
+    const fd = doOpen(filePath, 'wx', 0o644);
+    try {
+      writeAllAndFsyncSync(fd, payloadBuf, ioHooks);
+    } catch (err) {
+      try { doClose(fd); } catch {}
+      try { doUnlink(filePath); } catch {}
+      throw err;
+    }
+    try {
+      doClose(fd);
+    } catch (err) {
+      try { doUnlink(filePath); } catch {}
+      throw err;
     }
   });
-  const writeTempAndRename = ioHooks.writeTempAndRename || ((tmpPath, dstPath, text) => {
-    const fd = openSync(tmpPath, 'wx', 0o644);
+  const writeTempAndRename = ioHooks.writeTempAndRename || ((tmpPath, dstPath) => {
+    writeCompleteTempFile(tmpPath);
     try {
-      writeSync(fd, text, 0, 'utf8');
-      fsyncSync(fd);
-      closeSync(fd);
-      renameSync(tmpPath, dstPath);
+      doRename(tmpPath, dstPath);
     } catch (err) {
-      try { closeSync(fd); } catch {}
-      try { unlinkSync(tmpPath); } catch {}
+      try { doUnlink(tmpPath); } catch {}
       throw err;
     }
   });

@@ -6,6 +6,8 @@ PUBLISH_MODE="full"
 FEED_ONLY=0
 FINALIZE_HOMEBREW_SET=0
 FINALIZE_HOMEBREW_VERSION=""
+EXPECTED_VERSION_SET=0
+EXPECTED_VERSION=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --feed-only)
@@ -17,6 +19,24 @@ while [ $# -gt 0 ]; do
             PUBLISH_MODE="feed-only"
             shift
             ;;
+        --expected-version)
+            [ "$#" -ge 2 ] || { echo "❌ Missing version argument for --expected-version" >&2; exit 1; }
+            if [ "$EXPECTED_VERSION_SET" -eq 1 ]; then
+                echo "❌ Repeated option: --expected-version may only be specified once" >&2
+                exit 1
+            fi
+            if [ "$FINALIZE_HOMEBREW_SET" -eq 1 ]; then
+                echo "❌ Incompatible options: --expected-version cannot be combined with --finalize-homebrew" >&2
+                exit 1
+            fi
+            if [ -z "$2" ] || ! [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "❌ Invalid version for --expected-version: '$2'" >&2
+                exit 1
+            fi
+            EXPECTED_VERSION_SET=1
+            EXPECTED_VERSION="$2"
+            shift 2
+            ;;
         --finalize-homebrew)
             [ "$#" -ge 2 ] || { echo "❌ Missing version argument for --finalize-homebrew" >&2; exit 1; }
             if [ "$FINALIZE_HOMEBREW_SET" -eq 1 ]; then
@@ -25,6 +45,10 @@ while [ $# -gt 0 ]; do
             fi
             if [ "$FEED_ONLY" -eq 1 ]; then
                 echo "❌ Incompatible options: --finalize-homebrew cannot be combined with --feed-only" >&2
+                exit 1
+            fi
+            if [ "$EXPECTED_VERSION_SET" -eq 1 ]; then
+                echo "❌ Incompatible options: --finalize-homebrew cannot be combined with --expected-version" >&2
                 exit 1
             fi
             if [ -z "$2" ] || ! [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -37,7 +61,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: scripts/publish-release.sh [--feed-only | --finalize-homebrew VERSION]" >&2
+            echo "Usage: scripts/publish-release.sh [--expected-version VERSION] [--feed-only] | --finalize-homebrew VERSION" >&2
             exit 0
             ;;
         *)
@@ -655,6 +679,13 @@ fi
 NEW_FULL_VERSION=$(tr -d '[:space:]' < .version)
 if ! [[ "$NEW_FULL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "❌ Invalid version in .version: '$NEW_FULL_VERSION'" >&2
+    exit 1
+fi
+# B02: Check explicit expected version under the checkout lock BEFORE any remote/external writes
+# so historical recovery can never accidentally promote a newer version prepared in `.version`!
+if [ "$EXPECTED_VERSION_SET" -eq 1 ] && [ "$NEW_FULL_VERSION" != "$EXPECTED_VERSION" ]; then
+    echo "❌ Refusing publication: checkout .version is v$NEW_FULL_VERSION, expected v$EXPECTED_VERSION." >&2
+    echo "   For historical Homebrew recovery of v$EXPECTED_VERSION, use update-homebrew-cask.sh --resume-manual $EXPECTED_VERSION or publish-release.sh --finalize-homebrew $EXPECTED_VERSION." >&2
     exit 1
 fi
 

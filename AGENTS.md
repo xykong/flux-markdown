@@ -42,7 +42,7 @@ macOS QuickLook extension for Markdown files. Hybrid architecture: Native Swift 
 - **Hybrid Bridge**: Swift loads `index.html`, calls `window.renderMarkdown(content)`. JS logs back via `window.webkit.messageHandlers.logger`.
 - **Ephemeral Project**: `.xcodeproj` is ignored. Always use `xcodegen` (`make generate`).
 - **Versioning**: `.version` file stores full version (e.g., `1.13.149`). Build number (third part) aligns with git commit count.
-- **Sandbox**: App Sandbox enabled. Read-only access to files.
+- **Sandbox & Entitlements**: Host app (`Markdown`) runs **unsandboxed** (Debug & Release omit App Sandbox to support arbitrary local document opening, external images, CLI PDF export, and Sparkle updates). Quick Look extension (`MarkdownPreview`) and XPC broker (`SearchLauncher`) run with **App Sandbox enabled** and scoped read/write exceptions (`com.apple.security.files.user-selected.read-only`, scoped home/app-group exceptions, verified at release time by `scripts/verify-release-entitlements.sh`; see `docs/dev/ARCHITECTURE.md`).
 - **Release Flow**:
   1. **Prepare changes**: Verify issue/report authors, credit them inside the corresponding CHANGELOG items, test, and directly merge own work into master. PR analysis is only for external or explicitly requested PRs.
   2. **Prepare artifacts**: Default to `RELEASE_REMOTE_BUILD=1 RELEASE_PREPARE_ONLY=1 make release minor`. The script owns version/build calculation, commits the version before tagging, and binds final artifacts in a manifest.

@@ -61,10 +61,10 @@ Sparkle 需要访问 `appcast.xml` 来检查更新。
 
 ### 2.2 本地预览（仅本地验证，勿直接推送）
 
-若仅需在本地预演 `appcast.xml` XML 结构与签名生成（不向公开更新源推送），可对指定版本的 manifest 绑定 DMG 运行：
+若仅需在本地预演 `appcast.xml` XML 结构与签名生成（不向公开更新源推送），可对指定版本的 manifest 绑定 DMG 运行（例如 `build/artifacts/v<version>/FluxMarkdown.dmg`）：
 
 ```bash
-./scripts/generate-appcast.sh --require-tag --require-packaged-key <versioned-dmg-path>
+./scripts/generate-appcast.sh --from-tag --require-packaged-key build/artifacts/v<version>/FluxMarkdown.dmg
 ```
 
 预览完成后恢复未发布的本地改动，待公开资产与 manifest 校验通过后再经由 `scripts/publish-release.sh` 发布。

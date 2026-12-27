@@ -740,27 +740,15 @@ def _reject_nonfinite_json_constant(token: str) -> None:
     raise ValueError(f'Non-finite JSON constant {token!r} is not allowed in probe output')
 
 
-def validate_probe_outputs(
-    control_raw: str,
+def validate_math_probe_payload(
     math_raw: str,
     *,
     resource_url: str | None = None,
-) -> tuple[dict, dict]:
-    """B24-32, B25-47, B26-26 & B32-22: Strictly validate BOTH control-result.json and
-    math-result.json payloads (rejecting duplicate JSON keys and non-finite numeric constants at
-    first read!), requiring the exact 3 distinct MathML case IDs (`mglyph`, `svg-image`,
-    `html-image`), all invariant flags, AND exact per-case preserved MathML source verification."""
-    try:
-        control_obj = json.loads(
-            control_raw,
-            object_pairs_hook=_reject_duplicate_json_pairs,
-            parse_constant=_reject_nonfinite_json_constant,
-        )
-    except Exception as exc:
-        raise ValueError(f'Control probe output is not valid JSON: {exc}') from exc
-    if not isinstance(control_obj, dict) or control_obj.get('loaded') is not True:
-        raise ValueError(f'Control probe did not confirm loaded=true: {control_obj!r}')
-
+) -> dict:
+    """B24-32, B25-47, B26-26, B32-22 & B15: Strictly validate a MathML resource-boundary probe
+    JSON payload (shared between the HTTP and local boundary probes). Rejects duplicate keys,
+    non-finite constants, missing/duplicate/unknown case IDs, false invariant flags, mismatched
+    preserved MathML sources, and missing `y=2` recovery."""
     try:
         math_obj = json.loads(
             math_raw,
@@ -812,6 +800,30 @@ def validate_probe_outputs(
         raise ValueError(
             f'Math resource probe caseId set mismatch: expected {sorted(EXPECTED_MATH_CASE_IDS)!r}, got {sorted(seen_ids)!r}'
         )
+    return math_obj
+
+
+def validate_probe_outputs(
+    control_raw: str,
+    math_raw: str,
+    *,
+    resource_url: str | None = None,
+) -> tuple[dict, dict]:
+    """B24-32, B25-47, B26-26 & B32-22: Strictly validate BOTH control-result.json and
+    math-result.json payloads (rejecting duplicate JSON keys and non-finite numeric constants at
+    first read!), requiring the exact 3 distinct MathML case IDs (`mglyph`, `svg-image`,
+    `html-image`), all invariant flags, AND exact per-case preserved MathML source verification."""
+    try:
+        control_obj = json.loads(
+            control_raw,
+            object_pairs_hook=_reject_duplicate_json_pairs,
+            parse_constant=_reject_nonfinite_json_constant,
+        )
+    except Exception as exc:
+        raise ValueError(f'Control probe output is not valid JSON: {exc}') from exc
+    if not isinstance(control_obj, dict) or control_obj.get('loaded') is not True:
+        raise ValueError(f'Control probe did not confirm loaded=true: {control_obj!r}')
+    math_obj = validate_math_probe_payload(math_raw, resource_url=resource_url)
     return control_obj, math_obj
 
 

@@ -9,16 +9,66 @@ fi
 PROFILE="$1"
 ARTIFACT=$(python3 - "$PROJECT_ROOT" "$2" <<'PY'
 from pathlib import Path
-import sys
-root=Path(sys.argv[1]).resolve();requested=Path(sys.argv[2]).expanduser()
-if requested.exists() or requested.is_symlink():raise SystemExit('Output directory already exists; choose a new directory.')
-out=requested.resolve()
-if any(out==p or p in out.parents for p in [root/'web-renderer',root/'.git']):
+import os, sys
+
+def file_id(p: Path):
+    try:
+        st = os.stat(p)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+def ancestor_ids(p: Path):
+    ids = set()
+    cur = p
+    while True:
+        fid = file_id(cur)
+        if fid is not None:
+            ids.add(fid)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return ids
+
+root = Path(sys.argv[1]).resolve()
+requested = Path(sys.argv[2]).expanduser()
+if not requested.is_absolute():
+    requested = Path.cwd() / requested
+if requested.exists() or requested.is_symlink():
+    raise SystemExit('Output directory already exists; choose a new directory.')
+out = requested.resolve()
+protected = [root / 'web-renderer', root / '.git']
+protected_ids = {fid for p in protected for fid in (file_id(p),) if fid is not None}
+out_anc_ids = ancestor_ids(out)
+if any(out == p or p in out.parents or out in p.parents for p in protected) or (protected_ids & out_anc_ids):
     raise SystemExit('Choose an output directory outside web-renderer and .git, such as /tmp.')
 print(out)
 PY
 )
 mkdir "$ARTIFACT"
+python3 - "$PROJECT_ROOT" "$ARTIFACT" <<'PY_RECHK'
+from pathlib import Path
+import os, sys
+root = Path(sys.argv[1]).resolve()
+out = Path(sys.argv[2]).resolve()
+protected_ids = set()
+for p in (root / 'web-renderer', root / '.git'):
+    if p.exists():
+        st = os.stat(p)
+        protected_ids.add((st.st_dev, st.st_ino))
+cur = out
+while True:
+    st = os.stat(cur)
+    if (st.st_dev, st.st_ino) in protected_ids:
+        try:
+            os.rmdir(out)
+        except OSError:
+            pass
+        raise SystemExit('Output directory aliases web-renderer or .git; refusing build.')
+    if cur.parent == cur:
+        break
+    cur = cur.parent
+PY_RECHK
 trap 'printf "Backend build failed; inspect %s\n" "$ARTIFACT" >&2' ERR
 cd "$PROJECT_ROOT"
 if [[ "$PROFILE" == legacy ]]; then

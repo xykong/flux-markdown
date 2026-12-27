@@ -1367,7 +1367,8 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
 /**
  * Phase 2 (Deliver): Send the already remotely-checkpointed `state.pending` item and advance the cursor.
  */
-async function deliverPending(state, send, save) {
+async function deliverPending(state, send, save, options = {}) {
+  const logger = typeof options.logger === 'function' ? options.logger : null;
   // B22-76 & B25-25: Validate restored cursor version & required fields strictly BEFORE sending!
   validateRestoredCursorState(state, { requireEstablished: true });
   if (!state.pending || typeof state.pending !== 'object' || !state.pending.text) {
@@ -1386,6 +1387,15 @@ async function deliverPending(state, send, save) {
   // B24-22: Reject stale/regressing pending comment transitions BEFORE invoking the external sender!
   assertCursorTransitionMonotonic(state, canonicalTransition, 'pending delivery');
   const pending = state.pending;
+  // B24: Always log the validated generation, stable pending_id, and public target URL BEFORE
+  // invoking the outbound sender (including retries) so operators can recover directly from a
+  // failed run's log without exposing message payloads or secrets.
+  if (logger) {
+    logger(
+      `Upstream watch delivery attempt: generation=${state.generation || 0} ` +
+      `pending_id=${pending.pendingId || 'unknown'} url=${pending.url || 'unknown'}`
+    );
+  }
   await send(pending.text, pending);
   if (canonicalTransition.kind === 'metadata') {
     state.metadata = canonicalTransition.metadata;
@@ -1579,7 +1589,15 @@ async function runPrepare({ github, context, core, stateStore = null, sendImpl =
   core.setOutput('state_status', result.status);
   core.setOutput('state_persisted', result.persisted ? 'true' : 'false');
   core.setOutput('generation', String(result.generation || state.generation || 0));
-  core.info(`Upstream watch prepare completed: ${result.status} (generation=${result.generation || state.generation || 0})`);
+  if (result.hasPending && state.pending) {
+    core.info(
+      `Upstream watch prepare completed: ${result.status} ` +
+      `(generation=${result.generation || state.generation || 0}, ` +
+      `pending_id=${state.pending.pendingId || 'unknown'}, url=${state.pending.url || 'unknown'})`
+    );
+  } else {
+    core.info(`Upstream watch prepare completed: ${result.status} (generation=${result.generation || state.generation || 0})`);
+  }
   return result;
 }
 
@@ -1588,7 +1606,9 @@ async function runDeliver({ core }) {
   const state = JSON.parse(fs.readFileSync(file, 'utf8'));
   const save = () => writeFileAtomic(file, JSON.stringify(state));
   const send = makeSender(state.pending?.issueTitle || 'Parameter Foundry #5412');
-  const result = await deliverPending(state, send, save);
+  const result = await deliverPending(state, send, save, {
+    logger: (msg) => core.info(msg),
+  });
   core.setOutput('generation', String(result.generation || state.generation || 0));
   core.info(`Upstream watch delivery accepted and cursor advanced: ${result.url} (generation=${result.generation || state.generation || 0})`);
   return result;

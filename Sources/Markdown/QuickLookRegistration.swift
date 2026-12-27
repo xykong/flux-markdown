@@ -26,6 +26,7 @@ enum CLIArgumentMode: Equatable {
     case gui
     case registerOnly
     case defaultMDState
+    case reconcileEditorState(baselinePath: String)
     case repairQuickLook(editorStateJSON: String?)
     case quickLookDiagnostics
     case quickLookSelfTest(probeToken: UUID)
@@ -36,6 +37,7 @@ enum CLIArgumentMode: Equatable {
 enum CLIArgumentRouter {
     private static let knownModes: Set<String> = [
         "--default-md-state",
+        "--reconcile-editor-state",
         "--repair-quicklook",
         "--quicklook-diagnostics",
         "--quicklook-self-test",
@@ -130,6 +132,8 @@ enum CLIArgumentRouter {
                         return .invalid(message: "Usage: FluxMarkdown --export-pdf [--] <input.md> [output.pdf]", mode: "--export-pdf")
                     case "--repair-quicklook":
                         return .invalid(message: "Usage: FluxMarkdown --repair-quicklook [--editor-state <json>]", mode: "--repair-quicklook")
+                    case "--reconcile-editor-state":
+                        return .invalid(message: "Usage: FluxMarkdown --reconcile-editor-state <path>", mode: "--repair-quicklook")
                     case "--quicklook-self-test":
                         return .invalid(message: "Usage: FluxMarkdown --quicklook-self-test [--probe-token <uuid>]", mode: "--quicklook-self-test")
                     case "--default-md-state", "--quicklook-diagnostics", "--register-only":
@@ -152,6 +156,11 @@ enum CLIArgumentRouter {
         case "--default-md-state":
             guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --default-md-state", mode: first) }
             return .defaultMDState
+        case "--reconcile-editor-state":
+            guard rest.count == 1, !rest[0].isEmpty else {
+                return .invalid(message: "Usage: FluxMarkdown --reconcile-editor-state <path>", mode: "--repair-quicklook")
+            }
+            return .reconcileEditorState(baselinePath: rest[0])
         case "--quicklook-diagnostics":
             guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --quicklook-diagnostics", mode: first) }
             return .quickLookDiagnostics
@@ -2542,9 +2551,11 @@ enum QuickLookRegistration {
             return (try? data.write(to: targetURL, options: .atomic)) != nil
         }
 
-        // Persist pre-mutation editor baseline BEFORE `lsregister -f` and fail closed on write
-        // failure so no LaunchServices or preference mutation occurs without a recovery record (H14-03, H15-08).
-        if ownsDefaultGUILedger {
+        // B05: ALWAYS persist the pre-registration editor baseline & intent BEFORE `lsregister -f`
+        // (for BOTH default GUI ledgers AND installer-owned `FLUX_QL_CHANGE_LEDGER` paths) so an
+        // interruption between `lsregister -f` and native editor restore always leaves durable role
+        // handlers and fails closed if the ledger cannot be written (H14-03, H15-08, B05).
+        if let effectiveLedgerPath, !effectiveLedgerPath.isEmpty {
             guard writeUnifiedChangeLedger() else {
                 result.errors.append("repair-baseline-ledger-failed")
                 return result
@@ -3592,6 +3603,141 @@ enum QuickLookRegistration {
     static func currentOrder() -> [String] {
         if case .valid(let items) = currentOrderState() { return items }
         return []
+    }
+
+    /// B05: Reconciles interrupted vendor-installer default Markdown editor takeovers from a
+    /// persisted pre-registration baseline JSON (either a unified schema-2 change ledger carrying
+    /// `preEditorRoles`/`preEditors` or a flat `[uti: bundleID]` snapshot captured from
+    /// `--default-md-state`). Under the shared global repair lock, restores ONLY roles currently
+    /// pointing to `com.xykong.Markdown` whose prior handler was a non-Flux app, preserves any
+    /// unrelated user choice untouched, and requires positive LaunchServices readback before success.
+    static func reconcileEditorBaseline(
+        from baselineURL: URL,
+        currentEditorProvider: ((String) -> String?)? = nil,
+        setEditorProvider: ((String, String) -> OSStatus)? = nil,
+        roleHandlersProvider: ((String) -> EditorRoleHandlers)? = nil,
+        setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil
+    ) -> Bool {
+        let appIdentifier = "com.xykong.Markdown"
+        let effectiveCurrent: (String) -> String? = currentEditorProvider ?? { currentEditor($0) }
+        let effectiveSet: (String, String) -> OSStatus = setEditorProvider ?? { setEditor($0, $1) }
+        let effectiveRoleRead: (String) -> EditorRoleHandlers = roleHandlersProvider ?? { currentRoleHandlers($0) }
+        let effectiveRoleSet: (String, LSRolesMask, String) -> OSStatus = setRoleHandlerProvider ?? { setRoleHandler($0, role: $1, $2) }
+
+        @inline(__always) func sameApp(_ lhs: String?, _ rhs: String?) -> Bool {
+            switch (lhs, rhs) {
+            case let (a?, b?): return a.caseInsensitiveCompare(b) == .orderedSame
+            case (nil, nil): return true
+            default: return false
+            }
+        }
+        @inline(__always) func isSelfApp(_ value: String?) -> Bool {
+            value?.caseInsensitiveCompare(appIdentifier) == .orderedSame
+        }
+
+        let lockOutcome = withCoordinatedLedgerLock(for: baselineURL, createParentDirectory: false) { () -> Bool in
+            var st = stat()
+            guard Darwin.lstat(baselineURL.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_size >= 0,
+                  st.st_size <= Int64(maxLedgerBytes),
+                  let data = try? Data(contentsOf: baselineURL),
+                  let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return false
+            }
+
+            let decodedRoles: [String: [String: String]]?
+            let decodedLegacy: [String: String]?
+            let hasPreRoles = rawObj.keys.contains("preEditorRoles")
+            let hasPreEditors = rawObj.keys.contains("preEditors")
+            if hasPreRoles || hasPreEditors || rawObj.keys.contains("schemaVersion") {
+                if rawObj["editorsRestored"] as? Bool == true {
+                    return true
+                }
+                decodedRoles = rawObj["preEditorRoles"] as? [String: [String: String]]
+                decodedLegacy = rawObj["preEditors"] as? [String: String]
+                if (!hasPreRoles && !hasPreEditors)
+                    || (hasPreRoles && decodedRoles == nil)
+                    || (hasPreEditors && decodedLegacy == nil) {
+                    return false
+                }
+            } else {
+                guard let flat = rawObj as? [String: String], validEditorState(flat) else {
+                    return false
+                }
+                decodedRoles = nil
+                decodedLegacy = flat
+            }
+
+            let roleUTIs: Set<String> = decodedRoles.map { Set($0.keys.filter { types.contains($0) }) } ?? []
+            let legacyUTIs: Set<String> = decodedLegacy.map { Set($0.keys.filter { types.contains($0) }) } ?? []
+            let coveredUTIs = roleUTIs.union(legacyUTIs)
+            var allOK = true
+
+            for uti in coveredUTIs.sorted() {
+                if let roleDict = decodedRoles?[uti] {
+                    let preAll = roleDict["all"]
+                    let preViewer = roleDict["viewer"]
+                    let preEditor = roleDict["editor"]
+                    let hasAnyRoleValue = [preAll, preViewer, preEditor].contains { val in
+                        if let val, !val.isEmpty { return true }
+                        return false
+                    }
+                    if hasAnyRoleValue {
+                        let roleErrors = restoreSingleUTIRoles(
+                            uti: uti,
+                            targetAll: preAll,
+                            targetViewer: preViewer,
+                            targetEditor: preEditor,
+                            roleHandlersProvider: effectiveRoleRead,
+                            setRoleHandlerProvider: effectiveRoleSet
+                        )
+                        let postLive = effectiveRoleRead(uti)
+                        let hasDistinctSaved = (preViewer != nil && preEditor != nil && !sameApp(preViewer, preEditor))
+                        let viewerUnsettled = (preViewer.map { !isSelfApp($0) } == true && (postLive.viewer == nil || isSelfApp(postLive.viewer)))
+                            || (preViewer == nil && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.viewer))
+                        let editorUnsettled = (preEditor.map { !isSelfApp($0) } == true && (postLive.editor == nil || isSelfApp(postLive.editor)))
+                            || (preEditor == nil && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.editor))
+                        let observedAll = postLive.all ?? effectiveCurrent(uti)
+                        let allUnsettled = !hasDistinctSaved
+                            && preAll.map { !isSelfApp($0) } == true
+                            && (observedAll == nil || isSelfApp(observedAll))
+                        if !roleErrors.isEmpty || viewerUnsettled || editorUnsettled || allUnsettled {
+                            allOK = false
+                        }
+                        continue
+                    }
+                }
+
+                if let priorHandler = decodedLegacy?[uti], !priorHandler.isEmpty {
+                    guard !isSelfApp(priorHandler) else { continue }
+                    let roleErrors = restoreSingleUTIRoles(
+                        uti: uti,
+                        targetAll: priorHandler,
+                        targetViewer: priorHandler,
+                        targetEditor: priorHandler,
+                        roleHandlersProvider: effectiveRoleRead,
+                        setRoleHandlerProvider: effectiveRoleSet
+                    )
+                    let postLive = effectiveRoleRead(uti)
+                    let observedAll = postLive.all ?? effectiveCurrent(uti)
+                    let stillSelf = isSelfApp(observedAll) || isSelfApp(postLive.viewer) || isSelfApp(postLive.editor)
+                    let unobservable = (observedAll == nil && postLive.viewer == nil && postLive.editor == nil)
+                    if !roleErrors.isEmpty || stillSelf || unobservable {
+                        allOK = false
+                    }
+                    _ = effectiveSet
+                }
+            }
+            return allOK
+        }
+
+        switch lockOutcome {
+        case .acquired(let ok):
+            return ok
+        case .lockBusy, .lockFailed:
+            return false
+        }
     }
 
     static func repairCurrentApp(editors: [String: String]? = nil) -> QuickLookRepairResult {
