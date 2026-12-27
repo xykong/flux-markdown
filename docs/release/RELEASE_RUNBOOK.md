@@ -61,18 +61,20 @@ RELEASE_REMOTE_BUILD=1 RELEASE_PREPARE_ONLY=1 make release minor
 它在 manifest 生成后停下。patch/major 仅在用户明确指定时替换命令中的 minor。
 本地兼容工具链可以省略 `RELEASE_REMOTE_BUILD=1`，但必须保持正式包 macOS 11 和双架构。
 
-准备成功后读取脚本生成的版本，建立本次证据目录；后续命令沿用这些变量：
+准备成功后确定本次目标版本，并从该版本已验证的 manifest 解析唯一的版本绑定 DMG 路径与摘要（不要复用可被新版本覆盖的共享 `build/artifacts/FluxMarkdown.dmg`）；后续命令沿用这些变量：
 
 ```bash
 set -euo pipefail
-release_version=$(cat .version)
+release_version=$(tr -d '[:space:]' < .version)
 release_tag="v$release_version"
 evidence_dir="build/release-verification-$release_version"
 mkdir -p "$evidence_dir"
 git rev-parse "$release_tag^{commit}"
 git show "$release_tag:.version"
 python3 scripts/release-manifest.py verify
-./scripts/verify-release-entitlements.sh build/artifacts/FluxMarkdown.dmg
+manifest_dmg_json=$(python3 scripts/verify-release-correction.py resolve-manifest-dmg --version "$release_version")
+release_dmg=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["dmg_path"])' "$manifest_dmg_json")
+./scripts/verify-release-entitlements.sh --expected-version "$release_version" "$release_dmg"
 node scripts/render-release-notes.cjs CHANGELOG.md "$release_version" > "$evidence_dir/update-notes-preview.html"
 ```
 
@@ -86,48 +88,47 @@ macOS 11 最低目标、嵌套签名和权限。远程下载脚本已有这些�
 
 ## C. 发布渠道并处理非交互 Homebrew 提交
 
+使用条件语句捕获发布脚本返回码，确保非零退出（例如预期的 Homebrew 非交互退出 2）不会跳过状态与按版本检查点读取，同时保留实际退出码供后续分支判断：
+
 ```bash
 set -euo pipefail
-./scripts/publish-release.sh
+release_version=$(tr -d '[:space:]' < .version)  # 如在恢复历史未完成版本，显式指定该版本号
+publish_rc=0
+./scripts/publish-release.sh || publish_rc=$?
+echo "publish_rc=$publish_rc"
 cat build/artifacts/publication-status.txt
+if [ -f "build/artifacts/publication-checkpoint-v${release_version}.json" ]; then
+  cat "build/artifacts/publication-checkpoint-v${release_version}.json"
+fi
 ```
 
-检查实际失败阶段。脚本先验证签名/manifest，再公开 GitHub，推送 Sparkle，最后处理
-Homebrew。后续失败不能说“全部没发布”，也不能说“全部成功”。
+按实际返回码与按版本检查点区分处理（脚本先验证签名/manifest，再公开 GitHub，推送 Sparkle，最后处理 Homebrew；后续失败不能说“全部没发布”，也不能说“全部成功”）：
 
-Homebrew 非交互退出 2 且已准备 cask 修改时，在确认只有本版对应改动后，优先使用受保护的版本续跑入口完成提交、推送、远端回读与发布检查点闭环，再执行独立回读核验：
+- **`publish_rc=0`**：全部渠道已发布并完成回读，继续执行 D 节公共附件回读。
+- **`publish_rc=2`（仅当匹配的交接文件 `../homebrew-tap/.flux-cask-pending-v<version>.json` 存在）**：非交互模式已准备 cask 修改但等待受保护续跑；确认 `../homebrew-tap` 仅有本版对应改动后，使用下方 `--resume-manual` 与优化安全核验脚本完成闭环。
+- **`publish_rc=3`**：本地 tap 已存在匹配的已验证提交但尚未推送/回读；先核对 `git -C ../homebrew-tap log -n 2` 与远端 `origin/master`，完成推送后重新运行发布脚本回读闭环（不要在无交接文件时重复 `--resume-manual`）。
+- **`publish_rc=4` 或 `publish_rc=5`**：远端分叉或预检失败（例如版本/校验不匹配，尚未生成交接文件）；先排查实际分叉或版本不一致原因，解决后再重试，不要盲目调用 `--resume-manual`。
+
+仅在确认目标版本号 `release_version` 且对应交接文件 `../homebrew-tap/.flux-cask-pending-v${release_version}.json` 存在时执行以下受保护续跑与独立回读核验（校验使用优化安全的 `scripts/verify-release-correction.py`，不受 `PYTHONOPTIMIZE=1` 影响，且始终绑定目标版本 manifest 内的 DMG 而非共享 `build/artifacts/FluxMarkdown.dmg`）：
 
 ```bash
 (
 set -euo pipefail
-release_version=$(tr -d '[:space:]' < .version)
+# 显式沿用本次目标版本（恢复旧版本时直接填写对应版本号，不读取已前进的 .version）
+release_version="${release_version:?set release_version from target handoff or checkpoint}"
+test -f "../homebrew-tap/.flux-cask-pending-v${release_version}.json"
 git -C ../homebrew-tap status --short
 git -C ../homebrew-tap diff -- Casks/flux-markdown.rb Drafts/flux-markdown-official.rb
 HOMEBREW_TAP_DIR=../homebrew-tap ./scripts/update-homebrew-cask.sh --resume-manual "$release_version"
 
-# 独立回读核验：确认远端两个 cask、Ruby 语法、正式检查点及交接记录已完整闭环
+# 独立回读核验：确认远端两个 cask、Ruby 语法、版本绑定 manifest 校验、正式检查点及交接记录已完整闭环
 git -C ../homebrew-tap fetch origin master
 git -C ../homebrew-tap diff --exit-code origin/master -- Casks/flux-markdown.rb Drafts/flux-markdown-official.rb
 ruby -c ../homebrew-tap/Casks/flux-markdown.rb
 ruby -c ../homebrew-tap/Drafts/flux-markdown-official.rb
-python3 - "$release_version" <<'PY_CASK'
-import hashlib, json, re, sys
-from pathlib import Path
-version = sys.argv[1]
-checksum = hashlib.sha256(Path('build/artifacts/FluxMarkdown.dmg').read_bytes()).hexdigest()
-for relative in ['Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb']:
-    text = (Path('../homebrew-tap') / relative).read_text()
-    assert re.findall(r'^\s*version "([^\"]+)"', text, re.M) == [version], relative
-    assert re.findall(r'^\s*sha256 "([^\"]+)"', text, re.M) == [checksum], relative
-pending = Path('../homebrew-tap') / f'.flux-cask-pending-v{version}.json'
-assert not pending.exists(), f'pending handoff still exists: {pending}'
-verified = Path('build/artifacts') / f'homebrew-verified-v{version}.json'
-checkpoint = Path('build/artifacts') / f'publication-checkpoint-v{version}.json'
-assert verified.is_file(), f'missing verified receipt: {verified}'
-cp = json.loads(checkpoint.read_text(encoding='utf-8'))
-assert cp.get('version') == version and cp.get('homebrew') == 'complete', cp
-print('PASS both casks, checkpoint, and retired handoff verified for v' + version)
-PY_CASK
+python3 scripts/verify-release-correction.py verify-homebrew \
+  --version "$release_version" \
+  --tap-dir ../homebrew-tap
 )
 ```
 
@@ -143,14 +144,21 @@ HOMEBREW_TAP_DIR=../homebrew-tap ./scripts/update-homebrew-cask.sh --resume-manu
 
 ## D. 公共附件与更新源验证
 
+从目标版本的已验证 manifest 解析唯一 DMG 路径，避免将公共下载错误比对到其他版本的共享 `build/artifacts/FluxMarkdown.dmg`：
+
 ```bash
 set -euo pipefail
+release_version="${release_version:?set release_version explicitly}"
+release_tag="v$release_version"
+evidence_dir="build/release-verification-$release_version"
+manifest_dmg_json=$(python3 scripts/verify-release-correction.py resolve-manifest-dmg --version "$release_version")
+release_dmg=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["dmg_path"])' "$manifest_dmg_json")
 gh api "repos/xykong/flux-markdown/releases/tags/$release_tag" > "$evidence_dir/release-before-artwork.json"
 mkdir -p "$evidence_dir/downloads"
 curl --fail --location --show-error --max-time 180 \
   "https://github.com/xykong/flux-markdown/releases/download/$release_tag/FluxMarkdown.dmg" \
   -o "$evidence_dir/downloads/FluxMarkdown.dmg"
-cmp build/artifacts/FluxMarkdown.dmg "$evidence_dir/downloads/FluxMarkdown.dmg"
+cmp "$release_dmg" "$evidence_dir/downloads/FluxMarkdown.dmg"
 curl --fail --location --show-error --max-time 180 \
   "https://github.com/xykong/flux-markdown/releases/download/$release_tag/FluxMarkdown-$release_version-macports-source.tar.gz" \
   -o "$evidence_dir/downloads/macports-source.tar.gz"
@@ -247,67 +255,29 @@ PY
 
 编辑 appcast 时，通过 XML 解析定位**唯一**目标版本，只替换其 description，HTML
 内容作为数据读取。不要调用签名生成器重新生成历史条目，也不要覆盖全部正文来补一个名字。
-修改后执行不变性检查（允许当前目标的 description 变化，其余整棵 XML 不变）：
+修改后执行优化安全的不变性检查（禁止依赖会被 `PYTHONOPTIMIZE=1` 移除的 `assert`；允许当前目标的 description 变化，其余整棵 XML 不变）：
 
 ```bash
 set -euo pipefail
-python3 - "$correction_dir/appcast-before.xml" appcast.xml "$target_version" <<'PY'
-import sys, xml.etree.ElementTree as ET
-before, after = (ET.parse(p).getroot() for p in sys.argv[1:3])
-ns = {'s': 'http://www.andymatuschak.org/xml-namespaces/sparkle'}
-def target(root):
-    items = [i for i in root.findall('./channel/item')
-             if i.findtext('s:shortVersionString', namespaces=ns) == sys.argv[3]]
-    assert len(items) == 1, 'Expected exactly one existing target version'
-    return items[0].find('description')
-old, new = target(before), target(after)
-assert old is not None and new is not None
-new.text = old.text
-assert ET.tostring(before) == ET.tostring(after), 'Non-target description or metadata changed'
-print('PASS: only the target description may differ')
-PY
+python3 scripts/verify-release-correction.py verify-appcast-invariance \
+  --before "$correction_dir/appcast-before.xml" \
+  --after appcast.xml \
+  --version "$target_version"
 ```
 
-不存在历史 item 时记录缺项，不能制造下载签名。一次修正多个版本时为明确列出的
-目标集合使用相同不变性原则，并保留每个版本的前后记录。
+不存在历史 item 时记录缺项，不能制造下载签名。一次修正多个版本时可重复传递多个 `--version` 参数使用相同不变性原则，并保留每个版本的前后记录。
 
-发布正文前再次读取，拒绝覆盖并发修改；生成结构化 payload 后只更新 body：
+发布正文前再次读取，使用优化安全脚本拒绝覆盖并发修改；全部校验通过后才生成结构化 `payload.json` 并只更新 body，PATCH 后立即执行显式回读校验：
 
 ```bash
 (
 set -euo pipefail
 gh api "repos/xykong/flux-markdown/releases/tags/$target_tag" > "$correction_dir/release-current.json"
-python3 - "$correction_dir" <<'PY'
-import json, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-old = json.loads((root / 'release-before.json').read_text())
-current = json.loads((root / 'release-current.json').read_text())
-assert current['body'] == old['body'], 'Concurrent body edit: merge before publishing'
-for field in ['id', 'tag_name', 'target_commitish', 'name', 'draft', 'prerelease', 'published_at']:
-    assert current[field] == old[field], field
-def assets(release):
-    return [{k: a.get(k) for k in ['id', 'name', 'size', 'digest']} for a in release['assets']]
-assert assets(current) == assets(old), 'Assets changed: review before publishing'
-(root / 'payload.json').write_text(json.dumps({'body': (root / 'notes-after.md').read_text()}))
-PY
+python3 scripts/verify-release-correction.py prepare-release-patch --dir "$correction_dir"
 release_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$correction_dir/release-before.json")
 gh api --method PATCH "repos/xykong/flux-markdown/releases/$release_id" --input "$correction_dir/payload.json"
 gh api "repos/xykong/flux-markdown/releases/$release_id" > "$correction_dir/release-after.json"
-python3 - "$correction_dir" <<'PY'
-import json, sys
-from pathlib import Path
-root = Path(sys.argv[1])
-old = json.loads((root / 'release-before.json').read_text())
-new = json.loads((root / 'release-after.json').read_text())
-assert new['body'] == (root / 'notes-after.md').read_text()
-for field in ['tag_name', 'target_commitish', 'name', 'draft', 'prerelease', 'published_at']:
-    assert new[field] == old[field], field
-def assets(release):
-    return [{k: a.get(k) for k in ['id', 'name', 'size', 'digest']} for a in release['assets']]
-assert assets(new) == assets(old)
-print('PASS: body read back exactly; release metadata and assets unchanged')
-PY
+python3 scripts/verify-release-correction.py verify-release-readback --dir "$correction_dir"
 )
 ```
 
@@ -320,7 +290,9 @@ PY
 | 现场 | 处理 |
 | --- | --- |
 | 已有版本/标签，准备失败且尚未发布附件 | 确认 notes、标签版本及 build inputs 未变化，用下方 resume；不重新 bump |
-| GitHub/Sparkle 已成功，Homebrew 失败或退出 2 | 运行 C 节的版本续跑命令 `./scripts/update-homebrew-cask.sh --resume-manual <version>` 完成受保护提交、推送、检查点与交接文件清理，再做独立远端回读 |
+| GitHub/Sparkle 已成功，Homebrew 返回退出 2 且存在对应交接文件 | 确认 `../homebrew-tap/.flux-cask-pending-v<version>.json` 存在后，按 C 节运行 `./scripts/update-homebrew-cask.sh --resume-manual <version>` 与 `verify-release-correction.py verify-homebrew` |
+| GitHub/Sparkle 已成功，Homebrew 返回退出 3（本地已有匹配提交待推送） | 核对 `../homebrew-tap` 本地提交与远端状态，完成推送后再执行发布脚本回读闭环；不盲目调用 `--resume-manual` |
+| GitHub/Sparkle 已成功，Homebrew 返回退出 4 或 5（远端分叉或预检失败） | 此时无待续跑交接文件；先解决 tap 分叉或版本/校验不匹配，再重试更新并回读 |
 | 缺少签名工具或密钥 | 修复实际签名条件；不跳过 Sparkle 后宣布成功 |
 | notes 或附件与 manifest 不一致 | 保留现场并调查；不重写 manifest 让错误产物通过 |
 | 已公开附件不一致 | 停止，报告具体差异；不覆盖附件或删除标签重来 |

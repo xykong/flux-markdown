@@ -153,7 +153,8 @@ jobs:
             scripts/tests/round32-scripts-hardening.test.py \
             scripts/tests/round33-scripts-hardening.test.py \
             scripts/tests/round34-scripts-hardening.test.py \
-            scripts/tests/round35-scripts-hardening.test.py
+            scripts/tests/round35-scripts-hardening.test.py \
+            scripts/tests/round36-scripts-hardening.test.py
           do
             run_py_suite "$suite" python3
           done
@@ -165,6 +166,7 @@ jobs:
           /usr/bin/python3 scripts/tests/round33-scripts-hardening.test.py Round33ScriptsHardeningTests.test_b33_03_dmg_installer_rejects_inconclusive_election_and_no_python
           /usr/bin/python3 scripts/tests/round34-scripts-hardening.test.py Round34ScriptsHardeningTests.test_b34_37_and_38_check_links_and_html5_comment_bang Round34ScriptsHardeningTests.test_b34_02_and_15_publish_release_checkpoint_and_status_failure
           /usr/bin/python3 scripts/tests/round35-scripts-hardening.test.py
+          /usr/bin/python3 scripts/tests/round36-scripts-hardening.test.py
           python3 - "${executed_suites[@]}" <<'PY'
           from pathlib import Path
           import sys

@@ -125,15 +125,21 @@ TEMP_QUICKLOOK_ENTITLEMENTS=""
 STAGE_DIR=""
 RUN_STAGE_DIR=""
 SWIFT_TMP_DIR=""
-# B14-11 & B23-07: Shared per-user Quick Look lock (FD 8) and durable coordination state
-# stored under Application Support by default (immune to ~/Library/Caches purges!).
+# B14-11, B23-07 & B01: Shared per-user Quick Look lock (FD 8), durable coordination state,
+# and native GUI Quick Look repair lock (FD 7) / ledger stored under Application Support by default
+# (immune to ~/Library/Caches purges and aligned with QuickLookRegistration.swift!).
 if [ -n "${FLUX_QL_USER_LOCK_FILE:-}" ]; then
     QL_USER_LOCK_FILE="$FLUX_QL_USER_LOCK_FILE"
     QL_USER_COMMIT_STATE_FILE="${FLUX_QL_USER_COMMIT_STATE_FILE:-${QL_USER_LOCK_FILE}.ql-commit-state.json}"
+    QL_NATIVE_REPAIR_DIR="$(/usr/bin/dirname "$QL_USER_LOCK_FILE")"
 else
-    QL_USER_LOCK_FILE="${HOME}/Library/Application Support/FluxMarkdown/ql-transaction.flock"
-    QL_USER_COMMIT_STATE_FILE="${FLUX_QL_USER_COMMIT_STATE_FILE:-${HOME}/Library/Application Support/FluxMarkdown/ql-commit-state.json}"
+    QL_NATIVE_REPAIR_DIR="${HOME}/Library/Application Support/FluxMarkdown"
+    QL_USER_LOCK_FILE="${QL_NATIVE_REPAIR_DIR}/ql-transaction.flock"
+    QL_USER_COMMIT_STATE_FILE="${FLUX_QL_USER_COMMIT_STATE_FILE:-${QL_NATIVE_REPAIR_DIR}/ql-commit-state.json}"
 fi
+QL_NATIVE_REPAIR_LOCK_FILE="${FLUX_QL_NATIVE_REPAIR_LOCK_FILE:-${QL_NATIVE_REPAIR_DIR}/QuickLookRepairGlobal.lock}"
+QL_NATIVE_GUI_LEDGER_FILE="${FLUX_QL_NATIVE_GUI_LEDGER_FILE:-${QL_NATIVE_REPAIR_DIR}/QuickLookRepairLedger.json}"
+QL_NATIVE_REPAIR_LOCK_ACQUIRED=false
 QL_USER_UNRESOLVED_FILE="${QL_USER_LOCK_FILE}.unresolved-owner"
 export FLUX_QL_USER_UNRESOLVED_FILE="$QL_USER_UNRESOLVED_FILE"
 QL_USER_LOCK_ACQUIRED=false
@@ -252,6 +258,7 @@ my $pid = fork();
 die "fork failed: $!\n" unless defined $pid;
 if ($pid == 0) {
     close($gate_w);
+    POSIX::close(7);
     POSIX::close(8);
     POSIX::close(9);
     POSIX::setpgid(0, 0);
@@ -2054,10 +2061,70 @@ acquire_install_lock() {
         release_install_lock
         return 1
     fi
+
+    # B01: Also acquire the shared native Quick Look repair lock (FD 7) in fixed order
+    # (FD 8 -> FD 9 -> FD 7) so native GUI repairs and development installs serialize Quick Look
+    # preference/election writes and abandon-ledger reconciliation cleanly without deadlocking.
+    local native_lock_dir
+    native_lock_dir=$(/usr/bin/dirname "$QL_NATIVE_REPAIR_LOCK_FILE")
+    if [ -L "$native_lock_dir" ]; then
+        echo "❌ Refusing symlinked native Quick Look repair lock directory: $native_lock_dir" >&2
+        release_install_lock
+        return 1
+    fi
+    (umask 077 && mkdir -p "$native_lock_dir")
+    if [ -L "$native_lock_dir" ] || [ ! -d "$native_lock_dir" ]; then
+        echo "❌ Refusing unsafe native Quick Look repair lock directory: $native_lock_dir" >&2
+        release_install_lock
+        return 1
+    fi
+    if [ -L "$QL_NATIVE_REPAIR_LOCK_FILE" ] || [ -d "$QL_NATIVE_REPAIR_LOCK_FILE" ]; then
+        echo "❌ Refusing unsafe native Quick Look repair lock path: $QL_NATIVE_REPAIR_LOCK_FILE" >&2
+        release_install_lock
+        return 1
+    fi
+    exec 7<>"$QL_NATIVE_REPAIR_LOCK_FILE"
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+        my ($deadline, $is_zero) = @ARGV;
+        die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+        $deadline += 0;
+        $is_zero = (defined($is_zero) && $is_zero eq "1") ? 1 : 0;
+        open(my $fh, "+<&=", 7) or die "fdopen 7 failed: $!\n";
+        while (1) {
+            if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
+                exit 11;
+            }
+            if (flock($fh, LOCK_EX | LOCK_NB)) {
+                if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+                    flock($fh, LOCK_UN);
+                    exit 11;
+                }
+                exit 0;
+            }
+            exit 11 if $is_zero;
+            my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+            exit 11 if $rem <= 0;
+            my $sl = $rem < 0.05 ? $rem : 0.05;
+            sleep($sl);
+        }
+    ' "$acq_deadline" "$acq_zero_budget"; then
+        { exec 7>&-; } 2>/dev/null || true
+        echo "❌ Timed out waiting for shared native Quick Look repair lock: $QL_NATIVE_REPAIR_LOCK_FILE" >&2
+        release_install_lock
+        return 1
+    fi
+    QL_NATIVE_REPAIR_LOCK_ACQUIRED=true
     return 0
 }
 
 release_install_lock() {
+    if [ "$QL_NATIVE_REPAIR_LOCK_ACQUIRED" = true ]; then
+        if [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ]; then
+            /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 7) && flock($fh, LOCK_UN);' 2>/dev/null || true
+        fi
+        { exec 7>&-; } 2>/dev/null || true
+        QL_NATIVE_REPAIR_LOCK_ACQUIRED=false
+    fi
     if [ "$LOCK_ACQUIRED" = true ]; then
         if [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ]; then
             /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 9) && flock($fh, LOCK_UN);' 2>/dev/null || true
@@ -4557,6 +4624,221 @@ PY_CHK_JOURNAL_SRC_OVERLAP
 reconcile_ql_user_pending_commit
 reconcile_pending_quarantine_cleanup
 reconcile_interrupted_install_txn
+
+# B01: Reconcile any abandoned native GUI Quick Look repair ledger under the shared native repair
+# lock (FD 7) BEFORE sampling the installer Quick Look baseline so an interrupted GUI repair can
+# never corrupt our baseline or undo this committed install on the next normal GUI launch!
+RECON_GUI_RC=0
+python3 - "$QL_NATIVE_GUI_LEDGER_FILE" "$DEFAULTS_BIN" "$PLUGINKIT_BIN" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY_RECON_GUI_LEDGER' || RECON_GUI_RC=$?
+from __future__ import annotations
+import json, os, plistlib, re, stat, sys
+from pathlib import Path
+exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
+
+ledger_path = Path(sys.argv[1])
+defaults_bin, pluginkit_bin = sys.argv[2], sys.argv[3]
+cmd_timeout = float(sys.argv[4])
+unresolved_path = sys.argv[5]
+domain = "com.apple.preferences.extensions.QuickLook"
+ext_id = "com.xykong.Markdown.QuickLook"
+app_id = "com.xykong.Markdown"
+
+try:
+    st = os.lstat(ledger_path)
+except FileNotFoundError:
+    sys.exit(0)
+except OSError as exc:
+    sys.exit(f"❌ Could not inspect native Quick Look repair ledger {ledger_path}: {exc}")
+
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    sys.exit(f"❌ Refusing unsafe native Quick Look repair ledger path: {ledger_path}")
+
+def run_bounded(argv: list[str]) -> tuple[int, bytes, bytes]:
+    rc, out, err = run_supervised_bytes(argv, cmd_timeout, unresolved_path)
+    if rc == 125:
+        sys.stderr.write(f"❌ Native Quick Look ledger reconciliation left unresolved child ownership: {argv!r}\n")
+        raise SystemExit(125)
+    return rc, out, err
+
+try:
+    raw_text = ledger_path.read_text(encoding="utf-8")
+    obj = json.loads(raw_text)
+except Exception as exc:
+    sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} is unreadable or corrupt: {exc}")
+
+if not isinstance(obj, dict):
+    sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} root is not a JSON object.")
+
+state = obj.get("state")
+tx_id = obj.get("transactionID")
+if tx_id is not None and not isinstance(tx_id, str):
+    sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has invalid transactionID.")
+
+def current_tx_id_matches() -> bool:
+    try:
+        st2 = os.lstat(ledger_path)
+        if stat.S_ISLNK(st2.st_mode) or not stat.S_ISREG(st2.st_mode):
+            return False
+        obj2 = json.loads(ledger_path.read_text(encoding="utf-8"))
+        if not isinstance(obj2, dict):
+            return False
+        return obj2.get("transactionID") == tx_id
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+def unlink_if_same_tx() -> None:
+    if not current_tx_id_matches():
+        sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} changed concurrently before retirement; aborting.")
+    try:
+        os.unlink(ledger_path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        sys.exit(f"❌ Failed to retire reconciled native Quick Look repair ledger {ledger_path}: {exc}")
+
+if state == "committed":
+    unlink_if_same_tx()
+    sys.exit(0)
+
+if state != "active":
+    sys.exit(f"❌ Native Quick Look repair ledger {ledger_path} has unsupported state {state!r}; open FluxMarkdown to reconcile before installing.")
+
+# Check whether un-restored default-editor changes remain pending in the interrupted GUI ledger.
+editors_restored = obj.get("editorsRestored") is True
+if not editors_restored:
+    has_non_self_editor = False
+    pre_editors = obj.get("preEditors")
+    if isinstance(pre_editors, dict):
+        for v in pre_editors.values():
+            if isinstance(v, str) and v and v.lower() != app_id.lower():
+                has_non_self_editor = True
+    pre_roles = obj.get("preEditorRoles")
+    if isinstance(pre_roles, dict):
+        for role_map in pre_roles.values():
+            if isinstance(role_map, dict):
+                for v in role_map.values():
+                    if isinstance(v, str) and v and v.lower() != app_id.lower():
+                        has_non_self_editor = True
+    if (obj.get("lsregisterIntent") is True or obj.get("wroteEditors") is True) and has_non_self_editor:
+        sys.exit(
+            f"❌ An interrupted GUI Quick Look repair ({ledger_path}) has un-restored default Markdown editor records; "
+            "launch FluxMarkdown once to finish reconciliation before running scripts/install.sh."
+        )
+
+def export_ql_prefs(label: str) -> dict:
+    rc, out, err = run_bounded([defaults_bin, "export", domain, "-"])
+    if rc == 0:
+        if not out:
+            sys.exit(f"❌ Quick Look export returned empty data during {label}")
+        parsed = plistlib.loads(out)
+        if not isinstance(parsed, dict):
+            sys.exit(f"❌ Quick Look export root is not a dictionary during {label}")
+        return parsed
+    err_txt = (err.decode("utf-8", "replace") + "\n" + out.decode("utf-8", "replace")).lower()
+    if "does not exist" in err_txt:
+        d_rc, d_out, _ = run_bounded([defaults_bin, "domains"])
+        if d_rc == 0:
+            listed = {item.strip() for item in d_out.decode("utf-8", "replace").split(",") if item.strip()}
+            if domain not in listed:
+                return {}
+    sys.exit(f"❌ Could not read Quick Look preferences during native ledger reconciliation ({label}, rc={rc})")
+
+# 1. Reconcile userHasOrdered if owned by the interrupted GUI repair.
+if obj.get("userHasOrderedIntent") is True or obj.get("wroteUserHasOrdered") is True:
+    has_pre_flag = obj.get("hasPreUserHasOrdered")
+    if type(has_pre_flag) is not bool:
+        sys.exit(f"❌ Native ledger {ledger_path} missing boolean hasPreUserHasOrdered; refusing partial reconciliation.")
+    pre_flag = obj.get("preUserHasOrdered")
+    if has_pre_flag and type(pre_flag) is not bool:
+        sys.exit(f"❌ Native ledger {ledger_path} has invalid preUserHasOrdered; refusing partial reconciliation.")
+    if not has_pre_flag and pre_flag is not None:
+        sys.exit(f"❌ Native ledger {ledger_path} has contradictory preUserHasOrdered; refusing partial reconciliation.")
+    live = export_ql_prefs("reconcile-userHasOrdered")
+    live_flag = live.get("userHasOrdered")
+    if live_flag is True:
+        if has_pre_flag:
+            w_rc, _, w_err = run_bounded([defaults_bin, "write", domain, "userHasOrdered", "-bool", "true" if pre_flag else "false"])
+            if w_rc != 0:
+                sys.exit(f"❌ Failed restoring userHasOrdered from native ledger: {w_err.decode('utf-8', 'replace').strip()}")
+        else:
+            w_rc, _, w_err = run_bounded([defaults_bin, "delete", domain, "userHasOrdered"])
+            if w_rc != 0:
+                sys.exit(f"❌ Failed deleting userHasOrdered from native ledger: {w_err.decode('utf-8', 'replace').strip()}")
+        rb = export_ql_prefs("verify-userHasOrdered")
+        if has_pre_flag:
+            if type(rb.get("userHasOrdered")) is not bool or rb.get("userHasOrdered") is not pre_flag:
+                sys.exit("❌ Failed readback verification restoring userHasOrdered from native ledger.")
+        else:
+            if "userHasOrdered" in rb:
+                sys.exit("❌ Failed readback verification deleting userHasOrdered from native ledger.")
+
+# 2. Reconcile displayOrder if owned by the interrupted GUI repair.
+if obj.get("displayOrderIntent") is True or obj.get("wroteDisplayOrder") is True:
+    has_pre_order = obj.get("hasPreDisplayOrder")
+    if type(has_pre_order) is not bool:
+        sys.exit(f"❌ Native ledger {ledger_path} missing boolean hasPreDisplayOrder; refusing partial reconciliation.")
+    pre_order = obj.get("preDisplayOrder")
+    if has_pre_order:
+        if not isinstance(pre_order, list) or not all(isinstance(x, str) for x in pre_order):
+            sys.exit(f"❌ Native ledger {ledger_path} has invalid preDisplayOrder; refusing partial reconciliation.")
+    elif pre_order is not None:
+        sys.exit(f"❌ Native ledger {ledger_path} has contradictory preDisplayOrder; refusing partial reconciliation.")
+    written_order = obj.get("writtenDisplayOrder")
+    if written_order is not None and (not isinstance(written_order, list) or not all(isinstance(x, str) for x in written_order)):
+        sys.exit(f"❌ Native ledger {ledger_path} has invalid writtenDisplayOrder; refusing partial reconciliation.")
+    intended_order = written_order
+    if intended_order is None:
+        base_list = pre_order if has_pre_order else []
+        intended_order = [ext_id] + [item for item in base_list if item != ext_id]
+    live = export_ql_prefs("reconcile-displayOrder")
+    live_order = live.get("displayOrder")
+    if live_order == intended_order:
+        if has_pre_order:
+            if pre_order:
+                w_rc, _, w_err = run_bounded([defaults_bin, "write", domain, "displayOrder", "-array", *pre_order])
+            else:
+                w_rc, _, w_err = run_bounded([defaults_bin, "write", domain, "displayOrder", "-array"])
+            if w_rc != 0:
+                sys.exit(f"❌ Failed restoring displayOrder from native ledger: {w_err.decode('utf-8', 'replace').strip()}")
+        else:
+            w_rc, _, w_err = run_bounded([defaults_bin, "delete", domain, "displayOrder"])
+            if w_rc != 0:
+                sys.exit(f"❌ Failed deleting displayOrder from native ledger: {w_err.decode('utf-8', 'replace').strip()}")
+        rb = export_ql_prefs("verify-displayOrder")
+        if has_pre_order:
+            if rb.get("displayOrder") != pre_order:
+                sys.exit("❌ Failed readback verification restoring displayOrder from native ledger.")
+        else:
+            if "displayOrder" in rb:
+                sys.exit("❌ Failed readback verification deleting displayOrder from native ledger.")
+
+# 3. Reconcile pluginkit election if owned by the interrupted GUI repair.
+if obj.get("electionIntent") is True or obj.get("wroteElection") is True:
+    pre_elec = obj.get("preElection")
+    if pre_elec not in ("disabled", "enabled", "default", "absent", None):
+        sys.exit(f"❌ Native ledger {ledger_path} has unsupported preElection {pre_elec!r}; refusing partial reconciliation.")
+    if pre_elec == "disabled":
+        p_rc, p_out, _ = run_bounded([pluginkit_bin, "-m", "-v", "-i", ext_id])
+        if p_rc != 0:
+            sys.exit(f"❌ Could not query pluginkit election during native ledger reconciliation (rc={p_rc}).")
+        lines = [ln for ln in p_out.decode("utf-8", "replace").splitlines() if ext_id in ln]
+        if any(re.match(r"^\s*\+", ln) for ln in lines):
+            i_rc, _, i_err = run_bounded([pluginkit_bin, "-e", "ignore", "-i", ext_id])
+            if i_rc != 0:
+                sys.exit(f"❌ Failed restoring disabled Quick Look election from native ledger: {i_err.decode('utf-8', 'replace').strip()}")
+
+unlink_if_same_tx()
+print(f"   ✓ Reconciled abandoned native GUI Quick Look repair ledger ({ledger_path.name}) before sampling baseline.")
+PY_RECON_GUI_LEDGER
+if [ "$RECON_GUI_RC" -eq 125 ]; then
+    UNRESOLVED_CHILD_OWNERSHIP=true
+    KEEP_STAGE_ON_EXIT=true
+    exit 125
+elif [ "$RECON_GUI_RC" -ne 0 ]; then
+    exit "$RECON_GUI_RC"
+fi
 # B23-07: Initialize/read durable per-user commit state (seq + epoch) AFTER reconciling prior journals!
 IFS=$'\t' read -r QL_BASE_COMMIT_SEQ QL_BASE_COMMIT_EPOCH < <(ensure_ql_user_commit_state_initialized)
 QL_COMMIT_TX_ID=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
@@ -5210,7 +5492,25 @@ else
                 DEFAULT_HANDLER_UNRESOLVED=true
                 DEFAULT_HANDLER_FAILED+=("$uti")
                 break
-            elif [ "$VERIFY_RC" -eq 0 ] && grep -Fq "$BUNDLE_ID" "$DUTI_VERIFY_OUT" 2>/dev/null; then
+            elif [ "$VERIFY_RC" -eq 0 ] && python3 - "$DUTI_VERIFY_OUT" "$BUNDLE_ID" <<'PY_VERIFY_DUTI'
+import sys
+from pathlib import Path
+
+out_path, expected_id = sys.argv[1:3]
+try:
+    raw = Path(out_path).read_text(encoding="utf-8", errors="replace")
+except OSError:
+    sys.exit(1)
+# B11: `duti -x <ext>` prints 3 lines: app name, filesystem path, and exact bundle identifier.
+# Compare ONLY the bundle identifier field exactly (case-insensitive) so neither a suffixed ID
+# (`com.xykong.Markdown.Other`) nor an app path containing the expected string can falsely pass!
+lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+if len(lines) < 3:
+    sys.exit(1)
+actual_bundle_id = lines[2]
+sys.exit(0 if actual_bundle_id.lower() == expected_id.lower() else 1)
+PY_VERIFY_DUTI
+            then
                 DEFAULT_HANDLER_VERIFIED+=("$uti")
             else
                 echo "   ⚠️  Could not verify default association for $uti after duti -s (rc=$VERIFY_RC)" >&2

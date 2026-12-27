@@ -774,23 +774,78 @@ function extractHtmlAnchors(htmlText) {
     return anchors;
 }
 
+const PROJECT_GITHUB_OWNER = 'xykong';
+const PROJECT_GITHUB_REPO = 'flux-markdown';
+
+function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function normalizeGitHubProfileUsername(href) {
     const m = String(href || '').trim().match(/^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/?$/i);
     return m ? m[1].toLowerCase() : null;
 }
 
-function parseGitHubIssueOrPRNumber(href) {
-    const m = String(href || '').trim().match(/^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/(?:issues|pull)\/([1-9]\d*)(?:[/?#].*)?$/i);
-    return m ? m[1] : null;
+// B08: Strictly validate GitHub issue/PR owner, repository, route (`issues` or `pull`), number,
+// and allowed fragment suffixes so invalid paths (`/issues/44/does-not-exist`) are rejected!
+function parseGitHubIssueOrPRUrl(href) {
+    const raw = String(href || '').trim();
+    const m = raw.match(
+        /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]+)\/(issues|pull)\/([1-9]\d*)(?:\/)?(?:#(?:issuecomment-\d+|discussion_r\d+|pullrequestreview-\d+|event-\d+|top|issue-\d+))?$/i
+    );
+    if (!m) return null;
+    const owner = m[1].toLowerCase();
+    const repo = m[2].toLowerCase();
+    return {
+        owner,
+        repo,
+        kind: m[3].toLowerCase(),
+        number: m[4],
+        isProjectRepo: owner === PROJECT_GITHUB_OWNER && repo === PROJECT_GITHUB_REPO,
+    };
 }
 
-// B35-28: Attribution phrase cues used to detect code-formatted handles (`reported by \`@alice\``)
-// and explicit reporter/contributor attribution items that require BOTH a clickable GitHub profile
-// link AND a clickable GitHub issue or PR link while leaving ordinary code examples untouched.
+function looksLikeGitHubIssueOrPRUrl(href) {
+    return /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/(?:issues|pull)\/[1-9]\d*(?:[/?#].*)?$/i.test(String(href || '').trim());
+}
+
+function parseGitHubIssueOrPRNumber(href) {
+    const parsed = parseGitHubIssueOrPRUrl(href);
+    return parsed ? parsed.number : null;
+}
+
+function anchorTextContainsExactHandle(anchorText, handle) {
+    const re = new RegExp(`(?:^|[^A-Za-z0-9._%+-])${escapeRegExp(handle)}(?![A-Za-z0-9-])`, 'i');
+    return re.test(String(anchorText || ''));
+}
+
+function extractIssueRefsFromText(text) {
+    const refs = [];
+    const re = /(?:^|[^A-Za-z0-9._/-])(?:([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]+))?(#([1-9]\d*))\b/g;
+    let m;
+    while ((m = re.exec(String(text || ''))) !== null) {
+        const qualOwner = m[1] ? m[1].toLowerCase() : null;
+        const qualRepo = m[2] ? m[2].toLowerCase() : null;
+        const refText = qualOwner && qualRepo ? `${m[1]}/${m[2]}${m[3]}` : m[3];
+        refs.push({
+            refText,
+            num: m[4],
+            owner: qualOwner,
+            repo: qualRepo,
+        });
+    }
+    return refs;
+}
+
+// B35-28 & B21: Attribution phrase cues used to detect code-formatted handles (`reported by \`@alice\``)
+// and explicit human reporter/contributor attribution items while allowing ordinary technical/system
+// diagnostic prose (e.g. "Fixed an error reported by macOS when opening local files.").
 const CODE_HANDLE_ATTRIBUTION_BEFORE_RE = /(?:\b(?:reported|contributed|authored|submitted|fixed|implemented|suggested|filed|raised|identified|discovered|spotted|flagged|tested|verified|co-authored)\s+by|\b(?:special\s+|many\s+)?thanks?(?:\s+to)?|\bthank\s+you(?:\s+to)?|\bcredit(?:s|ed)?\s+to|\bshout[- ]?out\s+to|(?:感谢|致谢|鸣谢|由))\s*(?:[,:&/]|and|or|和|与|及|、|\s|@[\w-]+)*$/i;
 const CODE_HANDLE_ATTRIBUTION_AFTER_RE = /^\s*(?:(?:for|on)\s+(?:reporting|contributing|feedback|the\s+report|the\s+fix|identifying|testing|verifying|suggesting|filing|raising)|(?:报告|反馈|贡献|提交|发现|协助|排查|提供|修复|测试|验证))/i;
-// Phrases that unconditionally declare a human reporter/contributor credit on a change item:
-const UNCONDITIONAL_CREDIT_PHRASE_RE = /\b(?:reported|contributed|authored|submitted|filed|raised|co-authored)\s+by\b/i;
+// Phrases that declare a human reporter/contributor credit on a change item unless followed by a
+// non-human software/system agent noun:
+const UNCONDITIONAL_CREDIT_PHRASE_GLOBAL_RE = /\b(?:reported|contributed|authored|submitted|filed|raised|co-authored)\s+by\b/gi;
+const SOFTWARE_AGENT_AFTER_CREDIT_RE = /^\s+(?:macOS|OS\s+X|Apple|Finder|Quick\s*Look|LaunchServices|WebKit|WKWebView|Sparkle|AppKit|SwiftUI|CoreServices|Foundation|Xcode|xcodebuild|clang|Swift|Git|pluginkit|codesign|duti|qlmanage|Node(?:\.js)?|npm|Vite|Jest|Playwright|Mermaid|MathJax|KaTeX|Typst|Graphviz|Vega(?:-Lite)?|Chromium|Safari|Homebrew|MacPorts|GitHub(?:\s+Actions)?|CI|os_log|launchd|cfprefsd|sandboxd|(?:the|a|an)\s+(?:system|os|operating\s+system|kernel|runtime|compiler|browser|renderer|extension|app|application|host|service|daemon|sandbox|api|sdk|framework|library|parser|script|tool|cli|process|worker|helper|installer|updater|server|client|proxy|network|filesystem|volume|error|exception|warning|diagnostic|probe|check|verifier|validator))\b/i;
 // Phrases that declare a reporter/contributor credit when paired with a handle or GitHub profile link
 // (so ordinary technical prose like "fixed by clearing the cache" or "faster thanks to lazy loading" stays allowed):
 const PERSON_PAIRED_CREDIT_PHRASE_RE = /(?:\b(?:reported|contributed|authored|submitted|fixed|implemented|suggested|filed|raised|identified|discovered|spotted|flagged|tested|verified|co-authored)\s+by\b|\b(?:special\s+|many\s+)?thanks?(?:\s+to)?\b|\bthank\s+you(?:\s+to)?\b|\bcredit(?:s|ed)?\s+to\b|\bshout[- ]?out\s+to\b|(?:感谢|致谢|鸣谢|报告|反馈|贡献))/i;
@@ -820,10 +875,20 @@ function isAttributionCodeSpan(children, idx) {
 
 function hasExplicitCreditRequirement(plainText, itemHandles, itemLinks) {
     const text = String(plainText || '');
-    if (UNCONDITIONAL_CREDIT_PHRASE_RE.test(text)) return true;
-    if (!PERSON_PAIRED_CREDIT_PHRASE_RE.test(text)) return false;
     const hasPersonHandle = Array.isArray(itemHandles) && itemHandles.length > 0;
     const hasProfileLink = Array.isArray(itemLinks) && itemLinks.some(l => normalizeGitHubProfileUsername(l.href));
+    UNCONDITIONAL_CREDIT_PHRASE_GLOBAL_RE.lastIndex = 0;
+    let m;
+    while ((m = UNCONDITIONAL_CREDIT_PHRASE_GLOBAL_RE.exec(text)) !== null) {
+        const after = text.slice(m.index + m[0].length);
+        // B21: Ordinary software/system diagnostic prose ("reported by macOS") is not a human
+        // reporter credit unless the item also contains a person handle or GitHub profile link.
+        if (SOFTWARE_AGENT_AFTER_CREDIT_RE.test(after) && !hasPersonHandle && !hasProfileLink) {
+            continue;
+        }
+        return true;
+    }
+    if (!PERSON_PAIRED_CREDIT_PHRASE_RE.test(text)) return false;
     return hasPersonHandle || hasProfileLink;
 }
 
@@ -846,67 +911,104 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
         if (!inlineTok || !Array.isArray(inlineTok.children)) return;
         let activeHref = null;
         let activeText = '';
+        let activeHasProseText = false;
+        let activeHasAttributionCode = false;
         let plainText = '';
         const itemLinks = [];
         const itemProseHandles = [];
         const itemIssueRefs = [];
-        const handleRe = /(?:^|[^A-Za-z0-9._%+-])(@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})))\b/g;
-        const issueRefRe = /(?:^|[^A-Za-z0-9_/])(#([1-9]\d*))\b/g;
+        const handleRe = /(?:^|[^A-Za-z0-9._%+-])(@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})))(?![A-Za-z0-9-])/g;
         for (let ci = 0; ci < inlineTok.children.length; ci++) {
             const c = inlineTok.children[ci];
             if (c.type === 'link_open') {
                 activeHref = c.attrGet('href') || '';
                 activeText = '';
+                activeHasProseText = false;
+                activeHasAttributionCode = false;
             } else if (c.type === 'link_close') {
                 if (activeHref !== null) {
-                    // Store structured { text, href } pairs so `|` in link text or `&` in query
-                    // parameters never corrupt link verification (B9-14).
-                    const pair = { text: activeText.trim(), href: activeHref };
+                    // B07 & B08: Evaluate combined visible child text across formatting (`[@ali**ce**](...)`)
+                    // as ONE complete anchor label so split emphasis never truncates handle or issue checks!
+                    const trimmedLabel = activeText.trim();
+                    const pair = { text: trimmedLabel, href: activeHref };
                     links.push(pair);
                     itemLinks.push(pair);
+                    const foundHandles = trimmedLabel.match(/@[A-Za-z0-9][A-Za-z0-9-]*/g) || [];
+                    for (const h of foundHandles) handles.add(h);
+                    if (activeHasProseText || activeHasAttributionCode || normalizeGitHubProfileUsername(activeHref)) {
+                        handleRe.lastIndex = 0;
+                        let hm;
+                        while ((hm = handleRe.exec(trimmedLabel)) !== null) {
+                            itemProseHandles.push({
+                                handle: hm[1],
+                                username: hm[2].toLowerCase(),
+                                linkedHref: activeHref,
+                            });
+                        }
+                    }
+                    if (activeHasProseText || looksLikeGitHubIssueOrPRUrl(activeHref)) {
+                        for (const ref of extractIssueRefsFromText(trimmedLabel)) {
+                            itemIssueRefs.push({
+                                ...ref,
+                                linkedHref: activeHref,
+                            });
+                        }
+                    }
                 }
                 activeHref = null;
                 activeText = '';
+                activeHasProseText = false;
+                activeHasAttributionCode = false;
             } else if (c.type === 'text' || c.type === 'code_inline') {
-                if (activeHref !== null) activeText += c.content;
-                plainText += ' ' + c.content;
-                const found = c.content.match(/@[A-Za-z0-9][A-Za-z0-9-]*/g) || [];
-                for (const h of found) handles.add(h);
-                if (c.type === 'text') {
-                    const rawAnchorMatch = c.content.match(/<\s*a\b[^>]*>/i);
-                    if (rawAnchorMatch) {
-                        rawHtmlAnchorSnippets.push(rawAnchorMatch[0]);
+                if (activeHref !== null) {
+                    activeText += c.content;
+                    if (c.type === 'text') {
+                        activeHasProseText = true;
+                        const rawAnchorMatch = c.content.match(/<\s*a\b[^>]*>/i);
+                        if (rawAnchorMatch) {
+                            rawHtmlAnchorSnippets.push(rawAnchorMatch[0]);
+                        }
+                    } else if (isAttributionCodeSpan(inlineTok.children, ci)) {
+                        activeHasAttributionCode = true;
                     }
-                    handleRe.lastIndex = 0;
-                    let hm;
-                    while ((hm = handleRe.exec(c.content)) !== null) {
-                        itemProseHandles.push({
-                            handle: hm[1],
-                            username: hm[2].toLowerCase(),
-                            linkedHref: activeHref,
-                        });
-                    }
-                    issueRefRe.lastIndex = 0;
-                    let im;
-                    while ((im = issueRefRe.exec(c.content)) !== null) {
-                        itemIssueRefs.push({
-                            refText: im[1],
-                            num: im[2],
-                            linkedHref: activeHref,
-                        });
-                    }
-                } else if (isAttributionCodeSpan(inlineTok.children, ci)) {
-                    // B35-28: Treat code-formatted `@username` inside explicit attribution phrases
-                    // (e.g. "reported by `@alice`") as an attribution handle requiring a clickable
-                    // profile anchor, while preserving ordinary code examples (`@scope/pkg`, `$HOME @inside`).
-                    handleRe.lastIndex = 0;
-                    let hm;
-                    while ((hm = handleRe.exec(c.content)) !== null) {
-                        itemProseHandles.push({
-                            handle: hm[1],
-                            username: hm[2].toLowerCase(),
-                            linkedHref: activeHref,
-                        });
+                    plainText += ' ' + c.content;
+                } else {
+                    plainText += ' ' + c.content;
+                    const found = c.content.match(/@[A-Za-z0-9][A-Za-z0-9-]*/g) || [];
+                    for (const h of found) handles.add(h);
+                    if (c.type === 'text') {
+                        const rawAnchorMatch = c.content.match(/<\s*a\b[^>]*>/i);
+                        if (rawAnchorMatch) {
+                            rawHtmlAnchorSnippets.push(rawAnchorMatch[0]);
+                        }
+                        handleRe.lastIndex = 0;
+                        let hm;
+                        while ((hm = handleRe.exec(c.content)) !== null) {
+                            itemProseHandles.push({
+                                handle: hm[1],
+                                username: hm[2].toLowerCase(),
+                                linkedHref: null,
+                            });
+                        }
+                        for (const ref of extractIssueRefsFromText(c.content)) {
+                            itemIssueRefs.push({
+                                ...ref,
+                                linkedHref: null,
+                            });
+                        }
+                    } else if (isAttributionCodeSpan(inlineTok.children, ci)) {
+                        // B35-28: Treat code-formatted `@username` inside explicit attribution phrases
+                        // (e.g. "reported by `@alice`") as an attribution handle requiring a clickable
+                        // profile anchor, while preserving ordinary code examples (`@scope/pkg`, `$HOME @inside`).
+                        handleRe.lastIndex = 0;
+                        let hm;
+                        while ((hm = handleRe.exec(c.content)) !== null) {
+                            itemProseHandles.push({
+                                handle: hm[1],
+                                username: hm[2].toLowerCase(),
+                                linkedHref: null,
+                            });
+                        }
                     }
                 }
             }
@@ -1074,18 +1176,41 @@ function validateClickableCreditAnchors(semantics, sparkleHtml, version) {
             'put reporter/contributor credits directly inside the corresponding change item.'
         );
     }
-    // B34-31: Verify ALL numbered GitHub issue/PR links across the entire release note (not just
-    // single-paragraph credited items) so a mismatched `[#42](.../issues/43)` can never slip through!
-    for (const link of (semantics.links || [])) {
-        const urlNum = parseGitHubIssueOrPRNumber(link.href);
-        if (urlNum) {
-            const labelRefs = [...String(link.text || '').matchAll(/#([1-9]\d*)\b/g)].map(m => m[1]);
-            if (labelRefs.some(n => n !== urlNum)) {
+    function assertIssueLinkMatchesLabel(linkText, href) {
+        if (looksLikeGitHubIssueOrPRUrl(href) && !parseGitHubIssueOrPRUrl(href)) {
+            throw new Error(
+                `Malformed or unsupported GitHub issue/PR URL ${href} in v${version}; ` +
+                'use https://github.com/<owner>/<repo>/issues/<number> or /pull/<number> (optional #issuecomment-N fragment).'
+            );
+        }
+        const parsedUrl = parseGitHubIssueOrPRUrl(href);
+        if (!parsedUrl) return;
+        const labelRefs = extractIssueRefsFromText(linkText);
+        for (const ref of labelRefs) {
+            if (ref.num !== parsedUrl.number) {
                 throw new Error(
-                    `Issue/PR link label ${JSON.stringify(link.text)} disagrees with destination #${urlNum} (${link.href}) in v${version}.`
+                    `Issue/PR link label ${JSON.stringify(linkText)} disagrees with destination #${parsedUrl.number} (${href}) in v${version}.`
+                );
+            }
+            if (ref.owner && ref.repo) {
+                if (ref.owner !== parsedUrl.owner || ref.repo !== parsedUrl.repo) {
+                    throw new Error(
+                        `Qualified issue/PR link label ${JSON.stringify(linkText)} disagrees with destination repository ${parsedUrl.owner}/${parsedUrl.repo} (${href}) in v${version}.`
+                    );
+                }
+            } else if (!parsedUrl.isProjectRepo) {
+                throw new Error(
+                    `Unqualified issue/PR reference ${ref.refText} must point to ${PROJECT_GITHUB_OWNER}/${PROJECT_GITHUB_REPO}, not ${parsedUrl.owner}/${parsedUrl.repo} (${href}) in v${version}; ` +
+                    `qualify foreign references explicitly as [${parsedUrl.owner}/${parsedUrl.repo}#${parsedUrl.number}](${href}).`
                 );
             }
         }
+    }
+
+    // B34-31 & B08: Verify ALL numbered GitHub issue/PR links across the entire release note (not just
+    // single-paragraph credited items) including repository ownership and strict URL path syntax!
+    for (const link of (semantics.links || [])) {
+        assertIssueLinkMatchesLabel(link.text, link.href);
     }
     // B32-11 & B33-19: Reject raw HTML anchor tags in prose (which mdSafe escapes to literal `&lt;a ...&gt;`),
     // require every prose `@handle` credit to render as a clickable GitHub profile anchor, AND verify
@@ -1103,60 +1228,79 @@ function validateClickableCreditAnchors(semantics, sparkleHtml, version) {
             const linkedUser = normalizeGitHubProfileUsername(entry.linkedHref);
             if (!linkedUser || linkedUser !== entry.username) {
                 throw new Error(
-                    `Attribution handle ${entry.handle} in v${version} is not a clickable Markdown GitHub profile link; ` +
+                    `Attribution handle ${entry.handle} in v${version} is not a clickable Markdown GitHub profile link matching its full username; ` +
                     `use [${entry.handle}](https://github.com/${entry.handle.slice(1)}).`
                 );
             }
             const hasClickableItemProfile = itemAnchors.some(
-                a => normalizeGitHubProfileUsername(a.href) === entry.username && a.text.toLowerCase().includes(entry.handle.toLowerCase())
+                a => normalizeGitHubProfileUsername(a.href) === entry.username && anchorTextContainsExactHandle(a.text, entry.handle)
             );
             const hasClickableSparkleProfile = allAnchors.some(
-                a => normalizeGitHubProfileUsername(a.href) === entry.username && a.text.toLowerCase().includes(entry.handle.toLowerCase())
+                a => normalizeGitHubProfileUsername(a.href) === entry.username && anchorTextContainsExactHandle(a.text, entry.handle)
             );
             if (!hasClickableItemProfile || !hasClickableSparkleProfile) {
                 throw new Error(
-                    `Attribution handle ${entry.handle} in v${version} did not render as a clickable GitHub profile anchor in Sparkle HTML.`
+                    `Attribution handle ${entry.handle} in v${version} did not render as a clickable GitHub profile anchor with full visible handle in Sparkle HTML.`
                 );
             }
         }
         for (const ref of (audit.issueRefs || [])) {
-            const linkedNum = parseGitHubIssueOrPRNumber(ref.linkedHref);
-            if (!linkedNum) {
+            const parsedRefUrl = parseGitHubIssueOrPRUrl(ref.linkedHref);
+            if (!parsedRefUrl) {
                 throw new Error(
                     `Attributed issue/PR reference ${ref.refText} in v${version} is not linked to a valid GitHub issue/PR URL; ` +
-                    `use [${ref.refText}](https://github.com/xykong/flux-markdown/issues/${ref.num}).`
+                    `use [${ref.refText}](https://github.com/${PROJECT_GITHUB_OWNER}/${PROJECT_GITHUB_REPO}/issues/${ref.num}).`
                 );
             }
-            if (linkedNum !== ref.num) {
+            if (parsedRefUrl.number !== ref.num) {
                 throw new Error(
-                    `Attributed issue/PR reference ${ref.refText} in v${version} points to mismatched number #${linkedNum} (${ref.linkedHref}).`
+                    `Attributed issue/PR reference ${ref.refText} in v${version} points to mismatched number #${parsedRefUrl.number} (${ref.linkedHref}).`
                 );
             }
-            const hasMatchingItemAnchor = itemAnchors.some(
-                a => parseGitHubIssueOrPRNumber(a.href) === ref.num && a.text.includes(ref.refText)
-            );
-            const hasMatchingSparkleAnchor = allAnchors.some(
-                a => parseGitHubIssueOrPRNumber(a.href) === ref.num && a.text.includes(ref.refText)
-            );
+            if (ref.owner && ref.repo) {
+                if (ref.owner !== parsedRefUrl.owner || ref.repo !== parsedRefUrl.repo) {
+                    throw new Error(
+                        `Attributed issue/PR reference ${ref.refText} in v${version} disagrees with destination repository ${parsedRefUrl.owner}/${parsedRefUrl.repo} (${ref.linkedHref}).`
+                    );
+                }
+            } else if (!parsedRefUrl.isProjectRepo) {
+                throw new Error(
+                    `Unqualified attributed reference ${ref.refText} in v${version} points to foreign repository ${parsedRefUrl.owner}/${parsedRefUrl.repo} (${ref.linkedHref}); ` +
+                    `bind bare #N to ${PROJECT_GITHUB_OWNER}/${PROJECT_GITHUB_REPO} or write [${parsedRefUrl.owner}/${parsedRefUrl.repo}#${parsedRefUrl.number}](${ref.linkedHref}).`
+                );
+            }
+            const matchesRenderedIssueAnchor = (a) => {
+                const p = parseGitHubIssueOrPRUrl(a.href);
+                if (!p || p.number !== ref.num || p.owner !== parsedRefUrl.owner || p.repo !== parsedRefUrl.repo) return false;
+                return a.text.includes(ref.refText);
+            };
+            const hasMatchingItemAnchor = itemAnchors.some(matchesRenderedIssueAnchor);
+            const hasMatchingSparkleAnchor = allAnchors.some(matchesRenderedIssueAnchor);
             if (!hasMatchingItemAnchor || !hasMatchingSparkleAnchor) {
                 throw new Error(
                     `Attributed issue/PR reference ${ref.refText} in v${version} did not render as a matching clickable anchor in Sparkle HTML.`
                 );
             }
         }
-        // B35-28: Explicit reporter/contributor credits MUST include BOTH a clickable GitHub profile
-        // anchor AND a clickable GitHub issue or PR anchor in that change item!
+        // B35-28 & B07: Explicit reporter/contributor credits MUST include BOTH a clickable GitHub
+        // profile anchor whose visible text carries the complete matching `@username` AND a valid
+        // clickable GitHub issue or PR anchor in that change item!
         if (audit.requiresCompleteAttribution) {
-            const hasItemProfileAnchor = itemAnchors.some(a => Boolean(normalizeGitHubProfileUsername(a.href)));
-            const hasSparkleProfileAnchor = allAnchors.some(a => Boolean(normalizeGitHubProfileUsername(a.href)));
+            const matchesCompleteProfileAnchor = (a) => {
+                const user = normalizeGitHubProfileUsername(a.href);
+                if (!user) return false;
+                return anchorTextContainsExactHandle(a.text, `@${user}`);
+            };
+            const hasItemProfileAnchor = itemAnchors.some(matchesCompleteProfileAnchor);
+            const hasSparkleProfileAnchor = allAnchors.some(matchesCompleteProfileAnchor);
             if (!hasItemProfileAnchor || !hasSparkleProfileAnchor) {
                 throw new Error(
                     `Explicit reporter/contributor attribution in v${version} (${JSON.stringify(audit.plainText.slice(0, 120))}) ` +
-                    'is missing a clickable GitHub profile link; use [@user](https://github.com/user).'
+                    'is missing a clickable GitHub profile link with a complete matching @username; use [@user](https://github.com/user).'
                 );
             }
-            const hasItemIssueOrPRAnchor = itemAnchors.some(a => Boolean(parseGitHubIssueOrPRNumber(a.href)));
-            const hasSparkleIssueOrPRAnchor = allAnchors.some(a => Boolean(parseGitHubIssueOrPRNumber(a.href)));
+            const hasItemIssueOrPRAnchor = itemAnchors.some(a => Boolean(parseGitHubIssueOrPRUrl(a.href)));
+            const hasSparkleIssueOrPRAnchor = allAnchors.some(a => Boolean(parseGitHubIssueOrPRUrl(a.href)));
             if (!hasItemIssueOrPRAnchor || !hasSparkleIssueOrPRAnchor) {
                 throw new Error(
                     `Explicit reporter/contributor attribution in v${version} (${JSON.stringify(audit.plainText.slice(0, 120))}) ` +
@@ -1170,15 +1314,7 @@ function validateClickableCreditAnchors(semantics, sparkleHtml, version) {
                     `Link destination ${link.href} missing from rendered change item in Sparkle HTML for v${version}.`
                 );
             }
-            const urlNum = parseGitHubIssueOrPRNumber(link.href);
-            if (urlNum) {
-                const labelRefs = [...String(link.text || '').matchAll(/#([1-9]\d*)\b/g)].map(m => m[1]);
-                if (labelRefs.some(n => n !== urlNum)) {
-                    throw new Error(
-                        `Issue/PR link label ${JSON.stringify(link.text)} disagrees with destination #${urlNum} (${link.href}) in v${version}.`
-                    );
-                }
-            }
+            assertIssueLinkMatchesLabel(link.text, link.href);
         }
     }
 }
@@ -1231,8 +1367,9 @@ function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
             throw new Error(`Link destination ${entry.href} missing from rendered Sparkle HTML for v${version}`);
         }
     }
+    const sparkleVisibleText = decodeHtmlEntities(sparkleHtml.replace(/<[^>]+>/g, ''));
     for (const handle of fromGitHub.handles) {
-        if (!sparkleHtml.includes(handle)) {
+        if (!sparkleHtml.includes(handle) && !anchorTextContainsExactHandle(sparkleVisibleText, handle)) {
             throw new Error(`Attribution handle ${handle} missing from rendered Sparkle HTML for v${version}`);
         }
     }

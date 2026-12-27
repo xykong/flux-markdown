@@ -631,6 +631,11 @@ if [ -z "$LIVE_REMOTE_BRANCH_OID" ] || [ "$LIVE_REMOTE_BRANCH_OID" != "$VERIFIED
     exit 1
 fi
 
+GUIDELINES_CHECK_MARK=" "
+if [ "${HOMEBREW_GUIDELINES_READ:-0}" = "1" ]; then
+    GUIDELINES_CHECK_MARK="x"
+fi
+
 INSTALL_CHECK_MARK=" "
 if [ "${HOMEBREW_INSTALL_VERIFIED:-0}" = "1" ]; then
     INSTALL_CHECK_MARK="x"
@@ -652,7 +657,7 @@ PR_URL=$(gh pr create \
 - **License:** GPL-3.0
 
 **Checklist:**
-- [x] I have read the [contribution guidelines](https://github.com/Homebrew/homebrew-cask/blob/master/CONTRIBUTING.md)
+- [${GUIDELINES_CHECK_MARK}] I have read the [contribution guidelines](https://github.com/Homebrew/homebrew-cask/blob/master/CONTRIBUTING.md)
 - [x] Release bundle is signed with Apple Developer ID and notarized (\`codesign\`, \`spctl\`, and \`xcrun stapler validate\` verified)
 - [x] \`brew style Casks/f/flux-markdown.rb\` passes
 - [x] \`brew audit --cask --new --online Casks/f/flux-markdown.rb\` passes

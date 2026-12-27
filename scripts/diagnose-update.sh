@@ -1507,11 +1507,44 @@ baseline() {
     baseline_all_ok=0
   fi
   # Metadata only; no crash contents or arbitrary home-directory search.
-  # Capture stdout separately from stderr so a missing DiagnosticReports directory or find error
-  # never gets counted as a crash metadata record (B9-53).
-  if capture_stdout_only crash-index /usr/bin/find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -type f -mmin -10 \( -name 'Updater*' -o -name 'Autoupdate*' -o -name 'FluxMarkdown*' \) -exec /usr/bin/stat -f '%m %z %N' '{}' \;; then
-    if [ "$(/usr/bin/stat -f %z "$raw/crash-index.txt")" -lt 32768 ]; then
-      /usr/bin/awk 'END { print "recentCrashMetadataRecords=" NR }' "$raw/crash-index.txt" >> "$safe/environment.txt"
+  # B9-53 & B22: Share the exact `.ips`/`.crash` suffix filters with `artifacts_and_crashes()` and
+  # count complete NUL-delimited records (`-print0`) so non-crash files like `FluxMarkdown.log` are
+  # excluded and filenames containing embedded newlines never double-count!
+  if capture_stdout_only crash-index /usr/bin/find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -type f -mmin -10 \( -name 'Updater*.ips' -o -name 'Autoupdate*.ips' -o -name 'FluxMarkdown*.ips' -o -name 'Updater*.crash' -o -name 'Autoupdate*.crash' -o -name 'FluxMarkdown*.crash' \) -print0; then
+    local crash_idx_bytes=0
+    crash_idx_bytes=$(/usr/bin/stat -f %z "$raw/crash-index.txt" 2>/dev/null || echo 32768)
+    if [ "$crash_idx_bytes" -lt 32768 ]; then
+      local crash_count_out=""
+      if crash_count_out=$(/usr/bin/perl -e '
+        use strict;
+        use warnings;
+        open(my $fh, "<:raw", $ARGV[0]) or exit 2;
+        local $/ = undef;
+        my $data = <$fh>;
+        close($fh) or exit 2;
+        $data = "" unless defined $data;
+        if (length($data) == 0) {
+          print "0\n";
+          exit 0;
+        }
+        # Any non-empty `-print0` capture not ending in NUL is truncated/incomplete.
+        if (substr($data, -1) ne "\0") {
+          exit 3;
+        }
+        my @recs = grep { length($_) > 0 } split(/\0/, $data);
+        print scalar(@recs), "\n";
+        exit 0;
+      ' -- "$raw/crash-index.txt" 2>/dev/null); then
+        printf 'recentCrashMetadataRecords=%s\n' "$crash_count_out" >> "$safe/environment.txt"
+      else
+        local cc_rc=$?
+        baseline_all_ok=0
+        if [ "$cc_rc" -eq 3 ]; then
+          echo 'recentCrashMetadataRecords=truncated' >> "$safe/environment.txt"
+        else
+          echo 'recentCrashMetadataRecords=unavailable' >> "$safe/environment.txt"
+        fi
+      fi
     else
       baseline_all_ok=0
       echo 'recentCrashMetadataRecords=truncated' >> "$safe/environment.txt"

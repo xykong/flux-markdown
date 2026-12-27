@@ -47,23 +47,54 @@ def fmt_delta(before: Optional[float], after: Optional[float]) -> str:
     return f"{arrow}{abs(pct):.1f}% ({delta:+.1f}ms)"
 
 
+def validate_and_index_results(payload: object, label: str) -> tuple[str, str, dict]:
+    """B17: Require dict payload, valid meta layer/timestamp, nonempty results, and unique nonempty fixture IDs."""
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label}: top-level JSON must be an object")
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        raise ValueError(f"{label}: missing or non-object 'meta'")
+    layer = meta.get("layer")
+    if not isinstance(layer, str) or not layer.strip():
+        raise ValueError(f"{label}: missing or empty 'meta.layer'")
+    ts = meta.get("timestamp")
+    ts_str = ts[:10] if isinstance(ts, str) and len(ts) >= 10 else "unknown"
+    results = payload.get("results")
+    if not isinstance(results, list) or len(results) == 0:
+        raise ValueError(f"{label}: 'results' must be a non-empty list")
+    indexed = {}
+    for idx, row in enumerate(results):
+        if not isinstance(row, dict):
+            raise ValueError(f"{label}: results[{idx}] must be an object")
+        fixture = row.get("fixture")
+        if not isinstance(fixture, str) or not fixture.strip():
+            raise ValueError(f"{label}: results[{idx}] has missing or empty 'fixture'")
+        if fixture in indexed:
+            raise ValueError(f"{label}: duplicate fixture identifier {fixture!r} in results")
+        indexed[fixture] = row
+    return layer.strip(), ts_str, indexed
+
+
 def compare(before_path: Path, after_path: Path):
     before = load(before_path)
     after = load(after_path)
 
-    b_layer = before["meta"]["layer"]
-    a_layer = after["meta"]["layer"]
-    if b_layer != a_layer:
-        print(f"Warning: comparing different layers ({b_layer} vs {a_layer})")
+    try:
+        b_layer, b_ts, b_results = validate_and_index_results(before, str(before_path))
+        a_layer, a_ts, a_results = validate_and_index_results(after, str(after_path))
+    except ValueError as exc:
+        sys.stderr.write(f"ERROR: invalid benchmark input: {exc}\n")
+        sys.exit(2)
 
-    b_results = {r["fixture"]: r for r in before["results"]}
-    a_results = {r["fixture"]: r for r in after["results"]}
+    if b_layer != a_layer:
+        sys.stderr.write(f"ERROR: incompatible benchmark layers ({b_layer!r} vs {a_layer!r})\n")
+        sys.exit(2)
 
     all_fixtures = sorted(set(b_results) | set(a_results))
 
     print(f"\nLayer: {b_layer}")
-    print(f"Before: {before_path.name}  ({before['meta']['timestamp'][:10]})")
-    print(f"After:  {after_path.name}  ({after['meta']['timestamp'][:10]})")
+    print(f"Before: {before_path.name}  ({b_ts})")
+    print(f"After:  {after_path.name}  ({a_ts})")
     print()
     print(f"  {'Fixture':<24} {'Before p50':>10} {'After p50':>10} {'Delta':>20} {'Status':>10}")
     print("  " + "─" * 78)

@@ -71,19 +71,24 @@ def _quiesce_group(proc: subprocess.Popen, natural_grace_s: float = 0.05) -> str
 
 
 def run_probe_bounded(argv, env, timeout_s: float):
-    """Run one WebKit probe in its own process group under an outer monotonic deadline (B33-27, B34-13)."""
+    """Run one WebKit probe in its own process group under an outer monotonic deadline (B33-27, B34-13, B18).
+
+    Signals during process acquisition are recorded without raising so `proc` is never lost to
+    an interruption between fork/exec and local binding; launch through teardown share one
+    unified outcome path so callers always observe `cleanup == "unresolved"` before deleting workdirs!
+    """
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError(f"timeout_s must be positive and finite (got {timeout_s!r})")
     deadline = time.monotonic() + timeout_s
     interrupted_sig = 0
-    in_cleanup = False
+    raise_in_communicate = False
     prev_handlers = {}
 
     def _on_term_sig(signum, _frame):
         nonlocal interrupted_sig
         if interrupted_sig == 0:
             interrupted_sig = signum
-        if not in_cleanup:
+        if raise_in_communicate:
             raise _TerminatedBySignal(signum)
 
     for _sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -98,28 +103,41 @@ def run_probe_bounded(argv, env, timeout_s: float):
     timed_out = False
     outcome = "natural"
     try:
-        proc = subprocess.Popen(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-            start_new_session=True,
-        )
-        outcome = "unresolved"
-        rem = max(0.0, deadline - time.monotonic())
-        try:
-            stdout, stderr = proc.communicate(timeout=rem)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        except _TerminatedBySignal as exc:
+        if interrupted_sig == 0:
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            outcome = "unresolved"
             if interrupted_sig == 0:
-                interrupted_sig = exc.signum
-        except KeyboardInterrupt:
-            if interrupted_sig == 0:
-                interrupted_sig = signal.SIGINT
+                rem = max(0.0, deadline - time.monotonic())
+                try:
+                    raise_in_communicate = True
+                    if interrupted_sig != 0:
+                        raise _TerminatedBySignal(interrupted_sig)
+                    stdout, stderr = proc.communicate(timeout=rem)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                except _TerminatedBySignal as exc:
+                    if interrupted_sig == 0:
+                        interrupted_sig = exc.signum
+                except KeyboardInterrupt:
+                    if interrupted_sig == 0:
+                        interrupted_sig = signal.SIGINT
+                finally:
+                    raise_in_communicate = False
+    except _TerminatedBySignal as exc:
+        if interrupted_sig == 0:
+            interrupted_sig = exc.signum
+    except KeyboardInterrupt:
+        if interrupted_sig == 0:
+            interrupted_sig = signal.SIGINT
     finally:
-        in_cleanup = True
+        raise_in_communicate = False
         try:
             if proc is not None:
                 nat_grace = 0.0 if (timed_out or interrupted_sig) else min(0.05, max(0.0, deadline - time.monotonic()))

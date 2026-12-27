@@ -59,6 +59,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var renderContinuation: CheckedContinuation<BenchmarkRenderMeasurement, Error>?
     private var activeRenderID: String?
     private var activeRenderStartNanos: UInt64 = 0
+    private var activeRenderLoggedError = false
     private var activeRenderTimeoutWorkItem: DispatchWorkItem?
     private var readyAttempt = UUID()
     /// Injectable JS evaluator for deterministic harness testing (defaults to `webView.evaluateJavaScript`).
@@ -103,6 +104,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
         activeRenderTimeoutWorkItem?.cancel()
         activeRenderTimeoutWorkItem = nil
         activeRenderID = nil
+        activeRenderLoggedError = false
         guard let pending = renderContinuation else { return }
         renderContinuation = nil
         switch result {
@@ -194,6 +196,9 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
             if (!window.__benchWrapInstalled) {
                 window.__benchWrapInstalled = true;
                 window.__benchRender = async function(requestId, text, opts) {
+                    const prevStatus = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
+                    const prevGen = (prevStatus && typeof prevStatus.generation === 'number') ? prevStatus.generation : 0;
+                    const isTsv = Boolean(opts && opts.format === 'tsv');
                     const t0 = performance.now();
                     try {
                         if (typeof window.renderMarkdown !== 'function') {
@@ -201,9 +206,30 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                         }
                         await window.renderMarkdown(text, opts);
                         const t1 = performance.now();
-                        const htmlLen = document.getElementById('markdown-preview')?.innerHTML?.length ?? 0;
+                        // B15: Inspect render completion status, generation advance, error UI, and
+                        // expected fixture DOM outside the timed render region!
+                        const afterStatus = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
+                        const statusStr = (afterStatus && typeof afterStatus.status === 'string') ? afterStatus.status : '';
+                        const afterGen = (afterStatus && typeof afterStatus.generation === 'number') ? afterStatus.generation : 0;
+                        const root = document.getElementById('markdown-preview');
+                        const htmlLen = root?.innerHTML?.length ?? 0;
+                        const hasErrorUi = Boolean(root && root.querySelector('.render-error, .error-message, [data-render-error="true"]'));
+                        const hasExpectedContent = Boolean(root && !hasErrorUi && (
+                            isTsv
+                                ? root.querySelector('table') !== null
+                                : (root.innerHTML.trim().length > 0 && (((root.textContent || '').trim().length > 0) || root.querySelector('svg, img, math, table, pre, code') !== null))
+                        ));
                         window.webkit.messageHandlers.benchResult.postMessage(
-                            JSON.stringify({ request_id: requestId, ok: true, duration_ms: t1 - t0, html_length: htmlLen })
+                            JSON.stringify({
+                                request_id: requestId,
+                                ok: true,
+                                duration_ms: t1 - t0,
+                                html_length: htmlLen,
+                                render_status: statusStr,
+                                generation_advanced: afterGen > prevGen,
+                                error_ui_visible: hasErrorUi,
+                                has_expected_content: hasExpectedContent
+                            })
                         );
                     } catch (err) {
                         const base = err && err.message ? String(err.message) : String(err);
@@ -230,6 +256,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
         return try await withCheckedThrowingContinuation { continuation in
             renderContinuation = continuation
             activeRenderID = requestID
+            activeRenderLoggedError = false
             activeRenderStartNanos = DispatchTime.now().uptimeNanoseconds
 
             let timeoutItem = DispatchWorkItem { [weak self] in
@@ -281,6 +308,9 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
             if messageName == "logger", let body = bodyString {
                 if body == "rendererReady" {
                     finishReady(result: .success(()))
+                } else if activeRenderID != nil,
+                          body.range(of: #"^\[renderMarkdown:\d+\]\s+ERROR\b"#, options: .regularExpression) != nil {
+                    activeRenderLoggedError = true
                 }
             } else if messageName == "benchResult" {
                 guard let body = bodyString,
@@ -333,6 +363,27 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                             domain: "Benchmark",
                             code: 7,
                             userInfo: [NSLocalizedDescriptionKey: "Malformed benchResult fields: \(json)"]
+                        ))
+                    )
+                    return
+                }
+                // B15: Reject fulfilled renders that failed internally (error status, stale
+                // generation, visible `.render-error` UI, or missing expected content)!
+                let renderStatus = (json["render_status"] as? String) ?? ""
+                let generationAdvanced = (json["generation_advanced"] as? Bool) ?? false
+                let errorUiVisible = (json["error_ui_visible"] as? Bool) ?? true
+                let hasExpectedContent = (json["has_expected_content"] as? Bool) ?? false
+                guard !activeRenderLoggedError,
+                      renderStatus == "completed",
+                      generationAdvanced,
+                      !errorUiVisible,
+                      hasExpectedContent else {
+                    finishActiveRender(
+                        requestID: replyID,
+                        result: .failure(NSError(
+                            domain: "Benchmark",
+                            code: 10,
+                            userInfo: [NSLocalizedDescriptionKey: "renderMarkdown fulfilled without valid completed fixture render: loggedError=\(activeRenderLoggedError) status=\(renderStatus) generationAdvanced=\(generationAdvanced) errorUiVisible=\(errorUiVisible) hasExpectedContent=\(hasExpectedContent)"]
                         ))
                     )
                     return
@@ -423,6 +474,74 @@ final class RenderBenchmarkTests: XCTestCase {
     }
 
     // MARK: - Tests
+
+    func testB15_FulfilledErrorRenderIsRejectedByBenchmarkHarness() async throws {
+        let harness = BenchmarkWebViewHarness()
+        defer { harness.dispose() }
+        try await harness.loadAndWaitForReady()
+        // Override window.renderMarkdown to simulate the exact fulfilled-error sequence
+        // (`ERROR` log + `renderStatus = 'failed'` + `.render-error` DOM + resolved promise).
+        _ = try await harness.webView.evaluateJavaScript("""
+            window.renderMarkdown = async function() {
+                window.webkit.messageHandlers.logger.postMessage('[renderMarkdown:99] START');
+                window.webkit.messageHandlers.logger.postMessage('[renderMarkdown:99] ERROR');
+                window.lastRenderStatus = () => ({ status: 'failed', generation: 99, mode: 'preview', tsvLimited: false, tsvTruncated: false, frontMatterTruncated: false });
+                const root = document.getElementById('markdown-preview');
+                if (root) root.innerHTML = '<div class="render-error"><h3>Rendering Error</h3></div>';
+            };
+            true;
+        """)
+        do {
+            _ = try await harness.renderMarkdown("# Should fail")
+            XCTFail("B15: Fulfilled error-page render must be rejected by BenchmarkWebViewHarness")
+        } catch let error as NSError {
+            XCTAssertEqual(error.domain, "Benchmark")
+            XCTAssertEqual(error.code, 10)
+        }
+    }
+
+    func testB20_AtomicBenchmarkWritePreservesPriorLatestAndCreatesUniqueArchives() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-b20-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let originalLatest = Data("{\"meta\":{\"layer\":\"swift\"},\"results\":[{\"fixture\":\"01.md\"}]}\n".utf8)
+        let latestURL = tmpDir.appendingPathComponent("swift-bench-latest.json")
+        try originalLatest.write(to: latestURL)
+
+        // 1. Injected write failure while replacing latest must preserve prior latest file byte-for-byte!
+        var writeCalls = 0
+        XCTAssertThrowsError(try Self.writeBenchmarkReportAtomically(
+            data: Data("{\"new\":true}\n".utf8),
+            resultsDir: tmpDir,
+            prefix: "swift-bench",
+            timestamp: "2026-12-27_12-00-00",
+            writeToFD: { fd, bytes in
+                writeCalls += 1
+                if writeCalls == 2 {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+                }
+                try bytes.withUnsafeBytes { buf in
+                    if let base = buf.baseAddress {
+                        _ = Darwin.write(fd, base, bytes.count)
+                    }
+                }
+            }
+        ))
+        XCTAssertEqual(try Data(contentsOf: latestURL), originalLatest,
+                       "B20: Failed latest replacement must leave previous swift-bench-latest.json intact")
+
+        // 2. Two writes within the exact same timestamp second must produce distinct archive files!
+        let payloadA = Data("{\"run\":\"A\"}\n".utf8)
+        let payloadB = Data("{\"run\":\"B\"}\n".utf8)
+        let resA = try Self.writeBenchmarkReportAtomically(data: payloadA, resultsDir: tmpDir, prefix: "swift-bench", timestamp: "2026-12-27_12-00-00")
+        let resB = try Self.writeBenchmarkReportAtomically(data: payloadB, resultsDir: tmpDir, prefix: "swift-bench", timestamp: "2026-12-27_12-00-00")
+        XCTAssertNotEqual(resA.archiveURL.lastPathComponent, resB.archiveURL.lastPathComponent)
+        XCTAssertEqual(try Data(contentsOf: resA.archiveURL), payloadA)
+        XCTAssertEqual(try Data(contentsOf: resB.archiveURL), payloadB)
+        XCTAssertEqual(try Data(contentsOf: resB.latestURL), payloadB)
+    }
 
     func testBenchmarkAllFixtures() async throws {
         let fm = FileManager.default
@@ -581,10 +700,91 @@ final class RenderBenchmarkTests: XCTestCase {
                      warmT2["p95"] ?? 0))
     }
 
-    private func saveResults(_ results: [[String: Any]]) throws {
+    /// B20: Serialize once, create archive file exclusively with collision-resistant suffix,
+    /// and atomically replace `swift-bench-latest.json` via same-directory temp + fsync + rename
+    /// so disk exhaustion or interruption never corrupts the prior latest benchmark result!
+    static func writeBenchmarkReportAtomically(
+        data: Data,
+        resultsDir: URL,
+        prefix: String,
+        timestamp: String,
+        writeToFD: ((Int32, Data) throws -> Void)? = nil
+    ) throws -> (archiveURL: URL, latestURL: URL) {
         let fm = FileManager.default
         try fm.createDirectory(at: resultsDir, withIntermediateDirectories: true)
 
+        func writeAllAndFsync(fd: Int32, bytes: Data) throws {
+            if let writeToFD {
+                try writeToFD(fd, bytes)
+                return
+            }
+            try bytes.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var written = 0
+                while written < bytes.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), bytes.count - written)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    written += n
+                }
+            }
+            if Darwin.fsync(fd) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+
+        let pid = ProcessInfo.processInfo.processIdentifier
+        var archiveURL: URL?
+        for _ in 0..<8 {
+            let uniq = UUID().uuidString.prefix(8).lowercased()
+            let candidate = resultsDir.appendingPathComponent("\(prefix)-\(timestamp)-\(pid)-\(uniq).json")
+            let fd = Darwin.open(candidate.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+            if fd < 0 {
+                if errno == EEXIST { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            do {
+                try writeAllAndFsync(fd: fd, bytes: data)
+                if Darwin.close(fd) != 0 {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                archiveURL = candidate
+                break
+            } catch {
+                _ = Darwin.close(fd)
+                try? fm.removeItem(at: candidate)
+                throw error
+            }
+        }
+        guard let outURL = archiveURL else {
+            throw NSError(domain: "Benchmark", code: 11, userInfo: [NSLocalizedDescriptionKey: "Could not allocate exclusive archive filename"])
+        }
+
+        let latestURL = resultsDir.appendingPathComponent("\(prefix)-latest.json")
+        let tmpLatestURL = resultsDir.appendingPathComponent(".\(prefix)-latest.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
+        let tmpFD = Darwin.open(tmpLatestURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        if tmpFD < 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        do {
+            try writeAllAndFsync(fd: tmpFD, bytes: data)
+            if Darwin.close(tmpFD) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            if Darwin.rename(tmpLatestURL.path, latestURL.path) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } catch {
+            _ = Darwin.close(tmpFD)
+            try? fm.removeItem(at: tmpLatestURL)
+            throw error
+        }
+        return (outURL, latestURL)
+    }
+
+    private func saveResults(_ results: [[String: Any]]) throws {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let timestamp = formatter.string(from: Date())
@@ -603,12 +803,12 @@ final class RenderBenchmarkTests: XCTestCase {
         ]
 
         let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
-
-        let outURL = resultsDir.appendingPathComponent("swift-bench-\(timestamp).json")
-        try data.write(to: outURL)
-
-        let latestURL = resultsDir.appendingPathComponent("swift-bench-latest.json")
-        try data.write(to: latestURL)
+        let (outURL, latestURL) = try Self.writeBenchmarkReportAtomically(
+            data: data,
+            resultsDir: resultsDir,
+            prefix: "swift-bench",
+            timestamp: timestamp
+        )
 
         print("\n  ✅ Swift benchmark results saved to:")
         print("     \(outURL.path)")

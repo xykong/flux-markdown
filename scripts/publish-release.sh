@@ -1643,15 +1643,20 @@ python3 "$SCRIPT_DIR/write-appcast-item.py" \
     --expected-build "$EXPECTED_BUILD_NUM" \
     --expected-link "$EXPECTED_RELEASE_LINK" \
     appcast.xml "$NEW_FULL_VERSION"
-# B19-11 & B27-16: Commit ONLY the verified appcast.xml bytes with pinned regular mode via an
-# isolated GIT_INDEX_FILE, checking HEAD/stage-0/worktree modes + blobs BEFORE moving HEAD and
-# reconciling the real index ONLY if its stage-0 (mode, oid) still matches preflight!
+# B19-11, B27-16 & B02: Commit ONLY the verified appcast.xml bytes with pinned regular mode via an
+# isolated GIT_INDEX_FILE, anchored strictly to PREFLIGHT_HEAD_OID (never rereading mutable HEAD!)
+# so an intervening commit on master can NEVER become the parent of a generated appcast commit!
+if [ "$(git rev-parse --verify HEAD)" != "$PREFLIGHT_HEAD_OID" ]; then
+    echo "❌ Refusing Sparkle appcast commit: local HEAD ($(git rev-parse --verify HEAD)) moved away from validated preflight parent ($PREFLIGHT_HEAD_OID)." >&2
+    exit 1
+fi
+SPARKLE_PUSH_COMMIT="$PREFLIGHT_HEAD_OID"
 if ! git diff --quiet -- appcast.xml || ! git diff --cached --quiet -- appcast.xml; then
-    python3 - "$FROZEN_APPCAST_SHA256" "$PREFLIGHT_HEAD_APPCAST_MODE" "$PREFLIGHT_INDEX_APPCAST_SHA" "$PREFLIGHT_INDEX_APPCAST_MODE" "$PREFLIGHT_INDEX_APPCAST_OID" "chore(sparkle): update appcast.xml for $TAG" "$SCRIPT_DIR" <<'PY_COMMIT_APPCAST'
+    SPARKLE_PUSH_COMMIT=$(python3 - "$FROZEN_APPCAST_SHA256" "$PREFLIGHT_HEAD_APPCAST_MODE" "$PREFLIGHT_INDEX_APPCAST_SHA" "$PREFLIGHT_INDEX_APPCAST_MODE" "$PREFLIGHT_INDEX_APPCAST_OID" "chore(sparkle): update appcast.xml for $TAG" "$SCRIPT_DIR" "$PREFLIGHT_HEAD_OID" <<'PY_COMMIT_APPCAST'
 import hashlib, json, os, stat, subprocess, sys, tempfile
 from pathlib import Path
 
-frozen_sha, expected_mode, preflight_idx_sha, preflight_idx_mode, preflight_idx_oid, commit_msg, script_dir_s = sys.argv[1:8]
+frozen_sha, expected_mode, preflight_idx_sha, preflight_idx_mode, preflight_idx_oid, commit_msg, script_dir_s, approved_parent = sys.argv[1:9]
 
 def git_out(*args: str) -> str:
     return subprocess.check_output(['git', *args], text=True)
@@ -1684,6 +1689,11 @@ if cur_idx_sha != preflight_idx_sha and cur_idx_sha != frozen_sha:
     sys.exit('❌ Refusing publication: staged index contents of appcast.xml changed mid-publication; preserving staged blob.')
 
 old_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+if old_head != approved_parent:
+    sys.exit(
+        f'❌ Refusing publication: local HEAD ({old_head[:12]}) moved away from validated preflight parent ({approved_parent[:12]}); '
+        'leaving master untouched.'
+    )
 blob_oid = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=work_bytes).decode('utf-8').strip()
 git_dir = Path(git_out('rev-parse', '--git-dir').strip())
 tfd, tmp_idx = tempfile.mkstemp(prefix='flux-appcast-idx-', dir=str(git_dir))
@@ -1693,13 +1703,18 @@ try:
     os.unlink(tmp_idx)
     iso_env = os.environ.copy()
     iso_env['GIT_INDEX_FILE'] = tmp_idx
-    subprocess.run(['git', 'read-tree', old_head], env=iso_env, check=True)
+    subprocess.run(['git', 'read-tree', approved_parent], env=iso_env, check=True)
     subprocess.run(['git', 'update-index', '--cacheinfo', f'{expected_mode},{blob_oid},appcast.xml'], env=iso_env, check=True)
     tree_oid = subprocess.check_output(['git', 'write-tree'], env=iso_env, text=True).strip()
     new_commit = subprocess.check_output(
-        ['git', 'commit-tree', tree_oid, '-p', old_head, '-m', commit_msg],
+        ['git', 'commit-tree', tree_oid, '-p', approved_parent, '-m', commit_msg],
         env=iso_env, text=True,
     ).strip()
+    if git_out('rev-parse', '--verify', 'HEAD').strip() != approved_parent:
+        sys.exit(
+            f'❌ Concurrent branch move away from validated preflight parent ({approved_parent[:12]}) right before commit; '
+            'leaving master untouched.'
+        )
     # Re-check stage-0 entry right before advancing HEAD!
     recheck_lines = [l for l in git_out('ls-files', '--stage', '--', 'appcast.xml').splitlines() if l.strip()]
     if len(recheck_lines) != 1:
@@ -1715,7 +1730,7 @@ try:
         with os.fdopen(mfd, 'w', encoding='utf-8') as mfh:
             mfh.write(json.dumps({
                 'path': 'appcast.xml',
-                'old_head': old_head,
+                'old_head': approved_parent,
                 'new_commit': new_commit,
                 'head_mode': expected_mode,
                 'blob_oid': blob_oid,
@@ -1740,7 +1755,7 @@ try:
         import git_index_sync as _gis_mod_pre
         _gis_pre = vars(_gis_mod_pre)
     lock_to = _gis_pre['parse_git_index_lock_timeout']()
-    _gis_pre['advance_branch_ref_checked']('.', 'refs/heads/master', new_commit, old_head, commit_msg)
+    _gis_pre['advance_branch_ref_checked']('.', 'refs/heads/master', new_commit, approved_parent, commit_msg)
     if os.environ.get('FLUX_TEST_STOP_AFTER_APPCAST_UPDATE_REF') == '1':
         os._exit(96)
 finally:
@@ -1796,11 +1811,13 @@ try:
     ac_marker.unlink(missing_ok=True)
 except OSError:
     pass
+print(new_commit)
 PY_COMMIT_APPCAST
+)
 fi
-# Pin the exact publication commit OID ONCE, validate appcast.xml mode+bytes, macports/Portfile, and post-tag
-# history at that immutable OID, push ONLY that OID, and verify remote origin/master readback (P2-04, B10-05, B22-31, B27-16).
-SPARKLE_PUSH_COMMIT=$(git rev-parse --verify HEAD)
+# B02: Use the exact returned commit OID (or validated PREFLIGHT_HEAD_OID when already committed)
+# without rereading mutable HEAD, validate appcast.xml mode+bytes, macports/Portfile, and post-tag
+# history at that immutable OID, push ONLY that OID, and verify remote origin/master readback!
 PINNED_APPCAST_MODE=$(git ls-tree "${SPARKLE_PUSH_COMMIT}" -- appcast.xml | awk '{print $1}')
 if [ "$PINNED_APPCAST_MODE" != "$PREFLIGHT_HEAD_APPCAST_MODE" ]; then
     echo "❌ Committed ${SPARKLE_PUSH_COMMIT}:appcast.xml mode ($PINNED_APPCAST_MODE) differs from expected ($PREFLIGHT_HEAD_APPCAST_MODE); refusing push." >&2

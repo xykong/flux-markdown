@@ -42,25 +42,32 @@ Sparkle 需要访问 `appcast.xml` 来检查更新。
 
 ---
 
-## 2. 发布时生成 appcast.xml
+## 2. 正式发布与更新 `appcast.xml`
 
-### 2.1 生成签名并更新 appcast
+⚠️ **不要**直接单独运行 `generate-appcast.sh` 后手工 `git commit && git push` 发布更新源：在 GitHub Release 公开附件下载字节与长度尚未验证前，提前推送 `appcast.xml` 会把不可用或字节不匹配的下载链接暴露给自动更新客户端。
+
+### 2.1 标准准备与发布流程
+
+请始终遵循 [发布操作手册](../release/RELEASE_RUNBOOK.md)（B 节与 C 节）：
+
+1. 准备带 manifest 绑定的版本产物：
+   ```bash
+   RELEASE_REMOTE_BUILD=1 RELEASE_PREPARE_ONLY=1 make release minor
+   ```
+2. 验证最终产物、权限与签名后，由发布器按顺序公开 GitHub Release、回读下载的公开 DMG 字节/长度/Ed25519 签名，再原子提交并推送 `appcast.xml`：
+   ```bash
+   ./scripts/publish-release.sh
+   ```
+
+### 2.2 本地预览（仅本地验证，勿直接推送）
+
+若仅需在本地预演 `appcast.xml` XML 结构与签名生成（不向公开更新源推送），可对指定版本的 manifest 绑定 DMG 运行：
 
 ```bash
-./scripts/generate-appcast.sh build/artifacts/FluxMarkdown.dmg
+./scripts/generate-appcast.sh --require-tag --require-packaged-key <versioned-dmg-path>
 ```
 
-脚本会：
-- 对 DMG 生成 `sparkle:edSignature`
-- 更新/插入 `appcast.xml` 条目
-
-### 2.2 提交并推送 appcast.xml
-
-```bash
-git add appcast.xml
-git commit -m "chore(sparkle): update appcast for v<VERSION>"
-git push
-```
+预览完成后恢复未发布的本地改动，待公开资产与 manifest 校验通过后再经由 `scripts/publish-release.sh` 发布。
 
 ---
 
@@ -100,13 +107,11 @@ git push
 
 `https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml`
 
-### 4.2 签名校验失败
+### 4.2 签名校验失败或公开资产不一致
 
 原因：
-- `sparkle:edSignature` 与实际 DMG 不匹配
+- `sparkle:edSignature`、文件长度或已公开 GitHub Release DMG 字节与 `appcast.xml` 不一致
 
-修复：
-
-```bash
-./scripts/generate-appcast.sh build/artifacts/FluxMarkdown.dmg
-```
+处理：
+- **停止直接用本地 DMG 重跑 `generate-appcast.sh` 覆盖 `appcast.xml`**（本地共享副本可能与已公开附件不一致）。
+- 按 [发布操作手册](../release/RELEASE_RUNBOOK.md)（D 节与 G 节）下载实际公开附件并对照目标版本的 `release-manifest-v<VERSION>.json` 核查具体差异，仅在核实公开资产与 manifest 一致后按手册恢复更新源。

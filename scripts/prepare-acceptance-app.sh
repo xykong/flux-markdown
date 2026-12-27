@@ -11,32 +11,47 @@ case "$configuration" in
     *) echo 'Configuration must be Debug or Release' >&2; exit 2 ;;
 esac
 [ ! -e "$output_app" ] && [ ! -L "$output_app" ] || { echo 'Output already exists' >&2; exit 2; }
-# B28-06: Resolve prospective output against existing ancestors BEFORE any mkdir and reject
-# equality or containment inside the source bundle (including through symlinked parent aliases)!
-python3 - "$source_app" "$output_app" <<'PY_CHK_OVERLAP'
+# B28-06 & B12: Resolve prospective output against existing ancestors BEFORE any mkdir, reject
+# any `..` traversal following a missing component (which would cause `mkdir -p` on the raw path
+# to create directories inside Source.app before traversing back out!), reject equality/overlap
+# with the source bundle, and emit validated canonical parent + basename for ALL filesystem writes!
+CANONICAL_OUTPUT_PAIR=$(python3 - "$source_app" "$output_app" <<'PY_CHK_OVERLAP'
 import os, sys
 from pathlib import Path
 
+def reject_newlines(val: str, label: str) -> None:
+    if "\n" in val or "\r" in val:
+        sys.exit(f"Invalid {label}: path must not contain newline or carriage return characters")
+
 def resolve_prospective(raw: str) -> Path:
-    p = Path(raw).expanduser()
-    if not p.is_absolute():
-        p = Path.cwd() / p
-    # Walk up until longest existing ancestor, resolve symlinks there, then re-append remaining parts.
-    tail: list[str] = []
-    cur = p
-    while True:
-        if cur.exists() or cur.is_symlink():
-            base = cur.resolve()
-            for part in reversed(tail):
-                base = base / part
-            return Path(os.path.normpath(str(base)))
-        parent = cur.parent
-        if parent == cur:
-            return Path(os.path.normpath(str(p)))
-        tail.append(cur.name)
-        cur = parent
+    reject_newlines(raw, "output path")
+    expanded = os.path.expanduser(raw)
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(os.getcwd(), expanded)
+    parts = [part for part in expanded.split("/") if part and part != "."]
+    cur = Path("/")
+    saw_missing = False
+    for part in parts:
+        if part == "..":
+            if saw_missing:
+                sys.exit(
+                    f"Output path {raw!r} traverses '..' after a missing path component; "
+                    "pass a clean target path without parent traversal through nonexistent directories."
+                )
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        if not saw_missing and (nxt.exists() or nxt.is_symlink()):
+            cur = nxt.resolve()
+        else:
+            saw_missing = True
+            cur = nxt
+    resolved = Path(os.path.normpath(str(cur)))
+    reject_newlines(str(resolved), "resolved output path")
+    return resolved
 
 src_raw, out_raw = sys.argv[1:3]
+reject_newlines(src_raw, "source path")
 src_path = Path(src_raw).expanduser()
 if not src_path.is_absolute():
     src_path = Path.cwd() / src_path
@@ -46,8 +61,17 @@ src_real = src_path.resolve()
 out_real = resolve_prospective(out_raw)
 if out_real == src_real or src_real in out_real.parents or out_real in src_real.parents:
     sys.exit(f"Output path {out_raw!r} ({out_real}) overlaps source bundle {src_raw!r} ({src_real}); refusing to write inside source.")
+if out_real.exists() or out_real.is_symlink():
+    sys.exit("Output already exists")
+if not out_real.name or out_real.name in (".", ".."):
+    sys.exit(f"Invalid output bundle name: {out_raw!r}")
+print(str(out_real.parent))
+print(out_real.name)
 PY_CHK_OVERLAP
-output_parent=$(dirname "$output_app")
+)
+output_parent=$(printf '%s\n' "$CANONICAL_OUTPUT_PAIR" | sed -n '1p')
+output_name=$(printf '%s\n' "$CANONICAL_OUTPUT_PAIR" | sed -n '2p')
+output_app="${output_parent%/}/${output_name}"
 mkdir -p "$output_parent"
 stage_dir=""
 entitlements=""
@@ -57,7 +81,7 @@ cleanup() {
 }
 trap cleanup EXIT
 stage_dir=$(umask 077 && mktemp -d "$output_parent/.flux-acceptance-stage.XXXXXX")
-staged_app="$stage_dir/$(basename "$output_app")"
+staged_app="$stage_dir/$output_name"
 entitlements=$(umask 077 && mktemp "$stage_dir/preview-entitlements.XXXXXX")
 
 # Stage copy, plist edits, nested bundle checks, signing, and strict deep verification

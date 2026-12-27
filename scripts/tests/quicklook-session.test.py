@@ -197,5 +197,34 @@ class LifecycleTests(unittest.TestCase):
             folder,report=self.check_zip(p);self.assertIn('timeout=yes',(folder/'shareable/collection-health.txt').read_text())
     def test_invalid_duration_does_not_start_session(self):
         r=subprocess.run(['bash',str(TOOL),'--duration','9999'],capture_output=True,timeout=3);self.assertEqual(r.returncode,2)
+    def test_incomplete_registration_query_preserves_unknown_facts(self):
+        with tempfile.TemporaryDirectory(prefix='SECRET-') as d:
+            p=Path(d)
+            cli_body='\n'.join([
+                'echo "- diagnosticSessionSchema: 2"',
+                'echo "- signature: valid"',
+                'echo "- registrationQuery: incomplete"',
+                'echo "- installedCopyRegistered: unknown"',
+                'echo "- installedCopyEnabled: unknown"',
+                'echo "- installedCopyElection: unknown"',
+                'echo "- registeredCopies: unknown"',
+                'echo "- otherRegisteredCopies: unknown"',
+                'echo "- pendingRepairLedger: present"',
+                'exit 0',
+            ]) + '\n'
+            a=self.app(p, cli_body)
+            r=subprocess.run(self.command(p,a),capture_output=True,text=True,timeout=15)
+            self.assertEqual(r.returncode,0,r.stderr)
+            _,report=self.check_zip(p)
+            self.assertEqual(report['baseline']['status'],'ok')
+            self.assertEqual(report['baseline']['diagnosticSessionSchema'],'2')
+            self.assertEqual(report['baseline']['signature'],'valid')
+            self.assertEqual(report['baseline']['registrationQuery'],'incomplete')
+            self.assertEqual(report['baseline']['installedCopyRegistered'],'unknown')
+            self.assertEqual(report['baseline']['installedCopyEnabled'],'unknown')
+            self.assertEqual(report['baseline']['installedCopyElection'],'unknown')
+            self.assertEqual(report['baseline']['registeredCopies'],'unknown')
+            self.assertEqual(report['baseline']['otherRegisteredCopies'],'unknown')
+            self.assertEqual(report['baseline']['pendingRepairLedger'],'present')
 
 if __name__=='__main__':unittest.main()

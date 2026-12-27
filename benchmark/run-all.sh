@@ -40,9 +40,13 @@ run_js_bench() {
     echo ""
     echo "── Layer 1: JS rendering benchmark"
     local bench_dir="$SCRIPT_DIR/js-bench"
-    (cd "$bench_dir" && \
-        npm ci --no-audit --no-fund --silent 2>/dev/null || npm install --no-audit --no-fund --silent 2>/dev/null)
-    (cd "$bench_dir" && node bench.mjs --warmup "$WARMUP" --iterations "$ITERATIONS")
+    # B19: Require successful directory change, run ONLY locked `npm ci` (never falling back to
+    # unlocked `npm install` or mutating the lockfile), and surface installation errors explicitly!
+    (
+        cd "$bench_dir"
+        npm ci --no-audit --no-fund
+        node bench.mjs --warmup "$WARMUP" --iterations "$ITERATIONS"
+    )
 }
 
 run_swift_bench() {

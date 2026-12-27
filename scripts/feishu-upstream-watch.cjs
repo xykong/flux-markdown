@@ -1275,7 +1275,9 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       );
     }
     assertCursorTransitionMonotonic(state, candidateTransition, 'preparePending');
-    clearUnverifiedCommentTimestamp(state, cid);
+    // B09: Preserve `unverifiedCommentTimestamps[cid]` across pending preparation and
+    // cancellation/repreparation; clear it ONLY when a digest-backed transition commits
+    // (`deliverPending`) or matches an already-verified digest.
     advanceGeneration(state, effectiveFloor);
     state.pending = candidatePending;
     save();

@@ -2885,6 +2885,13 @@ cp -f release_notes_tmp.md "$VERSIONED_ARTIFACT_DIR/release_notes.md"
 echo "📦 Building MacPorts source tarball..."
 MACPORTS_TARBALL="build/artifacts/FluxMarkdown-${NEW_FULL_VERSION}-macports-source.tar.gz"
 PORTFILE_PUSH_COMMIT="$APPROVED_PUSH_COMMIT"
+# B02: Require local HEAD to still equal the approved pre-build parent BEFORE generating or
+# committing macports/Portfile so an intervening commit on master never becomes a release parent!
+CURRENT_MASTER_HEAD=$(git rev-parse --verify HEAD)
+if [ "$CURRENT_MASTER_HEAD" != "$APPROVED_PUSH_COMMIT" ]; then
+    echo "❌ Error: Local HEAD ($CURRENT_MASTER_HEAD) moved away from approved release parent ($APPROVED_PUSH_COMMIT) before MacPorts Portfile update; leaving master untouched." >&2
+    exit 1
+fi
 PORTFILE_DIGEST_FILE="build/artifacts/.portfile-verified-v${NEW_FULL_VERSION}.sha256"
 # B14-02: Refuse to overwrite or commit concurrent working-tree / staged edits to macports/Portfile.
 if [ -n "$(git status --porcelain=v1 -- macports/Portfile)" ]; then
@@ -2908,14 +2915,14 @@ if RELEASE_HOLDING_LOCK=1 FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" FLUX_
             exit 1
         fi
         if ! git diff --quiet -- macports/Portfile || ! git diff --cached --quiet -- macports/Portfile; then
-            # B25-16: Verify full stage-0 entry (mode + blob) immediately at commit time and
-            # commit verified Portfile bytes through an isolated index, leaving any concurrent
-            # staged edit untouched!
-            PORTFILE_PUSH_COMMIT=$(python3 - "$TAG" "$EXPECTED_PORTFILE_SHA" <<'PY_COMMIT_PF'
+            # B25-16 & B02: Verify HEAD still equals the approved parent OID, verify full stage-0
+            # entry (mode + blob) against that exact parent immediately at commit time, construct
+            # the tree and commit from approved_parent, and compare-and-swap master against approved_parent!
+            PORTFILE_PUSH_COMMIT=$(python3 - "$TAG" "$EXPECTED_PORTFILE_SHA" "$APPROVED_PUSH_COMMIT" <<'PY_COMMIT_PF'
 import hashlib, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
-tag, expected_sha = sys.argv[1:3]
+tag, expected_sha, approved_parent = sys.argv[1:4]
 path_s = 'macports/Portfile'
 pf_bytes = Path(path_s).read_bytes()
 actual_sha = hashlib.sha256(pf_bytes).hexdigest()
@@ -2925,10 +2932,10 @@ if expected_sha and (not re.fullmatch(r'[0-9a-f]{64}', expected_sha) or actual_s
 def git_out(*args: str) -> str:
     return subprocess.check_output(['git', *args], text=True)
 
-def verify_stage0() -> tuple[str, str, str]:
-    tree_lines = [l for l in git_out('ls-tree', 'HEAD', '--', path_s).splitlines() if l.strip()]
+def verify_stage0(parent_oid: str) -> tuple[str, str, str]:
+    tree_lines = [l for l in git_out('ls-tree', parent_oid, '--', path_s).splitlines() if l.strip()]
     if len(tree_lines) != 1:
-        sys.exit(f'❌ Unexpected HEAD tree entry for {path_s}: {tree_lines!r}')
+        sys.exit(f'❌ Unexpected parent tree entry for {path_s} at {parent_oid[:12]}: {tree_lines!r}')
     head_meta = tree_lines[0].split('\t', 1)[0].split()
     head_mode, head_oid = head_meta[0], head_meta[2]
     stage_lines = [l for l in git_out('ls-files', '--stage', '--', path_s).splitlines() if l.strip()]
@@ -2939,7 +2946,7 @@ def verify_stage0() -> tuple[str, str, str]:
         sys.exit(f'❌ Non-stage-0 git index entry for {path_s}: {stage_lines[0]!r}')
     idx_mode, idx_oid = idx_meta[0], idx_meta[1]
     if idx_mode != head_mode:
-        sys.exit(f'❌ Staged index mode of {path_s} ({idx_mode}) differs from HEAD mode ({head_mode}); preserving staged edit.')
+        sys.exit(f'❌ Staged index mode of {path_s} ({idx_mode}) differs from approved parent mode ({head_mode}); preserving staged edit.')
     if idx_oid != head_oid:
         staged_bytes = subprocess.check_output(['git', 'show', f':0:{path_s}'])
         if staged_bytes != pf_bytes:
@@ -2947,7 +2954,12 @@ def verify_stage0() -> tuple[str, str, str]:
     return head_mode, idx_mode, idx_oid
 
 old_head = git_out('rev-parse', '--verify', 'HEAD').strip()
-head_mode, orig_idx_mode, orig_idx_oid = verify_stage0()
+if old_head != approved_parent:
+    sys.exit(
+        f'❌ Local HEAD ({old_head[:12]}) moved away from approved release parent ({approved_parent[:12]}); '
+        'refusing to create Portfile commit on unapproved history.'
+    )
+head_mode, orig_idx_mode, orig_idx_oid = verify_stage0(approved_parent)
 blob_oid = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=pf_bytes).decode('utf-8').strip()
 git_dir = Path(git_out('rev-parse', '--git-dir').strip())
 tfd, tmp_idx = tempfile.mkstemp(prefix='flux-isolated-idx-', dir=str(git_dir))
@@ -2957,11 +2969,16 @@ try:
     os.unlink(tmp_idx)
     iso_env = os.environ.copy()
     iso_env['GIT_INDEX_FILE'] = tmp_idx
-    subprocess.run(['git', 'read-tree', old_head], env=iso_env, check=True)
+    subprocess.run(['git', 'read-tree', approved_parent], env=iso_env, check=True)
     subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{blob_oid},{path_s}'], env=iso_env, check=True)
     tree_oid = subprocess.check_output(['git', 'write-tree'], env=iso_env, text=True).strip()
-    new_commit = subprocess.check_output(['git', 'commit-tree', tree_oid, '-p', old_head, '-m', msg], env=iso_env, text=True).strip()
-    _, pre_m, pre_o = verify_stage0()
+    new_commit = subprocess.check_output(['git', 'commit-tree', tree_oid, '-p', approved_parent, '-m', msg], env=iso_env, text=True).strip()
+    if git_out('rev-parse', '--verify', 'HEAD').strip() != approved_parent:
+        sys.exit(
+            f'❌ Local HEAD moved away from approved release parent ({approved_parent[:12]}) right before commit; '
+            'leaving master untouched.'
+        )
+    _, pre_m, pre_o = verify_stage0(approved_parent)
     if (pre_m, pre_o) != (orig_idx_mode, orig_idx_oid):
         sys.exit(f'❌ Concurrent staged index edit on {path_s} right before commit; leaving HEAD and index untouched.')
     pf_marker = Path('build/artifacts/.portfile-commit-intent.json')
@@ -2971,7 +2988,7 @@ try:
         with os.fdopen(mfd, 'w', encoding='utf-8') as mfh:
             mfh.write(json.dumps({
                 'path': path_s,
-                'old_head': old_head,
+                'old_head': approved_parent,
                 'new_commit': new_commit,
                 'head_mode': head_mode,
                 'blob_oid': blob_oid,
@@ -3002,7 +3019,7 @@ try:
         import git_index_sync as _gis_mod_pre
         _gis_pre = vars(_gis_mod_pre)
     lock_to_pre = _gis_pre['parse_git_index_lock_timeout']()
-    _gis_pre['advance_branch_ref_checked']('.', 'refs/heads/master', new_commit, old_head, msg)
+    _gis_pre['advance_branch_ref_checked']('.', 'refs/heads/master', new_commit, approved_parent, msg)
     if os.environ.get('FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF') == '1':
         os._exit(96)
 finally:

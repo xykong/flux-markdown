@@ -218,6 +218,107 @@ final class Round35HostAppTests: XCTestCase {
         XCTAssertEqual(observedMainSyncCalls, 0, "TSV Preview render commit must never invoke synchronous ReadingJourneyStore.path on MainActor")
     }
 
+    /// B16: Bounded ZIP entry extraction helper that drains stdout/stderr concurrently during
+    /// execution (avoiding pipe deadlocks on large regressions), requires normal exit status 0,
+    /// enforces a byte cap, and returns exact raw bytes rather than coalescing errors to `""`.
+    private func extractZIPEntryBytes(
+        from zipURL: URL,
+        entry: String,
+        maxBytes: Int = 2 * 1024 * 1024
+    ) throws -> Data {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        proc.arguments = ["-p", zipURL.path, entry]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let lock = NSLock()
+        var stdoutData = Data()
+        var stderrData = Data()
+        var exceededLimit = false
+
+        let drainGroup = DispatchGroup()
+        drainGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { drainGroup.leave() }
+            let handle = outPipe.fileHandleForReading
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                lock.lock()
+                if stdoutData.count + chunk.count > maxBytes {
+                    exceededLimit = true
+                } else {
+                    stdoutData.append(chunk)
+                }
+                lock.unlock()
+            }
+        }
+        drainGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { drainGroup.leave() }
+            let handle = errPipe.fileHandleForReading
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                lock.lock()
+                if stderrData.count < 64 * 1024 {
+                    stderrData.append(chunk)
+                }
+                lock.unlock()
+            }
+        }
+
+        try proc.run()
+        proc.waitUntilExit()
+        drainGroup.wait()
+
+        let (rawBytes, errText, overCap) = lock.withLock {
+            (stdoutData, String(data: stderrData, encoding: .utf8) ?? "", exceededLimit)
+        }
+        if overCap {
+            throw NSError(domain: "ZIPExtract", code: 2, userInfo: [NSLocalizedDescriptionKey: "Entry '\(entry)' exceeded \(maxBytes)-byte limit"])
+        }
+        guard proc.terminationReason == .exit && proc.terminationStatus == 0 else {
+            throw NSError(
+                domain: "ZIPExtract",
+                code: Int(proc.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: "unzip -p failed (reason=\(proc.terminationReason.rawValue), status=\(proc.terminationStatus)): \(errText)"]
+            )
+        }
+        return rawBytes
+    }
+
+    func testB16_ZIPExtractionHelperRejectsMissingEntryCorruptArchiveAndNonEmptyBinaryData() throws {
+        // 1. Corrupt archive must throw (never silently produce empty bytes).
+        let corruptZIP = isolation.rootDirectory.appendingPathComponent("b16-corrupt.zip")
+        try Data("not-a-valid-zip-archive".utf8).write(to: corruptZIP)
+        XCTAssertThrowsError(try extractZIPEntryBytes(from: corruptZIP, entry: "diagnostics.txt"),
+                             "B16: Corrupt archive must fail extraction instead of returning empty string")
+
+        // 2. Valid archive with a nonempty invalid-UTF-8 binary entry & missing entry.
+        let stageDir = isolation.rootDirectory.appendingPathComponent("b16-stage", isDirectory: true)
+        try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let invalidUTF8 = Data([0xFF, 0xFE, 0xFD, 0x80])
+        try invalidUTF8.write(to: stageDir.appendingPathComponent("diagnostics.txt"))
+        let validZIP = isolation.rootDirectory.appendingPathComponent("b16-valid.zip")
+        let zipProc = Process()
+        zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zipProc.currentDirectoryURL = stageDir
+        zipProc.arguments = ["-q", validZIP.path, "diagnostics.txt"]
+        try zipProc.run()
+        zipProc.waitUntilExit()
+        XCTAssertEqual(zipProc.terminationStatus, 0)
+
+        let extracted = try extractZIPEntryBytes(from: validZIP, entry: "diagnostics.txt")
+        XCTAssertEqual(extracted.count, invalidUTF8.count, "B16: Nonempty binary/invalid-UTF-8 entry must preserve exact nonzero byte count")
+        XCTAssertEqual(extracted, invalidUTF8)
+        XCTAssertThrowsError(try extractZIPEntryBytes(from: validZIP, entry: "missing-entry.txt"),
+                             "B16: Absent entry must fail extraction instead of passing empty check")
+    }
+
     // MARK: - H-02
 
     func testH35_02_ExcludedEditedDiagnosticsStillSpillsPrivatelyAfterVerifiedSampleZIPSave() throws {
@@ -246,16 +347,9 @@ final class Round35HostAppTests: XCTestCase {
         mat.triggerSaveZIPForTesting()
         XCTAssertTrue(waitUntil(timeout: 5.0) { FileManager.default.fileExists(atPath: zipURL.path) })
 
-        // Verify diagnostics.txt inside the exported ZIP is empty (excluded diagnostics stay out of ZIP).
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        proc.arguments = ["-p", zipURL.path, "diagnostics.txt"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        try proc.run()
-        proc.waitUntilExit()
-        let diagInZIP = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        XCTAssertEqual(diagInZIP, "", "Excluded custom diagnostics must remain empty in exported ZIP")
+        // B16: Verify diagnostics.txt exists in the archive, extracts with exit 0, and has exact byte count 0.
+        let diagBytes = try extractZIPEntryBytes(from: zipURL, entry: "diagnostics.txt")
+        XCTAssertEqual(diagBytes.count, 0, "Excluded custom diagnostics must remain empty (0 bytes) in exported ZIP")
 
         // Now trigger app quit while materials window is still open -> MUST spill privately so edited diagnostics survive!
         let batchID = FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination()
@@ -455,15 +549,9 @@ final class Round35HostAppTests: XCTestCase {
         mat.triggerSaveZIPForTesting()
         XCTAssertTrue(waitUntil(timeout: 5.0) { FileManager.default.fileExists(atPath: zipURL.path) })
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        proc.arguments = ["-p", zipURL.path, "diagnostics.txt"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        try proc.run()
-        proc.waitUntilExit()
-        let diagInZIP = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        XCTAssertEqual(diagInZIP, "", "ZIP saved after choosing rev 4 must contain empty diagnostics.txt")
+        // B16: Verify diagnostics.txt exists in the archive, extracts with exit 0, and has exact byte count 0.
+        let diagBytes = try extractZIPEntryBytes(from: zipURL, entry: "diagnostics.txt")
+        XCTAssertEqual(diagBytes.count, 0, "ZIP saved after choosing rev 4 must contain 0-byte diagnostics.txt")
     }
 
     // MARK: - H-05

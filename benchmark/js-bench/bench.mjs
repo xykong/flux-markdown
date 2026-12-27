@@ -18,7 +18,8 @@
  */
 
 import { createServer } from 'http';
-import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync } from 'fs';
+import { randomBytes } from 'crypto';
+import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync } from 'fs';
 import { resolve, dirname, extname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
@@ -157,6 +158,9 @@ export const INSTRUMENT_SCRIPT = `
               _activeBench.tsvRenderedAt = now;
             } else if (phase === 'COMPLETE') {
               _activeBench.completeAt = now;
+            } else if (phase === 'ERROR' || phase.startsWith('ERROR')) {
+              _activeBench.hadError = true;
+              _activeBench.errorPhase = phase;
             }
           }
         }
@@ -179,6 +183,14 @@ export const INSTRUMENT_SCRIPT = `
       html_length: 0,
       mermaid_count: 0,
       heap_used_mb: null,
+      render_status: null,
+      render_generation: null,
+      prev_generation: null,
+      generation_advanced: false,
+      had_error_log: false,
+      error_ui_visible: false,
+      completed_signal: false,
+      has_expected_content: false,
     };
 
     const tracker = {
@@ -191,7 +203,13 @@ export const INSTRUMENT_SCRIPT = `
       mermaidStarted: false,
       tsvRenderedAt: null,
       completeAt: null,
+      hadError: false,
+      errorPhase: null,
     };
+
+    const prevStatus = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
+    const prevGen = prevStatus && typeof prevStatus.generation === 'number' ? prevStatus.generation : 0;
+    result.prev_generation = prevGen;
 
     let tsvDomStart = null;
     let tsvDomEnd = null;
@@ -222,6 +240,24 @@ export const INSTRUMENT_SCRIPT = `
     const callEnd = performance.now();
 
     result.t_js_total_ms = +(callEnd - callStart).toFixed(3);
+
+    // B15: Inspect render status, error UI, and expected fixture DOM OUTSIDE the timed region!
+    const afterStatus = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
+    result.render_status = afterStatus && typeof afterStatus.status === 'string' ? afterStatus.status : null;
+    result.render_generation = afterStatus && typeof afterStatus.generation === 'number' ? afterStatus.generation : null;
+    result.generation_advanced = typeof result.render_generation === 'number' && result.render_generation > prevGen;
+    result.had_error_log = tracker.hadError === true;
+    result.error_ui_visible = Boolean(outputDiv && outputDiv.querySelector('.render-error, .error-message, [data-render-error="true"]'));
+    result.completed_signal = isTsv ? (tracker.tsvRenderedAt !== null) : (tracker.completeAt !== null);
+    if (outputDiv && !result.error_ui_visible) {
+      if (isTsv) {
+        result.has_expected_content = Boolean(outputDiv.querySelector('table'));
+      } else {
+        const hasText = (outputDiv.textContent || '').trim().length > 0;
+        const hasVisual = Boolean(outputDiv.querySelector('svg, img, math, table, pre, code'));
+        result.has_expected_content = outputDiv.innerHTML.trim().length > 0 && (hasText || hasVisual);
+      }
+    }
 
     if (tracker.startAt !== null && tracker.updatingDomAt !== null) {
       result.t_md_render_ms = +Math.max(0, tracker.updatingDomAt - tracker.startAt).toFixed(3);
@@ -256,6 +292,26 @@ export const INSTRUMENT_SCRIPT = `
 `;
 
 export function validatePhaseTimings(result, fixtureName) {
+  // B15: Reject any render that logged ERROR, displayed error UI, failed to reach completed status
+  // on a newly observed generation, or omitted expected fixture content!
+  if (result?.had_error_log === true) {
+    throw new Error(`Render logged ERROR for ${fixtureName}: ${JSON.stringify(result)}`);
+  }
+  if (result?.error_ui_visible === true) {
+    throw new Error(`Render displayed error UI for ${fixtureName}: ${JSON.stringify(result)}`);
+  }
+  if (result?.render_status !== 'completed' || result?.generation_advanced !== true) {
+    throw new Error(
+      `Render did not complete a new generation for ${fixtureName} ` +
+      `(status=${JSON.stringify(result?.render_status)}, gen=${JSON.stringify(result?.render_generation)}, prev=${JSON.stringify(result?.prev_generation)})`
+    );
+  }
+  if (result?.completed_signal !== true) {
+    throw new Error(`Render did not emit completion event for ${fixtureName}: ${JSON.stringify(result)}`);
+  }
+  if (result?.has_expected_content !== true) {
+    throw new Error(`Rendered DOM did not contain expected fixture content for ${fixtureName}: ${JSON.stringify(result)}`);
+  }
   const isFiniteNonNeg = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
   if (!isFiniteNonNeg(result?.t_js_total_ms)) {
     throw new Error(`Missing finite t_js_total_ms for ${fixtureName}: ${JSON.stringify(result)}`);
@@ -272,6 +328,60 @@ export function validatePhaseTimings(result, fixtureName) {
   if (!isFiniteNonNeg(result?.t_mermaid_ms)) {
     throw new Error(`Missing finite t_mermaid_ms for ${fixtureName}: ${JSON.stringify(result)}`);
   }
+}
+
+// B20: Serialize once, write archive exclusively with collision-resistant suffix, and replace
+// `*-latest.json` atomically via same-directory temp file + fsync + rename so prior latest data
+// survives disk exhaustion or interruption!
+export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = {}) {
+  mkdirSync(resultsDir, { recursive: true });
+  const payload = JSON.stringify(report, null, 2);
+  const timestamp = (report?.meta?.timestamp || new Date().toISOString())
+    .slice(0, 19).replace('T', '_').replace(/:/g, '-');
+  const writeExclusive = ioHooks.writeExclusive || ((filePath, text) => {
+    const fd = openSync(filePath, 'wx', 0o644);
+    try {
+      writeSync(fd, text, 0, 'utf8');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  });
+  const writeTempAndRename = ioHooks.writeTempAndRename || ((tmpPath, dstPath, text) => {
+    const fd = openSync(tmpPath, 'wx', 0o644);
+    try {
+      writeSync(fd, text, 0, 'utf8');
+      fsyncSync(fd);
+      closeSync(fd);
+      renameSync(tmpPath, dstPath);
+    } catch (err) {
+      try { closeSync(fd); } catch {}
+      try { unlinkSync(tmpPath); } catch {}
+      throw err;
+    }
+  });
+
+  let outPath = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
+    const candidate = resolve(resultsDir, `${prefix}-${timestamp}-${suffix}.json`);
+    try {
+      writeExclusive(candidate, payload);
+      outPath = candidate;
+      break;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') continue;
+      throw err;
+    }
+  }
+  if (!outPath) {
+    throw new Error(`Failed to allocate unique archive file in ${resultsDir}`);
+  }
+
+  const latestPath = resolve(resultsDir, `${prefix}-latest.json`);
+  const tmpLatest = resolve(resultsDir, `.${prefix}-latest.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+  writeTempAndRename(tmpLatest, latestPath, payload);
+  return { outPath, latestPath };
 }
 
 // ─── Run one fixture on an existing page ─────────────────────────────────────
@@ -462,10 +572,6 @@ async function main() {
     );
   }
 
-  // ── Save results ───────────────────────────────────────────────────────
-  mkdirSync(RESULTS_DIR, { recursive: true });
-
-  const timestamp = new Date().toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '-');
   const report = {
     meta: {
       layer: 'js',
@@ -482,15 +588,11 @@ async function main() {
     results,
   };
 
-  const outPath = resolve(RESULTS_DIR, `js-bench-${timestamp}.json`);
-  writeFileSync(outPath, JSON.stringify(report, null, 2));
-
-  // Also write a "latest" symlink-equivalent (overwrite)
-  writeFileSync(resolve(RESULTS_DIR, 'js-bench-latest.json'), JSON.stringify(report, null, 2));
+  const { outPath, latestPath } = saveBenchmarkReportAtomic(RESULTS_DIR, 'js-bench', report);
 
   console.log(`\n  ✅ Results saved to:`);
   console.log(`     ${outPath}`);
-  console.log(`     ${resolve(RESULTS_DIR, 'js-bench-latest.json')} (latest)`);
+  console.log(`     ${latestPath} (latest)`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

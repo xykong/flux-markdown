@@ -514,9 +514,41 @@ run_bounded_into() {
     ACTIVE_SUPERVISOR_PID=""
     ACTIVE_SUPERVISOR_LSTART=""
     if [ "$rc" -eq 0 ]; then
-        local captured=""
-        captured=$(/bin/cat "$out_file" 2>/dev/null || true)
-        printf -v "$out_var" '%s' "$captured"
+        # B14: Require complete, error-free reading of the regular capture file (never swallowing
+        # missing/unreadable capture files with `|| true`); discard partial bytes and return nonzero
+        # on any read error so callers take their `unavailable` branch instead of emitting zeroes!
+        local captured="" read_rc=0
+        if [ -n "${FLUX_DIAG_TEST_UNLINK_CAPTURE_BEFORE_READ:-}" ] && [ "${FLUX_DIAG_TEST_UNLINK_CAPTURE_BEFORE_READ}" = "1" ]; then
+            rm -f "$out_file" 2>/dev/null || true
+        fi
+        captured=$(/usr/bin/perl -MFcntl=O_RDONLY,O_NOFOLLOW -e '
+            use strict;
+            use warnings;
+            my $p = $ARGV[0];
+            sysopen(my $fh, $p, O_RDONLY | O_NOFOLLOW) or exit 1;
+            my @st = stat($fh) or do { close($fh); exit 1; };
+            if (!(-f $fh)) { close($fh); exit 1; }
+            my $buf = "";
+            while (1) {
+                my $chunk = "";
+                my $n = sysread($fh, $chunk, 65536);
+                if (!defined($n)) {
+                    close($fh);
+                    exit 1;
+                }
+                last if $n == 0;
+                $buf .= $chunk;
+            }
+            close($fh) or exit 1;
+            print $buf;
+            exit 0;
+        ' -- "$out_file" 2>/dev/null) || read_rc=$?
+        if [ "$read_rc" -eq 0 ]; then
+            printf -v "$out_var" '%s' "$captured"
+        else
+            printf -v "$out_var" '%s' ''
+            rc=1
+        fi
     fi
     rm -f "$out_file" "$err_file"
     ACTIVE_TMP_OUT=""

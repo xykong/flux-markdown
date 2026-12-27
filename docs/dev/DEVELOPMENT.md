@@ -13,13 +13,14 @@ See [`AGENTS.md`](../../AGENTS.md) and [`.clinerules`](../../.clinerules) for pr
 
 - macOS with Xcode (Release builds target macOS 11.0 with Xcode 16.4; on newer local Xcodes such as Xcode 27 that drop SDK deployment target 11.0, pass `LOCAL_DEPLOYMENT_TARGET=12.0` / `MACOSX_DEPLOYMENT_TARGET=12.0` temporarily on CLI without changing `project.yml`).
 - `xcodegen` (`brew install xcodegen`)
-- Node.js 20+ and Python 3
+- Node.js `^20.19.0 || >=22.12.0` (Vite 7 engine requirement; CI uses Node.js 24) and Python 3
 
 ## Web Renderer (`web-renderer/`)
 
 The renderer is a strict TypeScript + Vite 7 project (`web-renderer/src/`) compiled into code-split ES modules, CSS, fonts, and WASM assets under `web-renderer/dist/` (served at runtime via `flux-renderer://bundle/index.html`).
 
 ```bash
+node -v                 # Must satisfy ^20.19.0 || >=22.12.0 (CI uses Node 24)
 cd web-renderer
 npm ci                  # Install locked dependencies
 npm run typecheck       # Strict TypeScript check (tsc --noEmit)
@@ -27,11 +28,15 @@ npm test                # Jest unit test suite
 npm run build           # Typecheck + production Vite build -> dist/
 ```
 
-Verify bundle asset closure and real macOS WebKit rendering from the repository root:
+Verify bundle asset closure (non-UI, works without window focus) and real macOS WebKit rendering from the repository root:
 
 ```bash
+# Non-UI asset closure check (safe when interactive focus is unavailable):
 python3 scripts/issue64/asset-closure.py
-FLUX_TEST_WINDOW_POLICY=ci-foreground ./scripts/test-renderer-webkit.sh
+
+# Local WebKit verification (requires interactive focus on a secondary display so it does not
+# interrupt the primary desktop; `ci-foreground` is reserved for CI in `.github/workflows/ci.yml`):
+FLUX_TEST_WINDOW_POLICY=secondary-foreground ./scripts/test-renderer-webkit.sh
 ```
 
 ## Native macOS App & Quick Look Extension

@@ -37,7 +37,7 @@ Measured on Apple Silicon macOS (`arm64`, `RenderBenchmarkTests`, `context: quic
 ### Real WebKit 2 MiB Progressive Load (`benchmark/quicklook-load/compare.py`)
 
 Measured serially in fresh native WebKit processes on a 2 MiB dense Markdown corpus (`14,438` blocks):
-- First DOM paint (`firstDOM`): **124 ms** (`41` blocks committed immediately)
+- First observed DOM insertion (`firstDOM`, `MutationObserver` timestamp; precedes layout/paint and does not measure visible screen presentation): **124 ms** (`41` blocks committed immediately)
 - Full completion (`complete`): **660–665 ms**
 - Max event-loop turn gap (`maxTurnGap`): **112–113 ms**
 

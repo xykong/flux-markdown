@@ -959,6 +959,17 @@ jobs:
                     prevWasOpenParagraph = continuesPara || (!prevWasOpenParagraph && lineOpensParagraph(stripped));
                     i++;
                   }
+                  // B10: Preserve GFM task checkbox state (`- [ ]` vs `- [x]`) during Markdown
+                  // list extraction; exclude unchecked task items from issue-closing detection
+                  // while retaining checked tasks (`- [x] Fixes #3`)!
+                  const uncheckedTaskRe = /^[ \t]{0,3}\[[ \t]\](?:[ \t]+|$)/;
+                  const checkedTaskRe = /^[ \t]{0,3}\[[xX]\](?:[ \t]+|$)/;
+                  if (uncheckedTaskRe.test(itemLines[0] || '')) {
+                    continue;
+                  }
+                  if (checkedTaskRe.test(itemLines[0] || '')) {
+                    itemLines[0] = itemLines[0].replace(checkedTaskRe, '');
+                  }
                   paragraphs.push(...extractProseParagraphs(itemLines));
                   continue;
                 }
@@ -1088,6 +1099,26 @@ jobs:
                   .replace(/[ \t]{2,}/g, ' ');
                 const suffixEnd = tokenizedSuffix.search(/[.;!?]/);
                 const sentenceSuffix = suffixEnd >= 0 ? tokenizedSuffix.slice(0, suffixEnd) : tokenizedSuffix;
+                const sentenceTerminator = suffixEnd >= 0 ? tokenizedSuffix[suffixEnd] : '';
+                // B10: Exclude interrogative sentences (`Does this fix #42?`, `Fixes #42?`) and
+                // clause-local explicitly uncertain/speculative statements (`Could/Might/May this
+                // fix #42`, `not sure whether this fixes #42`, `maybe fixes #42`) while keeping
+                // affirmative clauses elsewhere in the same body labeled!
+                if (sentenceTerminator === '?') {
+                  continue;
+                }
+                const uncertainClausePrefix = (() => {
+                  const stripped = prefix.replace(
+                    /,\s*[^,#.;!?]{1,80}\s*,/g,
+                    m => (/\b(?:but|yet|however|instead|rather)\b/i.test(m) && !/^,\s*(?:however|though)\s*,$/i.test(m) ? m : ' ')
+                  );
+                  const parts = stripped.split(/\b(?:but|however|instead|rather)\b/i);
+                  return parts[parts.length - 1];
+                })();
+                const interrogativeOrUncertainRe = /^\s*(?:do(?:es)?|did|will|would|could|can|should|might|may|is|are|was|were|has|have|had)\s+(?:this(?:\s+(?:pr|pull\s+request|change|patch|commit|fix|update|work))?|it|that|these|they|we)\b|\b(?:might|may|could|maybe|perhaps|possibly|probably|hopefully|potentially|tentatively|unclear\s+(?:if|whether)|unsure\s+(?:if|whether)|not\s+sure\s+(?:if|whether)|wondering\s+(?:if|whether)|check(?:ing)?\s+(?:if|whether)|see(?:ing)?\s+(?:if|whether)|investigat(?:e|ing)\s+(?:if|whether)|question(?:ing)?\s+(?:if|whether)|whether\s+(?:this|it|that))\b/i;
+                if (interrogativeOrUncertainRe.test(uncertainClausePrefix)) {
+                  continue;
+                }
                 // B21-18: Handle affirmative paired additive clauses (`not only fixes #12 but also resolves #13`)
                 // within the same sentence BEFORE applying the generic negation filter!
                 const isPairedAdditive = pairedAdditivePrefixRe.test(prefix) && pairedAdditiveSuffixRe.test(sentenceSuffix);

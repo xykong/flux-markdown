@@ -1,14 +1,18 @@
-.PHONY: all build_renderer generate app test install install-debug dmg release delete-release check_toolchain clean
+.PHONY: all check_node build_renderer generate app test install install-debug dmg release delete-release check_toolchain clean
 
 HOST_ARCH := $(shell uname -m)
 
 all: app
 
+check_node:
+	@node -e 'const [maj,min]=process.versions.node.split(".").map(Number); const ok=(maj===20&&min>=19)||(maj===22&&min>=12)||maj>22; if(!ok){console.error("Error: Node.js "+process.versions.node+" does not satisfy Vite 7 engine requirement (^20.19.0 || >=22.12.0; CI uses Node 24)."); process.exit(1);}'
+
 web-renderer/node_modules/.dependencies-installed: web-renderer/package.json web-renderer/package-lock.json
+	@$(MAKE) check_node
 	cd web-renderer && npm ci --no-audit --no-fund --loglevel=warn
 	touch $@
 
-build_renderer: web-renderer/node_modules/.dependencies-installed
+build_renderer: check_node web-renderer/node_modules/.dependencies-installed
 	cd web-renderer && npm run build
 
 generate: build_renderer

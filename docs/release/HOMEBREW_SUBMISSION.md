@@ -33,11 +33,13 @@
 ./scripts/submit-to-homebrew.sh --check-only
 ```
 
-当版本具备有效 Developer ID 签名与公证且 `--check-only` 通过后，再执行正式提交：
+当版本具备有效 Developer ID 签名与公证且 `--check-only` 通过后，再执行正式提交（默认不会自动勾选个人确认项；仅在提交人实际阅读贡献指南并完成本机安装验证后显式传入对应环境变量）：
 
 ```bash
-./scripts/submit-to-homebrew.sh
+HOMEBREW_GUIDELINES_READ=1 HOMEBREW_INSTALL_VERIFIED=1 ./scripts/submit-to-homebrew.sh
 ```
+
+未设置 `HOMEBREW_GUIDELINES_READ=1` 时，PR 模板中的 `I have read the contribution guidelines` 复选框会保持未勾选状态；未设置 `HOMEBREW_INSTALL_VERIFIED=1` 时，`Verified install works cleanly on macOS` 同样保持未勾选状态。
 
 脚本自动完成：预检（style + 签名/公证）→ Fork → clone → sync upstream → 新分支 → 复制 cask → 最终 style 检查 → 提交 → 创建 PR。
 
