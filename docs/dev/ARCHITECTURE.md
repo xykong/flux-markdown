@@ -52,7 +52,7 @@ graph TD
 
 1. **Custom Scheme Asset Isolation**:
    - Bundled renderer HTML/JS/CSS/WASM/fonts are served via `RendererBundleSchemeHandler` (`flux-renderer://bundle/index.html`) with strict path containment.
-   - Local document images are served via `LocalSchemeHandler` (`local-md://`) using an explicit per-document allowlist (`MarkdownImageDataCollector.referencedLocalImageURLs`), rejecting symlinks and enforcing byte budgets (`64 MiB` total / `10 MiB` per file).
+   - Local document images are served via `LocalSchemeHandler` (`local-md://`) using an explicit per-document allowlist (`MarkdownImageDataCollector.referencedLocalImageURLs`), rejecting symlinks and enforcing separate byte budgets: **Quick Look** (`32` images, `8 MiB` per file, `8 MiB` total) and **Host App** (`256` images, `32 MiB` per file, `256 MiB` total; inline SVG capped at `8 MiB` raw / `16 MiB` IPC).
    - Non-link main-frame navigations are restricted via `WebRendererHost.allowsNonLinkNavigation` to `flux-renderer://` and `about:blank`.
 
 2. **Code-Split Lazy Web Renderer (`web-renderer/`)**:
@@ -65,7 +65,7 @@ graph TD
    - `Sources/Shared/WebRendererHost.swift` centralizes `WKProcessPool` sharing, script message handler registration/teardown (`appMessageHandlers` / `quickLookMessageHandlers`), rendering preference serialization, `.mmd` wrapping, appearance resolution, and navigation policy across Host App, Quick Look Extension, and CLI PDF Exporter.
 
 4. **Bounded I/O, Incremental Follow, and Atomic Private Writes**:
-   - `BoundedFileReader` and `PreviewFileReader` cap reads (`32 MiB` app / `2 MiB` Quick Look Markdown / `512 KiB` Quick Look TSV) and support `O(delta)` incremental tail checkpointing (`TailScanCheckpoint`) during Quick Look Follow Changes polling.
+   - `BoundedFileReader` and `PreviewFileReader` cap retained reads (`32 MiB` Host App / `2 MiB` (`2,097,152` bytes) Quick Look Markdown / `500 KiB` (`512,000` bytes) Quick Look TSV, each plus 1 probe byte for truncation detection) and support `O(delta)` incremental tail checkpointing (`TailScanCheckpoint`) during Quick Look Follow Changes polling.
    - `SharedPreferenceStore` uses nanosecond `stat()` fingerprinting (`dev`, `ino`, `size`, `mtime`, `ctime`) instead of unconditional plist reparsing.
    - `PrivateFileWriter.writeAtomic` writes telemetry, diagnostics, incident history, and attachment jobs atomically with `O_NOFOLLOW` and `0o600` permissions inside `0o700` directories.
 
@@ -76,4 +76,4 @@ graph TD
 ## 4. Build & Distribution
 
 - **Xcode Project**: Generated ephemerally from `project.yml` via `xcodegen` (`make generate`). Never edit or commit `FluxMarkdown.xcodeproj`.
-- **Distribution Tracks**: Signed/notarized DMG + Sparkle (`appcast.xml`, retaining the latest 15 releases), Homebrew tap cask (`xykong/tap/flux-markdown`), official Homebrew cask draft, and Sparkle-free MacPorts source tarballs (`.gitattributes` excludes research/debug/media/CI assets from `git archive`).
+- **Distribution Tracks**: Ad-hoc signed DMG + Sparkle (`appcast.xml`, retaining the latest 15 releases; see the version-specific release record such as [`docs/release/RELEASE_1.66.973.md`](../release/RELEASE_1.66.973.md) for current signing and notarization evidence), Homebrew tap cask (`xykong/tap/flux-markdown`), official Homebrew cask draft, and Sparkle-free MacPorts source tarballs (`.gitattributes` excludes research/debug/media/CI assets from `git archive`).

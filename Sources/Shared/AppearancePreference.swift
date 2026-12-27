@@ -476,6 +476,10 @@ public class AppearancePreference: ObservableObject {
         }
     }
 
+    internal func recordSyncFailureForTesting() {
+        recordSyncOutcome(false)
+    }
+
     private func recordSyncOutcome(_ saved: Bool) {
         guard reportSaveFailures else { return }
         let update = { [weak self] in
@@ -483,10 +487,13 @@ public class AppearancePreference: ObservableObject {
             if saved {
                 self.lastSaveFailureIncident = nil
             } else if self.lastSaveFailureIncident == nil {
+                // QS-08: Capture failure from cached in-memory preferences so a stalled/unreadable
+                // preferences directory never blocks the main thread on synchronous disk reads.
                 self.lastSaveFailureIncident = ErrorFeedback.capture(
                     .relaunch,
                     reason: .operationFailed,
-                    stage: "preference-save"
+                    stage: "preference-save",
+                    useCachedPreferences: true
                 )
             }
         }

@@ -286,27 +286,40 @@ final class ReadingJourneyBridge {
         let key = canonicalPath ?? ReadingJourneyStore.path(url)
         restore(webView, canonicalPath: key, store: store)
     }
-    static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true) {
+    static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true) {
         guard RendererBridgePolicy.accepts(message) else { return }
-        handleBody(message.body, webView: message.webView, url: url, canonicalPath: canonicalPath, generation: generation, allowNavigation: allowNavigation, allowSave: allowSave)
+        handleBody(message.body, webView: message.webView, url: url, canonicalPath: canonicalPath, generation: generation, allowNavigation: allowNavigation, allowSave: allowSave, allowSynchronousPathResolution: allowSynchronousPathResolution)
     }
 
-    static func handleBody(_ rawBody:Any,webView:WKWebView?,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true) {
-        guard let url else { return }
-        let expectedDocID = canonicalPath.map { ReadingJourneyStore.documentID(canonicalPath: $0) } ?? ReadingJourneyStore.documentID(url)
-        guard let body=rawBody as? [String:Any],body["generation"] as? String==generation,
-              body["documentId"] as? String==expectedDocID,
-              Set(body.keys).isSubset(of:["action","generation","documentId","state","before","after","direction"]),
-              let action=body["action"] as? String else{return}
+    static func handleBody(_ rawBody:Any,webView:WKWebView?,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true) {
+        // QS-06: Validate message shape and `generation` BEFORE computing expected document ID so
+        // stale callbacks from a previous document never trigger synchronous symlink resolution for
+        // the next file on the main thread; when `allowSynchronousPathResolution` is false (Quick Look),
+        // drop messages while the cached canonical path is not yet ready.
+        guard let url,
+              let body = rawBody as? [String: Any],
+              body["generation"] as? String == generation,
+              Set(body.keys).isSubset(of: ["action", "generation", "documentId", "state", "before", "after", "direction"]),
+              let action = body["action"] as? String else { return }
+        let resolvedCanonical: String
+        if let canonicalPath {
+            resolvedCanonical = canonicalPath
+        } else if allowSynchronousPathResolution {
+            resolvedCanonical = ReadingJourneyStore.path(url)
+        } else {
+            return
+        }
+        let expectedDocID = ReadingJourneyStore.documentID(canonicalPath: resolvedCanonical)
+        guard body["documentId"] as? String == expectedDocID else { return }
         let store=ReadingJourneyStore.shared
         switch action {
         case "save":
             if allowSave, let state=body["state"].flatMap(ReadingSnapshot.init(body:)){
-                store.save(state,for:url,canonicalPath:canonicalPath)
+                store.save(state,for:url,canonicalPath:resolvedCanonical)
                 (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom), fromUserInteraction: true)
             }
-        case "jump":if allowNavigation,let before=body["before"].flatMap(ReadingSnapshot.init(body:)),let after=body["after"].flatMap(ReadingSnapshot.init(body:)){store.jump(in:url,from:before,to:after,canonicalPath:canonicalPath)}
-        case "navigate":if allowNavigation,let direction=body["direction"] as? Int,[-1,1].contains(direction),let state=body["state"].flatMap(ReadingSnapshot.init(body:)){store.navigate(direction,from:url,state:state,canonicalPath:canonicalPath)}
+        case "jump":if allowNavigation,let before=body["before"].flatMap(ReadingSnapshot.init(body:)),let after=body["after"].flatMap(ReadingSnapshot.init(body:)){store.jump(in:url,from:before,to:after,canonicalPath:resolvedCanonical)}
+        case "navigate":if allowNavigation,let direction=body["direction"] as? Int,[-1,1].contains(direction),let state=body["state"].flatMap(ReadingSnapshot.init(body:)){store.navigate(direction,from:url,state:state,canonicalPath:resolvedCanonical)}
         case "availability":break
         default:return
         }

@@ -672,7 +672,14 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     var effectiveUploadState: UploadState {
         if uploadState == .revoked { return .revoked }
         if uncertainDeletionRequestedAt != nil { return .uncertain }
-        if let uploadState { return uploadState }
+        if let uploadState {
+            // QS-03: Never treat a receipt-less `.uploaded` record as confirmed; fall back to
+            // `.uncertain` so Delete can reconcile by key and enter the pending-deletion window.
+            if uploadState == .uploaded && receipt == nil {
+                return .uncertain
+            }
+            return uploadState
+        }
         return receipt != nil ? .uploaded : .uncertain
     }
     /// User-facing upload state: treats persisted `.uploading` jobs with no live upload task
@@ -1223,6 +1230,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 }
             }
             guard try mutate(&current) else { return current }
+            // QS-03: Require a receipt whenever persisting a confirmed `.uploaded` state.
+            if current.uploadState == .uploaded && current.receipt == nil {
+                throw FeedbackAttachmentError.invalid
+            }
             current.revision = try current.checkedNextRevision()
             try current.validateMetadata()
             // Double-check folder still exists (never recreate a deleted folder).
@@ -2468,7 +2479,9 @@ actor FeedbackAttachmentCoordinator {
                 guard didMarkRevoked,
                       let markedRevoked,
                       markedRevoked.effectiveUploadState == .revoked else {
-                    guard let live = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident) else {
+                    // QS-09: Use throwing metadata read so transient local I/O errors are never
+                    // mistaken for confirmed absence; accept absence only on an explicit nil read.
+                    guard let live = try FeedbackAttachmentJob.loadMetadataIfPresent(incident) else {
                         advanceRevocationGeneration(for: incident)
                         ErrorFeedback.invalidateAttachmentReceipt(for: incident, deletedKey: key)
                         return .serverRevoked
@@ -2480,12 +2493,15 @@ actor FeedbackAttachmentCoordinator {
                     }
                     continue
                 }
-                guard try FeedbackAttachmentJob.removeRevokedFolderIfMatching(
-                          incident: incident,
-                          expectedKey: key,
-                          expectedRevision: markedRevoked.effectiveRevision
-                      ) || (try? FeedbackAttachmentJob.loadMetadataIfPresent(incident)) == nil else {
-                    continue
+                let removedRevoked = try FeedbackAttachmentJob.removeRevokedFolderIfMatching(
+                    incident: incident,
+                    expectedKey: key,
+                    expectedRevision: markedRevoked.effectiveRevision
+                )
+                if !removedRevoked {
+                    if try FeedbackAttachmentJob.loadMetadataIfPresent(incident) != nil {
+                        continue
+                    }
                 }
                 advanceRevocationGeneration(for: incident)
                 ErrorFeedback.invalidateAttachmentReceipt(for: incident, deletedKey: key)
@@ -2550,12 +2566,17 @@ actor FeedbackAttachmentCoordinator {
             guard let retired, retired.effectiveUploadState == .revoked else {
                 continue
             }
-            guard try FeedbackAttachmentJob.removeRevokedFolderIfMatching(
+            let removedAbsent = try FeedbackAttachmentJob.removeRevokedFolderIfMatching(
                 incident: incident,
                 expectedKey: key,
                 expectedRevision: retired.effectiveRevision
-            ) || (try? FeedbackAttachmentJob.loadMetadataIfPresent(incident)) == nil else {
-                continue
+            )
+            if !removedAbsent {
+                // QS-09: Distinguish transient local read failure from genuine absence before
+                // claiming the local draft was discarded.
+                if try FeedbackAttachmentJob.loadMetadataIfPresent(incident) != nil {
+                    continue
+                }
             }
             advanceRevocationGeneration(for: incident)
             ErrorFeedback.invalidateAttachmentReceipt(for: incident, deletedKey: key)

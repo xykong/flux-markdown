@@ -53,7 +53,9 @@ final class IncidentFeedbackControls: NSStackView {
     }
 
     internal func applyReviewedNotesForTesting(_ value: String) {
-        draft.restoreNotes(value)
+        if value != draft.notes {
+            draft.restoreNotes(value)
+        }
         ErrorFeedback.rememberEditedDraft(draft)
     }
 
@@ -72,9 +74,12 @@ final class IncidentFeedbackControls: NSStackView {
         scroll.widthAnchor.constraint(equalToConstant: 520).isActive = true; scroll.heightAnchor.constraint(equalToConstant: 300).isActive = true
         notesScroll.widthAnchor.constraint(equalToConstant: 520).isActive = true; notesScroll.heightAnchor.constraint(equalToConstant: 80).isActive = true
         alert.accessoryView = stack; alert.addButton(withTitle: ErrorFeedback.text("Done")); alert.runModal()
-        // QS-09: Record reviewed notes via `restoreNotes` so explicitly leaving or clearing the
-        // field stays empty instead of re-injecting default fields on Report This Problem.
-        draft.restoreNotes(notes.string)
+        // QS-09 & QS-02: Record edited or cleared notes via `restoreNotes` so intentionally
+        // leaving the field empty stays empty, while unchanged default summary notes retain their
+        // auto-generated marker so toggling diagnostics afterward updates App version cleanly.
+        if notes.string != draft.notes {
+            draft.restoreNotes(notes.string)
+        }
         // Persist edited notes in ErrorFeedback's draft cache so closing the outer alert or choosing
         // a recovery action never discards notes entered in Review Feedback (H7-17).
         ErrorFeedback.rememberEditedDraft(draft)

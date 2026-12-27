@@ -222,23 +222,30 @@ public class SharedPreferenceStore {
         return body()
     }
 
-    private func ensureWritableLocked() -> Bool {
+    /// Test seam intercepting directory writability checks off the cache queue (QS-08).
+    var directoryWritabilityProbeForTesting: ((URL) -> Bool)?
+
+    private func ensureWritableOnIOQueue(previouslyKnownWritable: Bool) -> Bool {
         let dir = fileURL.deletingLastPathComponent()
-        if canWrite {
+        if let probe = directoryWritabilityProbeForTesting {
+            return probe(dir)
+        }
+        if previouslyKnownWritable {
             var st = stat()
             let dirPresent = dir.withUnsafeFileSystemRepresentation { p -> Bool in
                 guard let p else { return false }
                 return stat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
             }
             if dirPresent { return true }
-            canWrite = false
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if FileManager.default.isWritableFile(atPath: dir.path) {
-            canWrite = true
-            return true
-        }
-        return false
+        return FileManager.default.isWritableFile(atPath: dir.path)
+    }
+
+    private func ensureWritableLocked() -> Bool {
+        let writable = ensureWritableOnIOQueue(previouslyKnownWritable: canWrite)
+        canWrite = writable
+        return writable
     }
 
     private static func isNoSuchFileError(_ error: Error) -> Bool {
@@ -492,11 +499,13 @@ public class SharedPreferenceStore {
         candidateLegacyValues: [(String, Any)],
         lockTimeout: TimeInterval?
     ) -> (committed: [(String, Any)], deferred: Bool) {
-        let canProceed: Bool = queue.sync {
-            guard ensureWritableLocked() else { return false }
-            return cache[Self.migrationDoneKey] == nil
+        let initialState: (canProceed: Bool, knownWritable: Bool) = queue.sync {
+            (cache[Self.migrationDoneKey] == nil, canWrite)
         }
-        guard canProceed else { return ([], false) }
+        guard initialState.canProceed else { return ([], false) }
+        let writable = ensureWritableOnIOQueue(previouslyKnownWritable: initialState.knownWritable)
+        queue.sync { canWrite = writable }
+        guard writable else { return ([], false) }
 
         guard let result: [(String, Any)] = withFileWriteLock(timeout: lockTimeout, {
             let outcome: DiskReadOutcome
@@ -1136,15 +1145,19 @@ public class SharedPreferenceStore {
         return realHomeDirectory().appendingPathComponent(relativePath)
     }
 
-    /// Runs strictly on `ioQueue` (never holding `queue` across `flock` or disk I/O) so main-thread
-    /// reads and edits stay responsive even when another process holds the advisory lock (H7-12).
+    /// Runs strictly on `ioQueue` (never holding `queue` across directory probes, `flock`, or disk I/O)
+    /// so main-thread cached reads, edits, and refresh timeouts stay responsive even when the
+    /// preferences directory stalls (H7-12, QS-08).
     @discardableResult
     private func _synchronizeOnIOQueue() -> Bool {
-        let snapshot: (values: [String: Any], removals: Set<String>, revisions: [String: UInt64], cacheFallback: [String: Any], writable: Bool) = queue.sync {
-            let writable = ensureWritableLocked()
-            return (dirtyValues, dirtyRemovals, dirtyKeyRevisions, cache, writable)
+        let snapshot: (values: [String: Any], removals: Set<String>, revisions: [String: UInt64], cacheFallback: [String: Any], knownWritable: Bool) = queue.sync {
+            return (dirtyValues, dirtyRemovals, dirtyKeyRevisions, cache, canWrite)
         }
-        guard snapshot.writable else { return false }
+        let writable = ensureWritableOnIOQueue(previouslyKnownWritable: snapshot.knownWritable)
+        if writable != snapshot.knownWritable {
+            queue.sync { canWrite = writable }
+        }
+        guard writable else { return false }
         if snapshot.values.isEmpty && snapshot.removals.isEmpty {
             return true
         }

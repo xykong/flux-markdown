@@ -81,9 +81,9 @@ Example entitlement:
 
 Release builds use a portable user-home read-only exception for relative local images. It does not grant filesystem-root access or bypass macOS privacy protections. External volumes and locations outside the home directory still depend on the host's access grant; open in the main application when the host cannot supply access.
 
-The loader only serves supported image references extracted from the current document, rejects symlinked references, and enforces 32 images, 2 MiB per image and 8 MiB combined. Debug acceptance must be repeated with Release entitlements. A false security-scope activation return is not a substitute for checking the actual read result.
+The Quick Look loader only serves supported image references extracted from the current document, rejects symlinked references, and enforces `32` images, `8 MiB` per image, and `8 MiB` combined (distinct from the Host App's `256` images, `32 MiB` per file, and `256 MiB` combined streaming limits, with inline SVG capped at `8 MiB` raw / `16 MiB` IPC). Debug acceptance must be repeated with Release entitlements. A false security-scope activation return is not a substitute for checking the actual read result.
 
-Failures are logged by LocalResources with operation, reason, error domain and code, without document paths. QuickLook reads only the first 500 KiB; a native notice explains truncation even if the Markdown ends inside a fenced block or data URI.
+Failures are logged by LocalResources with operation, reason, error domain and code, without document paths. Quick Look retains up to `2 MiB` (`2,097,152` bytes) for Markdown and `500 KiB` (`512,000` bytes) for TSV (each plus 1 probe byte for truncation detection); a native notice explains truncation even if the Markdown ends inside a fenced block or data URI.
 
 ---
 

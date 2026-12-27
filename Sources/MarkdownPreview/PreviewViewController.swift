@@ -2219,7 +2219,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let activeSize = hasCommittedUsableRenderForCurrentDocument ? displayedPreviewFileSize : previewFileSize
         let expectedKind = PreviewLimitNotice.failureKind(fileSize: activeSize)
         let existingLimitNotice = view.subviews.compactMap { $0 as? IncidentNotice }
-            .first { !$0.isFallbackOverlay && [.previewLimit, .previewLimitBeyondApp].contains($0.failureKind) }
+            .first {
+                !$0.isFallbackOverlay
+                    && $0.noticeGroupKey != "diagram-export"
+                    && $0.incidentForTesting.stage != "export-diagram"
+                    && [.previewLimit, .previewLimitBeyondApp].contains($0.failureKind)
+            }
         let expectedTitle: String
         let expectedGuidanceKey: String?
         switch PreviewLimitNotice.recovery(for: expectedKind, followAvailable: followEligible, isBeyondAppLimit: isObservedBeyondAppLimit) {
@@ -3773,7 +3778,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         )
                     } else if self.fontSizeFallbackRetriedRevision != refreshedRev {
                         self.fontSizeFallbackRetriedRevision = refreshedRev
-                        if self.isRenderBusy {
+                        let isPausedOrWaitingFollow = self.followState.enabled && (self.followState.paused || self.followState.linesWaiting)
+                        if self.isRenderBusy || isPausedOrWaitingFollow {
                             self.pendingPreferenceReRenderNeeded = true
                         } else {
                             self.pendingPreferenceReRenderNeeded = false
@@ -3790,7 +3796,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
 
-        if self.isRenderBusy {
+        let isPausedOrWaitingFollow = self.followState.enabled && (self.followState.paused || self.followState.linesWaiting)
+        if self.isRenderBusy || isPausedOrWaitingFollow {
             self.pendingPreferenceReRenderNeeded = true
         } else {
             self.pendingPreferenceReRenderNeeded = false
@@ -3823,6 +3830,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
               self.isWebViewLoaded,
               self.pendingMarkdown != nil,
               !self.isRenderBusy else {
+            return
+        }
+        // QS-05: Never flush a preference-driven content re-render while Follow is paused or
+        // still has waiting lines — doing so would re-render the old baseline with non-Follow
+        // defaults and clear `linesWaiting` prematurely. Keep the flag pending and apply native
+        // labels/theme only until Follow resumes or stops.
+        if self.followState.enabled && (self.followState.paused || self.followState.linesWaiting) {
+            if let latest = self.latestRefreshedPreferencesForDoc, latest.docGen == capturedDocGen {
+                self.reconcileNativePreferenceLabelsIfNeeded(from: latest.prefs, revision: latest.revision)
+            }
             return
         }
         self.pendingPreferenceReRenderNeeded = false
@@ -4428,6 +4445,25 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.activeSearchRequestDeadlineUptime = nil
             self.activeSearchSizeRecheckAttempts = 0
         }
+        let settleSupersededSearchAfterBudgetExhausted: () -> Void = {
+            // QS-04: Never fall through to a superseded size result when an epoch mismatch exhausts
+            // the retry cap or deadline; preserve the newer size observation and show oversized or
+            // retryable size-check guidance instead of launching host Search on stale bytes.
+            self.activeSearchLaunchKey = nil
+            clearSearchRequestBudget()
+            if self.isObservedBeyondAppLimit {
+                self.showFailure(.search)
+                self.showToast(
+                    message: NSLocalizedString("Search in FluxMarkdown", comment: "Search guidance title"),
+                    hint: ErrorFeedback.text(PreviewLimitNotice.revealGuidance),
+                    iconName: "info.circle.fill",
+                    duration: 6,
+                    isSearchToast: true
+                )
+            } else {
+                self.showSearchSizeCheckFailure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+            }
+        }
 
         // When Follow is paused (or waiting lines arrived while paused), ALWAYS run a bounded
         // metadata-only size recheck before launching or rejecting Search — even if `previewFileSizeState`
@@ -4475,8 +4511,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.pendingSearchRequest = true
                         self.pendingSearchRequestBoundToDocument = true
                         self.completePendingSearchRequest()
-                        return
+                    } else {
+                        settleSupersededSearchAfterBudgetExhausted()
                     }
+                    return
                 }
                 clearSearchRequestBudget()
                 switch res {
@@ -4574,8 +4612,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             self.pendingSearchRequest = true
                             self.pendingSearchRequestBoundToDocument = true
                             self.completePendingSearchRequest()
-                            return
+                        } else {
+                            settleSupersededSearchAfterBudgetExhausted()
                         }
+                        return
                     }
                     clearSearchRequestBudget()
                     switch res {
@@ -4707,8 +4747,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.pendingSearchRequest = true
                         self.pendingSearchRequestBoundToDocument = true
                         self.completePendingSearchRequest()
-                        return
+                    } else {
+                        settleSupersededSearchAfterBudgetExhausted()
                     }
+                    return
                 }
                 clearSearchRequestBudget()
                 switch res {
@@ -6809,7 +6851,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 canonicalPath: currentDocumentCanonicalPath,
                 generation: errorRegistry.scope.uuidString,
                 allowNavigation: false,
-                allowSave: !committedShowsTailWindow && !showsTailWindow && !followState.enabled
+                allowSave: !committedShowsTailWindow && !showsTailWindow && !followState.enabled,
+                allowSynchronousPathResolution: false
             )
             return
         }
@@ -8751,6 +8794,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             generation: errorRegistry.scope.uuidString,
             completion: completion
         )
+    }
+    internal var isSearchSizeRecheckInFlightForTesting: Bool {
+        activeSearchSizeRecheckToken != nil
+    }
+    internal func triggerCompactModeLimitRefreshForTesting() {
+        currentPreviewMode = .compact
+        refreshLimitRecovery()
     }
     internal func attachOpenNoticeForTesting() {
         let incident = errorRegistry.nativeFailure(.link)

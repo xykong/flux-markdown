@@ -59,6 +59,10 @@ enum PrivateFileWriter {
     static var afterPublishBeforeRevisionVerifyHookForTesting: ((URL) -> Void)?
     /// Optional test seam simulating filesystems without `RENAME_SWAP` support (`ENOTSUP`) (QS-01).
     static var forceAtomicExchangeUnsupportedForTesting = false
+    /// Optional test seam injecting rollback swap-back failures during conflict recovery (QS-01).
+    static var rollbackSwapHookForTesting: ((URL, URL) -> Int32?)?
+    /// Optional test seam injecting conflict-preservation move failures (QS-01).
+    static var preserveDisplacedHookForTesting: ((URL, URL) -> Bool?)?
     /// Records the last conflict-preserved sibling URL moved out of staging when swap-back could not
     /// restore the displaced independent save directly to `destinationURL` (QS-01).
     static var lastPreservedConflictURLForTesting: URL?
@@ -248,6 +252,13 @@ enum PrivateFileWriter {
         let suffix = " (preserved-\(UUID().uuidString.prefix(8)))"
         let candidateName = ext.isEmpty ? "\(safeStem)\(suffix)" : "\(safeStem)\(suffix).\(ext)"
         let preservedURL = dir.appendingPathComponent(candidateName)
+        if let hook = preserveDisplacedHookForTesting, let overrideOK = hook(displacedURL, preservedURL) {
+            if overrideOK {
+                lastPreservedConflictURLForTesting = preservedURL
+                return preservedURL
+            }
+            return nil
+        }
         do {
             try publishExclusiveMove(from: displacedURL, to: preservedURL)
             lastPreservedConflictURLForTesting = preservedURL
@@ -311,11 +322,16 @@ enum PrivateFileWriter {
         var restoredBackToDestination = false
         if let stagingIdentity,
            lstatRevision(at: destinationURL)?.identity == stagingIdentity {
-            let rollbackRC: Int32 = stagingURL.withUnsafeFileSystemRepresentation { src in
-                guard let src else { errno = EINVAL; return -1 }
-                return destinationURL.withUnsafeFileSystemRepresentation { dst in
-                    guard let dst else { errno = EINVAL; return -1 }
-                    return Darwin.renamex_np(src, dst, UInt32(RENAME_SWAP))
+            let rollbackRC: Int32
+            if let hook = rollbackSwapHookForTesting, let injectedRC = hook(stagingURL, destinationURL) {
+                rollbackRC = injectedRC
+            } else {
+                rollbackRC = stagingURL.withUnsafeFileSystemRepresentation { src in
+                    guard let src else { errno = EINVAL; return -1 }
+                    return destinationURL.withUnsafeFileSystemRepresentation { dst in
+                        guard let dst else { errno = EINVAL; return -1 }
+                        return Darwin.renamex_np(src, dst, UInt32(RENAME_SWAP))
+                    }
                 }
             }
             if rollbackRC == 0,
@@ -424,6 +440,34 @@ enum PrivateFileWriter {
         expectedSHA256: Data? = nil
     ) throws -> BoundedFileReader.FileRevisionSnapshot? {
         var preserveStagingOnError = false
+        return try publishStagingFile(
+            at: stagingURL,
+            to: destinationURL,
+            expectation: expectation,
+            selfPublishedRevision: selfPublishedRevision,
+            useReplaceItemAtForExisting: useReplaceItemAtForExisting,
+            stagingFD: stagingFD,
+            expectedSize: expectedSize,
+            expectedSHA256: expectedSHA256,
+            preserveStagingOnError: &preserveStagingOnError
+        )
+    }
+
+    /// QS-01: Overload exposing `preserveStagingOnError` so callers (such as PDF export) MUST
+    /// skip deleting `stagingURL` whenever a displaced concurrent save remains there after both
+    /// rollback swap-back and recovery move failed.
+    @discardableResult
+    static func publishStagingFile(
+        at stagingURL: URL,
+        to destinationURL: URL,
+        expectation: DestinationExpectation,
+        selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil,
+        useReplaceItemAtForExisting: Bool = false,
+        stagingFD: Int32 = -1,
+        expectedSize: UInt64? = nil,
+        expectedSHA256: Data? = nil,
+        preserveStagingOnError: inout Bool
+    ) throws -> BoundedFileReader.FileRevisionSnapshot? {
         return try publishStagingFileInternal(
             at: stagingURL,
             to: destinationURL,

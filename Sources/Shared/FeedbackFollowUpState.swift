@@ -396,14 +396,40 @@ struct FeedbackFollowUpState: Codable {
                         merged.reports[existingIdx].discoveryProgress = nil
                         if let sc = sessionReport.commentCursor {
                             if let dc = merged.reports[existingIdx].commentCursor {
-                                if sc.effectiveScanGeneration > dc.effectiveScanGeneration
-                                    || (clearedCommentCursors[sessionReport.incident]?.matches(sinceISO: dc.sinceISO, scanGeneration: dc.effectiveScanGeneration) == true) {
+                                let sessionCursorUnchanged = (loadedCommentCursorsFromDisk[sessionReport.incident] == sc)
+                                if clearedCommentCursors[sessionReport.incident]?.matches(sinceISO: dc.sinceISO, scanGeneration: dc.effectiveScanGeneration) == true {
+                                    merged.reports[existingIdx].commentCursor = sc
+                                } else if sessionCursorUnchanged {
+                                    // QS-10: Never let an untouched baseline cursor roll back newer
+                                    // same-page disk progress (such as `overLimit` or pending boundary check).
+                                } else if sc.effectiveScanGeneration > dc.effectiveScanGeneration {
                                     merged.reports[existingIdx].commentCursor = sc
                                 } else if sc.effectiveScanGeneration == dc.effectiveScanGeneration, dc.sinceISO == sc.sinceISO {
-                                    if sc.isOverLimit && !dc.isOverLimit {
+                                    if sc.nextPage > dc.nextPage {
                                         merged.reports[existingIdx].commentCursor = sc
-                                    } else if sc.nextPage >= dc.nextPage {
-                                        merged.reports[existingIdx].commentCursor = sc
+                                    } else if sc.nextPage == dc.nextPage {
+                                        var resolved = dc
+                                        if sc.isOverLimit && !dc.isOverLimit {
+                                            resolved.overLimit = true
+                                        }
+                                        if resolved.pendingBoundaryCheckPage == nil, let spPage = sc.pendingBoundaryCheckPage {
+                                            resolved.pendingBoundaryCheckPage = spPage
+                                            resolved.pendingBoundaryCheckExpectedID = sc.pendingBoundaryCheckExpectedID
+                                        }
+                                        if let sDate = sc.maxScannedDate {
+                                            if let dDate = resolved.maxScannedDate {
+                                                if sDate > dDate {
+                                                    resolved.maxScannedDate = sDate
+                                                    resolved.maxScannedID = sc.maxScannedID
+                                                } else if sDate == dDate, let sID = sc.maxScannedID {
+                                                    resolved.maxScannedID = max(resolved.maxScannedID ?? sID, sID)
+                                                }
+                                            } else {
+                                                resolved.maxScannedDate = sDate
+                                                resolved.maxScannedID = sc.maxScannedID
+                                            }
+                                        }
+                                        merged.reports[existingIdx].commentCursor = resolved
                                     }
                                 }
                             } else if loadedCommentCursorsFromDisk[sessionReport.incident] != sc {
@@ -466,15 +492,36 @@ struct FeedbackFollowUpState: Codable {
                     }
                     if let sp = sessionReport.discoveryProgress {
                         if let dp = merged.reports[existingIdx].discoveryProgress {
-                            if sp.effectiveScanGeneration > dp.effectiveScanGeneration
-                                || (clearedDiscoveryProgress[sessionReport.incident]?.matches(sinceISO: dp.sinceISO, scanGeneration: dp.effectiveScanGeneration) == true) {
+                            let sessionProgressUnchanged = (loadedDiscoveryProgressFromDisk[sessionReport.incident] == sp)
+                            if clearedDiscoveryProgress[sessionReport.incident]?.matches(sinceISO: dp.sinceISO, scanGeneration: dp.effectiveScanGeneration) == true {
+                                merged.reports[existingIdx].discoveryProgress = sp
+                            } else if sessionProgressUnchanged {
+                                // QS-10: Preserve newer same-page disk progress when this session
+                                // never modified its discovery cursor.
+                            } else if sp.effectiveScanGeneration > dp.effectiveScanGeneration {
                                 // Restarted scan with a newer generation replaces obsolete disk page/boundary (H11-22).
                                 merged.reports[existingIdx].discoveryProgress = sp
                             } else if sp.effectiveScanGeneration == dp.effectiveScanGeneration,
                                       dp.sinceISO == sp.sinceISO,
                                       dp.firstIssueNumber == sp.firstIssueNumber,
                                       dp.firstIssueUpdatedAt == sp.firstIssueUpdatedAt {
-                                merged.reports[existingIdx].discoveryProgress = sp.nextPage >= dp.nextPage ? sp : dp
+                                if sp.nextPage > dp.nextPage {
+                                    merged.reports[existingIdx].discoveryProgress = sp
+                                } else if sp.nextPage == dp.nextPage {
+                                    var resolved = dp
+                                    if sp.overLimit && !dp.overLimit {
+                                        resolved.overLimit = true
+                                    }
+                                    if sp.ambiguous && !dp.ambiguous {
+                                        resolved.ambiguous = true
+                                    }
+                                    if resolved.pendingBoundaryPage == nil, let spPage = sp.pendingBoundaryPage {
+                                        resolved.pendingBoundaryPage = spPage
+                                        resolved.pendingBoundaryLastIssueNumber = sp.pendingBoundaryLastIssueNumber
+                                        resolved.pendingBoundaryLastIssueUpdatedAt = sp.pendingBoundaryLastIssueUpdatedAt
+                                    }
+                                    merged.reports[existingIdx].discoveryProgress = resolved
+                                }
                             }
                         } else if loadedDiscoveryProgressFromDisk[sessionReport.incident] != sp {
                             // Never resurrect an untouched loaded discovery cursor already cleared on disk (Q26-18).

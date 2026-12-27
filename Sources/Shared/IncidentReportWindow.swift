@@ -1980,7 +1980,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         reviewedPackage = nil
         cancelActivePrepare()
         cancelActiveVerify()
+        let notesBeforeToggle = draft.notes
         draft.includeDiagnostics = sender.state == .on
+        // QS-02: If toggling diagnostics regenerated untouched auto-generated summary notes
+        // (adding/removing App version), immediately reflect the regenerated text in the editor so
+        // Copy Report and Continue never overwrite the regenerated draft with stale editor text!
+        if draft.notes != notesBeforeToggle {
+            notes.string = draft.notes
+            displayedTextEditRevision = draft.textEditRevision
+        }
         draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         displayedDiagnosticsEditRevision = draft.diagnosticsEditRevision
         displayedIncludeDiagnostics = draft.includeDiagnostics

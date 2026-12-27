@@ -922,6 +922,7 @@ final class PDFPrintOperationRunner: NSObject {
 
                 replaceHook?()
                 let committed: Bool
+                var preserveStagingOnError = false
                 // Revalidate protected input collisions immediately prior to atomic publication so
                 // a protected source moved onto the destination after preflight is never lost (Q22-01).
                 if WebRendererHost.isProtectedOutputCollision(
@@ -937,7 +938,8 @@ final class PDFPrintOperationRunner: NSObject {
                             to: destination,
                             expectation: effectiveExpectation,
                             selfPublishedRevision: selfPublishedRevision,
-                            useReplaceItemAtForExisting: true
+                            useReplaceItemAtForExisting: true,
+                            preserveStagingOnError: &preserveStagingOnError
                         )
                         committed = true
                     } catch {
@@ -947,8 +949,9 @@ final class PDFPrintOperationRunner: NSObject {
                 settledOutcome = committed ? .succeeded : .failed
                 // Clean up failed staging file BEFORE firing terminal off-main CLI callbacks so
                 // `exit(1)` never leaves hidden `.flux-pdf-*` remnants in the destination directory,
-                // while bounding the wait so a hung volume still terminates cleanly (H13-08, H14-08, Q22-01).
-                if !committed {
+                // while preserving `staging` untouched whenever `preserveStagingOnError` reports
+                // that a displaced concurrent save could not be swapped back or moved safely (H13-08, H14-08, Q22-01, QS-01).
+                if !committed && !preserveStagingOnError {
                     removeStagingFileBounded(wait: true)
                 }
                 _ = self.arbiter.finishCommit(succeeded: committed)
