@@ -242,6 +242,41 @@ struct WindowAccessor: NSViewRepresentable {
     private static let canonicalPathResolutionQueue = DispatchQueue(label: "com.xykong.Markdown.WindowAccessor.CanonicalPath", qos: .userInitiated)
     private static let cachedCanonicalPathByWindow = NSMapTable<NSWindow, CachedCanonicalPathBox>(keyOptions: .weakMemory, valueOptions: .strongMemory)
     private static let pendingCanonicalResolveGenByWindow = NSMapTable<NSWindow, NSNumber>(keyOptions: .weakMemory, valueOptions: .strongMemory)
+    /// F-11: Synchronized in-flight canonical lookup state per window so repeated SwiftUI view
+    /// updates for the same `(attachmentEpoch, standardizedPath)` coalesce onto ONE queued
+    /// lookup, and superseded/detached work cancels BEFORE entering the blocking symlink resolver.
+    private static let canonicalLookupLock = NSLock()
+    private static var activeCanonicalLookupByWindowID: [ObjectIdentifier: InFlightCanonicalLookup] = [:]
+    private final class InFlightCanonicalLookup {
+        let windowID: ObjectIdentifier
+        let attachmentEpoch: UInt64
+        let standardizedPath: String
+        let generation: UInt64
+        var cancelled: Bool = false
+        var completions: [(CGRect?) -> Void] = []
+        init(windowID: ObjectIdentifier, attachmentEpoch: UInt64, standardizedPath: String, generation: UInt64) {
+            self.windowID = windowID
+            self.attachmentEpoch = attachmentEpoch
+            self.standardizedPath = standardizedPath
+            self.generation = generation
+        }
+    }
+
+    internal static func cancelInFlightCanonicalLookup(for window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        canonicalLookupLock.lock()
+        let removed = activeCanonicalLookupByWindowID.removeValue(forKey: key)
+        removed?.cancelled = true
+        let pendingCompletions = removed?.completions ?? []
+        removed?.completions.removeAll()
+        canonicalLookupLock.unlock()
+        if !pendingCompletions.isEmpty {
+            DispatchQueue.main.async {
+                for cb in pendingCompletions { cb(nil) }
+            }
+        }
+    }
+
     private final class CachedCanonicalPathBox: NSObject {
         let standardizedPath: String
         let canonicalPath: String
@@ -281,28 +316,106 @@ struct WindowAccessor: NSViewRepresentable {
             completion?(nil)
             return
         }
+        let windowID = ObjectIdentifier(window)
+        let capturedAttachmentEpoch = coordinator.attachmentEpoch
+        let stdPath = url.standardizedFileURL.path
+
+        // F-11: Coalesce duplicate lookups for the same window attachment and standardized URL
+        // instead of queuing redundant blocking symlink resolutions and bumping the generation!
+        canonicalLookupLock.lock()
+        if let existing = activeCanonicalLookupByWindowID[windowID],
+           !existing.cancelled,
+           existing.attachmentEpoch == capturedAttachmentEpoch,
+           existing.standardizedPath == stdPath {
+            if let completion {
+                existing.completions.append(completion)
+            }
+            canonicalLookupLock.unlock()
+            return
+        }
+        let superseded = activeCanonicalLookupByWindowID.removeValue(forKey: windowID)
+        superseded?.cancelled = true
+        let supersededCompletions = superseded?.completions ?? []
+        superseded?.completions.removeAll()
+
         let nextGen = (pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value ?? 0) &+ 1
         pendingCanonicalResolveGenByWindow.setObject(NSNumber(value: nextGen), forKey: window)
-        let capturedAttachmentEpoch = coordinator.attachmentEpoch
+        let token = InFlightCanonicalLookup(
+            windowID: windowID,
+            attachmentEpoch: capturedAttachmentEpoch,
+            standardizedPath: stdPath,
+            generation: nextGen
+        )
+        if let completion {
+            token.completions.append(completion)
+        }
+        activeCanonicalLookupByWindowID[windowID] = token
+        canonicalLookupLock.unlock()
+
+        if !supersededCompletions.isEmpty {
+            for cb in supersededCompletions { cb(nil) }
+        }
+
         let capturedInteractionGen = userInteractionStates.object(forKey: window)?.interactionGeneration ?? 0
-        let stdPath = url.standardizedFileURL.path
         let resolver = canonicalPathResolverForTesting ?? { $0.standardizedFileURL.resolvingSymlinksInPath().path }
         canonicalPathResolutionQueue.async { [weak window, weak coordinator] in
+            // F-11: Skip obsolete/cancelled/detached lookups BEFORE invoking the blocking
+            // canonical path resolver so stale updates never stall other windows behind them!
+            let shouldSkipBeforeResolve: Bool = {
+                canonicalLookupLock.lock()
+                defer { canonicalLookupLock.unlock() }
+                if token.cancelled || activeCanonicalLookupByWindowID[windowID] !== token {
+                    return true
+                }
+                return false
+            }()
+            if shouldSkipBeforeResolve || window == nil || coordinator == nil {
+                let drained: [(CGRect?) -> Void] = {
+                    canonicalLookupLock.lock()
+                    defer { canonicalLookupLock.unlock() }
+                    if activeCanonicalLookupByWindowID[windowID] === token {
+                        activeCanonicalLookupByWindowID.removeValue(forKey: windowID)
+                    }
+                    let cbs = token.completions
+                    token.completions.removeAll()
+                    return cbs
+                }()
+                if !drained.isEmpty {
+                    DispatchQueue.main.async {
+                        for cb in drained { cb(nil) }
+                    }
+                }
+                return
+            }
             let resolved = resolver(url)
             DispatchQueue.main.async {
+                let drainedCompletions: [(CGRect?) -> Void] = {
+                    canonicalLookupLock.lock()
+                    defer { canonicalLookupLock.unlock() }
+                    if activeCanonicalLookupByWindowID[windowID] === token {
+                        activeCanonicalLookupByWindowID.removeValue(forKey: windowID)
+                    }
+                    let cbs = token.completions
+                    token.completions.removeAll()
+                    return cbs
+                }()
+                func finishAll(_ rect: CGRect?) {
+                    for cb in drainedCompletions { cb(rect) }
+                }
                 // H22-09, H29-19 & H-11: Check attachment, URL identity, AND resolver generation
                 // BEFORE touching the canonical cache or any deferred binding so a delayed lookup
                 // for A can never overwrite an authoritative newer target B or discard B's deferred
                 // placement; when the token IS still current, preserve sequence-based manual-move handling.
-                guard let window, let coordinator,
+                guard !token.cancelled,
+                      let window, let coordinator,
                       coordinator.window === window,
                       coordinator.attachmentEpoch == capturedAttachmentEpoch,
                       coordinator.currentFileURL == url else {
-                    completion?(nil)
+                    finishAll(nil)
                     return
                 }
                 guard pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value == nextGen else {
-                    completion?(nil)
+                    finishAll(nil)
                     return
                 }
                 cachedCanonicalPathByWindow.setObject(
@@ -316,7 +429,7 @@ struct WindowAccessor: NSViewRepresentable {
                        peeked.sequence <= retiredSeq {
                         store.discard(for: url, id: peeked.id, canonicalPath: resolved, allowBlockingResolve: false)
                     }
-                    completion?(nil)
+                    finishAll(nil)
                     return
                 }
                 let applied = Self.applyPendingSearchPlacement(
@@ -330,7 +443,7 @@ struct WindowAccessor: NSViewRepresentable {
                 if applied != nil {
                     coordinator.adoptOwnedFrameVersion(Self.frameVersions.object(forKey: window))
                 }
-                completion?(applied)
+                finishAll(applied)
             }
         }
     }
@@ -403,6 +516,7 @@ struct WindowAccessor: NSViewRepresentable {
                 Self.clearDeferredSearchPlacement(for: window, matchingOwner: context.coordinator.attachmentID)
             }
             if previousURL != fileURL {
+                Self.cancelInFlightCanonicalLookup(for: window)
                 Self.cachedCanonicalPathByWindow.removeObject(forKey: window)
             }
             if let fileURL {
@@ -435,9 +549,10 @@ struct WindowAccessor: NSViewRepresentable {
         screensProvider: (() -> [SearchWindowPlacement.Screen])? = nil
     ) -> CGRect? {
         if let canonicalPath {
-            // H-11: Invalidate any older in-flight async canonical lookup token for this window
+            // H-11 & F-11: Invalidate any older in-flight async canonical lookup token for this window
             // when an authoritative canonical path arrives directly, so a delayed earlier lookup
-            // can never revert the cache or discard a newer deferred placement.
+            // skips blocking resolution and never reverts the cache or discards a newer placement.
+            Self.cancelInFlightCanonicalLookup(for: window)
             let nextGen = (pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value ?? 0) &+ 1
             pendingCanonicalResolveGenByWindow.setObject(NSNumber(value: nextGen), forKey: window)
             cachedCanonicalPathByWindow.setObject(
@@ -720,6 +835,7 @@ struct WindowAccessor: NSViewRepresentable {
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers.removeAll()
             if let window {
+                WindowAccessor.cancelInFlightCanonicalLookup(for: window)
                 WindowAccessor.clearDeferredSearchPlacement(for: window, matchingOwner: attachmentID)
                 // Cancel delayed frame reapplications owned by this coordinator on close/dismantle
                 // without invalidating a newer coordinator's placement on a reused window (H11-34).

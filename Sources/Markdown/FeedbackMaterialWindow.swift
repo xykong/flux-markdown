@@ -188,6 +188,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     internal struct PreservedMaterialState: Codable {
         var stateVersion: UUID? = nil
         var activeSnapshotID: UUID? = nil
+        var liveParentOwnerSnapshotID: UUID? = nil
         var sampleSlot: MaterialSlot
         var documentSlot: MaterialSlot?
         var previousDocumentSlot: MaterialSlot?
@@ -204,7 +205,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         var additionalAlternates: [RetainedConflictSnapshot] = []
 
         enum CodingKeys: String, CodingKey {
-            case stateVersion, activeSnapshotID, sampleSlot, documentSlot, previousDocumentSlot
+            case stateVersion, activeSnapshotID, liveParentOwnerSnapshotID, sampleSlot, documentSlot, previousDocumentSlot
             case activeModeIndex, includeDiagnostics, diagnosticsEditRevision, diagnosticsContentRevision
             case explicitDiagnosticsChoice, userEditedDiagnostics, customDiagnostics, notes, textEditRevision
             case alternateSnapshot, additionalAlternates
@@ -213,6 +214,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         init(
             stateVersion: UUID? = nil,
             activeSnapshotID: UUID? = nil,
+            liveParentOwnerSnapshotID: UUID? = nil,
             sampleSlot: MaterialSlot,
             documentSlot: MaterialSlot?,
             previousDocumentSlot: MaterialSlot?,
@@ -230,6 +232,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         ) {
             self.stateVersion = stateVersion
             self.activeSnapshotID = activeSnapshotID
+            self.liveParentOwnerSnapshotID = liveParentOwnerSnapshotID
             self.sampleSlot = sampleSlot
             self.documentSlot = documentSlot
             self.previousDocumentSlot = previousDocumentSlot
@@ -250,6 +253,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             let c = try decoder.container(keyedBy: CodingKeys.self)
             stateVersion = try c.decodeIfPresent(UUID.self, forKey: .stateVersion)
             activeSnapshotID = try c.decodeIfPresent(UUID.self, forKey: .activeSnapshotID)
+            liveParentOwnerSnapshotID = try c.decodeIfPresent(UUID.self, forKey: .liveParentOwnerSnapshotID)
             sampleSlot = try c.decode(MaterialSlot.self, forKey: .sampleSlot)
             documentSlot = try c.decodeIfPresent(MaterialSlot.self, forKey: .documentSlot)
             previousDocumentSlot = try c.decodeIfPresent(MaterialSlot.self, forKey: .previousDocumentSlot)
@@ -992,17 +996,66 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
     private static var activeDiscardRecoveryByIncident: [UUID: ActiveDiscardRecoveryContext] = [:]
     private struct ClosedVerifiedSpillBacking {
+        struct SnapshotMetadata {
+            let id: UUID?
+            let notes: String
+            let notesEditRevision: UInt64
+            let includeDiagnostics: Bool
+            let diagnosticsEditRevision: UInt64
+            let explicitDiagnosticsChoice: Bool
+            let userEditedDiagnostics: Bool
+            let customDiagnostics: String?
+            let diagnosticsContentRevision: UInt64
+        }
+
         let filename: String
         let stateVersion: UUID?
         let fileRevision: BoundedFileReader.FileRevisionSnapshot?
-        let notes: String
-        let notesEditRevision: UInt64
-        let includeDiagnostics: Bool
-        let diagnosticsEditRevision: UInt64
-        let explicitDiagnosticsChoice: Bool
-        let userEditedDiagnostics: Bool
-        let customDiagnostics: String?
-        let diagnosticsContentRevision: UInt64
+        let liveParentOwnerSnapshotID: UUID?
+        let maxDiagnosticsEditRevision: UInt64
+        let activeSnapshot: SnapshotMetadata
+        let alternateSnapshots: [SnapshotMetadata]
+
+        static func from(
+            filename: String,
+            fileRevision: BoundedFileReader.FileRevisionSnapshot?,
+            state: PreservedMaterialState
+        ) -> ClosedVerifiedSpillBacking {
+            let active = SnapshotMetadata(
+                id: state.activeSnapshotID,
+                notes: state.notes,
+                notesEditRevision: state.textEditRevision,
+                includeDiagnostics: state.includeDiagnostics,
+                diagnosticsEditRevision: state.diagnosticsEditRevision,
+                explicitDiagnosticsChoice: state.explicitDiagnosticsChoice,
+                userEditedDiagnostics: state.userEditedDiagnostics,
+                customDiagnostics: state.customDiagnostics,
+                diagnosticsContentRevision: state.diagnosticsContentRevision
+            )
+            let alts = state.allAlternates.map { alt in
+                SnapshotMetadata(
+                    id: alt.id,
+                    notes: alt.notes,
+                    notesEditRevision: alt.textEditRevision,
+                    includeDiagnostics: alt.includeDiagnostics,
+                    diagnosticsEditRevision: alt.diagnosticsEditRevision,
+                    explicitDiagnosticsChoice: alt.explicitDiagnosticsChoice,
+                    userEditedDiagnostics: alt.userEditedDiagnostics,
+                    customDiagnostics: alt.customDiagnostics,
+                    diagnosticsContentRevision: alt.diagnosticsContentRevision
+                )
+            }
+            let maxDiagRev = max(active.diagnosticsEditRevision, alts.map(\.diagnosticsEditRevision).max() ?? 0)
+            return ClosedVerifiedSpillBacking(
+                filename: filename,
+                stateVersion: state.stateVersion,
+                fileRevision: fileRevision,
+                liveParentOwnerSnapshotID: state.liveParentOwnerSnapshotID,
+                maxDiagnosticsEditRevision: maxDiagRev,
+                activeSnapshot: active,
+                alternateSnapshots: alts
+            )
+        }
 
         func matchesParentMetadata(
             notes: String,
@@ -1014,26 +1067,42 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             userEditedDiagnostics: Bool,
             customDiagnostics: String?
         ) -> Bool {
-            let sameNotes = self.notes.utf8.elementsEqual(notes.utf8)
-            let sameCustomDiag: Bool = {
-                switch (self.customDiagnostics, customDiagnostics) {
-                case let (a?, b?): return a.utf8.elementsEqual(b.utf8)
-                case (nil, nil): return true
-                default: return false
+            func snapMatches(_ snap: SnapshotMetadata) -> Bool {
+                let sameNotes = snap.notes.utf8.elementsEqual(notes.utf8)
+                let sameCustomDiag = FeedbackMaterialWindow.utf8EqualOptional(snap.customDiagnostics, customDiagnostics)
+                return sameNotes
+                    && snap.includeDiagnostics == includeDiagnostics
+                    && snap.userEditedDiagnostics == userEditedDiagnostics
+                    && sameCustomDiag
+                    && notesEditRevision <= snap.notesEditRevision
+                    && diagnosticsEditRevision <= maxDiagnosticsEditRevision
+                    && diagnosticsEditRevision <= snap.diagnosticsEditRevision
+                    && diagnosticsContentRevision <= snap.diagnosticsContentRevision
+                    && (!explicitDiagnosticsChoice || snap.explicitDiagnosticsChoice)
+            }
+            // F-03: Compare against the parent-owned snapshot (which may be a retained alternate
+            // after Switch Saved Draft) rather than only the top-level active snapshot!
+            if let ownerID = liveParentOwnerSnapshotID {
+                if activeSnapshot.id == ownerID {
+                    return snapMatches(activeSnapshot)
                 }
-            }()
-            return sameNotes
-                && self.includeDiagnostics == includeDiagnostics
-                && self.userEditedDiagnostics == userEditedDiagnostics
-                && sameCustomDiag
-                && notesEditRevision <= self.notesEditRevision
-                && diagnosticsEditRevision <= self.diagnosticsEditRevision
-                && diagnosticsContentRevision <= self.diagnosticsContentRevision
-                && (!explicitDiagnosticsChoice || self.explicitDiagnosticsChoice)
+                if let ownedAlt = alternateSnapshots.first(where: { $0.id == ownerID }) {
+                    return snapMatches(ownedAlt)
+                }
+            }
+            if alternateSnapshots.isEmpty {
+                return snapMatches(activeSnapshot)
+            }
+            if explicitDiagnosticsChoice && diagnosticsEditRevision > maxDiagnosticsEditRevision {
+                return false
+            }
+            if snapMatches(activeSnapshot) { return true }
+            return alternateSnapshots.contains(where: snapMatches)
         }
     }
 
     private struct TerminationSpillFingerprint: Equatable {
+        let liveParentOwnerSnapshotID: UUID?
         let notesUTF8: [UInt8]
         let textEditRevision: UInt64
         let includeDiagnostics: Bool
@@ -1052,6 +1121,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let alternateSummaries: [String]
 
         init(_ state: PreservedMaterialState) {
+            self.liveParentOwnerSnapshotID = state.liveParentOwnerSnapshotID
             self.notesUTF8 = Array(state.notes.utf8)
             self.textEditRevision = state.textEditRevision
             self.includeDiagnostics = state.includeDiagnostics
@@ -1070,7 +1140,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             self.alternateSummaries = state.allAlternates.map { alt in
                 let diag = alt.customDiagnostics ?? ""
                 let doc = alt.documentSlot?.text ?? ""
-                return "\(alt.activeModeIndex)|\(alt.includeDiagnostics)|\(alt.userEditedDiagnostics)|\(alt.notes.utf8.count):\(alt.notes)|\(diag.utf8.count):\(diag)|\(alt.sampleSlot.text.utf8.count):\(alt.sampleSlot.text)|\(doc.utf8.count):\(doc)"
+                return "\(alt.id.uuidString)|\(alt.activeModeIndex)|\(alt.includeDiagnostics)|\(alt.diagnosticsEditRevision)|\(alt.diagnosticsContentRevision)|\(alt.textEditRevision)|\(alt.userEditedDiagnostics)|\(alt.notes.utf8.count):\(alt.notes)|\(diag.utf8.count):\(diag)|\(alt.sampleSlot.text.utf8.count):\(alt.sampleSlot.text)|\(doc.utf8.count):\(doc)"
             }
         }
     }
@@ -1584,8 +1654,197 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         return persistUnsavedStateOnTermination(for: incidentID, state: state)
     }
 
+    /// F-01, F-02 & F-03: Reconciles parent general-report fields against the complete saved
+    /// `PreservedMaterialState` using explicit snapshot ownership so an unchanged or updated parent
+    /// updates ONLY its owning snapshot (never clobbering an active alternate B or unrelated C),
+    /// while propagating strictly newer explicit diagnostics privacy choices across all versions.
+    @discardableResult
+    private static func applyParentOverlay(
+        to target: inout PreservedMaterialState,
+        notes: String,
+        notesEditRevision: UInt64,
+        includeDiagnostics: Bool,
+        diagnosticsEditRevision: UInt64,
+        diagnosticsContentRevision: UInt64,
+        explicitDiagnosticsChoice: Bool,
+        userEditedDiagnostics: Bool,
+        customDiagnostics: String?
+    ) -> Bool {
+        var changed = false
+        let alts = target.allAlternates
+        let preMergeMaxDiagEditRev = max(
+            target.diagnosticsEditRevision,
+            alts.map(\.diagnosticsEditRevision).max() ?? 0
+        )
+        let shouldPropagateGlobalExplicitDiag = explicitDiagnosticsChoice && diagnosticsEditRevision > preMergeMaxDiagEditRev
+
+        func updateActiveFields(_ s: inout PreservedMaterialState) {
+            if notesEditRevision > s.textEditRevision || (notesEditRevision == s.textEditRevision && !utf8Equal(s.notes, notes)) {
+                s.notes = notes
+                s.textEditRevision = notesEditRevision
+                changed = true
+            }
+            if diagnosticsEditRevision > s.diagnosticsEditRevision || (diagnosticsEditRevision == s.diagnosticsEditRevision && (s.includeDiagnostics != includeDiagnostics || (explicitDiagnosticsChoice && !s.explicitDiagnosticsChoice))) {
+                s.includeDiagnostics = includeDiagnostics
+                s.diagnosticsEditRevision = diagnosticsEditRevision
+                s.explicitDiagnosticsChoice = s.explicitDiagnosticsChoice || explicitDiagnosticsChoice
+                changed = true
+            }
+            if diagnosticsContentRevision > s.diagnosticsContentRevision || (diagnosticsContentRevision == s.diagnosticsContentRevision && (!utf8EqualOptional(s.customDiagnostics, customDiagnostics) || (userEditedDiagnostics && !s.userEditedDiagnostics))) {
+                s.userEditedDiagnostics = userEditedDiagnostics
+                s.customDiagnostics = customDiagnostics
+                s.diagnosticsContentRevision = diagnosticsContentRevision
+                changed = true
+            }
+        }
+
+        func updateAlternateFields(_ alt: inout RetainedConflictSnapshot) {
+            if notesEditRevision > alt.textEditRevision || (notesEditRevision == alt.textEditRevision && !utf8Equal(alt.notes, notes)) {
+                alt.notes = notes
+                alt.textEditRevision = notesEditRevision
+                alt.notesCopiedFromParent = true
+                changed = true
+            }
+            if diagnosticsEditRevision > alt.diagnosticsEditRevision || (diagnosticsEditRevision == alt.diagnosticsEditRevision && (alt.includeDiagnostics != includeDiagnostics || (explicitDiagnosticsChoice && !alt.explicitDiagnosticsChoice))) {
+                alt.includeDiagnostics = includeDiagnostics
+                alt.diagnosticsEditRevision = diagnosticsEditRevision
+                alt.explicitDiagnosticsChoice = alt.explicitDiagnosticsChoice || explicitDiagnosticsChoice
+                changed = true
+            }
+            if diagnosticsContentRevision > alt.diagnosticsContentRevision || (diagnosticsContentRevision == alt.diagnosticsContentRevision && (!utf8EqualOptional(alt.customDiagnostics, customDiagnostics) || (userEditedDiagnostics && !alt.userEditedDiagnostics))) {
+                alt.userEditedDiagnostics = userEditedDiagnostics
+                alt.customDiagnostics = customDiagnostics
+                alt.diagnosticsContentRevision = diagnosticsContentRevision
+                changed = true
+            }
+        }
+
+        func writeAlternates(_ updated: [RetainedConflictSnapshot]) {
+            target.alternateSnapshot = updated.first
+            target.additionalAlternates = Array(updated.dropFirst())
+        }
+
+        if alts.isEmpty {
+            updateActiveFields(&target)
+        } else if let ownerID = target.liveParentOwnerSnapshotID {
+            if target.activeSnapshotID == ownerID {
+                updateActiveFields(&target)
+            } else if let altIdx = alts.firstIndex(where: { $0.id == ownerID }) {
+                var updatedAlts = alts
+                updateAlternateFields(&updatedAlts[altIdx])
+                writeAlternates(updatedAlts)
+            } else {
+                // Owner ID not present in snapshot list (unexpected): never overwrite active or unrelated alternates.
+                let hasParentContent = !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || userEditedDiagnostics
+                let alreadyMatched = utf8Equal(target.notes, notes) && utf8EqualOptional(target.customDiagnostics, customDiagnostics)
+                    || alts.contains { utf8Equal($0.notes, notes) && utf8EqualOptional($0.customDiagnostics, customDiagnostics) }
+                if hasParentContent && !alreadyMatched {
+                    var updatedAlts = alts
+                    let newAlt = RetainedConflictSnapshot(
+                        id: ownerID,
+                        sampleSlot: MaterialSlot(text: "", originalURL: nil, provenance: "user-edited-fallback-sample", displayName: nil, resources: []),
+                        documentSlot: nil,
+                        previousDocumentSlot: nil,
+                        activeModeIndex: 0,
+                        includeDiagnostics: includeDiagnostics,
+                        diagnosticsEditRevision: diagnosticsEditRevision,
+                        diagnosticsContentRevision: diagnosticsContentRevision,
+                        explicitDiagnosticsChoice: explicitDiagnosticsChoice,
+                        userEditedDiagnostics: userEditedDiagnostics,
+                        customDiagnostics: customDiagnostics,
+                        notes: notes,
+                        textEditRevision: notesEditRevision,
+                        notesCopiedFromParent: true
+                    )
+                    updatedAlts.append(newAlt)
+                    writeAlternates(updatedAlts)
+                    changed = true
+                }
+            }
+        } else {
+            // Legacy multi-version state without explicit owner ID: require an unambiguous exact match.
+            let activeMatches = utf8Equal(target.notes, notes)
+                && utf8EqualOptional(target.customDiagnostics, customDiagnostics)
+                && target.textEditRevision == notesEditRevision
+                && target.diagnosticsContentRevision == diagnosticsContentRevision
+            let matchingAltIndices = alts.indices.filter { idx in
+                let alt = alts[idx]
+                return utf8Equal(alt.notes, notes)
+                    && utf8EqualOptional(alt.customDiagnostics, customDiagnostics)
+                    && alt.textEditRevision == notesEditRevision
+                    && alt.diagnosticsContentRevision == diagnosticsContentRevision
+            }
+            if activeMatches && matchingAltIndices.isEmpty {
+                target.liveParentOwnerSnapshotID = target.activeSnapshotID
+                updateActiveFields(&target)
+            } else if !activeMatches && matchingAltIndices.count == 1 {
+                var updatedAlts = alts
+                let idx = matchingAltIndices[0]
+                target.liveParentOwnerSnapshotID = updatedAlts[idx].id
+                updateAlternateFields(&updatedAlts[idx])
+                writeAlternates(updatedAlts)
+            } else if !activeMatches && matchingAltIndices.isEmpty {
+                let hasParentContent = !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || userEditedDiagnostics
+                if hasParentContent {
+                    var updatedAlts = alts
+                    let newOwnerID = UUID()
+                    let newAlt = RetainedConflictSnapshot(
+                        id: newOwnerID,
+                        sampleSlot: MaterialSlot(text: "", originalURL: nil, provenance: "user-edited-fallback-sample", displayName: nil, resources: []),
+                        documentSlot: nil,
+                        previousDocumentSlot: nil,
+                        activeModeIndex: 0,
+                        includeDiagnostics: includeDiagnostics,
+                        diagnosticsEditRevision: diagnosticsEditRevision,
+                        diagnosticsContentRevision: diagnosticsContentRevision,
+                        explicitDiagnosticsChoice: explicitDiagnosticsChoice,
+                        userEditedDiagnostics: userEditedDiagnostics,
+                        customDiagnostics: customDiagnostics,
+                        notes: notes,
+                        textEditRevision: notesEditRevision,
+                        notesCopiedFromParent: true
+                    )
+                    if !updatedAlts.contains(where: { $0.matchesContent(of: newAlt) }) {
+                        updatedAlts.append(newAlt)
+                        target.liveParentOwnerSnapshotID = newOwnerID
+                        writeAlternates(updatedAlts)
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        if shouldPropagateGlobalExplicitDiag {
+            if target.includeDiagnostics != includeDiagnostics
+                || target.diagnosticsEditRevision != diagnosticsEditRevision
+                || !target.explicitDiagnosticsChoice {
+                target.includeDiagnostics = includeDiagnostics
+                target.diagnosticsEditRevision = diagnosticsEditRevision
+                target.explicitDiagnosticsChoice = true
+                changed = true
+            }
+            var updatedAlts = target.allAlternates
+            var altsChanged = false
+            for idx in updatedAlts.indices {
+                if updatedAlts[idx].includeDiagnostics != includeDiagnostics
+                    || updatedAlts[idx].diagnosticsEditRevision != diagnosticsEditRevision
+                    || !updatedAlts[idx].explicitDiagnosticsChoice {
+                    updatedAlts[idx].includeDiagnostics = includeDiagnostics
+                    updatedAlts[idx].diagnosticsEditRevision = diagnosticsEditRevision
+                    updatedAlts[idx].explicitDiagnosticsChoice = true
+                    altsChanged = true
+                }
+            }
+            if altsChanged {
+                writeAlternates(updatedAlts)
+                changed = true
+            }
+        }
+        return changed
+    }
+
     /// Builds a coherent `PreservedMaterialState` for an unsaved general report draft on
-    /// termination, merging any closed in-memory reproduction materials for `incidentID` (H34-02).
+    /// termination, merging any closed in-memory reproduction materials for `incidentID` (H34-02, F-03).
     static func mergedStateForGeneralDraftTermination(
         incidentID: UUID,
         notes: String,
@@ -1598,26 +1857,25 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         customDiagnostics: String?
     ) -> PreservedMaterialState {
         if var existing = preservedStates[incidentID] {
-            if notesEditRevision >= existing.textEditRevision {
-                existing.notes = notes
-                existing.textEditRevision = notesEditRevision
-            }
-            if diagnosticsEditRevision >= existing.diagnosticsEditRevision {
-                existing.includeDiagnostics = includeDiagnostics
-                existing.diagnosticsEditRevision = diagnosticsEditRevision
-                existing.explicitDiagnosticsChoice = existing.explicitDiagnosticsChoice || explicitDiagnosticsChoice
-            }
-            if diagnosticsContentRevision >= existing.diagnosticsContentRevision {
-                existing.userEditedDiagnostics = userEditedDiagnostics
-                existing.customDiagnostics = customDiagnostics
-                existing.diagnosticsContentRevision = diagnosticsContentRevision
-            }
+            _ = applyParentOverlay(
+                to: &existing,
+                notes: notes,
+                notesEditRevision: notesEditRevision,
+                includeDiagnostics: includeDiagnostics,
+                diagnosticsEditRevision: diagnosticsEditRevision,
+                diagnosticsContentRevision: diagnosticsContentRevision,
+                explicitDiagnosticsChoice: explicitDiagnosticsChoice,
+                userEditedDiagnostics: userEditedDiagnostics,
+                customDiagnostics: customDiagnostics
+            )
             existing.stateVersion = UUID()
             return existing
         }
+        let freshID = UUID()
         return PreservedMaterialState(
             stateVersion: UUID(),
-            activeSnapshotID: UUID(),
+            activeSnapshotID: freshID,
+            liveParentOwnerSnapshotID: freshID,
             sampleSlot: MaterialSlot(text: "", originalURL: nil, provenance: "user-edited-fallback-sample", displayName: nil, resources: []),
             documentSlot: nil,
             previousDocumentSlot: nil,
@@ -1777,21 +2035,41 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     loadBackingWork()
                 }
                 if var diskState = loadedMatchedBacking {
-                    // H35-05: Preserve verified material slots and merge only newer parent edits,
-                    // then atomically replace ONLY that verified backing file under the spill lock.
-                    if state.textEditRevision >= diskState.textEditRevision {
-                        diskState.notes = state.notes
-                        diskState.textEditRevision = state.textEditRevision
-                    }
-                    if state.diagnosticsEditRevision >= diskState.diagnosticsEditRevision {
-                        diskState.includeDiagnostics = state.includeDiagnostics
-                        diskState.diagnosticsEditRevision = state.diagnosticsEditRevision
-                        diskState.explicitDiagnosticsChoice = diskState.explicitDiagnosticsChoice || state.explicitDiagnosticsChoice
-                    }
-                    if state.diagnosticsContentRevision >= diskState.diagnosticsContentRevision {
-                        diskState.userEditedDiagnostics = state.userEditedDiagnostics
-                        diskState.customDiagnostics = state.customDiagnostics
-                        diskState.diagnosticsContentRevision = state.diagnosticsContentRevision
+                    // H35-05 & F-03: Preserve verified material slots and reconcile parent edits
+                    // against the FULL saved state using snapshot ownership; skip rewriting when
+                    // the verified backing already carries matching parent metadata!
+                    let overlayChanged = Self.applyParentOverlay(
+                        to: &diskState,
+                        notes: state.notes,
+                        notesEditRevision: state.textEditRevision,
+                        includeDiagnostics: state.includeDiagnostics,
+                        diagnosticsEditRevision: state.diagnosticsEditRevision,
+                        diagnosticsContentRevision: state.diagnosticsContentRevision,
+                        explicitDiagnosticsChoice: state.explicitDiagnosticsChoice,
+                        userEditedDiagnostics: state.userEditedDiagnostics,
+                        customDiagnostics: state.customDiagnostics
+                    )
+                    if !overlayChanged {
+                        DispatchQueue.main.async {
+                            let isCurrentActive = Self.activeStandaloneTerminationSpillByIncident[id]?.token == saveToken
+                            if isCurrentActive {
+                                Self.activeStandaloneTerminationSpillByIncident.removeValue(forKey: id)
+                            }
+                            if isCurrentActive, let followUp = Self.pendingFollowUpTerminationSpillByIncident.removeValue(forKey: id) {
+                                let updatedBacking = Self.closedVerifiedBackingByIncident[id] ?? followUp.mergeBacking
+                                Self.launchStandaloneTerminationSpillWorker(
+                                    for: id,
+                                    state: followUp.state,
+                                    fingerprint: followUp.fingerprint,
+                                    saveToken: followUp.token,
+                                    mergeClosedBacking: updatedBacking
+                                )
+                                Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: true)
+                                return
+                            }
+                            Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: true)
+                        }
+                        return
                     }
                     diskState.stateVersion = UUID()
                     effectiveState = diskState
@@ -1854,18 +2132,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     // a cancelled quit reuses or conditionally replaces it on the next quit instead
                     // of spawning duplicate conflict files.
                     if unexpectedSiblings.isEmpty && failedRetirements.isEmpty {
-                        Self.closedVerifiedBackingByIncident[id] = ClosedVerifiedSpillBacking(
+                        Self.closedVerifiedBackingByIncident[id] = ClosedVerifiedSpillBacking.from(
                             filename: wroteURL.lastPathComponent,
-                            stateVersion: effectiveState.stateVersion,
                             fileRevision: wroteFileRev,
-                            notes: effectiveState.notes,
-                            notesEditRevision: effectiveState.textEditRevision,
-                            includeDiagnostics: effectiveState.includeDiagnostics,
-                            diagnosticsEditRevision: effectiveState.diagnosticsEditRevision,
-                            explicitDiagnosticsChoice: effectiveState.explicitDiagnosticsChoice,
-                            userEditedDiagnostics: effectiveState.userEditedDiagnostics,
-                            customDiagnostics: effectiveState.customDiagnostics,
-                            diagnosticsContentRevision: effectiveState.diagnosticsContentRevision
+                            state: effectiveState
                         )
                         // H-07: Retire ONLY the matching in-memory preserved revision once its
                         // verified disk backing is recorded so retrying a cancelled quit reuses
@@ -4833,6 +5103,19 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var packageDigestSHA256: String?
     private var packageSelectionRevision: UInt64 = 0
     private var activeSnapshotID = UUID()
+    /// F-02 & F-03: Tracks which snapshot (`activeSnapshotID` or one of `retainedAlternates`)
+    /// owns the live parent general report's fields so multi-version sync and close->quit
+    /// reconciliation never mis-merge parent A onto an unrelated alternate C or active B.
+    private var liveParentOwnerSnapshotID: UUID? = nil
+
+    private func rotateActiveSnapshotID() {
+        let oldID = activeSnapshotID
+        let newID = UUID()
+        activeSnapshotID = newID
+        if liveParentOwnerSnapshotID == oldID {
+            liveParentOwnerSnapshotID = newID
+        }
+    }
     /// H31-04: Stable version UUID for live in-memory export snapshots that rotates ONLY when
     /// export-relevant inputs actually change, preventing repeated current-version retries from
     /// looping on a fresh random UUID while still requiring review after any genuine edit.
@@ -4963,7 +5246,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     func setSourceTextForTesting(_ text: String) {
         source.string = text
         commitCurrentEditorText()
-        activeSnapshotID = UUID()
+        rotateActiveSnapshotID()
         hasUserEditedLocalMaterials = true
         resourceSelectionRevision &+= 1
     }
@@ -4983,6 +5266,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         includeFailureDiagnosticsCheckbox.state = enabled ? .on : .off
         toggleFailureDiagnostics()
     }
+    func setSpillFailureDiagnosticsIncludedForTesting(_ enabled: Bool) {
+        includeSpillFailureDiagnosticsCheckbox.state = enabled ? .on : .off
+        toggleSpillFailureDiagnostics()
+    }
+    var failureDisclosureTextForTesting: String { failureDisclosureLabel.stringValue }
+    var spillRecoveryDisclosureTextForTesting: String { spillRecoveryDisclosureLabel.stringValue }
+    var reportFailureAccessibilityHelpForTesting: String? { reportFailureButton.accessibilityHelp() }
+    var reportSpillFailureAccessibilityHelpForTesting: String? { reportSpillFailureButton.accessibilityHelp() }
     static var retainedCountForTesting: Int { retained.count }
     static var allRetainedForTesting: [FeedbackMaterialWindow] { Array(retained.values) }
     static func retainedForTesting(incidentID: UUID) -> FeedbackMaterialWindow? { retained[incidentID] }
@@ -5120,7 +5411,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             retryTitleKey = "Try Again"
         }
         retrySpillRestoreButton.title = ErrorFeedback.text(retryTitleKey)
-        spillRecoveryDisclosureLabel.stringValue = ErrorFeedback.disclosure
+        updateSpillFailureDisclosure()
         refreshSpillRecoveryBannerText()
         includeSpillFailureDiagnosticsCheckbox.title = ErrorFeedback.text("Include diagnostics")
         reportSpillFailureButton.title = ErrorFeedback.text("Report This Problem")
@@ -5129,7 +5420,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         include.title = ErrorFeedback.text("Include diagnostics")
         chooseResourcesButton.title = ErrorFeedback.text("Choose Referenced Resources…")
         removeResourcesButton.title = ErrorFeedback.text("Remove Resources")
-        failureDisclosureLabel.stringValue = ErrorFeedback.disclosure
+        updateOperationFailureDisclosure()
         includeFailureDiagnosticsCheckbox.title = ErrorFeedback.text("Include diagnostics")
         reportFailureButton.title = ErrorFeedback.text("Report This Problem")
         reviewFailureButton.title = ErrorFeedback.text("Review Feedback…")
@@ -5204,6 +5495,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         return PreservedMaterialState(
             stateVersion: version,
             activeSnapshotID: activeSnapshotID,
+            liveParentOwnerSnapshotID: liveParentOwnerSnapshotID,
             sampleSlot: sampleSlot,
             documentSlot: documentSlot,
             previousDocumentSlot: previousDocumentSlot,
@@ -5491,8 +5783,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// `IncidentReportWindow`'s shared `IncidentDraft` before explicit handoff.
     private static func isolatedWorkingDraft(from incoming: IncidentDraft) -> IncidentDraft {
         let copy = IncidentDraft(incoming.incident)
+        // F-09: Apply diagnostics inclusion BEFORE transferring notes via `adoptTransferredNotes`
+        // so untouched auto-generated default summaries retain their marker and strip the app
+        // version if the user later unchecks `Include diagnostics` in the materials editor!
         copy.includeDiagnostics = incoming.includeDiagnostics
-        copy.restoreNotes(incoming.notes)
+        copy.adoptTransferredNotes(incoming.notes, isAutoGeneratedDefault: incoming.isUsingAutoGeneratedDefaultNotes)
         copy.customDiagnostics = incoming.customDiagnostics
         copy.textEditRevision = incoming.textEditRevision
         copy.diagnosticsEditRevision = incoming.diagnosticsEditRevision
@@ -5527,6 +5822,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let restoredFromMemory = Self.preservedStates[id] ?? Self.spillingEvictedStates[id]
         if let preserved = restoredFromMemory {
             self.activeSnapshotID = preserved.activeSnapshotID ?? preserved.stateVersion ?? UUID()
+            self.liveParentOwnerSnapshotID = preserved.liveParentOwnerSnapshotID
+                ?? (preserved.allAlternates.isEmpty ? self.activeSnapshotID : nil)
             self.sampleSlot = preserved.sampleSlot
             self.documentSlot = preserved.documentSlot
             self.previousDocumentSlot = preserved.previousDocumentSlot
@@ -5550,6 +5847,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 draft.textEditRevision = preserved.textEditRevision
             }
         } else {
+            self.liveParentOwnerSnapshotID = self.activeSnapshotID
             // H-12: Preserve explicit format, window scope, line offset, unknown-line state,
             // provenance, and display name for transferred Quick Look fragments while keeping
             // full Markdown defaults for independent pasted samples.
@@ -5941,6 +6239,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         includeSpillFailureDiagnosticsCheckbox.isHidden = !hasIncident
         reportSpillFailureButton.isHidden = !hasIncident
         reviewSpillFailureButton.isHidden = !hasIncident
+        if hasIncident {
+            updateSpillFailureDisclosure()
+        }
         if visible {
             spillRecoveryBanner?.applyTone(hasProtectedUnreadableSpill ? .error : .warning)
         }
@@ -6117,6 +6418,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let id = draft.incident.id
         ErrorFeedback.rebaseEditRevision(for: id, atLeast: Self.maxPersistedEditRevision(in: preserved))
         activeSnapshotID = preserved.activeSnapshotID ?? preserved.stateVersion ?? UUID()
+        liveParentOwnerSnapshotID = preserved.liveParentOwnerSnapshotID
+            ?? (preserved.allAlternates.isEmpty ? activeSnapshotID : nil)
         sampleSlot = preserved.sampleSlot
         documentSlot = preserved.documentSlot
         previousDocumentSlot = preserved.previousDocumentSlot
@@ -7087,6 +7390,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     let proposedCombined = PreservedMaterialState(
                         stateVersion: UUID(),
                         activeSnapshotID: self.activeSnapshotID,
+                        liveParentOwnerSnapshotID: self.liveParentOwnerSnapshotID ?? self.activeSnapshotID,
                         sampleSlot: self.sampleSlot,
                         documentSlot: self.documentSlot,
                         previousDocumentSlot: self.previousDocumentSlot,
@@ -7821,8 +8125,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeSpillProbeWorkerID = workerID
     }
 
+    private func updateSpillFailureDisclosure() {
+        let text = ErrorFeedback.alertDisclosure(includeDiagnostics: includeSpillFailureDiagnosticsCheckbox.state == .on)
+        spillRecoveryDisclosureLabel.stringValue = text
+        reportSpillFailureButton.setAccessibilityHelp(text)
+    }
+
+    private func updateOperationFailureDisclosure() {
+        let text = ErrorFeedback.alertDisclosure(includeDiagnostics: includeFailureDiagnosticsCheckbox.state == .on)
+        failureDisclosureLabel.stringValue = text
+        reportFailureButton.setAccessibilityHelp(text)
+    }
+
     @objc private func toggleSpillFailureDiagnostics() {
         spillRecoveryDraft?.includeDiagnostics = (includeSpillFailureDiagnosticsCheckbox.state == .on)
+        updateSpillFailureDisclosure()
     }
 
     @objc private func reportSpillFailure() {
@@ -7858,6 +8175,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         failureDraft.materialContext = nil
         failureDraft.includeDiagnostics = (includeFailureDiagnosticsCheckbox.state == .on)
         lastFailureDraft = failureDraft
+        updateOperationFailureDisclosure()
         failureControlsStack.isHidden = false
         statusBanner?.isHidden = false
         statusBanner?.applyTone(.error)
@@ -7874,6 +8192,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     @objc private func toggleFailureDiagnostics() {
         lastFailureDraft?.includeDiagnostics = (includeFailureDiagnosticsCheckbox.state == .on)
+        updateOperationFailureDisclosure()
     }
 
     @objc private func reportLastFailure() {
@@ -7955,7 +8274,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     func textDidChange(_ notification: Notification) {
         cancelPendingCloseLeavingWindowOpen()
         hasUserEditedLocalMaterials = true
-        activeSnapshotID = UUID()
+        rotateActiveSnapshotID()
         resourceSelectionRevision &+= 1
         // H-13: Reuse full cancellation + queued waiter withdrawal on edit (not just timer/UI cancel)
         // so superseded document reads and resource validations stop reading and vacate queued waiters.
@@ -8007,7 +8326,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             includeDiagnostics: draft.includeDiagnostics,
             revision: draft.diagnosticsEditRevision
         )
-        activeSnapshotID = UUID()
+        rotateActiveSnapshotID()
         invalidatePendingZIP()
     }
 
@@ -8051,22 +8370,75 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let previousNotes = draft.notes
         let previousCustomDiagnostics = draft.customDiagnostics
 
-        // H-01: When retained alternates exist and another retained version matches or holds
-        // newer parent metadata than the currently selected alternate (e.g. after Switch Saved
-        // Draft from parent-matched A to lower-revision B), keep B's independent notes and
-        // user-edited diagnostics intact instead of overwriting them with A's parent values.
-        // Forward newer parent notes/diagnostics updates to the matching alternate snapshot, and
-        // still apply strictly newer explicit diagnostics privacy consent globally.
-        if !retainedAlternates.isEmpty {
-            let matchingAlternateIdx: Int? = retainedAlternates.firstIndex { alt in
-                let notesHigherOrMatch = alt.textEditRevision > draft.textEditRevision
-                    || (Self.utf8Equal(alt.notes, incoming.notes) && !Self.utf8Equal(draft.notes, incoming.notes))
-                let diagHigherOrMatch = alt.diagnosticsContentRevision > draft.diagnosticsContentRevision
-                    || (Self.utf8EqualOptional(alt.customDiagnostics, incoming.customDiagnostics)
-                        && !Self.utf8EqualOptional(draft.customDiagnostics, incoming.customDiagnostics))
-                return notesHigherOrMatch || diagHigherOrMatch
+        // F-01: Capture the pre-merge maximum diagnostics edit revision across active AND all
+        // retained alternates BEFORE mutating any snapshot, so a newer explicit parent opt-out
+        // propagates to the active version (invalidating any prepared/in-flight ZIP) and all
+        // future rotations instead of comparing against the already-mutated revision!
+        let preMergeMaxDiagEditRev = max(
+            draft.diagnosticsEditRevision,
+            retainedAlternates.map(\.diagnosticsEditRevision).max() ?? 0
+        )
+        let shouldPropagateGlobalExplicitDiag =
+            incoming.explicitDiagnosticsChoice && incoming.diagnosticsEditRevision > preMergeMaxDiagEditRev
+
+        func propagateGlobalExplicitDiagnosticsAcrossAlternates() {
+            guard shouldPropagateGlobalExplicitDiag else { return }
+            for idx in retainedAlternates.indices {
+                if retainedAlternates[idx].includeDiagnostics != incoming.includeDiagnostics
+                    || retainedAlternates[idx].diagnosticsEditRevision != incoming.diagnosticsEditRevision
+                    || !retainedAlternates[idx].explicitDiagnosticsChoice {
+                    retainedAlternates[idx].includeDiagnostics = incoming.includeDiagnostics
+                    retainedAlternates[idx].diagnosticsEditRevision = incoming.diagnosticsEditRevision
+                    retainedAlternates[idx].explicitDiagnosticsChoice = true
+                    stateChanged = true
+                }
             }
-            if let altIdx = matchingAlternateIdx {
+        }
+
+        // H-01, F-01 & F-02: When retained alternates exist, resolve parent ownership explicitly via
+        // `liveParentOwnerSnapshotID` (falling back ONLY to an unambiguous exact match for legacy
+        // snapshots) so parent A NEVER overwrites active B or an unrelated third alternate C!
+        if !retainedAlternates.isEmpty {
+            enum ParentOwnerLocation {
+                case active
+                case alternate(Int)
+                case unknown
+            }
+            let ownerLocation: ParentOwnerLocation = {
+                if let ownerID = liveParentOwnerSnapshotID {
+                    if ownerID == activeSnapshotID {
+                        return .active
+                    }
+                    if let altIdx = retainedAlternates.firstIndex(where: { $0.id == ownerID }) {
+                        return .alternate(altIdx)
+                    }
+                }
+                // Legacy state without explicit owner ID: accept ONLY an unambiguous exact match.
+                let activeExact = Self.utf8Equal(draft.notes, incoming.notes)
+                    && Self.utf8EqualOptional(draft.customDiagnostics, incoming.customDiagnostics)
+                    && draft.textEditRevision == incoming.textEditRevision
+                    && draft.diagnosticsContentRevision == incoming.diagnosticsContentRevision
+                let matchingAltIndices = retainedAlternates.indices.filter { idx in
+                    let alt = retainedAlternates[idx]
+                    return Self.utf8Equal(alt.notes, incoming.notes)
+                        && Self.utf8EqualOptional(alt.customDiagnostics, incoming.customDiagnostics)
+                        && alt.textEditRevision == incoming.textEditRevision
+                        && alt.diagnosticsContentRevision == incoming.diagnosticsContentRevision
+                }
+                if activeExact && matchingAltIndices.isEmpty {
+                    liveParentOwnerSnapshotID = activeSnapshotID
+                    return .active
+                }
+                if !activeExact && matchingAltIndices.count == 1 {
+                    let idx = matchingAltIndices[0]
+                    liveParentOwnerSnapshotID = retainedAlternates[idx].id
+                    return .alternate(idx)
+                }
+                return .unknown
+            }()
+
+            switch ownerLocation {
+            case .alternate(let altIdx):
                 var alt = retainedAlternates[altIdx]
                 if incoming.textEditRevision > alt.textEditRevision {
                     alt.notes = incoming.notes
@@ -8090,16 +8462,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
                 retainedAlternates[altIdx] = alt
 
-                // Apply strictly newer explicit diagnostics consent across all versions so
-                // exporting the selected version respects the user's latest privacy choice
-                // without clobbering the selected version's independent notes or edited diagnostics.
-                let maxExistingDiagEditRev = max(
-                    draft.diagnosticsEditRevision,
-                    retainedAlternates.map(\.diagnosticsEditRevision).max() ?? 0
-                )
-                if incoming.explicitDiagnosticsChoice && incoming.diagnosticsEditRevision > maxExistingDiagEditRev {
+                if shouldPropagateGlobalExplicitDiag {
                     if draft.includeDiagnostics != incoming.includeDiagnostics ||
-                        draft.diagnosticsEditRevision != incoming.diagnosticsEditRevision {
+                        draft.diagnosticsEditRevision != incoming.diagnosticsEditRevision ||
+                        !draft.explicitDiagnosticsChoice {
                         draft.includeDiagnostics = incoming.includeDiagnostics
                         draft.diagnosticsEditRevision = incoming.diagnosticsEditRevision
                         draft.explicitDiagnosticsChoice = true
@@ -8113,12 +8479,75 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         stateChanged = true
                         effectiveZIPInputChanged = true
                     }
+                    propagateGlobalExplicitDiagnosticsAcrossAlternates()
                 }
                 include.state = draft.includeDiagnostics ? .on : .off
                 if effectiveZIPInputChanged {
                     invalidatePendingZIP()
                 }
                 return stateChanged
+
+            case .unknown:
+                // Ownership is unknown across multiple legacy versions: NEVER overwrite active B
+                // or unrelated alternate C; still propagate strictly newer explicit privacy consent
+                // and preserve distinct conflicting parent edits as a separate alternate.
+                let hasDistinctParentContent =
+                    (!incoming.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || incoming.userEditedDiagnostics)
+                    && !(Self.utf8Equal(draft.notes, incoming.notes) && Self.utf8EqualOptional(draft.customDiagnostics, incoming.customDiagnostics))
+                    && !retainedAlternates.contains {
+                        Self.utf8Equal($0.notes, incoming.notes) && Self.utf8EqualOptional($0.customDiagnostics, incoming.customDiagnostics)
+                    }
+                if hasDistinctParentContent {
+                    let newOwnerID = UUID()
+                    let newAlt = RetainedConflictSnapshot(
+                        id: newOwnerID,
+                        sampleSlot: MaterialSlot(text: "", originalURL: nil, provenance: "user-edited-fallback-sample", displayName: nil, resources: []),
+                        documentSlot: nil,
+                        previousDocumentSlot: nil,
+                        activeModeIndex: 0,
+                        includeDiagnostics: incoming.includeDiagnostics,
+                        diagnosticsEditRevision: incoming.diagnosticsEditRevision,
+                        diagnosticsContentRevision: incoming.diagnosticsContentRevision,
+                        explicitDiagnosticsChoice: incoming.explicitDiagnosticsChoice,
+                        userEditedDiagnostics: incoming.userEditedDiagnostics,
+                        customDiagnostics: incoming.customDiagnostics,
+                        notes: incoming.notes,
+                        textEditRevision: incoming.textEditRevision,
+                        notesCopiedFromParent: true
+                    )
+                    retainedAlternates.append(newAlt)
+                    liveParentOwnerSnapshotID = newOwnerID
+                    stateChanged = true
+                }
+                if shouldPropagateGlobalExplicitDiag {
+                    if draft.includeDiagnostics != incoming.includeDiagnostics ||
+                        draft.diagnosticsEditRevision != incoming.diagnosticsEditRevision ||
+                        !draft.explicitDiagnosticsChoice {
+                        draft.includeDiagnostics = incoming.includeDiagnostics
+                        draft.diagnosticsEditRevision = incoming.diagnosticsEditRevision
+                        draft.explicitDiagnosticsChoice = true
+                        provisionalDiagToggleRevision = nil
+                        sessionDiagnosticsToggleModified = true
+                        Self.recordLiveSessionDiagnosticsToggle(
+                            for: draft.incident.id,
+                            includeDiagnostics: draft.includeDiagnostics,
+                            revision: draft.diagnosticsEditRevision
+                        )
+                        stateChanged = true
+                        effectiveZIPInputChanged = true
+                    }
+                    propagateGlobalExplicitDiagnosticsAcrossAlternates()
+                }
+                include.state = draft.includeDiagnostics ? .on : .off
+                if effectiveZIPInputChanged {
+                    invalidatePendingZIP()
+                }
+                return stateChanged
+
+            case .active:
+                // Active snapshot owns the live parent; fall through to standard active merge and
+                // also propagate any strictly newer explicit privacy consent to alternates below.
+                break
             }
         }
 
@@ -8202,6 +8631,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             if !Self.utf8Equal(draft.notes, previousNotes) || !Self.utf8EqualOptional(draft.customDiagnostics, previousCustomDiagnostics) {
                 effectiveZIPInputChanged = true
             }
+        }
+        if !retainedAlternates.isEmpty {
+            propagateGlobalExplicitDiagnosticsAcrossAlternates()
         }
         include.state = draft.includeDiagnostics ? .on : .off
         if effectiveZIPInputChanged {
@@ -8371,7 +8803,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             mode.selectItem(at: 1)
             source.string = snapshot.source
             hasUserEditedLocalMaterials = true
-            activeSnapshotID = UUID()
+            rotateActiveSnapshotID()
             resourceSelectionRevision &+= 1
             clearOperationFailure()
             setStatus(.key("This is the file selected now, not a verified snapshot from the failure."))
@@ -8717,7 +9149,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         currentDoc.resources = targetURLs
                         self.documentSlot = currentDoc
                         self.hasUserEditedLocalMaterials = true
-                        self.activeSnapshotID = UUID()
+                        self.rotateActiveSnapshotID()
                         self.resourceSelectionRevision &+= 1
                         self.clearOperationFailure()
                         self.invalidatePendingZIP()
@@ -9432,13 +9864,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         // Build an explicit immutable revisioned handoff snapshot instead of mutating a shared
         // draft in place behind an already-open IncidentReportWindow.
         let handoff = IncidentDraft(draft.incident)
-        handoff.restoreNotes(draft.notes)
+        // F-09: Apply diagnostics inclusion BEFORE transferring notes via `adoptTransferredNotes`
+        // so untouched auto-generated default summaries reflect the editor's privacy opt-out!
+        handoff.includeDiagnostics = includeDiag
+        handoff.adoptTransferredNotes(draft.notes, isAutoGeneratedDefault: draft.isUsingAutoGeneratedDefaultNotes)
         handoff.textEditRevision = draft.textEditRevision
         handoff.diagnosticsEditRevision = draft.diagnosticsEditRevision
         handoff.diagnosticsContentRevision = draft.diagnosticsContentRevision
         handoff.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice
         handoff.userEditedDiagnostics = draft.userEditedDiagnostics
-        handoff.includeDiagnostics = includeDiag
         handoff.customDiagnostics = draft.customDiagnostics
         handoff.includeDocument = true
         handoff.attachmentResources = slot.resources
@@ -11096,18 +11530,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     for: draft.incident.id,
                     mergeWithExisting: Self.hasProtectedSpill(for: draft.incident.id)
                 )
-                Self.closedVerifiedBackingByIncident[draft.incident.id] = ClosedVerifiedSpillBacking(
+                Self.closedVerifiedBackingByIncident[draft.incident.id] = ClosedVerifiedSpillBacking.from(
                     filename: adopted.filename,
-                    stateVersion: adopted.state.stateVersion,
                     fileRevision: adopted.fileRevision,
-                    notes: adopted.state.notes,
-                    notesEditRevision: adopted.state.textEditRevision,
-                    includeDiagnostics: adopted.state.includeDiagnostics,
-                    diagnosticsEditRevision: adopted.state.diagnosticsEditRevision,
-                    explicitDiagnosticsChoice: adopted.state.explicitDiagnosticsChoice,
-                    userEditedDiagnostics: adopted.state.userEditedDiagnostics,
-                    customDiagnostics: adopted.state.customDiagnostics,
-                    diagnosticsContentRevision: adopted.state.diagnosticsContentRevision
+                    state: adopted.state
                 )
             }
         case .discardUnsavedOnly:

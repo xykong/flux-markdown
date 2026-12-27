@@ -939,3 +939,7 @@
 "There is no report content to save." = "没有可保存的报告内容。";
 "Saved report copy locally." = "已在本地保存报告副本。";
 "Could not save the report copy. Choose another save location or keep this window open." = "无法保存报告副本。请选择其他保存位置或保持此窗口打开。";
+"One of the current default Markdown app handlers could not be represented safely in the pre-repair recovery record. Check your default Markdown apps in Finder (Get Info > Open With) before retrying Quick Look repair." = "当前某个默认 Markdown 应用关联无法安全记录到修复前恢复账本中。请先在访达（显示简介 > 打开方式）中检查默认 Markdown 应用，然后再重试修复快速查看。";
+"One of the current default Markdown app handlers could not be represented safely in the pre-repair recovery record. Check your default Markdown apps in Finder (Get Info > Open With) before retrying `FluxMarkdown --repair-quicklook`." = "当前某个默认 Markdown 应用关联无法安全记录到修复前恢复账本中。请先在访达（显示简介 > 打开方式）中检查默认 Markdown 应用，然后再重试 `FluxMarkdown --repair-quicklook`。";
+"Could not create or open the lock file beside the editor baseline. Check that the folder is writable and no directory or conflicting item exists at the lock path, then retry `FluxMarkdown --reconcile-editor-state <path>`." = "无法在默认编辑器基线文件旁创建或打开锁文件。请确认该文件夹可写且锁文件路径不存在同名目录或冲突项目，然后重试 `FluxMarkdown --reconcile-editor-state <path>`。";
+"Saved an incomplete copy of the damaged report. The damaged snapshot was kept for reference." = "已保存损坏报告的不完整副本。原损坏快照仍已保留以供参考。";

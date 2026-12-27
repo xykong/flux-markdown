@@ -1963,6 +1963,8 @@ enum CLIErrorGuidance {
         switch stage {
         case "reconcile-lock-busy":
             nextStepKey = "Another Quick Look repair or editor reconciliation is currently holding the lock. Wait a moment and retry `FluxMarkdown --reconcile-editor-state <path>`."
+        case "reconcile-lock-failed":
+            nextStepKey = "Could not create or open the lock file beside the editor baseline. Check that the folder is writable and no directory or conflicting item exists at the lock path, then retry `FluxMarkdown --reconcile-editor-state <path>`."
         case "reconcile-restore-failed":
             nextStepKey = "Could not restore all default Markdown editor handlers from the baseline. Check your default app settings in Finder and retry `FluxMarkdown --reconcile-editor-state <path>`."
         default:
@@ -2155,6 +2157,8 @@ enum CLIErrorGuidance {
             nextStepKey = "An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Open FluxMarkdown and choose Keep Disabled Setting, or re-enable the extension in System Settings > Login Items & Extensions > Quick Look before retrying `FluxMarkdown --repair-quicklook`."
         } else if stage == "repair-startup-recovery" {
             nextStepKey = "An earlier Quick Look repair did not finish cleanly or its pending recovery record could not be read. Inspect System Settings > Login Items & Extensions > Quick Look, check `FluxMarkdown --quicklook-diagnostics` (pendingRepairLedger), and verify permissions in Application Support before retrying."
+        } else if stage == "repair-baseline-unrepresentable" {
+            nextStepKey = "One of the current default Markdown app handlers could not be represented safely in the pre-repair recovery record. Check your default Markdown apps in Finder (Get Info > Open With) before retrying `FluxMarkdown --repair-quicklook`."
         } else if stage == "repair-baseline-ledger" || stage == "repair-ledger-lock" {
             nextStepKey = "FluxMarkdown could not save a pre-repair recovery record before modifying Quick Look settings. Check disk space and permissions in Application Support, then retry `FluxMarkdown --repair-quicklook`."
         } else if stage == "repair-commit-ledger" {

@@ -1191,22 +1191,45 @@ struct MarkdownApp: App {
         presentAlert: ((NSAlert) -> NSApplication.ModalResponse)? = nil,
         reportIncident: ((IncidentDraft) -> Void)? = nil
     ) {
+        clearErrorHistoryWithRecovery(
+            clearAction: clearAction,
+            clearActionAsync: clearActionAsync,
+            presentAlert: presentAlert,
+            reportIncident: reportIncident,
+            existingDraft: nil
+        )
+    }
+
+    /// F-08: Carries the same recovery `IncidentDraft` across Try Again retries so user notes
+    /// edited in Review Feedback and explicit `Include diagnostics` opt-out choices are preserved.
+    private static func clearErrorHistoryWithRecovery(
+        clearAction: (() -> Bool)?,
+        clearActionAsync: ((@escaping (Bool) -> Void) -> Void)?,
+        presentAlert: ((NSAlert) -> NSApplication.ModalResponse)?,
+        reportIncident: ((IncidentDraft) -> Void)?,
+        existingDraft: IncidentDraft?
+    ) {
         let handleResult: (Bool) -> Void = { cleared in
             guard !cleared else { return }
-            let incident = ErrorIncident(
-                kind: .general,
-                source: .app,
-                phase: .failed,
-                environment: DiagnosticEnvironment.current(languagePreference: ErrorFeedback.preferenceProvider().uiLanguage),
-                settings: DiagnosticSettings.sanitize(ErrorFeedback.preferenceProvider().diagnosticSettings),
-                stage: "history-clear"
-            )
-            let draft = IncidentDraft(incident)
+            let draft: IncidentDraft
+            if let existingDraft {
+                draft = existingDraft
+            } else {
+                let incident = ErrorIncident(
+                    kind: .general,
+                    source: .app,
+                    phase: .failed,
+                    environment: DiagnosticEnvironment.current(languagePreference: ErrorFeedback.preferenceProvider().uiLanguage),
+                    settings: DiagnosticSettings.sanitize(ErrorFeedback.preferenceProvider().diagnosticSettings),
+                    stage: "history-clear"
+                )
+                draft = IncidentDraft(incident)
+            }
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = NSLocalizedString("Could Not Clear Error History", comment: "Clear error history failure title")
             alert.informativeText = NSLocalizedString("Previous error records could not be removed from disk and were kept in place. Check disk permissions and try again.", comment: "Clear error history failure body")
-            // Bind shared disclosure, diagnostic opt-out, and Review Feedback controls to the same frozen draft (H11-33).
+            // Bind shared disclosure, diagnostic opt-out, and Review Feedback controls to the same frozen draft (H11-33, F-08).
             alert.accessoryView = IncidentFeedbackControls(draft: draft)
             alert.addButton(withTitle: NSLocalizedString("Try Again", comment: "Retry button"))
             alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
@@ -1217,7 +1240,8 @@ struct MarkdownApp: App {
                     clearAction: clearAction,
                     clearActionAsync: clearActionAsync,
                     presentAlert: presentAlert,
-                    reportIncident: reportIncident
+                    reportIncident: reportIncident,
+                    existingDraft: draft
                 )
             } else if response == .alertSecondButtonReturn {
                 if let reportIncident {

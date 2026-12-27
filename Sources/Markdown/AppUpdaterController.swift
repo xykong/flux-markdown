@@ -198,7 +198,7 @@ final class UpdateRecoveryPanel: NSObject {
         let report = ErrorActionButton(title: ErrorFeedback.text("Report This Problem")) { [weak self] in
             self?.finish(.alertSecondButtonReturn)
         }
-        report.setAccessibilityHelp(ErrorFeedback.disclosure)
+        report.setAccessibilityHelp(ErrorFeedback.alertDisclosure(includeDiagnostics: draft.includeDiagnostics))
         let download = ErrorActionButton(title: ErrorFeedback.text("Download Latest Version")) { [weak self] in
             self?.finish(.alertFirstButtonReturn)
         }
@@ -243,9 +243,15 @@ final class UpdateRecoveryPanel: NSObject {
         details.addArrangedSubview(how)
         details.addArrangedSubview(instructions)
         details.setCustomSpacing(14, after: instructions)
-        details.addArrangedSubview(IncidentFeedbackControls(draft: draft, prepareMaterials: { [weak self] in
-            self?.finish(Self.materialsResponse)
-        }))
+        details.addArrangedSubview(IncidentFeedbackControls(
+            draft: draft,
+            prepareMaterials: { [weak self] in
+                self?.finish(Self.materialsResponse)
+            },
+            onIncludeDiagnosticsChanged: { [weak report] included in
+                report?.setAccessibilityHelp(ErrorFeedback.alertDisclosure(includeDiagnostics: included))
+            }
+        ))
 
         // Wrap expandable details in a bounded NSScrollView so expanding on compact displays
         // keeps primary actions, reporting, and Escape strictly inside the visible frame (H22-63).

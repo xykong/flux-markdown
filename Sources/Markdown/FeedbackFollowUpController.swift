@@ -5303,12 +5303,24 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private nonisolated static func reply(_ raw: [String: Any]) -> FeedbackReply? {
         guard let id = raw["id"] as? Int64, id > 0,
               let created = date(raw["created_at"]) else { return nil }
+        // F-13: Match `issue(_:)` body validation so unexpected non-string/non-null `body`
+        // values (or missing `body`) fail as a malformed page instead of silently synthesizing
+        // a blank reply and advancing the comment scan watermark past the corrupted comment!
+        let parsedBody: String
+        guard let rawBody = raw["body"] else { return nil }
+        if let strBody = rawBody as? String {
+            parsedBody = String(strBody.prefix(4000))
+        } else if rawBody is NSNull {
+            parsedBody = ""
+        } else {
+            return nil
+        }
         let rawLogin = ((raw["user"] as? [String: Any])?["login"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let author = (rawLogin?.isEmpty == false) ? rawLogin! : ""
         return FeedbackReply(
             id: id,
             author: author,
-            body: String((raw["body"] as? String ?? "").prefix(4000)),
+            body: parsedBody,
             createdAt: created,
             updatedAt: date(raw["updated_at"])
         )

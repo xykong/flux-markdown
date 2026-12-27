@@ -66,6 +66,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         var spilledSnapshotURL: URL?
         var storageGeneration: UInt64 = 0
         var committedSpillGeneration: UInt64 = 0
+        /// F-05: Monotonic async spill/verify attempt token kept distinct from actual file
+        /// `storageGeneration` so verified duplicate saves never desynchronize `storageGeneration`
+        /// from `committedSpillGeneration` and defeat RAM budget eviction or rescan refreshes.
+        var spillAttemptToken: UInt64 = 0
         var metadataRevision: UInt64 = 0
         var pendingUnindexedSpillURL: URL? = nil
         var pendingUnindexedSpillGeneration: UInt64? = nil
@@ -646,7 +650,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     revision: diagnosticsEditRevision
                 )
                 retireStaleBrowserActionFailureIfNeeded()
-                notifyOpenMaterialsWindow()
+                // F-10: When explicitly turning diagnostics back on for a restored general draft
+                // whose generated diagnostics were omitted and never user-edited, initialize them,
+                // advance content revision, and synchronize any open materials window!
+                if includeDiagnostics && !userEditedDiagnostics && diagnostics.isEmpty && !hasInitializedDiagnostics {
+                    regenerateDiagnosticsIfNeededAfterRecovery(for: trackingIncident.id, advanceContentRevision: true)
+                } else {
+                    notifyOpenMaterialsWindow()
+                }
             }
         }
     }
@@ -876,7 +887,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     private nonisolated static let maxFailedSavePendingMarkerBytes = 256 * 1024
     private nonisolated static let failedSavePendingMarkerPrefix = "failed-save-pending-"
     private static let failedCopyRetryErrorKey = "Could not copy the report. Select the text or save it instead."
-    private nonisolated static let corruptedSnapshotWarningKey = "This saved report snapshot appears damaged or truncated on disk. Review any remaining text carefully before copying or saving an incomplete copy."
+    nonisolated static let corruptedSnapshotWarningKey = "This saved report snapshot appears damaged or truncated on disk. Review any remaining text carefully before copying or saving an incomplete copy."
     private static var maxFailedSaveInMemoryBytes: Int { maxFailedSaveInMemoryBytesForTesting ?? (8 * 1024 * 1024) }
 
     /// Single version-aware decoder shared by EVERY failed-save index read, merge, and cleanup
@@ -2908,6 +2919,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 continue
                             }
                             let ownerAlive = (marker.ownerPID > 0) && (Darwin.kill(marker.ownerPID, 0) == 0 || errno == EPERM)
+                            // F-07: Apply retirement checks by ID, generation, and filename BEFORE
+                            // promoting any pending write marker so a dismissed entry whose payload
+                            // deletion failed can never resurrect while cleanup remains retryable!
+                            let isRetiredMarker = retiredFilenames.contains(marker.spilledFilename)
+                                || (retiredGenByID[marker.id].map { $0 >= marker.storageGeneration } ?? false)
+                            if isRetiredMarker {
+                                if !ownerAlive {
+                                    try? FileManager.default.removeItem(at: fileURL)
+                                }
+                                continue
+                            }
                             let payloadURL = spillDir.appendingPathComponent(marker.spilledFilename)
                             let payloadStatus = Self.classifySpillPayloadOnWorker(
                                 at: payloadURL,
@@ -3008,6 +3030,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         }
                         if !promotedMarkerByID.isEmpty {
                             for (promotedID, info) in promotedMarkerByID {
+                                let isRetiredPromoted = retiredFilenames.contains(info.record.spilledFilename)
+                                    || (retiredGenByID[promotedID].map { $0 >= info.record.effectiveStorageGeneration } ?? false)
+                                if isRetiredPromoted {
+                                    markerURLsToDeleteAfterIndexPublish.append(info.markerURL)
+                                    continue
+                                }
                                 if let existingCommitted = committedGenByID[promotedID], existingCommitted >= info.record.effectiveStorageGeneration {
                                     markerURLsToDeleteAfterIndexPublish.append(info.markerURL)
                                     continue
@@ -3599,8 +3627,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Generates fresh base diagnostics for `incidentID` after restoring a notes-only unsent draft
-    /// when diagnostics inclusion is enabled and no custom payload exists (H-20).
-    func regenerateDiagnosticsIfNeededAfterRecovery(for incidentID: UUID) {
+    /// when diagnostics inclusion is enabled and no custom payload exists (H-20, F-10).
+    func regenerateDiagnosticsIfNeededAfterRecovery(for incidentID: UUID, advanceContentRevision: Bool = false) {
         guard !isDiscardingDraft,
               trackingIncident.id == incidentID,
               includeDiagnostics,
@@ -3630,6 +3658,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         diagnostics = base
         hasInitializedDiagnostics = true
         userEditedDiagnostics = false
+        if advanceContentRevision {
+            diagnosticsContentRevision = ErrorFeedback.nextEditRevision(for: incidentID)
+        }
         isApplyingGeneratedDiagnostics = false
         notifyOpenMaterialsWindow()
     }
@@ -3944,6 +3975,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
 
+    /// F-06: Returns true whenever a failed-save row needs material reassembly and no live parent
+    /// owns its origin incident — regardless of whether the failed text snapshot is corrupted!
+    func canRestoreLinkedMaterialsForFailedReportSave(_ failedSaveID: UUID) -> Bool {
+        guard let failedSave = findFailedReportSave(failedSaveID) else { return false }
+        return failedSave.needsMaterialReassembly && !hasLiveParentReportSnapshot(for: failedSave.originIncidentID)
+    }
+
     /// H-09: Opens/restores the linked on-disk spill materials for a failed archive report save
     /// WITHOUT dismissing the failed-save row, so users can inspect and recover both!
     @discardableResult
@@ -3978,7 +4016,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     private struct DuplicateSpillVerifyRequest {
         let entryID: UUID
-        let storageGeneration: UInt64
+        let attemptToken: UInt64
+        let existingStorageGeneration: UInt64
+        let replacementStorageGeneration: UInt64
         let existingURL: URL
         let replacementURL: URL
         let incomingSnapshot: String
@@ -4036,6 +4076,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let spillDir = Self.failedSaveSpillDirectory
         struct SpillCandidate {
             let entryID: UUID
+            let attemptToken: UInt64
             let storageGeneration: UInt64
             let snapshot: String
             let targetURL: URL
@@ -4054,6 +4095,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                   !entry.isSpillWriteInFlight,
                   !entry.snapshot.isEmpty else { return }
             entry.isSpillWriteInFlight = true
+            entry.spillAttemptToken &+= 1
+            let attemptToken = entry.spillAttemptToken
             let gen = entry.storageGeneration
             let target = spillDir.appendingPathComponent("failed-save-\(entry.id.uuidString)-g\(gen).md")
             let obsolete = remainingObsolete.removeValue(forKey: entry.id)
@@ -4061,6 +4104,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let strippedRec = makePersistedRecord(for: entry, spilledFilename: target.lastPathComponent, storageGenerationOverride: gen, isOverflow: isOverflow, stripOversizedParentNotes: true)
             candidates.append(SpillCandidate(
                 entryID: entry.id,
+                attemptToken: attemptToken,
                 storageGeneration: gen,
                 snapshot: entry.snapshot,
                 targetURL: target,
@@ -4445,15 +4489,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
                 if let dupOut = duplicateOutcome {
                     if let current = self.findFailedReportSave(dupOut.request.entryID),
-                       current.storageGeneration == dupOut.request.storageGeneration {
+                       current.spillAttemptToken == dupOut.request.attemptToken {
                         self.mutateFailedReportSave(dupOut.request.entryID) { item in
                             item.isSpillWriteInFlight = false
                             if let finalURL = dupOut.finalURL, dupOut.payloadSucceeded {
                                 if indexSaved {
+                                    let verifiedGen = dupOut.repaired
+                                        ? dupOut.request.replacementStorageGeneration
+                                        : dupOut.request.existingStorageGeneration
                                     item.spilledSnapshotURL = finalURL
-                                    if dupOut.repaired {
-                                        item.committedSpillGeneration = dupOut.request.storageGeneration
-                                    }
+                                    item.storageGeneration = verifiedGen
+                                    item.committedSpillGeneration = verifiedGen
                                     item.pendingUnindexedSpillURL = nil
                                     item.pendingUnindexedSpillGeneration = nil
                                     if item.metadataRevision > (publishedMetadataRevByID[item.id] ?? 0) {
@@ -4462,8 +4508,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 } else if dupOut.repaired {
                                     // H28-10: Keep usable incoming snapshot AND generation-matched
                                     // pending URL when replacement write succeeded but index failed!
+                                    item.storageGeneration = dupOut.request.replacementStorageGeneration
                                     item.pendingUnindexedSpillURL = finalURL
-                                    item.pendingUnindexedSpillGeneration = dupOut.request.storageGeneration
+                                    item.pendingUnindexedSpillGeneration = dupOut.request.replacementStorageGeneration
                                     if item.snapshot.isEmpty {
                                         item.snapshot = dupOut.request.incomingSnapshot
                                     }
@@ -4485,6 +4532,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 for candidate in candidates {
                     let payloadOK = payloadSucceededByEntryID[candidate.entryID] ?? false
                     if let current = self.findFailedReportSave(candidate.entryID),
+                       current.spillAttemptToken == candidate.attemptToken,
                        current.storageGeneration == candidate.storageGeneration {
                         self.mutateFailedReportSave(candidate.entryID) { item in
                             item.isSpillWriteInFlight = false
@@ -4632,24 +4680,30 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             failedReportSaves[existingIdx].lastRetryErrorKey = entry.lastRetryErrorKey
             failedReportSaves[existingIdx].metadataRevision &+= 1
             if let existingSpillURL = failedReportSaves[existingIdx].spilledSnapshotURL, !entry.snapshot.isEmpty {
-                // H28-10: Retain incoming snapshot against the active generation until verified/committed!
+                // H28-10 & F-05: Retain incoming snapshot against a distinct async attempt token
+                // while keeping `storageGeneration` bound strictly to the actual backing file
+                // (advancing to `replacementGen` only if verification fails and repair writes it)!
                 failedReportSaves[existingIdx].snapshot = entry.snapshot
-                failedReportSaves[existingIdx].storageGeneration &+= 1
+                failedReportSaves[existingIdx].spillAttemptToken &+= 1
                 failedReportSaves[existingIdx].isSpillWriteInFlight = true
-                let nextGen = failedReportSaves[existingIdx].storageGeneration
-                let replacementURL = spillDir.appendingPathComponent("failed-save-\(failedReportSaves[existingIdx].id.uuidString)-g\(nextGen).md")
+                let attemptToken = failedReportSaves[existingIdx].spillAttemptToken
+                let existingGen = failedReportSaves[existingIdx].storageGeneration
+                let replacementGen = existingGen &+ 1
+                let replacementURL = spillDir.appendingPathComponent("failed-save-\(failedReportSaves[existingIdx].id.uuidString)-g\(replacementGen).md")
                 let existingRow = failedReportSaves[existingIdx]
                 duplicateVerifyReq = DuplicateSpillVerifyRequest(
                     entryID: existingRow.id,
-                    storageGeneration: nextGen,
+                    attemptToken: attemptToken,
+                    existingStorageGeneration: existingGen,
+                    replacementStorageGeneration: replacementGen,
                     existingURL: existingSpillURL,
                     replacementURL: replacementURL,
                     incomingSnapshot: entry.snapshot,
                     expectedByteSize: existingRow.snapshotByteSize,
                     expectedDigest: existingRow.snapshotDigestSHA256,
                     isOverflow: false,
-                    replacementRecord: makePersistedRecord(for: existingRow, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: nextGen, isOverflow: false, stripOversizedParentNotes: false),
-                    strippedReplacementRecord: makePersistedRecord(for: existingRow, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: nextGen, isOverflow: false, stripOversizedParentNotes: true)
+                    replacementRecord: makePersistedRecord(for: existingRow, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: replacementGen, isOverflow: false, stripOversizedParentNotes: false),
+                    strippedReplacementRecord: makePersistedRecord(for: existingRow, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: replacementGen, isOverflow: false, stripOversizedParentNotes: true)
                 )
             } else if failedReportSaves[existingIdx].isSpillWriteInFlight {
                 // H29-08: Coalesce identical duplicate while generation `g` is already spilling
@@ -4683,23 +4737,28 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             existing.lastRetryErrorKey = entry.lastRetryErrorKey
             existing.metadataRevision &+= 1
             if let existingSpillURL = existing.spilledSnapshotURL, !entry.snapshot.isEmpty {
-                // H28-10: Retain incoming snapshot for overflow duplicate rows as well!
+                // H28-10 & F-05: Keep `storageGeneration` bound to the actual backing file on overflow
+                // duplicates as well, separating async attempt identity via `spillAttemptToken`!
                 existing.snapshot = entry.snapshot
-                existing.storageGeneration &+= 1
+                existing.spillAttemptToken &+= 1
                 existing.isSpillWriteInFlight = true
-                let nextGen = existing.storageGeneration
-                let replacementURL = spillDir.appendingPathComponent("failed-save-\(existing.id.uuidString)-g\(nextGen).md")
+                let attemptToken = existing.spillAttemptToken
+                let existingGen = existing.storageGeneration
+                let replacementGen = existingGen &+ 1
+                let replacementURL = spillDir.appendingPathComponent("failed-save-\(existing.id.uuidString)-g\(replacementGen).md")
                 duplicateVerifyReq = DuplicateSpillVerifyRequest(
                     entryID: existing.id,
-                    storageGeneration: nextGen,
+                    attemptToken: attemptToken,
+                    existingStorageGeneration: existingGen,
+                    replacementStorageGeneration: replacementGen,
                     existingURL: existingSpillURL,
                     replacementURL: replacementURL,
                     incomingSnapshot: entry.snapshot,
                     expectedByteSize: existing.snapshotByteSize,
                     expectedDigest: existing.snapshotDigestSHA256,
                     isOverflow: false,
-                    replacementRecord: makePersistedRecord(for: existing, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: nextGen, isOverflow: false, stripOversizedParentNotes: false),
-                    strippedReplacementRecord: makePersistedRecord(for: existing, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: nextGen, isOverflow: false, stripOversizedParentNotes: true)
+                    replacementRecord: makePersistedRecord(for: existing, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: replacementGen, isOverflow: false, stripOversizedParentNotes: false),
+                    strippedReplacementRecord: makePersistedRecord(for: existing, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: replacementGen, isOverflow: false, stripOversizedParentNotes: true)
                 )
             } else if existing.isSpillWriteInFlight {
                 // H29-08: Coalesce identical overflow duplicate while spill is already in flight.
@@ -5179,8 +5238,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let replaceConfirmProvider = replaceConfirmationProviderForTesting
         // Capture destination expectation AT confirmation so independent files created or changed
         // before queued write execution are never overwritten silently (H25-04, H28-04).
+        enum PostSuccessRowDisposition {
+            case retireRow
+            case preserveWithoutMaterials
+            case preserveCorruptedSalvage
+        }
         let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
-        let performWrite: (FailedReportSave, String, Bool) -> Void = { [weak self] liveEntry, finalSnapshot, preserveRowAfterSuccess in
+        let performWrite: (FailedReportSave, String, PostSuccessRowDisposition) -> Void = { [weak self] liveEntry, finalSnapshot, postSuccessDisposition in
             let finalBytes = Data(finalSnapshot.utf8)
             DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, releaseQueue in
                 if isSuperseded() {
@@ -5271,13 +5335,21 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     )
                     if isLatestRetry {
                         if ok {
-                            if preserveRowAfterSuccess {
+                            switch postSuccessDisposition {
+                            case .preserveCorruptedSalvage:
+                                // F-15: Preserve the damaged-source warning on the row and report
+                                // an incomplete-copy salvage rather than claiming missing materials!
+                                self.mutateFailedReportSave(id) { item in
+                                    item.lastRetryErrorKey = Self.corruptedSnapshotWarningKey
+                                }
+                                self.setManagedStatusKey("Saved an incomplete copy of the damaged report. The damaged snapshot was kept for reference.")
+                            case .preserveWithoutMaterials:
                                 let msgKey = "Saved the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later."
                                 self.mutateFailedReportSave(id) { item in
                                     item.lastRetryErrorKey = msgKey
                                 }
                                 self.setManagedStatusKey(msgKey)
-                            } else {
+                            case .retireRow:
                                 self.removeFailedReportSaveAndBackfill(id)
                                 if matchesActiveDraft {
                                     self.setManagedStatusKey("Report saved.")
@@ -5329,11 +5401,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 return
             }
             if liveEntry.snapshotCorrupted && allowCorruptedSalvage {
-                performWrite(liveEntry, baseSnapshot, true)
+                performWrite(liveEntry, baseSnapshot, .preserveCorruptedSalvage)
                 return
             }
             if liveEntry.needsMaterialReassembly && reportOnly {
-                performWrite(liveEntry, baseSnapshot, true)
+                performWrite(liveEntry, baseSnapshot, .preserveWithoutMaterials)
                 return
             }
             if liveEntry.needsMaterialReassembly {
@@ -5363,7 +5435,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     } else {
                         // H30-02 & H-03: Save ONLY the stored frozen snapshot bytes directly AND
                         // preserve the unresolved row because reproduction materials were omitted!
-                        performWrite(liveEntry, baseSnapshot, true)
+                        performWrite(liveEntry, baseSnapshot, .preserveWithoutMaterials)
                         return
                     }
                 } else {
@@ -5461,7 +5533,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 return
                             }
                             let effectiveBase = capturedLiveParent?.baseBody ?? baseSnapshot
-                            performWrite(currentEntry, effectiveBase + (supplement.markdown ?? ""), false)
+                            performWrite(currentEntry, effectiveBase + (supplement.markdown ?? ""), .retireRow)
                         case .failure:
                             DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .failed)
                             self.mutateFailedReportSave(id) { item in
@@ -5477,7 +5549,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     }
                 }
             } else {
-                performWrite(liveEntry, baseSnapshot, false)
+                performWrite(liveEntry, baseSnapshot, .retireRow)
             }
         }
     }
@@ -6955,7 +7027,7 @@ struct FeedbackView: View {
                                 .font(.caption)
                                 .foregroundColor(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text(ErrorFeedback.disclosure)
+                            Text(ErrorFeedback.alertDisclosure(includeDiagnostics: draft.recoveredDraftsScanFailure?.includeDiagnostics ?? true))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -7022,7 +7094,7 @@ struct FeedbackView: View {
                                                 .font(.caption2)
                                                 .foregroundColor(.primary)
                                                 .fixedSize(horizontal: false, vertical: true)
-                                            Text(ErrorFeedback.disclosure)
+                                            Text(ErrorFeedback.alertDisclosure(includeDiagnostics: discardFailure.includeDiagnostics))
                                                 .font(.caption2)
                                                 .foregroundColor(.secondary)
                                                 .fixedSize(horizontal: false, vertical: true)
@@ -7097,7 +7169,7 @@ struct FeedbackView: View {
                                 .font(.caption)
                                 .foregroundColor(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text(ErrorFeedback.disclosure)
+                            Text(ErrorFeedback.alertDisclosure(includeDiagnostics: draft.includeClearFailureDiagnostics))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -7130,7 +7202,7 @@ struct FeedbackView: View {
                                 .font(.caption)
                                 .foregroundColor(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text(ErrorFeedback.disclosure)
+                            Text(ErrorFeedback.alertDisclosure(includeDiagnostics: draft.includeDiscardFailureDiagnostics))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -7167,7 +7239,7 @@ struct FeedbackView: View {
                             Text(cleanupFailure.label)
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
-                            Text(ErrorFeedback.disclosure)
+                            Text(ErrorFeedback.alertDisclosure(includeDiagnostics: cleanupFailure.includeDiagnostics))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -7204,7 +7276,7 @@ struct FeedbackView: View {
                                 .font(.caption)
                                 .foregroundColor(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text(ErrorFeedback.disclosure)
+                            Text(ErrorFeedback.alertDisclosure(includeDiagnostics: actionFailure.includeDiagnostics))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -7254,7 +7326,7 @@ struct FeedbackView: View {
                                 .font(.caption)
                                 .foregroundColor(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text(ErrorFeedback.disclosure)
+                            Text(ErrorFeedback.alertDisclosure(includeDiagnostics: draft.failedSaveInventoryFailure?.includeDiagnostics ?? true))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -7298,7 +7370,7 @@ struct FeedbackView: View {
                             Text(spillCleanup.filename)
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
-                            Text(ErrorFeedback.disclosure)
+                            Text(ErrorFeedback.alertDisclosure(includeDiagnostics: spillCleanup.includeDiagnostics))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -7340,7 +7412,7 @@ struct FeedbackView: View {
                                     .foregroundColor(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            Text(ErrorFeedback.disclosure)
+                            Text(ErrorFeedback.alertDisclosure(includeDiagnostics: failedSave.includeFailureDiagnostics))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -7399,12 +7471,14 @@ struct FeedbackView: View {
                                             allowChangedMaterials: failedSave.materialsDriftDetected
                                         )
                                     }
-                                    if failedSave.needsMaterialReassembly && !draft.hasLiveParentReportSnapshot(for: failedSave.originIncidentID) {
-                                        Button(feedbackText("Restore Saved Materials")) {
-                                            _ = draft.restoreLinkedMaterialsForFailedReportSave(failedSave.id)
-                                        }
-                                        .disabled(draft.isDiscardingDraft)
+                                }
+                                // F-06: Offer linked saved-materials recovery independently of text
+                                // integrity whenever reassembly is needed and no live parent owns it!
+                                if draft.canRestoreLinkedMaterialsForFailedReportSave(failedSave.id) {
+                                    Button(feedbackText("Restore Saved Materials")) {
+                                        _ = draft.restoreLinkedMaterialsForFailedReportSave(failedSave.id)
                                     }
+                                    .disabled(draft.isDiscardingDraft)
                                 }
                                 if failedSave.needsMaterialReassembly && failedSave.materialReadFailed {
                                     Button(feedbackText("Save Report Only…")) {

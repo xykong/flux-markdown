@@ -316,6 +316,9 @@ struct QuickLookRepairResult {
         if let startupUnresolved = errors.first(where: { $0 == "repair-startup-recovery-unresolved" || $0 == "repair-startup-recovery-divergent-election" }) {
             return startupUnresolved
         }
+        if let baselineUnrepresentable = errors.first(where: { $0 == "repair-baseline-unrepresentable" }) {
+            return baselineUnrepresentable
+        }
         if let baselineLedger = errors.first(where: { $0 == "repair-baseline-ledger-failed" }) {
             return baselineLedger
         }
@@ -402,6 +405,8 @@ struct QuickLookRepairResult {
             return "repair-ledger-lock-busy"
         case "repair-ledger-lock-failed":
             return "repair-ledger-lock"
+        case "repair-baseline-unrepresentable":
+            return "repair-baseline-unrepresentable"
         case "repair-baseline-ledger-failed":
             return "repair-baseline-ledger"
         case "repair-commit-ledger-failed":
@@ -422,7 +427,7 @@ struct QuickLookRepairResult {
         if entry == "invalid-app-or-editor-state" {
             return CocoaError(.fileReadNoSuchFile)
         }
-        if entry == "preview-order-readback-failed" {
+        if entry == "preview-order-readback-failed" || entry == "repair-baseline-unrepresentable" {
             return CocoaError(.fileReadCorruptFile)
         }
         if entry == "repair-ledger-lock-busy" {
@@ -2542,6 +2547,14 @@ enum QuickLookRegistration {
             if let priorFlag { payload["preUserHasOrdered"] = priorFlag }
             if orderWritten || orderIntent { payload["writtenDisplayOrder"] = targetOrder }
             if flagWritten || flagIntent { payload["writtenUserHasOrdered"] = true }
+            // F-04: Validate active schema-v2 ledger payloads against the startup reader's exact
+            // schema & identifier rules BEFORE persisting so repair never writes an active rollback
+            // ledger that startup recovery will classify as invalid and refuse!
+            if txState == "active" {
+                guard validateCompleteActiveV2Ledger(payload) else {
+                    return nil
+                }
+            }
             guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
                   data.count <= Self.maxLedgerBytes else {
                 return nil
@@ -2565,6 +2578,14 @@ enum QuickLookRegistration {
                 }
             }
             return (try? data.write(to: targetURL, options: .atomic)) != nil
+        }
+
+        // F-04: Validate the assembled editor and split-role maps against the active-ledger
+        // reader's strict identifier grammar BEFORE writing a rollback ledger or invoking
+        // `lsregister -f`, surfacing an actionable failure with zero system mutations.
+        guard validEditorState(effectiveLedgerEditors) && validEditorRoleMap(serializedPreEditorRoles) else {
+            result.errors.append("repair-baseline-unrepresentable")
+            return result
         }
 
         // B05: ALWAYS persist the pre-registration editor baseline & intent BEFORE `lsregister -f`
@@ -3798,8 +3819,10 @@ enum QuickLookRegistration {
         switch lockOutcome {
         case .acquired(let result):
             return result
-        case .lockBusy, .lockFailed:
+        case .lockBusy:
             return .failed(stage: "reconcile-lock-busy", reason: .operationFailed)
+        case .lockFailed:
+            return .failed(stage: "reconcile-lock-failed", reason: .operationFailed)
         }
     }
 
@@ -3860,6 +3883,14 @@ final class QuickLookRepairController {
                 incident: incident,
                 guidance: "Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and try again.",
                 recoveryTitle: "Try Again",
+                recovery: retry
+            )
+        }
+        if result.failureStage == "repair-baseline-unrepresentable" {
+            return FailurePresentation(
+                incident: incident,
+                guidance: "One of the current default Markdown app handlers could not be represented safely in the pre-repair recovery record. Check your default Markdown apps in Finder (Get Info > Open With) before retrying Quick Look repair.",
+                recoveryTitle: "Repair Quick Look",
                 recovery: retry
             )
         }

@@ -268,7 +268,7 @@ struct StarReminderCard: View {
                                 draft.includeDiagnostics = value
                             }
                         ))
-                        Text(ErrorFeedback.disclosure)
+                        Text(ErrorFeedback.alertDisclosure(includeDiagnostics: includeDiagnostics))
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         if copyFailed {

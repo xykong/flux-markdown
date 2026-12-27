@@ -4,13 +4,19 @@ final class IncidentFeedbackControls: NSStackView {
     private let draft: IncidentDraft
     private let infoLabel: NSTextField
     private let includeCheckbox: NSButton
+    private let onIncludeDiagnosticsChanged: ((Bool) -> Void)?
     internal var disclosureTextForTesting: String { infoLabel.stringValue }
     internal func setIncludeDiagnosticsForTesting(_ enabled: Bool) {
         includeCheckbox.state = enabled ? .on : .off
         toggle(includeCheckbox)
     }
-    init(draft: IncidentDraft, prepareMaterials: (() -> Void)? = nil) {
+    init(
+        draft: IncidentDraft,
+        prepareMaterials: (() -> Void)? = nil,
+        onIncludeDiagnosticsChanged: ((Bool) -> Void)? = nil
+    ) {
         self.draft = draft
+        self.onIncludeDiagnosticsChanged = onIncludeDiagnosticsChanged
         // QS-09: Prepare default summary notes before presenting review controls so the preview
         // matches what will be submitted and clearing the field stays empty.
         draft.prepareDefaultContent()
@@ -46,6 +52,7 @@ final class IncidentFeedbackControls: NSStackView {
         let updated = ErrorFeedback.alertDisclosure(includeDiagnostics: draft.includeDiagnostics)
         infoLabel.stringValue = updated
         includeCheckbox.setAccessibilityHelp(updated)
+        onIncludeDiagnosticsChanged?(draft.includeDiagnostics)
     }
     internal func previewedReviewReportForTesting() -> String {
         draft.prepareDefaultContent()
