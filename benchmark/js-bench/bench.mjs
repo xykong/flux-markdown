@@ -89,6 +89,11 @@ const BENCH_RUNS = parseStrictIntArg('--iterations', getArg('--iterations', '10'
 const COLD_WARMUP_RUNS = parseStrictIntArg('--cold-warmup', getArg('--cold-warmup', '3'), 0);
 const COLD_BENCH_RUNS = parseStrictIntArg('--cold-iterations', getArg('--cold-iterations', String(BENCH_RUNS)), 1);
 const FIXTURE_FILTER = getArg('--fixture', null); // e.g. "03-medium-code"
+export const DEFAULT_SAMPLE_TIMEOUT_MS = parseStrictIntArg(
+  'BENCH_SAMPLE_TIMEOUT_MS',
+  process.env.BENCH_SAMPLE_TIMEOUT_MS ?? '60000',
+  1
+);
 
 // ─── Statistics helpers ──────────────────────────────────────────────────────
 function stats(samples) {
@@ -474,23 +479,65 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
 }
 
 // ─── Run one fixture on an existing page ─────────────────────────────────────
-async function measureOnPage(page, fixtureContent, fixtureName) {
-  // Inject instrumentation if not done
-  const instrumented = await page.evaluate(() => window.__benchmarkInstrumented === true);
-  if (!instrumented) {
-    await page.evaluate(INSTRUMENT_SCRIPT);
+// R40 F-09: Bound every benchmark render sample with a Node-side deadline so a stalled
+// renderMarkdown() promise closes the affected page and fails cleanly with fixture + iteration!
+export async function measureOnPage(page, fixtureContent, fixtureName, measureOptions = {}) {
+  const iterationLabel = String(measureOptions?.iterationLabel || 'sample');
+  const rawTimeout = measureOptions?.timeoutMs ?? DEFAULT_SAMPLE_TIMEOUT_MS;
+  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_SAMPLE_TIMEOUT_MS;
+
+  const sampleWork = (async () => {
+    // Inject instrumentation if not done
+    const instrumented = await page.evaluate(() => window.__benchmarkInstrumented === true);
+    if (!instrumented) {
+      await page.evaluate(INSTRUMENT_SCRIPT);
+    }
+
+    const options = fixtureName.endsWith('.tsv')
+      ? { theme: 'light', context: 'quicklook', format: 'tsv' }
+      : { theme: 'light', context: 'quicklook' };
+
+    return await page.evaluate(
+      async ({ text, opts }) => {
+        return await window.renderMarkdownBench(text, opts);
+      },
+      { text: fixtureContent, opts: options }
+    );
+  })();
+
+  let timer = null;
+  let timedOut = false;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(
+        new Error(
+          `Benchmark render sample timed out after ${timeoutMs}ms for ${fixtureName} [${iterationLabel}]`
+        )
+      );
+    }, timeoutMs);
+  });
+
+  let result;
+  try {
+    result = await Promise.race([sampleWork, timeoutPromise]);
+  } catch (err) {
+    if (timedOut) {
+      // Prevent an unhandled rejection if closing the page rejects the pending evaluate() call.
+      sampleWork.catch(() => {});
+      if (page && typeof page.close === 'function') {
+        await Promise.race([
+          Promise.resolve(page.close()).catch(() => {}),
+          new Promise((resolveClose) => setTimeout(resolveClose, 2000)),
+        ]);
+      }
+    }
+    throw err;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
   }
-
-  const options = fixtureName.endsWith('.tsv')
-    ? { theme: 'light', context: 'quicklook', format: 'tsv' }
-    : { theme: 'light', context: 'quicklook' };
-
-  const result = await page.evaluate(
-    async ({ text, opts }) => {
-      return await window.renderMarkdownBench(text, opts);
-    },
-    { text: fixtureContent, opts: options }
-  );
 
   validatePhaseTimings(result, fixtureName);
   return result;
@@ -521,45 +568,51 @@ async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureName) {
   console.log(`     Cold runs (${COLD_WARMUP_RUNS} browser warmup + ${COLD_BENCH_RUNS} measured)...`);
   const coldTotal = COLD_WARMUP_RUNS + COLD_BENCH_RUNS;
   for (let i = 0; i < coldTotal; i++) {
+    const tag = i < COLD_WARMUP_RUNS ? `cold-warmup-${i}` : `cold-${i - COLD_WARMUP_RUNS}`;
     const page = await browser.newPage();
-    await page.goto(baseUrl);
-    await waitForRenderer(page);
-    await page.evaluate(INSTRUMENT_SCRIPT);
+    let result;
+    try {
+      await page.goto(baseUrl);
+      await waitForRenderer(page);
+      await page.evaluate(INSTRUMENT_SCRIPT);
 
-    const result = await measureOnPage(page, content, fixtureName);
-    await page.close();
+      result = await measureOnPage(page, content, fixtureName, { iterationLabel: tag });
+    } finally {
+      await page.close().catch(() => {});
+    }
 
     if (i >= COLD_WARMUP_RUNS) {
       coldSamples.push(result.t_js_total_ms);
       allRuns.push({ run_type: 'cold', iteration: i - COLD_WARMUP_RUNS, ...result });
     }
 
-    const tag = i < COLD_WARMUP_RUNS ? `(warmup-${i})` : `cold-${i - COLD_WARMUP_RUNS}`;
     process.stdout.write(`     [${tag}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
   }
 
   // ── WARM runs (same page, multiple renders) ──────────────────────────────
   console.log(`     Warm runs (${WARMUP_RUNS} warmup + ${BENCH_RUNS} measured)...`);
   const warmPage = await browser.newPage();
-  await warmPage.goto(baseUrl);
-  await waitForRenderer(warmPage);
-  await warmPage.evaluate(INSTRUMENT_SCRIPT);
+  try {
+    await warmPage.goto(baseUrl);
+    await waitForRenderer(warmPage);
+    await warmPage.evaluate(INSTRUMENT_SCRIPT);
 
-  // Warmup on the warm page
-  for (let i = 0; i < WARMUP_RUNS; i++) {
-    const result = await measureOnPage(warmPage, content, fixtureName);
-    process.stdout.write(`     [warmup-${i}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
+    // Warmup on the warm page
+    for (let i = 0; i < WARMUP_RUNS; i++) {
+      const result = await measureOnPage(warmPage, content, fixtureName, { iterationLabel: `warmup-${i}` });
+      process.stdout.write(`     [warmup-${i}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
+    }
+
+    // Measured warm runs
+    for (let i = 0; i < BENCH_RUNS; i++) {
+      const result = await measureOnPage(warmPage, content, fixtureName, { iterationLabel: `warm-${i}` });
+      warmSamples.push(result.t_js_total_ms);
+      allRuns.push({ run_type: 'warm', iteration: i, ...result });
+      process.stdout.write(`     [warm-${i}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
+    }
+  } finally {
+    await warmPage.close().catch(() => {});
   }
-
-  // Measured warm runs
-  for (let i = 0; i < BENCH_RUNS; i++) {
-    const result = await measureOnPage(warmPage, content, fixtureName);
-    warmSamples.push(result.t_js_total_ms);
-    allRuns.push({ run_type: 'warm', iteration: i, ...result });
-    process.stdout.write(`     [warm-${i}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
-  }
-
-  await warmPage.close();
 
   const mermaidCount = allRuns.find(r => r.run_type === 'warm')?.mermaid_count ?? 0;
   const htmlLengthKB = ((allRuns.find(r => r.run_type === 'warm')?.html_length ?? 0) / 1024).toFixed(1);

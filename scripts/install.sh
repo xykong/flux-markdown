@@ -1617,6 +1617,8 @@ known_files = {
     "pluginkit-use.out",
     "rereg-ls.out",
     "rereg-pk.out",
+    "default-md-roles.out",
+    "default-md-roles.err",
     "default-md-state.out",
     "default-md-state.err",
     "editor-state-before.json",
@@ -2191,15 +2193,24 @@ write_install_txn_verified() {
     local base_commit_seq="${13:-${QL_BASE_COMMIT_SEQ:-0}}"
     local base_commit_epoch="${14:-${QL_BASE_COMMIT_EPOCH:-}}"
     local tx_id="${15:-${QL_COMMIT_TX_ID:-}}"
+    local ed_restore_pending="${16:-false}"
+    local ed_baseline_mode="${17:-}"
+    local ed_baseline_file="${18:-}"
+    local ed_baseline_id="${19:-}"
+    local ed_baseline_sha="${20:-}"
+    local ed_helper_bin="${21:-}"
+    local ed_helper_id="${22:-}"
     python3 - "$TXN_FILE" "$TARGET_APP" "$init_state" "$bak_path" "$bak_id" "$staged_path" "$stg_id" \
-        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$stage_dir" "$stage_dir_id" "$ql_reg_intent" "$base_commit_seq" "$base_commit_epoch" "$tx_id" <<'PY_INST_TXN'
+        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$stage_dir" "$stage_dir_id" "$ql_reg_intent" "$base_commit_seq" "$base_commit_epoch" "$tx_id" \
+        "$ed_restore_pending" "$ed_baseline_mode" "$ed_baseline_file" "$ed_baseline_id" "$ed_baseline_sha" "$ed_helper_bin" "$ed_helper_id" <<'PY_INST_TXN'
 import json, os, sys, tempfile
 from pathlib import Path
 
 (
     txn, target, init_state, bak, bak_id, staged, stg_id,
     prefs_snap, prefs_marker, elec_marker, owner_uid, stage_dir, stage_dir_id, ql_reg_intent, base_seq_raw, base_epoch, tx_id,
-) = sys.argv[1:18]
+    ed_restore_p, ed_mode, ed_file, ed_id, ed_sha, ed_helper, ed_helper_id,
+) = sys.argv[1:25]
 base_seq = int(base_seq_raw) if base_seq_raw.isdigit() else 0
 payload = {
     "schema_version": 2,
@@ -2218,12 +2229,25 @@ payload = {
     "ql_election_write_marker": elec_marker,
     "ql_registration_intent": (ql_reg_intent == "true"),
     "ql_base_commit_seq": base_seq,
+    "editor_restore_pending": (ed_restore_p == "true"),
     "user_uid": owner_uid,
 }
 if base_epoch:
     payload["ql_base_commit_epoch"] = base_epoch
 if tx_id:
     payload["tx_id"] = tx_id
+if ed_mode:
+    payload["editor_baseline_mode"] = ed_mode
+if ed_file:
+    payload["editor_baseline_file"] = ed_file
+if ed_id:
+    payload["editor_baseline_id"] = ed_id
+if ed_sha:
+    payload["editor_baseline_sha256"] = ed_sha
+if ed_helper:
+    payload["editor_helper_bin"] = ed_helper
+if ed_helper_id:
+    payload["editor_helper_id"] = ed_helper_id
 p = Path(txn)
 fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
 try:
@@ -2351,12 +2375,20 @@ write_rollback_txn_verified() {
     else
         base_commit_epoch="${QL_BASE_COMMIT_EPOCH:-}"
     fi
+    local ed_restore_pending="${19:-false}"
+    local ed_baseline_mode="${20:-}"
+    local ed_baseline_file="${21:-}"
+    local ed_baseline_id="${22:-}"
+    local ed_baseline_sha="${23:-}"
+    local ed_helper_bin="${24:-}"
+    local ed_helper_id="${25:-}"
     if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
         return 1
     fi
     python3 - "$TXN_FILE" "$TARGET_APP" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
         "$bundle_pending" "$rereg_pending" "$ql_prefs_pending" "$ql_elec_pending" \
-        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" "$base_commit_seq" "$base_commit_epoch" <<'PY_RB_TXN'
+        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" "$base_commit_seq" "$base_commit_epoch" \
+        "$ed_restore_pending" "$ed_baseline_mode" "$ed_baseline_file" "$ed_baseline_id" "$ed_baseline_sha" "$ed_helper_bin" "$ed_helper_id" <<'PY_RB_TXN'
 import json, os, sys, tempfile
 from pathlib import Path
 
@@ -2364,7 +2396,8 @@ from pathlib import Path
     txn, target, bak, bak_id, rb_slot, stg_id,
     bundle_p, rereg_p, prefs_p, elec_p,
     prefs_snap, prefs_marker, elec_marker, owner_uid, init_state, stage_dir, stage_dir_id, staged_path, base_seq_raw, base_epoch,
-) = sys.argv[1:21]
+    ed_restore_p, ed_mode, ed_file, ed_id, ed_sha, ed_helper, ed_helper_id,
+) = sys.argv[1:28]
 payload = {
     "schema_version": 2,
     "writer": "dev",
@@ -2382,6 +2415,7 @@ payload = {
     "reregister_pending": rereg_p == "true",
     "ql_prefs_pending": prefs_p == "true",
     "ql_election_pending": elec_p == "true",
+    "editor_restore_pending": ed_restore_p == "true",
     "ql_prefs_snapshot": prefs_snap,
     "ql_prefs_write_marker": prefs_marker,
     "ql_election_write_marker": elec_marker,
@@ -2391,6 +2425,18 @@ if base_seq_raw.isdigit():
     payload["ql_base_commit_seq"] = int(base_seq_raw)
 if base_epoch:
     payload["ql_base_commit_epoch"] = base_epoch
+if ed_mode:
+    payload["editor_baseline_mode"] = ed_mode
+if ed_file:
+    payload["editor_baseline_file"] = ed_file
+if ed_id:
+    payload["editor_baseline_id"] = ed_id
+if ed_sha:
+    payload["editor_baseline_sha256"] = ed_sha
+if ed_helper:
+    payload["editor_helper_bin"] = ed_helper
+if ed_helper_id:
+    payload["editor_helper_id"] = ed_helper_id
 p = Path(txn)
 fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
 try:
@@ -2410,6 +2456,205 @@ readback = json.loads(p.read_text(encoding="utf-8"))
 if readback != payload:
     raise SystemExit("rollback transaction readback mismatch")
 PY_RB_TXN
+}
+
+# R40 F-01 & F-02: Role-aware Markdown editor baseline validation, snapshot identity verification,
+# verified helper resolution, and reconciliation (defined BEFORE reconcile_interrupted_install_txn
+# so restart recovery, rollback cleanup, and normal install share one contract!).
+DEV_EDITOR_BASELINE_FILE=""
+DEV_EDITOR_BASELINE_MODE="unverified"
+DEV_EDITOR_BASELINE_ID=""
+DEV_EDITOR_BASELINE_SHA256=""
+DEV_EDITOR_HELPER_BIN=""
+DEV_EDITOR_HELPER_ID=""
+DEV_EDITOR_RESTORE_PENDING=false
+DEV_EDITOR_PRESERVATION_STATE="unconfirmed"
+
+classify_dev_editor_baseline_file() {
+    local baseline_file="$1"
+    python3 - "$baseline_file" <<'PY_CHK_DEV_ED'
+import json, sys
+from pathlib import Path
+
+def _no_dup_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+VALID_ROLES = {"all", "viewer", "editor"}
+
+def _validate_role_map(mapping) -> tuple[bool, bool]:
+    if not isinstance(mapping, dict):
+        return (False, False)
+    self_id = "com.xykong.markdown"
+    has_non_self = False
+    for uti, role_dict in mapping.items():
+        if not isinstance(uti, str) or not uti.strip() or not isinstance(role_dict, dict):
+            return (False, False)
+        for role_name, bid in role_dict.items():
+            if role_name not in VALID_ROLES or not isinstance(bid, str) or not bid.strip():
+                return (False, False)
+            if bid.strip().lower() != self_id:
+                has_non_self = True
+    return (True, has_non_self)
+
+try:
+    obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"), object_pairs_hook=_no_dup_pairs)
+except Exception:
+    print("corrupt")
+    raise SystemExit(0)
+if not isinstance(obj, dict):
+    print("corrupt")
+    raise SystemExit(0)
+
+# Strictly require role-aware payloads (`format == "role-handlers"` or `preEditorRoles`).
+# Flat single-ID-per-UTI dicts cannot preserve split viewer/editor selections and are rejected!
+if obj.get("format") == "role-handlers":
+    if set(obj.keys()) != {"format", "schemaVersion", "roles"} or type(obj.get("schemaVersion")) is not int or obj.get("schemaVersion") != 1:
+        print("corrupt")
+        raise SystemExit(0)
+    ok, has_non_self = _validate_role_map(obj.get("roles"))
+    if not ok:
+        print("corrupt")
+        raise SystemExit(0)
+    print("needs-restore" if has_non_self else "no-prior")
+    raise SystemExit(0)
+
+if "preEditorRoles" in obj:
+    ok, has_non_self = _validate_role_map(obj.get("preEditorRoles"))
+    if not ok:
+        print("corrupt")
+        raise SystemExit(0)
+    pe = obj.get("preEditors")
+    if pe is not None:
+        if not isinstance(pe, dict):
+            print("corrupt")
+            raise SystemExit(0)
+        for k, v in pe.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                print("corrupt")
+                raise SystemExit(0)
+            if v.strip().lower() != "com.xykong.markdown":
+                has_non_self = True
+    print("needs-restore" if has_non_self else "no-prior")
+    raise SystemExit(0)
+
+print("incomplete")
+PY_CHK_DEV_ED
+}
+
+verify_editor_baseline_snapshot() {
+    local baseline_file="$1"
+    local expected_id="$2"
+    local expected_sha="$3"
+    local expected_stage_dir="$4"
+    local expected_stage_dir_id="$5"
+    local expected_uid="$6"
+    [ -n "$baseline_file" ] && [ -n "$expected_id" ] && [ -n "$expected_sha" ] || return 1
+    python3 - "$baseline_file" "$expected_id" "$expected_sha" "$expected_stage_dir" "$expected_stage_dir_id" "$expected_uid" <<'PY_VERIFY_ED_SNAP'
+import hashlib, os, re, stat, sys
+from pathlib import Path
+
+bfile, exp_id, exp_sha, sdir, sdir_id, exp_uid = sys.argv[1:7]
+if not re.fullmatch(r"[0-9a-f]{64}", exp_sha):
+    raise SystemExit(1)
+try:
+    st = os.lstat(bfile)
+except OSError:
+    raise SystemExit(1)
+if not stat.S_ISREG(st.st_mode):
+    raise SystemExit(1)
+cur_uid = os.getuid()
+if st.st_uid != cur_uid or (exp_uid.isdigit() and st.st_uid != int(exp_uid)):
+    raise SystemExit(1)
+if f"{st.st_dev}:{st.st_ino}" != exp_id:
+    raise SystemExit(1)
+if sdir:
+    try:
+        sd_st = os.lstat(sdir)
+    except OSError:
+        raise SystemExit(1)
+    if os.path.islink(sdir) or not stat.S_ISDIR(sd_st.st_mode) or sd_st.st_uid != cur_uid:
+        raise SystemExit(1)
+    if sdir_id and f"{sd_st.st_dev}:{sd_st.st_ino}" != sdir_id:
+        raise SystemExit(1)
+    if os.path.realpath(os.path.dirname(os.path.abspath(bfile))) != os.path.realpath(sdir):
+        raise SystemExit(1)
+try:
+    raw = Path(bfile).read_bytes()
+except OSError:
+    raise SystemExit(1)
+if hashlib.sha256(raw).hexdigest() != exp_sha:
+    raise SystemExit(1)
+raise SystemExit(0)
+PY_VERIFY_ED_SNAP
+}
+
+resolve_verified_editor_reconcile_helper() {
+    local slot_path="$1"
+    local expected_staged_id="$2"
+    local stage_dir="$3"
+    local expected_backup_id="$4"
+    local recorded_helper="$5"
+    local recorded_helper_id="$6"
+    if [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ -x "${FLUX_EDITOR_RECONCILE_BIN:-}" ]; then
+        printf '%s\n' "$FLUX_EDITOR_RECONCILE_BIN"
+        return 0
+    fi
+    local cand_bundle="" cand_id="" cand_bin=""
+    for cand_bundle in "$slot_path" "${stage_dir:+$stage_dir/FluxMarkdown.app}"; do
+        if [ -n "$cand_bundle" ] && [ -d "$cand_bundle" ] && [ ! -L "$cand_bundle" ] && [ -n "$expected_staged_id" ]; then
+            cand_id=$(/usr/bin/stat -f '%d:%i' "$cand_bundle" 2>/dev/null || true)
+            cand_bin="$cand_bundle/Contents/MacOS/FluxMarkdown"
+            if [ "$cand_id" = "$expected_staged_id" ] && validate_flux_bundle_at_path "$cand_bundle" && [ -x "$cand_bin" ] && [ ! -L "$cand_bin" ]; then
+                printf '%s\n' "$cand_bin"
+                return 0
+            fi
+        fi
+    done
+    if [ -d "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ] && validate_flux_bundle_at_path "$TARGET_APP"; then
+        cand_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+        cand_bin="$TARGET_APP/Contents/MacOS/FluxMarkdown"
+        if [ -n "$cand_id" ] && { { [ -n "$expected_backup_id" ] && [ "$cand_id" = "$expected_backup_id" ]; } || { [ -n "$expected_staged_id" ] && [ "$cand_id" = "$expected_staged_id" ]; }; } && [ -x "$cand_bin" ] && [ ! -L "$cand_bin" ]; then
+            printf '%s\n' "$cand_bin"
+            return 0
+        fi
+    fi
+    if [ -n "$recorded_helper" ] && [ -x "$recorded_helper" ] && [ ! -L "$recorded_helper" ] && [ -n "$recorded_helper_id" ]; then
+        cand_id=$(/usr/bin/stat -f '%d:%i' "$recorded_helper" 2>/dev/null || true)
+        if [ "$cand_id" = "$recorded_helper_id" ]; then
+            printf '%s\n' "$recorded_helper"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+reconcile_dev_editor_baseline_roles() {
+    local baseline_file="$1"
+    local baseline_mode="$2"
+    local work_dir="$3"
+    local helper_bin="$4"
+    [ -n "$baseline_file" ] && [ -f "$baseline_file" ] && [ ! -L "$baseline_file" ] || return 1
+    if [ "$baseline_mode" = "native-roles" ] || [ "$baseline_mode" = "native" ]; then
+        local classification=""
+        classification=$(classify_dev_editor_baseline_file "$baseline_file")
+        if [ "$classification" = "no-prior" ]; then
+            return 10
+        elif [ "$classification" != "needs-restore" ]; then
+            return 1
+        fi
+        [ -n "$helper_bin" ] && [ -x "$helper_bin" ] || return 1
+        local rec_out="$work_dir/editor-reconcile.out"
+        local rec_rc=0
+        run_bounded_cmd "$rec_out" "$helper_bin" --reconcile-editor-state "$baseline_file" || rec_rc=$?
+        rm -f "$rec_out" || true
+        return "$rec_rc"
+    fi
+    return 1
 }
 
 # B14-10, B15-02, B15-11, B16-03, B17-03, B17-04, B17-17: Reconcile any interrupted forward-placement OR
@@ -2493,6 +2738,8 @@ for flag_key in ("bundle_pending", "reregister_pending", "ql_prefs_pending", "ql
         sys.exit(f"❌ Missing required v2 rollback flag {flag_key!r} in {txn_path}; preserving record and recovery inputs untouched.")
 if "ql_registration_intent" in rec and type(rec["ql_registration_intent"]) is not bool:
     sys.exit(f"❌ Malformed ql_registration_intent={rec['ql_registration_intent']!r} in {txn_path}; preserving record untouched.")
+if "editor_restore_pending" in rec and type(rec["editor_restore_pending"]) is not bool:
+    sys.exit(f"❌ Malformed editor_restore_pending={rec['editor_restore_pending']!r} in {txn_path}; preserving record untouched.")
 if "ql_base_commit_seq" in rec:
     bseq = rec["ql_base_commit_seq"]
     if type(bseq) is not int or bseq < 0:
@@ -2598,6 +2845,8 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
         "rereg-ls.out",
         "rereg-pk.out",
         "editor-state-before.json",
+        "default-md-roles.out",
+        "default-md-roles.err",
         "default-md-state.out",
         "default-md-state.err",
         "editor-reconcile.out",
@@ -2949,7 +3198,7 @@ def resolve_verified_backup_source() -> str:
 def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> None:
     has_post = any(
         record.get(k) is True
-        for k in ("reregister_pending", "ql_prefs_pending", "ql_election_pending")
+        for k in ("reregister_pending", "ql_prefs_pending", "ql_election_pending", "editor_restore_pending")
     )
     if not has_post:
         rb_slot_done = str(record.get("rollback_slot") or "")
@@ -2959,7 +3208,7 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
                     f"❌ Refusing to remove rollback slot {rb_slot_done}: identity does not match recorded staged_id "
                     f"({staged_id}); preserving {rb_slot_done} and {txn_path} untouched."
                 )
-        # B20-01: Persist and read back a terminal rollback record with all pending flags cleared
+        # B20-01 & R40 F-01: Persist and read back a terminal rollback record with all pending flags cleared
         # BEFORE deleting any replay inputs / staging directory!
         already_terminal = (
             record.get("phase") == "rollback"
@@ -2967,6 +3216,7 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
             and record.get("reregister_pending") is False
             and record.get("ql_prefs_pending") is False
             and record.get("ql_election_pending") is False
+            and record.get("editor_restore_pending", False) is False
         )
         if not already_terminal:
             if os.environ.get("FLUX_TEST_FAIL_ROLLBACK_TXN") == "1":
@@ -2977,6 +3227,7 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
             term_rec["reregister_pending"] = False
             term_rec["ql_prefs_pending"] = False
             term_rec["ql_election_pending"] = False
+            term_rec["editor_restore_pending"] = False
             persist_updated_txn(term_rec)
             rb_check = json.loads(txn_path.read_text(encoding="utf-8"))
             if (
@@ -2985,6 +3236,7 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
                 or rb_check.get("reregister_pending") is not False
                 or rb_check.get("ql_prefs_pending") is not False
                 or rb_check.get("ql_election_pending") is not False
+                or rb_check.get("editor_restore_pending") is not False
             ):
                 sys.exit(f"❌ Terminal rollback record readback mismatch at {txn_path}; retaining staging inputs.")
         if rb_slot_done and os.path.lexists(rb_slot_done):
@@ -3021,6 +3273,7 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
     record["reregister_pending"] = bool(record.get("reregister_pending", False))
     record["ql_prefs_pending"] = bool(record.get("ql_prefs_pending", False))
     record["ql_election_pending"] = bool(record.get("ql_election_pending", False))
+    record["editor_restore_pending"] = bool(record.get("editor_restore_pending", False))
     if staged_path and not record.get("staged"):
         record["staged"] = staged_path
     persist_updated_txn(record)
@@ -3029,6 +3282,13 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
     print(f"TXN_REREG_PENDING={'true' if record.get('reregister_pending') else 'false'}")
     print(f"TXN_QL_PREFS_PENDING={'true' if record.get('ql_prefs_pending') else 'false'}")
     print(f"TXN_QL_ELEC_PENDING={'true' if record.get('ql_election_pending') else 'false'}")
+    print(f"TXN_EDITOR_RESTORE_PENDING={'true' if record.get('editor_restore_pending') else 'false'}")
+    print(f"TXN_EDITOR_BASELINE_MODE={shlex.quote(str(record.get('editor_baseline_mode') or ''))}")
+    print(f"TXN_EDITOR_BASELINE_FILE={shlex.quote(str(record.get('editor_baseline_file') or ''))}")
+    print(f"TXN_EDITOR_BASELINE_ID={shlex.quote(str(record.get('editor_baseline_id') or ''))}")
+    print(f"TXN_EDITOR_BASELINE_SHA256={shlex.quote(str(record.get('editor_baseline_sha256') or ''))}")
+    print(f"TXN_EDITOR_HELPER_BIN={shlex.quote(str(record.get('editor_helper_bin') or ''))}")
+    print(f"TXN_EDITOR_HELPER_ID={shlex.quote(str(record.get('editor_helper_id') or ''))}")
     print(f"TXN_QL_PREFS_SNAP={shlex.quote(str(record.get('ql_prefs_snapshot') or ''))}")
     print(f"TXN_QL_PREFS_MARKER={shlex.quote(str(record.get('ql_prefs_write_marker') or ''))}")
     print(f"TXN_QL_ELEC_MARKER={shlex.quote(str(record.get('ql_election_write_marker') or ''))}")
@@ -3057,7 +3317,7 @@ def detect_pending_ql_on_disk(record: dict) -> dict:
     return updated
 
 
-def isolate_and_remove_unconfirmed_absent_target() -> str:
+def isolate_and_remove_unconfirmed_absent_target(*, keep_slot: bool = False) -> str:
     parent_dir = os.path.dirname(staged_path) if staged_path else os.path.dirname(target_app)
     if not os.path.isdir(parent_dir):
         parent_dir = os.path.dirname(target_app)
@@ -3069,6 +3329,8 @@ def isolate_and_remove_unconfirmed_absent_target() -> str:
     if dev_ino(rb_slot) != staged_id:
         libc.renameatx_np(-2, os.fsencode(rb_slot), -2, os.fsencode(target_app), RENAME_EXCL)
         sys.exit(f"❌ Target {target_app} changed identity before rollback isolation; retaining {txn_path}.")
+    if keep_slot:
+        return rb_slot
     exp_pid = stage_dir_id if stage_dir and os.path.realpath(parent_dir) == os.path.realpath(stage_dir) else ""
     if remove_verified_bundle_quarantined_py(rb_slot, staged_id, parent_dir, exp_pid) != 0:
         sys.exit(f"❌ Failed quarantined removal of isolated bundle {rb_slot}; retaining {txn_path}.")
@@ -3133,10 +3395,19 @@ def restore_previous_over_staged(record: dict) -> dict:
             # If either target OR backup changed (e.g. backup substituted with C), undo symmetrically
             # whenever both sides remain positively identified so B stays at target and C at backup!
             if new_target_id == bak_id and staged_id and displaced_id == staged_id:
-                bak_pdir = os.path.dirname(os.path.abspath(bak_src))
-                bak_pid = stage_dir_id if stage_dir and os.path.realpath(bak_pdir) == os.path.realpath(stage_dir) else ""
-                if remove_verified_bundle_quarantined_py(bak_src, staged_id, bak_pdir, bak_pid) != 0:
-                    sys.exit(f"❌ Displaced bundle {bak_src} failed quarantined removal after rollback swap; preserving {bak_src} and {txn_path} untouched.")
+                if record.get("editor_restore_pending") is True:
+                    if os.path.lexists(rb_slot):
+                        rb_slot = os.path.join(os.path.dirname(bak_src), f"rollback-recovered-{os.getpid()}.app")
+                    if libc.renameatx_np(-2, os.fsencode(bak_src), -2, os.fsencode(rb_slot), RENAME_EXCL) == 0 and dev_ino(rb_slot) == staged_id:
+                        record = dict(record)
+                        record["rollback_slot"] = rb_slot
+                    else:
+                        sys.exit(f"❌ Could not preserve displaced staged bundle {bak_src} for pending editor recovery; retaining {txn_path} untouched.")
+                else:
+                    bak_pdir = os.path.dirname(os.path.abspath(bak_src))
+                    bak_pid = stage_dir_id if stage_dir and os.path.realpath(bak_pdir) == os.path.realpath(stage_dir) else ""
+                    if remove_verified_bundle_quarantined_py(bak_src, staged_id, bak_pdir, bak_pid) != 0:
+                        sys.exit(f"❌ Displaced bundle {bak_src} failed quarantined removal after rollback swap; preserving {bak_src} and {txn_path} untouched.")
                 restored = True
                 sys.stderr.write("ℹ️  Recovered previous FluxMarkdown bundle atomically via RENAME_SWAP.\n")
             else:
@@ -3199,8 +3470,12 @@ if init_state == "absent":
         raise SystemExit(0)
     cur_target_id = dev_ino(target_app)
     if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
-        rec["rollback_slot"] = isolate_and_remove_unconfirmed_absent_target()
-        sys.stderr.write("ℹ️  Removed unconfirmed FluxMarkdown bundle from interrupted fresh install.\n")
+        keep_ed_slot = bool(rec.get("editor_restore_pending"))
+        rec["rollback_slot"] = isolate_and_remove_unconfirmed_absent_target(keep_slot=keep_ed_slot)
+        if keep_ed_slot:
+            sys.stderr.write("ℹ️  Isolated unconfirmed FluxMarkdown bundle from interrupted fresh install pending Markdown editor recovery.\n")
+        else:
+            sys.stderr.write("ℹ️  Removed unconfirmed FluxMarkdown bundle from interrupted fresh install.\n")
         rec = detect_pending_ql_on_disk(rec) if phase == "install" else rec
         emit_post_steps(rec, cleanup_stage_if_done=True)
         raise SystemExit(0)
@@ -3311,6 +3586,13 @@ PY_TXN_REC
     local TXN_REREG_PENDING=false
     local TXN_QL_PREFS_PENDING=false
     local TXN_QL_ELEC_PENDING=false
+    local TXN_EDITOR_RESTORE_PENDING=false
+    local TXN_EDITOR_BASELINE_MODE=""
+    local TXN_EDITOR_BASELINE_FILE=""
+    local TXN_EDITOR_BASELINE_ID=""
+    local TXN_EDITOR_BASELINE_SHA256=""
+    local TXN_EDITOR_HELPER_BIN=""
+    local TXN_EDITOR_HELPER_ID=""
     local TXN_QL_PREFS_SNAP=""
     local TXN_QL_PREFS_MARKER=""
     local TXN_QL_ELEC_MARKER=""
@@ -3330,14 +3612,53 @@ PY_TXN_REC
         return 0
     fi
 
-    # B16-03, B18-01, B23-02: Reconcile pending re-registration and original user Quick Look preference/election
-    # journals BEFORE snapshotting preferences for the new installation attempt! Quarantine and verify
-    # TXN_ROLLBACK_SLOT identity before removal!
+    # B16-03, B18-01, B22-07, B23-02, B32-08, R40 F-01: Validate owner UID BEFORE ALL user-scoped
+    # post-steps, reconcile any pending Markdown editor restoration BEFORE retiring TXN_ROLLBACK_SLOT
+    # (so the verified staged helper remains available even after an interrupted fresh install!),
+    # then reconcile re-registration and Quick Look preference/election journals!
     local cur_uid
     cur_uid=$(id -u)
     local all_post_ok=true
 
-    if [ -n "$TXN_ROLLBACK_SLOT" ] && { [ -e "$TXN_ROLLBACK_SLOT" ] || [ -L "$TXN_ROLLBACK_SLOT" ]; }; then
+    if ! [[ "$TXN_OWNER_UID" =~ ^[0-9]+$ ]] || [ "$TXN_OWNER_UID" != "$cur_uid" ]; then
+        echo "❌ Interrupted rollback journal belongs to uid=${TXN_OWNER_UID:-unknown} (current uid=$cur_uid); refusing user-scoped recovery and retaining $TXN_FILE." >&2
+        return 1
+    fi
+
+    if [ "$TXN_EDITOR_RESTORE_PENDING" = "true" ]; then
+        if verify_editor_baseline_snapshot "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_OWNER_UID"; then
+            local rec_ed_helper=""
+            rec_ed_helper=$(resolve_verified_editor_reconcile_helper "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" "$TXN_STAGE_DIR" "$TXN_BACKUP_ID" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || true)
+            local rec_ed_tmp
+            rec_ed_tmp=$(mktemp -d "${TMPDIR:-/tmp}/flux-txn-ed.XXXXXX")
+            local rec_ed_rc=0
+            if [ -n "$rec_ed_helper" ]; then
+                reconcile_dev_editor_baseline_roles "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_MODE" "$rec_ed_tmp" "$rec_ed_helper" || rec_ed_rc=$?
+            else
+                rec_ed_rc=1
+            fi
+            rm -rf "$rec_ed_tmp" || true
+            if [ "$rec_ed_rc" -eq 0 ] || [ "$rec_ed_rc" -eq 10 ]; then
+                TXN_EDITOR_RESTORE_PENDING=false
+                if ! write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
+                    "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
+                    "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
+                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
+                    "false" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
+                    all_post_ok=false
+                    echo "❌ Failed to checkpoint completed default Markdown editor recovery in $TXN_FILE; retaining recovery state." >&2
+                fi
+            else
+                all_post_ok=false
+                echo "❌ Interrupted rollback default Markdown editor restoration failed (rc=$rec_ed_rc); retaining $TXN_FILE and $TXN_EDITOR_BASELINE_FILE." >&2
+            fi
+        else
+            all_post_ok=false
+            echo "❌ Interrupted rollback default Markdown editor snapshot verification failed ($TXN_EDITOR_BASELINE_FILE); retaining $TXN_FILE untouched." >&2
+        fi
+    fi
+
+    if [ "$TXN_EDITOR_RESTORE_PENDING" != "true" ] && [ -n "$TXN_ROLLBACK_SLOT" ] && { [ -e "$TXN_ROLLBACK_SLOT" ] || [ -L "$TXN_ROLLBACK_SLOT" ]; }; then
         local rb_slot_pdir
         rb_slot_pdir=$(/usr/bin/dirname "$TXN_ROLLBACK_SLOT")
         local rb_slot_pid=""
@@ -3346,12 +3667,6 @@ PY_TXN_REC
             all_post_ok=false
             echo "❌ Refusing to remove rollback slot $TXN_ROLLBACK_SLOT: quarantined identity verification failed (expected staged_id=${TXN_STAGED_ID:-empty}); preserving $TXN_ROLLBACK_SLOT and $TXN_FILE untouched." >&2
         fi
-    fi
-
-    # B22-07 & B32-08: Require a valid matching owner UID BEFORE ALL user-scoped post-steps!
-    if ! [[ "$TXN_OWNER_UID" =~ ^[0-9]+$ ]] || [ "$TXN_OWNER_UID" != "$cur_uid" ]; then
-        echo "❌ Interrupted rollback journal belongs to uid=${TXN_OWNER_UID:-unknown} (current uid=$cur_uid); refusing user-scoped recovery and retaining $TXN_FILE." >&2
-        return 1
     fi
 
     if [ "$TXN_REREG_PENDING" = "true" ]; then
@@ -3370,7 +3685,8 @@ PY_TXN_REC
                 if ! write_rollback_txn_verified "false" "false" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
                     "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
                     "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH"; then
+                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
+                    "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
                     all_post_ok=false
                     echo "❌ Failed to checkpoint completed re-registration in $TXN_FILE; retaining recovery state." >&2
                 fi
@@ -3383,7 +3699,8 @@ PY_TXN_REC
             write_rollback_txn_verified "false" "false" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
                 "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
                 "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" || all_post_ok=false
+                "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
+                "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || all_post_ok=false
         fi
     fi
 
@@ -3398,7 +3715,8 @@ PY_TXN_REC
                 if ! write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "false" "$TXN_QL_ELEC_PENDING" \
                     "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
                     "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH"; then
+                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
+                    "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
                     all_post_ok=false
                     echo "❌ Failed to checkpoint completed preference recovery in $TXN_FILE; retaining recovery state." >&2
                 fi
@@ -3421,7 +3739,8 @@ PY_TXN_REC
                 write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "false" \
                     "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
                     "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" || all_post_ok=false
+                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
+                    "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || all_post_ok=false
             else
                 all_post_ok=false
                 echo "❌ Interrupted rollback Quick Look election restoration failed (rc=$rec_elec_rc); retaining $TXN_FILE and $TXN_QL_ELEC_MARKER." >&2
@@ -3432,13 +3751,14 @@ PY_TXN_REC
         fi
     fi
 
-    if [ "$all_post_ok" = true ] && [ "$TXN_REREG_PENDING" = "false" ] && [ "$TXN_QL_PREFS_PENDING" = "false" ] && [ "$TXN_QL_ELEC_PENDING" = "false" ]; then
+    if [ "$all_post_ok" = true ] && [ "$TXN_REREG_PENDING" = "false" ] && [ "$TXN_QL_PREFS_PENDING" = "false" ] && [ "$TXN_QL_ELEC_PENDING" = "false" ] && [ "$TXN_EDITOR_RESTORE_PENDING" = "false" ]; then
         # B20-01: Persist and read back a terminal rollback record with all pending flags cleared
         # BEFORE deleting any staging directory or replay inputs! Retain inputs on persistence failure.
         if ! write_rollback_txn_verified "false" "false" "false" "false" \
             "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
             "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-            "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH"; then
+            "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
+            "false" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
             echo "❌ Failed to persist terminal rollback completion record $TXN_FILE; retaining $TXN_STAGE_DIR and replay inputs." >&2
             return 1
         fi
@@ -3462,7 +3782,8 @@ PY_TXN_REC
     write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
         "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
         "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-        "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" || true
+        "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
+        "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || true
     return 1
 }
 
@@ -3985,6 +4306,7 @@ cleanup() {
             local rb_prefs_pending=false
             local rb_elec_pending=false
             local rb_rereg_pending=false
+            local rb_editor_pending=false
             local rb_txn_active=false
             local rollback_slot="$STAGE_DIR/rollback-target.app"
             local prev_bak_id=""
@@ -3992,12 +4314,18 @@ cleanup() {
             rb_uid=$(id -u)
             local rb_backup_path="$STAGE_DIR/previous.app"
             local rb_slot="$rollback_slot"
-            # B21-07 & B22-04: Write marker ALONE is sufficient to mark ql_prefs_pending=true!
+            # B21-07, B22-04 & R40 F-01: Write marker ALONE is sufficient to mark ql_prefs_pending=true;
+            # journaled role-aware editor baseline with pending restore marks rb_editor_pending=true!
             if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ]; then
                 rb_prefs_pending=true
             fi
             if [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
                 rb_elec_pending=true
+            fi
+            if [ "${SET_DEFAULT_EDITOR:-false}" != true ] && [ "${DEV_EDITOR_RESTORE_PENDING:-false}" = true ] \
+                && [ "${DEV_EDITOR_BASELINE_MODE:-unverified}" = "native-roles" ] \
+                && [ -n "${DEV_EDITOR_BASELINE_FILE:-}" ] && [ -f "${DEV_EDITOR_BASELINE_FILE:-}" ]; then
+                rb_editor_pending=true
             fi
             if [ -d "$STAGE_DIR/previous.app" ] && [ ! -L "$STAGE_DIR/previous.app" ]; then
                 local init_prev_bak_id=""
@@ -4095,13 +4423,14 @@ PY_CLEANUP_MIDSWAP_REV
 
                     local allow_swap_rollback=true
                     if [ "$backup_mismatch_detected" != true ] && [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
-                        if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
+                        if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ] || [ "$rb_editor_pending" = true ]; then
                             # B21-06 (P2): Require verified pre-swap rollback checkpoint whenever pending
                             # work exists; abort swap and preserve install journal + both bundles on failure!
                             if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
                                 "$rb_backup_path" "$INITIAL_TARGET_ID" "$rb_slot" "$STAGED_OBJECT_ID" \
                                 "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
-                                "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH"; then
+                                "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                                "$rb_editor_pending" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}"; then
                                 rb_txn_active=true
                             else
                                 allow_swap_rollback=false
@@ -4164,24 +4493,52 @@ raise SystemExit(3)
 PY_ROLLBACK_SWAP
                         if [ "$rb_swap_rc" -eq 0 ]; then
                             restored_by_swap=true
-                            if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
-                                write_rollback_txn_verified "false" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
-                                    "$rb_backup_path" "$INITIAL_TARGET_ID" "$rb_slot" "$STAGED_OBJECT_ID" \
-                                    "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
-                                    "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" && rb_txn_active=true || true
-                            fi
-                            # B23-02: Quarantine + verify displaced staged bundle identity BEFORE deletion!
-                            local rm_prev_rc=0
-                            remove_verified_bundle_quarantined "$STAGE_DIR/previous.app" "$STAGED_OBJECT_ID" "$STAGE_DIR" "$STAGE_DIR_ID" || rm_prev_rc=$?
-                            if [ "$rm_prev_rc" -ne 0 ]; then
-                                keep_stage=true
-                                if [ "$rm_prev_rc" -eq 2 ]; then
+                            if [ "$rb_editor_pending" = true ]; then
+                                # R40 F-01: Keep the displaced staged bundle at rollback_slot until editor restoration finishes!
+                                if python3 - "$STAGE_DIR/previous.app" "$rollback_slot" "$STAGED_OBJECT_ID" <<'PY_KEEP_SWAP_SLOT'
+import ctypes, os, sys
+src, dst, exp_id = sys.argv[1:4]
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+if libc.renameatx_np(-2, os.fsencode(src), -2, os.fsencode(dst), 0x00000004) != 0:
+    raise SystemExit(1)
+st = os.lstat(dst)
+if f"{st.st_dev}:{st.st_ino}" != exp_id:
+    raise SystemExit(2)
+PY_KEEP_SWAP_SLOT
+                                then
+                                    pending_cleanup_slot="$rollback_slot"
+                                else
+                                    keep_stage=true
                                     rb_txn_active=true
                                 fi
-                                echo "⚠️  Previous $TARGET_APP restored atomically, but failed to remove failed staged bundle at $STAGE_DIR/previous.app (rc=$rm_prev_rc)" >&2
-                            elif [ "$rb_rereg_pending" != true ] && [ "$rb_prefs_pending" != true ] && [ "$rb_elec_pending" != true ]; then
-                                rm -f "$TXN_FILE" || true
-                                rb_txn_active=false
+                                write_rollback_txn_verified "false" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
+                                    "$rb_backup_path" "$INITIAL_TARGET_ID" "${pending_cleanup_slot:-$rb_slot}" "$STAGED_OBJECT_ID" \
+                                    "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
+                                    "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                                    "$rb_editor_pending" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}" && rb_txn_active=true || true
+                            else
+                                if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
+                                    write_rollback_txn_verified "false" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
+                                        "$rb_backup_path" "$INITIAL_TARGET_ID" "$rb_slot" "$STAGED_OBJECT_ID" \
+                                        "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
+                                        "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                                        "false" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}" && rb_txn_active=true || true
+                                fi
+                                # B23-02: Quarantine + verify displaced staged bundle identity BEFORE deletion!
+                                local rm_prev_rc=0
+                                remove_verified_bundle_quarantined "$STAGE_DIR/previous.app" "$STAGED_OBJECT_ID" "$STAGE_DIR" "$STAGE_DIR_ID" || rm_prev_rc=$?
+                                if [ "$rm_prev_rc" -ne 0 ]; then
+                                    keep_stage=true
+                                    if [ "$rm_prev_rc" -eq 2 ]; then
+                                        rb_txn_active=true
+                                    fi
+                                    echo "⚠️  Previous $TARGET_APP restored atomically, but failed to remove failed staged bundle at $STAGE_DIR/previous.app (rc=$rm_prev_rc)" >&2
+                                elif [ "$rb_rereg_pending" != true ] && [ "$rb_prefs_pending" != true ] && [ "$rb_elec_pending" != true ]; then
+                                    rm -f "$TXN_FILE" || true
+                                    rb_txn_active=false
+                                fi
                             fi
                         elif [ "$rb_swap_rc" -eq 2 ] || [ "$rb_swap_rc" -eq 3 ]; then
                             rb_swap_mismatch=true
@@ -4196,12 +4553,13 @@ PY_ROLLBACK_SWAP
                     fi
                     if [ "$allow_swap_rollback" = true ] && [ "$restored_by_swap" != true ] && [ "$backup_mismatch_detected" != true ] && [ "$rb_swap_mismatch" != true ]; then
                         local allow_fallback_isolate=true
-                        if [ "$has_prev_backup" = true ]; then
-                            # B16-02: Require verified rollback-phase TXN write BEFORE moving TARGET_APP on fallback volumes!
+                        if [ "$has_prev_backup" = true ] || [ "$rb_editor_pending" = true ]; then
+                            # B16-02 & R40 F-01: Require verified rollback-phase TXN write BEFORE moving TARGET_APP on fallback volumes or fresh installs with pending editor recovery!
                             if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
                                 "$rb_backup_path" "$INITIAL_TARGET_ID" "$rollback_slot" "$STAGED_OBJECT_ID" \
                                 "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
-                                "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH"; then
+                                "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                                "$rb_editor_pending" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}"; then
                                 rb_txn_active=true
                             else
                                 allow_fallback_isolate=false
@@ -4268,13 +4626,14 @@ PY_RESTORE_INTERVENING
                         echo "❌ Refusing exclusive restore of $STAGE_DIR/previous.app: identity (${prev_id:-invalid}) does not match pinned original target ID (${INITIAL_TARGET_ID:-empty}); preserving $STAGE_DIR and $TXN_FILE untouched." >&2
                     else
                         local allow_excl_restore=true
-                        # B21-07 (P2): Persist pending Quick Look / re-registration rollback checkpoint
+                        # B21-07 (P2): Persist pending Quick Look / re-registration / editor rollback checkpoint
                         # BEFORE exclusive restore when target was absent so interruption never loses it!
-                        if [ "${rb_txn_active:-false}" != true ] && { [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; }; then
+                        if [ "${rb_txn_active:-false}" != true ] && { [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_editor_pending:-false}" = true ]; }; then
                             if write_rollback_txn_verified "true" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                                 "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
                                 "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
-                                "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH"; then
+                                "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                                "${rb_editor_pending:-false}" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}"; then
                                 rb_txn_active=true
                             else
                                 allow_excl_restore=false
@@ -4299,11 +4658,12 @@ PY_RESTORE_EXCL
                             then
                                 restored_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
                                 if [ -n "$INITIAL_TARGET_ID" ] && [ "$restored_id" = "$INITIAL_TARGET_ID" ]; then
-                                    if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
+                                    if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_editor_pending:-false}" = true ]; then
                                         write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                                             "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
                                             "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
-                                            "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" && rb_txn_active=true || true
+                                            "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                                            "${rb_editor_pending:-false}" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}" && rb_txn_active=true || true
                                     elif [ -z "$pending_cleanup_slot" ]; then
                                         rm -f "$TXN_FILE" || true
                                         rb_txn_active=false
@@ -4322,18 +4682,6 @@ PY_RESTORE_EXCL
                 else
                     keep_stage=true
                     echo "⚠️  $TARGET_APP already exists; preserving previous app backup at $STAGE_DIR/previous.app" >&2
-                fi
-            fi
-            if [ -n "$pending_cleanup_slot" ] && { [ -e "$pending_cleanup_slot" ] || [ -L "$pending_cleanup_slot" ]; }; then
-                # B23-02: Quarantine + verify pending_cleanup_slot identity before deletion!
-                local rm_slot_rc=0
-                remove_verified_bundle_quarantined "$pending_cleanup_slot" "$STAGED_OBJECT_ID" "$STAGE_DIR" "$STAGE_DIR_ID" || rm_slot_rc=$?
-                if [ "$rm_slot_rc" -ne 0 ]; then
-                    keep_stage=true
-                    if [ "$rm_slot_rc" -eq 2 ]; then
-                        rb_txn_active=true
-                    fi
-                    echo "⚠️  Failed to remove staged rollback bundle $pending_cleanup_slot (rc=$rm_slot_rc); retaining staging directory $STAGE_DIR" >&2
                 fi
             fi
             if [ "$previous_restored_on_disk" = true ]; then
@@ -4370,9 +4718,10 @@ PY_RESTORE_EXCL
                     rb_rereg_pending=false
                     if [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ]; then
                         write_rollback_txn_verified "false" "false" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
-                            "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                            "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${pending_cleanup_slot:-$rollback_slot}" "$STAGED_OBJECT_ID" \
                             "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
-                            "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" || true
+                            "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                            "${rb_editor_pending:-false}" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}" || true
                     fi
                     echo "⚠️  Installation failed; previous $TARGET_APP restored and re-registered." >&2
                 else
@@ -4384,38 +4733,66 @@ PY_RESTORE_EXCL
                 keep_stage=true
                 echo "⚠️  Skipping Quick Look preference and election rollback due to unresolved child process ownership; preserving staging directory $STAGE_DIR" >&2
             else
-                # F-07: Restore any FluxMarkdown default-editor takeover captured before lsregister
-                # when a dev install fails and rolls back!
-                if [ "${SET_DEFAULT_EDITOR:-false}" != true ] && [ "${DEV_EDITOR_BASELINE_MODE:-unverified}" != "unverified" ] && [ -n "${DEV_EDITOR_BASELINE_FILE:-}" ] && [ -f "${DEV_EDITOR_BASELINE_FILE:-}" ]; then
-                    local rb_ed_helper="${FLUX_EDITOR_RECONCILE_BIN:-}"
-                    if [ -z "$rb_ed_helper" ] || [ ! -x "$rb_ed_helper" ]; then
-                        for _cand in "${DEV_EDITOR_HELPER_BIN:-}" "$TARGET_APP/Contents/MacOS/FluxMarkdown" "${rollback_slot:-}/Contents/MacOS/FluxMarkdown" "$STAGE_DIR/FluxMarkdown.app/Contents/MacOS/FluxMarkdown"; do
-                            if [ -n "$_cand" ] && [ -x "$_cand" ]; then
-                                rb_ed_helper="$_cand"
-                                break
+                # F-07 & R40 F-01: Restore any FluxMarkdown default-editor takeover captured before lsregister
+                # BEFORE deleting pending_cleanup_slot so the verified staged helper remains available even on fresh installs!
+                if [ "${rb_editor_pending:-false}" = true ]; then
+                    if verify_editor_baseline_snapshot "$DEV_EDITOR_BASELINE_FILE" "$DEV_EDITOR_BASELINE_ID" "$DEV_EDITOR_BASELINE_SHA256" "$STAGE_DIR" "$STAGE_DIR_ID" "$rb_uid"; then
+                        local rb_ed_helper=""
+                        rb_ed_helper=$(resolve_verified_editor_reconcile_helper "${pending_cleanup_slot:-$rollback_slot}" "$STAGED_OBJECT_ID" "$STAGE_DIR" "$INITIAL_TARGET_ID" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}" || true)
+                        local rb_ed_rc=0
+                        if [ -n "$rb_ed_helper" ]; then
+                            reconcile_dev_editor_baseline_roles "$DEV_EDITOR_BASELINE_FILE" "$DEV_EDITOR_BASELINE_MODE" "$STAGE_DIR" "$rb_ed_helper" || rb_ed_rc=$?
+                        else
+                            rb_ed_rc=1
+                        fi
+                        if [ "$rb_ed_rc" -eq 0 ] || [ "$rb_ed_rc" -eq 10 ]; then
+                            rb_editor_pending=false
+                            DEV_EDITOR_RESTORE_PENDING=false
+                            if [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ]; then
+                                write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                                    "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${pending_cleanup_slot:-$rollback_slot}" "$STAGED_OBJECT_ID" \
+                                    "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
+                                    "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                                    "false" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}" || true
                             fi
-                        done
+                        elif [ "$rb_ed_rc" -eq 125 ]; then
+                            UNRESOLVED_CHILD_OWNERSHIP=true
+                            keep_stage=true
+                            rb_txn_active=true
+                        else
+                            keep_stage=true
+                            rb_txn_active=true
+                            echo "⚠️  Could not verify default Markdown editor restoration during rollback (rc=$rb_ed_rc); retaining recovery state in $TXN_FILE." >&2
+                        fi
+                    else
+                        keep_stage=true
+                        rb_txn_active=true
+                        echo "⚠️  Default Markdown editor baseline snapshot failed identity verification during rollback; retaining $TXN_FILE untouched." >&2
                     fi
-                    local rb_ed_rc=0
-                    reconcile_dev_editor_baseline_roles "$DEV_EDITOR_BASELINE_FILE" "$DEV_EDITOR_BASELINE_MODE" "$STAGE_DIR" "$rb_ed_helper" || rb_ed_rc=$?
-                    if [ "$rb_ed_rc" -eq 125 ]; then
-                        UNRESOLVED_CHILD_OWNERSHIP=true
+                fi
+                # B23-02 & R40 F-01: Remove pending_cleanup_slot ONLY after editor restoration is no longer pending!
+                if [ "${rb_editor_pending:-false}" != true ] && [ -n "$pending_cleanup_slot" ] && { [ -e "$pending_cleanup_slot" ] || [ -L "$pending_cleanup_slot" ]; }; then
+                    local rm_slot_rc=0
+                    remove_verified_bundle_quarantined "$pending_cleanup_slot" "$STAGED_OBJECT_ID" "$STAGE_DIR" "$STAGE_DIR_ID" || rm_slot_rc=$?
+                    if [ "$rm_slot_rc" -ne 0 ]; then
                         keep_stage=true
-                    elif [ "$rb_ed_rc" -ne 0 ] && [ "$rb_ed_rc" -ne 10 ]; then
-                        keep_stage=true
-                        echo "⚠️  Could not verify default Markdown editor restoration during rollback (rc=$rb_ed_rc)." >&2
+                        if [ "$rm_slot_rc" -eq 2 ]; then
+                            rb_txn_active=true
+                        fi
+                        echo "⚠️  Failed to remove staged rollback bundle $pending_cleanup_slot (rc=$rm_slot_rc); retaining staging directory $STAGE_DIR" >&2
                     fi
                 fi
                 # B22-04: Require ONLY QL_PREFS_WRITE_MARKER to exist; do NOT skip rollback when QL_PREFS_SNAPSHOT is missing!
-                if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ]; then
+                if [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ] && [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ]; then
                     restore_ql_keys "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" || ql_keys_rc=$?
                     if [ "$ql_keys_rc" -eq 0 ]; then
                         rb_prefs_pending=false
                         if [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ]; then
                             write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "false" "${rb_elec_pending:-false}" \
-                                "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                                "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${pending_cleanup_slot:-$rollback_slot}" "$STAGED_OBJECT_ID" \
                                 "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
-                                "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" || true
+                                "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                                "${rb_editor_pending:-false}" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}" || true
                         fi
                     elif [ "$ql_keys_rc" -eq 125 ]; then
                         UNRESOLVED_CHILD_OWNERSHIP=true
@@ -4441,8 +4818,8 @@ PY_RESTORE_EXCL
                     fi
                 fi
             fi
-            # B17-17, B19-01, B19-05, B19-06: Persist pending rollback records whenever restoration
-            # is not positively verified against pinned INITIAL_TARGET_ID or user-state recovery remains!
+            # B17-17, B19-01, B19-05, B19-06, R40 F-01: Persist pending rollback records whenever restoration
+            # is not positively verified against pinned INITIAL_TARGET_ID or user-state/editor recovery remains!
             local bundle_restored_on_disk=false
             if [ "$INITIAL_TARGET_STATE" = "present" ]; then
                 if [ "$previous_restored_on_disk" = true ]; then
@@ -4459,16 +4836,17 @@ PY_RESTORE_EXCL
                     bundle_restored_on_disk=true
                 fi
             fi
-            if [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ] || [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
-                if [ "$bundle_restored_on_disk" = true ] && [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ]; then
+            if [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ] || [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_editor_pending:-false}" = true ]; then
+                if [ "$bundle_restored_on_disk" = true ] && [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ] && [ "${rb_editor_pending:-false}" != true ]; then
                     # B21-02 & B22-01: Persist terminal rollback record BEFORE verified stage cleanup;
                     # retain cleanup journal and replacement directory if stage verification fails!
                     local term_txn_ok=true
                     if [ -e "$TXN_FILE" ] || [ -L "$TXN_FILE" ]; then
                         if ! write_rollback_txn_verified "false" "false" "false" "false" \
-                            "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                            "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${pending_cleanup_slot:-$rollback_slot}" "$STAGED_OBJECT_ID" \
                             "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
-                            "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH"; then
+                            "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                            "false" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}"; then
                             term_txn_ok=false
                             keep_stage=true
                             echo "❌ Failed to persist terminal rollback completion record $TXN_FILE; retaining recovery inputs in $STAGE_DIR." >&2
@@ -4507,9 +4885,10 @@ PY_RESTORE_EXCL
                     fi
                     write_rollback_txn_verified "$( [ "$bundle_restored_on_disk" = true ] && echo false || echo true )" \
                         "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
-                        "$final_bak_path" "$final_bak_id" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                        "$final_bak_path" "$final_bak_id" "${pending_cleanup_slot:-$rollback_slot}" "$STAGED_OBJECT_ID" \
                         "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$(id -u)" "$INITIAL_TARGET_STATE" \
-                        "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" || true
+                        "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                        "${rb_editor_pending:-false}" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}" || true
                 fi
             fi
         fi
@@ -5461,183 +5840,197 @@ if [ "$PLACED_OBJECT_ID" != "$STAGED_OBJECT_ID" ]; then
     exit 1
 fi
 
-# F-07: Snapshot affected Markdown editor handlers BEFORE lsregister -f and reconcile/verify
-# preservation (restoring ONLY FluxMarkdown takeovers while leaving concurrent third-party
-# editor switches untouched) so scripts/install.sh never claims preservation unchecked!
+# F-07, R40 F-01 & R40 F-02: Snapshot role-aware Markdown editor handlers BEFORE lsregister -f
+# (using --default-md-roles first, falling back to --default-md-state ONLY when role-aware;
+# flat/incomplete captures stay unverified so split viewer/editor choices are never flattened!).
 DEV_EDITOR_BASELINE_FILE=""
 DEV_EDITOR_BASELINE_MODE="unverified"
+DEV_EDITOR_BASELINE_ID=""
+DEV_EDITOR_BASELINE_SHA256=""
 DEV_EDITOR_HELPER_BIN=""
+DEV_EDITOR_HELPER_ID=""
+DEV_EDITOR_RESTORE_PENDING=false
 DEV_EDITOR_PRESERVATION_STATE="unconfirmed"
-
-reconcile_dev_editor_baseline_roles() {
-    local baseline_file="$1"
-    local baseline_mode="$2"
-    local work_dir="$3"
-    local helper_bin="$4"
-    [ -n "$baseline_file" ] && [ -f "$baseline_file" ] || return 1
-    if [ "$baseline_mode" = "native" ]; then
-        local has_non_self=""
-        has_non_self=$(python3 - "$baseline_file" <<'PY_CHK_DEV_ED'
-import json, sys
-from pathlib import Path
-try:
-    obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-except Exception:
-    print("corrupt")
-    raise SystemExit(0)
-if not isinstance(obj, dict):
-    print("corrupt")
-    raise SystemExit(0)
-self_id = "com.xykong.markdown"
-found = False
-if "preEditors" in obj or "preEditorRoles" in obj:
-    pe = obj.get("preEditors")
-    if isinstance(pe, dict):
-        for v in pe.values():
-            if isinstance(v, str) and v and v.lower() != self_id:
-                found = True
-    pr = obj.get("preEditorRoles")
-    if isinstance(pr, dict):
-        for rm in pr.values():
-            if isinstance(rm, dict):
-                for v in rm.values():
-                    if isinstance(v, str) and v and v.lower() != self_id:
-                        found = True
-else:
-    for v in obj.values():
-        if isinstance(v, str) and v and v.lower() != self_id:
-            found = True
-print("needs-restore" if found else "no-prior")
-PY_CHK_DEV_ED
-        )
-        if [ "$has_non_self" = "no-prior" ]; then
-            return 10
-        elif [ "$has_non_self" != "needs-restore" ]; then
-            return 1
-        fi
-        [ -n "$helper_bin" ] && [ -x "$helper_bin" ] || return 1
-        local rec_out="$work_dir/editor-reconcile.out"
-        local rec_rc=0
-        run_bounded_cmd "$rec_out" "$helper_bin" --reconcile-editor-state "$baseline_file" || rec_rc=$?
-        rm -f "$rec_out" || true
-        return "$rec_rc"
-    elif [ "$baseline_mode" = "duti" ]; then
-        command -v duti >/dev/null 2>&1 || return 1
-        local duti_rc=0
-        python3 - "$baseline_file" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY_DUTI_RECON' || duti_rc=$?
-from __future__ import annotations
-import json, os, sys
-from pathlib import Path
-exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
-
-baseline_path, timeout_raw, unresolved_path = sys.argv[1:4]
-cmd_timeout = float(timeout_raw)
-self_id = "com.xykong.markdown"
-baseline = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
-if not isinstance(baseline, dict):
-    raise SystemExit(1)
-non_self = {k: v for k, v in baseline.items() if isinstance(k, str) and isinstance(v, str) and v and v.lower() != self_id}
-if not non_self:
-    raise SystemExit(10)
-
-def query_ext(ext: str) -> str:
-    rc, out, _ = run_supervised_bytes(["duti", "-x", ext], cmd_timeout, unresolved_path)
-    if rc == 125:
-        raise SystemExit(125)
-    if rc != 0:
-        return ""
-    lines = [ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()]
-    return lines[-1] if lines else ""
-
-all_ok = True
-for ext, prior in non_self.items():
-    cur = query_ext(ext)
-    if not cur:
-        all_ok = False
-        continue
-    if cur.lower() == self_id:
-        # Restore ONLY when FluxMarkdown took over the extension!
-        s_rc, _, _ = run_supervised_bytes(["duti", "-s", prior, f".{ext}", "all"], cmd_timeout, unresolved_path)
-        if s_rc == 125:
-            raise SystemExit(125)
-        if s_rc != 0:
-            all_ok = False
-            continue
-        after = query_ext(ext)
-        if not after or after.lower() == self_id:
-            all_ok = False
-    # If cur is another third-party editor (concurrent user switch) or matches prior, leave untouched!
-raise SystemExit(0 if all_ok else 1)
-PY_DUTI_RECON
-        return "$duti_rc"
-    fi
-    return 1
-}
 
 if [ "$SET_DEFAULT_EDITOR" != true ]; then
     DEV_EDITOR_BASELINE_FILE="$STAGE_DIR/editor-state-before.json"
     DEV_EDITOR_HELPER_BIN="${FLUX_EDITOR_RECONCILE_BIN:-$TARGET_APP/Contents/MacOS/FluxMarkdown}"
+    ED_ROLES_OUT="$STAGE_DIR/default-md-roles.out"
     ED_CAP_OUT="$STAGE_DIR/default-md-state.out"
-    ED_CAP_RC=0
+    ED_ROLES_RC=1
+    ED_CAP_RC=1
+    ED_CAP_INCOMPLETE=false
     if [ -n "$DEV_EDITOR_HELPER_BIN" ] && [ -x "$DEV_EDITOR_HELPER_BIN" ]; then
-        run_bounded_cmd "$ED_CAP_OUT" "$DEV_EDITOR_HELPER_BIN" --default-md-state || ED_CAP_RC=$?
-        if [ "$ED_CAP_RC" -eq 125 ]; then
+        ED_ROLES_RC=0
+        run_bounded_cmd "$ED_ROLES_OUT" "$DEV_EDITOR_HELPER_BIN" --default-md-roles || ED_ROLES_RC=$?
+        if [ "$ED_ROLES_RC" -eq 125 ]; then
             UNRESOLVED_CHILD_OWNERSHIP=true
             exit 125
         fi
-        if [ "$ED_CAP_RC" -eq 0 ] && python3 - "$ED_CAP_OUT" "$DEV_EDITOR_BASELINE_FILE" <<'PY_SAVE_ED'
+        if [ "$ED_ROLES_RC" -eq 0 ]; then
+            ED_ROLES_VERDICT=""
+            ED_ROLES_VERDICT=$(python3 - "$ED_ROLES_OUT" "$DEV_EDITOR_BASELINE_FILE" <<'PY_SAVE_ED_ROLES'
 import json, os, sys
 from pathlib import Path
+
+def _no_dup_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+VALID_ROLES = {"all", "viewer", "editor"}
+
 raw = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
-obj = json.loads(raw)
-if not isinstance(obj, dict):
-    raise SystemExit(1)
+try:
+    obj = json.loads(raw, object_pairs_hook=_no_dup_pairs)
+except Exception:
+    print("invalid")
+    raise SystemExit(0)
+if (
+    not isinstance(obj, dict)
+    or obj.get("format") != "role-handlers"
+    or set(obj.keys()) != {"format", "schemaVersion", "roles"}
+    or type(obj.get("schemaVersion")) is not int
+    or obj.get("schemaVersion") != 1
+    or not isinstance(obj.get("roles"), dict)
+):
+    print("invalid")
+    raise SystemExit(0)
+for uti, role_dict in obj["roles"].items():
+    if not isinstance(uti, str) or not uti.strip() or not isinstance(role_dict, dict):
+        print("invalid")
+        raise SystemExit(0)
+    for rname, bid in role_dict.items():
+        if rname not in VALID_ROLES or not isinstance(bid, str) or not bid.strip():
+            print("invalid")
+            raise SystemExit(0)
 out_p = Path(sys.argv[2])
 tmp_p = out_p.with_name(out_p.name + f".tmp.{os.getpid()}")
-tmp_p.write_text(json.dumps(obj, sort_keys=True) + "\n", encoding="utf-8")
+with open(tmp_p, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(obj, sort_keys=True) + "\n")
+    fh.flush()
+    os.fsync(fh.fileno())
 os.replace(tmp_p, out_p)
-PY_SAVE_ED
-        then
-            DEV_EDITOR_BASELINE_MODE="native"
-        elif [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ]; then
-            echo "❌ Failed to capture default Markdown editor baseline from FLUX_EDITOR_RECONCILE_BIN ($DEV_EDITOR_HELPER_BIN, rc=$ED_CAP_RC)." >&2
-            rm -f "$ED_CAP_OUT" || true
-            exit 1
+print("ok")
+PY_SAVE_ED_ROLES
+            )
+            if [ "$ED_ROLES_VERDICT" = "ok" ]; then
+                DEV_EDITOR_BASELINE_MODE="native-roles"
+            fi
         fi
-        rm -f "$ED_CAP_OUT" || true
-    fi
-    if [ "$DEV_EDITOR_BASELINE_MODE" = "unverified" ] && command -v duti >/dev/null 2>&1; then
-        if python3 - "$DEV_EDITOR_BASELINE_FILE" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY_DUTI_SNAP'
-from __future__ import annotations
+        rm -f "$ED_ROLES_OUT" || true
+
+        if [ "$DEV_EDITOR_BASELINE_MODE" != "native-roles" ]; then
+            ED_CAP_RC=0
+            run_bounded_cmd "$ED_CAP_OUT" "$DEV_EDITOR_HELPER_BIN" --default-md-state || ED_CAP_RC=$?
+            if [ "$ED_CAP_RC" -eq 125 ]; then
+                UNRESOLVED_CHILD_OWNERSHIP=true
+                exit 125
+            fi
+            if [ "$ED_CAP_RC" -eq 0 ]; then
+                ED_STATE_VERDICT=""
+                ED_STATE_VERDICT=$(python3 - "$ED_CAP_OUT" "$DEV_EDITOR_BASELINE_FILE" <<'PY_SAVE_ED_STATE'
 import json, os, sys
 from pathlib import Path
-exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
-out_p, timeout_raw, unresolved_path = sys.argv[1:4]
-cmd_timeout = float(timeout_raw)
-snap = {}
-for ext in ("md", "markdown", "mdown"):
-    rc, out, _ = run_supervised_bytes(["duti", "-x", ext], cmd_timeout, unresolved_path)
-    if rc == 125:
-        raise SystemExit(125)
-    if rc == 0:
-        lines = [ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()]
-        if lines:
-            snap[ext] = lines[-1]
-if not snap:
-    raise SystemExit(1)
-Path(out_p).write_text(json.dumps(snap, sort_keys=True) + "\n", encoding="utf-8")
-PY_DUTI_SNAP
-        then
-            DEV_EDITOR_BASELINE_MODE="duti"
+
+def _no_dup_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+VALID_ROLES = {"all", "viewer", "editor"}
+
+def _valid_role_map(mapping) -> bool:
+    if not isinstance(mapping, dict):
+        return False
+    for uti, role_dict in mapping.items():
+        if not isinstance(uti, str) or not uti.strip() or not isinstance(role_dict, dict):
+            return False
+        for rname, bid in role_dict.items():
+            if rname not in VALID_ROLES or not isinstance(bid, str) or not bid.strip():
+                return False
+    return True
+
+raw = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
+try:
+    obj = json.loads(raw, object_pairs_hook=_no_dup_pairs)
+except Exception:
+    print("invalid")
+    raise SystemExit(0)
+if not isinstance(obj, dict):
+    print("invalid")
+    raise SystemExit(0)
+
+is_role_aware = False
+if obj.get("format") == "role-handlers":
+    if set(obj.keys()) == {"format", "schemaVersion", "roles"} and type(obj.get("schemaVersion")) is int and obj.get("schemaVersion") == 1 and _valid_role_map(obj.get("roles")):
+        is_role_aware = True
+    else:
+        print("invalid")
+        raise SystemExit(0)
+elif "preEditorRoles" in obj:
+    if _valid_role_map(obj.get("preEditorRoles")):
+        is_role_aware = True
+    else:
+        print("invalid")
+        raise SystemExit(0)
+else:
+    # Flat single-ID-per-UTI capture lacks viewer/editor role separation -> incomplete (treat as unverified!).
+    print("incomplete")
+    raise SystemExit(0)
+
+out_p = Path(sys.argv[2])
+tmp_p = out_p.with_name(out_p.name + f".tmp.{os.getpid()}")
+with open(tmp_p, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(obj, sort_keys=True) + "\n")
+    fh.flush()
+    os.fsync(fh.fileno())
+os.replace(tmp_p, out_p)
+print("ok")
+PY_SAVE_ED_STATE
+                )
+                if [ "$ED_STATE_VERDICT" = "ok" ]; then
+                    DEV_EDITOR_BASELINE_MODE="native-roles"
+                elif [ "$ED_STATE_VERDICT" = "incomplete" ]; then
+                    ED_CAP_INCOMPLETE=true
+                fi
+            fi
+            rm -f "$ED_CAP_OUT" || true
+        fi
+
+        if [ "$DEV_EDITOR_BASELINE_MODE" = "native-roles" ]; then
+            DEV_EDITOR_BASELINE_ID=$(/usr/bin/stat -f '%d:%i' "$DEV_EDITOR_BASELINE_FILE" 2>/dev/null || true)
+            DEV_EDITOR_BASELINE_SHA256=$(/usr/bin/shasum -a 256 "$DEV_EDITOR_BASELINE_FILE" | /usr/bin/awk '{print $1}')
+            DEV_EDITOR_HELPER_ID=$(/usr/bin/stat -f '%d:%i' "$DEV_EDITOR_HELPER_BIN" 2>/dev/null || true)
+            ED_CAP_CLASS=$(classify_dev_editor_baseline_file "$DEV_EDITOR_BASELINE_FILE")
+            if [ "$ED_CAP_CLASS" = "needs-restore" ]; then
+                DEV_EDITOR_RESTORE_PENDING=true
+            elif [ "$ED_CAP_CLASS" = "no-prior" ]; then
+                DEV_EDITOR_RESTORE_PENDING=false
+            else
+                DEV_EDITOR_BASELINE_MODE="unverified"
+                DEV_EDITOR_RESTORE_PENDING=false
+                rm -f "$DEV_EDITOR_BASELINE_FILE" || true
+            fi
+        elif [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ "$ED_CAP_INCOMPLETE" != true ]; then
+            echo "❌ Failed to capture role-aware default Markdown editor baseline from FLUX_EDITOR_RECONCILE_BIN ($DEV_EDITOR_HELPER_BIN, roles_rc=$ED_ROLES_RC, state_rc=$ED_CAP_RC)." >&2
+            exit 1
         fi
     fi
 fi
 
 # 4. Register with LaunchServices (bounded, B11-05)
-# B22-08: Persist ql_registration_intent=true BEFORE running lsregister so a subsequent crash + missing target
-# ALWAYS triggers verified re-registration of the previous bundle!
+# B22-08 & R40 F-01: Persist ql_registration_intent=true AND role-aware editor recovery state
+# BEFORE running lsregister so a crash immediately after lsregister NEVER discards the saved handler!
 if ! write_install_txn_verified "$INITIAL_TARGET_STATE" "$FWD_BAK_PATH" "$FWD_BAK_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" \
-    "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$QL_ELECTION_WRITE_MARKER" "$(id -u)" "$STAGE_DIR" "$STAGE_DIR_ID" "true" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" "$QL_COMMIT_TX_ID"; then
+    "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$QL_ELECTION_WRITE_MARKER" "$(id -u)" "$STAGE_DIR" "$STAGE_DIR_ID" "true" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" "$QL_COMMIT_TX_ID" \
+    "$DEV_EDITOR_RESTORE_PENDING" "$DEV_EDITOR_BASELINE_MODE" "$DEV_EDITOR_BASELINE_FILE" "$DEV_EDITOR_BASELINE_ID" "$DEV_EDITOR_BASELINE_SHA256" "$DEV_EDITOR_HELPER_BIN" "$DEV_EDITOR_HELPER_ID"; then
     echo "❌ Failed to persist pre-registration transaction intent $TXN_FILE; aborting." >&2
     exit 1
 fi
@@ -5645,6 +6038,9 @@ echo "🔧 Registering with system..."
 LSREG_OUT="$STAGE_DIR/lsregister.out"
 run_bounded_cmd "$LSREG_OUT" "$LSREGISTER_BIN" -f "$TARGET_APP"
 rm -f "$LSREG_OUT" || true
+if [ "${FLUX_TEST_KILL_AFTER_LSREGISTER:-0}" = "1" ]; then
+    kill -KILL $$
+fi
 
 # 5. Reset QuickLook cache (before launching app)
 echo "🔄 Resetting QuickLook cache..."
@@ -5826,16 +6222,19 @@ if [ ! -f "$REG_ACK_FILE" ] || ! /usr/bin/grep -Fqx "flux_register_only_ack=$REG
 fi
 rm -f "$REG_ACK_FILE" || true
 
-# F-07: Before committing, restore ONLY FluxMarkdown takeovers and verify editor preservation
-# whenever --set-default-editor was omitted!
+# F-07, R40 F-01 & R40 F-02: Before committing, restore ONLY FluxMarkdown takeovers and verify
+# role-aware editor preservation whenever --set-default-editor was omitted!
 if [ "$SET_DEFAULT_EDITOR" != true ]; then
-    if [ "$DEV_EDITOR_BASELINE_MODE" != "unverified" ] && [ -n "$DEV_EDITOR_BASELINE_FILE" ] && [ -f "$DEV_EDITOR_BASELINE_FILE" ]; then
+    if [ "$DEV_EDITOR_BASELINE_MODE" = "native-roles" ] && [ -n "$DEV_EDITOR_BASELINE_FILE" ] && [ -f "$DEV_EDITOR_BASELINE_FILE" ] \
+        && verify_editor_baseline_snapshot "$DEV_EDITOR_BASELINE_FILE" "$DEV_EDITOR_BASELINE_ID" "$DEV_EDITOR_BASELINE_SHA256" "$STAGE_DIR" "$STAGE_DIR_ID" "$(id -u)"; then
         DEV_ED_REC_RC=0
         reconcile_dev_editor_baseline_roles "$DEV_EDITOR_BASELINE_FILE" "$DEV_EDITOR_BASELINE_MODE" "$STAGE_DIR" "$DEV_EDITOR_HELPER_BIN" || DEV_ED_REC_RC=$?
         if [ "$DEV_ED_REC_RC" -eq 0 ]; then
             DEV_EDITOR_PRESERVATION_STATE="preserved"
+            DEV_EDITOR_RESTORE_PENDING=false
         elif [ "$DEV_ED_REC_RC" -eq 10 ]; then
             DEV_EDITOR_PRESERVATION_STATE="no-prior-editor"
+            DEV_EDITOR_RESTORE_PENDING=false
         elif [ "$DEV_ED_REC_RC" -eq 125 ]; then
             UNRESOLVED_CHILD_OWNERSHIP=true
             DEV_EDITOR_PRESERVATION_STATE="unconfirmed"
@@ -5937,7 +6336,7 @@ if [ "$SET_DEFAULT_EDITOR" != true ]; then
             echo "ℹ️  Preserving existing default Markdown editor associations (no prior third-party handler recorded; pass --set-default-editor or FLUX_SET_DEFAULT_EDITOR=1 to change)."
             ;;
         *)
-            echo "⚠️  Default Markdown editor associations could not be verified or fully restored; check \"Open With\" in Finder (pass --set-default-editor or FLUX_SET_DEFAULT_EDITOR=1 to opt in)."
+            echo "⚠️  Preserving existing default Markdown editor associations could not be verified or fully restored; check \"Open With\" in Finder (pass --set-default-editor or FLUX_SET_DEFAULT_EDITOR=1 to opt in)."
             ;;
     esac
 else

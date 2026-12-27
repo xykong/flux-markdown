@@ -102,7 +102,7 @@ xattr -cr "/Applications/FluxMarkdown.app"
 
 ## 5) 小贴士：如何写出“预览效果更好”的 Markdown
 
-FluxMarkdown 支持 Mermaid、KaTeX、GFM 等。这里给你几个可复制粘贴的小示例：
+FluxMarkdown 支持 Mermaid、MathJax 4 数学公式、GFM 等。这里给你几个可复制粘贴的小示例：
 
 ### Mermaid
 
@@ -111,13 +111,19 @@ flowchart TD
   A["Start"] --> B["Write Markdown"] --> C["Press Space"]
 ```
 
-### KaTeX
+### 数学公式（MathJax 4）
 
 行内：`$E = mc^2$`
 
-块级：
+块级（使用 `$$` 定界符或 `math` 代码块）：
 
-```tex
+```markdown
+$$
+\int_a^b f(x)\,dx
+$$
+```
+
+```math
 \int_a^b f(x)\,dx
 ```
 

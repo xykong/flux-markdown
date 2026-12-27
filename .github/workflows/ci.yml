@@ -157,7 +157,8 @@ jobs:
             scripts/tests/round36-scripts-hardening.test.py \
             scripts/tests/round37-scripts-hardening.test.py \
             scripts/tests/round38-scripts-hardening.test.py \
-            scripts/tests/round39-scripts-hardening.test.py
+            scripts/tests/round39-scripts-hardening.test.py \
+            scripts/tests/round40-scripts-hardening.test.py
           do
             run_py_suite "$suite" python3
           done
@@ -173,6 +174,7 @@ jobs:
           /usr/bin/python3 scripts/tests/round37-scripts-hardening.test.py
           /usr/bin/python3 scripts/tests/round38-scripts-hardening.test.py
           /usr/bin/python3 scripts/tests/round39-scripts-hardening.test.py
+          /usr/bin/python3 scripts/tests/round40-scripts-hardening.test.py
           python3 - "${executed_suites[@]}" <<'PY'
           from pathlib import Path
           import sys

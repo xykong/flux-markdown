@@ -1088,6 +1088,12 @@ jobs:
                   } while (out !== prev);
                   return out;
                 };
+                const rawPrefixProtected = protectNonSentenceDots(rawPrefix
+                  .replace(
+                    /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
+                    '#$1'
+                  )
+                  .replace(/[ \t]{2,}/g, ' '));
                 const tokenizedPrefix = protectNonSentenceDots(rawPrefix
                   .replace(
                     /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
@@ -1102,18 +1108,27 @@ jobs:
                 // series (or `, and <base-verb> #<num>` under a shared negative auxiliary), preserving
                 // affirmative comma clauses (`Does not fix #99, closes #46`) and finite predicates
                 // (`This no longer closes #47 and fixes #48`) (B9-33, B12-23, B18-20, B25-27, B13).
-                const clauseSep = Math.max(
-                  tokenizedPrefix.lastIndexOf('.'),
-                  tokenizedPrefix.lastIndexOf(';'),
-                  tokenizedPrefix.lastIndexOf('!'),
-                  tokenizedPrefix.lastIndexOf('?'),
-                  tokenizedPrefix.lastIndexOf('。'),
-                  tokenizedPrefix.lastIndexOf('；'),
-                  tokenizedPrefix.lastIndexOf('！'),
-                  tokenizedPrefix.lastIndexOf('？')
+                const lastSentenceBoundary = (str) => Math.max(
+                  str.lastIndexOf('.'),
+                  str.lastIndexOf(';'),
+                  str.lastIndexOf('!'),
+                  str.lastIndexOf('?'),
+                  str.lastIndexOf('。'),
+                  str.lastIndexOf('；'),
+                  str.lastIndexOf('！'),
+                  str.lastIndexOf('？')
                 );
+                const clauseSep = lastSentenceBoundary(tokenizedPrefix);
                 const prefix = clauseSep >= 0 ? tokenizedPrefix.slice(clauseSep + 1) : tokenizedPrefix;
+                const rawClauseSep = lastSentenceBoundary(rawPrefixProtected);
+                const rawSentencePrefix = rawClauseSep >= 0 ? rawPrefixProtected.slice(rawClauseSep + 1) : rawPrefixProtected;
                 const rawSuffix = paragraph.slice(match.index + match[0].length, match.index + match[0].length + 240);
+                const rawSuffixProtected = protectNonSentenceDots(rawSuffix
+                  .replace(
+                    /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
+                    '#$1'
+                  )
+                  .replace(/[ \t]{2,}/g, ' '));
                 const tokenizedSuffix = protectNonSentenceDots(rawSuffix
                   .replace(
                     /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
@@ -1124,24 +1139,36 @@ jobs:
                 const suffixEnd = tokenizedSuffix.search(/[.;!?。；！？]/);
                 const sentenceSuffix = suffixEnd >= 0 ? tokenizedSuffix.slice(0, suffixEnd) : tokenizedSuffix;
                 const sentenceTerminator = suffixEnd >= 0 ? tokenizedSuffix[suffixEnd] : '';
-                // B10 & B13: Exclude interrogative clauses (`Does this fix #42?`, `Fixes #4 on macOS 11.0?`,
-                // `Fixes #21？`) and clause-local uncertain/speculative statements while scoping the
-                // question mark to the current contrast clause so `Fixes #10, but does this fix #11?`
-                // labels #10 and suppresses #11!
+                // B10, B13 & R40 F-08: Exclude interrogative clauses (`Does this fix #42?`, `Fixes #4 on macOS 11.0?`,
+                // `Fixes #21？`) and clause-local uncertain/speculative statements on BOTH sides of the reference
+                // BEFORE stripping parentheticals (`This fixes #27 (maybe).`, `This fixes #27, probably.`), while
+                // scoping contrast/coordinated clauses so `Fixes #27, but does this fix #28?` retains #27!
                 const contrastBeforeTerminator = /(?:,\s*)?\b(?:but|however|instead|rather)\b/i.test(sentenceSuffix);
                 if ((sentenceTerminator === '?' || sentenceTerminator === '？') && !contrastBeforeTerminator) {
                   continue;
                 }
                 const uncertainClausePrefix = (() => {
-                  const stripped = prefix.replace(
-                    /,\s*[^,#.;!?]{1,80}\s*,/g,
-                    m => (/\b(?:but|yet|however|instead|rather)\b/i.test(m) && !/^,\s*(?:however|though)\s*,$/i.test(m) ? m : ' ')
+                  const protectedHowever = rawSentencePrefix.replace(
+                    /,\s*(?:however|though)\s*,/gi,
+                    ' '
                   );
-                  const parts = stripped.split(/\b(?:but|however|instead|rather)\b/i);
+                  const parts = protectedHowever.split(/\b(?:but|however|instead|rather)\b/i);
                   return parts[parts.length - 1];
                 })();
+                const rawSuffixEnd = rawSuffixProtected.search(/[.;!?。；！？]/);
+                const rawSentenceSuffix = rawSuffixEnd >= 0 ? rawSuffixProtected.slice(0, rawSuffixEnd) : rawSuffixProtected;
+                const uncertainClauseSuffix = (() => {
+                  let seg = rawSentenceSuffix;
+                  const contrastIdx = seg.search(/\b(?:but|yet|however|instead|rather)\b/i);
+                  if (contrastIdx >= 0) seg = seg.slice(0, contrastIdx);
+                  const nextClauseRe = /(?:,?\s*\b(?:and|or|while|whereas|although|though)\b\s+(?:[^.;!?]{0,60}?\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\b|(?:maybe|perhaps|possibly|probably|hopefully|potentially|tentatively|might|may|could|not|does|do|did|will|would|should|is|are|was|were)\b)|,\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\b)/i;
+                  const nextIdx = seg.search(nextClauseRe);
+                  if (nextIdx >= 0) seg = seg.slice(0, nextIdx);
+                  return seg;
+                })();
                 const interrogativeOrUncertainRe = /^\s*(?:(?:do(?:es)?|did|will|would|could|can|should|might|may|is|are|was|were|has|have|had)\s+(?:this(?:\s+(?:pr|pull\s+request|change|patch|commit|fix|update|work))?|it|that|these|they|we)|if\s+(?:this(?:\s+(?:pr|pull\s+request|change|patch|commit|fix|update|work))?|it|that|these|they|we|the\s+(?:pr|pull\s+request|change|patch|commit|fix|update)))\b|\b(?:might|may|could|maybe|perhaps|possibly|probably|hopefully|potentially|tentatively|doubt(?:s|ed|ing)?|skeptical|unclear\s+(?:if|whether)|unsure\s+(?:if|whether)|not\s+(?:sure|certain|convinced|confident|claiming|saying|thinking)\b|wonder(?:s|ed|ing)?\s+(?:if|whether)|check(?:ing)?\s+(?:if|whether)|see(?:ing)?\s+(?:if|whether)|investigat(?:e|ing)\s+(?:if|whether)|question(?:ing)?\s+(?:if|whether)|whether\s+(?:this|it|that)|(?:do(?:es)?\s+not|don['’]t|doesn['’]t|did\s+not|didn['’]t)\s+(?:think|believe|expect|claim|know|guarantee|promise|suppose|assume|mean|imply|prove|intend)\b|(?:cannot|can\s+not|can['’]t)\s+(?:say|confirm|claim|guarantee|tell|verify))\b/i;
-                if (interrogativeOrUncertainRe.test(uncertainClausePrefix)) {
+                const trailingUncertainRe = /\b(?:maybe|perhaps|possibly|probably|hopefully|potentially|tentatively|presumably|doubt(?:s|ed|ing|ful)?|skeptical|uncertain|unclear|unsure|unconfirmed|unverified|not\s+(?:sure|certain|convinced|confident|confirmed|verified)\b|(?:do(?:es)?\s+not|don['’]t|doesn['’]t)\s+(?:think|believe|know|guarantee|confirm|claim)\b|(?:cannot|can\s+not|can['’]t)\s+(?:say|confirm|claim|guarantee|tell|verify)|i\s+(?:think|guess|suppose|hope))\b/i;
+                if (interrogativeOrUncertainRe.test(uncertainClausePrefix) || trailingUncertainRe.test(uncertainClauseSuffix)) {
                   continue;
                 }
                 // B21-18: Handle affirmative paired additive clauses (`not only fixes #12 but also resolves #13`)

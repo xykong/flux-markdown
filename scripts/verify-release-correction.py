@@ -331,7 +331,11 @@ def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
     if _normalized_assets(current, "release-current.json") != _normalized_assets(old, "release-before.json"):
         _fail("Release assets changed concurrently: review before publishing")
 
-    payload = json.dumps({"body": notes_path.read_text(encoding="utf-8")})
+    notes_body = notes_path.read_text(encoding="utf-8")
+    if not notes_body.strip():
+        _fail("Refusing to prepare release PATCH with an empty or whitespace-only notes-after.md")
+
+    payload = json.dumps({"body": notes_body})
     _atomic_write_text(root / "payload.json", payload)
     print(f"PASS: verified unchanged live release and wrote {root / 'payload.json'}")
     return 0
@@ -345,10 +349,15 @@ def cmd_verify_release_readback(args: argparse.Namespace) -> int:
     if not notes_path.is_file() or notes_path.is_symlink():
         _fail(f"Missing notes-after.md in {root}")
     expected_body = notes_path.read_text(encoding="utf-8")
+    if not expected_body.strip():
+        _fail("Refusing release readback verification for an empty or whitespace-only notes-after.md")
 
     _require_positive_release_id(old, "release-before.json")
     _require_positive_release_id(new, "release-after.json")
-    if new.get("body") != expected_body:
+    actual_body = new.get("body")
+    if not isinstance(actual_body, str) or not actual_body.strip():
+        _fail("Post-PATCH readback body is missing, empty, or whitespace-only")
+    if actual_body != expected_body:
         _fail("Post-PATCH readback body differs from notes-after.md")
     for field in RELEASE_METADATA_FIELDS:
         if new.get(field) != old.get(field):

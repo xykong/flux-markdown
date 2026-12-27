@@ -168,7 +168,10 @@ receipt_path = art_dir / f"homebrew-verified-v{ver}.json"
 if not receipt_path.is_file() or receipt_path.is_symlink():
     sys.exit(f"❌ Missing verified canonical Homebrew completion receipt {receipt_path}; run update-homebrew-cask.sh --resume-manual {ver} against {canonical_tap_repo} first.")
 orig_receipt_bytes = receipt_path.read_bytes()
-receipt = json.loads(orig_receipt_bytes.decode("utf-8"))
+try:
+    receipt = json.loads(orig_receipt_bytes.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
+except Exception as exc:
+    sys.exit(f"❌ Homebrew completion receipt {receipt_path} is malformed or contains duplicate keys ({exc}).")
 if not isinstance(receipt, dict) or receipt.get("version") != ver:
     sys.exit(f"❌ Homebrew completion receipt {receipt_path} version mismatch.")
 rec_tap_repo = receipt.get("tap_repo")

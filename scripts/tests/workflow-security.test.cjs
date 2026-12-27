@@ -1488,3 +1488,44 @@ test('F-13: label-merged-pr protects filename and abbreviation dots without brea
   assert.deepEqual(await runBody('This does not touch README.md. Fixes #46.'), [46]);
   assert.deepEqual(await runBody('Does not touch foo, bar, etc. Fixes #47.'), [47]);
 });
+
+test('R40 F-08: label-merged-pr checks uncertainty qualifiers on both sides before stripping parentheticals within the same clause', async () => {
+  const wf = parseWorkflowYaml('label-merged-pr.yml');
+  const step = wf.jobs['mark-pending-release-on-merge'].steps[0];
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', step.with.script);
+
+  const runBody = async (body) => {
+    const labeled = [];
+    const github = {
+      rest: {
+        issues: {
+          get: async ({ issue_number }) => ({ data: { number: issue_number, labels: [] } }),
+          addLabels: async ({ issue_number }) => { labeled.push(issue_number); },
+        },
+      },
+    };
+    const context = {
+      repo: { owner: 'xykong', repo: 'flux-markdown' },
+      payload: {
+        repository: { default_branch: 'master' },
+        pull_request: { number: 400, merged: true, base: { ref: 'master' }, body },
+      },
+    };
+    await runScript(github, context, { setFailed: (m) => { throw new Error(m); } });
+    return labeled;
+  };
+
+  assert.deepEqual(await runBody('Maybe this fixes #27.'), []);
+  assert.deepEqual(await runBody('This (maybe) fixes #27.'), []);
+  assert.deepEqual(await runBody('This fixes #27 (maybe).'), []);
+  assert.deepEqual(await runBody('This fixes #27, probably.'), []);
+  assert.deepEqual(await runBody('This fixes #27 (probably, unconfirmed).'), []);
+  assert.deepEqual(await runBody('This fixes #27, hopefully.'), []);
+  assert.deepEqual(await runBody('Fixes #27, but does this fix #28?'), [27]);
+  assert.deepEqual(await runBody('Fixes #27, but maybe fixes #28.'), [27]);
+  assert.deepEqual(await runBody('Fixes #27, and maybe fixes #28.'), [27]);
+  assert.deepEqual(await runBody('Fixes #27 (on macOS 11.0).'), [27]);
+  assert.deepEqual(await runBody('Fixes #27 where scrolling could lag.'), [27]);
+  assert.deepEqual(await runBody('Fixes #27. Maybe refactor tests later.'), [27]);
+});

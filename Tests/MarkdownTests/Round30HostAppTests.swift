@@ -49,7 +49,6 @@ final class Round30HostAppTests: XCTestCase {
         ErrorFeedback.materialPresenter = nil
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
-        FeedbackAttachmentJob.directoryOverride = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: Round30HostAppTests.self) }
         LocalizationManager.bootstrapInProcess(initialPreference: "en")
@@ -76,7 +75,6 @@ final class Round30HostAppTests: XCTestCase {
         ErrorFeedback.materialPresenter = nil
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
-        FeedbackAttachmentJob.directoryOverride = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.apply(languageCode: "en")
         for suite in isolatedSuites {
@@ -487,9 +485,20 @@ final class Round30HostAppTests: XCTestCase {
         )
         prefs.feedbackFollowRepliesEnabled = true
 
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [Round30HostMockProtocol.self]
+        Round30HostMockProtocol.lock.withLock {
+            Round30HostMockProtocol.handler = { _ in
+                (200, ["Content-Type": "application/json"], Data("[]".utf8))
+            }
+        }
+        let session = URLSession(configuration: cfg)
+
         let controller = FeedbackFollowUpController(
             file: stateFile,
+            session: session,
             defaults: defaults,
+            attachmentJobsProvider: { [] },
             directRegistrationDirectory: regDir,
             sharedPreference: prefs
         )

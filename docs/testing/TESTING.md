@@ -57,12 +57,12 @@ const hello = () => {
 };
 \`\`\`
 
-## Math (KaTeX)
+## Math (MathJax 4)
 Inline: $E=mc^2$
 
 Block:
 $$
-\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}
+\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
 $$
 
 ## Mermaid Diagram

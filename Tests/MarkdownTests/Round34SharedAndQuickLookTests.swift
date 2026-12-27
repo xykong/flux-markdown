@@ -163,11 +163,31 @@ final class Round34SharedAndQuickLookTests: XCTestCase {
         let overLimitSize = UInt64(BoundedFileReader.documentLimit) + 2_000_000
         let badRevision = PreviewFileRevision.syntheticForTesting(size: overLimitSize, modifiedSec: 200, inode: 99)
 
-        var pollEntered = false
+        let pollEnteredExp = expectation(description: "poll entered")
+        let sizeProbeExp = expectation(description: "size probe called")
+        let probeLock = NSLock()
         let releasePoll = DispatchSemaphore(value: 0)
+        var pollReleased = false
+        func releasePollOnce() {
+            probeLock.lock()
+            let shouldSignal = !pollReleased
+            pollReleased = true
+            probeLock.unlock()
+            if shouldSignal {
+                releasePoll.signal()
+            }
+        }
+        defer { releasePollOnce() }
+
         var sizeProbeCalls = 0
         controller.searchSizeRecheckForTesting = { _ in
+            probeLock.lock()
             sizeProbeCalls += 1
+            let isFirst = (sizeProbeCalls == 1)
+            probeLock.unlock()
+            if isFirst {
+                sizeProbeExp.fulfill()
+            }
             return overLimitSize
         }
 
@@ -187,8 +207,8 @@ final class Round34SharedAndQuickLookTests: XCTestCase {
         // revision is already active; press Cmd-F mid-poll and then release the nil poll.
         controller.reloadFileReaderForTesting = { _, _, onlyIfChanged, _, _, _, _, _ in
             if onlyIfChanged {
-                pollEntered = true
-                releasePoll.wait()
+                pollEnteredExp.fulfill()
+                _ = releasePoll.wait(timeout: .now() + 5.0)
                 return nil
             }
             return nil
@@ -199,17 +219,24 @@ final class Round34SharedAndQuickLookTests: XCTestCase {
         // Start an unchanged metadata poll in flight, press Cmd-F while it runs, then release the nil poll.
         let pollExp = expectation(description: "poll")
         controller.triggerPollUnchangedCheckForTesting { _ in pollExp.fulfill() }
-        XCTAssertTrue(waitUntil(timeout: 2.0) { pollEntered })
+        let enteredResult = XCTWaiter.wait(for: [pollEnteredExp], timeout: 3.0)
+        guard enteredResult == .completed else {
+            XCTFail("Expected unchanged metadata poll to enter before triggering search (result=\(enteredResult.rawValue))")
+            return
+        }
 
         controller.triggerSearchRequestForTesting()
-        releasePoll.signal()
-        wait(for: [pollExp], timeout: 3.0)
+        releasePollOnce()
+        wait(for: [pollExp, sizeProbeExp], timeout: 3.0)
 
         // Find MUST settle via bounded size-only lookup (showing `.search` + Finder hint), NOT remain pending!
         XCTAssertTrue(waitUntil(timeout: 3.0) {
-            sizeProbeCalls >= 1
-                && controller.currentAllNoticesForTesting().contains(where: { $0.failureKind == .search })
+            controller.currentAllNoticesForTesting().contains(where: { $0.failureKind == .search })
         })
+        probeLock.lock()
+        let finalSizeProbeCalls = sizeProbeCalls
+        probeLock.unlock()
+        XCTAssertGreaterThanOrEqual(finalSizeProbeCalls, 1)
         XCTAssertFalse(controller.hasPendingSearchRequestForTesting)
     }
 

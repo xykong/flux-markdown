@@ -5,6 +5,7 @@ set -euo pipefail
 
 FORCE=0
 OUTPUT_PATH="large_test.md"
+OUTPUT_PATH_SET=0
 LINE_COUNT="${FLUX_LARGE_MD_LINES:-100000}"
 
 while [ "$#" -gt 0 ]; do
@@ -17,12 +18,29 @@ while [ "$#" -gt 0 ]; do
             echo "Usage: $0 [--force] [output_path]"
             exit 0
             ;;
+        --)
+            shift
+            while [ "$#" -gt 0 ]; do
+                if [ "$OUTPUT_PATH_SET" -ne 0 ]; then
+                    echo "❌ Unexpected extra operand: $1 (expected at most one output_path)" >&2
+                    exit 2
+                fi
+                OUTPUT_PATH="$1"
+                OUTPUT_PATH_SET=1
+                shift
+            done
+            ;;
         -*)
             echo "❌ Unknown option: $1" >&2
             exit 2
             ;;
         *)
+            if [ "$OUTPUT_PATH_SET" -ne 0 ]; then
+                echo "❌ Unexpected extra operand: $1 (expected at most one output_path)" >&2
+                exit 2
+            fi
             OUTPUT_PATH="$1"
+            OUTPUT_PATH_SET=1
             shift
             ;;
     esac

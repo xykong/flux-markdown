@@ -60,7 +60,6 @@ final class Round31HostAppTests: XCTestCase {
         ErrorFeedback.materialPresenter = nil
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
-        FeedbackAttachmentJob.directoryOverride = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: Round31HostAppTests.self) }
         LocalizationManager.bootstrapInProcess(initialPreference: "en")
@@ -87,7 +86,6 @@ final class Round31HostAppTests: XCTestCase {
         ErrorFeedback.materialPresenter = nil
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
-        FeedbackAttachmentJob.directoryOverride = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.apply(languageCode: "en")
         for suite in isolatedSuites {
@@ -502,6 +500,7 @@ final class Round31HostAppTests: XCTestCase {
             file: storageURL,
             session: session,
             defaults: defaults,
+            attachmentJobsProvider: { [] },
             sharedPreference: prefs
         )
         controller.register(incident)
@@ -741,6 +740,7 @@ final class Round31HostAppTests: XCTestCase {
             file: storageURL,
             session: makeMockURLSession(),
             defaults: defaults,
+            attachmentJobsProvider: { [] },
             sharedPreference: prefs8
         )
         controller.refresh(force: true)
@@ -820,6 +820,7 @@ final class Round31HostAppTests: XCTestCase {
                 file: storageURL,
                 session: makeMockURLSession(),
                 defaults: defaults,
+                attachmentJobsProvider: { [] },
                 sharedPreference: prefs9
             )
             controller.refresh(force: true)

@@ -57,7 +57,6 @@ final class Round33HostAppTests: XCTestCase {
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
-        FeedbackAttachmentJob.directoryOverride = nil
         AppDelegate.resetRequestedURLOpenSequencesForTesting()
         AppDelegate.presentOpenFailureForTesting = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
@@ -86,7 +85,6 @@ final class Round33HostAppTests: XCTestCase {
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
-        FeedbackAttachmentJob.directoryOverride = nil
         AppDelegate.resetRequestedURLOpenSequencesForTesting()
         AppDelegate.presentOpenFailureForTesting = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
@@ -1564,6 +1562,8 @@ final class Round33HostAppTests: XCTestCase {
         let storeURL = readOnlyDir.appendingPathComponent("follow-up.json")
 
         let defaults = makeIsolatedFollowUpDefaults("h22")
+        defaults.set(false, forKey: "feedback.followReplies")
+        defaults.set(false, forKey: "feedbackFollowReplies")
         let incidentID = UUID()
         let issue = FeedbackIssue(
             number: 404,
@@ -1588,10 +1588,20 @@ final class Round33HostAppTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyDir.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnlyDir.path) }
 
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [Round33HostMockProtocol.self]
+        Round33HostMockProtocol.setHandler { req in
+            XCTFail("H33-22 must remain offline and never issue a transport request: \(req.url?.absoluteString ?? "nil")")
+            return (500, [:], Data())
+        }
+        let session = URLSession(configuration: cfg)
+
         let controller = FeedbackFollowUpController(
             file: storeURL,
+            session: session,
             openURL: { _ in true },
-            defaults: defaults
+            defaults: defaults,
+            attachmentJobsProvider: { [] }
         )
         controller.start()
         XCTAssertTrue(waitUntil { controller.unreadCount == 1 })
@@ -1657,7 +1667,8 @@ final class Round33HostAppTests: XCTestCase {
             file: storeURL,
             session: session,
             openURL: { _ in true },
-            defaults: defaults
+            defaults: defaults,
+            attachmentJobsProvider: { [] }
         )
         controller.start()
         XCTAssertTrue(waitUntil { controller.state.reports.count == 1 })

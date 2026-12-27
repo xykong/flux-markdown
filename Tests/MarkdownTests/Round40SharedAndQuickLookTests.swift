@@ -1077,4 +1077,51 @@ final class Round40SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(stateZhOff.reportToolTip, zhWithout)
         XCTAssertEqual(stateZhOff.reportA11yHelp, zhWithout)
     }
+
+    // MARK: - R40 build_scripts_tests F-10: Quick Look 8 MiB combined image budget boundary (4 MiB + 4 MiB vs +1 byte)
+
+    func testF10_QuickLookImageBudgetAcceptsExact8MiBAndRejects8MiBPlusOneByte() throws {
+        let dir = isolation.rootDirectory.appendingPathComponent("ql-img-budget-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let docURL = dir.appendingPathComponent("budget.md")
+
+        // Construct valid minimal PNG header + padding to hit exact byte sizes.
+        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let fourMiB = 4 * 1024 * 1024
+        func makePayload(size: Int) -> Data {
+            var d = Data(count: size)
+            d.replaceSubrange(0..<pngHeader.count, with: pngHeader)
+            return d
+        }
+
+        let imgA = dir.appendingPathComponent("a.png")
+        let imgBExact = dir.appendingPathComponent("b-exact.png")
+        let imgBOver = dir.appendingPathComponent("b-over.png")
+        try makePayload(size: fourMiB).write(to: imgA)
+        try makePayload(size: fourMiB).write(to: imgBExact)
+        try makePayload(size: fourMiB + 1).write(to: imgBOver)
+
+        // Exact 8 MiB combined (4 MiB + 4 MiB): BOTH images fit within Quick Look's default 32 / 8 MiB / 8 MiB budget!
+        let exactAnalysis = MarkdownImageDataCollector.analyze(
+            from: docURL,
+            content: "![](a.png)\n![](b-exact.png)\n",
+            limits: .default,
+            includeInlinePayload: true
+        )
+        XCTAssertEqual(MarkdownImageDataCollector.Limits.default.maxImageCount, 32)
+        XCTAssertEqual(MarkdownImageDataCollector.Limits.default.maxImageBytes, 8 * 1024 * 1024)
+        XCTAssertEqual(MarkdownImageDataCollector.Limits.default.maxTotalBytes, 8 * 1024 * 1024)
+        XCTAssertEqual(exactAnalysis.authorizedResources.count, 2, "Quick Look 8 MiB combined budget must accept two 4 MiB images exactly")
+        XCTAssertEqual(exactAnalysis.inlinePayload.assets.count, 2)
+
+        // 8 MiB + 1 byte combined (4 MiB + 4 MiB + 1 byte): second image MUST be omitted due to combined limit!
+        let overAnalysis = MarkdownImageDataCollector.analyze(
+            from: docURL,
+            content: "![](a.png)\n![](b-over.png)\n",
+            limits: .default,
+            includeInlinePayload: true
+        )
+        XCTAssertEqual(overAnalysis.authorizedResources.count, 1, "Quick Look 8 MiB combined budget must reject the second image once 8 MiB + 1 byte is reached")
+        XCTAssertEqual(overAnalysis.inlinePayload.assets.count, 1)
+    }
 }

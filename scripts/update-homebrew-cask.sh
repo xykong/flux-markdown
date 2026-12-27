@@ -2391,13 +2391,24 @@ if [ "$EXISTING_PENDING_MATCH" -eq 1 ]; then
 import json, sys
 from pathlib import Path
 
+def _no_dup_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
 art_dir, ver, mf_sha, rem_oid, tap_sha, off_sha, tap_repo, canon_raw = sys.argv[1:9]
 art = Path(art_dir)
 canon = (canon_raw == "1")
 rec_p = art / (f"homebrew-verified-v{ver}.json" if canon else f"homebrew-verified-test-v{ver}.json")
 if rec_p.is_symlink() or not rec_p.is_file():
     raise SystemExit(1)
-rec = json.loads(rec_p.read_text(encoding="utf-8"))
+try:
+    rec = json.loads(rec_p.read_text(encoding="utf-8"), object_pairs_hook=_no_dup_pairs)
+except Exception:
+    raise SystemExit(1)
 if not isinstance(rec, dict) or rec.get("version") != ver:
     raise SystemExit(1)
 if rec.get("remote_master_oid") != rem_oid or rec.get("rendered_tap_sha256") != tap_sha or rec.get("rendered_official_sha256") != off_sha:
@@ -2411,7 +2422,10 @@ if canon:
     if mf_sha or cp_p.exists() or cp_p.is_symlink():
         if cp_p.is_symlink() or not cp_p.is_file():
             raise SystemExit(1)
-        cp = json.loads(cp_p.read_text(encoding="utf-8"))
+        try:
+            cp = json.loads(cp_p.read_text(encoding="utf-8"), object_pairs_hook=_no_dup_pairs)
+        except Exception:
+            raise SystemExit(1)
         if not isinstance(cp, dict) or cp.get("version") != ver or cp.get("homebrew") != "complete":
             raise SystemExit(1)
         if mf_sha and cp.get("manifest_sha256") != mf_sha:
