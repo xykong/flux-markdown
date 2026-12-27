@@ -913,3 +913,10 @@
 "Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample." = "读取所选资源以准备 ZIP 时超时。请重试、移除部分资源或粘贴更小的示例。";
 "Check the command syntax and retry `FluxMarkdown --quicklook-self-test` with a valid UUID after `--probe-token` or without the option." = "请检查命令语法，并在 `--probe-token` 后提供有效 UUID 或省略该选项后重试 `FluxMarkdown --quicklook-self-test`。";
 "Check the command syntax and retry `FluxMarkdown --repair-quicklook`." = "请检查命令语法并重试 `FluxMarkdown --repair-quicklook`。";
+"This saved report snapshot appears damaged or truncated on disk. Review any remaining text carefully before copying or saving an incomplete copy." = "磁盘上已保存的此报告快照似乎已损坏或被截断。在复制或保存不完整副本前，请仔细检查剩余文本。";
+"Save Incomplete Copy…" = "保存不完整副本…";
+"Copy Incomplete Copy" = "复制不完整副本";
+"Save Frozen Text Only…" = "仅保存冻结文本…";
+"The original draft is no longer available. Select Save Frozen Text Only again to save only the frozen report text without reproduction materials; this entry will stay open for recovery." = "原草稿已不可用。再次选择“仅保存冻结文本…”将仅保存不含复现材料的冻结报告文本，且此条目会保留以便后续恢复。";
+"An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Keep your disabled setting to finish cleanup, or inspect System Settings." = "上一次快速查看修复未正常完成，且快速查看扩展当前已在“系统设置”中被显式停用。你可以保留已停用设置以完成清理，或前往“系统设置”检查。";
+"Keep Disabled Setting" = "保留已停用设置";

@@ -908,3 +908,10 @@
 "Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample." = "انتهت مهلة تحضير ملف ZIP أثناء قراءة الموارد المحددة. أعد المحاولة أو أزل الموارد أو الصق عينة أصغر.";
 "Check the command syntax and retry `FluxMarkdown --quicklook-self-test` with a valid UUID after `--probe-token` or without the option." = "تحقق من صيغة الأمر وأعد محاولة `FluxMarkdown --quicklook-self-test` مع معرف UUID صالح بعد `--probe-token` أو بدون هذا الخيار.";
 "Check the command syntax and retry `FluxMarkdown --repair-quicklook`." = "تحقق من صيغة الأمر وأعد محاولة `FluxMarkdown --repair-quicklook`.";
+"This saved report snapshot appears damaged or truncated on disk. Review any remaining text carefully before copying or saving an incomplete copy." = "يبدو أن لقطة التقرير المحفوظة على القرص تالفة أو مبتورة. راجع النص المتبقي بعناية قبل نسخ نسخة غير مكتملة أو حفظها.";
+"Save Incomplete Copy…" = "حفظ نسخة غير مكتملة…";
+"Copy Incomplete Copy" = "نسخ نسخة غير مكتملة";
+"Save Frozen Text Only…" = "حفظ النص المجمّد فقط…";
+"The original draft is no longer available. Select Save Frozen Text Only again to save only the frozen report text without reproduction materials; this entry will stay open for recovery." = "لم تعد المسودة الأصلية متاحة. اختر «حفظ النص المجمّد فقط…» مرة أخرى لحفظ نص التقرير المجمّد فقط دون مواد إعادة الإنتاج؛ وسيبقى هذا الإدخال مفتوحًا للاسترداد.";
+"An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Keep your disabled setting to finish cleanup, or inspect System Settings." = "لم يكتمل إصلاح المعاينة السريعة السابق بشكل سليم، وقد تم تعطيل ملحق المعاينة السريعة صراحةً الآن في إعدادات النظام. احتفظ بإعداد التعطيل لإنهاء التنظيف، أو افحص إعدادات النظام.";
+"Keep Disabled Setting" = "الاحتفاظ بإعداد التعطيل";

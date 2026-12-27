@@ -44,10 +44,9 @@ final class CLIAppDelegate: NSObject, NSApplicationDelegate {
             exit(1)
         }
 
-        exporter = CLIExporter(
+        exporter = CLIExporter.prepareCommandExporter(
             rawInputPath: inputPath,
-            rawOutputPath: outputPath,
-            currentDirectory: FileManager.default.currentDirectoryPath
+            rawOutputPath: outputPath
         )
         exporter?.run()
     }
@@ -174,8 +173,9 @@ final class CLIExporter: NSObject {
 
     private let rawInputPath: String
     private let rawOutputPath: String?
-    private let currentDirectory: String
-    private let rawInputURL: URL
+    private let currentDirectoryProvider: () -> String
+    private var resolvedCurrentDirectory: String?
+    private var rawInputURL: URL
     private var outputURL: URL
     private let timeoutSeconds: TimeInterval
     private let exitHandler: (Int32) -> Void
@@ -223,27 +223,73 @@ final class CLIExporter: NSObject {
         self.init(
             rawInputPath: rawInputURL.path,
             rawOutputPath: outputURL.path,
-            currentDirectory: FileManager.default.currentDirectoryPath,
+            currentDirectoryProvider: { FileManager.default.currentDirectoryPath },
             timeoutSeconds: timeoutSeconds,
             exitHandler: exitHandler
         )
     }
 
+    convenience init(
+        rawInputPath: String,
+        rawOutputPath: String?,
+        currentDirectory: String,
+        timeoutSeconds: TimeInterval = CLIExporter.defaultTimeoutSeconds,
+        exitHandler: @escaping (Int32) -> Void = { exit($0) }
+    ) {
+        self.init(
+            rawInputPath: rawInputPath,
+            rawOutputPath: rawOutputPath,
+            currentDirectoryProvider: { currentDirectory },
+            timeoutSeconds: timeoutSeconds,
+            exitHandler: exitHandler
+        )
+    }
+
+    /// Entry-point factory shared by `main.swift` and unit tests: arms the 60s wall-clock deadline
+    /// and termination signal handlers with raw arguments alone BEFORE any working-directory lookup
+    /// or preference I/O (H-11).
+    static func prepareCommandExporter(
+        rawInputPath: String,
+        rawOutputPath: String?,
+        currentDirectoryProvider: @escaping () -> String = { FileManager.default.currentDirectoryPath },
+        timeoutSeconds: TimeInterval = CLIExporter.defaultTimeoutSeconds,
+        exitHandler: @escaping (Int32) -> Void = { exit($0) },
+        installSignals: Bool = true
+    ) -> CLIExporter {
+        let exporter = CLIExporter(
+            rawInputPath: rawInputPath,
+            rawOutputPath: rawOutputPath,
+            currentDirectoryProvider: currentDirectoryProvider,
+            timeoutSeconds: timeoutSeconds,
+            exitHandler: exitHandler
+        )
+        exporter.armWallClockDeadline()
+        if installSignals {
+            exporter.installTerminationSignalHandlers()
+        }
+        return exporter
+    }
+
     init(
         rawInputPath: String,
         rawOutputPath: String?,
-        currentDirectory: String = FileManager.default.currentDirectoryPath,
+        currentDirectoryProvider: @escaping () -> String = { FileManager.default.currentDirectoryPath },
         timeoutSeconds: TimeInterval = CLIExporter.defaultTimeoutSeconds,
         exitHandler: @escaping (Int32) -> Void = { exit($0) }
     ) {
         self.rawInputPath = rawInputPath
         self.rawOutputPath = rawOutputPath
-        self.currentDirectory = currentDirectory
-        let rawInputAbs = DocumentOpenSupport.rawAbsolutePath(rawInputPath, relativeTo: currentDirectory)
-        self.rawInputURL = URL(fileURLWithPath: rawInputAbs, isDirectory: false)
-        if let rawOutputPath {
-            let rawOutputAbs = DocumentOpenSupport.rawAbsolutePath(rawOutputPath, relativeTo: currentDirectory)
-            self.outputURL = URL(fileURLWithPath: rawOutputAbs, isDirectory: false)
+        self.currentDirectoryProvider = currentDirectoryProvider
+        // H-11: Never invoke `FileManager.default.currentDirectoryPath` synchronously in `init`.
+        // Use explicit absolute paths immediately; relative paths resolve on the bounded worker
+        // AFTER `armWallClockDeadline()` has armed the 60s timer.
+        if rawInputPath.hasPrefix("/") {
+            self.rawInputURL = URL(fileURLWithPath: rawInputPath, isDirectory: false)
+        } else {
+            self.rawInputURL = URL(fileURLWithPath: "/" + rawInputPath, isDirectory: false)
+        }
+        if let rawOutputPath, rawOutputPath.hasPrefix("/") {
+            self.outputURL = URL(fileURLWithPath: rawOutputPath, isDirectory: false)
         } else {
             self.outputURL = self.rawInputURL.deletingPathExtension().appendingPathExtension("pdf")
         }
@@ -943,8 +989,7 @@ final class CLIExporter: NSObject {
 
         let inputPath = rawInputPath
         let outputPath = rawOutputPath
-        let cwd = currentDirectory
-        let rawInput = rawInputURL
+        let cwdProvider = currentDirectoryProvider
         let pathHook = beforePathResolutionHook
         let prefsProvider = renderingPreferencesProvider
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -965,10 +1010,25 @@ final class CLIExporter: NSObject {
                 self.handleValidationFailure(.emptyPath)
                 return
             }
+            // H-11: Resolve working directory ONLY on the bounded worker queue and ONLY when a
+            // relative input or output path actually requires it (fast-pathing absolute arguments).
+            let needsCWD = !inputPath.hasPrefix("/") || (outputPath.map { !$0.hasPrefix("/") } ?? false)
+            let cwd = needsCWD ? cwdProvider() : "/"
+            guard !self.isFinished() else { return }
+            let rawInputAbs = DocumentOpenSupport.rawAbsolutePath(inputPath, relativeTo: cwd)
+            let rawInput = URL(fileURLWithPath: rawInputAbs, isDirectory: false)
+            let initialOutput = outputPath.map {
+                URL(fileURLWithPath: DocumentOpenSupport.rawAbsolutePath($0, relativeTo: cwd), isDirectory: false)
+            } ?? rawInput.deletingPathExtension().appendingPathExtension("pdf")
+            self.stateLock.lock()
+            self.resolvedCurrentDirectory = cwd
+            self.rawInputURL = rawInput
+            self.outputURL = initialOutput
+            self.stateLock.unlock()
+
             if let outputPath {
-                let rawInAbs = DocumentOpenSupport.rawAbsolutePath(inputPath, relativeTo: cwd)
                 let rawOutAbs = DocumentOpenSupport.rawAbsolutePath(outputPath, relativeTo: cwd)
-                if rawInAbs == rawOutAbs {
+                if rawInputAbs == rawOutAbs {
                     self.handleValidationFailure(.outputEqualsInput)
                     return
                 }

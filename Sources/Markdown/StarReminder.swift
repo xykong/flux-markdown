@@ -203,6 +203,15 @@ struct StarReminderCard: View {
         }.max() ?? 180
     }
     private func dismiss() { store.dismiss(session.id) }
+    /// Records a bounded `.copy` failure step and safe operation stage on the existing browser
+    /// incident when Copy Link is rejected by the pasteboard, preserving diagnostics choice (H-26).
+    static func recordCopyLinkFailure(on draft: IncidentDraft) {
+        if draft.incident.steps.count < 12 {
+            draft.incident.steps.append(IncidentStep(kind: .copy, phase: .failed, date: Date()))
+        }
+        draft.incident.stage = "copy-repository-link"
+    }
+
     var body: some View {
         if store.owner == session.id {
             VStack(alignment: .leading, spacing: 8) {
@@ -237,7 +246,11 @@ struct StarReminderCard: View {
                         HStack(spacing: 8) {
                             Text(text("Could not open GitHub")).foregroundColor(.secondary)
                             ReminderButton(title: text("Copy Link"), dismiss: dismiss) {
-                                copyFailed = !copyLink(GitHubStar.repository.absoluteString)
+                                let copied = copyLink(GitHubStar.repository.absoluteString)
+                                copyFailed = !copied
+                                if !copied {
+                                    Self.recordCopyLinkFailure(on: draft)
+                                }
                             }.frame(minWidth: 100, minHeight: 28, maxHeight: 28)
                             ReminderButton(title: text("Report This Problem"), dismiss: dismiss) {
                                 draft.includeDiagnostics = includeDiagnostics
@@ -290,6 +303,15 @@ private struct SelectableRepositoryLink: NSViewRepresentable {
 
 struct StarReminderSetting: View {
     @ObservedObject private var store = StarReminderStore.shared
+    /// Records a bounded `.copy` failure step and safe operation stage on the existing browser
+    /// incident when Copy Link is rejected by the pasteboard, preserving diagnostics choice (H-26).
+    static func recordCopyLinkFailure(on draft: IncidentDraft) {
+        if draft.incident.steps.count < 12 {
+            draft.incident.steps.append(IncidentStep(kind: .copy, phase: .failed, date: Date()))
+        }
+        draft.incident.stage = "copy-repository-link"
+    }
+
     var body: some View {
         Toggle(NSLocalizedString("Invite me to support the project on GitHub", comment: "Star reminder setting"),
                isOn: Binding(get: { store.enabled }, set: { store.setEnabled($0) }))

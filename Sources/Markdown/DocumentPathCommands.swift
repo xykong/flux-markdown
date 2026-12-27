@@ -27,9 +27,10 @@ struct DocumentPathCommands: Commands {
         DocumentFinderReveal.revealWithFeedback(url)
     }
 
-    /// Injectable hooks for deterministic verification of retry and selectable-path fallback (H16-25, H17-07).
+    /// Injectable hooks for deterministic verification of retry and selectable-path fallback (H16-25, H17-07, H-04).
     static var copyWriterForTesting: ((URL) -> Bool)?
     static var failurePresenterForTesting: ((ErrorIncident, String, @escaping () -> Void) -> Void)?
+    static var failureDraftPresenterForTesting: ((IncidentDraft, String, @escaping () -> Void) -> Void)?
     static var selectableFallbackPresenterForTesting: ((ErrorIncident, String) -> Void)?
     static var selectableFallbackAlertPresenterForTesting: ((NSAlert, IncidentDraft) -> NSApplication.ModalResponse)?
     static var selectableFallbackReporterForTesting: ((IncidentDraft) -> Void)?
@@ -38,6 +39,10 @@ struct DocumentPathCommands: Commands {
         let writer = copyWriterForTesting ?? { DocumentPathClipboard.copy($0) }
         guard !writer(url) else { return }
         let incident = ErrorFeedback.capture(.copy)
+        // H-04: Allocate ONE shared IncidentDraft before the initial alert so diagnostics opt-out
+        // or notes made on the first alert carry directly into retry, selectable-path fallback,
+        // and final reporting without re-enabling diagnostics.
+        let draft = IncidentDraft(incident)
         func attemptRetry() {
             if writer(url) { return }
             if let fallbackPresenter = selectableFallbackPresenterForTesting {
@@ -47,9 +52,6 @@ struct DocumentPathCommands: Commands {
             if selectableFallbackAlertPresenterForTesting == nil && FeedbackPanelStyle.isRunningUnderXCTest {
                 return
             }
-            // Allocate ONE shared IncidentDraft so diagnostics opt-out and notes edited inside
-            // the fallback alert accessory are preserved when clicking Report This Problem (H17-07).
-            let draft = IncidentDraft(incident)
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = ErrorFeedback.text(incident.displayTitle)
@@ -71,10 +73,12 @@ struct DocumentPathCommands: Commands {
                 }
             }
         }
-        if let presenter = failurePresenterForTesting {
+        if let draftPresenter = failureDraftPresenterForTesting {
+            draftPresenter(draft, "Try Again", attemptRetry)
+        } else if let presenter = failurePresenterForTesting {
             presenter(incident, "Try Again", attemptRetry)
         } else {
-            ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: attemptRetry)
+            ErrorFeedback.present(draft, recoveryTitle: "Try Again", recovery: attemptRetry)
         }
     }
 

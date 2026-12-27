@@ -180,8 +180,8 @@ class NativeMagnifyingWebView: WKWebView {
             }
         }
 
-        func postNotification(to center: NotificationCenter = .default) {
-            center.post(name: notificationName, object: nil)
+        func postNotification(target: AnyObject? = nil, to center: NotificationCenter = .default) {
+            center.post(name: notificationName, object: target)
         }
     }
 

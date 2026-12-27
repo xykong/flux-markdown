@@ -913,3 +913,10 @@
 "Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample." = "Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample.";
 "Check the command syntax and retry `FluxMarkdown --quicklook-self-test` with a valid UUID after `--probe-token` or without the option." = "Check the command syntax and retry `FluxMarkdown --quicklook-self-test` with a valid UUID after `--probe-token` or without the option.";
 "Check the command syntax and retry `FluxMarkdown --repair-quicklook`." = "Check the command syntax and retry `FluxMarkdown --repair-quicklook`.";
+"This saved report snapshot appears damaged or truncated on disk. Review any remaining text carefully before copying or saving an incomplete copy." = "This saved report snapshot appears damaged or truncated on disk. Review any remaining text carefully before copying or saving an incomplete copy.";
+"Save Incomplete Copy…" = "Save Incomplete Copy…";
+"Copy Incomplete Copy" = "Copy Incomplete Copy";
+"Save Frozen Text Only…" = "Save Frozen Text Only…";
+"The original draft is no longer available. Select Save Frozen Text Only again to save only the frozen report text without reproduction materials; this entry will stay open for recovery." = "The original draft is no longer available. Select Save Frozen Text Only again to save only the frozen report text without reproduction materials; this entry will stay open for recovery.";
+"An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Keep your disabled setting to finish cleanup, or inspect System Settings." = "An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Keep your disabled setting to finish cleanup, or inspect System Settings.";
+"Keep Disabled Setting" = "Keep Disabled Setting";

@@ -8,13 +8,14 @@ extension UsageTelemetry {
     static func showPreferenceFailure(
         requestedEnabled: Bool = false,
         telemetry: UsageTelemetry = .shared,
+        retryActionOverride: (() -> Void)? = nil,
         onSuccess: ((Bool) -> Void)? = nil
     ) {
         let stage = requestedEnabled ? "usage-enable" : "usage-disable"
         let incident = ErrorFeedback.capture(.usageSettings, stage: stage)
         let titleKey = requestedEnabled ? "Turn On Usage Statistics" : "Turn Off Usage Statistics"
         let guidanceKey = incident.guidance
-        let retryAction: () -> Void = {
+        let retryAction: () -> Void = retryActionOverride ?? {
             telemetry.setEnabledAsync(requestedEnabled) { saved in
                 if saved {
                     onSuccess?(requestedEnabled)

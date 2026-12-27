@@ -1994,6 +1994,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     func register(_ incident: ErrorIncident) {
         guard effectiveEnabled else { return }
+        // H-21: Idempotent registration when the incident is already tracked and not untracked/suppressed,
+        // so reopening the same report on GitHub does not bump mutation revision or cancel an in-flight manual link.
+        let alreadyTracked = state.reports.contains(where: { $0.incident == incident.id })
+            && !pendingUntrackedIncidents.contains(incident.id)
+            && !suppressedDirectRegistrations.contains(incident.id)
+        if alreadyTracked {
+            return
+        }
         pendingUntrackedIncidents.remove(incident.id)
         clearSuppressedDirectRegistration(incident.id)
         loadedFromDiskIncidents.remove(incident.id)

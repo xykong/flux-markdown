@@ -1078,6 +1078,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private struct ActiveStandaloneTerminationSpill {
         let token: UUID
         let fingerprint: TerminationSpillFingerprint
+        let state: PreservedMaterialState
         let arbiter: SpillCommitArbiter
         let workerID: UUID
     }
@@ -1127,32 +1128,59 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         materialReadSlotLock.lock(); defer { materialReadSlotLock.unlock() }
         return maxObservedMaterialReadSlotsForTesting
     }
-    private static var coalescedMaterialSlotWaiters: [() -> Void] = []
-
-    private static func tryAcquireMaterialReadSlot() -> Bool {
-        materialReadSlotLock.lock()
-        defer { materialReadSlotLock.unlock() }
-        guard activeMaterialReadSlots < maxConcurrentMaterialReadSlots else { return false }
-        activeMaterialReadSlots += 1
-        if activeMaterialReadSlots > maxObservedMaterialReadSlotsForTesting {
-            maxObservedMaterialReadSlotsForTesting = activeMaterialReadSlots
-        }
-        return true
+    private struct QueuedMaterialReadSlotWaiter {
+        let id: UUID
+        let onGranted: () -> Void
+    }
+    private enum MaterialReadSlotTicket {
+        case acquired
+        case queued(UUID)
+    }
+    private static var coalescedMaterialSlotWaiters: [QueuedMaterialReadSlotWaiter] = []
+    static var queuedMaterialReadSlotWaiterCountForTesting: Int {
+        materialReadSlotLock.lock(); defer { materialReadSlotLock.unlock() }
+        return coalescedMaterialSlotWaiters.count
     }
 
+    /// Atomically acquires a bounded material read slot or registers a cancellable FIFO waiter
+    /// under one lock so slot releases between failed acquisition and enqueue can never be missed (H-05).
+    private static func acquireOrQueueMaterialReadSlot(onGranted: @escaping () -> Void) -> MaterialReadSlotTicket {
+        materialReadSlotLock.lock()
+        if activeMaterialReadSlots < maxConcurrentMaterialReadSlots {
+            activeMaterialReadSlots += 1
+            if activeMaterialReadSlots > maxObservedMaterialReadSlotsForTesting {
+                maxObservedMaterialReadSlotsForTesting = activeMaterialReadSlots
+            }
+            materialReadSlotLock.unlock()
+            return .acquired
+        }
+        let waiterID = UUID()
+        coalescedMaterialSlotWaiters.append(QueuedMaterialReadSlotWaiter(id: waiterID, onGranted: onGranted))
+        materialReadSlotLock.unlock()
+        return .queued(waiterID)
+    }
+
+    /// Removes a cancelled/timed-out/superseded waiter from the global FIFO immediately so
+    /// obsolete waiters cannot accumulate or waste a freed slot (H-05).
+    private static func cancelQueuedMaterialReadSlotWaiter(_ id: UUID) {
+        materialReadSlotLock.lock()
+        coalescedMaterialSlotWaiters.removeAll { $0.id == id }
+        materialReadSlotLock.unlock()
+    }
+
+    /// Releases a material read slot, directly transferring the reserved slot to the next live
+    /// FIFO waiter when one exists (never decrementing and reopening a race); decrements ONLY
+    /// when no waiter remains (H-05). Any waiter that finds itself cancelled/closed on main MUST
+    /// call `releaseMaterialReadSlot()` to pass the reserved slot onward.
     private static func releaseMaterialReadSlot() {
         materialReadSlotLock.lock()
-        activeMaterialReadSlots = max(0, activeMaterialReadSlots - 1)
-        let waiter = coalescedMaterialSlotWaiters.isEmpty ? nil : coalescedMaterialSlotWaiters.removeFirst()
-        materialReadSlotLock.unlock()
-        if let waiter {
-            DispatchQueue.main.async(execute: waiter)
+        if !coalescedMaterialSlotWaiters.isEmpty {
+            let nextWaiter = coalescedMaterialSlotWaiters.removeFirst()
+            materialReadSlotLock.unlock()
+            DispatchQueue.main.async(execute: nextWaiter.onGranted)
+            return
         }
-    }
-
-    private static func registerMaterialSlotDrainCallback(_ callback: @escaping () -> Void) {
-        materialReadSlotLock.lock()
-        coalescedMaterialSlotWaiters.append(callback)
+        activeMaterialReadSlots = max(0, activeMaterialReadSlots - 1)
         materialReadSlotLock.unlock()
     }
 
@@ -1508,6 +1536,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 userEditedDiagnostics: userEditedDiagnostics,
                 customDiagnostics: customDiagnostics
             )
+            // H-01: Update the cached closed preserved state immediately with the merged parent
+            // revisions so any subsequent pass or reopened materials window never sees stale notes/opt-out!
+            preservedStates[incidentID] = merged
             return persistUnsavedStateOnTermination(for: incidentID, state: merged)
         }
         if let backing = closedVerifiedBackingByIncident[incidentID] {
@@ -1610,6 +1641,31 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         persistUnsavedStateOnTermination(for: id, state: state, mergeClosedBacking: nil)
     }
 
+    /// Merges newer parent revisions monotonically from `existing` onto `incoming` so a stale
+    /// cached state passed during termination can NEVER overwrite newer parent notes or diagnostics
+    /// consent already scheduled by an active or queued save (H-01).
+    private static func mergingMonotonicParentRevisions(
+        incoming: PreservedMaterialState,
+        preservingNewerFrom existing: PreservedMaterialState
+    ) -> PreservedMaterialState {
+        var result = incoming
+        if existing.textEditRevision > result.textEditRevision {
+            result.notes = existing.notes
+            result.textEditRevision = existing.textEditRevision
+        }
+        if existing.diagnosticsEditRevision > result.diagnosticsEditRevision {
+            result.includeDiagnostics = existing.includeDiagnostics
+            result.diagnosticsEditRevision = existing.diagnosticsEditRevision
+            result.explicitDiagnosticsChoice = result.explicitDiagnosticsChoice || existing.explicitDiagnosticsChoice
+        }
+        if existing.diagnosticsContentRevision > result.diagnosticsContentRevision {
+            result.userEditedDiagnostics = existing.userEditedDiagnostics
+            result.customDiagnostics = existing.customDiagnostics
+            result.diagnosticsContentRevision = existing.diagnosticsContentRevision
+        }
+        return result
+    }
+
     @discardableResult
     private static func persistUnsavedStateOnTermination(
         for id: UUID,
@@ -1617,24 +1673,27 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         mergeClosedBacking: ClosedVerifiedSpillBacking?
     ) -> Bool {
         guard !hasOpenRetainedWindow(for: id) else { return false }
-        let fingerprint = TerminationSpillFingerprint(state)
         if let active = activeStandaloneTerminationSpillByIncident[id] {
             if let pending = pendingFollowUpTerminationSpillByIncident[id] {
-                if pending.fingerprint == fingerprint {
+                let effectiveState = mergingMonotonicParentRevisions(incoming: state, preservingNewerFrom: pending.state)
+                let effectiveFingerprint = TerminationSpillFingerprint(effectiveState)
+                if pending.fingerprint == effectiveFingerprint {
                     return true
                 }
                 let replacementToken = Self.beginTrackedSpillSave(for: id)
                 pendingFollowUpTerminationSpillByIncident[id] = PendingFollowUpTerminationSpill(
                     token: replacementToken,
-                    fingerprint: fingerprint,
-                    state: state,
+                    fingerprint: effectiveFingerprint,
+                    state: effectiveState,
                     mergeBacking: mergeClosedBacking ?? pending.mergeBacking
                 )
                 // Retire superseded queued token without completing the batch (replacementToken is live).
                 Self.finishTrackedSpillSave(pending.token, incidentID: id, durableForLatestRevision: true)
                 return true
             }
-            if active.fingerprint == fingerprint {
+            let effectiveState = mergingMonotonicParentRevisions(incoming: state, preservingNewerFrom: active.state)
+            let effectiveFingerprint = TerminationSpillFingerprint(effectiveState)
+            if active.fingerprint == effectiveFingerprint {
                 return true
             }
             // Cancel the older in-flight write if it has not irrevocably committed yet, and bind a
@@ -1643,12 +1702,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             let followUpToken = Self.beginTrackedSpillSave(for: id)
             pendingFollowUpTerminationSpillByIncident[id] = PendingFollowUpTerminationSpill(
                 token: followUpToken,
-                fingerprint: fingerprint,
-                state: state,
+                fingerprint: effectiveFingerprint,
+                state: effectiveState,
                 mergeBacking: mergeClosedBacking
             )
             return true
         }
+        let fingerprint = TerminationSpillFingerprint(state)
         let saveToken = Self.beginTrackedSpillSave(for: id)
         launchStandaloneTerminationSpillWorker(
             for: id,
@@ -1825,6 +1885,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         Self.activeStandaloneTerminationSpillByIncident[id] = ActiveStandaloneTerminationSpill(
             token: saveToken,
             fingerprint: fingerprint,
+            state: state,
             arbiter: arbiter,
             workerID: workerID
         )
@@ -1832,12 +1893,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     /// Persists any remaining closed in-memory `preservedStates` entries containing unsaved user
-    /// content that are not already open or actively being persisted on termination (H34-02).
+    /// content that are not already open or actively being persisted on termination (H34-02, H-01).
     @discardableResult
-    static func persistClosedPreservedMaterialsOnTermination() -> UInt64? {
+    static func persistClosedPreservedMaterialsOnTermination(excluding handledIncidentIDs: Set<UUID> = []) -> UInt64? {
         var startedAny = false
         for (id, state) in preservedStates {
-            guard !hasOpenRetainedWindow(for: id),
+            guard !handledIncidentIDs.contains(id),
+                  !hasOpenRetainedWindow(for: id),
+                  activeStandaloneTerminationSpillByIncident[id] == nil,
+                  pendingFollowUpTerminationSpillByIncident[id] == nil,
                   !incidentsWithSpillFiles.contains(id) else { continue }
             let hasContent = !state.sampleSlot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || (state.documentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)
@@ -2190,6 +2254,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
+    /// Test hook overriding the bounded timeout for `readMaterialExportSupplementAsync` (H-06).
+    static var materialExportSupplementTimeoutForTesting: TimeInterval?
+
     static func readMaterialExportSupplementAsync(
         for incidentID: UUID,
         parentNotes: String? = nil,
@@ -2197,6 +2264,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         parentIncludeDiagnostics: Bool? = nil,
         parentDiagnostics: String? = nil,
         forceDiskScan: Bool = false,
+        timeout: TimeInterval? = nil,
         completion: @escaping (Result<MaterialExportSupplement, Error>) -> Void
     ) {
         let capturedMaterialRev = currentMaterialEditRevision(for: incidentID)
@@ -2405,12 +2473,58 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let maxTotal = maxSpillTotalBytes
         let reader = spillFileReaderForTesting
         let enumerator = spillDirectoryEnumeratorForTesting
-        enqueueSpillWork { _ in
+        // H-06: Bound forced disk material scans with a single-settlement deadline so a stalled
+        // spill directory enumeration or file read releases DestinationPublicationQueue tickets,
+        // ends retry tracking, rotates the stalled worker queue, and rejects late worker callbacks.
+        let effectiveTimeout = max(0.05, timeout ?? materialExportSupplementTimeoutForTesting ?? busyOperationTimeout)
+        let settleLock = NSLock()
+        var settled = false
+        var activeWorkerID: UUID? = nil
+        var timer: DispatchSourceTimer?
+        func settleOnce(_ result: Result<MaterialExportSupplement, Error>, timedOut: Bool) {
+            settleLock.lock()
+            guard !settled else {
+                settleLock.unlock()
+                return
+            }
+            settled = true
+            let activeTimer = timer
+            timer = nil
+            let workerID = activeWorkerID
+            settleLock.unlock()
+            activeTimer?.cancel()
+            DispatchQueue.main.async {
+                if timedOut {
+                    Self.rotateSpillIOQueueAfterTimeout(forWorkerID: workerID)
+                }
+                completion(result)
+            }
+        }
+        let deadlineTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        deadlineTimer.schedule(deadline: .now() + effectiveTimeout)
+        deadlineTimer.setEventHandler {
+            let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+            settleOnce(.failure(timeoutErr), timedOut: true)
+        }
+        settleLock.lock()
+        timer = deadlineTimer
+        settleLock.unlock()
+        deadlineTimer.resume()
+
+        let workerID = enqueueSpillWork { _ in
+            settleLock.lock()
+            let alreadySettled = settled
+            settleLock.unlock()
+            if alreadySettled { return }
             do {
                 let urls = try Self.listIncidentSpillURLsOnWorker(for: incidentID, in: dir, enumerator: enumerator)
                 var diskStates: [PreservedMaterialState] = []
                 var capturedDiskEntries: [ExportedMaterialInventory.DiskEntry] = []
                 for url in urls {
+                    settleLock.lock()
+                    let stop = settled
+                    settleLock.unlock()
+                    if stop { return }
                     // H19-04, H26-03 & H28-01: Use the bounded spill loader and capture exact
                     // exported `(filename, stateVersion, fileRevision)` identities for automatic
                     // cleanup. A disk file may be skipped from `diskStates` (and still allowed
@@ -2445,18 +2559,34 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     }
                 }
                 let combined = inMemoryStates + diskStates
+                settleLock.lock()
+                let isLate = settled
+                settleLock.unlock()
+                if isLate { return }
+                let built = buildSupplement(from: combined, diskEntries: capturedDiskEntries)
+                settleLock.lock()
+                guard !settled else {
+                    settleLock.unlock()
+                    return
+                }
+                settled = true
+                let activeTimer = timer
+                timer = nil
+                settleLock.unlock()
+                activeTimer?.cancel()
                 DispatchQueue.main.async {
                     if !diskStates.isEmpty {
                         incidentsWithSpillFiles.insert(incidentID)
                     }
-                    completion(.success(buildSupplement(from: combined, diskEntries: capturedDiskEntries)))
+                    completion(.success(built))
                 }
             } catch {
-                DispatchQueue.main.async {
-                    completion(.failure(error))
-                }
+                settleOnce(.failure(error), timedOut: false)
             }
         }
+        settleLock.lock()
+        activeWorkerID = workerID
+        settleLock.unlock()
     }
 
     /// True when the incident has user-edited open, RAM-archived, mid-eviction, or disk-spilled
@@ -4435,6 +4565,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         for waiter in spillSaveTerminationWaiters { waiter.timer.cancel() }
         spillSaveTerminationWaiters.removeAll()
         busyOperationTimeoutForTesting = nil
+        materialExportSupplementTimeoutForTesting = nil
         confirmBackingFileDivergenceForTesting = nil
         beforeDiscardEnumerationHookForTesting = nil
         beforeDiscardCommitPointHookForTesting = nil
@@ -4551,6 +4682,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     internal private(set) var lastConflictPromptInformativeTextForTesting: String? = nil
     private var activeDocumentChooseCancelFlag: MaterialReadCancelFlag? = nil
     private var activeResourceValidationCancelFlag: MaterialReadCancelFlag? = nil
+    private var pendingDocumentSlotWaiterID: UUID? = nil
+    private var pendingResourceSlotWaiterID: UUID? = nil
     private var pendingCoalescedDocumentURL: URL? = nil
     private var pendingCoalescedResourceValidation: (
         urls: [URL],
@@ -4808,6 +4941,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         spillSaveTerminationWaiters.removeAll()
         lastOversizedCloseDiagnosedSizeLimitForTesting = false
         lastOversizedCloseIncidentForTesting = nil
+        materialExportSupplementTimeoutForTesting = nil
         confirmBackingFileDivergenceForTesting = nil
         chooseSpillRestoreVersionForTesting = nil
         reviewPackageAlertPresenterForTesting = nil
@@ -5325,17 +5459,37 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 draft.textEditRevision = preserved.textEditRevision
             }
         } else {
-            self.sampleSlot = MaterialSlot(
-                text: draft.materialContext?.sample ?? "",
-                originalURL: nil,
-                provenance: "user-edited-sample",
-                displayName: "sample.md",
-                resources: [],
-                sourceFormat: .markdown,
-                windowScope: .full,
-                startLineOffset: 0,
-                startLineUnknown: false
-            )
+            // H-12: Preserve explicit format, window scope, line offset, unknown-line state,
+            // provenance, and display name for transferred Quick Look fragments while keeping
+            // full Markdown defaults for independent pasted samples.
+            if let ctx = draft.materialContext, let transferredSample = ctx.sample {
+                let sampleFormat = ctx.sourceFormat ?? FeedbackDocumentFormat.infer(from: ctx.originalURL, displayName: ctx.displayName)
+                let sampleProvenance = ctx.provenance.isEmpty ? "user-edited-sample" : ctx.provenance
+                let sampleDisplayName = ctx.displayName ?? "sample.\(sampleFormat.fileExtension)"
+                self.sampleSlot = MaterialSlot(
+                    text: transferredSample,
+                    originalURL: nil,
+                    provenance: sampleProvenance,
+                    displayName: sampleDisplayName,
+                    resources: [],
+                    sourceFormat: sampleFormat,
+                    windowScope: ctx.windowScope ?? .full,
+                    startLineOffset: ctx.startLineOffset,
+                    startLineUnknown: ctx.startLineUnknown
+                )
+            } else {
+                self.sampleSlot = MaterialSlot(
+                    text: "",
+                    originalURL: nil,
+                    provenance: "user-edited-sample",
+                    displayName: "sample.md",
+                    resources: [],
+                    sourceFormat: .markdown,
+                    windowScope: .full,
+                    startLineOffset: 0,
+                    startLineUnknown: false
+                )
+            }
             if let doc = draft.materialContext?.document {
                 let ctx = draft.materialContext
                 self.documentSlot = MaterialSlot(
@@ -8093,11 +8247,19 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         commitCurrentEditorText()
         activeDocumentChooseCancelFlag?.cancel()
         activeDocumentChooseCancelFlag = nil
+        if let prevDocWaiter = pendingDocumentSlotWaiterID {
+            pendingDocumentSlotWaiterID = nil
+            Self.cancelQueuedMaterialReadSlotWaiter(prevDocWaiter)
+        }
         pendingCoalescedDocumentURL = nil
         isChoosingDocument = true
         validatingResourceSelectionRevision = nil
         activeResourceValidationCancelFlag?.cancel()
         activeResourceValidationCancelFlag = nil
+        if let prevResWaiter = pendingResourceSlotWaiterID {
+            pendingResourceSlotWaiterID = nil
+            Self.cancelQueuedMaterialReadSlotWaiter(prevResWaiter)
+        }
         pendingCoalescedResourceValidation = nil
         activeResourceValidationWatchdog?.cancel()
         activeResourceValidationWatchdog = nil
@@ -8117,6 +8279,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             cancelFlag.cancel()
             if self.activeDocumentChooseCancelFlag === cancelFlag {
                 self.activeDocumentChooseCancelFlag = nil
+            }
+            if let waiterID = self.pendingDocumentSlotWaiterID {
+                self.pendingDocumentSlotWaiterID = nil
+                Self.cancelQueuedMaterialReadSlotWaiter(waiterID)
             }
             self.pendingCoalescedDocumentURL = nil
             self.activeDocumentChooseToken &+= 1
@@ -8176,22 +8342,26 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
         }
 
-        if Self.tryAcquireMaterialReadSlot() {
-            launchDocumentReadWorker(for: url)
-        } else {
-            // H35-12: All bounded material read slots are occupied by slow workers — coalesce
-            // instead of spawning unbounded concurrent global-queue jobs, and start as soon as a slot frees.
-            pendingCoalescedDocumentURL = url
-            Self.registerMaterialSlotDrainCallback { [weak self] in
-                guard let self,
-                      !self.isClosed,
-                      self.activeDocumentChooseToken == chooseToken,
-                      self.isChoosingDocument,
-                      let coalescedURL = self.pendingCoalescedDocumentURL else { return }
-                guard Self.tryAcquireMaterialReadSlot() else { return }
-                self.pendingCoalescedDocumentURL = nil
-                launchDocumentReadWorker(for: coalescedURL)
+        pendingCoalescedDocumentURL = url
+        switch Self.acquireOrQueueMaterialReadSlot(onGranted: { [weak self] in
+            guard let self,
+                  !self.isClosed,
+                  self.activeDocumentChooseToken == chooseToken,
+                  self.isChoosingDocument,
+                  let coalescedURL = self.pendingCoalescedDocumentURL else {
+                // H-05: A cancelled/closed recipient MUST pass the transferred slot onward!
+                Self.releaseMaterialReadSlot()
+                return
             }
+            self.pendingDocumentSlotWaiterID = nil
+            self.pendingCoalescedDocumentURL = nil
+            launchDocumentReadWorker(for: coalescedURL)
+        }) {
+        case .acquired:
+            pendingCoalescedDocumentURL = nil
+            launchDocumentReadWorker(for: url)
+        case .queued(let waiterID):
+            pendingDocumentSlotWaiterID = waiterID
         }
     }
 
@@ -8227,6 +8397,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         activeResourceValidationCancelFlag?.cancel()
         activeResourceValidationCancelFlag = nil
+        if let prevResWaiter = pendingResourceSlotWaiterID {
+            pendingResourceSlotWaiterID = nil
+            Self.cancelQueuedMaterialReadSlotWaiter(prevResWaiter)
+        }
         pendingCoalescedResourceValidation = nil
         resourceSelectionRevision &+= 1
         let capturedSelectionRev = resourceSelectionRevision
@@ -8237,8 +8411,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let hadPreparedOrActiveZIPBeforeValidation = (prepareZIPArbiter != nil) || (zipCommitArbiter != nil) || (packageURL != nil)
         invalidatePendingZIP(clearStatusMessage: false)
         updateActionAvailability()
-        // H24-17 & H35-12: Once-only settlement gate per validation attempt, cooperative cancellation
-        // across chunks/files, and process-bounded worker slot pool held until actual worker return!
+        // H24-17, H35-12 & H-05: Once-only settlement gate per validation attempt, cooperative cancellation
+        // across chunks/files, and atomic process-bounded worker slot pool with cancellable waiters!
         let cancelFlag = MaterialReadCancelFlag()
         activeResourceValidationCancelFlag = cancelFlag
         var attemptSettled = false
@@ -8253,6 +8427,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
             if self.activeResourceValidationCancelFlag === cancelFlag {
                 self.activeResourceValidationCancelFlag = nil
+            }
+            if let waiterID = self.pendingResourceSlotWaiterID {
+                self.pendingResourceSlotWaiterID = nil
+                Self.cancelQueuedMaterialReadSlotWaiter(waiterID)
             }
             self.pendingCoalescedResourceValidation = nil
             self.validatingResourceSelectionRevision = nil
@@ -8360,19 +8538,25 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
         }
 
-        if Self.tryAcquireMaterialReadSlot() {
-            launchResourceValidationWorker(urls: selectedURLs, customValidator: validator)
-        } else {
-            pendingCoalescedResourceValidation = (urls: selectedURLs, validator: validator, completion: completion)
-            Self.registerMaterialSlotDrainCallback { [weak self] in
-                guard let self,
-                      !self.isClosed,
-                      self.validatingResourceSelectionRevision == capturedSelectionRev,
-                      let queued = self.pendingCoalescedResourceValidation else { return }
-                guard Self.tryAcquireMaterialReadSlot() else { return }
-                self.pendingCoalescedResourceValidation = nil
-                launchResourceValidationWorker(urls: queued.urls, customValidator: queued.validator)
+        pendingCoalescedResourceValidation = (urls: selectedURLs, validator: validator, completion: completion)
+        switch Self.acquireOrQueueMaterialReadSlot(onGranted: { [weak self] in
+            guard let self,
+                  !self.isClosed,
+                  self.validatingResourceSelectionRevision == capturedSelectionRev,
+                  let queued = self.pendingCoalescedResourceValidation else {
+                // H-05: A cancelled/closed recipient MUST pass the transferred slot onward!
+                Self.releaseMaterialReadSlot()
+                return
             }
+            self.pendingResourceSlotWaiterID = nil
+            self.pendingCoalescedResourceValidation = nil
+            launchResourceValidationWorker(urls: queued.urls, customValidator: queued.validator)
+        }) {
+        case .acquired:
+            pendingCoalescedResourceValidation = nil
+            launchResourceValidationWorker(urls: selectedURLs, customValidator: validator)
+        case .queued(let waiterID):
+            pendingResourceSlotWaiterID = waiterID
         }
     }
 
@@ -8394,6 +8578,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         validatingResourceSelectionRevision = nil
         activeResourceValidationCancelFlag?.cancel()
         activeResourceValidationCancelFlag = nil
+        if let waiterID = pendingResourceSlotWaiterID {
+            pendingResourceSlotWaiterID = nil
+            Self.cancelQueuedMaterialReadSlotWaiter(waiterID)
+        }
         pendingCoalescedResourceValidation = nil
         activeResourceValidationWatchdog?.cancel()
         activeResourceValidationWatchdog = nil
@@ -8401,6 +8589,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             isChoosingDocument = false
             activeDocumentChooseCancelFlag?.cancel()
             activeDocumentChooseCancelFlag = nil
+            if let waiterID = pendingDocumentSlotWaiterID {
+                pendingDocumentSlotWaiterID = nil
+                Self.cancelQueuedMaterialReadSlotWaiter(waiterID)
+            }
             pendingCoalescedDocumentURL = nil
             activeDocumentChooseToken &+= 1
             activeDocumentChooseWatchdog?.cancel()
@@ -8771,11 +8963,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         startLineUnknown: Bool
     ) {
         let canInheritCapturedContext = (
-            activeModeIndex == 1
-                && slot.provenance != "user-edited-fallback-sample"
+            slot.provenance != "user-edited-fallback-sample"
                 && slot.provenance != "selected-at-report-time"
                 && slot.provenance != "user-edited-sample"
-                && slot.originalURL == draft.materialContext?.originalURL
+                && (
+                    (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+                        || (activeModeIndex == 0 && draft.materialContext?.sample != nil)
+                )
         )
         let format = slot.sourceFormat
             ?? (canInheritCapturedContext ? draft.materialContext?.sourceFormat : nil)
@@ -8842,6 +9036,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             self.activePrepareZIPWatchdog = nil
             arbiter.tryCancelBeforeCommit()
             self.prepareZIPArbiter = nil
+            // H-22: Advance `zipOperationRevision` on timeout so a late worker completion racing
+            // past its final cancellation check can never open Review Package Contents or replace
+            // the timeout diagnosis!
+            self.zipOperationRevision &+= 1
             self.setStatus(.key("Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample.", tone: .error))
             let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
             self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: timeoutErr, reason: .operationFailed, stage: "material-package"))
@@ -8891,12 +9089,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
             DispatchQueue.main.async {
                 guard let self else { return }
+                let isCurrentArbiter = (self.prepareZIPArbiter === arbiter) && !arbiter.isCancelled
                 if self.prepareZIPArbiter === arbiter {
                     self.activePrepareZIPWatchdog?.cancel()
                     self.activePrepareZIPWatchdog = nil
                     self.prepareZIPArbiter = nil
                 }
-                guard !self.isClosed,
+                guard isCurrentArbiter,
+                      !self.isClosed,
                       !self.isChoosingDocument,
                       self.zipOperationRevision == capturedOpRev,
                       self.resourceSelectionRevision == capturedSelectionRev else {
@@ -10656,11 +10856,19 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         isChoosingDocument = false
         activeDocumentChooseCancelFlag?.cancel()
         activeDocumentChooseCancelFlag = nil
+        if let waiterID = pendingDocumentSlotWaiterID {
+            pendingDocumentSlotWaiterID = nil
+            Self.cancelQueuedMaterialReadSlotWaiter(waiterID)
+        }
         pendingCoalescedDocumentURL = nil
         clearBusyDocumentStatus()
         validatingResourceSelectionRevision = nil
         activeResourceValidationCancelFlag?.cancel()
         activeResourceValidationCancelFlag = nil
+        if let waiterID = pendingResourceSlotWaiterID {
+            pendingResourceSlotWaiterID = nil
+            Self.cancelQueuedMaterialReadSlotWaiter(waiterID)
+        }
         pendingCoalescedResourceValidation = nil
         activeDocumentChooseToken &+= 1
         resourceSelectionRevision &+= 1

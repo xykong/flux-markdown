@@ -2103,20 +2103,40 @@ final class DirectFeedbackIssueLauncher {
     }
 }
 
+/// Shared safe allowlist for Quick Look diagnostic summary fields between `QuickLookRegistration`
+/// and `IncidentQuickLookCheck.sanitize` so incomplete queries, unknown counts, and path-free
+/// pending-ledger states survive contextual reporting while excluding paths and editor IDs (H-14).
+enum QuickLookDiagnosticAllowlist {
+    static let registrationQueries: Set<String> = ["failed", "incomplete"]
+    static let booleanOrUnknown: Set<String> = ["true", "false", "unknown"]
+    static let savedOrderStates: Set<String> = ["true", "false", "absent", "unreadable"]
+    static let electionStates: Set<String> = ["enabled", "disabled", "default", "absent", "unmatched", "ambiguous", "unknown"]
+    static let pendingLedgerStates: Set<String> = ["none", "active", "committed", "unreadable", "unsupported"]
+    static let signatures: Set<String> = ["valid", "invalid", "timeout", "launch-failed"]
+    static let verifiedProbeOutcomes: Set<String> = ["rendered", "unconfirmed"]
+
+    static func isAllowedCountOrUnknown(_ value: String) -> Bool {
+        if value == "unknown" { return true }
+        return Int(value).map { (0...10000).contains($0) } ?? false
+    }
+}
+
 struct IncidentQuickLookCheck: Codable {
     let date: Date
     let fields: [String: String]
     static func sanitize(_ fields: [String: String]) -> [String: String] {
         fields.filter { key, value in
             switch key {
-            case "registeredCopies", "otherRegisteredCopies": return Int(value).map { (0...10000).contains($0) } ?? false
-            case "installedCopyRegistered", "installedCopyEnabled": return ["true", "false"].contains(value)
-            case "firstInSavedOrder": return ["true", "false", "absent", "unreadable"].contains(value)
-            case "signature": return ["valid", "invalid", "timeout", "launch-failed"].contains(value)
-            case "registrationQuery": return value == "failed"
+            case "registeredCopies", "otherRegisteredCopies": return QuickLookDiagnosticAllowlist.isAllowedCountOrUnknown(value)
+            case "installedCopyRegistered", "installedCopyEnabled": return QuickLookDiagnosticAllowlist.booleanOrUnknown.contains(value)
+            case "installedCopyElection": return QuickLookDiagnosticAllowlist.electionStates.contains(value)
+            case "firstInSavedOrder": return QuickLookDiagnosticAllowlist.savedOrderStates.contains(value)
+            case "signature": return QuickLookDiagnosticAllowlist.signatures.contains(value)
+            case "registrationQuery": return QuickLookDiagnosticAllowlist.registrationQueries.contains(value)
+            case "pendingRepairLedger": return QuickLookDiagnosticAllowlist.pendingLedgerStates.contains(value)
             case "extensionVersion", "lastExplicitPreviewTestVersion", "lastVerifiedPreviewTestVersion": return value == "unknown" || ErrorIncident.cleanEnvironment(["appVersion": value])["appVersion"] != nil
             case "lastExplicitPreviewTest": return ErrorIncident.allowedProbeOutcomes.contains(value)
-            case "lastVerifiedPreviewTest": return ["rendered", "unconfirmed"].contains(value)
+            case "lastVerifiedPreviewTest": return QuickLookDiagnosticAllowlist.verifiedProbeOutcomes.contains(value)
             case "lastExplicitPreviewTestAt", "lastVerifiedPreviewTestAt": return value.utf8.count <= 40 && ISO8601DateFormatter().date(from: value) != nil
             case "actualFinderProvider": return value == "unknown-registration-is-not-runtime-proof"
             default: return false

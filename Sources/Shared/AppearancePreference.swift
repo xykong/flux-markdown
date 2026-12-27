@@ -696,6 +696,44 @@ public class AppearancePreference: ObservableObject {
         Self.validatedUILanguage(sharedStore.cachedSnapshot()[uiLanguageKey] as? String)
     }
 
+    /// Coherent in-memory snapshot of rendering settings with ZERO synchronous disk I/O so SwiftUI
+    /// scene updates and `MarkdownWebView.executeRender` never block the main thread on stalled storage (H-07).
+    struct RenderPreferencesSnapshot: Equatable {
+        let appearanceMode: AppearanceMode
+        let baseFontSize: Double
+        let enableMermaid: Bool
+        let enableKatex: Bool
+        let enableEmoji: Bool
+        let enableTypst: Bool
+        let codeHighlightTheme: String
+        let collapseBlockquotesByDefault: Bool
+        let showLineNumbers: Bool
+        let showCopyButtons: Bool
+        let defaultCopyFormat: DefaultCopyFormat
+        let contentsSide: ContentsSidebarSide
+        let uiLanguage: String
+    }
+
+    func cachedRenderPreferencesSnapshot() -> RenderPreferencesSnapshot {
+        let snap = sharedStore.cachedSnapshot()
+        let mode = AppearanceMode(rawValue: snap[key] as? String ?? "system") ?? _currentMode
+        return RenderPreferencesSnapshot(
+            appearanceMode: mode,
+            baseFontSize: Self.validatedBaseFontSize(snap[baseFontSizeKey]),
+            enableMermaid: Self.validatedBool(snap[enableMermaidKey], defaultValue: true),
+            enableKatex: Self.validatedBool(snap[enableKatexKey], defaultValue: true),
+            enableEmoji: Self.validatedBool(snap[enableEmojiKey], defaultValue: true),
+            enableTypst: Self.validatedBool(snap[enableTypstKey], defaultValue: true),
+            codeHighlightTheme: Self.validatedCodeHighlightTheme(snap[codeHighlightThemeKey]),
+            collapseBlockquotesByDefault: Self.validatedBool(snap[collapseBlockquotesByDefaultKey], defaultValue: false),
+            showLineNumbers: Self.validatedBool(snap[showLineNumbersKey], defaultValue: false),
+            showCopyButtons: Self.validatedBool(snap[showCopyButtonsKey], defaultValue: true),
+            defaultCopyFormat: DefaultCopyFormat(rawValue: snap[defaultCopyFormatKey] as? String ?? DefaultCopyFormat.richText.rawValue) ?? .richText,
+            contentsSide: ContentsSidebarSide(rawValue: snap[contentsSideKey] as? String ?? "right") ?? .right,
+            uiLanguage: Self.validatedUILanguage(snap[uiLanguageKey] as? String)
+        )
+    }
+
     private var lastObservedSettings: [String: String] = [:]
     private var lastObservedLanguage: String?
     /// Hooks allowing tests to observe local and external language application without writing `UserDefaults.standard` (S2-31).

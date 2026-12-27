@@ -913,3 +913,10 @@
 "Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample." = "Se agotó el tiempo de preparación del archivo ZIP al leer los recursos seleccionados. Inténtalo de nuevo, quita recursos o pega una muestra más pequeña.";
 "Check the command syntax and retry `FluxMarkdown --quicklook-self-test` with a valid UUID after `--probe-token` or without the option." = "Comprueba la sintaxis del comando y vuelve a intentar `FluxMarkdown --quicklook-self-test` con un UUID válido después de `--probe-token` o sin esa opción.";
 "Check the command syntax and retry `FluxMarkdown --repair-quicklook`." = "Comprueba la sintaxis del comando y vuelve a intentar `FluxMarkdown --repair-quicklook`.";
+"This saved report snapshot appears damaged or truncated on disk. Review any remaining text carefully before copying or saving an incomplete copy." = "Esta instantánea de informe guardada en el disco parece estar dañada o truncada. Revisa cuidadosamente el texto restante antes de copiar o guardar una copia incompleta.";
+"Save Incomplete Copy…" = "Guardar copia incompleta…";
+"Copy Incomplete Copy" = "Copiar copia incompleta";
+"Save Frozen Text Only…" = "Guardar solo texto congelado…";
+"The original draft is no longer available. Select Save Frozen Text Only again to save only the frozen report text without reproduction materials; this entry will stay open for recovery." = "El borrador original ya no está disponible. Vuelve a seleccionar «Guardar solo texto congelado…» para guardar únicamente el texto congelado del informe sin materiales de reproducción; esta entrada permanecerá abierta para recuperación.";
+"An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Keep your disabled setting to finish cleanup, or inspect System Settings." = "Una reparación anterior de Vista rápida no finalizó correctamente y la extensión de Vista rápida ahora está desactivada explícitamente en Ajustes del Sistema. Mantén tu ajuste desactivado para finalizar la limpieza o revisa Ajustes del Sistema.";
+"Keep Disabled Setting" = "Mantener ajuste desactivado";

@@ -304,7 +304,7 @@ struct QuickLookRepairResult {
         if let lockFailed = errors.first(where: { $0 == "repair-ledger-lock-failed" }) {
             return lockFailed
         }
-        if let startupUnresolved = errors.first(where: { $0 == "repair-startup-recovery-unresolved" }) {
+        if let startupUnresolved = errors.first(where: { $0 == "repair-startup-recovery-unresolved" || $0 == "repair-startup-recovery-divergent-election" }) {
             return startupUnresolved
         }
         if let baselineLedger = errors.first(where: { $0 == "repair-baseline-ledger-failed" }) {
@@ -399,6 +399,8 @@ struct QuickLookRepairResult {
             return "repair-commit-ledger"
         case "repair-startup-recovery-unresolved":
             return "repair-startup-recovery"
+        case "repair-startup-recovery-divergent-election":
+            return "repair-startup-recovery-divergent-election"
         case "cache-reset":
             return "qlmanage-reset"
         default:
@@ -424,7 +426,8 @@ struct QuickLookRepairResult {
             || entry == "repair-ledger-lock-failed"
             || entry == "repair-baseline-ledger-failed"
             || entry == "repair-commit-ledger-failed"
-            || entry == "repair-startup-recovery-unresolved" {
+            || entry == "repair-startup-recovery-unresolved"
+            || entry == "repair-startup-recovery-divergent-election" {
             return CocoaError(.fileWriteUnknown)
         }
         let parsed = Self.parsedError(entry)
@@ -1308,18 +1311,34 @@ enum QuickLookRegistration {
         return errors
     }
 
+    enum StartupReconciliationOutcome: Equatable {
+        case reconciled
+        case divergentDisabledElection
+        case unresolved
+    }
+
+    private enum PluginElectionRollbackOutcome: Equatable {
+        case reconciled
+        case divergentDisabledElection
+        case unresolved
+    }
+
     /// Unified plugin election rollback check used by BOTH startup recovery and immediate repair
     /// failure rollback. For a prior `"disabled"` state, an empty (`"absent"`) pluginkit listing
     /// never retires the pending rollback without verified restoration (H15-11, H16-07).
     /// When the original installation is confirmed gone (`ENOENT`) and `pluginkit` reports a sole
     /// relocated copy matching `relocatedExtension` that already satisfies `priorElection`, retires
     /// the already-satisfied rollback without mutating any election (H29-13).
+    /// Distinguishes a verified divergent `"disabled"` election on the exact expected extension from
+    /// ambiguous/unreadable states so users who deliberately disabled the extension in System Settings
+    /// can explicitly retire recovery while keeping their disabled choice (H-15).
     private static func reconcilePluginElectionRollback(
         priorElection: String,
         expectedExtension: URL?,
         relocatedExtension: URL? = nil,
+        acceptDivergentDisabledElection: Bool = false,
         runner: Runner
-    ) -> Bool {
+    ) -> PluginElectionRollbackOutcome {
         func matchesPrior(_ state: String) -> Bool {
             if priorElection == "default" || priorElection == "absent" {
                 return state == "default" || state == "absent"
@@ -1327,10 +1346,10 @@ enum QuickLookRegistration {
             return state == priorElection
         }
         let query = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-        guard query.status == 0, query.isOutputComplete else { return false }
+        guard query.status == 0, query.isOutputComplete else { return .unresolved }
         let liveState = classifyPluginElection(query.output, expectedExtension: expectedExtension)
         if matchesPrior(liveState) {
-            return true
+            return .reconciled
         }
         if liveState == "unmatched",
            let expectedExtension,
@@ -1349,7 +1368,10 @@ enum QuickLookRegistration {
                 if allEntries.count == 1 {
                     let relocatedState = classifyPluginElection(query.output, expectedExtension: relocatedExtension)
                     if matchesPrior(relocatedState) {
-                        return true
+                        return .reconciled
+                    }
+                    if relocatedState == "disabled" && priorElection != "disabled" {
+                        return acceptDivergentDisabledElection ? .reconciled : .divergentDisabledElection
                     }
                 }
             }
@@ -1361,10 +1383,18 @@ enum QuickLookRegistration {
             let postState = (verifyCmd.status == 0 && verifyCmd.isOutputComplete)
                 ? classifyPluginElection(verifyCmd.output, expectedExtension: expectedExtension)
                 : "read-failed"
-            return rollbackCmd.status == 0 && verifyCmd.status == 0 && verifyCmd.isOutputComplete && matchesPrior(postState)
+            return (rollbackCmd.status == 0 && verifyCmd.status == 0 && verifyCmd.isOutputComplete && matchesPrior(postState))
+                ? .reconciled
+                : .unresolved
+        }
+        // H-15: Verified exact-copy `disabled` election when prior election was `default`/`absent`:
+        // never silently overwrite the user's newer disabled choice, and allow explicit user-approved
+        // keep-current retirement for ONLY this unambiguous verified state.
+        if liveState == "disabled" && expectedExtension != nil && priorElection != "disabled" {
+            return acceptDivergentDisabledElection ? .reconciled : .divergentDisabledElection
         }
         // Empty query for prior disabled election, unmatched copy, or ambiguous copies: keep pending.
-        return false
+        return .unresolved
     }
 
     /// Parses optional leading `+`/`-` election prefix and compares the full identifier token
@@ -1475,15 +1505,46 @@ enum QuickLookRegistration {
         orderSnapshotProvider: () -> OrderPreferencesSnapshot = { currentOrderPreferencesSnapshot() },
         expectedExtensionURL: URL? = nil,
         relocatedExtensionURL: URL? = nil,
+        acceptDivergentDisabledElection: Bool = false,
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
         transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
     ) -> Bool {
+        reconcileInterruptedGUILedgerDetailed(
+            at: ledgerURL,
+            runner: runner,
+            currentEditorProvider: currentEditorProvider,
+            setEditorProvider: setEditorProvider,
+            roleHandlersProvider: roleHandlersProvider,
+            setRoleHandlerProvider: setRoleHandlerProvider,
+            orderSnapshotProvider: orderSnapshotProvider,
+            expectedExtensionURL: expectedExtensionURL,
+            relocatedExtensionURL: relocatedExtensionURL,
+            acceptDivergentDisabledElection: acceptDivergentDisabledElection,
+            removeLedgerProvider: removeLedgerProvider,
+            transactionIDReaderForTesting: transactionIDReaderForTesting
+        ) == .reconciled
+    }
+
+    static func reconcileInterruptedGUILedgerDetailed(
+        at ledgerURL: URL? = nil,
+        runner: Runner = run,
+        currentEditorProvider: (String) -> String? = currentEditor,
+        setEditorProvider: (String, String) -> OSStatus = setEditor,
+        roleHandlersProvider: ((String) -> EditorRoleHandlers)? = nil,
+        setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil,
+        orderSnapshotProvider: () -> OrderPreferencesSnapshot = { currentOrderPreferencesSnapshot() },
+        expectedExtensionURL: URL? = nil,
+        relocatedExtensionURL: URL? = nil,
+        acceptDivergentDisabledElection: Bool = false,
+        removeLedgerProvider: ((URL) throws -> Void)? = nil,
+        transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
+    ) -> StartupReconciliationOutcome {
         let targetURL = ledgerURL ?? resolvedDefaultGUILedgerURL()
         // Early no-work return ONLY when `lstat` confirms ENOENT (so a clean launch creates no
         // lock file, H16-08, while a dangling symlink, unreadable, or oversized file still enters
         // bounded inspection and reports unresolved, H22-27).
         guard ledgerPathNeedsInspection(at: targetURL) else {
-            return true
+            return .reconciled
         }
         switch withCoordinatedLedgerLock(for: targetURL, createParentDirectory: false, body: {
             reconcileInterruptedGUILedgerLocked(
@@ -1496,29 +1557,44 @@ enum QuickLookRegistration {
                 orderSnapshotProvider: orderSnapshotProvider,
                 expectedExtensionURL: expectedExtensionURL,
                 relocatedExtensionURL: relocatedExtensionURL,
+                acceptDivergentDisabledElection: acceptDivergentDisabledElection,
                 removeLedgerProvider: removeLedgerProvider,
                 transactionIDReaderForTesting: transactionIDReaderForTesting
             )
         }) {
-        case .acquired(let reconciled):
-            return reconciled
+        case .acquired(let outcome):
+            return outcome
         case .lockBusy, .lockFailed:
-            return false
+            return .unresolved
         }
     }
 
     /// Startup convenience helper supplying real role-aware handlers and the current app's relocated
-    /// extension path for app launch recovery (H15-02, H15-11, H29-13).
+    /// extension path for app launch recovery (H15-02, H15-11, H29-13, H-15).
     @discardableResult
     static func reconcileStartupGUILedger(
         at ledgerURL: URL? = nil,
-        appURL: URL = Bundle.main.bundleURL
+        appURL: URL = Bundle.main.bundleURL,
+        acceptDivergentDisabledElection: Bool = false
     ) -> Bool {
-        reconcileInterruptedGUILedger(
+        reconcileStartupGUILedgerDetailed(
+            at: ledgerURL,
+            appURL: appURL,
+            acceptDivergentDisabledElection: acceptDivergentDisabledElection
+        ) == .reconciled
+    }
+
+    static func reconcileStartupGUILedgerDetailed(
+        at ledgerURL: URL? = nil,
+        appURL: URL = Bundle.main.bundleURL,
+        acceptDivergentDisabledElection: Bool = false
+    ) -> StartupReconciliationOutcome {
+        reconcileInterruptedGUILedgerDetailed(
             at: ledgerURL,
             roleHandlersProvider: { currentRoleHandlers($0) },
             setRoleHandlerProvider: { setRoleHandler($0, role: $1, $2) },
-            relocatedExtensionURL: appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
+            relocatedExtensionURL: appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex"),
+            acceptDivergentDisabledElection: acceptDivergentDisabledElection
         )
     }
 
@@ -1620,41 +1696,75 @@ enum QuickLookRegistration {
         orderSnapshotProvider: () -> OrderPreferencesSnapshot,
         expectedExtensionURL: URL?,
         relocatedExtensionURL: URL? = nil,
+        acceptDivergentDisabledElection: Bool = false,
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
         transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
-    ) -> Bool {
+    ) -> StartupReconciliationOutcome {
         let loadedLedger = loadAndClassifyRepairLedger(at: targetURL)
         guard case .classified(var json, let classification, let recoveredLegacyOversized) = loadedLedger else {
             if case .missing = loadedLedger {
-                return true
+                return .reconciled
             }
-            return false
+            return .unresolved
         }
 
         // H17-29, H22-20, H30-13, H35-14: Share the exact bounded legacy reader and schema/field
         // classifier with `--quicklook-diagnostics` so valid committed/active records are handled identically.
         let effectiveMaxBytes = recoveredLegacyOversized ? maxLegacyOversizedLedgerRecoveryBytes : maxLedgerBytes
+        func inspectCurrentTxID() -> TransactionIDReadStatus {
+            if let hook = transactionIDReaderForTesting {
+                do {
+                    if let value = try hook(targetURL), !value.isEmpty {
+                        return .present(value)
+                    }
+                    return .unreadable
+                } catch let err as NSError {
+                    if (err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoSuchFileError)
+                        || (err.domain == NSPOSIXErrorDomain && err.code == Int(ENOENT)) {
+                        return .absent
+                    }
+                    return .unreadable
+                }
+            }
+            return readTransactionIDStatus(at: targetURL, maxBytes: effectiveMaxBytes)
+        }
         let schemaVersion: Int?
         let expectedTxID: String?
         switch classification {
         case .unsupportedSchema, .invalid:
-            return false
+            return .unresolved
         case .committed(let ver, let txID):
+            // H-16: Require verified matching transaction ownership (or verified absence) before
+            // removing or reporting success on a committed record; if an external replacement or
+            // read error is observed, leave the file untouched and report `.unresolved`.
             if ver == 2 {
-                guard let txID else { return false }
-                // Use the same bounded read cap as initial recovery so an oversized committed v2
-                // legacy ledger confirms its transaction ID and retires cleanly on first launch (H24-41).
-                if readTransactionID(at: targetURL, maxBytes: effectiveMaxBytes) == txID {
+                guard let txID else { return .unresolved }
+                switch inspectCurrentTxID() {
+                case .absent:
+                    return .reconciled
+                case .present(let currentID) where currentID == txID:
                     let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
                     try? remover(targetURL)
+                    return .reconciled
+                case .present, .unreadable:
+                    return .unresolved
                 }
-                return true
             }
-            if txID == nil || readTransactionID(at: targetURL, maxBytes: effectiveMaxBytes) == txID {
-                let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
-                try? remover(targetURL)
+            if let txID {
+                switch inspectCurrentTxID() {
+                case .absent:
+                    return .reconciled
+                case .present(let currentID) where currentID == txID:
+                    let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
+                    try? remover(targetURL)
+                    return .reconciled
+                case .present, .unreadable:
+                    return .unresolved
+                }
             }
-            return true
+            let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
+            try? remover(targetURL)
+            return .reconciled
         case .active(let ver, let txID):
             schemaVersion = ver
             expectedTxID = txID
@@ -1844,7 +1954,7 @@ enum QuickLookRegistration {
                 allReconciled = false
                 // Missing required `hasPreUserHasOrdered` boolean prevents safe rollback.
                 // Skip mutating Quick Look preferences.
-                return false
+                return .unresolved
             }
             let rawPreFlag = json["preUserHasOrdered"]
             // Reject contradictory presence bit + non-null prior value (B15-04).
@@ -1897,7 +2007,7 @@ enum QuickLookRegistration {
         } else if orderOwned {
             guard let hasPreOrder = strictBool(json["hasPreDisplayOrder"]) else {
                 allReconciled = false
-                return false
+                return .unresolved
             }
             let rawPreOrder = json["preDisplayOrder"]
             if !hasPreOrder && rawPreOrder != nil && !(rawPreOrder is NSNull) {
@@ -1938,8 +2048,10 @@ enum QuickLookRegistration {
             }
         }
 
-        // 3. Pending plugin election rollback from an interrupted run (H15-11, H16-07, H17-29, H22-25):
+        // 3. Pending plugin election rollback from an interrupted run (H15-11, H16-07, H17-29, H22-25, H-15):
         //    validate required `priorPluginElection` and rollback state whenever election mutation is claimed.
+        let nonElectionReconciled = allReconciled
+        var divergentDisabledElectionOnly = false
         let electionWroteBad = json["wrotePluginElection"] != nil && strictBool(json["wrotePluginElection"]) == nil
         let wroteElection = (strictBool(json["wrotePluginElection"]) == true)
         let rollbackState = json["pluginElectionRollbackState"] as? String
@@ -1956,16 +2068,21 @@ enum QuickLookRegistration {
                    priorElection == "disabled" || priorElection == "default" || priorElection == "absent" {
                     let resolvedExtURL: URL? = expectedExtensionURL
                         ?? (json["expectedExtensionPath"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-                    if reconcilePluginElectionRollback(
+                    switch reconcilePluginElectionRollback(
                         priorElection: priorElection,
                         expectedExtension: resolvedExtURL,
                         relocatedExtension: relocatedExtensionURL,
+                        acceptDivergentDisabledElection: acceptDivergentDisabledElection,
                         runner: runner
                     ) {
+                    case .reconciled:
                         json["wrotePluginElection"] = false
                         json["pluginElectionRollbackState"] = "retired"
                         ledgerMutated = true
-                    } else {
+                    case .divergentDisabledElection:
+                        allReconciled = false
+                        divergentDisabledElectionOnly = nonElectionReconciled
+                    case .unresolved:
                         allReconciled = false
                     }
                 } else {
@@ -1976,39 +2093,19 @@ enum QuickLookRegistration {
             }
         }
 
-        // H16-09, H20-13: Require verified terminal state or verified absence before returning
-        // success. Treat unreadable or changed transaction IDs on reread as unresolved while
-        // leaving any replacement record untouched!
-        func inspectCurrentTxID() -> TransactionIDReadStatus {
-            if let hook = transactionIDReaderForTesting {
-                do {
-                    if let value = try hook(targetURL), !value.isEmpty {
-                        return .present(value)
-                    }
-                    return .unreadable
-                } catch let err as NSError {
-                    if (err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoSuchFileError)
-                        || (err.domain == NSPOSIXErrorDomain && err.code == Int(ENOENT)) {
-                        return .absent
-                    }
-                    return .unreadable
-                }
-            }
-            return readTransactionIDStatus(
-                at: targetURL,
-                maxBytes: recoveredLegacyOversized ? maxLegacyOversizedLedgerRecoveryBytes : maxLedgerBytes
-            )
-        }
+        // H16-09, H20-13, H-16: Require verified terminal state or verified absence before returning
+        // success. Treat unreadable or changed transaction IDs on BOTH initial AND final reread as
+        // unresolved while leaving any replacement record untouched (never calling `remover`!).
         if allReconciled {
             if let expectedTxID {
                 switch inspectCurrentTxID() {
                 case .absent:
-                    return true
+                    return .reconciled
                 case .unreadable:
-                    return false
+                    return .unresolved
                 case .present(let currentID) where currentID != expectedTxID:
                     // A different transaction now owns this path; preserve it untouched and do not claim ours retired.
-                    return false
+                    return .unresolved
                 case .present:
                     break
                 }
@@ -2016,10 +2113,31 @@ enum QuickLookRegistration {
             json["transactionState"] = "committed"
             var terminalDurable = false
             if let terminalData = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]),
-               (try? terminalData.write(to: targetURL, options: .atomic)) != nil,
-               readTransactionState(at: targetURL, maxBytes: effectiveMaxBytes) == "committed",
-               (expectedTxID == nil || inspectCurrentTxID() == .present(expectedTxID!)) {
-                terminalDurable = true
+               (try? terminalData.write(to: targetURL, options: .atomic)) != nil {
+                let stateCommitted = (readTransactionState(at: targetURL, maxBytes: effectiveMaxBytes) == "committed")
+                if let expectedTxID {
+                    switch inspectCurrentTxID() {
+                    case .absent:
+                        return .reconciled
+                    case .present(let currentID) where currentID == expectedTxID:
+                        terminalDurable = stateCommitted
+                    case .present, .unreadable:
+                        // H-16: An external replacement or read failure occurred after writing;
+                        // do NOT delete `targetURL` and do NOT report reconciliation succeeded!
+                        return .unresolved
+                    }
+                } else {
+                    terminalDurable = stateCommitted
+                }
+            } else if let expectedTxID {
+                switch inspectCurrentTxID() {
+                case .absent:
+                    return .reconciled
+                case .present(let currentID) where currentID == expectedTxID:
+                    break
+                case .present, .unreadable:
+                    return .unresolved
+                }
             }
             var removed = false
             let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
@@ -2030,8 +2148,9 @@ enum QuickLookRegistration {
                 removed = !FileManager.default.fileExists(atPath: targetURL.path)
             }
             if !removed && !terminalDurable {
-                return false
+                return .unresolved
             }
+            return .reconciled
         } else if ledgerMutated {
             let canUpdate: Bool
             if let expectedTxID {
@@ -2044,7 +2163,7 @@ enum QuickLookRegistration {
                 try? updated.write(to: targetURL, options: .atomic)
             }
         }
-        return allReconciled
+        return divergentDisabledElectionOnly ? .divergentDisabledElection : .unresolved
     }
 
     /// Full Quick Look registration repair with per-role editor preservation, zero mutations on
@@ -2197,7 +2316,7 @@ enum QuickLookRegistration {
             }
         }
         for existingURL in ledgersToReconcile {
-            let reconciledPrior = reconcileInterruptedGUILedgerLocked(
+            let outcome = reconcileInterruptedGUILedgerLocked(
                 at: existingURL,
                 runner: runner,
                 currentEditorProvider: currentEditorProvider,
@@ -2208,7 +2327,13 @@ enum QuickLookRegistration {
                 expectedExtensionURL: nil,
                 relocatedExtensionURL: extensionURL
             )
-            if !reconciledPrior {
+            switch outcome {
+            case .reconciled:
+                continue
+            case .divergentDisabledElection:
+                result.errors.append("repair-startup-recovery-divergent-election")
+                return result
+            case .unresolved:
                 result.errors.append("repair-startup-recovery-unresolved")
                 return result
             }
@@ -3108,7 +3233,7 @@ enum QuickLookRegistration {
                     result.errors.append("extension-election-ledger-retire-failed")
                 }
             }
-            if reconcilePluginElectionRollback(priorElection: priorPluginElection, expectedExtension: extensionURL, runner: runner) {
+            if reconcilePluginElectionRollback(priorElection: priorPluginElection, expectedExtension: extensionURL, runner: runner) == .reconciled {
                 retireElectionLedgerOrReportFailure()
             } else {
                 pluginElectionRollbackState = "pending"
@@ -3522,6 +3647,14 @@ final class QuickLookRepairController {
                 recovery: retry
             )
         }
+        if result.failureStage == "repair-startup-recovery-divergent-election" {
+            return FailurePresentation(
+                incident: incident,
+                guidance: "An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Keep your disabled setting to finish cleanup, or inspect System Settings.",
+                recoveryTitle: "Keep Disabled Setting",
+                recovery: retry
+            )
+        }
         if result.failureStage == "extension-enable-unconfirmed" {
             return FailurePresentation(
                 incident: incident,
@@ -3718,12 +3851,16 @@ final class QuickLookRepairController {
     }
 
     /// Injectable startup reconciliation runner for deterministic testing of startup recovery
-    /// failure surfacing and quit waiting (H15-10, H15-11).
+    /// failure surfacing and quit waiting (H15-10, H15-11, H-15).
     var startupReconcilerForTesting: (() -> Bool)?
+    var startupReconcilerDetailedForTesting: ((Bool) -> QuickLookRegistration.StartupReconciliationOutcome)?
 
     /// Runs startup recovery for any interrupted GUI repair ledger, tracks it in quit waiting,
-    /// and surfaces an actionable recovery error in the app if reconciliation fails (H15-10, H15-11).
-    func runStartupReconciliation(completion: ((Bool) -> Void)? = nil) {
+    /// and surfaces an actionable recovery error in the app if reconciliation fails (H15-10, H15-11, H-15).
+    func runStartupReconciliation(
+        acceptDivergentDisabledElection: Bool = false,
+        completion: ((Bool) -> Void)? = nil
+    ) {
         terminationLock.lock()
         if startupRecoveryRunning {
             terminationLock.unlock()
@@ -3733,9 +3870,20 @@ final class QuickLookRepairController {
         activeRepairOperations += 1
         terminationLock.unlock()
 
-        let reconciler = startupReconcilerForTesting ?? { QuickLookRegistration.reconcileStartupGUILedger() }
+        let reconcilerDetailed: () -> QuickLookRegistration.StartupReconciliationOutcome = {
+            if let detailed = self.startupReconcilerDetailedForTesting {
+                return detailed(acceptDivergentDisabledElection)
+            }
+            if let legacy = self.startupReconcilerForTesting {
+                return legacy() ? .reconciled : .unresolved
+            }
+            return QuickLookRegistration.reconcileStartupGUILedgerDetailed(
+                acceptDivergentDisabledElection: acceptDivergentDisabledElection
+            )
+        }
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let reconciled = reconciler()
+            let outcome = reconcilerDetailed()
+            let reconciled = (outcome == .reconciled)
             DispatchQueue.main.async {
                 guard let self = self else {
                     completion?(reconciled)
@@ -3745,10 +3893,15 @@ final class QuickLookRepairController {
                 self.startupRecoveryRunning = false
                 self.terminationLock.unlock()
                 self.markRepairFinished()
-                if !reconciled {
-                    let failureResult = QuickLookRepairResult(errors: ["repair-startup-recovery-unresolved"])
+                if outcome != .reconciled {
+                    let errorCode = (outcome == .divergentDisabledElection)
+                        ? "repair-startup-recovery-divergent-election"
+                        : "repair-startup-recovery-unresolved"
+                    let failureResult = QuickLookRepairResult(errors: [errorCode])
                     let presentation = Self.failurePresentation(for: failureResult, retry: { [weak self] in
-                        self?.runStartupReconciliation()
+                        self?.runStartupReconciliation(
+                            acceptDivergentDisabledElection: outcome == .divergentDisabledElection
+                        )
                     })
                     ErrorFeedback.present(
                         presentation.incident,

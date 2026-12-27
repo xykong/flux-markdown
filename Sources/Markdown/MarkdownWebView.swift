@@ -724,12 +724,23 @@ struct MarkdownWebView: NSViewRepresentable {
 
         private let analysisWorkerLimiter = BoundedHostIOLimiter(maxConcurrent: 2)
         private let diskReadWorkerLimiter = BoundedHostIOLimiter(maxConcurrent: 2)
-        /// Bounded coalesced canonical physical path lookup limiter independent of image scanning (H34-07).
+        /// Bounded coalesced canonical physical path lookup limiter independent of image scanning (H34-07, H-24).
         private let canonicalLookupLimiter = BoundedHostIOLimiter(maxConcurrent: 2)
         private let canonicalLookupStateLock = NSLock()
-        private var inFlightCanonicalLookupsByPath: [String: [(String) -> Void]] = [:]
+        private struct CanonicalLookupWaiterEntry {
+            let id: UUID
+            let slotKey: String?
+            let handler: (String) -> Void
+            let onCancel: (() -> Void)?
+        }
+        private var inFlightCanonicalLookupsByPath: [String: [CanonicalLookupWaiterEntry]] = [:]
         internal var tsvCanonicalGraceSecondsForTesting: TimeInterval?
         internal var activeCanonicalLookupWorkerCountForTesting: Int { canonicalLookupLimiter.activeCountForTesting }
+        internal var retainedCanonicalLookupWaiterCountForTesting: Int {
+            canonicalLookupStateLock.lock()
+            defer { canonicalLookupStateLock.unlock() }
+            return inFlightCanonicalLookupsByPath.values.reduce(0) { $0 + $1.count }
+        }
         /// Per-coordinator identity used to atomically claim store-backed position/search requests
         /// before evaluating JavaScript so two windows of the same file never both execute them (H34-05).
         private let coordinatorClaimantID = UUID()
@@ -763,28 +774,43 @@ struct MarkdownWebView: NSViewRepresentable {
         }
 
         /// Coalesces physical canonical path lookups per standardized URL under `canonicalLookupLimiter`
-        /// so repeated retries on a stalled volume never accumulate blocked worker tasks (H34-07).
+        /// so repeated retries on a stalled volume never accumulate blocked worker tasks or obsolete
+        /// waiter closures (H34-07, H-24). Passing a `slotKey` replaces any prior waiter for that
+        /// logical slot so repeated renders keep at most one subscriber per URL generation.
+        @discardableResult
         private func requestCoalescedCanonicalPathLookup(
             for url: URL,
+            slotKey: String? = nil,
+            onCancel: (() -> Void)? = nil,
             resolver: @escaping (URL) -> String,
             completion: @escaping (String) -> Void
-        ) -> Bool {
+        ) -> UUID? {
             let key = url.standardizedFileURL.path
+            let waiterID = UUID()
+            let entry = CanonicalLookupWaiterEntry(id: waiterID, slotKey: slotKey, handler: completion, onCancel: onCancel)
+            var replacedCancellations: [() -> Void] = []
             canonicalLookupStateLock.lock()
             if var waiters = inFlightCanonicalLookupsByPath[key] {
-                waiters.append(completion)
+                if let slotKey {
+                    for existing in waiters where existing.slotKey == slotKey {
+                        if let cancel = existing.onCancel { replacedCancellations.append(cancel) }
+                    }
+                    waiters.removeAll { $0.slotKey == slotKey }
+                }
+                waiters.append(entry)
                 inFlightCanonicalLookupsByPath[key] = waiters
                 canonicalLookupStateLock.unlock()
-                return true
+                for cancel in replacedCancellations { cancel() }
+                return waiterID
             }
             guard canonicalLookupLimiter.tryAcquire() else {
                 canonicalLookupStateLock.unlock()
-                return false
+                return nil
             }
-            inFlightCanonicalLookupsByPath[key] = [completion]
+            inFlightCanonicalLookupsByPath[key] = [entry]
             canonicalLookupStateLock.unlock()
 
-            Task.detached(priority: .utility) { [weak self] in
+            DispatchQueue.global(qos: .utility).async { [weak self] in
                 defer { self?.canonicalLookupLimiter.release() }
                 let resolved = resolver(url)
                 guard let self else { return }
@@ -792,10 +818,33 @@ struct MarkdownWebView: NSViewRepresentable {
                 let waiters = self.inFlightCanonicalLookupsByPath.removeValue(forKey: key) ?? []
                 self.canonicalLookupStateLock.unlock()
                 for waiter in waiters {
-                    waiter(resolved)
+                    waiter.handler(resolved)
                 }
             }
-            return true
+            return waiterID
+        }
+
+        private func cancelCanonicalLookupWaiter(_ waiterID: UUID, for url: URL) {
+            let key = url.standardizedFileURL.path
+            canonicalLookupStateLock.lock()
+            if var waiters = inFlightCanonicalLookupsByPath[key] {
+                waiters.removeAll { $0.id == waiterID }
+                inFlightCanonicalLookupsByPath[key] = waiters
+            }
+            canonicalLookupStateLock.unlock()
+        }
+
+        private func clearAllCanonicalLookupWaiters() {
+            var cancellations: [() -> Void] = []
+            canonicalLookupStateLock.lock()
+            for key in inFlightCanonicalLookupsByPath.keys {
+                for entry in inFlightCanonicalLookupsByPath[key] ?? [] {
+                    if let cancel = entry.onCancel { cancellations.append(cancel) }
+                }
+                inFlightCanonicalLookupsByPath[key] = []
+            }
+            canonicalLookupStateLock.unlock()
+            for cancel in cancellations { cancel() }
         }
         private var activeDiskReadTimeoutWorkItem: DispatchWorkItem?
         /// Test hook intercepting native image/SVG analysis & canonical path resolution before JS render (H18-13).
@@ -1314,13 +1363,13 @@ struct MarkdownWebView: NSViewRepresentable {
             )
             NotificationCenter.default.addObserver(
                 self,
-                selector: #selector(handleZoomIn),
+                selector: #selector(handleZoomInNotification(_:)),
                 name: .zoomIn,
                 object: nil
             )
             NotificationCenter.default.addObserver(
                 self,
-                selector: #selector(handleZoomOut),
+                selector: #selector(handleZoomOutNotification(_:)),
                 name: .zoomOut,
                 object: nil
             )
@@ -1453,11 +1502,13 @@ struct MarkdownWebView: NSViewRepresentable {
                     allowBlockingResolve: false
                 ) {
                     pendingRetryPositionAfterReload = nil
+                    pendingFindAfterReload = nil
                     trackPendingPosition(id: pendingPos.id, url: fileURL, canonicalPath: canonicalPath)
                 }
             } else {
                 latestPositionNavigationSequence &+= 1
                 pendingRetryPositionAfterReload = nil
+                pendingFindAfterReload = nil
                 clearTrackedPendingPosition(discardPendingRequest: false)
             }
             if let pendingSearch = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: canonicalPath, allowBlockingResolve: false) {
@@ -1539,6 +1590,7 @@ struct MarkdownWebView: NSViewRepresentable {
         ) {
             latestPositionNavigationSequence &+= 1
             pendingRetryPositionAfterReload = nil
+            pendingFindAfterReload = nil
             let seq = latestPositionNavigationSequence
             let capturedScope = errorRegistry.scope
             let runNav: (DocumentPosition, @escaping (Result<Any, Error>) -> Void) -> Void = positionNavigatorForTesting ?? { pos, cb in
@@ -1675,12 +1727,21 @@ struct MarkdownWebView: NSViewRepresentable {
                                       self.currentWebView === webView,
                                       self.currentFileURL == fileURL else { return }
                                 if !self.isDOMMountedForCurrentURL {
+                                    // H-10: Queue a one-shot window- and URL-scoped explicit Find
+                                    // replay bound to this missing-target notice so reloading after
+                                    // WebContent loss actually opens Find when the DOM commits!
+                                    self.pendingFindAfterReload = (fileURL: fileURL, missingTargetNoticeGroupKey: positionNoticeGroupKey)
                                     self.retryPreview()
                                     return
                                 }
                                 self.showSearchExplicitly(in: webView, retiringMissingTargetGroupKey: positionNoticeGroupKey)
                             },
                             dismissesOnRecovery: false,
+                            onDismiss: { [weak self] in
+                                if self?.pendingFindAfterReload?.missingTargetNoticeGroupKey == positionNoticeGroupKey {
+                                    self?.pendingFindAfterReload = nil
+                                }
+                            },
                             attemptSequence: seq,
                             noticeGroupKey: positionNoticeGroupKey
                         )
@@ -1748,11 +1809,19 @@ struct MarkdownWebView: NSViewRepresentable {
                     canonicalPath: resolvedCanonical,
                     allowBlockingResolve: false
                 ) {
+                    pendingFindAfterReload = nil
                     matchedAny = true
                     trackPendingSearch(id: pendingSearch.id, url: fileURL, canonicalPath: resolvedCanonical)
                     attemptPendingSearch(in: webView, for: fileURL, requestID: pendingSearch.id, canonicalPath: resolvedCanonical)
                 } else {
                     matchedAny = true
+                }
+            } else if let pendingFind = pendingFindAfterReload {
+                // H-10: Drain queued explicit Find from a missing-heading notice after renderer reload.
+                pendingFindAfterReload = nil
+                if pendingFind.fileURL == fileURL {
+                    matchedAny = true
+                    showSearchExplicitly(in: webView, retiringMissingTargetGroupKey: pendingFind.missingTargetNoticeGroupKey)
                 }
             }
             // If canonical path is not cached yet and any store has pending items (e.g. symlink alias),
@@ -2193,7 +2262,11 @@ struct MarkdownWebView: NSViewRepresentable {
 
         private var pendingToggleSearchWhileLoading = false
         private var pendingToggleSearchURL: URL?
+        /// Window- and URL-scoped explicit Find replay queued when a missing-heading notice's
+        /// Find button triggers a reload after renderer loss (H-10).
+        private var pendingFindAfterReload: (fileURL: URL, missingTargetNoticeGroupKey: String)?
         internal var hasPendingToggleSearchWhileLoadingForTesting: Bool { pendingToggleSearchWhileLoading }
+        internal var hasPendingFindAfterReloadForTesting: Bool { pendingFindAfterReload != nil }
         internal var toggleSearchEvaluatorForTesting: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
 
         @objc private func handleToggleSearchNotification(_ note: Notification) {
@@ -2206,10 +2279,10 @@ struct MarkdownWebView: NSViewRepresentable {
             runToggleSearch(in: webView, evaluator: toggleSearchEvaluatorForTesting)
         }
 
-        /// Executes `window.toggleSearch()`, queuing one window-scoped Find request while the
-        /// renderer bundle is still loading, distinguishing a missing JS bridge from an intentional
-        /// Find close, retiring stale Find failure notices on verified open, and surfacing a
-        /// localized `.search` recovery notice on JS error or missing bridge (H9-45, H34-09, H35-09).
+        /// Executes `window.toggleSearchWithStatus()` (with fallback to `window.toggleSearch()`),
+        /// queuing one window-scoped Find request while loading, routing `'blocked'` (overlay open)
+        /// into the bounded explicit-open wait, preserving intentional `'closed'`, retiring stale
+        /// Find notices on `'opened'`, and surfacing `.search` recovery on error/missing bridge (H9-45, H34-09, H35-09, H-09).
         internal func runToggleSearch(
             in webView: WKWebView,
             evaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)? = nil
@@ -2224,7 +2297,7 @@ struct MarkdownWebView: NSViewRepresentable {
             let runEval: (String, @escaping (Any?, Error?) -> Void) -> Void = evaluator ?? { js, cb in
                 webView.evaluateJavaScript(js, completionHandler: cb)
             }
-            let script = "typeof window.toggleSearch === 'function' ? (window.toggleSearch() ? 'opened' : 'closed') : 'missing';"
+            let script = "typeof window.toggleSearchWithStatus === 'function' ? window.toggleSearchWithStatus() : (typeof window.toggleSearch === 'function' ? (window.toggleSearch() ? 'opened' : 'closed') : 'missing');"
             runEval(script) { [weak self, weak webView] value, error in
                 guard let self else { return }
                 guard (self.currentWebView === webView || evaluator != nil),
@@ -2242,6 +2315,12 @@ struct MarkdownWebView: NSViewRepresentable {
                     switch state {
                     case "opened":
                         if let webView { self.retireFindNotices(in: webView) }
+                    case "blocked":
+                        // H-09: An overlay (Help sheet / Diagram Focus) blocked opening Find;
+                        // route through the existing bounded overlay-wait explicit-open path.
+                        if let webView {
+                            self.showSearchExplicitly(in: webView)
+                        }
                     case "closed":
                         break
                     case "missing":
@@ -2325,16 +2404,24 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
+        @objc private func handleZoomInNotification(_ note: Notification) {
+            guard matchesCommandTarget(note) else { return }
+            currentWebView?.stepReadingZoom(0.1)
+        }
+
         @objc func handleZoomIn() {
-            guard let webView = currentWebView,
-                  webView.window?.isKeyWindow == true else { return }
-            webView.stepReadingZoom(0.1)
+            guard matchesCommandTarget(nil) else { return }
+            currentWebView?.stepReadingZoom(0.1)
+        }
+
+        @objc private func handleZoomOutNotification(_ note: Notification) {
+            guard matchesCommandTarget(note) else { return }
+            currentWebView?.stepReadingZoom(-0.1)
         }
 
         @objc func handleZoomOut() {
-            guard let webView = currentWebView,
-                  webView.window?.isKeyWindow == true else { return }
-            webView.stepReadingZoom(-0.1)
+            guard matchesCommandTarget(nil) else { return }
+            currentWebView?.stepReadingZoom(-0.1)
         }
 
         @objc private func handleResetZoomNotification(_ note: Notification) {
@@ -3314,6 +3401,8 @@ struct MarkdownWebView: NSViewRepresentable {
             pendingDeferredPDFExportRequest = nil
             pendingToggleSearchWhileLoading = false
             pendingToggleSearchURL = nil
+            pendingFindAfterReload = nil
+            clearAllCanonicalLookupWaiters()
             clearActiveOverlayWait(discardPendingRequest: true)
             clearTrackedPendingSearch(discardPendingRequest: true)
             clearTrackedPendingPosition(discardPendingRequest: true)
@@ -3563,7 +3652,10 @@ struct MarkdownWebView: NSViewRepresentable {
                 return
             }
 
-            let currentUILanguage = appearancePreferences.uiLanguage
+            // H-07: Read rendering preferences from ONE cached in-memory snapshot with ZERO
+            // synchronous disk I/O so stalled storage cannot freeze the main thread before watchdog arming.
+            let cachedRenderPrefs = appearancePreferences.cachedRenderPreferencesSnapshot()
+            let currentUILanguage = cachedRenderPrefs.uiLanguage
             let features = RenderFeatureConfiguration(fontSize: baseFontSize, mermaid: enableMermaid, katex: enableKatex, emoji: enableEmoji, typst: enableTypst, codeTheme: codeHighlightTheme, uiLanguage: currentUILanguage)
             let onlyThemeChanged = RenderExecutionPolicy.shouldUseThemeOnlyFastPath(
                 forceFullRender: forceFullRender,
@@ -3684,8 +3776,8 @@ struct MarkdownWebView: NSViewRepresentable {
             let capturedRequestedGen = requestedNativeGeneration
             let capturedTheme = WebRendererHost.resolvedTheme(for: webView)
             let capturedImageFolders = fileURL.map { [$0.deletingLastPathComponent()] + Array(selectedImageFolders) } ?? []
-            let capturedDefaultCopyFormat = appearancePreferences.defaultCopyFormat.rawValue
-            let capturedContentsSide = appearancePreferences.contentsSide.rawValue
+            let capturedDefaultCopyFormat = cachedRenderPrefs.defaultCopyFormat.rawValue
+            let capturedContentsSide = cachedRenderPrefs.contentsSide.rawValue
             let capturedTruncated = diskIsTruncated ?? modelIsTruncated
             let shouldScanImages = viewMode == .preview && fileURL != nil && fileURL?.pathExtension.lowercased() != "tsv"
 
@@ -3817,11 +3909,12 @@ struct MarkdownWebView: NSViewRepresentable {
                     resolvedCanonicalPath = cachedCanonicalPathOnMain
                 } else if viewMode == .source {
                     resolvedCanonicalPath = nil
-                    // H27-13 & H34-07: Only start an optional background canonical lookup for
-                    // View Source when storage analysis workers are NOT saturated, and coalesce
-                    // per path so switching to View Source never spawns a 3rd blocked resolver!
+                    // H27-13, H34-07 & H-24: Only start an optional background canonical lookup for
+                    // View Source when storage analysis workers are NOT saturated, coalescing per path
+                    // AND replacing any obsolete render waiter slot so retained closures stay bounded.
                     if let url = fileURL, let self, self.analysisWorkerLimiter.hasAvailableCapacity {
-                        _ = self.requestCoalescedCanonicalPathLookup(for: url, resolver: canonicalPathResolver) { [weak self] resolved in
+                        let slotKey = "late-bind:\(capturedURLIdentityGen)"
+                        _ = self.requestCoalescedCanonicalPathLookup(for: url, slotKey: slotKey, resolver: canonicalPathResolver) { [weak self] resolved in
                             Task { @MainActor [weak self] in
                                 guard let self,
                                       self.currentFileURL == url,
@@ -3841,21 +3934,11 @@ struct MarkdownWebView: NSViewRepresentable {
                 } else if customAnalysisProvider != nil && shouldScanImages {
                     resolvedCanonicalPath = nil
                 } else if !shouldScanImages, let url = fileURL, let self {
-                    let graceSem = DispatchSemaphore(value: 0)
-                    let valueLock = NSLock()
-                    var earlyResolved: String? = nil
-                    var settledEarly = false
-                    let dispatched = self.requestCoalescedCanonicalPathLookup(for: url, resolver: canonicalPathResolver) { [weak self] resolved in
-                        valueLock.lock()
-                        let wasEarly = !settledEarly
-                        if wasEarly {
-                            earlyResolved = resolved
-                        }
-                        valueLock.unlock()
-                        if wasEarly {
-                            graceSem.signal()
-                            return
-                        }
+                    // H-24: Register ONE replaceable late-binding waiter per URL generation and
+                    // a removable grace-period waiter that unregisters immediately when the brief
+                    // grace ends so stalled TSV reloads never accumulate locks/semaphores or closures.
+                    let lateSlotKey = "late-bind:\(capturedURLIdentityGen)"
+                    _ = self.requestCoalescedCanonicalPathLookup(for: url, slotKey: lateSlotKey, resolver: canonicalPathResolver) { [weak self] resolved in
                         Task { @MainActor [weak self] in
                             guard let self,
                                   self.currentFileURL == url,
@@ -3871,12 +3954,42 @@ struct MarkdownWebView: NSViewRepresentable {
                             }
                         }
                     }
-                    if dispatched {
+                    let graceSem = DispatchSemaphore(value: 0)
+                    let valueLock = NSLock()
+                    var earlyResolved: String? = nil
+                    var settledEarly = false
+                    let graceSlotKey = "tsv-grace:\(capturedURLIdentityGen)"
+                    let graceWaiterID = self.requestCoalescedCanonicalPathLookup(
+                        for: url,
+                        slotKey: graceSlotKey,
+                        onCancel: {
+                            valueLock.lock()
+                            let shouldSignal = !settledEarly
+                            settledEarly = true
+                            valueLock.unlock()
+                            if shouldSignal {
+                                graceSem.signal()
+                            }
+                        },
+                        resolver: canonicalPathResolver
+                    ) { resolved in
+                        valueLock.lock()
+                        let wasEarly = !settledEarly
+                        if wasEarly {
+                            earlyResolved = resolved
+                        }
+                        valueLock.unlock()
+                        if wasEarly {
+                            graceSem.signal()
+                        }
+                    }
+                    if let graceWaiterID {
                         _ = graceSem.wait(timeout: .now() + tsvGraceSeconds)
                         valueLock.lock()
                         settledEarly = true
                         resolvedCanonicalPath = earlyResolved
                         valueLock.unlock()
+                        self.cancelCanonicalLookupWaiter(graceWaiterID, for: url)
                     } else {
                         resolvedCanonicalPath = nil
                     }
@@ -4091,7 +4204,12 @@ struct MarkdownWebView: NSViewRepresentable {
                         sourceWindowMetadata: { (format: stagedFormat, scope: stagedScope, startLineUnknown: false) },
                         captureSettingsOverrides: nil
                     )
-                    ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scopeUUID(forGeneration: feedbackGeneration))
+                    ErrorFeedback.capture(
+                        .renderer,
+                        phase: .started,
+                        scope: self.errorRegistry.scopeUUID(forGeneration: feedbackGeneration),
+                        useCachedPreferences: true
+                    )
                     webView.evaluateJavaScript(
                         "window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)', { sameDocument: \(isSameDocumentUpdate ? "true" : "false") });",
                         completionHandler: nil
@@ -6160,10 +6278,13 @@ struct MarkdownWebView: NSViewRepresentable {
                            link.line.map(String.init) ?? "(none)")
                     switch LinkNavigation.action(for: link) {
                     case .openFluxMarkdown(let position):
-                        // H34-08: Record the latest click sequence for this requested target URL
-                        // before canonical resolution so a slow earlier click can never show an
-                        // open failure after a newer click already opened the same target.
+                        // H34-08 & H-08: Record the latest arrival sequence for this requested
+                        // target URL in BOTH Coordinator and AppDelegate BEFORE async resolution so
+                        // a retargeted symlink (`current.md`: A -> B) or newer URL/link open always
+                        // supersedes an earlier slow callback for the same requested path!
+                        let requestedTargetPath = targetURL.standardizedFileURL.path
                         self.recordLinkClickSequence(clickArrivalSeq, for: targetURL)
+                        AppDelegate.recordRequestedURLArrival(clickArrivalSeq, for: requestedTargetPath)
                         // Avoid synchronous symlink resolution on the main thread: use cached origin canonical
                         // path and resolve target (and missing origin path) off-main before updating stores (H11-11).
                         let cachedOriginCanonical = self.currentCanonicalFilePath
@@ -6187,23 +6308,28 @@ struct MarkdownWebView: NSViewRepresentable {
                                     guard let self,
                                           self.errorRegistry.scope == expectedScope,
                                           self.currentFileURL == fileURL else { return }
+                                    // H-08: Recheck per-click and requested-path arrival BEFORE
+                                    // mutating any intent store so a stale resolution for a
+                                    // retargeted symlink never opens an older destination!
+                                    guard self.isLinkClickCurrent(clickArrivalSeq, requestedTargetURL: targetURL) else { return }
                                     if self.currentCanonicalFilePath == nil {
                                         self.currentCanonicalFilePath = originCanonical
                                     }
                                     let originState = ReadingJourneyStore.shared.state(canonicalPath: originCanonical) ?? .initial
                                     let targetCanonical = resolved.canonicalPath
-                                    // H27-12: Sequence local link opens through the SAME 3-store
-                                    // arrival helper as URL opens so omitted older Find and window
-                                    // placement requests for the target document are cleared atomically!
+                                    // H27-12 & H-08: Sequence local link opens through the SAME
+                                    // 3-store arrival helper WITH `requestedPath` so omitted older
+                                    // intents are cleared atomically and retargeted symlinks stay ordered!
                                     guard let accepted = AppDelegate.acceptDocumentOpenIntents(
                                         for: resolved.url,
                                         canonicalPath: targetCanonical,
+                                        requestedPath: requestedTargetPath,
                                         arrivalSequence: clickArrivalSeq,
                                         position: position,
                                         wantsSearch: false,
                                         windowPlacement: nil
                                     ) else {
-                                        // Superseded by a newer click/URL event targeting the same canonical file (H24-32).
+                                        // Superseded by a newer click/URL event targeting the same requested or canonical file (H24-32, H-08).
                                         return
                                     }
                                     let id = accepted.positionID
@@ -6234,7 +6360,15 @@ struct MarkdownWebView: NSViewRepresentable {
                                                     canonicalTargetPath: targetCanonical
                                                 )
                                             } else {
-                                                guard AppDelegate.isDocumentOpenArrivalCurrent(clickArrivalSeq, forCanonicalPath: targetCanonical) else { return }
+                                                let stillCurrent = AppDelegate.isRequestedURLArrivalCurrent(clickArrivalSeq, for: requestedTargetPath)
+                                                    && AppDelegate.isDocumentOpenArrivalCurrent(clickArrivalSeq, forCanonicalPath: targetCanonical)
+                                                    && (self?.isLinkClickCurrent(clickArrivalSeq, requestedTargetURL: targetURL, canonicalPath: targetCanonical) ?? true)
+                                                guard stillCurrent else {
+                                                    if let id {
+                                                        DocumentPositionStore.shared.discard(for: resolved.url, id: id, canonicalPath: targetCanonical)
+                                                    }
+                                                    return
+                                                }
                                                 if let self,
                                                    self.errorRegistry.scope == expectedScope,
                                                    self.currentFileURL == fileURL {

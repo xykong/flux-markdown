@@ -1960,16 +1960,28 @@ enum ErrorFeedback {
 
     /// Test hook allowing non-blocking verification of modal error presentations.
     static var alertPresenterForTesting: ((ErrorIncident, String?, String?, (() -> Void)?) -> Void)?
+    /// Optional draft-aware test hook preserving exact `IncidentDraft` identity across retries (H-04).
+    static var alertDraftPresenterForTesting: ((IncidentDraft, String?, String?, (() -> Void)?) -> Void)?
 
     static func present(_ incident: ErrorIncident, title: String? = nil, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
+        let draft = cachedDraft(for: incident.id) ?? IncidentDraft(incident)
+        present(draft, title: title, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery)
+    }
+
+    static func present(_ draft: IncidentDraft, title: String? = nil, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { present(incident, title: title, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery) }; return
+            DispatchQueue.main.async { present(draft, title: title, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery) }; return
+        }
+        let incident = draft.incident
+        if let draftHook = alertDraftPresenterForTesting {
+            draftHook(draft, guidance, recoveryTitle, recovery)
+            return
         }
         if let hook = alertPresenterForTesting {
             hook(incident, guidance, recoveryTitle, recovery)
             return
         }
-        let draft = cachedDraft(for: incident.id) ?? IncidentDraft(incident), alert = NSAlert()
+        let alert = NSAlert()
         alert.messageText = text(title ?? incident.displayTitle)
         alert.informativeText = text(guidance ?? incident.guidance)
         if let recoveryTitle, recovery != nil { alert.addButton(withTitle: text(recoveryTitle)) }

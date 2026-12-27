@@ -28,6 +28,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     private var completion: ((Outcome) -> Void)?
     private var attempts = 0
     private var completedQueryCount = 0
+    private var lastQueryCompleted = false
     private var lastQueryFailureStatus: Int32?
     private var isProgrammaticClose = false
 
@@ -83,6 +84,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         token = probeToken.uuidString
         attempts = 0
         completedQueryCount = 0
+        lastQueryCompleted = false
         lastQueryFailureStatus = nil
         do {
             // Use an exclusive per-run directory keyed by internal runID so concurrent runs
@@ -234,6 +236,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             let success = (parseResult == .matched)
             DispatchQueue.main.async {
                 guard generation == self.generation, self.completion != nil else { return }
+                self.lastQueryCompleted = queryCompleted
                 if queryCompleted {
                     self.completedQueryCount += 1
                 } else {
@@ -242,8 +245,10 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                 if success {
                     self.finish(.passed)
                 } else if self.attempts >= 8 {
-                    // Distinguish failed `log show` queries from a completed check with no matching marker (H9-42).
-                    self.finish(self.completedQueryCount > 0 ? .unconfirmed : .evidenceUnavailable)
+                    // H-13: Require a complete final query spanning the entire probe interval
+                    // before declaring `.unconfirmed`; if later queries failed or truncated, report
+                    // `.evidenceUnavailable` so prior verified probe records are preserved.
+                    self.finish(self.lastQueryCompleted ? .unconfirmed : .evidenceUnavailable)
                 } else {
                     // Do not equate hidden window visibility with user close; explicit window closure
                     // is handled by `windowWillClose` + `generation` (H17-31).

@@ -26,7 +26,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        AppearancePreference.shared.observePreferenceChanges()
+        // H-07: Use non-blocking preference observation so stalled home-volume storage never
+        // freezes all app windows on activation; async refresh publishes changes once disk responds.
+        _ = AppearancePreference.shared.observePreferenceChangesNonBlockingWithRevision()
         FeedbackFollowUpController.shared.refresh()
     }
 
@@ -187,7 +189,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private static func recordRequestedURLArrival(_ sequence: UInt64, for requestedPath: String) {
+    internal static func recordRequestedURLArrival(_ sequence: UInt64, for requestedPath: String) {
         openRequestSequenceLock.withLock {
             let current = latestArrivalSequenceByRequestedPath[requestedPath] ?? 0
             if sequence >= current {
@@ -520,14 +522,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Defer quit while a materials window is actively spilling a draft to disk, has an
         // unacknowledged failed spill batch pending recovery, has an open/preserved materials
         // editor with unsaved user edits, OR has unsaved active/archived general report drafts
-        // that must be durably preserved before exit or Restart Now (H16-16, H17-04, H20-03, H34-02).
+        // that must be durably preserved before exit or Restart Now (H16-16, H17-04, H20-03, H34-02, H-01).
         let capturedMaterialSpillBatchID: UInt64? = {
             if Self.terminationNeedsFlushOverrideForTesting != nil { return nil }
             let openBatch = FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination()
-            let generalBatch = MainActor.assumeIsolated {
-                GeneralFeedbackDraftStore.shared.persistUnsavedDraftsOnTermination()
+            let (generalBatch, handledGeneralIDs) = MainActor.assumeIsolated {
+                GeneralFeedbackDraftStore.shared.persistUnsavedDraftsOnTerminationWithHandledIDs()
             }
-            let closedBatch = FeedbackMaterialWindow.persistClosedPreservedMaterialsOnTermination()
+            // H-01: Exclude every incident already scheduled with merged parent edits by
+            // `persistUnsavedDraftsOnTerminationWithHandledIDs` so the closed-materials pass
+            // never cancels and overwrites newer parent notes/opt-out with an older cached copy!
+            let closedBatch = FeedbackMaterialWindow.persistClosedPreservedMaterialsOnTermination(excluding: handledGeneralIDs)
             return closedBatch ?? generalBatch ?? openBatch ?? FeedbackMaterialWindow.capturePendingSpillSaveBatchID()
         }()
         let needsMaterialSpillFlush: Bool = {
@@ -1134,9 +1139,13 @@ struct MarkdownApp: App {
 
                 ForEach(NativeMagnifyingWebView.ZoomKeyAction.menuOrder, id: \.self) { action in
                     Button(NSLocalizedString(action.menuTitleKey, comment: "Zoom menu item")) {
-                        action.postNotification()
+                        // H-25: Resolve one unified document target window across Zoom In, Zoom Out,
+                        // and Reset Zoom and post it explicitly so all three agree on the recipient.
+                        guard let target = DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                        action.postNotification(target: target)
                     }
                     .keyboardShortcut(KeyEquivalent(action.shortcutCharacter), modifiers: .command)
+                    .disabled(!documentPathSelection.hasActiveDocumentWindow)
                 }
 
                 Divider()
@@ -1268,25 +1277,28 @@ private struct DocumentPreviewScene: View {
     }
 
     var body: some View {
+        // H-07: Derive ONE non-blocking cached render-preferences snapshot per scene update
+        // so rendering and activation never issue synchronous `stat`/plist reads on the main thread.
+        let renderPrefs = preference.cachedRenderPreferencesSnapshot()
         VStack(spacing: 0) {
         ZStack(alignment: .topTrailing) {
             MarkdownWebView(
                 content: file.document.effectiveText,
                 isTruncated: file.document.effectiveIsTruncated,
                 fileURL: file.fileURL,
-                appearanceMode: preference.currentMode,
+                appearanceMode: renderPrefs.appearanceMode,
                 viewMode: viewMode,
-                baseFontSize: preference.baseFontSize,
-                enableMermaid: preference.enableMermaid,
-                enableKatex: preference.enableKatex,
-                enableEmoji: preference.enableEmoji,
-                enableTypst: preference.enableTypst,
-                codeHighlightTheme: preference.codeHighlightTheme,
-                collapseBlockquotesByDefault: preference.collapseBlockquotesByDefault,
-                showLineNumbers: preference.showLineNumbers,
-                showCopyButtons: preference.showCopyButtons,
-                defaultCopyFormat: preference.defaultCopyFormat,
-                contentsSide: preference.contentsSide,
+                baseFontSize: renderPrefs.baseFontSize,
+                enableMermaid: renderPrefs.enableMermaid,
+                enableKatex: renderPrefs.enableKatex,
+                enableEmoji: renderPrefs.enableEmoji,
+                enableTypst: renderPrefs.enableTypst,
+                codeHighlightTheme: renderPrefs.codeHighlightTheme,
+                collapseBlockquotesByDefault: renderPrefs.collapseBlockquotesByDefault,
+                showLineNumbers: renderPrefs.showLineNumbers,
+                showCopyButtons: renderPrefs.showCopyButtons,
+                defaultCopyFormat: renderPrefs.defaultCopyFormat,
+                contentsSide: renderPrefs.contentsSide,
                 nativeToolbarWidth: nativeToolbarWidth,
                 starReminder: starReminder,
                 onDiskReload: { text, isTruncated, originalData in
@@ -1316,7 +1328,7 @@ private struct DocumentPreviewScene: View {
                         systemName: "folder",
                         foregroundColor: Color(NSColor.labelColor),
                         helpText: NSLocalizedString("Reveal in Finder (⌥⌘R)", comment: "Reveal in Finder tooltip"),
-                        appearance: preference.currentMode.nsAppearance
+                        appearance: renderPrefs.appearanceMode.nsAppearance
                     ) {
                         DocumentFinderReveal.revealWithFeedback(fileURL)
                     }
@@ -1325,7 +1337,7 @@ private struct DocumentPreviewScene: View {
                         systemName: "arrow.clockwise",
                         foregroundColor: Color(NSColor.labelColor),
                         helpText: NSLocalizedString("Reload File (⌘R)", comment: "Reload file tooltip"),
-                        appearance: preference.currentMode.nsAppearance
+                        appearance: renderPrefs.appearanceMode.nsAppearance
                     ) {
                         guard let target = hostWindowBox.window ?? DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
                         NotificationCenter.default.post(name: .reloadFile, object: target)
@@ -1336,34 +1348,37 @@ private struct DocumentPreviewScene: View {
                     systemName: "textformat.size.smaller",
                     foregroundColor: Color(NSColor.labelColor),
                     helpText: NSLocalizedString("Zoom Out", comment: "Zoom out tooltip"),
-                    appearance: preference.currentMode.nsAppearance
+                    appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
-                    NativeMagnifyingWebView.ZoomKeyAction.zoomOut.postNotification()
+                    guard let target = hostWindowBox.window ?? DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                    NativeMagnifyingWebView.ZoomKeyAction.zoomOut.postNotification(target: target)
                 }
 
                 CircularToolbarIconButton(
                     systemName: "arrow.uturn.backward",
                     foregroundColor: Color(NSColor.labelColor),
                     helpText: NSLocalizedString("Reset Zoom (⌘0)", comment: "Reset zoom tooltip"),
-                    appearance: preference.currentMode.nsAppearance
+                    appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
-                    NativeMagnifyingWebView.ZoomKeyAction.reset.postNotification()
+                    guard let target = hostWindowBox.window ?? DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                    NativeMagnifyingWebView.ZoomKeyAction.reset.postNotification(target: target)
                 }
 
                 CircularToolbarIconButton(
                     systemName: "textformat.size.larger",
                     foregroundColor: Color(NSColor.labelColor),
                     helpText: NSLocalizedString("Zoom In", comment: "Zoom in tooltip"),
-                    appearance: preference.currentMode.nsAppearance
+                    appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
-                    NativeMagnifyingWebView.ZoomKeyAction.zoomIn.postNotification()
+                    guard let target = hostWindowBox.window ?? DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                    NativeMagnifyingWebView.ZoomKeyAction.zoomIn.postNotification(target: target)
                 }
 
                 CircularToolbarIconButton(
                     systemName: "questionmark.circle",
                     foregroundColor: Color(NSColor.labelColor),
                     helpText: NSLocalizedString("Show Help", comment: "Show help tooltip"),
-                    appearance: preference.currentMode.nsAppearance
+                    appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
                     guard let target = hostWindowBox.window ?? DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
                     NotificationCenter.default.post(name: .toggleHelp, object: target)

@@ -114,15 +114,12 @@ case .quickLookSelfTest(let probeToken):
     app.run()
 
 case .exportPDF(let inputPath, let outputPath):
-    // Arm the wall-clock deadline BEFORE any shared-preference I/O or AppKit startup so a
-    // blocked preferences reader is still bounded by the export timeout (H8-09).
-    let exporter = CLIExporter(
+    // H-11: Arm the wall-clock deadline BEFORE any working-directory lookup, shared-preference
+    // I/O, or AppKit startup so a stalled mount cannot hang past the 60s CLI deadline.
+    let exporter = CLIExporter.prepareCommandExporter(
         rawInputPath: inputPath,
-        rawOutputPath: outputPath,
-        currentDirectory: FileManager.default.currentDirectoryPath
+        rawOutputPath: outputPath
     )
-    exporter.armWallClockDeadline()
-    exporter.installTerminationSignalHandlers()
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     DispatchQueue.main.async {

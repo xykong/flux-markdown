@@ -817,18 +817,38 @@ final class UsageTelemetryWriteCoordinator: ObservableObject {
         inFlightRequestedByKey[ObjectIdentifier(telemetry)] != nil
     }
 
+    private var latestAttemptIDByKey: [ObjectIdentifier: UInt64] = [:]
+
     func failedWrite(for telemetry: UsageTelemetry) -> FailedWriteState? {
         failedWriteByKey[ObjectIdentifier(telemetry)]
     }
 
+    func latestAttemptID(for telemetry: UsageTelemetry) -> UInt64 {
+        latestAttemptIDByKey[ObjectIdentifier(telemetry)] ?? 0
+    }
+
+    func isLatestAttempt(_ attemptID: UInt64, for telemetry: UsageTelemetry) -> Bool {
+        latestAttemptIDByKey[ObjectIdentifier(telemetry)] == attemptID
+    }
+
     func beginWrite(requestedEnabled: Bool, for telemetry: UsageTelemetry) -> Bool {
+        beginWriteWithAttempt(requestedEnabled: requestedEnabled, for: telemetry) != nil
+    }
+
+    /// Atomically begins a coordinated settings write, returning its monotonic attempt ID and
+    /// notifying live controllers so UI controls stay disabled across alert retries too (H-23).
+    func beginWriteWithAttempt(requestedEnabled: Bool, for telemetry: UsageTelemetry) -> UInt64? {
         let key = ObjectIdentifier(telemetry)
-        guard inFlightRequestedByKey[key] == nil else { return false }
+        guard inFlightRequestedByKey[key] == nil else { return nil }
+        let nextAttempt = (latestAttemptIDByKey[key] ?? 0) &+ 1
+        latestAttemptIDByKey[key] = nextAttempt
         inFlightRequestedByKey[key] = requestedEnabled
-        return true
+        notifyObservers(for: telemetry, event: .writeStarted)
+        return nextAttempt
     }
 
     enum CoordinatorEvent {
+        case writeStarted
         case writeFinished(saved: Bool)
         case failedWriteCleared
     }
@@ -877,6 +897,7 @@ final class UsageTelemetryWriteCoordinator: ObservableObject {
     func resetForTesting() {
         inFlightRequestedByKey.removeAll()
         failedWriteByKey.removeAll()
+        latestAttemptIDByKey.removeAll()
         observersByKey.removeAll()
     }
 }
@@ -918,17 +939,58 @@ final class UsageTelemetrySettingController: ObservableObject {
         presentFailure: ((Bool, @escaping () -> Void) -> Void)? = nil,
         onRenderedStateChanged: ((UsageTelemetrySetting.RenderedControlState) -> Void)? = nil
     ) {
+        let resolvedCoordinator = writeCoordinator ?? .shared
+        let resolvedWriteEnabled: (Bool, @escaping (Bool) -> Void) -> Void = writeEnabled ?? { val, cb in
+            telemetry.setEnabledAsync(val, completion: cb)
+        }
         self.telemetry = telemetry
-        self.writeCoordinator = writeCoordinator ?? .shared
+        self.writeCoordinator = resolvedCoordinator
         self.loadState = initialLoadState
-        self.isUpdating = self.writeCoordinator.isUpdating(for: telemetry)
-        self.lastFailedWrite = self.writeCoordinator.failedWrite(for: telemetry)
+        self.isUpdating = resolvedCoordinator.isUpdating(for: telemetry)
+        self.lastFailedWrite = resolvedCoordinator.failedWrite(for: telemetry)
         self.readAvailability = readAvailability ?? { cb in telemetry.readAvailabilityStateAsync(completion: cb) }
-        self.writeEnabled = writeEnabled ?? { val, cb in telemetry.setEnabledAsync(val, completion: cb) }
+        self.writeEnabled = resolvedWriteEnabled
         self.presentFailure = presentFailure ?? { requested, onSuccess in
-            UsageTelemetry.showPreferenceFailure(requestedEnabled: requested, telemetry: telemetry, onSuccess: { _ in
-                onSuccess()
-            })
+            // H-23: Route the alert's recovery action back through `UsageTelemetryWriteCoordinator`
+            // with attempt-ID tracking so alert retries keep Settings controls disabled, prevent
+            // concurrent duplicate writes, refresh live controllers, and suppress obsolete alerts.
+            func presentCoordinatedAlert(forAttempt expectedAttempt: UInt64) {
+                let isLatest = MainActor.assumeIsolated {
+                    resolvedCoordinator.isLatestAttempt(expectedAttempt, for: telemetry)
+                }
+                guard isLatest else { return }
+                UsageTelemetry.showPreferenceFailure(
+                    requestedEnabled: requested,
+                    telemetry: telemetry,
+                    retryActionOverride: {
+                        Task { @MainActor in
+                            guard let retryAttempt = resolvedCoordinator.beginWriteWithAttempt(
+                                requestedEnabled: requested,
+                                for: telemetry
+                            ) else { return }
+                            resolvedWriteEnabled(requested) { saved in
+                                Task { @MainActor in
+                                    resolvedCoordinator.finishWrite(
+                                        requestedEnabled: requested,
+                                        saved: saved,
+                                        for: telemetry
+                                    )
+                                    if saved {
+                                        onSuccess()
+                                    } else {
+                                        presentCoordinatedAlert(forAttempt: retryAttempt)
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    onSuccess: { _ in onSuccess() }
+                )
+            }
+            let latestAttempt = MainActor.assumeIsolated {
+                resolvedCoordinator.latestAttemptID(for: telemetry)
+            }
+            presentCoordinatedAlert(forAttempt: latestAttempt)
         }
         self.onRenderedStateChanged = onRenderedStateChanged
         if case .resolved(.unavailable) = initialLoadState {
@@ -954,6 +1016,16 @@ final class UsageTelemetrySettingController: ObservableObject {
 
     private func handleCoordinatorEvent(_ event: UsageTelemetryWriteCoordinator.CoordinatorEvent) {
         switch event {
+        case .writeStarted:
+            // H-23: Reflect coordinated alert retries (or sibling controller writes) immediately
+            // so the toggle and inline Try Again stay disabled while the retry write is pending.
+            guard !ownsInFlightWrite else { return }
+            isUpdating = true
+            refreshPendingAfterUpdate = false
+            readSequence &+= 1
+            minAcceptedReadSequence = readSequence + 1
+            confirmingWriteReadSequence = nil
+            onRenderedStateChanged?(renderedState)
         case .writeFinished(let saved):
             // The controller that initiated this write handles its own confirming readback directly.
             guard !ownsInFlightWrite else { return }
@@ -1045,7 +1117,7 @@ final class UsageTelemetrySettingController: ObservableObject {
 
     func applyEnabled(_ newValue: Bool) {
         guard !isUpdating else { return }
-        guard writeCoordinator.beginWrite(requestedEnabled: newValue, for: telemetry) else { return }
+        guard let attemptID = writeCoordinator.beginWriteWithAttempt(requestedEnabled: newValue, for: telemetry) else { return }
         isUpdating = true
         ownsInFlightWrite = true
         refreshPendingAfterUpdate = false
@@ -1081,6 +1153,7 @@ final class UsageTelemetrySettingController: ObservableObject {
                             self.refreshAvailability()
                         }
                     }
+                    guard coordinator.isLatestAttempt(attemptID, for: targetTelemetry) else { return }
                     failurePresenter(newValue) { [weak self] in
                         Task { @MainActor [weak self] in
                             coordinator.clearFailedWrite(for: targetTelemetry)
