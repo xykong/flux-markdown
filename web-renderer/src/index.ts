@@ -43,7 +43,7 @@ import {
     type ReadingState,
     refreshPreCommitReadingAnchor,
     restoreReadingState,
-    bindReadingDocumentIdentity,
+    bindReadingDocumentIdentityWithResult,
     resyncScrollPosition,
     navigateReadingHistory,
     updateNavigation,
@@ -59,6 +59,7 @@ import {
     diagramFocusRevision,
     focusedDiagramHostForRoot,
     isDiagramFocusOpen,
+    reconcileDiagramFocusReturnState,
     READING_ZOOM_STEP_DELTA,
     stepFocusedDiagram,
     scrollReadingSurface,
@@ -106,7 +107,7 @@ import { rememberDiagramSource } from './diagram-source-store';
 import { prepareMathPrint } from './math-print';
 import { separateMathLinks } from './math-reference-links';
 import { installMathLayout } from './math-layout';
-import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
+import { isRendererOwned, markOwnedGitHubAlert, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { ensureMathStylesheet, clearMathStylesheet } from './math-styles';
 import './styles/math.css';
 import './styles/tsv.css';
@@ -3768,6 +3769,16 @@ async function renderMarkdownImpl(
                 if (aid && alertTitleIds.has(aid)) {
                     markRendererOwned(el, 'alert-title');
                     el.removeAttribute('data-flux-alert-id');
+                    const alertBox = el.parentElement;
+                    if (alertBox && alertBox.classList.contains('markdown-alert')) {
+                        const typeClass = Array.from(alertBox.classList).find(
+                            c => c.startsWith('markdown-alert-') && c !== 'markdown-alert-title'
+                        );
+                        const alertType = typeClass ? typeClass.slice('markdown-alert-'.length).toUpperCase() : undefined;
+                        if (alertType) {
+                            markOwnedGitHubAlert(alertBox, alertType);
+                        }
+                    }
                 }
             });
         };
@@ -4471,20 +4482,23 @@ async function renderMarkdownImpl(
             ]
             : [];
         pendingProgressiveAnchorClick = null;
-        // WR-15: Derive displayed Contents heading labels from the sanitized DOM using the shared
+        // WR-15 & WR-05: Derive displayed Contents heading labels from the sanitized DOM using the shared
         // visibility-aware extractor (excluding `<span hidden>`, `aria-hidden="true"`, `display:none`,
         // `visibility:hidden`, and closed `<details>` bodies) while keeping heading anchor IDs intact.
         markRendererOwned(outputDiv, 'rendered-root');
-        const domHeadingById = new Map<string, HTMLElement>();
-        outputDiv.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]').forEach(el => {
-            if (el.id && !domHeadingById.has(el.id)) domHeadingById.set(el.id, el);
-        });
-        for (const h of headings) {
-            const domEl = domHeadingById.get(h.id);
-            if (domEl) {
-                h.text = extractVisibleHeadingText(domEl);
+        const syncVisibleHeadingTexts = (container: ParentNode): void => {
+            const domHeadingById = new Map<string, HTMLElement>();
+            container.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]').forEach(el => {
+                if (el.id && !domHeadingById.has(el.id)) domHeadingById.set(el.id, el);
+            });
+            for (const h of headings) {
+                const domEl = domHeadingById.get(h.id);
+                if (domEl) {
+                    h.text = extractVisibleHeadingText(domEl);
+                }
             }
-        }
+        };
+        syncVisibleHeadingTexts(outputDiv);
         if (toc && batchCount > 1) {
             const committed = new Set((slices[0] ?? []).flatMap(node => node instanceof Element
                 ? [...(node.matches('h1, h2, h3, h4, h5, h6') ? [node] : []), ...Array.from(node.querySelectorAll('h1, h2, h3, h4, h5, h6'))].map(heading => heading.id) : []));
@@ -4541,6 +4555,7 @@ async function renderMarkdownImpl(
         if (batchCount > 1) {
             await (document.visibilityState === 'hidden' ? nextTask() : new Promise<void>(resolve => setTimeout(resolve, 16)));
             if (!isCurrent()) return;
+            syncVisibleHeadingTexts(outputDiv);
             if (toc) toc.render(buildHeadingTree(headings.map(({ level, text, id }): HeadingNode => ({ level, text, id, children: [] }))));
             await nextTask();
             if (!isCurrent()) return;
@@ -4694,11 +4709,12 @@ async function renderMarkdownImpl(
         toc?.syncActiveHeading();
         // Treat initialZoom strictly as a first-open fallback: never override manual zoom during
         // active same-document Follow updates (running or paused) (W15-17).
-        finishReadingRender(
+        const readingRestoreOutcome = finishReadingRender(
             followingAtStart ? undefined : options.readingState,
             preservedReading,
             (sameDocument || followingAtStart) ? undefined : options.initialZoom
         );
+        reconcileDiagramFocusReturnState(outputDiv, readingRestoreOutcome);
         followFile?.settle();
         if (pendingFollowSnapshot && isCurrent()) {
             pendingFollowSnapshot.hasSchemeImages = rootHasSchemeImages(outputDiv);
@@ -5629,8 +5645,12 @@ const windowBridgeExports: Pick<
         expectedGeneration: string,
         saved?: ReadingState
     ): boolean => {
-        const bound = bindReadingDocumentIdentity(nextDocumentId, expectedGeneration, saved);
-        if (!bound) return false;
+        const result = bindReadingDocumentIdentityWithResult(nextDocumentId, expectedGeneration, saved);
+        if (!result.bound) return false;
+        const preview = shellElementById('markdown-preview');
+        if (preview) {
+            reconcileDiagramFocusReturnState(preview, result);
+        }
         // W35-06: Migrate published document identity, search identity, and any matching pending
         // preserved Find index alongside reading-state identity so subsequent reloads and mode
         // switches with the canonical documentId preserve Find results and local Back history.

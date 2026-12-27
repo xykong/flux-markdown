@@ -303,6 +303,16 @@ struct MarkdownWebView: NSViewRepresentable {
                         recovery: editOrSaveAction,
                         attemptSequence: attemptSequence
                     )
+                } else if imageDetails?.category == .mixed {
+                    showFailure(
+                        kind,
+                        guidance: "Some images could not be loaded for export. Review the image sources in the document, then try exporting again.",
+                        renderingBlocker: .images,
+                        stage: "export-image-mixed",
+                        recoveryTitle: editOrSaveTitle,
+                        recovery: editOrSaveAction,
+                        attemptSequence: attemptSequence
+                    )
                 } else {
                     showFailure(
                         kind,

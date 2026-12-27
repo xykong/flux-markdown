@@ -640,7 +640,16 @@ export function cancelDeferredReadingRender(): void {
     preCommitSameDoc = false;
     preCommitSameDocScrollMoved = false;
 }
-export function finishReadingRender(saved?: ReadingState, preserved?: ReadingState, initialZoom?: number): void {
+export interface ReadingRestoreOutcome {
+    restoredPosition: boolean;
+    appliedZoom: boolean;
+}
+
+export function finishReadingRender(
+    saved?: ReadingState,
+    preserved?: ReadingState,
+    initialZoom?: number
+): ReadingRestoreOutcome {
     const startZoomRev = renderStartZoomRev;
     const hadQueuedZoom = renderStartHadQueuedZoom;
     const navigatedDuringRender = readingNavigationRevision !== renderStartNavigationRev;
@@ -662,6 +671,8 @@ export function finishReadingRender(saved?: ReadingState, preserved?: ReadingSta
         ? (zoomChangedDuringRender ? { ...preserved, zoom: getCurrentReadingZoom() } : preserved)
         : (saved ? (zoomChangedDuringRender ? { ...saved, zoom: getCurrentReadingZoom() } : saved) : undefined);
 
+    let restoredPosition = false;
+    let appliedZoom = false;
     if (navigatedDuringRender) {
         // An explicit TOC/anchor/history jump already moved the reader after DOM publication;
         // do not snap the viewport back to the pre-reload anchor (W22-09).
@@ -671,16 +682,21 @@ export function finishReadingRender(saved?: ReadingState, preserved?: ReadingSta
                 : (typeof initialZoom === 'number' && Number.isFinite(initialZoom) ? initialZoom : undefined);
             if (targetZoom !== undefined) {
                 setReadingZoom(targetZoom, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
+                appliedZoom = true;
             }
         }
     } else if (nextState) {
-        restoreReadingState(nextState, { preserveQueuedZoom: zoomChangedDuringRender, skipZoom: zoomChangedDuringRender });
+        const ok = restoreReadingState(nextState, { preserveQueuedZoom: zoomChangedDuringRender, skipZoom: zoomChangedDuringRender });
+        restoredPosition = ok;
+        appliedZoom = ok && !zoomChangedDuringRender;
     } else if (!zoomChangedDuringRender && typeof initialZoom === 'number' && Number.isFinite(initialZoom)) {
         // Apply host's initial global zoom preference on first open WITHOUT interactive center-screen
         // anchor scrolling so fresh documents always open at the top (H14-11, W15-18).
         setReadingZoom(initialZoom, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
+        appliedZoom = true;
     }
     installNavigation(); saveReadingState();
+    return { restoredPosition, appliedZoom };
 }
 /**
  * Binds a resolved native document ID onto an already-committed source render that mounted
@@ -688,15 +704,15 @@ export function finishReadingRender(saved?: ReadingState, preserved?: ReadingSta
  * already-bound different identities, preserves the user's current scroll/zoom if they already
  * moved, and otherwise applies any saved reading state cleanly.
  */
-export function bindReadingDocumentIdentity(
+export function bindReadingDocumentIdentityWithResult(
     nextDocumentId: string,
     expectedGeneration: string,
     saved?: ReadingState
-): boolean {
-    if (!nextDocumentId || !expectedGeneration) return false;
-    if (rendering || !isHistorySurfaceCommitted()) return false;
-    if (feedbackGeneration() !== expectedGeneration) return false;
-    if (committedDocumentId && committedDocumentId !== nextDocumentId) return false;
+): { bound: boolean; restoredPosition: boolean; appliedZoom: boolean } {
+    if (!nextDocumentId || !expectedGeneration) return { bound: false, restoredPosition: false, appliedZoom: false };
+    if (rendering || !isHistorySurfaceCommitted()) return { bound: false, restoredPosition: false, appliedZoom: false };
+    if (feedbackGeneration() !== expectedGeneration) return { bound: false, restoredPosition: false, appliedZoom: false };
+    if (committedDocumentId && committedDocumentId !== nextDocumentId) return { bound: false, restoredPosition: false, appliedZoom: false };
     const alreadyBoundSame = committedDocumentId === nextDocumentId;
     documentId = nextDocumentId;
     committedDocumentId = nextDocumentId;
@@ -704,18 +720,30 @@ export function bindReadingDocumentIdentity(
     // a subsequent same-document reload or mode switch preserves local Back/Forward history.
     localDocumentIdentity = nextDocumentId;
     committedLocalDocumentIdentity = nextDocumentId;
+    let restoredPosition = false;
+    let appliedZoom = false;
     if (!alreadyBoundSame && saved) {
         const navigatedSinceRender = readingNavigationRevision !== renderStartNavigationRev;
         const scrolledByUser = Math.abs(window.scrollY) > 1 || Math.abs(window.scrollX) > 1;
         const zoomChangedByUser = getReadingZoomRevision() !== renderStartZoomRev || hasQueuedDocumentZoom();
         if (!navigatedSinceRender && !scrolledByUser) {
-            restoreReadingState(saved, { preserveQueuedZoom: zoomChangedByUser, skipZoom: zoomChangedByUser });
+            const ok = restoreReadingState(saved, { preserveQueuedZoom: zoomChangedByUser, skipZoom: zoomChangedByUser });
+            restoredPosition = ok;
+            appliedZoom = ok && !zoomChangedByUser;
         } else if (!zoomChangedByUser && Number.isFinite(saved.zoom)) {
             setReadingZoom(saved.zoom, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
+            appliedZoom = true;
         }
     }
     updateNavigation();
-    return true;
+    return { bound: true, restoredPosition, appliedZoom };
+}
+export function bindReadingDocumentIdentity(
+    nextDocumentId: string,
+    expectedGeneration: string,
+    saved?: ReadingState
+): boolean {
+    return bindReadingDocumentIdentityWithResult(nextDocumentId, expectedGeneration, saved).bound;
 }
 function same(a: ReadingState, b: ReadingState): boolean {
     if (a.mode !== b.mode || a.id !== b.id || a.hash !== b.hash || a.zoom !== b.zoom) return false;

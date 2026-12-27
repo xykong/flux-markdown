@@ -750,6 +750,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             // would consume the inner formula's opener (W17-06, W18-15).
             const quotePairs: Record<string, string> = {
                 '(': ')',
+                '（': '）',
                 '“': '”',
                 '‘': '’',
                 '"': '"',
@@ -762,17 +763,25 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             if (expectedCloser && candidateClose - 1 > start) {
                 const between = state.src.slice(start + 1, candidateClose - 1);
                 const beforeDelim = state.src[candidateClose - 2] || '';
-                const looksLikeCurrencyPrefix = /^\d[\d,.]*(?:[\s,;:\-–—]|$)/.test(between)
-                    && /[\s([{"'“‘«「『\-–—:;,.!?/]/.test(beforeDelim);
+                // WR-01: Recognize unit-price prefixes (e.g. `$5/month ($x$ per year).`,
+                // `费用为$5/月（$x$）`) before a parenthesized/quoted complete inner formula while
+                // keeping division math like `$5/x$` intact.
+                const hasUnitPriceAtParen = (prev === '(' || prev === '（')
+                    && /^\d[\d,.]*\/(?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]+|[A-Za-z]{2,})(?:[\s,;:\-–—]|$)/u.test(between);
+                const looksLikeCurrencyPrefix = hasUnitPriceAtParen
+                    || (/^\d[\d,.]*(?:\/[\p{L}\p{N}_-]+)?(?:[\s,;:\-–—]|$)/u.test(between)
+                        && /[\s([{"'“‘«「『（\-–—:;,.!?/，。；：、]/u.test(beforeDelim));
                 if (looksLikeCurrencyPrefix) {
-                    if (prev === '(') {
+                    if (prev === '(' || prev === '（') {
+                        const openP = prev;
+                        const closeP = expectedCloser;
                         let parenDepth = 1;
                         for (let q = innerClose + 1; q < limit; q++) {
                             const ch2 = state.src[q];
                             if (ch2 === '\\') { q++; continue; }
                             if (ch2 === '\n' && state.src[q + 1] === '\n') break;
-                            if (ch2 === '(') parenDepth++;
-                            else if (ch2 === ')') {
+                            if (ch2 === openP) parenDepth++;
+                            else if (ch2 === closeP) {
                                 parenDepth--;
                                 if (parenDepth === 0) return true;
                             }
@@ -849,8 +858,14 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             // Recognize Unicode math letters and symbols (e.g. Greek `θ`, `π`, `∑`) as valid inner
             // formula payloads alongside ASCII letters/digits/backslashes (W25-08).
             if (currencyAmount && /[\p{L}\p{N}\p{Sm}\\]/u.test(innerBody)) {
-                const rest = between.slice(currencyAmount[0].length);
-                const startsWithBoundary = rest.length > 0 && /^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(rest);
+                const rawRest = between.slice(currencyAmount[0].length);
+                // WR-01: Recognize a currency unit suffix (`/month`, `/月`, `/yr`, etc.) ONLY when
+                // followed by a prose/punctuation/parenthesis boundary before the complete inner
+                // formula, keeping pure division expressions like `$5/x$` valid math.
+                const unitMatch = /^\/([\p{L}][\p{L}\p{N}_.-]*)(?=[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘«「『（])/u.exec(rawRest);
+                const rest = unitMatch ? `${unitMatch[1]} ${rawRest.slice(unitMatch[0].length)}` : rawRest;
+                const startsWithBoundary = unitMatch !== null
+                    || (rawRest.length > 0 && /^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(rawRest));
                 if (startsWithBoundary) {
                     const hasMarkdownLink = /\]\([^)]*\)/.test(rest);
                     // W30-06: Strip complete inline Markdown constructs (matched backtick code spans,

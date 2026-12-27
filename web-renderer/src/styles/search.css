@@ -164,6 +164,15 @@ html[data-toc-docked="true"] body > #search-container {
     color: #000;
 }
 
+::highlight(flux-search-range) {
+    background-color: #fff59d;
+}
+
+::highlight(flux-search-range-active) {
+    background-color: #ff9800;
+    color: #000;
+}
+
 svg .svg-search-highlight {
     fill: #d97706 !important;
     font-weight: 700;
@@ -243,6 +252,16 @@ svg .svg-search-highlight.search-highlight-active {
     color: #ffffff;
 }
 
+[data-theme="dark"]::highlight(flux-search-range) {
+    background-color: #6e4c00;
+    color: #e6edf3;
+}
+
+[data-theme="dark"]::highlight(flux-search-range-active) {
+    background-color: #bb6d00;
+    color: #ffffff;
+}
+
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="default"]):not([data-theme="light"]) .search-toolbar {
         background-color: #1c1f24;
@@ -309,6 +328,16 @@ svg .svg-search-highlight.search-highlight-active {
     }
 
     :root:not([data-theme="default"]):not([data-theme="light"]) .search-highlight-active {
+        background-color: #bb6d00;
+        color: #ffffff;
+    }
+
+    :root:not([data-theme="default"]):not([data-theme="light"])::highlight(flux-search-range) {
+        background-color: #6e4c00;
+        color: #e6edf3;
+    }
+
+    :root:not([data-theme="default"]):not([data-theme="light"])::highlight(flux-search-range-active) {
         background-color: #bb6d00;
         color: #ffffff;
     }

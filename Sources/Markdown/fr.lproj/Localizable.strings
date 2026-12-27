@@ -674,6 +674,7 @@
 "Retry Recovery" = "Réessayer la récupération";
 "Some remote images could not be loaded for export. Check the image URLs or network connection, then edit the document or try exporting again." = "Certaines images distantes n’ont pas pu être chargées pour l’exportation. Vérifiez les URL des images ou votre connexion réseau, puis modifiez le document ou réessayez l’exportation.";
 "Some embedded images in the document could not be decoded for export. Edit the document to fix or replace them, then try exporting again." = "Certaines images intégrées au document n’ont pas pu être décodées pour l’exportation. Modifiez le document pour les corriger ou les remplacer, puis réessayez l’exportation.";
+"Some images could not be loaded for export. Review the image sources in the document, then try exporting again." = "Certaines images n’ont pas pu être chargées pour l’exportation. Vérifiez les sources des images dans le document, puis réessayez l’exportation.";
 "Some local images could not be loaded for export. Check that the referenced files exist and edit the paths if needed, then try exporting again." = "Certaines images locales n’ont pas pu être chargées pour l’exportation. Vérifiez que les fichiers référencés existent et corrigez les chemins si nécessaire, puis réessayez l’exportation.";
 "Switch Saved Draft" = "Basculer vers le brouillon enregistré";
 "Resolve Drafts…" = "Résoudre les brouillons…";

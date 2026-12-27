@@ -33,6 +33,8 @@ export interface SearchMatch {
     spans?: Array<{ textNode: Text; startOffset: number; endOffset: number }>;
     /** Range-based fallback for a single match fragmented across more than MAX_MATERIALIZED_HIGHLIGHTS DOM text nodes (W35-07). */
     fallbackRange?: { startNode: Text; startOffset: number; endNode: Text; endOffset: number };
+    /** Live DOM Range mapped onto post-split nodes for active-match custom highlight styling (WR-06). */
+    resolvedFallbackRange?: Range;
     index: number; // Global match index
 }
 
@@ -524,8 +526,9 @@ export class SearchEngine {
     private highlightClassName = 'search-highlight';
     private activeHighlightClassName = 'search-highlight-active';
     private ownedSpans = new Set<HTMLElement>();
-    private ownedClassTargets = new Set<Element>();
+    private ownedClassTargets = new Map<Element, Set<'math-search-highlight' | 'svg-search-highlight'>>();
     private ownedRangeHighlightActive = false;
+    private ownedActiveRangeHighlightActive = false;
     private activeTargets: Element[] = [];
     private materializedStart = -1;
     private materializedEnd = -1;
@@ -615,22 +618,34 @@ export class SearchEngine {
         // Find spans and normalizing text nodes (W22-23).
         const restoreSelection = preview ? captureRootSelectionRestore(preview) : null;
         for (const el of this.activeTargets) {
-            el.classList.remove(this.activeHighlightClassName);
-            unmarkRendererOwned(el, 'search-active');
+            if (isRendererOwned(el, 'search-active')) {
+                el.classList.remove(this.activeHighlightClassName);
+                unmarkRendererOwned(el, 'search-active');
+            }
         }
         this.activeTargets = [];
-        for (const el of this.ownedClassTargets) {
-            el.classList.remove('math-search-highlight', 'svg-search-highlight', this.activeHighlightClassName);
-            unmarkRendererOwned(el, 'math-search-highlight');
-            unmarkRendererOwned(el, 'svg-search-highlight');
-            unmarkRendererOwned(el, 'search-active');
+        for (const [el, addedClasses] of this.ownedClassTargets) {
+            if (addedClasses.has('math-search-highlight')) {
+                el.classList.remove('math-search-highlight');
+                unmarkRendererOwned(el, 'math-search-highlight');
+            }
+            if (addedClasses.has('svg-search-highlight')) {
+                el.classList.remove('svg-search-highlight');
+                unmarkRendererOwned(el, 'svg-search-highlight');
+            }
+            if (isRendererOwned(el, 'search-active')) {
+                el.classList.remove(this.activeHighlightClassName);
+                unmarkRendererOwned(el, 'search-active');
+            }
         }
         this.ownedClassTargets.clear();
-        if (this.ownedRangeHighlightActive) {
+        if (this.ownedRangeHighlightActive || this.ownedActiveRangeHighlightActive) {
             this.ownedRangeHighlightActive = false;
+            this.ownedActiveRangeHighlightActive = false;
             try {
                 const cssHighlights = (globalThis as unknown as { CSS?: { highlights?: Map<string, unknown> } }).CSS?.highlights;
                 cssHighlights?.delete('flux-search-range');
+                cssHighlights?.delete('flux-search-range-active');
             } catch { /* ignore */ }
         }
 
@@ -1268,16 +1283,25 @@ export class SearchEngine {
         for (let mIdx = 0; mIdx < this.windowMatches.length; mIdx++) {
             const match = this.windowMatches[mIdx];
             if (match.mathematical) {
-                match.element.classList.add('math-search-highlight');
-                markRendererOwned(match.element, 'math-search-highlight');
-                this.ownedClassTargets.add(match.element);
+                if (!match.element.classList.contains('math-search-highlight')) {
+                    match.element.classList.add('math-search-highlight');
+                    markRendererOwned(match.element, 'math-search-highlight');
+                    let set = this.ownedClassTargets.get(match.element);
+                    if (!set) { set = new Set(); this.ownedClassTargets.set(match.element, set); }
+                    set.add('math-search-highlight');
+                }
                 continue;
             }
             if (match.svgText) {
                 // Never insert HTML <span> inside SVG <text> (causes SVG labels to disappear).
-                match.element.classList.add('svg-search-highlight');
-                markRendererOwned(match.element, 'svg-search-highlight');
-                this.ownedClassTargets.add(match.element);
+                // WR-08: Track preexisting class membership so authored SVG classes survive Find and export.
+                if (!match.element.classList.contains('svg-search-highlight')) {
+                    match.element.classList.add('svg-search-highlight');
+                    markRendererOwned(match.element, 'svg-search-highlight');
+                    let set = this.ownedClassTargets.get(match.element);
+                    if (!set) { set = new Set(); this.ownedClassTargets.set(match.element, set); }
+                    set.add('svg-search-highlight');
+                }
                 continue;
             }
             const slices = match.spans && match.spans.length > 0
@@ -1301,6 +1325,9 @@ export class SearchEngine {
 
         const preview = byTextNode.size > 0 ? shellElementById('markdown-preview') : null;
         const restoreSelection = preview ? captureRootSelectionRestore(preview) : null;
+        // WR-06: Record replacement text-node segments whenever a text node is split so fallback
+        // ranges whose start or end node was also split by another match map onto exact boundaries.
+        const replacedTextSegments = new Map<Text, Array<{ start: number; end: number; textNode: Text }>>();
         for (const [textNode, nodeSlices] of byTextNode) {
             const parent = textNode.parentNode;
             if (!parent) continue;
@@ -1308,13 +1335,16 @@ export class SearchEngine {
             nodeSlices.sort((a, b) => a.startOffset - b.startOffset);
 
             const fragment = document.createDocumentFragment();
+            const segments: Array<{ start: number; end: number; textNode: Text }> = [];
             let cursor = 0;
 
             for (const slice of nodeSlices) {
                 const start = Math.max(cursor, slice.startOffset);
                 const end = Math.max(start, slice.endOffset);
                 if (start > cursor) {
-                    fragment.appendChild(document.createTextNode(text.slice(cursor, start)));
+                    const beforeNode = document.createTextNode(text.slice(cursor, start));
+                    segments.push({ start: cursor, end: start, textNode: beforeNode });
+                    fragment.appendChild(beforeNode);
                 }
                 const span = document.createElement('span');
                 span.className = this.highlightClassName;
@@ -1323,9 +1353,13 @@ export class SearchEngine {
                 markRendererOwned(span, 'search-highlight');
                 this.ownedSpans.add(span);
                 fragment.appendChild(span);
+                const spanText = span.firstChild as Text | null;
+                if (spanText && end > start) {
+                    segments.push({ start, end, textNode: spanText });
+                }
 
                 if (slice.isPrimary) {
-                    slice.match.textNode = (span.firstChild as Text) || textNode;
+                    slice.match.textNode = spanText || textNode;
                     slice.match.element = span;
                 }
                 slice.match.elements?.push(span);
@@ -1333,33 +1367,72 @@ export class SearchEngine {
             }
 
             if (cursor < text.length) {
-                fragment.appendChild(document.createTextNode(text.slice(cursor)));
+                const tailNode = document.createTextNode(text.slice(cursor));
+                segments.push({ start: cursor, end: text.length, textNode: tailNode });
+                fragment.appendChild(tailNode);
             }
 
+            replacedTextSegments.set(textNode, segments);
             parent.replaceChild(fragment, textNode);
         }
+        const resolveBoundary = (
+            origNode: Text,
+            origOffset: number,
+            bias: 'start' | 'end'
+        ): { node: Text; offset: number } | null => {
+            if (origNode.isConnected) {
+                return { node: origNode, offset: Math.max(0, Math.min(origOffset, origNode.length)) };
+            }
+            const segs = replacedTextSegments.get(origNode);
+            if (!segs || segs.length === 0) return null;
+            if (bias === 'start') {
+                for (const seg of segs) {
+                    if (origOffset >= seg.start && origOffset < seg.end && seg.textNode.isConnected) {
+                        return { node: seg.textNode, offset: origOffset - seg.start };
+                    }
+                }
+                const last = segs[segs.length - 1];
+                if (origOffset >= last.end && last.textNode.isConnected) {
+                    return { node: last.textNode, offset: last.textNode.length };
+                }
+                return null;
+            }
+            for (const seg of segs) {
+                if (origOffset > seg.start && origOffset <= seg.end && seg.textNode.isConnected) {
+                    return { node: seg.textNode, offset: origOffset - seg.start };
+                }
+            }
+            if (origOffset === 0 && segs[0].textNode.isConnected) {
+                return { node: segs[0].textNode, offset: 0 };
+            }
+            return null;
+        };
         // Apply optional CSS Custom Highlight API range for any single match whose fragment count
-        // exceeded MAX_MATERIALIZED_HIGHLIGHTS so full visual coverage requires only 1 DOM span (W35-07).
+        // exceeded MAX_MATERIALIZED_HIGHLIGHTS so full visual coverage requires only 1 DOM span (W35-07, WR-06).
         const fallbackRanges: Range[] = [];
         for (const match of this.windowMatches) {
             const fb = match.fallbackRange;
+            match.resolvedFallbackRange = undefined;
             if (!fb) continue;
             try {
                 const range = document.createRange();
-                if (match.element.isConnected) {
+                const resolvedStart = resolveBoundary(fb.startNode, fb.startOffset, 'start');
+                if (resolvedStart) {
+                    range.setStart(resolvedStart.node, resolvedStart.offset);
+                } else if (match.element.isConnected) {
                     range.setStartBefore(match.element);
-                } else if (fb.startNode.isConnected) {
-                    range.setStart(fb.startNode, fb.startOffset);
                 } else {
                     continue;
                 }
-                if (fb.endNode.isConnected) {
-                    range.setEnd(fb.endNode, fb.endOffset);
+                const resolvedEnd = resolveBoundary(fb.endNode, fb.endOffset, 'end');
+                if (resolvedEnd) {
+                    range.setEnd(resolvedEnd.node, resolvedEnd.offset);
                 } else if (match.element.isConnected) {
                     range.setEndAfter(match.element);
                 } else {
                     continue;
                 }
+                match.resolvedFallbackRange = range;
                 fallbackRanges.push(range);
             } catch { /* ignore invalid range endpoints */ }
         }
@@ -1390,10 +1463,19 @@ export class SearchEngine {
         if (index < 0 || index >= this.totalMatches) return;
 
         for (const el of this.activeTargets) {
-            el.classList.remove(this.activeHighlightClassName);
-            unmarkRendererOwned(el, 'search-active');
+            if (isRendererOwned(el, 'search-active')) {
+                el.classList.remove(this.activeHighlightClassName);
+                unmarkRendererOwned(el, 'search-active');
+            }
         }
         this.activeTargets = [];
+        if (this.ownedActiveRangeHighlightActive) {
+            this.ownedActiveRangeHighlightActive = false;
+            try {
+                const cssHighlights = (globalThis as unknown as { CSS?: { highlights?: Map<string, unknown> } }).CSS?.highlights;
+                cssHighlights?.delete('flux-search-range-active');
+            } catch { /* ignore */ }
+        }
 
         const direct = this.windowMatches[index - this.materializedStart];
         const match = direct && direct.index === index
@@ -1405,9 +1487,24 @@ export class SearchEngine {
             this.revealIfCollapsed(targets[0]);
         }
         for (const target of targets) {
-            target.classList.add(this.activeHighlightClassName);
-            markRendererOwned(target, 'search-active');
-            this.activeTargets.push(target);
+            // WR-08: Only mark `search-active` as renderer-owned when Find itself added the class.
+            if (!target.classList.contains(this.activeHighlightClassName)) {
+                target.classList.add(this.activeHighlightClassName);
+                markRendererOwned(target, 'search-active');
+                this.activeTargets.push(target);
+            }
+        }
+        if (match.resolvedFallbackRange) {
+            try {
+                const globalAny = globalThis as unknown as {
+                    CSS?: { highlights?: Map<string, unknown> };
+                    Highlight?: new (...ranges: Range[]) => unknown;
+                };
+                if (globalAny.CSS?.highlights && typeof globalAny.Highlight === 'function') {
+                    globalAny.CSS.highlights.set('flux-search-range-active', new globalAny.Highlight(match.resolvedFallbackRange));
+                    this.ownedActiveRangeHighlightActive = true;
+                }
+            } catch { /* ignore */ }
         }
 
         if (shouldScroll) {

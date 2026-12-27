@@ -4,7 +4,7 @@ import { blockPlainText, directTableRows, preOriginalSnapshot, soleCodeChild } f
 import { originalMathSource } from './math-source-store';
 import { originalDiagramSource } from './diagram-source-store';
 import { relativeImageSource } from './image-source';
-import { isRendererOwned } from './renderer-owned';
+import { isRendererOwned, ownedGitHubAlertType } from './renderer-owned';
 
 export type CopyFormat = 'plain' | 'markdown';
 export type DefaultCopyFormat = 'rich-text' | 'markdown' | 'plain-text';
@@ -708,6 +708,34 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             const block = document.createElement('div'); block.textContent = raw; block.dataset.selectionSource = raw;
             block.setAttribute('data-source-line', node.getAttribute('data-source-line')!);
             block.setAttribute('data-source-line-end', node.getAttribute('data-source-line-end')!);
+            return block;
+        }
+        // WR-03: When raw source restoration is bypassed (e.g. reference links or hidden content)
+        // on a wholly selected renderer-generated GitHub alert, reconstruct `> [!TYPE]` with
+        // resolved body Markdown, omitting the generated title and quoting every body line.
+        const alertType = (!source && format === 'markdown') ? ownedGitHubAlertType(node) : undefined;
+        if (alertType && wholly(node) && Array.from(node.querySelectorAll('pre')).every(pre => whollyPre(pre))) {
+            if (isVisibilityHidden(node)) return null;
+            const bodyContainer = document.createElement('div');
+            for (const child of Array.from(node.childNodes)) {
+                if (child instanceof Element && isRendererOwned(child, 'alert-title')) continue;
+                const selected = clone(child, true);
+                if (selected) bodyContainer.append(selected);
+            }
+            const bodyMd = converter.turndown(bodyContainer).trimEnd();
+            const quotedLines = bodyMd
+                ? bodyMd.split('\n').map(line => (line.length > 0 ? `> ${line}` : '>'))
+                : [];
+            const alertMd = [`> [!${alertType}]`, ...quotedLines].join('\n');
+            const block = document.createElement('div');
+            block.textContent = alertMd;
+            block.dataset.selectionSource = alertMd;
+            const startAttr = node.getAttribute('data-source-line');
+            const endAttr = node.getAttribute('data-source-line-end');
+            if (startAttr !== null && endAttr !== null) {
+                block.setAttribute('data-source-line', startAttr);
+                block.setAttribute('data-source-line-end', endAttr);
+            }
             return block;
         }
         // A whole rendered diagram copies as its fenced source in Markdown and as a preformatted

@@ -674,6 +674,7 @@
 "Retry Recovery" = "重试恢复";
 "Some remote images could not be loaded for export. Check the image URLs or network connection, then edit the document or try exporting again." = "导出时部分远程图片无法加载。请检查图片链接或网络连接，编辑文档后重试导出。";
 "Some embedded images in the document could not be decoded for export. Edit the document to fix or replace them, then try exporting again." = "文档中部分内嵌图片无法解码以供导出。请编辑文档修复或替换这些图片后重试导出。";
+"Some images could not be loaded for export. Review the image sources in the document, then try exporting again." = "导出时部分图片无法加载。请检查文档中的图片来源后重试导出。";
 "Some local images could not be loaded for export. Check that the referenced files exist and edit the paths if needed, then try exporting again." = "导出时部分本地图片无法加载。请确认引用的文件存在并在需要时修改路径后重试导出。";
 "Switch Saved Draft" = "切换已保存草稿";
 "Resolve Drafts…" = "处理草稿冲突…";

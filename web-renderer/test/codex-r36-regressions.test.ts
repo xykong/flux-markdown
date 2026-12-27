@@ -347,20 +347,22 @@ describe('Round 36 Web Renderer regressions (WR-01..WR-18)', () => {
 
     test('WR-15: hidden descendants inside a heading are excluded from Contents links, titles, and reading breadcrumb without altering anchor ID', async () => {
         await window.renderMarkdown(
-            '# Visible <span hidden>HIDDEN</span> <span style="display:none">NONE</span> text\n\n## Second\n\n## Third\n',
+            '# First Heading\n\n## Visible <span hidden>HIDDEN</span> <span style="display:none">NONE</span> text\n\n## Third\n',
             { context: 'app', documentGeneration: 'gen-wr15' }
         );
         const preview = document.getElementById('markdown-preview')!;
-        const h1 = preview.querySelector('h1')!;
-        expect(h1.id).toBeTruthy();
+        const h2 = preview.querySelector('h2')!;
+        expect(h2.id).toBeTruthy();
 
-        const firstTocLink = document.querySelector<HTMLAnchorElement>('.toc-link')!;
-        expect(firstTocLink.textContent).toBe('Visible text');
-        expect(firstTocLink.title).toBe('Visible text');
-        expect(firstTocLink.getAttribute('href')).toBe(`#${h1.id}`);
+        const tocLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>('.toc-link'));
+        expect(tocLinks.length).toBeGreaterThanOrEqual(2);
+        const secondTocLink = tocLinks[1];
+        expect(secondTocLink.textContent).toBe('Visible text');
+        expect(secondTocLink.title).toBe('Visible text');
+        expect(secondTocLink.getAttribute('href')).toBe(`#${h2.id}`);
 
-        // Trigger reading status update for the heading
-        document.dispatchEvent(new CustomEvent('flux-active-heading', { detail: h1.id }));
+        // Dispatch the real reading-heading event for the second heading (WR-05).
+        document.dispatchEvent(new CustomEvent('reading-heading', { detail: h2.id }));
         const readingCurrent = document.querySelector<HTMLElement>('.reading-current')!;
         expect(readingCurrent).not.toBeNull();
         expect(readingCurrent.textContent).toBe('Visible text');
@@ -375,15 +377,28 @@ describe('Round 36 Web Renderer regressions (WR-01..WR-18)', () => {
         const preview = document.getElementById('markdown-preview')!;
         const allIds = Array.from(preview.querySelectorAll('[id]')).map(el => el.id);
         expect(new Set(allIds).size).toBe(allIds.length);
-        expect(preview.querySelector('#g6TFdZA4L')?.textContent).toBe('Anchor');
-        // Every `<use href="#...">` resolves to a valid `<path>` inside its own SVG
+        const anchors = preview.querySelectorAll('#g6TFdZA4L');
+        expect(anchors.length).toBe(1);
+        expect(anchors[0].tagName).toBe('DIV');
+        expect(anchors[0].textContent).toBe('Anchor');
+        // Every SVG keeps BOTH `<use href="#...">` references, resolving in order to two distinct local `<path>` glyphs (WR-10).
         const svgs = Array.from(preview.querySelectorAll<SVGSVGElement>('.typst-native svg'));
         expect(svgs.length).toBe(2);
         for (const svg of svgs) {
-            for (const useEl of Array.from(svg.querySelectorAll('use'))) {
+            const uses = Array.from(svg.querySelectorAll('use'));
+            expect(uses.length).toBe(2);
+            const resolvedPaths = uses.map(useEl => {
                 const ref = (useEl.getAttribute('href') || '').slice(1);
-                expect(svg.querySelector(`[id="${ref}"]`)).not.toBeNull();
-            }
+                expect(ref).not.toBe('g6TFdZA4L');
+                const target = svg.querySelector<SVGPathElement>(`path[id="${ref}"]`);
+                expect(target).not.toBeNull();
+                return target!;
+            });
+            expect(resolvedPaths[0]).not.toBe(resolvedPaths[1]);
+            expect(resolvedPaths.map(p => p.getAttribute('d'))).toEqual([
+                'M0 0h10v10z',
+                'M0 0h5v5z',
+            ]);
         }
     });
 

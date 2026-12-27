@@ -1,13 +1,13 @@
 import { diagramForHost } from './diagram-zoom-controls';
 import { markRendererOwned } from './renderer-owned';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
-import { captureReadingState, restoreReadingState, saveReadingState, type ReadingState } from './reading-state';
-import { clearPendingDiagramZoom } from './reading-zoom';
+import { captureReadingState, getReadingNavigationRevision, restoreReadingState, saveReadingState, type ReadingRestoreOutcome, type ReadingState } from './reading-state';
+import { clearPendingDiagramZoom, getCurrentReadingZoom } from './reading-zoom';
 import { isPlainTab } from './keyboard-shortcuts';
 import { isRendererOwned } from './renderer-owned';
 let closeCurrent: ((restoreState?: boolean) => void) | undefined;
 let suspendCurrentForPrint: (() => (() => void) | undefined) | undefined;
-let activeFocusEntry: { host: HTMLElement; placeholder: Comment; savedState: ReadingState } | undefined;
+let activeFocusEntry: { host: HTMLElement; placeholder: Comment; savedState: ReadingState; openedNavRev: number } | undefined;
 let focusRevision = 0;
 const FOCUS_DIALOG_SELECTOR = 'body > section#diagram-focus[role="dialog"]';
 
@@ -60,6 +60,25 @@ export function focusedDiagramHostForRoot(root: HTMLElement): HTMLElement | null
     if (!host.isConnected || !placeholder.isConnected || !root.contains(placeholder)) return null;
     return host;
 }
+/**
+ * Reconciles an open Diagram Focus session's return state with the final reading restoration
+ * completed for that same surface so closing Focus normally never reverts restored/initial zoom
+ * or overwrites the saved reading state (WR-02). Preserves any subsequent deliberate navigation
+ * and keeps diagram-only zoom independent.
+ */
+export function reconcileDiagramFocusReturnState(root: HTMLElement, outcome: ReadingRestoreOutcome): void {
+    if (!activeFocusEntry) return;
+    if (focusedDiagramHostForRoot(root) === null) return;
+    const navigatedSinceOpen = getReadingNavigationRevision() !== activeFocusEntry.openedNavRev;
+    if (outcome.restoredPosition && !navigatedSinceOpen) {
+        activeFocusEntry.savedState = captureReadingState();
+    } else if (outcome.appliedZoom) {
+        activeFocusEntry.savedState = {
+            ...activeFocusEntry.savedState,
+            zoom: getCurrentReadingZoom(),
+        };
+    }
+}
 export function closeDiagramFocus(options?: { restoreState?: boolean }): boolean {
     if (!closeCurrent) return false;
     closeCurrent(options?.restoreState !== false);
@@ -81,10 +100,11 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     ++focusRevision;
     saveReadingState();
     const state=captureReadingState(), factor=entry.controls.factor;
+    const openedNavRev = getReadingNavigationRevision();
     const previousFocus=document.activeElement as HTMLElement | null;
     const initialMovable = movableDiagramContainer(host);
     const placeholder=document.createComment('diagram-focus');initialMovable.before(placeholder);
-    activeFocusEntry = { host, placeholder, savedState: state };
+    activeFocusEntry = { host, placeholder, savedState: state, openedNavRev };
     const dialog=document.createElement('section');dialog.id='diagram-focus';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');
     const s=workflowLabels();dialog.setAttribute('aria-label',s.focus);
     const toolbar=document.createElement('div');toolbar.className='focus-toolbar';
@@ -223,6 +243,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         };
     };
     closeCurrent=(shouldRestoreState = true)=>{
+        const returnState = activeFocusEntry?.savedState ?? state;
         closeCurrent=undefined;suspendCurrentForPrint=undefined;activeFocusEntry=undefined;printSuspended=false;
         ++focusRevision;document.removeEventListener('keydown',key,true);
         clearPendingDiagramZoom();
@@ -240,7 +261,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         entry.controls.setFactor(factor);dialog.remove();document.body.style.overflow=overflow;
         hidden.forEach(({el,value})=>{if(value===null)el.removeAttribute('aria-hidden');else el.setAttribute('aria-hidden',value);});
         if (shouldRestoreState) {
-            restoreReadingState(state);
+            restoreReadingState(returnState);
             if(previousFocus?.isConnected)previousFocus.focus({preventScroll:true});
             else host.querySelector<HTMLElement>('[data-diagram-action="focus"]')?.focus({preventScroll:true});
         }

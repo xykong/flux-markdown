@@ -669,6 +669,7 @@
 "Retry Recovery" = "إعادة محاولة الاسترداد";
 "Some remote images could not be loaded for export. Check the image URLs or network connection, then edit the document or try exporting again." = "تعذّر تحميل بعض الصور البعيدة للتصدير. تحقّق من روابط الصور أو اتصال الشبكة ثم عدّل المستند أو أعد محاولة التصدير.";
 "Some embedded images in the document could not be decoded for export. Edit the document to fix or replace them, then try exporting again." = "تعذّر فك ترميز بعض الصور المضمّنة في المستند للتصدير. عدّل المستند لإصلاحها أو استبدالها ثم أعد محاولة التصدير.";
+"Some images could not be loaded for export. Review the image sources in the document, then try exporting again." = "تعذّر تحميل بعض الصور للتصدير. راجع مصادر الصور في المستند ثم أعد محاولة التصدير.";
 "Some local images could not be loaded for export. Check that the referenced files exist and edit the paths if needed, then try exporting again." = "تعذّر تحميل بعض الصور المحلية للتصدير. تأكد من وجود الملفات المشار إليها وعدّل المسارات عند الحاجة ثم أعد محاولة التصدير.";
 "Switch Saved Draft" = "التبديل إلى المسودة المحفوظة";
 "Resolve Drafts…" = "حل تعارض المسودات…";

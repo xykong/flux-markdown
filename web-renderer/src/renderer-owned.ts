@@ -55,6 +55,16 @@ export function unmarkRendererOwned(element: Element, category: OwnedNodeCategor
     registries[category].delete(element);
 }
 
+const ownedGitHubAlertTypes = new WeakMap<Element, string>();
+
+export function markOwnedGitHubAlert(element: Element, alertType: string): void {
+    ownedGitHubAlertTypes.set(element, alertType);
+}
+
+export function ownedGitHubAlertType(element: Element): string | undefined {
+    return ownedGitHubAlertTypes.get(element);
+}
+
 export function isRendererOwned(element: Element, category: OwnedNodeCategory): boolean {
     return registries[category].has(element);
 }

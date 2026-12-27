@@ -145,11 +145,16 @@ export async function prepareExport(wait: () => Promise<void>): Promise<ExportPr
     }
 }
 
-function classifyImageElement(el: Element): { category?: 'local' | 'remote' | 'embedded'; canChooseImageFolder: boolean } {
+function classifyImageElement(el: Element): { category?: ImageBlockerCategory; canChooseImageFolder: boolean } {
     const canChoose = el.getAttribute('data-choose-image-folder') === 'true';
     const provenance = el.getAttribute('data-image-provenance');
     if (provenance === 'local' || provenance === 'remote' || provenance === 'embedded') {
         return { category: provenance, canChooseImageFolder: canChoose && provenance === 'local' };
+    }
+    // WR-04: Preserve ambiguous/unknown responsive image provenance as `mixed` with folder
+    // selection disabled instead of falling back to an unused `src` or dropping details entirely.
+    if (provenance === 'unknown') {
+        return { category: 'mixed', canChooseImageFolder: false };
     }
     const rawHref = el.tagName.toLowerCase() === 'img'
         ? ((el as HTMLImageElement).currentSrc || el.getAttribute('src') || el.getAttribute('data-original-image-source') || '').trim()
@@ -165,6 +170,15 @@ function classifyImageElement(el: Element): { category?: 'local' | 'remote' | 'e
     }
     if (rawHref) {
         return { category: 'local', canChooseImageFolder: canChoose };
+    }
+    if (
+        el.tagName.toLowerCase() === 'img'
+        && (
+            !!el.getAttribute('srcset')?.trim()
+            || !!el.closest('picture')?.querySelector(':scope > source[srcset]')
+        )
+    ) {
+        return { category: 'mixed', canChooseImageFolder: false };
     }
     return { category: undefined, canChooseImageFolder: false };
 }
@@ -182,7 +196,7 @@ function buildImageExportError(
         }
     }
     if (failingElement) failed.add(failingElement);
-    const categories = new Set<'local' | 'remote' | 'embedded'>();
+    const categories = new Set<ImageBlockerCategory>();
     let canChooseImageFolder = false;
     for (const el of failed) {
         const cls = classifyImageElement(el);
@@ -190,10 +204,10 @@ function buildImageExportError(
         if (cls.canChooseImageFolder) canChooseImageFolder = true;
     }
     let imageCategory: ImageBlockerCategory | undefined;
-    if (categories.size === 1) {
-        imageCategory = Array.from(categories)[0];
-    } else if (categories.size > 1) {
+    if (categories.has('mixed') || categories.size > 1) {
         imageCategory = 'mixed';
+    } else if (categories.size === 1) {
+        imageCategory = Array.from(categories)[0];
     }
     return new ImageExportError(message, imageCategory, imageCategory !== undefined ? canChooseImageFolder : undefined);
 }

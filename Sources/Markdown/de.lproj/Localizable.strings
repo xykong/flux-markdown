@@ -674,6 +674,7 @@
 "Retry Recovery" = "Wiederherstellung wiederholen";
 "Some remote images could not be loaded for export. Check the image URLs or network connection, then edit the document or try exporting again." = "Einige entfernte Bilder konnten für den Export nicht geladen werden. Prüfen Sie die Bild-URLs oder die Netzwerkverbindung, bearbeiten Sie das Dokument oder exportieren Sie erneut.";
 "Some embedded images in the document could not be decoded for export. Edit the document to fix or replace them, then try exporting again." = "Einige eingebettete Bilder im Dokument konnten für den Export nicht dekodiert werden. Bearbeiten Sie das Dokument, um sie zu korrigieren oder zu ersetzen, und exportieren Sie erneut.";
+"Some images could not be loaded for export. Review the image sources in the document, then try exporting again." = "Einige Bilder konnten für den Export nicht geladen werden. Überprüfen Sie die Bildquellen im Dokument und exportieren Sie erneut.";
 "Some local images could not be loaded for export. Check that the referenced files exist and edit the paths if needed, then try exporting again." = "Einige lokale Bilder konnten für den Export nicht geladen werden. Prüfen Sie, ob die verknüpften Dateien vorhanden sind, passen Sie bei Bedarf die Pfade an und exportieren Sie erneut.";
 "Switch Saved Draft" = "Gespeicherten Entwurf wechseln";
 "Resolve Drafts…" = "Entwürfe auflösen…";

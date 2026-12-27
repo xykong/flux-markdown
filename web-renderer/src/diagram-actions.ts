@@ -413,18 +413,15 @@ export function canExportDiagramHost(host: Element): boolean {
     return diagramExportUnavailableReason(host) === null;
 }
 
-const SEARCH_HIGHLIGHT_CLASSES = ['svg-search-highlight', 'search-highlight', 'search-highlight-active'];
-
 export function diagramSVG(host: Element): string {
     const entry = diagramForHost(host);
     if (!entry) throw new Error('diagram unavailable');
     if (hostHasOwnedFormulaFailure(host)) throw new Error('diagram contains formula error');
     let svg: SVGSVGElement;
     if (entry.drawing instanceof SVGSVGElement) {
-        // Temporarily remove renderer-owned search highlight classes from the live SVG while
-        // sampling computed styles so search highlights never leak into exported PNG/SVG (W5-06),
-        // and record owned search-highlight wrapper indices (e.g. `<span data-match-index>` inside
-        // Mermaid `<foreignObject>` XHTML labels) BEFORE stripping classes so clones unwrap cleanly (W30-15).
+        // Temporarily remove ONLY renderer-owned search highlight classes from the live SVG while
+        // sampling computed styles so Find highlights never leak into exported PNG/SVG while authored
+        // Mermaid classes (e.g. `classDef search-highlight`) stay intact (W5-06, W30-15, WR-08).
         const temporarilyCleared: Array<{ el: Element; removed: string[] }> = [];
         const ownedHighlightWrapperIndices: number[] = [];
         const ownedFeedbackControlIndices: number[] = [];
@@ -433,10 +430,7 @@ export function diagramSVG(host: Element): string {
         for (let idx = 0; idx < allOriginals.length; idx++) {
             const node = allOriginals[idx];
             if (node !== entry.drawing) {
-                if (
-                    isRendererOwned(node, 'search-highlight')
-                    || node.matches('mark.search-highlight, mark.search-highlight-active')
-                ) {
+                if (isRendererOwned(node, 'search-highlight')) {
                     ownedHighlightWrapperIndices.push(idx);
                 }
                 if (isRendererOwned(node, 'ui-control') && node.classList.contains('error-feedback-controls')) {
@@ -446,7 +440,19 @@ export function diagramSVG(host: Element): string {
                     ownedFeedbackRegionIndices.push(idx);
                 }
             }
-            const removed = SEARCH_HIGHLIGHT_CLASSES.filter(cls => node.classList.contains(cls));
+            const removed: string[] = [];
+            if (isRendererOwned(node, 'svg-search-highlight') && node.classList.contains('svg-search-highlight')) {
+                removed.push('svg-search-highlight');
+            }
+            if (isRendererOwned(node, 'math-search-highlight') && node.classList.contains('math-search-highlight')) {
+                removed.push('math-search-highlight');
+            }
+            if (isRendererOwned(node, 'search-highlight') && node.classList.contains('search-highlight')) {
+                removed.push('search-highlight');
+            }
+            if (isRendererOwned(node, 'search-active') && node.classList.contains('search-highlight-active')) {
+                removed.push('search-highlight-active');
+            }
             if (removed.length > 0) {
                 node.classList.remove(...removed);
                 temporarilyCleared.push({ el: node, removed });

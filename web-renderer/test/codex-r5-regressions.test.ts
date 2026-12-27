@@ -135,6 +135,8 @@ describe('Round 5 Codex Web Renderer Regressions (W5-01..W5-24, S5-12)', () => {
         const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
         label.textContent = 'One';
         label.classList.add('svg-search-highlight', 'search-highlight-active');
+        markRendererOwned(label, 'svg-search-highlight');
+        markRendererOwned(label, 'search-active');
         vsvg.appendChild(label);
         viewport.appendChild(vsvg);
         host.appendChild(viewport);

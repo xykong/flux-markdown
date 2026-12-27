@@ -406,9 +406,9 @@ export function extractVisibleProseFromElement(root: Element): string {
     const parts: string[] = [];
     // Exclude generated diagram/Typst hosts, generated math containers, generated front-matter
     // cards, generated GitHub alert titles, and renderer chrome ONLY via WeakMap/WeakSet ownership
-    // (never unowned class names like `.flux-math` or `.front-matter-card`) so authored prose
-    // matches `extractVisibleProseFromTokens` across Follow appends (W25-15..W34-08, W35-15).
-    const skipSelector = 'pre, code, script, style, noscript, template, svg, math, [data-flux-owned]';
+    // (never unowned class names or document-controllable attributes like `[data-flux-owned]`) so
+    // authored prose matches `extractVisibleProseFromTokens` across Follow appends (W25-15..W35-15, WR-07).
+    const skipSelector = 'pre, code, script, style, noscript, template, svg, math';
     const isExcludedAncestor = (el: Element | null): boolean => {
         let cur: Element | null = el;
         while (cur && cur !== root) {
