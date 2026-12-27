@@ -651,37 +651,38 @@ describe('Round 25 Codex audit regressions (W25-01..W25-19)', () => {
         process.on('unhandledRejection', onUnhandled);
 
         let instanceCount = 0;
-        jest.resetModules();
-        jest.doMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({
-            TypstSnippet: class {
-                private readonly id: number;
-                constructor() { this.id = ++instanceCount; }
-                static disableDefaultFontAssets() { return {}; }
-                static preloadFonts() { return {}; }
-                use() {}
-                setCompilerInitOptions() {}
-                setRendererInitOptions() {}
-                svg({ mainContent }: { mainContent: string }) {
-                    if (this.id === 1) {
-                        // Consume entire deadline synchronously BEFORE returning a rejected promise!
-                        now += 100;
-                        return Promise.reject(new Error('late probe/compile failure'));
-                    }
-                    return Promise.resolve('<svg width="20"><path/></svg>');
-                }
-            },
-        }));
-
         try {
-            const typstNative = await import('../src/typst-native');
-            typstNative.setTypstNativeTimeoutForTesting(50);
-            await expect(typstNative.renderTypstViaNative('x + 1', () => true)).rejects.toThrow(/timed out/i);
-            await flushTimersAndMicrotasks(20);
-            expect(unhandled).toEqual([]);
-            const ok = await typstNative.renderTypstViaNative('y + 2', () => true);
-            expect(ok).toContain('typst-native');
-            expect(instanceCount).toBe(2);
-            typstNative.setTypstNativeTimeoutForTesting(15_000);
+            await jest.isolateModulesAsync(async () => {
+                jest.doMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({
+                    TypstSnippet: class {
+                        private readonly id: number;
+                        constructor() { this.id = ++instanceCount; }
+                        static disableDefaultFontAssets() { return {}; }
+                        static preloadFonts() { return {}; }
+                        use() {}
+                        setCompilerInitOptions() {}
+                        setRendererInitOptions() {}
+                        svg({ mainContent }: { mainContent: string }) {
+                            if (this.id === 1) {
+                                // Consume entire deadline synchronously BEFORE returning a rejected promise!
+                                now += 100;
+                                return Promise.reject(new Error('late probe/compile failure'));
+                            }
+                            return Promise.resolve('<svg width="20"><path/></svg>');
+                        }
+                    },
+                }));
+
+                const typstNative = await import('../src/typst-native');
+                typstNative.setTypstNativeTimeoutForTesting(50);
+                await expect(typstNative.renderTypstViaNative('x + 1', () => true)).rejects.toThrow(/timed out/i);
+                await flushTimersAndMicrotasks(20);
+                expect(unhandled).toEqual([]);
+                const ok = await typstNative.renderTypstViaNative('y + 2', () => true);
+                expect(ok).toContain('typst-native');
+                expect(instanceCount).toBe(2);
+                typstNative.setTypstNativeTimeoutForTesting(15_000);
+            });
         } finally {
             process.off('unhandledRejection', onUnhandled);
             jest.dontMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs');

@@ -178,101 +178,103 @@ describe('Codex Round 12 Web Renderer Regressions (W12-01..W12-16)', () => {
         let aStarted!: () => void;
         const aStartedPromise = new Promise<void>(r => { aStarted = r; });
 
-        jest.resetModules();
-        jest.doMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({
-            TypstSnippet: class {
-                private readonly id: number;
-                constructor() { this.id = ++instanceCount; }
-                static disableDefaultFontAssets() { return {}; }
-                static preloadFonts() { return {}; }
-                use() {}
-                setCompilerInitOptions() {}
-                setRendererInitOptions() {}
-                svg({ mainContent }: { mainContent: string }) {
-                    calls.push({ instance: this.id, content: mainContent });
-                    if (mainContent.includes('STALLED_A')) {
-                        aStarted();
-                        return new Promise<string>(r => { releaseA = r; });
+        await jest.isolateModulesAsync(async () => {
+            jest.doMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({
+                TypstSnippet: class {
+                    private readonly id: number;
+                    constructor() { this.id = ++instanceCount; }
+                    static disableDefaultFontAssets() { return {}; }
+                    static preloadFonts() { return {}; }
+                    use() {}
+                    setCompilerInitOptions() {}
+                    setRendererInitOptions() {}
+                    svg({ mainContent }: { mainContent: string }) {
+                        calls.push({ instance: this.id, content: mainContent });
+                        if (mainContent.includes('STALLED_A')) {
+                            aStarted();
+                            return new Promise<string>(r => { releaseA = r; });
+                        }
+                        return Promise.resolve('<svg width="22"><path/></svg>');
                     }
-                    return Promise.resolve('<svg width="22"><path/></svg>');
-                }
-            },
-        }));
+                },
+            }));
 
-        try {
-            const { renderTypstViaNative } = await import('../src/typst-renderer');
-            let current = 'A';
-            const pA = renderTypstViaNative('STALLED_A', () => current === 'A');
-            await aStartedPromise;
+            try {
+                const { renderTypstViaNative } = await import('../src/typst-renderer');
+                let current = 'A';
+                const pA = renderTypstViaNative('STALLED_A', () => current === 'A');
+                await aStartedPromise;
 
-            // Supersede A with B, then immediately supersede B with C, WITHOUT releasing A!
-            current = 'B';
-            const pB = renderTypstViaNative('SKIPPED_B', () => current === 'B');
-            current = 'C';
-            const pC = renderTypstViaNative('FRESH_C', () => current === 'C');
+                // Supersede A with B, then immediately supersede B with C, WITHOUT releasing A!
+                current = 'B';
+                const pB = renderTypstViaNative('SKIPPED_B', () => current === 'B');
+                current = 'C';
+                const pC = renderTypstViaNative('FRESH_C', () => current === 'C');
 
-            // C MUST finish while A's compiler promise is STILL unresolved!
-            const [resA, resB, resC] = await Promise.all([pA, pB, pC]);
-            expect(resA).toBe('');
-            expect(resB).toBe('');
-            expect(resC).toContain('typst-native');
-            expect(calls).toHaveLength(2);
-            expect(calls[0].content).toContain('STALLED_A');
-            expect(calls[1].content).toContain('FRESH_C');
-            // C must run on a fresh WASM instance (never concurrent on A's stalled instance).
-            expect(calls[1].instance).not.toBe(calls[0].instance);
+                // C MUST finish while A's compiler promise is STILL unresolved!
+                const [resA, resB, resC] = await Promise.all([pA, pB, pC]);
+                expect(resA).toBe('');
+                expect(resB).toBe('');
+                expect(resC).toContain('typst-native');
+                expect(calls).toHaveLength(2);
+                expect(calls[0].content).toContain('STALLED_A');
+                expect(calls[1].content).toContain('FRESH_C');
+                // C must run on a fresh WASM instance (never concurrent on A's stalled instance).
+                expect(calls[1].instance).not.toBe(calls[0].instance);
 
-            // Late settlement of A after C finished must remain isolated.
-            releaseA('<svg width="22"><path/></svg>');
-            await new Promise(r => setTimeout(r, 10));
-            const resD = await renderTypstViaNative('AFTER_D', () => true);
-            expect(resD).toContain('typst-native');
-        } finally {
-            jest.dontMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs');
-        }
+                // Late settlement of A after C finished must remain isolated.
+                releaseA('<svg width="22"><path/></svg>');
+                await new Promise(r => setTimeout(r, 10));
+                const resD = await renderTypstViaNative('AFTER_D', () => true);
+                expect(resD).toContain('typst-native');
+            } finally {
+                jest.dontMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs');
+            }
+        });
     });
 
     test('W12-03: stalled diagnostic probe hits bounded native Typst timeout and retires the stalled instance', async () => {
         let instanceCount = 0;
         let compileCount = 0;
 
-        jest.resetModules();
-        jest.doMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({
-            TypstSnippet: class {
-                private readonly id: number;
-                constructor() { this.id = ++instanceCount; }
-                static disableDefaultFontAssets() { return {}; }
-                static preloadFonts() { return {}; }
-                use() {}
-                setCompilerInitOptions() {}
-                setRendererInitOptions() {}
-                svg({ mainContent }: { mainContent: string }) {
-                    compileCount++;
-                    if (this.id === 1) {
-                        if (mainContent.includes('$ 1 $')) {
-                            // Diagnostic probe hangs forever!
-                            return new Promise<string>(() => {});
+        await jest.isolateModulesAsync(async () => {
+            jest.doMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({
+                TypstSnippet: class {
+                    private readonly id: number;
+                    constructor() { this.id = ++instanceCount; }
+                    static disableDefaultFontAssets() { return {}; }
+                    static preloadFonts() { return {}; }
+                    use() {}
+                    setCompilerInitOptions() {}
+                    setRendererInitOptions() {}
+                    svg({ mainContent }: { mainContent: string }) {
+                        compileCount++;
+                        if (this.id === 1) {
+                            if (mainContent.includes('$ 1 $')) {
+                                // Diagnostic probe hangs forever!
+                                return new Promise<string>(() => {});
+                            }
+                            return Promise.reject(new Error('unclassified initial failure'));
                         }
-                        return Promise.reject(new Error('unclassified initial failure'));
+                        return Promise.resolve('<svg width="22"><path/></svg>');
                     }
-                    return Promise.resolve('<svg width="22"><path/></svg>');
-                }
-            },
-        }));
+                },
+            }));
 
-        try {
-            const typstNative = await import('../src/typst-native');
-            typstNative.setTypstNativeTimeoutForTesting(40);
-            await expect(typstNative.renderTypstViaNative('x + 1', () => true)).rejects.toThrow(/timed out/i);
-            // Next render gets a fresh compiler instance and succeeds!
-            const nextHtml = await typstNative.renderTypstViaNative('y + 2', () => true);
-            expect(nextHtml).toContain('typst-native');
-            expect(instanceCount).toBe(2);
-            expect(compileCount).toBe(3);
-            typstNative.setTypstNativeTimeoutForTesting(15_000);
-        } finally {
-            jest.dontMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs');
-        }
+            try {
+                const typstNative = await import('../src/typst-native');
+                typstNative.setTypstNativeTimeoutForTesting(40);
+                await expect(typstNative.renderTypstViaNative('x + 1', () => true)).rejects.toThrow(/timed out/i);
+                // Next render gets a fresh compiler instance and succeeds!
+                const nextHtml = await typstNative.renderTypstViaNative('y + 2', () => true);
+                expect(nextHtml).toContain('typst-native');
+                expect(instanceCount).toBe(2);
+                expect(compileCount).toBe(3);
+                typstNative.setTypstNativeTimeoutForTesting(15_000);
+            } finally {
+                jest.dontMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs');
+            }
+        });
     });
 
     test('W12-04: dollar sign inside TeX comment does not terminate $...$ inline math early while \\% stays literal', () => {

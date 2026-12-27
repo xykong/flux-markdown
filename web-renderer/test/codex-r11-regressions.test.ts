@@ -258,48 +258,49 @@ describe('Round 11 web-renderer regressions (W11-01..W11-21)', () => {
         let aStarted!: () => void;
         const aStartedPromise = new Promise<void>(r => { aStarted = r; });
 
-        jest.resetModules();
-        jest.doMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({
-            TypstSnippet: class {
-                static disableDefaultFontAssets() { return {}; }
-                static preloadFonts() { return {}; }
-                use() {}
-                setCompilerInitOptions() {}
-                setRendererInitOptions() {}
-                svg({ mainContent }: { mainContent: string }) {
-                    calls.push(mainContent);
-                    if (mainContent.includes('JOB_A')) {
-                        aStarted();
-                        return new Promise<string>(r => { releaseA = r; });
+        await jest.isolateModulesAsync(async () => {
+            jest.doMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({
+                TypstSnippet: class {
+                    static disableDefaultFontAssets() { return {}; }
+                    static preloadFonts() { return {}; }
+                    use() {}
+                    setCompilerInitOptions() {}
+                    setRendererInitOptions() {}
+                    svg({ mainContent }: { mainContent: string }) {
+                        calls.push(mainContent);
+                        if (mainContent.includes('JOB_A')) {
+                            aStarted();
+                            return new Promise<string>(r => { releaseA = r; });
+                        }
+                        return Promise.resolve('<svg width="22"><path/></svg>');
                     }
-                    return Promise.resolve('<svg width="22"><path/></svg>');
-                }
-            },
-        }));
+                },
+            }));
 
-        try {
-            const { renderTypstViaNative } = await import('../src/typst-renderer');
-            let currentJob = 'A';
-            const pA = renderTypstViaNative('JOB_A', () => currentJob === 'A');
-            await aStartedPromise;
-            // Enqueue B, then supersede B with C before A resolves.
-            currentJob = 'B';
-            const pB = renderTypstViaNative('JOB_B', () => currentJob === 'B');
-            currentJob = 'C';
-            const pC = renderTypstViaNative('JOB_C', () => currentJob === 'C');
+            try {
+                const { renderTypstViaNative } = await import('../src/typst-renderer');
+                let currentJob = 'A';
+                const pA = renderTypstViaNative('JOB_A', () => currentJob === 'A');
+                await aStartedPromise;
+                // Enqueue B, then supersede B with C before A resolves.
+                currentJob = 'B';
+                const pB = renderTypstViaNative('JOB_B', () => currentJob === 'B');
+                currentJob = 'C';
+                const pC = renderTypstViaNative('JOB_C', () => currentJob === 'C');
 
-            releaseA('<svg width="22"><path/></svg>');
-            const [resA, resB, resC] = await Promise.all([pA, pB, pC]);
-            expect(resA).toBe('');
-            expect(resB).toBe('');
-            expect(resC).toContain('typst-native');
-            // Compiler MUST only have been invoked for A and C — NEVER B!
-            expect(calls).toHaveLength(2);
-            expect(calls[0]).toContain('JOB_A');
-            expect(calls[1]).toContain('JOB_C');
-        } finally {
-            jest.dontMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs');
-        }
+                releaseA('<svg width="22"><path/></svg>');
+                const [resA, resB, resC] = await Promise.all([pA, pB, pC]);
+                expect(resA).toBe('');
+                expect(resB).toBe('');
+                expect(resC).toContain('typst-native');
+                // Compiler MUST only have been invoked for A and C — NEVER B!
+                expect(calls).toHaveLength(2);
+                expect(calls[0]).toContain('JOB_A');
+                expect(calls[1]).toContain('JOB_C');
+            } finally {
+                jest.dontMock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs');
+            }
+        });
     });
 
     test('W11-07: stalled Vega render finalizes once immediately on supersession and late result never mutates new DOM', async () => {

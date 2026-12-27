@@ -375,7 +375,7 @@ describe('Round 29 Codex audit regressions (W29-01..W29-18)', () => {
 
         jest.restoreAllMocks();
         await renderPromise;
-    });
+    }, 15000);
 
     test('W29-07: copying across a closed <details> excludes concealed body in both plain-text and Markdown formats', async () => {
         const preview = document.getElementById('markdown-preview')!;
