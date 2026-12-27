@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -40,8 +41,13 @@ _GIT_OVERRIDE_KEYS = (
 )
 
 
+_SUITE_QL_ISO_DIR = Path(tempfile.mkdtemp(prefix="flux-r43-ql-iso-"))
+atexit.register(shutil.rmtree, _SUITE_QL_ISO_DIR, True)
+
+
 def _clean_git_env(**extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_OVERRIDE_KEYS}
+    base = {k: v for k, v in os.environ.items() if k not in _GIT_OVERRIDE_KEYS}
+    env = ql_test_isolation.apply_ql_test_isolation(base, _SUITE_QL_ISO_DIR, overrides=extra)
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
