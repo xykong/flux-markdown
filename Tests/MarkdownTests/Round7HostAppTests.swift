@@ -690,7 +690,7 @@ final class Round7HostAppTests: XCTestCase {
         XCTAssertEqual(presentedSummaries.count, 1, "Mixed provider + open failures must produce ONE aggregated summary")
         XCTAssertNil(presentedSummaries[0].url, "Aggregated batch summary must not leak a single private file URL")
         let expectedSummary = String(
-            format: NSLocalizedString("%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files.", comment: "Batch open failure summary"),
+            format: NSLocalizedString("%d files could not be opened. Check that they are readable Markdown or TSV files within the 32 MB limit, or choose other files.", comment: "Batch open failure summary"),
             2
         )
         XCTAssertEqual(presentedSummaries[0].guidance, expectedSummary)

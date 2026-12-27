@@ -437,6 +437,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 committedDOMCanonicalPath = nil
                 committedDOMGeneration = nil
                 pendingReadingJourneyNavigation = nil
+                pendingReadingJourneySave = nil
                 stagedDOMFileURLByGeneration.removeAll()
                 stagedDOMCanonicalPathByGeneration.removeAll()
                 diagramExportBridge.cancelAll()
@@ -940,9 +941,10 @@ struct MarkdownWebView: NSViewRepresentable {
         internal var committedDOMCanonicalPathForTesting: String? { committedDOMCanonicalPath }
         internal func setCurrentCanonicalPathForTesting(_ path: String?) { currentCanonicalFilePath = path }
         internal func clearCommittedCanonicalPathForTesting() { committedDOMCanonicalPath = nil }
-        /// Buffers a reading-journey `"navigate"` action received while the mounted DOM's
-        /// canonical path is still resolving asynchronously, replaying it once bound (R41 F-09).
+        /// Buffers reading-journey `"navigate"` / `"save"` actions received while the mounted DOM's
+        /// canonical path is still resolving asynchronously, replaying them once bound (R41 F-09).
         private var pendingReadingJourneyNavigation: (body: [String: Any], generation: String, url: URL)?
+        private var pendingReadingJourneySave: (body: [String: Any], generation: String, url: URL)?
         private var inFlightLateCanonicalBind: (generation: String, canonicalPath: String)?
         internal var lastLateReadingIdentityBindResultForTesting: (generation: String, bound: Bool)?
         private var committedDOMGeneration: String?
@@ -3582,6 +3584,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 committedDOMCanonicalPath = nil
                 committedDOMGeneration = nil
                 pendingReadingJourneyNavigation = nil
+                pendingReadingJourneySave = nil
                 isDOMMountedForCurrentURL = false
                 stagedDOMFileURLByGeneration.removeAll()
                 stagedDOMCanonicalPathByGeneration.removeAll()
@@ -4116,6 +4119,18 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
                 guard let self else { return }
 
+                // Resolve canonical path off-main after a custom image-analysis provider finishes
+                // so committed renders always carry a physical canonical path without blocking
+                // custom analysis entry or resolving symlinks synchronously on the main thread (H21-11, R41 F-09).
+                let finalResolvedCanonicalPath: String?
+                if let resolvedCanonicalPath {
+                    finalResolvedCanonicalPath = resolvedCanonicalPath
+                } else if customAnalysisProvider != nil && shouldScanImages, let url = fileURL {
+                    finalResolvedCanonicalPath = canonicalPathResolver(url)
+                } else {
+                    finalResolvedCanonicalPath = nil
+                }
+
                 var options: [String: Any] = ["context": "app", "isFileBacked": fileURL != nil]
                 if let url = fileURL {
                     options["filename"] = url.lastPathComponent
@@ -4169,11 +4184,11 @@ struct MarkdownWebView: NSViewRepresentable {
                         return
                     }
 
-                    if let resolvedCanonicalPath {
-                        self.currentCanonicalFilePath = resolvedCanonicalPath
+                    if let finalResolvedCanonicalPath {
+                        self.currentCanonicalFilePath = finalResolvedCanonicalPath
                     }
                     // Pick up a deferred canonical path if it already finished before options encoding (H28-06).
-                    let effectiveCanonicalPath = resolvedCanonicalPath ?? self.currentCanonicalFilePath
+                    let effectiveCanonicalPath = finalResolvedCanonicalPath ?? self.currentCanonicalFilePath
 
                     // Do not mutate the live WebView DOM if PDF printing began while image analysis was running.
                     if self.isExportingPDF {
@@ -4977,6 +4992,23 @@ struct MarkdownWebView: NSViewRepresentable {
             canonicalPath: String,
             generation: String
         ) {
+            let expectedDocID = ReadingJourneyStore.documentID(canonicalPath: canonicalPath)
+            if let pendingSave = pendingReadingJourneySave {
+                pendingReadingJourneySave = nil
+                if pendingSave.url == fileURL && pendingSave.generation == generation {
+                    var updatedSave = pendingSave.body
+                    updatedSave["documentId"] = expectedDocID
+                    ReadingJourneyBridge.handleBody(
+                        updatedSave,
+                        webView: webView,
+                        url: fileURL,
+                        canonicalPath: canonicalPath,
+                        generation: generation,
+                        allowNavigation: true,
+                        allowSynchronousPathResolution: false
+                    )
+                }
+            }
             guard let pending = pendingReadingJourneyNavigation else { return }
             guard pending.url == fileURL, pending.generation == generation else {
                 pendingReadingJourneyNavigation = nil
@@ -4984,7 +5016,7 @@ struct MarkdownWebView: NSViewRepresentable {
             }
             pendingReadingJourneyNavigation = nil
             var updatedBody = pending.body
-            updatedBody["documentId"] = ReadingJourneyStore.documentID(canonicalPath: canonicalPath)
+            updatedBody["documentId"] = expectedDocID
             ReadingJourneyBridge.handleBody(
                 updatedBody,
                 webView: webView,
@@ -5008,14 +5040,20 @@ struct MarkdownWebView: NSViewRepresentable {
             guard errorRegistry.scope.uuidString == generation else { return false }
             let resolvedCanonical = committedDOMCanonicalPath ?? currentCanonicalFilePath
             // R41 F-09: Never perform synchronous symlink resolution on the main thread in the
-            // host bridge; buffer a navigation request while canonical identity is still resolving.
+            // host bridge; buffer navigation/save requests while canonical identity is still resolving.
             if resolvedCanonical == nil,
                let url = committedDOMFileURL,
                let dict = body as? [String: Any],
                dict["generation"] as? String == generation,
-               dict["action"] as? String == "navigate" {
-                pendingReadingJourneyNavigation = (body: dict, generation: generation, url: url)
-                return true
+               let action = dict["action"] as? String {
+                if action == "navigate" {
+                    pendingReadingJourneyNavigation = (body: dict, generation: generation, url: url)
+                    return true
+                }
+                if action == "save" {
+                    pendingReadingJourneySave = (body: dict, generation: generation, url: url)
+                    return true
+                }
             }
             ReadingJourneyBridge.handleBody(
                 body,

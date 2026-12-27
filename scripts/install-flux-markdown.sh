@@ -1584,6 +1584,8 @@ cleanup_verified_vendor_stage_dir() {
             "ql-legacy-order-del.out",
             "default-md-state.out",
             "default-md-state.err",
+            "default-md-roles.out",
+            "default-md-roles.err",
             "editor-state-before.json",
             "editor-reconcile.out",
             "editor-reconcile.err",
@@ -4653,12 +4655,60 @@ JXA_RESTORE_EXCL
                 printf 'Warning: skipping Quick Look preference and election recovery due to unresolved child process ownership; preserving evidence in %s\n' "$work" >&2
             else
                 # B05 & R41 F-06: Only reconcile and retire default Markdown editors AFTER
-                # rollback re-registration has completed! If `rb_rereg_pending` is still true,
-                # retain `rb_editors_pending=true`, `rb_repair_in_prog=true`, and the helper slot.
+                # rollback re-registration has completed! If `rb_rereg_pending` is still true
+                # and the saved baseline contains any non-self handler (or cannot be verified
+                # as empty/self-only), retain `rb_editors_pending=true` and the helper slot.
                 if [ "${rb_rereg_pending:-false}" = true ]; then
-                    rb_editors_pending=true
-                    rb_repair_in_prog=true
-                    keep_work=true
+                    local rereg_ed_class="needs-restore"
+                    local rereg_ed_file=""
+                    local rereg_ed_mode=""
+                    if [ -n "$rb_ledger" ] && [ -f "$rb_ledger" ] && [ ! -L "$rb_ledger" ]; then
+                        rereg_ed_file="$rb_ledger"
+                        rereg_ed_mode="ledger"
+                    elif [ -n "$work" ] && [ -f "$work/editor-state-before.json" ] && [ ! -L "$work/editor-state-before.json" ]; then
+                        rereg_ed_file="$work/editor-state-before.json"
+                        rereg_ed_mode="flat"
+                    fi
+                    if [ -n "$rereg_ed_file" ]; then
+                        rereg_ed_class=$(/usr/bin/perl -MJSON::PP -e '
+                            use strict; use warnings;
+                            my ($path, $mode) = @ARGV;
+                            open(my $fh, "<:raw", $path) or exit 2;
+                            local $/ = undef; my $raw = <$fh>; close($fh);
+                            my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+                            exit 2 unless ref($obj) eq "HASH";
+                            my $self_id = "com.xykong.markdown";
+                            my $has = 0;
+                            if ($mode eq "ledger") {
+                                if (exists $obj->{preEditors}) {
+                                    exit 2 unless ref($obj->{preEditors}) eq "HASH";
+                                    for my $v (values %{$obj->{preEditors}}) { exit 2 unless defined($v) && !ref($v); $has = 1 if length($v) && lc($v) ne $self_id; }
+                                }
+                                if (exists $obj->{preEditorRoles}) {
+                                    exit 2 unless ref($obj->{preEditorRoles}) eq "HASH";
+                                    for my $rm (values %{$obj->{preEditorRoles}}) {
+                                        exit 2 unless ref($rm) eq "HASH";
+                                        for my $v (values %$rm) { exit 2 unless defined($v) && !ref($v); $has = 1 if length($v) && lc($v) ne $self_id; }
+                                    }
+                                }
+                            } elsif (exists($obj->{format}) && defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers") {
+                                my $roles = $obj->{roles}; exit 2 unless ref($roles) eq "HASH";
+                                for my $rm (values %$roles) {
+                                    exit 2 unless ref($rm) eq "HASH";
+                                    for my $v (values %$rm) { exit 2 unless defined($v) && !ref($v); $has = 1 if length($v) && lc($v) ne $self_id; }
+                                }
+                            } else {
+                                for my $v (values %$obj) { exit 2 unless defined($v) && !ref($v); $has = 1 if length($v) && lc($v) ne $self_id; }
+                            }
+                            print($has ? "needs-restore\n" : "no-non-self\n");
+                        ' -- "$rereg_ed_file" "$rereg_ed_mode" 2>/dev/null || echo "needs-restore")
+                    fi
+                    if [ "$rereg_ed_class" = "no-non-self" ]; then
+                        rb_editors_pending=false
+                    else
+                        rb_editors_pending=true
+                        keep_work=true
+                    fi
                 else
                     local ed_cleanup_rc=0
                     reconcile_interrupted_editor_state "$work" "$rb_ledger" "true" "${rollback_slot:-}" || ed_cleanup_rc=$?
@@ -5404,25 +5454,78 @@ reconcile_native_gui_ledger_and_capture_baseline
 staged_object_id=$(/usr/bin/stat -f '%d:%i' "$work/FluxMarkdown.app")
 # Snapshot role-aware default Markdown editor state AFTER acquiring the installer lock using
 # the private staged copy, falling back to flat `--default-md-state` only for older binaries that
-# do not implement `--default-md-roles` (B5-05, B8-11, B12-10, B05, R41 F-07).
+# do not advertise or return valid `role-handlers` JSON from `--default-md-roles` (B5-05, B8-11, B12-10, B05, R41 F-07).
 editor_state_out="$work/default-md-state.out"
 editor_state_err="$work/default-md-state.err"
 editor_roles_out="$work/default-md-roles.out"
 editor_roles_err="$work/default-md-roles.err"
-editor_roles_rc=0
-run_bounded_cmd_streams "$editor_roles_out" "$editor_roles_err" "$work/FluxMarkdown.app/Contents/MacOS/FluxMarkdown" --default-md-roles || editor_roles_rc=$?
-if [ "$editor_roles_rc" -eq 125 ]; then
-    [ -s "$editor_roles_err" ] && cat "$editor_roles_err" >&2
-    printf 'Failed to capture role-aware default Markdown editor state (rc=125).\n' >&2
-    exit 125
+editor_baseline_persisted=false
+editor_supports_roles=false
+if /usr/bin/perl -e '
+    use strict;
+    use warnings;
+    my ($path, $needle) = @ARGV;
+    open(my $fh, "<:raw", $path) or exit 1;
+    my $buf = "";
+    my $keep = length($needle) - 1;
+    while (read($fh, my $chunk, 1048576)) {
+        $buf .= $chunk;
+        if (index($buf, $needle) >= 0) { close($fh); exit 0; }
+        $buf = length($buf) > $keep ? substr($buf, -$keep) : $buf;
+    }
+    close($fh);
+    exit 1;
+' -- "$work/FluxMarkdown.app/Contents/MacOS/FluxMarkdown" "--default-md-roles" 2>/dev/null; then
+    editor_supports_roles=true
 fi
-editor_state_source=""
-editor_state_kind=""
-if [ "$editor_roles_rc" -eq 0 ] && [ -s "$editor_roles_out" ]; then
-    editor_state_source="$editor_roles_out"
-    editor_state_kind="roles"
-else
+if [ "$editor_supports_roles" = true ]; then
+    editor_roles_rc=0
+    run_bounded_cmd_streams "$editor_roles_out" "$editor_roles_err" "$work/FluxMarkdown.app/Contents/MacOS/FluxMarkdown" --default-md-roles || editor_roles_rc=$?
+    if [ "$editor_roles_rc" -eq 125 ]; then
+        [ -s "$editor_roles_err" ] && cat "$editor_roles_err" >&2
+        printf 'Failed to capture role-aware default Markdown editor state (rc=125).\n' >&2
+        exit 125
+    fi
+    if [ "$editor_roles_rc" -eq 0 ] && [ -s "$editor_roles_out" ]; then
+        if /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+            use strict;
+            use warnings;
+            my ($in_path, $out_path) = @ARGV;
+            open(my $in, "<:raw", $in_path) or exit 2;
+            local $/ = undef;
+            my $raw = <$in>;
+            close($in);
+            my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+            exit 2 unless ref($obj) eq "HASH";
+            my $sv = $obj->{schemaVersion};
+            exit 2 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
+            exit 2 unless defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers";
+            my $roles = $obj->{roles};
+            exit 2 unless ref($roles) eq "HASH";
+            for my $uti (keys %$roles) {
+                exit 2 unless defined($uti) && length($uti) > 0;
+                my $rm = $roles->{$uti};
+                exit 2 unless ref($rm) eq "HASH";
+                for my $rk (keys %$rm) {
+                    exit 2 unless defined($rk) && ($rk eq "all" || $rk eq "viewer" || $rk eq "editor");
+                    my $v = $rm->{$rk};
+                    exit 2 unless defined($v) && !ref($v);
+                }
+            }
+            my $tmp = "$out_path.tmp.$$";
+            open(my $out, ">:raw", $tmp) or die "Cannot write $tmp: $!\n";
+            print $out JSON::PP->new->utf8->canonical->encode($obj), "\n" or die "Write failed: $!\n";
+            $out->flush() and defined($out->sync()) or die "Sync failed: $!\n";
+            close($out) or die "Close failed: $!\n";
+            rename($tmp, $out_path) or do { unlink($tmp); die "Rename failed: $!\n"; };
+        ' -- "$editor_roles_out" "$work/editor-state-before.json" 2>/dev/null; then
+            editor_baseline_persisted=true
+        fi
+    fi
     rm -f "$editor_roles_out" "$editor_roles_err" || true
+fi
+
+if [ "$editor_baseline_persisted" != true ]; then
     editor_state_rc=0
     run_bounded_cmd_streams "$editor_state_out" "$editor_state_err" "$work/FluxMarkdown.app/Contents/MacOS/FluxMarkdown" --default-md-state || editor_state_rc=$?
     if [ -s "$editor_state_err" ]; then
@@ -5432,56 +5535,35 @@ else
         printf 'Failed to capture default Markdown editor state (rc=%s).\n' "$editor_state_rc" >&2
         exit "$editor_state_rc"
     fi
-    editor_state_source="$editor_state_out"
-    editor_state_kind="flat"
-fi
-# B05 & R41 F-07: Validate and durably persist the pre-registration editor baseline (role-handlers
-# preferred, or legacy flat map) into `$work/editor-state-before.json` BEFORE placing or starting
-# registration so both `--repair-quicklook --editor-state` and no-ledger rollback fallback preserve
-# distinct viewer and editor roles!
-if ! /usr/bin/perl -MJSON::PP -MIO::Handle -e '
-    use strict;
-    use warnings;
-    my ($in_path, $out_path, $kind) = @ARGV;
-    open(my $in, "<:raw", $in_path) or die "Cannot read $in_path: $!\n";
-    local $/ = undef;
-    my $raw = <$in>;
-    close($in);
-    my $obj = eval { JSON::PP->new->utf8->decode($raw) };
-    die "Invalid default-md editor JSON\n" unless ref($obj) eq "HASH";
-    if ($kind eq "roles") {
-        my $sv = $obj->{schemaVersion};
-        die "Invalid role-handlers schemaVersion\n" unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
-        die "Invalid role-handlers format\n" unless defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers";
-        my $roles = $obj->{roles};
-        die "Invalid role-handlers roles map\n" unless ref($roles) eq "HASH";
-        for my $uti (keys %$roles) {
-            die "Empty UTI in role-handlers\n" unless defined($uti) && length($uti) > 0;
-            my $rm = $roles->{$uti};
-            die "Invalid role map for $uti\n" unless ref($rm) eq "HASH";
-            for my $rk (keys %$rm) {
-                die "Invalid role key for $uti\n" unless defined($rk) && ($rk eq "all" || $rk eq "viewer" || $rk eq "editor");
-                my $v = $rm->{$rk};
-                die "Invalid role handler value for $uti/$rk\n" unless defined($v) && !ref($v);
-            }
-        }
-    } else {
+    # B05: Durably persist the validated pre-registration editor baseline into `$work/editor-state-before.json`
+    # BEFORE placing or starting registration so an interruption after `lsregister -f` can always restore
+    # hijacked default Markdown handlers even if no change ledger was written!
+    if ! /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+        use strict;
+        use warnings;
+        my ($in_path, $out_path) = @ARGV;
+        open(my $in, "<:raw", $in_path) or die "Cannot read $in_path: $!\n";
+        local $/ = undef;
+        my $raw = <$in>;
+        close($in);
+        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+        die "Invalid default-md-state JSON\n" unless ref($obj) eq "HASH";
         for my $v (values %$obj) {
             die "Invalid default-md-state value\n" unless defined($v) && !ref($v);
         }
-    }
-    my $tmp = "$out_path.tmp.$$";
-    open(my $out, ">:raw", $tmp) or die "Cannot write $tmp: $!\n";
-    print $out JSON::PP->new->utf8->canonical->encode($obj), "\n" or die "Write failed: $!\n";
-    $out->flush() and defined($out->sync()) or die "Sync failed: $!\n";
-    close($out) or die "Close failed: $!\n";
-    rename($tmp, $out_path) or do { unlink($tmp); die "Rename failed: $!\n"; };
-' -- "$editor_state_source" "$work/editor-state-before.json" "$editor_state_kind"; then
-    printf 'Failed to persist pre-registration editor baseline %s.\n' "$work/editor-state-before.json" >&2
-    exit 1
+        my $tmp = "$out_path.tmp.$$";
+        open(my $out, ">:raw", $tmp) or die "Cannot write $tmp: $!\n";
+        print $out JSON::PP->new->utf8->canonical->encode($obj), "\n" or die "Write failed: $!\n";
+        $out->flush() and defined($out->sync()) or die "Sync failed: $!\n";
+        close($out) or die "Close failed: $!\n";
+        rename($tmp, $out_path) or do { unlink($tmp); die "Rename failed: $!\n"; };
+    ' -- "$editor_state_out" "$work/editor-state-before.json"; then
+        printf 'Failed to persist pre-registration editor baseline %s.\n' "$work/editor-state-before.json" >&2
+        exit 1
+    fi
 fi
 editor_state=$(cat "$work/editor-state-before.json")
-rm -f "$editor_state_out" "$editor_state_err" "$editor_roles_out" "$editor_roles_err" || true
+rm -f "$editor_state_out" "$editor_state_err" || true
 
 # B14-10 & B17-04: Persist a common placement+registration journal BEFORE either placement method
 # (RENAME_SWAP or fallback RENAME_EXCL, and fresh installs too!) and retire it ONLY after confirmed

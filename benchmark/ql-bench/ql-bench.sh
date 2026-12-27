@@ -479,7 +479,7 @@ try:
     # file size, bounded dimensions, bounded streaming inflate (preventing zlib bombs), chunk CRCs,
     # scanline filter validation, AND full PLTE + decoded palette-index verification for color type 3!
     def validate_png_thumbnail(png_path: Path) -> tuple[bool, str]:
-        import struct, zlib
+        import os, stat, struct, zlib
         max_png_file_bytes = 16 * 1024 * 1024
         max_dim = 8192
         max_pixels = 16_777_216

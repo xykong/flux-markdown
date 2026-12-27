@@ -15,6 +15,12 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.dont_write_bytecode = True
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
+
+_SUITE_QL_ISO_DIR = create_suite_ql_isolation_dir(prefix="flux-r40-ql-iso-")
 
 
 def _load_module(name: str, path: Path):
@@ -149,8 +155,9 @@ def _role_aware_helper_script(
 
 
 def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Strip all inherited GIT_* vars and isolate config/transport for disposable fixture repos (R41 F-01)."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    """Strip all inherited GIT_* and FLUX_QL_* vars and isolate config/transport for disposable fixture repos (R41 F-01)."""
+    base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = apply_ql_test_isolation(base, _SUITE_QL_ISO_DIR, overrides=extra)
     env.update({
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",

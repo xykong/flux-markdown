@@ -7766,10 +7766,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         guard slotTracker.tryAcquire(pathKey: physicalKey) else {
             // A previous physical reload read for this path (or the bounded global pool) is still
             // blocked inside the filesystem: coalesce instead of spawning another worker (Q14-04),
-            // preserving automatic recovery retry intent across coalescing (R41 F-08).
+            // preserving automatic failure-recovery retry intent across coalescing (R41 F-08).
             let existing = coalescedReloadPendingForPath?.pathKey == physicalKey ? coalescedReloadPendingForPath : nil
             let mergedForce = force || (existing?.force == true)
-            let mergedAutoRetry = !mergedForce && (isAutomaticRecoveryRetry || (existing?.isAutomaticRecoveryRetry == true))
+            let isFailureRecoveryRetry = isAutomaticRecoveryRetry && unstableResampleAttempt == 0
+            let mergedAutoRetry = !mergedForce && (isFailureRecoveryRetry || (existing?.isAutomaticRecoveryRetry == true))
             coalescedReloadPendingForPath = (pathKey: physicalKey, force: mergedForce, isAutomaticRecoveryRetry: mergedAutoRetry)
             if force {
                 // Register a bounded, cancellable slot waiter bound to this document and Follow
@@ -7855,7 +7856,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
             return
         }
-        if isAutomaticRecoveryRetry {
+        if isAutomaticRecoveryRetry && unstableResampleAttempt == 0 {
             guard hasUnresolvedReloadContentFailure
                     && !lastReloadFailureOriginatedFromTail
                     && reloadContentRecoveryRetryRemaining > 0 else {

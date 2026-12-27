@@ -588,8 +588,11 @@ export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureNam
 
   // ── COLD runs (new page per iteration; B32-27: decouple cold sample count from warmup!) ──
   console.log(`     Cold runs (${coldWarmupRuns} browser warmup + ${coldBenchRuns} measured)...`);
-  const coldTotal = coldWarmupRuns + coldBenchRuns;
-  for (let i = 0; i < coldTotal; i++) {
+  const coldTotal = COLD_WARMUP_RUNS + COLD_BENCH_RUNS;
+  const effectiveColdTotal = (runtimeOptions?.coldWarmupRuns !== undefined || runtimeOptions?.coldBenchRuns !== undefined)
+    ? (coldWarmupRuns + coldBenchRuns)
+    : coldTotal;
+  for (let i = 0; i < effectiveColdTotal; i++) {
     const tag = i < coldWarmupRuns ? `cold-warmup-${i}` : `cold-${i - coldWarmupRuns}`;
     const page = await browser.newPage();
     let result;

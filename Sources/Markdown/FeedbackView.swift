@@ -22,6 +22,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let userDiagnosticsEditRevision: UInt64
         let explicitDiagnosticsChoice: Bool
         let userEditedDiagnostics: Bool
+        /// True ONLY when Clear Settings History invalidated untouched generated diagnostics
+        /// while this draft was archived so restoring it refreshes diagnostics cleanly (R41 F-15).
+        var needsDiagnosticsRegeneration: Bool = false
         /// Monotonic archive creation order tracked independently from restore cycling so
         /// oldest-draft eviction never selects a newer displaced draft (H18-02).
         let archivedAtOrder: UInt64
@@ -6546,6 +6549,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     userDiagnosticsEditRevision: archived.userDiagnosticsEditRevision,
                     explicitDiagnosticsChoice: archived.explicitDiagnosticsChoice,
                     userEditedDiagnostics: false,
+                    needsDiagnosticsRegeneration: true,
                     archivedAtOrder: archived.archivedAtOrder
                 )
             }
@@ -7505,7 +7509,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         isRestoringOrResetting = false
         // R41 F-15: If untouched generated diagnostics were invalidated by Clear Settings History
         // while this draft was archived, regenerate immediately before any Copy/Save/Submit action!
-        if includeDiagnostics && !userEditedDiagnostics && diagnostics.isEmpty && !isLoadingActiveRecoveredDraft {
+        if target.needsDiagnosticsRegeneration && includeDiagnostics && !userEditedDiagnostics && diagnostics.isEmpty && !isLoadingActiveRecoveredDraft {
             regenerateDiagnosticsIfNeededAfterRecovery(for: target.id)
         }
         return true
