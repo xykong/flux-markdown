@@ -301,6 +301,7 @@ enum WebRendererHost {
                           onRunnerCreatedWithCleanupCompletion: ((@escaping (@escaping () -> Void) -> Void) -> Void)? = nil,
                           onPrintCaptureCompleted: (() -> Void)? = nil,
                           onCommitSettledOffMain: ((Bool) -> Void)? = nil,
+                          onCommitResultSettledOffMain: ((PDFPublicationArbiter.TerminalResult) -> Void)? = nil,
                           onPreservedConflict: ((URL, Bool) -> Void)? = nil,
                           onCancelled: (() -> Void)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
@@ -336,6 +337,7 @@ enum WebRendererHost {
             beginCommit: beginCommit,
             onPrintCaptureCompleted: onPrintCaptureCompleted,
             onCommitSettledOffMain: onCommitSettledOffMain,
+            onCommitResultSettledOffMain: onCommitResultSettledOffMain,
             onPreservedConflict: onPreservedConflict,
             onCancelled: onCancelled,
             completion: completion
@@ -439,6 +441,18 @@ enum WebRendererHost {
 
 /// Shared terminal-state transition arbiter for atomic destination commit vs timeout/cancellation.
 final class PDFPublicationArbiter {
+    /// R43 F-01: Preserved displaced-file details recorded atomically alongside a failed commit
+    /// so external deadlines competing with main-queue delivery never lose recovery access.
+    struct PreservedConflict: Equatable, Sendable {
+        let url: URL
+        let isHidden: Bool
+    }
+
+    struct TerminalResult: Equatable, Sendable {
+        let succeeded: Bool
+        let preservedConflict: PreservedConflict?
+    }
+
     enum State: Equatable {
         case running
         case committing
@@ -449,6 +463,7 @@ final class PDFPublicationArbiter {
 
     private let lock = NSLock()
     private(set) var state: State = .running
+    private var terminalPreservedConflict: PreservedConflict?
 
     /// Attempts to claim exclusive ownership for destination commit. Returns false if already cancelled/finished.
     func tryBeginCommit() -> Bool {
@@ -459,11 +474,12 @@ final class PDFPublicationArbiter {
         return true
     }
 
-    /// Marks a claimed commit as finished with its actual outcome.
-    func finishCommit(succeeded: Bool) -> Bool {
+    /// Marks a claimed commit as finished with its actual outcome and optional preserved conflict.
+    func finishCommit(succeeded: Bool, preservedConflict: PreservedConflict? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard state == .committing else { return false }
+        terminalPreservedConflict = succeeded ? nil : preservedConflict
         state = .completed(succeeded)
         return true
     }
@@ -530,10 +546,30 @@ final class PDFPublicationArbiter {
         case alreadyCancelled
     }
 
+    /// R43 F-01: Full-result counterpart to `ExternalInterruptResolution` preserving any
+    /// displaced-file conflict metadata stored when the commit settled.
+    enum ExternalInterruptOutcome: Equatable {
+        case cancelledBeforeCommit
+        case commitInProgress
+        case alreadyCompleted(TerminalResult)
+        case alreadyCancelled
+    }
+
     /// Atomically arbitrates an external timeout/signal against the commit state machine, exposing
     /// an already-completed commit outcome even when the main thread is blocked while preserving
     /// mutual exclusion during an active `.committing` file rename (H12-06).
     func resolveExternalInterrupt() -> ExternalInterruptResolution {
+        switch resolveExternalInterruptWithResult() {
+        case .cancelledBeforeCommit: return .cancelledBeforeCommit
+        case .commitInProgress: return .commitInProgress
+        case .alreadyCompleted(let result): return .alreadyCompleted(result.succeeded)
+        case .alreadyCancelled: return .alreadyCancelled
+        }
+    }
+
+    /// Atomically arbitrates an external timeout/signal and returns the full `TerminalResult`,
+    /// including any preserved displaced-file conflict URL/visibility (R43 F-01).
+    func resolveExternalInterruptWithResult() -> ExternalInterruptOutcome {
         lock.lock()
         defer { lock.unlock() }
         switch state {
@@ -543,7 +579,7 @@ final class PDFPublicationArbiter {
         case .committing:
             return .commitInProgress
         case .completed(let succeeded):
-            return .alreadyCompleted(succeeded)
+            return .alreadyCompleted(TerminalResult(succeeded: succeeded, preservedConflict: terminalPreservedConflict))
         case .cancelled:
             return .alreadyCancelled
         }
@@ -555,6 +591,20 @@ final class PDFPublicationArbiter {
         defer { lock.unlock() }
         if case .completed(let succeeded) = state { return succeeded }
         return nil
+    }
+
+    /// Exposes the full settled commit result (including optional preserved conflict) under the arbiter lock (R43 F-01).
+    var completedResult: TerminalResult? {
+        lock.lock()
+        defer { lock.unlock() }
+        if case .completed(let succeeded) = state {
+            return TerminalResult(succeeded: succeeded, preservedConflict: terminalPreservedConflict)
+        }
+        return nil
+    }
+
+    var completedPreservedConflict: PreservedConflict? {
+        completedResult?.preservedConflict
     }
 
     var isExternallyCancelled: Bool {
@@ -583,11 +633,15 @@ final class PDFPrintOperationRunner: NSObject {
     private let beginCommit: (() -> Bool)?
     private let onPrintCaptureCompleted: (() -> Void)?
     private let onCommitSettledOffMain: ((Bool) -> Void)?
+    private let onCommitResultSettledOffMain: ((PDFPublicationArbiter.TerminalResult) -> Void)?
     private let onPreservedConflict: ((URL, Bool) -> Void)?
     private let onCancelled: (() -> Void)?
     private let completion: (Bool) -> Void
     /// Bounded wait for failed-commit staging removal before firing terminal CLI callbacks (H14-08).
     static var stagingCleanupWaitTimeoutForTesting: TimeInterval?
+    /// Test hook invoked right after `arbiter.finishCommit` and BEFORE scheduling main-queue
+    /// delivery so deadline races between arbiter completion and main delivery are deterministic (R43 F-01).
+    static var beforeMainDeliveryAfterFinishCommitHookForTesting: (() -> Void)?
 
     init(
         stagingURL: URL,
@@ -604,6 +658,7 @@ final class PDFPrintOperationRunner: NSObject {
         beginCommit: (() -> Bool)?,
         onPrintCaptureCompleted: (() -> Void)? = nil,
         onCommitSettledOffMain: ((Bool) -> Void)? = nil,
+        onCommitResultSettledOffMain: ((PDFPublicationArbiter.TerminalResult) -> Void)? = nil,
         onPreservedConflict: ((URL, Bool) -> Void)? = nil,
         onCancelled: (() -> Void)? = nil,
         completion: @escaping (Bool) -> Void
@@ -622,6 +677,7 @@ final class PDFPrintOperationRunner: NSObject {
         self.beginCommit = beginCommit
         self.onPrintCaptureCompleted = onPrintCaptureCompleted
         self.onCommitSettledOffMain = onCommitSettledOffMain
+        self.onCommitResultSettledOffMain = onCommitResultSettledOffMain
         self.onPreservedConflict = onPreservedConflict
         self.onCancelled = onCancelled
         self.completion = completion
@@ -904,10 +960,13 @@ final class PDFPrintOperationRunner: NSObject {
 
                 commitHook?()
                 // Reject tickets superseded by a newer confirmed export to the same destination (H11-03).
+                // R43 F-07: Wait boundedly for staging cleanup BEFORE releasing the destination queue
+                // (matching the pre-confirmation and post-commit checks) so app-quit flush cannot
+                // observe `drained = true` while this superseded export's hidden staging PDF remains.
                 if isSuperseded() {
                     settledOutcome = .superseded
+                    removeStagingFileBounded(wait: true)
                     if self.arbiter.tryMarkRunnerPreCommitFailure() {
-                        removeStagingFileBounded(wait: false)
                         guard !self.arbiter.isExternallyCancelled else { return }
                         DispatchQueue.main.async {
                             guard self.arbiter.tryClaimRunnerPreCommitDelivery() else { return }
@@ -925,7 +984,9 @@ final class PDFPrintOperationRunner: NSObject {
                 if isSuperseded() || (beginCommit != nil && beginCommit?() == false) {
                     settledOutcome = isSuperseded() ? .superseded : .failed
                     removeStagingFileBounded(wait: true)
-                    _ = self.arbiter.finishCommit(succeeded: false)
+                    let rejectedResult = PDFPublicationArbiter.TerminalResult(succeeded: false, preservedConflict: nil)
+                    _ = self.arbiter.finishCommit(succeeded: false, preservedConflict: nil)
+                    self.onCommitResultSettledOffMain?(rejectedResult)
                     self.onCommitSettledOffMain?(false)
                     // Always deliver a single terminal callback when commit is rejected (H11-03).
                     DispatchQueue.main.async { callback(false) }
@@ -972,8 +1033,17 @@ final class PDFPrintOperationRunner: NSObject {
                 if !committed && !preserveStagingOnError {
                     removeStagingFileBounded(wait: true)
                 }
-                _ = self.arbiter.finishCommit(succeeded: committed)
+                let conflictValue = preservedConflict.map {
+                    PDFPublicationArbiter.PreservedConflict(url: $0.url, isHidden: $0.isHidden)
+                }
+                let terminalResult = PDFPublicationArbiter.TerminalResult(
+                    succeeded: committed,
+                    preservedConflict: committed ? nil : conflictValue
+                )
+                _ = self.arbiter.finishCommit(succeeded: committed, preservedConflict: conflictValue)
+                self.onCommitResultSettledOffMain?(terminalResult)
                 self.onCommitSettledOffMain?(committed)
+                Self.beforeMainDeliveryAfterFinishCommitHookForTesting?()
                 DispatchQueue.main.async {
                     if let preservedConflict {
                         self.onPreservedConflict?(preservedConflict.url, preservedConflict.isHidden)

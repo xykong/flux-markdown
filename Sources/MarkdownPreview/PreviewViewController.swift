@@ -147,8 +147,6 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var pendingFollowReloadAfterPrepare = false
     private var pendingReloadCompletionsAfterPrepare: [(QuickLookReloadOutcome) -> Void] = []
     private var pendingHandshakeReloadCompletions: [(QuickLookReloadOutcome) -> Void] = []
-    private var pendingForcedReloadRequested = false
-    private var pendingForcedReloadCompletions: [(QuickLookReloadOutcome) -> Void] = []
     private var lastCommittedPreviewContent: String? = nil
     private var lastCommittedWindowStartByte: UInt64 = 0
     private var rendererNeedsReload = false
@@ -411,6 +409,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let cancellation = ReadCancellationToken()
         private var timeoutWorkItem: DispatchWorkItem?
         private var completion: ((QuickLookReloadOutcome) -> Void)?
+        /// R43 F-04: Bind queued forced reloads strictly to this active read owner & Follow
+        /// session so retiring a Follow tail read settles or detaches its queued reloads cleanly.
+        private var queuedForcedReloadRequested = false
+        private var queuedForcedReloadCompletions: [(QuickLookReloadOutcome) -> Void] = []
         private(set) var isSettled = false
 
         init(version: Int, physicalPathKey: String, isFollowTailRead: Bool = false, followSession: UUID? = nil, completion: ((QuickLookReloadOutcome) -> Void)?) {
@@ -419,6 +421,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.isFollowTailRead = isFollowTailRead
             self.followSession = followSession
             self.completion = completion
+        }
+
+        func queueForcedReload(completion: ((QuickLookReloadOutcome) -> Void)?) {
+            queuedForcedReloadRequested = true
+            if let completion {
+                queuedForcedReloadCompletions.append(completion)
+            }
+        }
+
+        func takeQueuedForcedReload() -> (requested: Bool, completions: [(QuickLookReloadOutcome) -> Void]) {
+            let requested = queuedForcedReloadRequested
+            let completions = queuedForcedReloadCompletions
+            queuedForcedReloadRequested = false
+            queuedForcedReloadCompletions.removeAll()
+            return (requested, completions)
         }
 
         func armTimeout(after delay: TimeInterval, onTimeout: @escaping () -> Void) {
@@ -647,6 +664,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         /// R41 F-09: Canonical path committed alongside this rendered DOM so retargeting a symlink
         /// never shifts native reading-position validation ahead of a committed replacement render.
         let canonicalPath: String?
+        /// R43 F-05: Read-bound canonical base directory matching `canonicalPath` (or captured
+        /// parent directory for a leaf symlink) so image analysis stays bound to the read directory.
+        let canonicalBaseDirectory: URL?
     }
     private var stagedCommittedSnapshot: StagedCommittedSnapshot?
     private var lastCommittedPreviewRevision: PreviewFileRevision?
@@ -1003,6 +1023,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var committedDocumentCanonicalPath: String?
     /// R41 F-09: Pending retargeted canonical path awaiting a replacement render commit.
     private var pendingRenderCanonicalPath: String?
+    /// R43 F-05: Read-bound canonical base directory accompanying `currentDocumentCanonicalPath`
+    /// so image resolution uses the exact directory bound at file-read time.
+    private var currentDocumentCanonicalBaseDirectory: URL?
+    private var committedDocumentCanonicalBaseDirectory: URL?
+    private var pendingRenderCanonicalBaseDirectory: URL?
     private var currentNoticeDocumentToken: UUID?
     private var hasCommittedUsableRenderForCurrentDocument = false
     /// Tracks whether the current document/revision still awaits its initial render submission so
@@ -1127,6 +1152,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     currentDocumentCanonicalPath = committedPath
                     if pendingRenderCanonicalPath == committedPath {
                         pendingRenderCanonicalPath = nil
+                    }
+                }
+                if let committedBase = staged.canonicalBaseDirectory {
+                    committedDocumentCanonicalBaseDirectory = committedBase
+                    currentDocumentCanonicalBaseDirectory = committedBase
+                    if pendingRenderCanonicalBaseDirectory == committedBase {
+                        pendingRenderCanonicalBaseDirectory = nil
                     }
                 }
                 // Q27-02: Clear a suppressed `selection-deferred` revision ONLY once the deferred
@@ -1298,7 +1330,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingCompletion?(.cancelled)
     }
 
-    private func cancelActiveRead() {
+    private func cancelActiveRead(queuedForcedReloadOutcome: QuickLookReloadOutcome = .cancelled) {
         cancelPendingUnstableResample()
         cancelPrepareReadTimeout()
         cancelPendingPrepareSlotWait()
@@ -1308,10 +1340,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         activeReloadReadOwner = nil
         previousReloadOwner?.cancellation.cancel()
         fileReadVersion.next()
-        pendingForcedReloadRequested = false
+        let queued = previousReloadOwner?.takeQueuedForcedReload()
         // Settle the retired reload owner once on cancellation so callers never hang waiting on a
-        // stalled background read and late completions remain no-ops (Q13-14).
+        // stalled background read and late completions remain no-ops (Q13-14, R43 F-04).
         previousReloadOwner?.settle(.cancelled)
+        if let completions = queued?.completions {
+            for cb in completions { cb(queuedForcedReloadOutcome) }
+        }
     }
 
     private func finishPendingPrepare(_ error: Error?, forVersion version: Int? = nil) {
@@ -1322,17 +1357,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pending.handler(error)
     }
 
-    private func finishPendingManualReloads(outcome: QuickLookReloadOutcome) {
+    private func finishPendingManualReloads(
+        outcome: QuickLookReloadOutcome,
+        extraCompletions: [(QuickLookReloadOutcome) -> Void] = []
+    ) {
         let afterPrepare = pendingReloadCompletionsAfterPrepare
         pendingReloadCompletionsAfterPrepare.removeAll()
         let afterHandshake = pendingHandshakeReloadCompletions
         pendingHandshakeReloadCompletions.removeAll()
-        pendingForcedReloadRequested = false
-        let coalesced = pendingForcedReloadCompletions
-        pendingForcedReloadCompletions.removeAll()
+        let coalesced = activeReloadReadOwner?.takeQueuedForcedReload().completions ?? []
         for cb in afterPrepare { cb(outcome) }
         for cb in afterHandshake { cb(outcome) }
         for cb in coalesced { cb(outcome) }
+        for cb in extraCompletions { cb(outcome) }
     }
 
     private func removeAllIncidentNotices(preserveRendererResources: Bool = false) {
@@ -2693,6 +2730,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if let committedPath = committedDocumentCanonicalPath {
             currentDocumentCanonicalPath = committedPath
         }
+        pendingRenderCanonicalBaseDirectory = nil
+        if let committedBase = committedDocumentCanonicalBaseDirectory {
+            currentDocumentCanonicalBaseDirectory = committedBase
+        }
         guard hasCommittedUsableRenderForCurrentDocument else { return }
         if let committedContent = lastCommittedPreviewContent {
             pendingMarkdown = committedContent
@@ -2727,7 +2768,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             retiringPhysicalReadPathKeys[ObjectIdentifier(activeTailRead)] = activeTailRead.physicalPathKey
             activeTailRead.cancellation.cancel()
             _ = fileReadVersion.next()
+            // R43 F-04: Detach any forced reload queued against this retired Follow tail read
+            // and settle its callbacks promptly once with `.cancelled` so Stop Follow / suspension
+            // never leaks the queued request onto the next read or leaves callers hanging.
+            let queued = activeTailRead.takeQueuedForcedReload()
             activeTailRead.settle(.cancelled)
+            for cb in queued.completions { cb(.cancelled) }
         }
         if pendingPhysicalSlotWaitIntent?.following == true {
             cancelRetiringPhysicalReadWait(outcome: .cancelled)
@@ -4085,6 +4131,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             "codeHighlightTheme": capturedPreferences.codeHighlightTheme,
         ]
         let sourceCanonicalPath = pendingRenderCanonicalPath ?? currentDocumentCanonicalPath ?? currentURL?.standardizedFileURL.path
+        let sourceCanonicalBaseDirectory = pendingRenderCanonicalBaseDirectory ?? currentDocumentCanonicalBaseDirectory
         stagedCommittedSnapshot = StagedCommittedSnapshot(
             generation: feedbackGeneration,
             renderVersion: usageRenderVersion,
@@ -4106,7 +4153,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             unreadableImageCause: nil,
             revision: previewRevision,
             tailSnapshot: lastTailSnapshot,
-            canonicalPath: sourceCanonicalPath
+            canonicalPath: sourceCanonicalPath,
+            canonicalBaseDirectory: sourceCanonicalBaseDirectory
         )
         if shouldStageFeedback {
             errorRegistry.setStagedContext(
@@ -5190,6 +5238,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         currentDocumentCanonicalPath = nil
         committedDocumentCanonicalPath = nil
         pendingRenderCanonicalPath = nil
+        currentDocumentCanonicalBaseDirectory = nil
+        committedDocumentCanonicalBaseDirectory = nil
+        pendingRenderCanonicalBaseDirectory = nil
 
         windowStartByte = 0; windowEndByte = 0; windowStartLine = 0; windowStartLineUnknown = false; windowHasIncompleteTrailingSequence = false; scrollToTopAfterRender = false
         // QS-10: Reset working truncation flag & read limit alongside displayed state so a failed
@@ -5455,9 +5506,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     // REJECTING a final unverified/unstable snapshot instead of publishing torn text (Q22-03).
                     var lastObservedUnstableSize: UInt64?
                     var resolvedCanonicalPath = meta.canonicalPath
+                    var resolvedCanonicalBaseDirectory: URL? = nil
                     let result = Result<PreviewFileReader.Snapshot, Error> {
                         for _ in 0..<3 {
                             if prepareReadCancel.isCancelled { throw CocoaError(.userCancelled) }
+                            let parentDirURL = url.deletingLastPathComponent()
+                            let preReadParentIdentity = meta.isSymlink ? BoundedFileReader.revision(at: parentDirURL)?.identity : nil
+                            let preReadParentCanonical = meta.isSymlink ? parentDirURL.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL : nil
                             let snap: PreviewFileReader.Snapshot
                             if let prepareReaderWithPolicy {
                                 snap = try prepareReaderWithPolicy(url, limit, rejectSymlink, { prepareReadCancel.isCancelled })
@@ -5467,12 +5522,26 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                 snap = try PreviewFileReader.read(url, limit: limit, rejectSymlink: rejectSymlink, shouldCancel: { prepareReadCancel.isCancelled })
                             }
                             if !snap.changedDuringRead {
-                                // R42 F-01: Bind the canonical path strictly to the opened descriptor
-                                // (`F_GETPATH`), or revalidate after open for synthetic test readers.
+                                // R42 F-01 & R43 F-05: Bind canonical path AND image base directory
+                                // strictly to the opened descriptor (`F_GETPATH`), or for a leaf
+                                // symlink verify its parent directory identity remained stable
+                                // across the read so text and images always match one directory.
                                 if let fdCanonical = snap.canonicalPath {
                                     resolvedCanonicalPath = fdCanonical
                                 } else {
                                     resolvedCanonicalPath = metadataLookup?(url).canonicalPath ?? ReadingJourneyStore.path(url)
+                                }
+                                if meta.isSymlink {
+                                    let postReadParentIdentity = BoundedFileReader.revision(at: parentDirURL)?.identity
+                                    if preReadParentIdentity != postReadParentIdentity {
+                                        lastObservedUnstableSize = max(snap.size, snap.observedPostReadSize ?? snap.size)
+                                        continue
+                                    }
+                                    resolvedCanonicalBaseDirectory = preReadParentCanonical
+                                } else {
+                                    resolvedCanonicalBaseDirectory = URL(fileURLWithPath: resolvedCanonicalPath)
+                                        .deletingLastPathComponent()
+                                        .standardizedFileURL
                                 }
                                 return snap
                             }
@@ -5500,6 +5569,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         }
                         self.currentURLOriginallySymlink = meta.isSymlink
                         self.currentDocumentCanonicalPath = resolvedCanonicalPath
+                        self.currentDocumentCanonicalBaseDirectory = resolvedCanonicalBaseDirectory
                         switch result {
                         case .success(let snapshot):
                             self.logDiagnosticStage(.fileRead)
@@ -5700,6 +5770,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // Snapshot ReadingJourney options using the already-resolved canonical path (ZERO main-thread
         // symlink resolution, Q12-12); if unavailable yet, resolve off-main inside the detached Task.
         let capturedCanonicalPath = self.pendingRenderCanonicalPath ?? self.currentDocumentCanonicalPath
+        let capturedCanonicalBaseDirectory = self.pendingRenderCanonicalBaseDirectory ?? self.currentDocumentCanonicalBaseDirectory
+        let capturedOriginallySymlink = self.currentURLOriginallySymlink
         let capturedReadingOptions: [String: Any]? = (!suppressTailReadingSave)
             ? capturedCanonicalPath.map { ReadingJourneyBridge.options(canonicalPath: $0) }
             : nil
@@ -5755,8 +5827,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             _ preparedOptions: [String: Any],
             _ imageAnalysis: MarkdownImageDataCollector.AnalysisResult?,
             _ resolvedCanonicalPath: String?,
+            _ resolvedCanonicalBaseDirectory: URL?,
             _ resourceAnalysisTimedOut: Bool
-        ) -> Void = { [weak self, weak originatingWebView] preparedOptions, imageAnalysis, resolvedCanonicalPath, resourceAnalysisTimedOut in
+        ) -> Void = { [weak self, weak originatingWebView] preparedOptions, imageAnalysis, resolvedCanonicalPath, resolvedCanonicalBaseDirectory, resourceAnalysisTimedOut in
             guard !didSubmitToWebView else { return }
             guard let self,
                   self.documentGeneration == capturedDocGen,
@@ -5800,6 +5873,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
             if self.currentDocumentCanonicalPath == nil, let resolvedCanonicalPath {
                 self.currentDocumentCanonicalPath = resolvedCanonicalPath
+            }
+            if self.currentDocumentCanonicalBaseDirectory == nil, let resolvedCanonicalBaseDirectory {
+                self.currentDocumentCanonicalBaseDirectory = resolvedCanonicalBaseDirectory
             }
             // Reconcile the proposed feedback scope against the CURRENT committed DOM right before
             // submitting JS so an intervening `domCommitted` during async image analysis (e.g. A -> B -> A)
@@ -5878,6 +5954,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             var stagedImageGen: Int? = nil
             var stagedUnreadableCause: UnreadableImageCause? = nil
             if let url = capturedURL {
+                let fallbackBaseDir = resolvedCanonicalBaseDirectory
+                    ?? resolvedCanonicalPath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().standardizedFileURL }
+                    ?? url.deletingLastPathComponent().standardizedFileURL
                 if stageImagesUntilCommit {
                     if let analysis = imageAnalysis {
                         stagedImageGen = self.localSchemeHandler?.stageAuthorizedResources(
@@ -5890,7 +5969,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     } else {
                         stagedImageGen = self.localSchemeHandler?.stageAuthorizedResources(
                             [],
-                            baseDirectory: url.deletingLastPathComponent(),
+                            baseDirectory: fallbackBaseDir,
                             renderVersion: capturedRenderVersion
                         )
                         stagedUnreadableCause = nil
@@ -5907,7 +5986,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     } else {
                         self.activeImageResourceGeneration = self.localSchemeHandler?.setAuthorizedResources(
                             [],
-                            baseDirectory: url.deletingLastPathComponent(),
+                            baseDirectory: fallbackBaseDir,
                             renderVersion: capturedRenderVersion
                         ) ?? 0
                         self.unreadableImageCause = nil
@@ -5957,7 +6036,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 unreadableImageCause: stagedUnreadableCause,
                 revision: capturedPreviewRevision,
                 tailSnapshot: capturedTailSnapshot,
-                canonicalPath: resolvedCanonicalPath
+                canonicalPath: resolvedCanonicalPath,
+                canonicalBaseDirectory: imageAnalysis?.canonicalBaseDirectory ?? resolvedCanonicalBaseDirectory
             )
             let capturedWindowMetadata = self.currentFeedbackWindowMetadata(
                 url: capturedURL,
@@ -6189,6 +6269,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                 self.pendingRenderCanonicalPath = nil
                             }
                         }
+                        if let committedBase = imageAnalysis?.canonicalBaseDirectory ?? resolvedCanonicalBaseDirectory {
+                            self.committedDocumentCanonicalBaseDirectory = committedBase
+                            self.currentDocumentCanonicalBaseDirectory = committedBase
+                            if self.pendingRenderCanonicalBaseDirectory == committedBase {
+                                self.pendingRenderCanonicalBaseDirectory = nil
+                            }
+                        }
                     }
                     if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
                         self.stagedCommittedSnapshot = nil
@@ -6357,7 +6444,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     fallbackOptions.merge(capturedReadingOptions) { _, new in new }
                 }
                 fallbackOptions["filename"] = url.lastPathComponent
-                fallbackOptions["baseUrl"] = url.deletingLastPathComponent().path
+                let fallbackBase = capturedCanonicalBaseDirectory
+                    ?? capturedCanonicalPath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().standardizedFileURL }
+                    ?? url.deletingLastPathComponent().standardizedFileURL
+                fallbackOptions["baseUrl"] = fallbackBase.path
             }
             if effectiveAppended == nil, let prev = capturedPrevMarkdown, !prev.isEmpty {
                 fallbackOptions["prevContent"] = prev
@@ -6399,7 +6489,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     self.activeImageAnalysisCancelToken = nil
                 }
                 os_log("🟡 Image analysis timed out (%{public}.1fs); proceeding with text-only render and image notice.", log: self.logger, type: .default, analysisTimeout)
-                submitPreparedRenderOnMain(buildFallbackOptions(), nil, capturedCanonicalPath, true)
+                submitPreparedRenderOnMain(buildFallbackOptions(), nil, capturedCanonicalPath, capturedCanonicalBaseDirectory, true)
             }
         }
 
@@ -6429,6 +6519,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     resolvedCanonicalPath = metadataLookup?(url).canonicalPath ?? ReadingJourneyStore.path(url)
                 } else {
                     resolvedCanonicalPath = nil
+                }
+                // R43 F-05: Carry the read-bound canonical directory into image analysis so a
+                // retargeted parent symlink after a successful read never pairs directory A's text
+                // with directory B's images or base URL.
+                let resolvedCanonicalBaseDirectory: URL?
+                if let capturedCanonicalBaseDirectory {
+                    resolvedCanonicalBaseDirectory = capturedCanonicalBaseDirectory
+                } else if capturedOriginallySymlink != true, let resolvedCanonicalPath {
+                    resolvedCanonicalBaseDirectory = URL(fileURLWithPath: resolvedCanonicalPath)
+                        .deletingLastPathComponent()
+                        .standardizedFileURL
+                } else {
+                    resolvedCanonicalBaseDirectory = nil
                 }
                 let effectiveReadingOptions: [String: Any]?
                 if let capturedReadingOptions {
@@ -6482,6 +6585,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                 includeInlinePayload: true,
                                 readableRoots: MarkdownImageDataCollector.quickLookReadableRoots,
                                 stripLeadingFrontMatter: capturedWindowStart == 0 && !capturedWindowLineUnknown,
+                                canonicalBaseDirectoryOverride: resolvedCanonicalBaseDirectory,
                                 shouldCancel: isObsolete
                             )
                         }
@@ -6494,9 +6598,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             options["imageAliases"] = analysis.inlinePayload.aliases
                         }
                     } else {
-                        // Q34-09: For known empty-image Markdown documents and TSVs, derive baseUrl
-                        // from the already-resolved canonical path without invoking the collector.
-                        if let resolvedCanonicalPath {
+                        // Q34-09 & R43 F-05: For known empty-image Markdown documents and TSVs,
+                        // derive baseUrl from the read-bound canonical directory without invoking the collector.
+                        if let resolvedCanonicalBaseDirectory {
+                            options["baseUrl"] = resolvedCanonicalBaseDirectory.path
+                        } else if let resolvedCanonicalPath {
                             options["baseUrl"] = URL(fileURLWithPath: resolvedCanonicalPath).deletingLastPathComponent().path
                         } else {
                             options["baseUrl"] = url.deletingLastPathComponent().path
@@ -6522,7 +6628,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
                 let preparedOptions = options
                 await MainActor.run {
-                    submitPreparedRenderOnMain(preparedOptions, imageAnalysis, resolvedCanonicalPath, false)
+                    submitPreparedRenderOnMain(preparedOptions, imageAnalysis, resolvedCanonicalPath, resolvedCanonicalBaseDirectory, false)
                 }
             }
         }
@@ -6803,11 +6909,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
     
+    /// R42 F-12 & R43 F-03: True once the current load navigation generation has already expired
+    /// on handshake timeout or been marked for reload until a fresh navigation starts.
+    private var isCurrentNavigationExpiredForReload: Bool {
+        timedOutNavigationGeneration == loadNavigationGeneration || rendererNeedsReload
+    }
+
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView, !syntheticWebViewLoadedForTesting else { return }
         // R42 F-12: Ignore late callbacks for a navigation generation that already expired on
         // handshake timeout until a fresh load/reload explicitly starts.
-        guard timedOutNavigationGeneration != loadNavigationGeneration, !rendererNeedsReload else { return }
+        guard !isCurrentNavigationExpiredForReload else { return }
         os_log("🔵 WebView didFinish navigation (handshakeReceived=%{public}@)", log: logger, type: .debug, didReceiveHandshakeForCurrentLoad ? "true" : "false")
         // Do not clobber a rendererReady handshake that arrived before didFinish; keep existing load deadline active (S5-04).
         if !didReceiveHandshakeForCurrentLoad {
@@ -6821,7 +6933,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard webView === self.webView, !syntheticWebViewLoadedForTesting else { return }
-        guard timedOutNavigationGeneration != loadNavigationGeneration, !rendererNeedsReload else { return }
+        guard !isCurrentNavigationExpiredForReload else { return }
         os_log("🔵 WebView didStartProvisionalNavigation (resetting state)", log: logger, type: .debug)
         if let navigation {
             activeRendererNavigation = navigation
@@ -6841,6 +6953,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func handleRendererLoss(error: Error? = nil) {
         activeRendererNavigation = nil
         cancelHandshakeTimeout()
+        // R43 F-04: Capture any forced reload queued on the active read BEFORE `stopFollowing()` /
+        // `cancelActiveRead()` retire that owner so renderer loss settles it as `.failed`.
+        let queuedForcedReloads = activeReloadReadOwner?.takeQueuedForcedReload().completions ?? []
         // Retire active render owner (with `.failed` outcome) and settle any in-flight image
         // analysis reload callback immediately as `.failed` instead of stranding it (Q22-20, Q23-12).
         cancelImageAnalysisTimeout(settlementOutcome: .failed)
@@ -6862,7 +6977,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         diagramExportBridge.cancelAll()
         clearRenderBusy()
         lostOwner?.settle(.failed)
-        finishPendingManualReloads(outcome: .failed)
+        finishPendingManualReloads(outcome: .failed, extraCompletions: queuedForcedReloads)
         // Q30-06: Settle any queued Find bound to the failing preparation on main before completion
         // so a later Reload never unexpectedly fires an abandoned earlier Command-F!
         pendingSearchRequest = false
@@ -6873,6 +6988,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard webView === self.webView else { return }
+        // R43 F-03: Reject late navigation failures after the current load generation already expired.
+        guard !isCurrentNavigationExpiredForReload else { return }
         if let navigation, let active = activeRendererNavigation, navigation !== active { return }
         let nsError = error as NSError
         os_log("🔴 WebView didFail navigation (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
@@ -6881,6 +6998,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard webView === self.webView else { return }
+        // R43 F-03: Reject late provisional navigation failures after the current load generation already expired.
+        guard !isCurrentNavigationExpiredForReload else { return }
         if let navigation, let active = activeRendererNavigation, navigation !== active { return }
         let nsError = error as NSError
         os_log("🔴 WebView didFailProvisionalNavigation (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
@@ -7031,7 +7150,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             os_log("🟢 JS Log: %{private}@", log: logger, type: .debug, body)
             
             if body == "rendererReady" {
-                if suppressRendererReadyForTesting || syntheticWebViewLoadedForTesting || (didReceiveHandshakeForCurrentLoad && isWebViewLoaded) {
+                // R43 F-03: Reject late handshakes once the current load generation has already
+                // expired or been marked for reload until a fresh navigation starts.
+                if suppressRendererReadyForTesting || syntheticWebViewLoadedForTesting || isCurrentNavigationExpiredForReload || (didReceiveHandshakeForCurrentLoad && isWebViewLoaded) {
                     return
                 }
                 os_log("🟢 Renderer Handshake Received!", log: logger, type: .default)
@@ -7349,11 +7470,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             os_log("🔴 Renderer Handshake Timeout (%{public}.1fs)! Showing non-destructive error.", log: self.logger, type: .error, timeoutSeconds)
             self.activeRendererNavigation = nil
             self.rendererNeedsReload = true
+            // R43 F-04: Capture any forced reload queued on the active read BEFORE `stopFollowing()` /
+            // `cancelActiveRead()` retire it so handshake timeout settles those callers as `.failed`.
+            let queuedForcedReloads = self.activeReloadReadOwner?.takeQueuedForcedReload().completions ?? []
             self.stopFollowing()
             self.renderVersion.next()
             self.cancelActiveRead()
             self.diagramExportBridge.cancelAll()
-            self.finishPendingManualReloads(outcome: .failed)
+            self.finishPendingManualReloads(outcome: .failed, extraCompletions: queuedForcedReloads)
             // Q30-06: Clear any queued Find bound to the expiring preparation before completion.
             self.pendingSearchRequest = false
             self.pendingSearchRequestBoundToDocument = false
@@ -7883,11 +8007,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if isFileReadInFlight {
             if force {
-                // Record forced reload intent independently of completion closures so Follow Changes
-                // (which passes nil completion) is never swallowed by an overlapping metadata poll.
-                pendingForcedReloadRequested = true
-                if let completion { pendingForcedReloadCompletions.append(completion) }
-                activeReloadReadOwner?.cancellation.cancel()
+                // R43 F-04: Bind queued forced reload intent & completions directly to the active
+                // read owner so retiring a Follow tail read never leaks onto a subsequent read.
+                if let owner = activeReloadReadOwner {
+                    owner.queueForcedReload(completion: completion)
+                    owner.cancellation.cancel()
+                } else {
+                    completion?(.cancelled)
+                }
             } else {
                 completion?(.cancelled)
             }
@@ -8081,10 +8208,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let backoffDelay = min(30.0, backoffBase * pow(2.0, Double(self.consecutiveReloadTimeouts - 1)))
             self.reloadStallBackoffUntil = Date().addingTimeInterval(backoffDelay)
             let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
-            if self.pendingForcedReloadRequested || !self.pendingForcedReloadCompletions.isEmpty {
-                let coalescedForced = self.pendingForcedReloadCompletions
-                self.pendingForcedReloadCompletions.removeAll()
-                self.pendingForcedReloadRequested = false
+            let queuedForced = readOwner.takeQueuedForcedReload()
+            if queuedForced.requested || !queuedForced.completions.isEmpty {
+                let coalescedForced = queuedForced.completions
                 readOwner.settle(.cancelled)
                 self.reloadFromDisk(force: true) { outcome in
                     for cb in coalescedForced { cb(outcome) }
@@ -8108,6 +8234,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var refreshedCanonicalPath: String?
+            var refreshedCanonicalBaseDirectory: URL?
+            var parentDirectoryChangedDuringRead = false
             var openedRevision: PreviewFileRevision?
             let result = Result<PreviewFileReader.Snapshot?, Error> {
                 if readCancel.isCancelled { throw CocoaError(.userCancelled) }
@@ -8118,6 +8246,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     metadataLookup: metadataLookup
                 ) ?? !(knownOriginallySymlink ?? false)
                 if readCancel.isCancelled { throw CocoaError(.userCancelled) }
+                let isLeafSymlink = !rejectSymlink
+                let parentDirURL = url.deletingLastPathComponent()
+                let preReadParentIdentity = isLeafSymlink ? BoundedFileReader.revision(at: parentDirURL)?.identity : nil
+                let preReadParentCanonical = isLeafSymlink ? parentDirURL.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL : nil
                 let snap: PreviewFileReader.Snapshot?
                 if let reloadReader {
                     let effectivePrevRev = skipUnchangedFailedRev ?? previousRevision
@@ -8135,9 +8267,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         : try PreviewFileReader.read(url, limit: limit, rejectSymlink: rejectSymlink, shouldCancel: { readCancel.isCancelled }, onRevisionOpened: { openedRevision = $0 })
                 }
                 if let snap {
-                    // R42 F-01: Prefer descriptor-bound canonical path (`F_GETPATH`) from the
-                    // opened snapshot over a racy post-read path lookup.
-                    refreshedCanonicalPath = snap.canonicalPath ?? metadataLookup?(url).canonicalPath ?? ReadingJourneyStore.path(url)
+                    // R42 F-01 & R43 F-05: Prefer descriptor-bound canonical path (`F_GETPATH`)
+                    // and bind the companion image base directory to the exact same read.
+                    let resolvedPath = snap.canonicalPath ?? metadataLookup?(url).canonicalPath ?? ReadingJourneyStore.path(url)
+                    refreshedCanonicalPath = resolvedPath
+                    if isLeafSymlink {
+                        let postReadParentIdentity = BoundedFileReader.revision(at: parentDirURL)?.identity
+                        if preReadParentIdentity != postReadParentIdentity {
+                            parentDirectoryChangedDuringRead = true
+                        }
+                        refreshedCanonicalBaseDirectory = preReadParentCanonical
+                    } else {
+                        refreshedCanonicalBaseDirectory = URL(fileURLWithPath: resolvedPath)
+                            .deletingLastPathComponent()
+                            .standardizedFileURL
+                    }
                 }
                 return snap
             }
@@ -8222,10 +8366,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 if self.coalescedReloadPendingForPath?.pathKey == physicalKey {
                     self.coalescedReloadPendingForPath = nil
                 }
-                if self.pendingForcedReloadRequested || !self.pendingForcedReloadCompletions.isEmpty {
-                    let coalescedForced = self.pendingForcedReloadCompletions
-                    self.pendingForcedReloadCompletions.removeAll()
-                    self.pendingForcedReloadRequested = false
+                let queuedForced = readOwner.takeQueuedForcedReload()
+                if queuedForced.requested || !queuedForced.completions.isEmpty {
+                    let coalescedForced = queuedForced.completions
                     // Supersede this finished/cancelled read with ONE coalesced forced reload.
                     readOwner.settle(.cancelled)
                     self.reloadFromDisk(force: true) { outcome in
@@ -8302,14 +8445,24 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         ? (self.committedDocumentCanonicalPath ?? self.currentDocumentCanonicalPath)
                         : self.currentDocumentCanonicalPath
                     let canonicalPathChanged = refreshedCanonicalPath != nil && refreshedCanonicalPath != compareCanonicalPath
-                    if !self.hasCommittedUsableRenderForCurrentDocument, let refreshedCanonicalPath {
-                        self.currentDocumentCanonicalPath = refreshedCanonicalPath
+                    let compareCanonicalBase = self.hasCommittedUsableRenderForCurrentDocument
+                        ? (self.committedDocumentCanonicalBaseDirectory ?? self.currentDocumentCanonicalBaseDirectory)
+                        : self.currentDocumentCanonicalBaseDirectory
+                    let canonicalBaseChanged = refreshedCanonicalBaseDirectory != nil && refreshedCanonicalBaseDirectory != compareCanonicalBase
+                    if !self.hasCommittedUsableRenderForCurrentDocument {
+                        if let refreshedCanonicalPath {
+                            self.currentDocumentCanonicalPath = refreshedCanonicalPath
+                        }
+                        if let refreshedCanonicalBaseDirectory {
+                            self.currentDocumentCanonicalBaseDirectory = refreshedCanonicalBaseDirectory
+                        }
                     }
                     // If a tail or head read raced with truncation, replacement, or an in-place
                     // rewrite (including a growing rewrite that invalidates the scanned line offset,
                     // Q21-02, or an initial/post-failure reload before any usable render exists, Q22-03),
                     // route through bounded resample instead of publishing a torn snapshot (Q15-05, Q18-01, Q19-02).
                     let isUnstableOverwriteRisk = snapshot.tailTruncatedOrReplaced
+                        || parentDirectoryChangedDuringRead
                         || (snapshot.changedDuringRead
                             && (!following || (snapshot.observedPostReadSize ?? snapshot.size) <= snapshot.size))
                     if isUnstableOverwriteRisk {
@@ -8423,13 +8576,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     let previous = self.hasCommittedUsableRenderForCurrentDocument ? (self.lastCommittedPreviewContent ?? self.pendingMarkdown) : self.pendingMarkdown
                     let priorTruncated = self.hasCommittedUsableRenderForCurrentDocument ? self.displayedPreviewIsTruncated : self.previewIsTruncated
                     let needsInitialRender = (self.needsInitialRenderForCurrentDocument || (!self.hasCommittedUsableRenderForCurrentDocument && revisionChanged)) && !self.isRenderBusy
-                    let needsRender = force || moved || incompleteChanged || limitKindChanged || canonicalPathChanged || needsInitialRender || !Self.contentBytesEqual(snapshot.content, previous) || snapshot.isTruncated != priorTruncated
+                    let needsRender = force || moved || incompleteChanged || limitKindChanged || canonicalPathChanged || canonicalBaseChanged || needsInitialRender || !Self.contentBytesEqual(snapshot.content, previous) || snapshot.isTruncated != priorTruncated
                     if needsRender {
                         self.pendingRenderCanonicalPath = refreshedCanonicalPath ?? self.currentDocumentCanonicalPath
-                    } else if let refreshedCanonicalPath {
-                        self.currentDocumentCanonicalPath = refreshedCanonicalPath
-                        self.committedDocumentCanonicalPath = refreshedCanonicalPath
-                        self.pendingRenderCanonicalPath = nil
+                        self.pendingRenderCanonicalBaseDirectory = refreshedCanonicalBaseDirectory ?? self.currentDocumentCanonicalBaseDirectory
+                    } else {
+                        if let refreshedCanonicalPath {
+                            self.currentDocumentCanonicalPath = refreshedCanonicalPath
+                            self.committedDocumentCanonicalPath = refreshedCanonicalPath
+                            self.pendingRenderCanonicalPath = nil
+                        }
+                        if let refreshedCanonicalBaseDirectory {
+                            self.currentDocumentCanonicalBaseDirectory = refreshedCanonicalBaseDirectory
+                            self.committedDocumentCanonicalBaseDirectory = refreshedCanonicalBaseDirectory
+                            self.pendingRenderCanonicalBaseDirectory = nil
+                        }
                     }
                     // Keep currently displayed preview's truncation warning & notices intact until
                     // the replacement render actually commits so a failed replacement never strips
@@ -9012,6 +9173,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if let committedPath = self.committedDocumentCanonicalPath {
             self.currentDocumentCanonicalPath = committedPath
         }
+        self.pendingRenderCanonicalBaseDirectory = nil
+        if let committedBase = self.committedDocumentCanonicalBaseDirectory {
+            self.currentDocumentCanonicalBaseDirectory = committedBase
+        }
         if let committed = self.lastCommittedPreviewContent ?? pendingContent {
             self.pendingMarkdown = committed
         }
@@ -9101,6 +9266,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         attachFailureNotice(kind: .link, incident: incident, capturedResourceGen: activeImageResourceGeneration)
     }
     internal var pendingRenderCanonicalPathForTesting: String? { pendingRenderCanonicalPath }
+    internal var currentDocumentCanonicalBaseDirectoryForTesting: URL? { currentDocumentCanonicalBaseDirectory }
+    internal var committedDocumentCanonicalBaseDirectoryForTesting: URL? { committedDocumentCanonicalBaseDirectory }
+    internal var isWebViewLoadedForTesting: Bool { isWebViewLoaded }
+    internal var localSchemeHandlerForTesting: LocalSchemeHandler? { localSchemeHandler }
+    internal func triggerReloadFileManuallyActionForTesting() { reloadFileManually() }
     internal var isHandshakeTimerArmedForTesting: Bool { handshakeWorkItem != nil }
     internal var currentURLOriginallySymlinkForTesting: Bool? { currentURLOriginallySymlink }
     internal var followSuspendedByStatusProbeFailureForTesting: Bool { followSuspendedByStatusProbeFailure }

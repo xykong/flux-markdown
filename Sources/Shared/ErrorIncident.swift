@@ -1428,12 +1428,21 @@ final class DirectFeedbackIssueLauncher {
         return failedRegistrations.count
     }
 
+    internal var autoRetryAttemptCountForTesting: Int {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return autoRetryAttemptsByIncident.count
+    }
+
     private func recordTrackingStateLocked(_ state: DirectFeedbackTrackingOutcome, for incidentID: UUID) {
         if trackingStates[incidentID] == nil {
             trackingStateOrder.append(incidentID)
             if trackingStateOrder.count > 128 {
                 let evicted = trackingStateOrder.removeFirst()
                 trackingStates.removeValue(forKey: evicted)
+                if failedRegistrations[evicted] == nil {
+                    autoRetryAttemptsByIncident.removeValue(forKey: evicted)
+                }
             }
         }
         trackingStates[incidentID] = state
@@ -1445,6 +1454,9 @@ final class DirectFeedbackIssueLauncher {
             if failedRegistrationOrder.count > 64 {
                 let evicted = failedRegistrationOrder.removeFirst()
                 failedRegistrations.removeValue(forKey: evicted)
+                // R43 F-10: Evict the retry budget entry alongside its discarded failed registration
+                // so retry counters stay bounded and a reintroduced incident gets a fresh budget.
+                autoRetryAttemptsByIncident.removeValue(forKey: evicted)
             }
         }
         failedRegistrations[reg.incidentID] = reg

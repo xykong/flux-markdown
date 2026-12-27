@@ -185,10 +185,14 @@ enum MarkdownImageDataCollector {
         absoluteImageFolders: [URL] = [],
         readableRoots: [URL]? = nil,
         stripLeadingFrontMatter: Bool = true,
+        canonicalBaseDirectoryOverride: URL? = nil,
         shouldCancel: (() -> Bool)? = nil
     ) -> AnalysisResult {
         let rawBaseDir = markdownURL.deletingLastPathComponent().standardizedFileURL
-        let canonicalBaseDir = rawBaseDir.resolvingSymlinksInPath().standardizedFileURL
+        // R43 F-05: Allow callers with a read-bound canonical directory (from the opened file
+        // descriptor or captured read-time parent) to pin image resolution to that directory even
+        // if a parent directory symlink is retargeted before image analysis starts.
+        let canonicalBaseDir = (canonicalBaseDirectoryOverride ?? rawBaseDir.resolvingSymlinksInPath()).standardizedFileURL
         var prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
         if rawBaseDir.path != canonicalBaseDir.path {
             prefixAliases.append((rawBaseDir.path, canonicalBaseDir.path))
@@ -2570,16 +2574,17 @@ enum MarkdownImageDataCollector {
                 if opener.isImage {
                     let closeBracket = i
                     let altStart = opener.index + 2
+                    var parsedOuterImage = false
+                    var nextScanIndex: Int? = nil
                     if closeBracket + 1 < len && blockUnits[closeBracket + 1] == lParen {
                         if let parsed = parseInlineDestinationWithEnd(units: blockUnits, openParen: closeBracket + 1, ops: &ops) {
+                            parsedOuterImage = true
                             pathMatches.append((opener.index, parsed.destination))
                             consumedMarkdownInlineParenRanges.append((closeBracket + 1)..<parsed.nextIndex)
-                            i = parsed.nextIndex
-                            continue
+                            nextScanIndex = parsed.nextIndex
                         }
                     } else {
                         var handledExplicitRef = false
-                        var advancedIndex: Int? = nil
                         if closeBracket + 1 < len && blockUnits[closeBracket + 1] == lBracket,
                            let scanned = scanReferenceLabel(from: closeBracket + 2) {
                             handledExplicitRef = true
@@ -2594,8 +2599,9 @@ enum MarkdownImageDataCollector {
                             if let labelSource {
                                 let key = referenceLabelKey(labelSource)
                                 if let path = definitions[key] {
+                                    parsedOuterImage = true
                                     pathMatches.append((opener.index, path))
-                                    advancedIndex = scanned.closeIndex + 1
+                                    nextScanIndex = scanned.closeIndex + 1
                                 }
                             }
                         }
@@ -2603,13 +2609,30 @@ enum MarkdownImageDataCollector {
                             let altText = extractLabelText(from: altStart, to: closeBracket)
                             let key = referenceLabelKey(altText)
                             if let path = definitions[key] {
+                                parsedOuterImage = true
                                 pathMatches.append((opener.index, path))
                             }
                         }
-                        if let nextIdx = advancedIndex {
-                            i = nextIdx
-                            continue
+                    }
+                    if parsedOuterImage {
+                        // R43 F-06: Nested image tokens inside an outer image's alt text provide
+                        // alt text only in CommonMark / markdown-it (no inner `<img>` is rendered),
+                        // so drop nested matches wholly inside `altStart..<closeBracket` and mask
+                        // any raw HTML inside the alt range while preserving inner images of
+                        // ordinary links (`[![icon](icon.png)](page.md)`) and failed outer images.
+                        let outerMatch = pathMatches.removeLast()
+                        while let prev = pathMatches.last,
+                              prev.location >= altStart && prev.location < closeBracket {
+                            pathMatches.removeLast()
                         }
+                        pathMatches.append(outerMatch)
+                        if altStart < closeBracket {
+                            consumedMarkdownInlineParenRanges.append(altStart..<closeBracket)
+                        }
+                    }
+                    if let nextIdx = nextScanIndex {
+                        i = nextIdx
+                        continue
                     }
                 } else if i + 1 < len && blockUnits[i + 1] == lParen {
                     // Consume a valid inline link's destination and title (e.g. `![See [docs](ref.md "a]")](chart.png)`

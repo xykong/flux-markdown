@@ -392,7 +392,15 @@ struct FeedbackFollowUpState: Codable {
                         }
                         merged.merge(number: sessionIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false, compact: false)
                     } else {
-                        merged.reports[existingIdx].conflictingIssue = sessionIssue
+                        // R43 F-02: Never overwrite an unresolved unlinked conflict candidate with a
+                        // different occupied issue unless this session explicitly cleared that conflict.
+                        if let existingConflict = merged.reports[existingIdx].conflictingIssue,
+                           existingConflict.number != sessionIssue.number,
+                           clearedUnlinkedConflicts[sessionReport.incident] != existingConflict.number {
+                            // Preserve existing unresolved unlinked conflict on disk.
+                        } else {
+                            merged.reports[existingIdx].conflictingIssue = sessionIssue
+                        }
                     }
                 } else if let diskIssue, let sessionIssue {
                     if diskIssue.number == sessionIssue.number {
@@ -756,17 +764,65 @@ struct FeedbackFollowUpState: Codable {
                 }
             }
         }
-        // R42 F-18: Refuse silently overwriting an existing unresolved conflict pair (diskPrimary, diskConflict)
-        // when a third session attempts to introduce a third distinct issue association for the same incident.
+        // R42 F-18 & R43 F-02: Refuse silently overwriting an existing unresolved conflict pair
+        // (diskPrimary, diskConflict) OR an unresolved unlinked conflict candidate (nil, diskConflict)
+        // when a stale writer attempts to record a different conflicting/occupied issue without an
+        // explicit clear marker for that exact disk conflict.
+        var projectedPrimaryOwnerByIssue: [Int: UUID] = [:]
+        for diskReport in resolvedDisk.reports {
+            if let num = diskReport.issue?.number {
+                projectedPrimaryOwnerByIssue[num] = diskReport.incident
+            }
+        }
         for localReport in filteredLocal.reports {
             guard let sessionIssue = localReport.issue,
-                  let diskReport = resolvedDisk.reports.first(where: { $0.incident == localReport.incident }),
-                  let diskIssue = diskReport.issue,
-                  let diskConflict = diskReport.conflictingIssue,
-                  sessionIssue.number != diskIssue.number,
-                  sessionIssue.number != diskConflict.number,
-                  loadedPrimariesFromDisk[localReport.incident] != sessionIssue.number else { continue }
-            throw FeedbackStateError.conflictChanged(incidentID: localReport.incident, latestDiskState: untouchedDisk)
+                  let diskReport = resolvedDisk.reports.first(where: { $0.incident == localReport.incident }) else { continue }
+            if let diskIssue = diskReport.issue {
+                if let diskConflict = diskReport.conflictingIssue,
+                   sessionIssue.number != diskIssue.number,
+                   sessionIssue.number != diskConflict.number,
+                   loadedPrimariesFromDisk[localReport.incident] != sessionIssue.number {
+                    throw FeedbackStateError.conflictChanged(incidentID: localReport.incident, latestDiskState: untouchedDisk)
+                }
+                continue
+            }
+            // Disk report is unlinked (`diskReport.issue == nil`): determine whether
+            // `mergeRecoveredDiskHistory` will act on `sessionIssue`.
+            let isExplicitRelink = relinkedIssues[localReport.incident] == sessionIssue.number
+            let isUnchangedLoadedPrimary = loadedPrimariesFromDisk[localReport.incident] == sessionIssue.number && !isExplicitRelink
+            if isUnchangedLoadedPrimary { continue }
+            var effectiveExcluded = diskReport.effectiveExcludedIssueNumbers
+                .union(localReport.effectiveExcludedIssueNumbers)
+            var effectiveOverflow = diskReport.isAutomaticDiscoveryDisabledByExclusionOverflow
+                || localReport.isAutomaticDiscoveryDisabledByExclusionOverflow
+            if let relinkedNum = relinkedIssues[localReport.incident] {
+                effectiveExcluded.remove(relinkedNum)
+            }
+            if effectiveExcluded.count > 64 {
+                var trimmed = Set(effectiveExcluded.sorted().suffix(64))
+                if let justUnlinked = unlinkedIssues[localReport.incident],
+                   effectiveExcluded.contains(justUnlinked),
+                   !trimmed.contains(justUnlinked) {
+                    if let minKept = trimmed.min() {
+                        trimmed.remove(minKept)
+                    }
+                    trimmed.insert(justUnlinked)
+                }
+                effectiveExcluded = trimmed
+                effectiveOverflow = true
+            }
+            if effectiveExcluded.contains(sessionIssue.number) || (effectiveOverflow && !isExplicitRelink) {
+                continue
+            }
+            if let existingOwner = projectedPrimaryOwnerByIssue[sessionIssue.number], existingOwner != localReport.incident {
+                if let diskConflict = diskReport.conflictingIssue,
+                   sessionIssue.number != diskConflict.number,
+                   clearedUnlinkedConflicts[localReport.incident] != diskConflict.number {
+                    throw FeedbackStateError.conflictChanged(incidentID: localReport.incident, latestDiskState: untouchedDisk)
+                }
+            } else {
+                projectedPrimaryOwnerByIssue[sessionIssue.number] = localReport.incident
+            }
         }
         filteredLocal.mergeRecoveredDiskHistory(
             resolvedDisk,

@@ -351,6 +351,9 @@ final class HostFileMonitor {
     private(set) var isPollProbeInFlight = false
     private(set) var lastKnownRevision: BoundedFileReader.FileRevisionSnapshot?
     private(set) var lastObservedDiskRevision: BoundedFileReader.FileRevisionSnapshot?
+    /// R43 F-08: Generation that recorded `lastObservedDiskRevision` so a reused monitor never
+    /// rejects a late descriptor for document B against document A's previous revision.
+    private var lastObservedDiskRevisionGeneration: Int = 0
 
     init(
         ioQueue: DispatchQueue? = nil,
@@ -374,7 +377,10 @@ final class HostFileMonitor {
 
     func updateKnownRevision(_ rev: BoundedFileReader.FileRevisionSnapshot?) {
         lastKnownRevision = rev
-        if let rev { lastObservedDiskRevision = rev }
+        if let rev {
+            lastObservedDiskRevision = rev
+            lastObservedDiskRevisionGeneration = monitorGeneration
+        }
     }
 
     private func installDispatchSourceIfValid(
@@ -464,6 +470,9 @@ final class HostFileMonitor {
         startupFallbackActive = false
         didObserveFallbackPollRevision = false
         unavailableNotifiedInGeneration = false
+        // R43 F-08: Clear stale revision state from any previous document binding on reuse.
+        lastObservedDiskRevision = nil
+        lastObservedDiskRevisionGeneration = 0
         let revProvider = revisionProvider
         let openFD = openDescriptor
         let closeFD = closeDescriptor
@@ -531,7 +540,9 @@ final class HostFileMonitor {
                 if self.startupFallbackActive {
                     let canAdoptFD: Bool
                     if fd >= 0 {
-                        if let observed = self.lastObservedDiskRevision, let fdIdentity {
+                        if self.lastObservedDiskRevisionGeneration == capturedGen,
+                           let observed = self.lastObservedDiskRevision,
+                           let fdIdentity {
                             canAdoptFD = (observed.identity == fdIdentity)
                         } else {
                             canAdoptFD = !self.didObserveFallbackPollRevision
@@ -555,6 +566,7 @@ final class HostFileMonitor {
                 // Keep observed disk revision separate from displayed `lastKnownRevision` on monitor startup
                 // so a file modified between wrapper read and initial stat is never marked already displayed (H13).
                 self.lastObservedDiskRevision = initialRev
+                self.lastObservedDiskRevisionGeneration = initialRev != nil ? capturedGen : 0
                 onInitialRevision(initialRev)
 
                 // Recheck generation and activity AFTER `onInitialRevision` so calling `stop()` from
@@ -661,6 +673,7 @@ final class HostFileMonitor {
                     self.didObserveFallbackPollRevision = true
                 }
                 self.lastObservedDiskRevision = rev
+                self.lastObservedDiskRevisionGeneration = targetGen
                 onPollRevision(rev)
             }
         }
@@ -688,6 +701,9 @@ final class HostFileMonitor {
         startupFallbackActive = false
         didObserveFallbackPollRevision = false
         unavailableNotifiedInGeneration = false
+        // R43 F-08: Clear stale revision state from any previous document binding on reuse.
+        lastObservedDiskRevision = nil
+        lastObservedDiskRevisionGeneration = 0
         isPollProbeInFlight = false
         stopDispatchMonitor()
         pollingTimer?.invalidate()

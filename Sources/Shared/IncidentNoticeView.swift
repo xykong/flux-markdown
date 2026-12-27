@@ -156,6 +156,10 @@ final class IncidentNotice: NSView {
     private weak var fallbackSelectableTextView: NSTextView?
     private weak var fallbackActionButton: NSButton?
     private var fallbackActionTitleKey: String?
+    /// R43 F-09: Tracks which Quick Look feedback transport created this fallback overlay and how
+    /// to retire or update it once a retry of that matching Review Feedback handoff confirms.
+    private var fallbackTransport: ErrorFeedback.QuickLookFeedbackTransport?
+    private var onFallbackReviewConfirmed: (() -> Void)?
     private weak var preservedConflictActionButton: NSButton?
     private var preservedConflictTitleKey: String?
     internal var fallbackActionTitleKeyForTesting: String? { fallbackActionTitleKey }
@@ -555,6 +559,28 @@ final class IncidentNotice: NSView {
         }
     }
 
+    private func makeHostBoundReviewConfirmedHandler() -> ((IncidentDraft) -> Void)? {
+        guard isFallbackOverlay,
+              !isTrackingPendingOverlay,
+              fallbackTransport == .hostReview || fallbackTransport == .hostDocumentReview else {
+            return nil
+        }
+        weak let hostView = superview
+        let capturedToken = Self.documentToken(for: hostView)
+        let capturedIncidentID = draft.incident.id
+        let flag = dismissalFlag
+        return { [weak self] confirmedDraft in
+            guard let self,
+                  self.isFallbackOverlay,
+                  !self.isTrackingPendingOverlay,
+                  confirmedDraft.incident.id == capturedIncidentID,
+                  let hostView,
+                  !flag.dismissed,
+                  Self.documentToken(for: hostView) == capturedToken else { return }
+            self.onFallbackReviewConfirmed?()
+        }
+    }
+
     @objc private func report() {
         let onFailure = makeHostBoundFailurePresenter(transport: .directGitHub)
         let onTrackingPending = makeHostBoundTrackingPendingPresenter()
@@ -564,9 +590,11 @@ final class IncidentNotice: NSView {
     @objc private func review() {
         let onFailure = makeHostBoundFailurePresenter(transport: .hostReview)
         let onTrackingPending = makeHostBoundTrackingPendingPresenter()
-        // Q35-03: Opening Review Feedback enters local/host inspection rather than confirming
-        // a failed GitHub launch or reply-tracking registration, so never pass `onConfirmed`.
-        ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending, onConfirmed: nil)
+        // Q35-03 & R43 F-09: Never pass `onConfirmed` from a GitHub-launch fallback or
+        // reply-tracking warning overlay; ONLY confirm-update/dismiss a failed Review fallback
+        // when its own Review Feedback retry succeeds for the same incident and document token.
+        let onConfirmed = makeHostBoundReviewConfirmedHandler()
+        ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending, onConfirmed: onConfirmed)
     }
     internal func triggerReportForTesting() { report() }
     internal func triggerReviewForTesting() { review() }
@@ -1196,6 +1224,16 @@ final class IncidentNotice: NSView {
             }
         }, dismissesOnRecovery: false, isFallbackOverlay: true)
         mountedNotice = notice
+        notice.fallbackTransport = resolvedTransport
+        notice.onFallbackReviewConfirmed = { [weak notice, weak status] in
+            guard let notice, notice.superview != nil else { return }
+            if selectableBox == nil {
+                notice.removeFromSuperview()
+            } else {
+                currentStatusKey = "Opened FluxMarkdown to review this report."
+                status?.stringValue = ErrorFeedback.text(currentStatusKey)
+            }
+        }
         status.userInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
         notice.refreshAdditionalLocalization = { [weak notice, weak status] in
             let dir: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
