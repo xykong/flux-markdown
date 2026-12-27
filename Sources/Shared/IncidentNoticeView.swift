@@ -113,6 +113,7 @@ final class IncidentNotice: NSView {
     private let onDismiss: (() -> Void)?
     private let dismissesOnRecovery: Bool
     let isFallbackOverlay: Bool
+    let isTrackingPendingOverlay: Bool
     private let dismissalFlag = ExplicitDismissalFlag()
     private var bottomConstraint: NSLayoutConstraint?
     private var buttonStack: NSStackView?
@@ -213,6 +214,7 @@ final class IncidentNotice: NSView {
         dismissesOnRecovery: Bool = true,
         onDismiss: (() -> Void)? = nil,
         isFallbackOverlay: Bool = false,
+        isTrackingPendingOverlay: Bool = false,
         attemptSequence: UInt64 = 0,
         noticeGroupKey: String? = nil
     ) {
@@ -223,6 +225,7 @@ final class IncidentNotice: NSView {
         self.dismissesOnRecovery = dismissesOnRecovery
         self.onDismiss = onDismiss
         self.isFallbackOverlay = isFallbackOverlay
+        self.isTrackingPendingOverlay = isTrackingPendingOverlay
         self.attemptSequence = attemptSequence
         self.noticeGroupKey = noticeGroupKey
         super.init(frame: .zero)
@@ -373,7 +376,9 @@ final class IncidentNotice: NSView {
         let hasCapturedDocument = draft.materialContext?.document != nil
         let reviewHelp = ErrorFeedback.reviewActionHelp(hasCapturedDocument: hasCapturedDocument)
         let optionsTitle = ErrorFeedback.text("Feedback Options")
-        let optionsHelp = ErrorFeedback.isQuickLookProcess ? reviewHelp : ErrorFeedback.disclosure
+        // Q35-11: Use local-review help on Feedback Options in BOTH Quick Look and Host App
+        // (Report This Problem retains `reportActionHelp` for direct GitHub submission).
+        let optionsHelp = reviewHelp
         if let options = optionsPopupButton {
             if let titleItem = options.item(at: 0) {
                 titleItem.title = optionsTitle
@@ -506,9 +511,10 @@ final class IncidentNotice: NSView {
         let capturedToken = Self.documentToken(for: hostView)
         let flag = dismissalFlag
         return { [weak self] _ in
-            guard let self, self.isFallbackOverlay, let hostView, !flag.dismissed else { return }
+            guard let self, self.isFallbackOverlay, !self.isTrackingPendingOverlay, let hostView, !flag.dismissed else { return }
             guard Self.documentToken(for: hostView) == capturedToken else { return }
-            // Q34-07: Retire the stale failure fallback overlay once a direct retry confirms launch.
+            // Q34-07 & Q35-03: Retire a failed-launch fallback overlay once a direct retry confirms
+            // launch, but never dismiss an unrelated reply-tracking retry warning overlay.
             self.removeFromSuperview()
         }
     }
@@ -522,8 +528,9 @@ final class IncidentNotice: NSView {
     @objc private func review() {
         let onFailure = makeHostBoundFailurePresenter()
         let onTrackingPending = makeHostBoundTrackingPendingPresenter()
-        let onConfirmed = makeHostBoundConfirmedHandler()
-        ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending, onConfirmed: onConfirmed)
+        // Q35-03: Opening Review Feedback enters local/host inspection rather than confirming
+        // a failed GitHub launch or reply-tracking registration, so never pass `onConfirmed`.
+        ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending, onConfirmed: nil)
     }
     internal func triggerReportForTesting() { report() }
     internal func triggerReviewForTesting() { review() }
@@ -710,7 +717,7 @@ final class IncidentNotice: NSView {
                     mountedNotice?.removeFromSuperview()
                 }
             )
-        }, dismissesOnRecovery: false, isFallbackOverlay: true)
+        }, dismissesOnRecovery: false, isFallbackOverlay: true, isTrackingPendingOverlay: true)
         mountedNotice = notice
 
         let openFollowUpBtn = ErrorActionButton(title: ErrorFeedback.text("Open My Feedback")) {

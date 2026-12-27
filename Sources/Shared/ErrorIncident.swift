@@ -179,7 +179,7 @@ struct ErrorIncident: Codable {
         "attachment-delete", "attachment-review", "attachment-scan",
         "material-read", "material-validate", "material-package", "material-discard", "material-evict-cleanup",
         "material-zip-verify", "material-plain-save", "material-spill-restore", "material-spill-save", "material-spill-scan",
-        "validate-input", "read-input", "load-renderer", "render-markdown", "image-analysis-timeout", "follow-status",
+        "validate-input", "read-input", "load-renderer", "render-markdown", "render-source", "image-analysis-timeout", "follow-status",
         "prepare-export", "write-html", "print-pdf", "commit-pdf", "timeout",
         "export-diagram", "export-image", "export-image-remote", "export-image-embedded", "export-timeout",
         "open-document", "open-download-page", "copy-download-link", "copy-link", "finder-copy-path",

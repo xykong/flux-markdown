@@ -1081,6 +1081,38 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         }
     }
 
+    /// Loads a persisted job for explicit reuse of an intact, verified recovery ZIP under the
+    /// cross-process journal lock WITHOUT decoding `document.txt` (so a damaged non-UTF-8 source
+    /// sidecar never blocks reviewing or uploading a verified saved archive — Q35-05).
+    static func loadVerifiedReuseMetadata(
+        _ id: UUID,
+        expectedKey: String,
+        expectedRevision: Int,
+        expectedFingerprint: String,
+        expectedSharePublic: Bool,
+        expectedIncludeDiagnostics: Bool,
+        expectedNotes: String,
+        expectedCustomDiagnosticsDigest: String?,
+        expectedZipSHA256: String
+    ) -> Self? {
+        return try? FeedbackAttachmentJournalLock.withLock(root: Self.root, createRoot: false) {
+            guard let job = try loadMetadataIfPresent(id),
+                  job.key == expectedKey,
+                  job.effectiveRevision == expectedRevision,
+                  job.fingerprint == expectedFingerprint,
+                  (job.sharePublic ?? false) == expectedSharePublic,
+                  job.includeDiagnostics == expectedIncludeDiagnostics,
+                  (!expectedIncludeDiagnostics || job.notes == expectedNotes),
+                  job.customDiagnosticsSHA256 == expectedCustomDiagnosticsDigest,
+                  job.zipSHA256 == expectedZipSHA256,
+                  FileManager.default.fileExists(atPath: job.zip.path) else {
+                return nil
+            }
+            _ = try job.readVerifiedZIP()
+            return job
+        }
+    }
+
     /// Loads full job including externalized `document.txt` (or legacy embedded `"document"` on demand).
     static func load(_ id: UUID) throws -> Self {
         var job = try loadMetadata(id)
@@ -1281,12 +1313,18 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 return reloaded
             }
 
-            if var previous = try loadIfPresent(draft.incident.id) {
+            // Q35-05: Inspect job metadata first under the journal lock so a damaged non-UTF-8
+            // `document.txt` sidecar never blocks reusing an intact, verified recovery ZIP,
+            // while any missing-ZIP rebuild or legacy repair still requires a readable source.
+            if var previous = try loadMetadataIfPresent(draft.incident.id) {
                 // Only reuse an existing persisted ZIP when diagnostics/notes inputs ALSO match what
                 // was archived inside `diagnostics.txt` and no deletion is pending (Q9-02, Q9-04).
                 let diagnosticsInputsMatch = previous.includeDiagnostics == draft.includeDiagnostics
                     && (!previous.includeDiagnostics || (previous.notes == draft.notes && previous.customDiagnosticsSHA256 == draft.customDiagnosticsDigest))
+                let keyMatchesForMissingSourceReuse = !draft.restoredSourceDocumentMissing
+                    || (draft.preparedAttachmentJobKey == previous.key && draft.attachmentZipSHA256 == previous.zipSHA256)
                 if previous.fingerprint == fingerprint
+                    && keyMatchesForMissingSourceReuse
                     && (previous.sharePublic ?? false) == draft.shareAttachment
                     && diagnosticsInputsMatch
                     && previous.uncertainDeletionRequestedAt == nil {
@@ -1316,8 +1354,12 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                         }
                         return previous
                     } else if previous.effectiveUploadState == .staged && previous.receipt == nil {
-                        // Repair an interrupted local staging under the original key before any upload occurred.
-                        return try repairMissingStagedZIP(&previous)
+                        // Rebuilding a missing staged ZIP requires a readable source document.
+                        guard let fullPrevious = try loadIfPresent(draft.incident.id) else {
+                            throw FeedbackAttachmentError.unreadableJournal
+                        }
+                        var repairable = fullPrevious
+                        return try repairMissingStagedZIP(&repairable)
                     } else {
                         throw FeedbackAttachmentError.tampered
                     }
@@ -1325,18 +1367,18 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 // Explicit local replacement path for legacy `.staged` jobs missing their ZIP whose
                 // original `provenance` was not persisted yet, strictly requiring `.staged`, no
                 // receipt, no pending deletion, no existing ZIP, matching key, and identical inputs (Q24-08, Q28-08).
-                let isLegacyMissingZipStagedRepair = previous.provenance == nil
+                if previous.provenance == nil
                     && previous.effectiveUploadState == .staged
                     && previous.receipt == nil
                     && previous.uncertainDeletionRequestedAt == nil
                     && !FileManager.default.fileExists(atPath: previous.zip.path)
                     && (draft.preparedAttachmentJobKey == nil || draft.preparedAttachmentJobKey == previous.key)
-                    && previous.document == (draft.materialContext?.document ?? "")
                     && (previous.sharePublic ?? false) == draft.shareAttachment
                     && diagnosticsInputsMatch
-                    && (previous.resourceCount ?? 0) == draft.attachmentResources.count
-                if isLegacyMissingZipStagedRepair {
-                    return try repairMissingStagedZIP(&previous)
+                    && (previous.resourceCount ?? 0) == draft.attachmentResources.count,
+                   var fullPrevious = try loadIfPresent(draft.incident.id),
+                   fullPrevious.document == (draft.materialContext?.document ?? "") {
+                    return try repairMissingStagedZIP(&fullPrevious)
                 }
                 // Retain any already prepared/uploaded revision and its delete capability rather than overwriting it.
                 throw FeedbackAttachmentError.existingJobConflict
@@ -1648,8 +1690,29 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         draft.attachmentFingerprint = fingerprint
         draft.attachmentZipSHA256 = zipSHA256
         draft.shareAttachment = sharePublic ?? false
-        draft.uploadedAttachment = draft.shareAttachment && receipt?.visibility == "public" ? receipt?.url : nil
-        draft.uploadedAttachmentReference = receipt?.visibility == "private" ? receipt?.reference : nil
+        // Q35-02: Retain conflicted/uncertain receipts in the journal for deletion, but export
+        // attachment links/references into the live draft ONLY from a confirmed `.uploaded` job
+        // with matching verified ZIP, matching visibility, no receipt-ID conflict, and no pending deletion.
+        let canExportConfirmedReceipt = effectiveUploadState == .uploaded
+            && receiptIDConflictDetected != true
+            && uncertainDeletionRequestedAt == nil
+            && hasVerifiedZipOnDisk
+        if canExportConfirmedReceipt, let receipt {
+            let receiptMatchesShare = (draft.shareAttachment && receipt.visibility == "public")
+                || (!draft.shareAttachment && receipt.visibility == "private")
+            if receiptMatchesShare {
+                draft.uploadedAttachment = (draft.shareAttachment && receipt.visibility == "public") ? receipt.url : nil
+                draft.uploadedAttachmentReference = (!draft.shareAttachment && receipt.visibility == "private") ? receipt.reference : nil
+                draft.uploadedAttachmentFingerprint = fingerprint
+                draft.uploadedAttachmentVisibility = receipt.visibility
+            } else {
+                draft.uploadedAttachment = nil
+                draft.uploadedAttachmentReference = nil
+            }
+        } else {
+            draft.uploadedAttachment = nil
+            draft.uploadedAttachmentReference = nil
+        }
         return draft
     }
 

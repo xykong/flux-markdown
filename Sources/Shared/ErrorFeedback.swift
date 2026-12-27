@@ -932,7 +932,12 @@ enum ErrorFeedback {
             }
             return text("Opens FluxMarkdown to review this error and system information before you confirm on GitHub.")
         }
-        return text("Opens GitHub with this error and system information. You confirm publication there.")
+        // Q35-11: In the host app, Review Feedback opens a local IncidentReportWindow to inspect
+        // or exclude diagnostics before proceeding to GitHub rather than launching GitHub directly.
+        if hasCapturedDocument {
+            return text("Opens the feedback window to review or exclude diagnostics and inspect the captured document locally before you confirm on GitHub.")
+        }
+        return text("Opens the feedback window to review or exclude diagnostics locally before you confirm on GitHub.")
     }
     static var reviewActionHelp: String {
         reviewActionHelp(hasCapturedDocument: false)
@@ -1327,15 +1332,17 @@ enum ErrorFeedback {
                 switch outcome {
                 case .confirmed:
                     draft.clearQuickLookOperationID(for: opKey)
-                    // Q34-08: Apply browser launch confirmation ONLY to browser-launch state for
-                    // matching attempt token so an earlier direct Report confirming never erases
-                    // an independent My Feedback / Materials hostHandoffFailure or newer failure.
-                    windows[draft.incident.id]?.updateBrowserLaunchOutcome(
-                        failed: false,
-                        trackingPending: false,
-                        attemptToken: browserAttemptToken
-                    )
-                    onConfirmed?(draft)
+                    // Q34-08 & Q35-03: Apply browser-launch confirmation ONLY for direct GitHub
+                    // launch (`!review`), never for a host Review Feedback handoff, so opening
+                    // Review Feedback never clears an unrelated launch failure or tracking-pending retry.
+                    if !review {
+                        windows[draft.incident.id]?.updateBrowserLaunchOutcome(
+                            failed: false,
+                            trackingPending: false,
+                            attemptToken: browserAttemptToken
+                        )
+                        onConfirmed?(draft)
+                    }
                 case .confirmedTrackingPending:
                     // Q32-05: Browser launch is already confirmed; retire the direct-open operationID
                     // immediately so a later explicit Report opens a new tab instead of hitting the

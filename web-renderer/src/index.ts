@@ -3594,7 +3594,10 @@ async function renderMarkdownImpl(
         installSourceRuleWrappers(parser);
         const prefix = text.slice(0, strippedLeadingBom + (parseText.length - body.length));
         const key = followKey(options, effectiveContext);
-        const following = followCapable && followFile?.status().active === true;
+        const pendingFollowActive = pendingQuickLookFollow !== null
+            && pendingQuickLookFollow.feedbackEpoch === startFeedbackEpoch
+            && pendingQuickLookFollow.enabled === true;
+        const following = followCapable && (followFile ? followFile.status().active === true : pendingFollowActive);
         // Skip scanning image payloads when Follow cannot compare or save a snapshot, and reuse
         // any signature already computed during followAppendBase preflight (W12-13).
         const imageSig = following ? (preflightImageSig ?? computeImageSignature(options)) : '';

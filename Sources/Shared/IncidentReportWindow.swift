@@ -608,7 +608,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         privacyIcon.image = FeedbackPanelStyle.symbol("lock.shield", fallbacks: ["lock"], pointSize: 11.5, weight: .medium)
         privacyIcon.contentTintColor = .tertiaryLabelColor
         privacyIcon.setContentHuggingPriority(.required, for: .horizontal)
-        let sharing = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Only maintainers can retrieve private files; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here."))
+        let sharing = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Maintainers retrieve private files through audited access, and host administrators have storage access; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here."))
         sharing.font = .systemFont(ofSize: 11, weight: .regular)
         sharing.textColor = .secondaryLabelColor
         sharing.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1448,7 +1448,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let uploadingShort = ErrorFeedback.text("Uploading attachment…")
         let ready = ErrorFeedback.text("ZIP ready locally; not uploaded.")
         let verified = ErrorFeedback.text("Attachment uploaded and download verified.")
-        let submitted = ErrorFeedback.text("Attachment submitted privately; only maintainers can retrieve it.")
+        let submitted = ErrorFeedback.text("Attachment submitted privately; maintainers retrieve it through audited access, and host administrators have storage access.")
         let deleted = ErrorFeedback.text("Uploaded attachment deleted.")
         let discarded = ErrorFeedback.text("Local attachment draft discarded.")
         let noServer = ErrorFeedback.text("No server upload was found; local draft removed.")
@@ -2000,6 +2000,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             reviewedPackage = nil
             attachmentInfo.stringValue = ErrorFeedback.text("Document excluded."); revealFile.isEnabled = false
             pendingConsent = nil
+            updateSubmitAvailability()
             if let consent, !consent.includeDocument { openFeedback(draft) }
             return
         }
@@ -2180,9 +2181,31 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 if metaMatchesInputs, fpMatches, let jobSHA = jobMeta.zipSHA256,
                    FileManager.default.fileExists(atPath: jobMeta.zip.path) {
                     persistedProbeHook?(Thread.isMainThread)
-                    if let loaded = try? FeedbackAttachmentJob.load(incidentID),
+                    if snapshotDocument == nil && snapshotRestoredUpload {
+                        // Q35-05: Reuse an intact, verified saved ZIP under the journal lock
+                        // without requiring a missing or damaged `document.txt` sidecar to decode.
+                        if let verifiedJob = FeedbackAttachmentJob.loadVerifiedReuseMetadata(
+                            incidentID,
+                            expectedKey: jobMeta.key,
+                            expectedRevision: jobMeta.effectiveRevision,
+                            expectedFingerprint: jobMeta.fingerprint,
+                            expectedSharePublic: snapshotSharePublic,
+                            expectedIncludeDiagnostics: snapshotIncludeDiagnostics,
+                            expectedNotes: snapshotNotes,
+                            expectedCustomDiagnosticsDigest: snapshotCustomDiagDigest,
+                            expectedZipSHA256: jobSHA
+                        ) {
+                            outcome = .ready(PreparedAttachmentOutput(
+                                url: verifiedJob.zip,
+                                fingerprint: verifiedJob.fingerprint,
+                                zipSHA256: jobSHA,
+                                adoptedPersistedJob: verifiedJob,
+                                isTemporaryFile: false
+                            ))
+                        }
+                    } else if let loaded = try? FeedbackAttachmentJob.load(incidentID),
                        loaded.key == jobMeta.key,
-                       (loaded.document == snapshotDocument || (snapshotDocument == nil && snapshotRestoredUpload && loaded.document.isEmpty)),
+                       loaded.document == snapshotDocument,
                        (loaded.sharePublic ?? false) == snapshotSharePublic,
                        loaded.includeDiagnostics == snapshotIncludeDiagnostics,
                        (!snapshotIncludeDiagnostics || loaded.notes == snapshotNotes),
@@ -2888,7 +2911,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.draft.uploadedAttachmentFingerprint = preparedJob.fingerprint
                 self.draft.uploadedAttachmentVisibility = receipt.visibility
                 self.syncManualCopyFallbackIfVisible()
-                self.attachmentInfo.stringValue = ErrorFeedback.text(receipt.visibility == "private" ? "Attachment submitted privately; only maintainers can retrieve it." : "Attachment uploaded and download verified.")
+                self.attachmentInfo.stringValue = ErrorFeedback.text(receipt.visibility == "private" ? "Attachment submitted privately; maintainers retrieve it through audited access, and host administrators have storage access." : "Attachment uploaded and download verified.")
                 self.openFeedback(self.draft)
             } catch FeedbackAttachmentError.existingReceiptMissing {
                 guard !self.isClosed else { return }
@@ -3191,11 +3214,19 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil else { sender.state = draft.includeDocument ? .on : .off; return }
         pendingConsent = nil
         reviewedPackage = nil
+        let wasVerifying = verifyingReviewedResources
         cancelActivePrepare()
         cancelActiveVerify()
         draft.includeDocument = sender.state == .on
         syncManualCopyFallbackIfVisible()
         prepareAttachment()
+        // Q35-10: Clear stale "Preparing current document…" main status and recompute submit
+        // availability after cancelling resource verification via exclusion, preserving any
+        // independent launch or reply-tracking warning.
+        if !draft.includeDocument && wasVerifying {
+            updateStatus(failed: nil, rebuildAttachmentIfNeeded: false)
+            updateSubmitAvailability()
+        }
     }
     @objc private func reviewAttachment() { if let url = draft.attachmentURL { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
     @objc private func chooseDocument() {

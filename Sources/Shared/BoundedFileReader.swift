@@ -2179,11 +2179,14 @@ enum PreviewFileReader {
 
         // Sound checkpoint reuse: only when the revision is completely unchanged,
         // or BOTH the previous checkpoint AND current revision were OS-enforced append-only
-        // (preventing a middle-of-file edit followed by chflags uappend from reusing stale state).
+        // (preventing a middle-of-file edit followed by chflags uappend from reusing stale state),
+        // AND the distance from the checkpoint to `cut` stays within `maxPrefixScanBytes` so a
+        // growing newline-less final line falls back to bounded lookback instead of rescanning (Q35-06).
         var reusedCheckpoint = false
         if cut > 0, let cp = previous?.tailCheckpoint,
            cp.device == revision.device, cp.inode == revision.inode,
-           cp.scanner.offset > 0, cp.scanner.offset <= cut {
+           cp.scanner.offset > 0, cp.scanner.offset <= cut,
+           (cut - cp.scanner.offset) <= maxPrefixScanBytes {
             let canReuseUnchanged = (cp.revision == revision)
             let canReuseAppendOnly = cp.revision.isAppendOnly && revision.isAppendOnly && size > cp.revision.size
             if canReuseUnchanged || canReuseAppendOnly {

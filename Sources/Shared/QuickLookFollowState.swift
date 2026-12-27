@@ -4,9 +4,17 @@ import Foundation
 /// Rejects missing or non-boolean fields (such as string `"true"`, `NSNull`, or numeric values)
 /// so malformed bridge replies never falsely admit a destructive refresh during active selection/copy.
 struct QuickLookFollowStatus: Equatable {
+    let active: Bool?
     let paused: Bool
     let selected: Bool
     let copying: Bool
+
+    init(active: Bool? = nil, paused: Bool, selected: Bool, copying: Bool) {
+        self.active = active
+        self.paused = paused
+        self.selected = selected
+        self.copying = copying
+    }
 
     var hasSelectionOrCopy: Bool { selected || copying }
 
@@ -20,6 +28,13 @@ struct QuickLookFollowStatus: Equatable {
 
     static func decode(_ raw: Any?, requirePaused: Bool = true) -> QuickLookFollowStatus? {
         guard let dict = raw as? [String: Any] else { return nil }
+        let activeValue: Bool?
+        if let rawActive = dict["active"] {
+            guard let b = strictBool(rawActive) else { return nil }
+            activeValue = b
+        } else {
+            activeValue = nil
+        }
         let pausedValue: Bool
         if let rawPaused = dict["paused"] {
             guard let b = strictBool(rawPaused) else { return nil }
@@ -33,7 +48,7 @@ struct QuickLookFollowStatus: Equatable {
               let copyingValue = strictBool(dict["copying"]) else {
             return nil
         }
-        return QuickLookFollowStatus(paused: pausedValue, selected: selectedValue, copying: copyingValue)
+        return QuickLookFollowStatus(active: activeValue, paused: pausedValue, selected: selectedValue, copying: copyingValue)
     }
 }
 

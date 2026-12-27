@@ -119,11 +119,16 @@ enum DocumentOpenSupport {
         attributes: .concurrent
     )
     private static let concurrencySemaphore = DispatchSemaphore(value: 6)
+    private static let classificationSemaphore = DispatchSemaphore(value: 4)
     private static let maxResolutionHops = 16
-    /// Injectable test overrides for per-resolution timeout and slow-mount simulation (H14-10).
+    /// Injectable test overrides for per-resolution/classification timeouts and slow-mount simulation (H14-10, Q35-07, Q35-08).
     static var resolutionTimeoutForTesting: TimeInterval?
     static var resolverForTesting: ((URL) -> Result<URL, Error>)?
+    static var canonicalPathResolverForTesting: ((URL) -> String)?
+    static var classificationTimeoutForTesting: TimeInterval?
+    static var failureReasonClassifierForTesting: ((Error, URL?) -> IncidentReason)?
     private static let defaultResolutionTimeout: TimeInterval = 10.0
+    private static let defaultClassificationTimeout: TimeInterval = 1.5
 
     private struct FileIdentity: Hashable {
         let dev: dev_t
@@ -250,18 +255,26 @@ enum DocumentOpenSupport {
         return .failure(cocoaError(forPOSIX: ELOOP))
     }
 
-    /// Runs `resolveForOpening` off the main thread with bounded concurrency and a one-shot
-    /// per-resolution deadline so a stalled mount cannot wedge unrelated local opens (H14-10).
+    /// Runs `resolveForOpening` off the main thread with bounded concurrency and a single
+    /// monotonic per-resolution deadline shared by the timer and permit wait (H14-10, Q35-07).
     static func resolveForOpeningAsync(
         _ url: URL,
         timeout: TimeInterval? = nil,
         completion: @escaping (Result<URL, Error>) -> Void
     ) {
         let effectiveTimeout = max(0.05, timeout ?? resolutionTimeoutForTesting ?? defaultResolutionTimeout)
+        let deadline = DispatchTime.now() + effectiveTimeout
         let customResolver = resolverForTesting
         let settleLock = NSLock()
         var settled = false
         var timer: DispatchWorkItem?
+
+        func isExpiredOrSettled() -> Bool {
+            settleLock.lock()
+            let done = settled
+            settleLock.unlock()
+            return done || DispatchTime.now() >= deadline
+        }
 
         func finishOnce(_ result: Result<URL, Error>) {
             settleLock.lock()
@@ -280,31 +293,48 @@ enum DocumentOpenSupport {
         settleLock.lock()
         timer = timeoutWork
         settleLock.unlock()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + effectiveTimeout, execute: timeoutWork)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: deadline, execute: timeoutWork)
 
         ioQueue.async {
-            if concurrencySemaphore.wait(timeout: .now() + effectiveTimeout) == .timedOut {
+            if isExpiredOrSettled() {
+                finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                return
+            }
+            if concurrencySemaphore.wait(timeout: deadline) == .timedOut {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
             defer { concurrencySemaphore.signal() }
+            if isExpiredOrSettled() {
+                finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                return
+            }
             let result = customResolver?(url) ?? resolveForOpening(url)
             finishOnce(result)
         }
     }
 
     /// Resolves opening target AND one physical canonical path (resolving symlinked parent directories)
-    /// off the main thread with bounded concurrency and a per-resolution deadline (H10-05, H14-10).
+    /// off the main thread with bounded concurrency and a single monotonic deadline (H10-05, H14-10, Q35-07).
     static func resolveForOpeningWithCanonicalPathAsync(
         _ url: URL,
         timeout: TimeInterval? = nil,
         completion: @escaping (Result<(url: URL, canonicalPath: String), Error>) -> Void
     ) {
         let effectiveTimeout = max(0.05, timeout ?? resolutionTimeoutForTesting ?? defaultResolutionTimeout)
+        let deadline = DispatchTime.now() + effectiveTimeout
         let customResolver = resolverForTesting
+        let customCanonical = canonicalPathResolverForTesting
         let settleLock = NSLock()
         var settled = false
         var timer: DispatchWorkItem?
+
+        func isExpiredOrSettled() -> Bool {
+            settleLock.lock()
+            let done = settled
+            settleLock.unlock()
+            return done || DispatchTime.now() >= deadline
+        }
 
         func finishOnce(_ result: Result<(url: URL, canonicalPath: String), Error>) {
             settleLock.lock()
@@ -323,17 +353,29 @@ enum DocumentOpenSupport {
         settleLock.lock()
         timer = timeoutWork
         settleLock.unlock()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + effectiveTimeout, execute: timeoutWork)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: deadline, execute: timeoutWork)
 
         ioQueue.async {
-            if concurrencySemaphore.wait(timeout: .now() + effectiveTimeout) == .timedOut {
+            if isExpiredOrSettled() {
+                finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                return
+            }
+            if concurrencySemaphore.wait(timeout: deadline) == .timedOut {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
             defer { concurrencySemaphore.signal() }
+            if isExpiredOrSettled() {
+                finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                return
+            }
             let resolvedResult = customResolver?(url) ?? resolveForOpening(url)
+            if isExpiredOrSettled() {
+                finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                return
+            }
             let result = resolvedResult.map { resolved in
-                (url: resolved, canonicalPath: canonicalPhysicalPath(for: resolved))
+                (url: resolved, canonicalPath: customCanonical?(resolved) ?? canonicalPhysicalPath(for: resolved))
             }
             finishOnce(result)
         }
@@ -474,14 +516,66 @@ enum DocumentOpenSupport {
         return ErrorFeedback.capture(kind, error: error, scope: scope, reason: reason)
     }
 
-    /// Classifies failure kind and privacy-safe reason off the main thread.
-    static func classifyOpenFailureAsync(_ error: Error, for url: URL?, completion: @escaping (FailureKind, IncidentReason) -> Void) {
-        ioQueue.async {
-            let kind = failureKind(for: error)
-            let reason = failureReason(for: error, url: url)
+    /// Classifies failure kind and privacy-safe reason off the main thread with a bounded pool
+    /// and short deadline so a disconnected volume never stalls the original open-error notice (Q35-08).
+    static func classifyOpenFailureAsync(
+        _ error: Error,
+        for url: URL?,
+        timeout: TimeInterval? = nil,
+        completion: @escaping (FailureKind, IncidentReason) -> Void
+    ) {
+        let kind = failureKind(for: error)
+        let effectiveTimeout = max(0.05, timeout ?? classificationTimeoutForTesting ?? defaultClassificationTimeout)
+        let deadline = DispatchTime.now() + effectiveTimeout
+        let customClassifier = failureReasonClassifierForTesting
+        let settleLock = NSLock()
+        var settled = false
+        var timer: DispatchWorkItem?
+
+        func isExpiredOrSettled() -> Bool {
+            settleLock.lock()
+            let done = settled
+            settleLock.unlock()
+            return done || DispatchTime.now() >= deadline
+        }
+
+        func finishOnce(_ reason: IncidentReason) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let activeTimer = timer
+            timer = nil
+            settleLock.unlock()
+            activeTimer?.cancel()
             DispatchQueue.main.async {
                 completion(kind, reason)
             }
+        }
+
+        let timeoutWork = DispatchWorkItem {
+            finishOnce(.operationFailed)
+        }
+        settleLock.lock()
+        timer = timeoutWork
+        settleLock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: deadline, execute: timeoutWork)
+
+        ioQueue.async {
+            if isExpiredOrSettled() {
+                finishOnce(.operationFailed)
+                return
+            }
+            if classificationSemaphore.wait(timeout: deadline) == .timedOut {
+                finishOnce(.operationFailed)
+                return
+            }
+            defer { classificationSemaphore.signal() }
+            if isExpiredOrSettled() {
+                finishOnce(.operationFailed)
+                return
+            }
+            let reason = customClassifier?(error, url) ?? failureReason(for: error, url: url)
+            finishOnce(reason)
         }
     }
 
@@ -505,10 +599,12 @@ enum DocumentOpenSupport {
         if (incident.kind == .fileTooLarge || incident.isEncodingFailure), let targetURL, targetURL.isFileURL {
             return ("Open in External Editor", {
                 openInExternalEditor(targetURL) { error in
-                    let failureIncident = ErrorFeedback.capture(.link, error: error, scope: incident.scope)
+                    let failureIncident = ErrorFeedback.capture(.link, error: error, scope: incident.scope, stage: "external-editor")
                     ErrorFeedback.present(failureIncident, recoveryTitle: "Copy Document Path", recovery: {
                         if !DocumentPathClipboard.copy(targetURL) {
-                            chooseAnotherFile()
+                            // Q35-09: Keep the path locally selectable with contextual copy-failure feedback
+                            // rather than opening an unrelated file picker.
+                            DocumentFinderReveal.presentSelectablePathFallback(for: targetURL)
                         }
                     })
                 }
@@ -528,8 +624,10 @@ enum DocumentOpenSupport {
         task.arguments = arguments ?? ["-t", url.path]
         task.terminationHandler = { process in
             guard process.terminationStatus != 0 else { return }
+            // Q35-13: Record nonzero `/usr/bin/open` exit status under ExternalEditor domain
+            // (matching host editor recovery) instead of mislabeling it as a POSIX errno.
             let exitError = NSError(
-                domain: NSPOSIXErrorDomain,
+                domain: "com.xykong.Markdown.ExternalEditor",
                 code: Int(process.terminationStatus)
             )
             DispatchQueue.main.async {

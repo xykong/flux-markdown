@@ -363,11 +363,14 @@
 
 "Share attachment download link publicly" = "نشر رابط تنزيل المرفق";
 
-"Attachment submitted privately; only maintainers can retrieve it." = "تم إرسال المرفق بشكل خاص؛ يمكن للمشرفين فقط استرجاعه.";
+"Attachment submitted privately; maintainers retrieve it through audited access, and host administrators have storage access." = "تم إرسال المرفق بشكل خاص؛ يسترجعه المشرفون عبر وصول مُدقَّق، ويمتلك مسؤولو المضيف وصولًا إلى التخزين.";
 
 "A previous upload is saved. Continue to verify its receipt." = "تم حفظ رفع سابق. تابع للتحقق من إيصال الاستلام.";
 
-"Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Only maintainers can retrieve private files; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here." = "تُرسل المرفقات إلى FluxMarkdown ‏(t.xykong.cc) بشكل خاص افتراضيًا. يسترجعها المشرفون فقط ويعرض GitHub رقمًا مرجعيًا. حدد المشاركة العامة لنشر رابط تنزيل. تنتهي غير المرتبطة بعد 7 أيام والخاصة خلال 30 يومًا. يمكنك حذفها هنا.";
+"Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Maintainers retrieve private files through audited access, and host administrators have storage access; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here." = "تُرسل المرفقات إلى FluxMarkdown ‏(t.xykong.cc) بشكل خاص افتراضيًا. يسترجع المشرفون الملفات الخاصة عبر وصول مُدقَّق، ويمتلك مسؤولو المضيف وصولًا إلى التخزين؛ ويعرض GitHub رقمًا مرجعيًا فقط. حدد المشاركة العامة لنشر رابط تنزيل. تنتهي غير المرتبطة بعد 7 أيام والخاصة خلال 30 يومًا. يمكنك حذفها هنا.";
+
+"Opens the feedback window to review or exclude diagnostics locally before you confirm on GitHub." = "يفتح نافذة الملاحظات لمراجعة بيانات التشخيص أو استبعادها محليًا قبل التأكيد على GitHub.";
+"Opens the feedback window to review or exclude diagnostics and inspect the captured document locally before you confirm on GitHub." = "يفتح نافذة الملاحظات لمراجعة بيانات التشخيص أو استبعادها ومعاينة المستند الملتقط محليًا قبل التأكيد على GitHub.";
 
 "Diagram could not be copied or saved" = "تعذر نسخ المخطط أو حفظه";
 

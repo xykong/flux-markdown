@@ -368,11 +368,14 @@
 
 "Share attachment download link publicly" = "Share attachment download link publicly";
 
-"Attachment submitted privately; only maintainers can retrieve it." = "Attachment submitted privately; only maintainers can retrieve it.";
+"Attachment submitted privately; maintainers retrieve it through audited access, and host administrators have storage access." = "Attachment submitted privately; maintainers retrieve it through audited access, and host administrators have storage access.";
 
 "A previous upload is saved. Continue to verify its receipt." = "A previous upload is saved. Continue to verify its receipt.";
 
-"Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Only maintainers can retrieve private files; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here." = "Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Only maintainers can retrieve private files; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here.";
+"Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Maintainers retrieve private files through audited access, and host administrators have storage access; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here." = "Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Maintainers retrieve private files through audited access, and host administrators have storage access; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here.";
+
+"Opens the feedback window to review or exclude diagnostics locally before you confirm on GitHub." = "Opens the feedback window to review or exclude diagnostics locally before you confirm on GitHub.";
+"Opens the feedback window to review or exclude diagnostics and inspect the captured document locally before you confirm on GitHub." = "Opens the feedback window to review or exclude diagnostics and inspect the captured document locally before you confirm on GitHub.";
 
 "Diagram could not be copied or saved" = "Diagram could not be copied or saved";
 

@@ -1412,6 +1412,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         phase: IncidentPhase = .failed,
         error: Error? = nil,
         stage: String? = nil,
+        guidance: String? = nil,
         forGeneration generation: String? = nil,
         settingsOverrides: [String: Any]? = nil
     ) {
@@ -1452,10 +1453,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             forGeneration: generation,
             settingsOverrides: settingsOverrides
         )
-        attachFailureNotice(kind: kind, incident: incident, capturedResourceGen: activeImageResourceGeneration)
+        attachFailureNotice(kind: kind, incident: incident, guidanceOverride: guidance, capturedResourceGen: activeImageResourceGeneration)
     }
 
-    private func attachFailureNotice(kind: FailureKind, incident: ErrorIncident, capturedResourceGen: Int) {
+    private func attachFailureNotice(kind: FailureKind, incident: ErrorIncident, guidanceOverride: String? = nil, capturedResourceGen: Int) {
         let onDismiss: (() -> Void)?
         if kind == .images {
             pendingDeferredImageIncident = nil
@@ -1499,9 +1500,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }, dismissesOnRecovery: false, onDismiss: onDismiss, noticeGroupKey: groupKey)
         case .revealInFinder:
             weak var mountedNotice: IncidentNotice?
-            let revealGuidance = (kind == .previewLimit || kind == .previewLimitBeyondApp || kind == .search || kind == .link || kind == .images)
-                ? PreviewLimitNotice.revealGuidance
-                : nil
+            let revealGuidance = guidanceOverride
+                ?? ((kind == .previewLimit || kind == .previewLimitBeyondApp || kind == .search || kind == .link || kind == .images)
+                    ? PreviewLimitNotice.revealGuidance
+                    : nil)
             mountedNotice = IncidentNotice.attach(to: view, incident: incident, guidance: revealGuidance, recoveryTitle: PreviewLimitNotice.revealTitle, recovery: { [weak self] in
                 guard let self, let url = self.currentURL else { return }
                 if self.customFileRevealerForTesting != nil {
@@ -1516,9 +1518,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
             }, dismissesOnRecovery: false, onDismiss: onDismiss, noticeGroupKey: groupKey)
         case .openInApp:
-            let guidance = kind == .images ? unreadableImageCause?.guidance
-                : kind == .previewLimit && !followEligible ? PreviewLimitNotice.openInAppGuidance
-                : kind == .link ? "QuickLook preview does not support link navigation" : nil
+            let guidance = guidanceOverride
+                ?? (kind == .images ? unreadableImageCause?.guidance
+                    : kind == .previewLimit && !followEligible ? PreviewLimitNotice.openInAppGuidance
+                    : kind == .link ? "QuickLook preview does not support link navigation" : nil)
             let capturedDocGen = documentGeneration
             let capturedURL = currentURL
             let isLimitNotice = (kind == .previewLimit || kind == .previewLimitBeyondApp)
@@ -4704,7 +4707,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         os_log("Host also refused document search launch", log: logger, type: .error)
         if let searchLaunchFailureHandler { searchLaunchFailureHandler(); return }
-        showFailure(.search)
+        // Q35-14: Surface manual-open search guidance on the persistent notice rather than
+        // falling back to "Check the search expression" when Command-F never opened Find.
+        showFailure(.search, guidance: "Double-click the file, then press ⌘F to search.")
         showToast(
             message: NSLocalizedString("Search in FluxMarkdown", comment: "Search guidance title"),
             hint: NSLocalizedString("Double-click the file, then press ⌘F to search.", comment: "Search guidance after host refuses app launch"),
@@ -5636,10 +5641,24 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             if !isSameDocumentReload {
                 self.activeCopyGeneration = feedbackGeneration
             }
-            currentWebView.evaluateJavaScript(
-                "window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)', { sameDocument: \(isSameDocumentReload ? "true" : "false") });",
-                completionHandler: nil
-            )
+            // Q35-01: Apply desired Follow state AFTER announcing a new-document generation
+            // (`sameDocument: false` clears any queued pre-handshake toggle and advances JS's
+            // feedbackEpoch) and BEFORE `renderMarkdown(...)` mounts `FollowFile`.
+            let syncFollowScript: String
+            if !isSameDocumentReload {
+                let desiredFollow = self.followEligible
+                    && self.followState.enabled
+                    && (followSession == nil || self.followState.session == followSession)
+                syncFollowScript = " window.setQuickLookFollow && window.setQuickLookFollow(\(desiredFollow ? "true" : "false"));"
+            } else {
+                syncFollowScript = ""
+            }
+            let generationScript = "window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)', { sameDocument: \(isSameDocumentReload ? "true" : "false") });\(syncFollowScript)"
+            if let runner = self.evalScriptRunnerForTesting {
+                runner(generationScript) { _, _ in }
+            } else {
+                currentWebView.evaluateJavaScript(generationScript, completionHandler: nil)
+            }
             self.logDiagnosticStage(.renderStarted)
 
             // Per-render owner binds deadline, selection probe, and completion together with
@@ -6658,10 +6677,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         activeWebView.readingZoom = activeWebView.readingZoom
                     }
                 }
-                // Synchronize Follow state queued before renderer handshake completed and ensure
-                // live Follow status polling runs once this WebView is ready (Q23-07).
-                let followEnabled = followState.enabled ? "true" : "false"
-                webView?.evaluateJavaScript("window.setQuickLookFollow && window.setQuickLookFollow(\(followEnabled));", completionHandler: nil)
+                // Q35-01: Only push pre-render `setQuickLookFollow` directly at handshake if no
+                // initial render is about to announce `setFeedbackGeneration(..., { sameDocument: false })`
+                // (otherwise `renderPendingMarkdown` applies the live Follow state right after the
+                // generation announcement so JS never clears the queued toggle).
+                if hasCommittedUsableRenderForCurrentDocument {
+                    let followEnabled = followState.enabled ? "true" : "false"
+                    let syncScript = "window.setQuickLookFollow && window.setQuickLookFollow(\(followEnabled));"
+                    if let runner = evalScriptRunnerForTesting {
+                        runner(syncScript) { _, _ in }
+                    } else {
+                        webView?.evaluateJavaScript(syncScript, completionHandler: nil)
+                    }
+                }
                 if followState.enabled && pollingTimer == nil && !initialPreparationInFlight {
                     startPollingTimer()
                 }
@@ -7319,6 +7347,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 guard error == nil,
                       let status = QuickLookFollowStatus.decode(result, requirePaused: true) else {
                     self.handleFollowStatusProbeFailure(in: session, capturedDocGen: capturedDocGen, url: url, error: error)
+                    return
+                }
+                // Q35-01: Reconcile JS `active` status with Swift's `followState.enabled` so an
+                // inactive renderer FollowFile never leaves the toolbar stuck on "Stop Following"
+                // while every subsequent append cancels with `followInactive`.
+                if status.active == false {
+                    guard self.hasCommittedUsableRenderForCurrentDocument else { return }
+                    let resyncScript = "window.setQuickLookFollow && window.setQuickLookFollow(true);"
+                    if let runner = self.evalScriptRunnerForTesting {
+                        runner(resyncScript) { _, _ in }
+                    } else {
+                        activeWebView.evaluateJavaScript(resyncScript, completionHandler: nil)
+                    }
+                    let inactiveErr = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+                    self.handleFollowStatusProbeFailure(in: session, capturedDocGen: capturedDocGen, url: url, error: inactiveErr)
                     return
                 }
                 self.followState.statusProbeSucceeded()
