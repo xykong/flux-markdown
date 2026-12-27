@@ -1,7 +1,7 @@
 interface SVGMetrics { width: number; height?: number; textWidthInEm?: number }
 
 export function parseSVGLengthPx(value: string | null): number | undefined {
-    const match = value?.trim().match(/^([\d.]+)(px|pt|pc|in|cm|mm)?$/i);
+    const match = value?.trim().match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(px|pt|pc|in|cm|mm)?$/i);
     if (!match) return undefined;
     const number = Number(match[1]) * ({px:1,pt:96/72,pc:16,in:96,cm:96/2.54,mm:96/25.4}[match[2]?.toLowerCase() || 'px'] || 1);
     return Number.isFinite(number) && number > 0 ? number : undefined;
@@ -155,7 +155,7 @@ function metricsForSVG(svg: SVGSVGElement): SVGMetrics | undefined {
     // This is metadata, not computed CSS: no external styles/fonts are fetched.
     const declarations = Array.from(svg.querySelectorAll('style, [style], [font-size]'))
         .flatMap(node => [node.localName === 'style' ? node.textContent || '' : node.getAttribute('style') || '', `font-size:${node.getAttribute('font-size') || ''}`]).join(';');
-    const values = Array.from(declarations.matchAll(/font-size\s*:\s*([\d.]+)\s*(px|pt|pc|em|rem|%)?(?=\s*[;}!]|\s*$)/gi));
+    const values = Array.from(declarations.matchAll(/font-size\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*(px|pt|pc|em|rem|%)?(?=\s*[;}!]|\s*$)/gi));
     let font = 16;
     for (const match of values) {
         if (!match[2] || /^(px|pt|pc)$/i.test(match[2])) font = Math.max(font, pixels(match[1] + (match[2] || 'px')) || 16);

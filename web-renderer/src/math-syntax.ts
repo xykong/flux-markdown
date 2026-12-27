@@ -524,8 +524,12 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
     }
 
     md.core.ruler.before('normalize', 'flux_math_original_lines', state => {
-        (state.env as { __fluxMathOriginalLines?: string[] }).__fluxMathOriginalLines =
-            state.src.match(/[^\r\n]*(?:\r\n|\r|\n|$)/g) || [];
+        const mathEnv = state.env as {
+            __fluxMathOriginalLines?: string[];
+            __fluxMathScannedRefDefs?: Set<string>;
+        };
+        mathEnv.__fluxMathOriginalLines = state.src.match(/[^\r\n]*(?:\r\n|\r|\n|$)/g) || [];
+        delete mathEnv.__fluxMathScannedRefDefs;
     });
 
     md.inline.ruler.before('escape', 'flux_math_inline', (state, silent) => {
@@ -665,7 +669,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 if (htmlTag && (KNOWN_INLINE_HTML_TAG_NAMES.has(htmlTag.name) || htmlTag.hasQuotedAttr)) {
                     if (!htmlTag.closing && VOID_HTML_TAG_NAMES.has(htmlTag.name)) {
                         const prefix = state.src.slice(start + 1, from);
-                        const currencyHead = /^\d[\d,]*(?:\.\d+)?/.exec(prefix);
+                        const currencyHead = /^\d+(?:,\d+)*(?:\.\d+)?/.exec(prefix);
                         if (currencyHead) {
                             const tail = prefix.slice(currencyHead[0].length);
                             const validBoundary = tail.length === 0
@@ -865,7 +869,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             // inner `$...$` formula (e.g. `售价 $5，面积为$x^2$。` or `السعر $5، والصيغة:$x^2$`) (W24-08, W31-05).
             const between = state.src.slice(start + 1, candidateClose);
             const innerBody = state.src.slice(candidateClose + 1, innerClose);
-            const currencyAmount = /^\d[\d,]*(?:\.\d+)?/.exec(between);
+            const currencyAmount = /^\d+(?:,\d+)*(?:\.\d+)?/.exec(between);
             // Recognize Unicode math letters and symbols (e.g. Greek `θ`, `π`, `∑`) as valid inner
             // formula payloads alongside ASCII letters/digits/backslashes (W25-08).
             if (currencyAmount && /[\p{L}\p{N}\p{Sm}\\]/u.test(innerBody)) {
@@ -920,22 +924,24 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                         .replace(/(\*{1,3})(?=[^\s*$])([^$]*?[^\s*$])\1/g, ' $2 ')
                         .replace(/(^|[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘])(_{1,3})(?=[^\s_$])([^$]*?[^\s_$])\2(?=$|[\s,，،;；؛:：.。۔!！?？؟\-–—、)\]}"'”’])/g, '$1 $3 ');
                     const hasMathSyntaxBase = /[\\^_=+*]/.test(restWithoutEmphasis);
-                    // F-09: Recognize a prose-labelled formula after a currency clause (e.g.
-                    // `Price $5. Total=$x^2$.`, `售价 $5，折后价=$x$。`) where a single trailing
-                    // assignment `=` precedes a complete inner `$...$` formula, while keeping
-                    // genuine `$5 + x$`, `$5/x$`, and `$5 = y$` math untouched.
+                    // F-09 & R40 F-08: Recognize a prose-labelled formula after a currency clause
+                    // (e.g. `Price $5. Total=$x^2$.`, `Price $5, y=$x$.`, `Prix $5, coût=$x$.`,
+                    // `售价 $5，折后价=$x$。`) where a trailing assignment `=` precedes a complete
+                    // inner `$...$` formula, while keeping genuine `$5 + x$`, `$5/x$`, and `$5 = y$`
+                    // math untouched.
                     const trailingLabelEq = /^([\s\S]*?)[\s]*=$/.exec(restWithoutEmphasis);
                     const prefixBeforeEq = trailingLabelEq ? trailingLabelEq[1] : restWithoutEmphasis;
+                    const unicodeProseWordRe = /(?:^|[\s,،;؛:(\[{'"“‘\-–—.!?。！？])(\p{L}\p{M}*\p{L}[\p{L}\p{M}]*)(?=$|[\s,،.;؛:!?؟)\]}'"”’\-–—])/u;
                     const hasProseClauseBeforeEq = trailingLabelEq !== null && (
                         /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}，。；：！？、،؛؟۔]/u.test(prefixBeforeEq)
-                        || /(?:^|[\s,،;؛:(\[{'"“‘\-–—.!?。！？])([A-Za-z]{2,})(?=$|[\s,،.;؛:!?؟)\]}'"”’\-–—])/.test(prefixBeforeEq)
+                        || unicodeProseWordRe.test(prefixBeforeEq)
                         || (/^[.,，،;；؛:：。۔!！?？؟]/.test(rawRest) && /\S/.test(prefixBeforeEq.replace(/^[.,，،;；؛:：。۔!！?？؟\s]+/, '')))
                     );
                     const effectiveRest = hasProseClauseBeforeEq ? prefixBeforeEq : restWithoutEmphasis;
                     const hasMathSyntax = hasProseClauseBeforeEq ? /[\\^_=+*]/.test(effectiveRest) : hasMathSyntaxBase;
                     if (!hasMathSyntax) {
                         const hasCjkOrProsePunct = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}，。；：！？、،؛؟۔]/u.test(effectiveRest);
-                        const hasProseWord = /(?:^|[\s,،;؛:(\[{'"“‘\-–—.!?。！？])([A-Za-z]{2,})(?=$|[\s,،.;؛:!?؟)\]}'"”’\-–—])/.test(effectiveRest);
+                        const hasProseWord = unicodeProseWordRe.test(effectiveRest);
                         const endsWithClausePunct = /[，,،;:；؛：.۔!?؟。！？]$/.test(rest);
                         if (hasMarkdownLink || hasCjkOrProsePunct || hasProseWord || endsWithClausePunct || hasProseClauseBeforeEq) {
                             return true;
@@ -973,7 +979,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         };
         const currencyLinkDestContains = (candidateClose: number): boolean => {
             const between = state.src.slice(start + 1, candidateClose);
-            const currencyAmount = /^\d[\d,]*(?:\.\d+)?/.exec(between);
+            const currencyAmount = /^\d+(?:,\d+)*(?:\.\d+)?/.exec(between);
             if (!currencyAmount) return false;
             const afterCurrency = between.slice(currencyAmount[0].length);
             if (!afterCurrency || !/^[\s/,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(afterCurrency)) {
@@ -1342,48 +1348,91 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             }
             return false;
         };
-        // F-10: Lazily collect CommonMark link reference definitions anywhere in the document
-        // (outside fenced code blocks) so standalone reference links/images (`[Manual][doc]`,
-        // `[Manual][]`, `[Manual]`, `![Alt][doc]`) between an unmatched `$$` opener and a later
-        // paired `$$...$$` block are recognized even when `[doc]: url` appears later in the file.
-        let scannedDocumentRefDefs: Set<string> | null = null;
+        // F-10 & R40 F-07: Lazily index CommonMark link reference definitions ONCE per parse
+        // on `state.env` (respecting blockquote container and fenced-code boundaries) while
+        // consulting live `state.env.references` separately, avoiding O(blocks * lines) rescans.
         const hasDocumentReferenceDefinition = (rawLabel: string): boolean => {
             const normalized = state.md.utils.normalizeReference(rawLabel);
             if (!normalized) return false;
-            const envRefs = (state.env as { references?: Record<string, unknown> } | undefined)?.references;
-            if (envRefs && Object.prototype.hasOwnProperty.call(envRefs, normalized)) {
+            const envObj = state.env as {
+                references?: Record<string, unknown>;
+                __fluxMathScannedRefDefs?: Set<string>;
+            } | undefined;
+            if (envObj?.references && Object.prototype.hasOwnProperty.call(envObj.references, normalized)) {
                 return true;
             }
+            let scannedDocumentRefDefs = envObj?.__fluxMathScannedRefDefs;
             if (!scannedDocumentRefDefs) {
                 scannedDocumentRefDefs = new Set<string>();
+                const docLines = state.src.split('\n');
+                const peelQuotePrefix = (raw: string): { quoteDepth: number; indent: number; trimmed: string } => {
+                    let pos = 0;
+                    let quoteDepth = 0;
+                    while (pos < raw.length) {
+                        let sp = 0;
+                        let p = pos;
+                        while (p < raw.length && raw[p] === ' ' && sp < 3) { p++; sp++; }
+                        if (p < raw.length && raw[p] === '>') {
+                            quoteDepth++;
+                            p++;
+                            if (p < raw.length && (raw[p] === ' ' || raw[p] === '\t')) p++;
+                            pos = p;
+                            continue;
+                        }
+                        break;
+                    }
+                    let indent = 0;
+                    let p = pos;
+                    while (p < raw.length) {
+                        if (raw[p] === ' ') { indent++; p++; }
+                        else if (raw[p] === '\t') { indent += 4 - (indent % 4); p++; }
+                        else break;
+                    }
+                    return { quoteDepth, indent, trimmed: raw.slice(p).trimEnd() };
+                };
                 let inFenceChar: '`' | '~' | null = null;
                 let inFenceLen = 0;
-                for (let li = 0; li < state.lineMax; li++) {
-                    const indent = state.sCount[li] - state.blkIndent;
-                    const rawLine = state.src.slice(state.bMarks[li] + state.tShift[li], state.eMarks[li]).trim();
+                let inFenceQuoteDepth = 0;
+                for (let li = 0; li < docLines.length; li++) {
+                    const parsed = peelQuotePrefix(docLines[li]);
                     if (inFenceChar) {
-                        if (indent < 4 && rawLine.length >= inFenceLen && [...rawLine].every(ch => ch === inFenceChar)) {
+                        if (parsed.quoteDepth < inFenceQuoteDepth) {
                             inFenceChar = null;
                             inFenceLen = 0;
+                        } else {
+                            if (
+                                parsed.quoteDepth === inFenceQuoteDepth
+                                && parsed.indent < 4
+                                && parsed.trimmed.length >= inFenceLen
+                                && [...parsed.trimmed].every(ch => ch === inFenceChar)
+                            ) {
+                                inFenceChar = null;
+                                inFenceLen = 0;
+                            }
+                            continue;
                         }
-                        continue;
                     }
-                    if (indent >= 4) continue;
+                    if (parsed.indent >= 4) continue;
+                    const rawLine = parsed.trimmed;
                     const fBack = /^(`{3,})[^`]*$/.exec(rawLine);
-                    if (fBack) { inFenceChar = '`'; inFenceLen = fBack[1].length; continue; }
+                    if (fBack) { inFenceChar = '`'; inFenceLen = fBack[1].length; inFenceQuoteDepth = parsed.quoteDepth; continue; }
                     const fTilde = /^(~{3,})/.exec(rawLine);
-                    if (fTilde) { inFenceChar = '~'; inFenceLen = fTilde[1].length; continue; }
+                    if (fTilde) { inFenceChar = '~'; inFenceLen = fTilde[1].length; inFenceQuoteDepth = parsed.quoteDepth; continue; }
                     const defMatch = /^\[((?:\\.|[^\]\\])+)\]:[ \t]*(.*)$/.exec(rawLine);
                     if (!defMatch) continue;
                     let destPart = defMatch[2].trim();
-                    if (!destPart && li + 1 < state.lineMax) {
-                        destPart = state.src.slice(state.bMarks[li + 1] + state.tShift[li + 1], state.eMarks[li + 1]).trim();
+                    if (!destPart && li + 1 < docLines.length) {
+                        const nextParsed = peelQuotePrefix(docLines[li + 1]);
+                        if (nextParsed.quoteDepth === parsed.quoteDepth && nextParsed.indent < 4) {
+                            destPart = nextParsed.trimmed.trim();
+                        }
                     }
                     if (destPart && !destPart.startsWith('[')) {
                         const key = state.md.utils.normalizeReference(defMatch[1]);
                         if (key) scannedDocumentRefDefs.add(key);
                     }
                 }
+                if (envObj) envObj.__fluxMathScannedRefDefs = scannedDocumentRefDefs;
             }
             return scannedDocumentRefDefs.has(normalized);
         };
@@ -1430,73 +1479,43 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 return hasDocumentReferenceDefinition(refLabel.length > 0 ? refLabel : label);
             }
             if (candidate[q] !== '(') return false;
-            const destOpen = q;
-            let r = destOpen + 1;
-            let parenDepth = 1;
-            let inAngle = false;
-            let titleQuote: '"' | "'" | null = null;
-            while (r < candidate.length && parenDepth > 0) {
-                const rc = candidate[r];
-                if (rc === '\\') { r += 2; continue; }
-                if (titleQuote) {
-                    if (rc === titleQuote) titleQuote = null;
-                    r++;
-                    continue;
-                }
-                if (inAngle) {
-                    if (rc === '>') inAngle = false;
-                    r++;
-                    continue;
-                }
-                if (rc === '<' && r === destOpen + 1) { inAngle = true; r++; continue; }
-                if ((rc === '"' || rc === "'") && r > destOpen + 1 && /\s/.test(candidate[r - 1])) {
-                    titleQuote = rc;
-                    r++;
-                    continue;
-                }
-                if (rc === '(') parenDepth++;
-                else if (rc === ')') parenDepth--;
-                r++;
-            }
-            if (parenDepth !== 0 || r !== candidate.length) return false;
-            const destInner = candidate.slice(destOpen + 1, r - 1).trim();
-            if (!destInner) return false;
-            if (isImg) return true;
-            // W35-02: Parse CommonMark destination + optional title so extensionless relative
-            // link destinations (`[Manual](README)`, `[Manual](README "Manual")`) are recognized
-            // while math expressions like `[x](a + b)` or `[f](x)` remain rejected.
-            let destHead = '';
-            let remainder = '';
-            if (destInner.startsWith('<')) {
-                const closeAngle = destInner.indexOf('>');
-                if (closeAngle < 1) return false;
-                destHead = destInner.slice(0, closeAngle + 1);
-                remainder = destInner.slice(closeAngle + 1).trim();
-            } else {
-                const wsIdx = destInner.search(/\s/);
-                if (wsIdx >= 0) {
-                    destHead = destInner.slice(0, wsIdx);
-                    remainder = destInner.slice(wsIdx).trim();
-                } else {
-                    destHead = destInner;
-                }
-            }
-            if (!destHead) return false;
+            // W35-02 & R40 F-09: Use MarkdownIt's CommonMark link destination/title parsers
+            // with a Unicode-aware distinction between links (`[Manual](指南)`, `[Manual](README)`)
+            // and bracketed math (`[x](a + b)`, `[f](x)`, `[f](α)`).
+            let posAfterOpen = q + 1;
+            while (posAfterOpen < candidate.length && /[ \t]/.test(candidate[posAfterOpen])) posAfterOpen++;
+            const rawAngleDest = candidate[posAfterOpen] === '<';
+            const parsedDest = state.md.helpers.parseLinkDestination(candidate, posAfterOpen, candidate.length);
+            if (!parsedDest.ok) return false;
+            let afterDest = parsedDest.pos;
+            const wsStart = afterDest;
+            while (afterDest < candidate.length && /[ \t]/.test(candidate[afterDest])) afterDest++;
             let hasValidTitle = false;
-            if (remainder.length > 0) {
-                hasValidTitle = /^"(?:\\.|[^"\\])*"$/.test(remainder)
-                    || /^'(?:\\.|[^'\\])*'$/.test(remainder)
-                    || /^\((?:\\.|[^()\\])*\)$/.test(remainder);
-                if (!hasValidTitle) return false;
+            if (afterDest < candidate.length && candidate[afterDest] !== ')') {
+                if (afterDest === wsStart) return false;
+                const parsedTitle = state.md.helpers.parseLinkTitle(candidate, afterDest, candidate.length);
+                if (!parsedTitle.ok) return false;
+                hasValidTitle = true;
+                afterDest = parsedTitle.pos;
+                while (afterDest < candidate.length && /[ \t]/.test(candidate[afterDest])) afterDest++;
             }
-            if (destHead.startsWith('<') || /[/.:#?]/.test(destHead)) {
+            if (afterDest !== candidate.length - 1 || candidate[afterDest] !== ')') return false;
+            const destStr = parsedDest.str;
+            if (!destStr) return false;
+            if (isImg) return true;
+            if (rawAngleDest || /[/.:#?]/.test(destStr)) {
                 return true;
             }
             if (/[\\^_=+*]/.test(label)) return false;
-            if (hasValidTitle && /^[^\s<>()]+$/.test(destHead)) {
+            if (hasValidTitle && !/[\s<>()]/.test(destStr)) {
                 return true;
             }
-            return /^[A-Za-z0-9._~%-]{2,}$/.test(destHead);
+            if (/[\\^_=+*<>()[\]\s]|\p{Sm}/u.test(destStr)) return false;
+            if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(destStr)) {
+                return true;
+            }
+            return /^[\p{L}\p{M}\p{N}._~%-]+$/u.test(destStr)
+                && (destStr.match(/[\p{L}\p{N}._~%-]/gu)?.length ?? 0) >= 2;
         };
         const startsIndependentFencedBlock = (lineIdx: number, candidate: string, afterBlank: boolean): boolean => {
             if (state.sCount[lineIdx] - state.blkIndent >= 4) return false;
@@ -1919,25 +1938,32 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 const nestedRaw = `${fenceMark}${token.info}\n${fenceBody}${fenceMark}`;
                 token.meta = { payload: token.content, raw, nestedRaw, display: true } satisfies MathMeta;
             }
+            if (token.type === 'html_block' && token.map && /^[ \t]*<math(?=[\s>])/i.test(token.content)) {
+                const rawOriginalHtmlBlock = originalLines.slice(token.map[0], token.map[1]).join('').replace(/(?:\r\n|\r|\n)$/, '');
+                token.meta = Object.assign({}, token.meta, { rawOriginalHtmlBlock });
+            }
             if (token.type === 'inline') {
                 collectInlineChildren(token.children || [], token, sourceRange, table, tableStart, token.content, 0);
             } else if (token.type.startsWith('flux_math_')) {
                 registerMathToken(token, token, sourceRange, table, tableStart);
             }
         }
-        // Release per-parse line array immediately so reused parser instances never retain old document text (W10-06).
+        // Release per-parse line array and reference index immediately so reused parser instances never retain old document state (W10-06, R40 F-07).
         delete mathEnv.__fluxMathOriginalLines;
+        delete (mathEnv as { __fluxMathScannedRefDefs?: Set<string> }).__fluxMathScannedRefDefs;
     });
     const render: NonNullable<typeof md.renderer.rules.text> = (tokens, index) => {
         const token = tokens[index];
         const meta = token.meta as MathMeta | undefined;
         const display = meta?.display === true || token.type === 'flux_math_block';
         const raw = meta?.raw ?? token.content ?? '';
-        const tag = display ? 'div' : 'span';
+        const inInlineToken = token.type !== 'flux_math_block';
+        const tag = display && !inInlineToken ? 'div' : 'span';
+        const baseClass = display && inInlineToken ? 'flux-math-source flux-math-display-inline' : 'flux-math-source';
         if (!meta?.source) {
-            return `<${tag} class="flux-math-source math-error" data-math-failure="output" data-flux-unregistered-math="true">${md.utils.escapeHtml(raw)}</${tag}>`;
+            return `<${tag} class="${baseClass} math-error" data-math-failure="output" data-flux-unregistered-math="true">${md.utils.escapeHtml(raw)}</${tag}>`;
         }
-        return `<${tag} class="flux-math-source" data-math-id="${meta.source.id}">${md.utils.escapeHtml(raw)}</${tag}>`;
+        return `<${tag} class="${baseClass}" data-math-id="${meta.source.id}">${md.utils.escapeHtml(raw)}</${tag}>`;
     };
     md.renderer.rules.flux_math_inline = render;
     md.renderer.rules.flux_math_block = render;

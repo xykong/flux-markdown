@@ -51,8 +51,8 @@ export function hideLinkStatusBar(): void {
     bar.textContent = '';
 }
 
-export function installLinkStatusBar(): void {
-    document.addEventListener('mouseover', (e: MouseEvent) => {
+export function installLinkStatusBar(): () => void {
+    const onMouseOver = (e: MouseEvent) => {
         const target = e.target as HTMLElement | null;
         const anchor = target?.closest('a') as HTMLAnchorElement | null;
         const bar = resolveLinkStatusBar();
@@ -70,9 +70,9 @@ export function installLinkStatusBar(): void {
         } else {
             bar.classList.remove('visible');
         }
-    });
+    };
 
-    document.addEventListener('mouseout', (e: MouseEvent) => {
+    const onMouseOut = (e: MouseEvent) => {
         const bar = resolveLinkStatusBar();
         if (!bar) return;
 
@@ -84,5 +84,12 @@ export function installLinkStatusBar(): void {
         if (relatedTarget && anchor.contains(relatedTarget)) return;
 
         bar.classList.remove('visible');
-    });
+    };
+
+    document.addEventListener('mouseover', onMouseOver);
+    document.addEventListener('mouseout', onMouseOut);
+    return () => {
+        document.removeEventListener('mouseover', onMouseOver);
+        document.removeEventListener('mouseout', onMouseOut);
+    };
 }

@@ -72,6 +72,10 @@ describe('Codex Round 6 Web Renderer Regressions (W6-01..W6-28)', () => {
         if (typeof window.resetDocumentSurface === 'function') {
             window.resetDocumentSurface();
         }
+        const disposeKey = Symbol.for('flux.markdown.rendererDocumentListeners');
+        const host = document as Document & { [key: symbol]: (() => void) | undefined };
+        host[disposeKey]?.();
+        delete host[disposeKey];
     });
 
     test('W6-01: inline footnotes containing math render cleanly across app, quicklook, and finder without crashing', async () => {

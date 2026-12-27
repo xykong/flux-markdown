@@ -462,6 +462,7 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
             if (Array.from(block.querySelectorAll('.typst-placeholder')).some(el => isRendererOwned(el, 'typst-placeholder'))) return;
         }
         const inlineMath = math !== undefined && block.tagName === 'SPAN';
+        const displayInlineMath = inlineMath && block.classList.contains('flux-math-display-inline');
         const tools = document.createElement(inlineMath ? 'span' : 'div'); tools.className = 'block-copy-tools';
         markRendererOwned(tools, 'ui-control');
         const button = document.createElement('button'); button.type = 'button'; button.textContent = '⧉';
@@ -473,7 +474,8 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
             wrapper = document.createElement(inlineMath ? 'span' : 'div'); wrapper.className = 'block-copy-host';
             markRendererOwned(wrapper, 'ui-wrapper');
             if (math !== undefined) wrapper.classList.add('math-copy-host');
-            if (inlineMath) wrapper.classList.add('math-copy-inline');
+            if (displayInlineMath) wrapper.classList.add('math-copy-display-inline');
+            else if (inlineMath) wrapper.classList.add('math-copy-inline');
             // Preserve a presentation-only gutter line attribute on display math copy wrappers
             // without duplicating authoritative `[data-source-line]` navigation targets (W7-21).
             if (math !== undefined && !inlineMath) {

@@ -11,7 +11,7 @@ export function installMathLayout(root: HTMLElement): () => void {
             if (originalMathSource(node) === undefined) return [];
             const svg = node.querySelector('svg');
             if (!svg) return [];
-            if (node.tagName === 'DIV') {
+            if (node.tagName === 'DIV' || node.classList.contains('flux-math-display-inline')) {
                 return [node, ...node.querySelectorAll<HTMLElement>('mjx-container')].map(surface => ({
                     node:surface, inline:false, oversized:surface.clientWidth > 0 && surface.scrollWidth > surface.clientWidth + 1
                         && ['auto', 'scroll'].includes(getComputedStyle(surface).overflowX),

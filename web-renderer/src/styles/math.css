@@ -3,15 +3,20 @@
     direction: ltr;
     unicode-bidi: isolate;
 }
-div.flux-math-source {
+div.flux-math-source,
+span.flux-math-source.flux-math-display-inline {
     max-width: 100%;
     min-width: 0;
     overflow-x: auto;
     overflow-y: hidden;
     text-align: center;
 }
+span.flux-math-source.flux-math-display-inline {
+    display: block;
+}
 /* Preserve literal multiline math fence formatting and indentation when typesetting is disabled or unavailable (W28-14). */
-div.flux-math-source:not(.flux-math) {
+div.flux-math-source:not(.flux-math),
+span.flux-math-source.flux-math-display-inline:not(.flux-math) {
     white-space: pre-wrap;
     text-align: left;
 }
@@ -63,6 +68,9 @@ span.math-inline-overflow {
 /* Inline tools sit below the baseline instead of covering the formula. */
 .math-copy-inline > .block-copy-tools {
     top: 100%;
+}
+span.math-copy-host.math-copy-display-inline {
+    display: block;
 }
 /* Recovery instructions remain in flow, including at narrow window widths. */
 .math-copy-host > .block-copy-tools[data-copy-state="error"] {

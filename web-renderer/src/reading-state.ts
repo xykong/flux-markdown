@@ -9,7 +9,7 @@ import { findSourceLineTarget } from './position-navigation';
 import { updateReadingControlsLayout, shellElementById } from './reading-controls';
 import { findElementByAnchor, findElementByExactId } from './anchor-navigation';
 
-export interface ReadingState { id: string; hash: string; index: number; top: number; scrollY: number; zoom: number; sourceLine?: number; mode?: 'preview' | 'source' }
+export interface ReadingState { id: string; hash: string; index: number; top: number; scrollY: number; zoom: number; sourceLine?: number; mode?: 'preview' | 'source'; kind?: 'heading' | 'block' }
 let documentId='';
 let committedDocumentId='';
 let localDocumentIdentity='';
@@ -174,7 +174,13 @@ export function captureReadingState(): ReadingState {
     const capturedZoom = hasQueuedDocumentZoom()
         ? getCurrentReadingZoom()
         : (parseFloat(root?.style.getPropertyValue('zoom') || '') || getCurrentReadingZoom());
-    const state: ReadingState={id:target?.id || '',hash:target?fingerprint(target):'',index:Math.max(0,list.indexOf(target)),top:(target && readingRect(target).top) || 0,scrollY:window.scrollY,zoom:capturedZoom,mode:isSource?'source':'preview'};
+    const isHeadingBlock = (el: HTMLElement | undefined): boolean => {
+        if (!el) return false;
+        return isSource
+            ? (el.classList.contains('source-diff-line') && Boolean(el.getAttribute('id')?.trim() || el.getAttribute('data-heading-slug')?.trim()))
+            : /^H[1-6]$/.test(el.tagName);
+    };
+    const state: ReadingState={id:target?.id || '',hash:target?fingerprint(target):'',index:Math.max(0,list.indexOf(target)),top:(target && readingRect(target).top) || 0,scrollY:window.scrollY,zoom:capturedZoom,mode:isSource?'source':'preview',kind:isHeadingBlock(target)?'heading':'block'};
     if(sourceLine!==undefined)state.sourceLine=sourceLine;
     return state;
 }
@@ -268,11 +274,18 @@ export function restoreReadingState(
         currentMode === 'source'
             ? (el.classList.contains('source-diff-line') && Boolean(el.getAttribute('id')?.trim() || el.getAttribute('data-heading-slug')?.trim()))
             : /^H[1-6]$/.test(el.tagName);
+    // R40 F-14: Check matching heading fingerprints within the slug family when the saved target
+    // was a heading (or legacy snapshot without `kind`) even if a non-heading element (e.g. an
+    // explicitly anchored `<div id="news">`) later inherited the heading's original ID, while
+    // leaving explicitly anchored non-heading snapshots (`kind === 'block'`) bound to their ID.
     if (
         sameView
         && target
         && state.hash
-        && isHeadingCandidate(target)
+        && (
+            state.kind === 'heading'
+            || (state.kind === undefined && (isHeadingCandidate(target) || Boolean(state.id.trim())))
+        )
         && fingerprint(target) !== state.hash
     ) {
         // W27-04: Preserve unsuffixed numbered slugs (e.g. `# Chapter 1` -> `chapter-1`, shifted to
@@ -416,7 +429,7 @@ export function restoreReadingState(
     restoring=false;
     saveReadingState();return true;
 }
-function isHistorySurfaceCommitted(): boolean {
+export function isHistorySurfaceCommitted(): boolean {
     if (isFeedbackCommitPending()) return false;
     // Guard local-identity-only switches as well as native documentId switches so clicking an
     // old file's anchor while a new file is still parsing/loading cannot pollute the new file's
@@ -786,7 +799,11 @@ export function jumpToReadingTarget(target: Element, beforeOverride?: ReadingSta
     const margin=viewportScrollMarginTop(target, root, zoom) ?? 0;
     const delta=readingRect(target).top-margin;
     const parsedLine=Number(block.getAttribute('data-source-line') || '');
-    const after:ReadingState={id:block.id,hash:fingerprint(block as HTMLElement),index:Math.max(0,list.indexOf(block as HTMLElement)),top:readingRect(block).top-delta,scrollY:Math.max(0,window.scrollY+delta),zoom,mode:root?.classList.contains('source-mode')?'source':'preview'};
+    const isSourceMode = !!root?.classList.contains('source-mode');
+    const isHeadingBlock = isSourceMode
+        ? (block.classList.contains('source-diff-line') && Boolean(block.getAttribute('id')?.trim() || block.getAttribute('data-heading-slug')?.trim()))
+        : /^H[1-6]$/.test(block.tagName);
+    const after:ReadingState={id:block.id,hash:fingerprint(block as HTMLElement),index:Math.max(0,list.indexOf(block as HTMLElement)),top:readingRect(block).top-delta,scrollY:Math.max(0,window.scrollY+delta),zoom,mode:isSourceMode?'source':'preview',kind:isHeadingBlock?'heading':'block'};
     if(Number.isInteger(parsedLine) && parsedLine>0)after.sourceLine=parsedLine;
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     const immediate = reduced || (rendering && renderDomCommitted);

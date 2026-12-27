@@ -1001,6 +1001,43 @@ converter.addRule('flux-subscript', {
     filter: node => node.nodeName === 'SUB',
     replacement: (content, node) => serializeInlineScript('sub', '~', content, node),
 });
+// R40 F-11: Preserve double-tilde strikethrough (`~~`), insertion (`++`), and highlight (`==`)
+// semantics during DOM-to-Markdown conversion so deleted text never degrades into `~sub~` and
+// insertion/mark semantics survive round-tripping, falling back to inline HTML on delimiter collisions.
+function serializeInlineDelimited(
+    tag: 'del' | 's' | 'ins' | 'mark',
+    delimiter: '~~' | '++' | '==',
+    content: string,
+    node: Node
+): string {
+    if (!content) return '';
+    const ch = delimiter[0];
+    const el = node as Element;
+    const prevText = el.previousSibling?.textContent ?? '';
+    const nextText = el.nextSibling?.textContent ?? '';
+    const touchesSameDelimiter = prevText.endsWith(ch) || nextText.startsWith(ch);
+    const simpleSafe = !touchesSameDelimiter
+        && !content.includes(delimiter)
+        && !content.startsWith(ch)
+        && !content.endsWith(ch)
+        && !/^\s|\s$|\r|\n/.test(content);
+    if (simpleSafe) {
+        return `${delimiter}${content}${delimiter}`;
+    }
+    return `<${tag}>${content}</${tag}>`;
+}
+converter.addRule('flux-strikethrough', {
+    filter: node => node.nodeName === 'DEL' || node.nodeName === 'S' || node.nodeName === 'STRIKE',
+    replacement: (content, node) => serializeInlineDelimited(node.nodeName === 'S' ? 's' : 'del', '~~', content, node),
+});
+converter.addRule('flux-insertion', {
+    filter: node => node.nodeName === 'INS',
+    replacement: (content, node) => serializeInlineDelimited('ins', '++', content, node),
+});
+converter.addRule('flux-highlight', {
+    filter: node => node.nodeName === 'MARK',
+    replacement: (content, node) => serializeInlineDelimited('mark', '==', content, node),
+});
 function escapeGfmTableCellContent(content: string): string {
     // WR-02: Escape unescaped `|` characters (preceded by an even number of backslashes) so
     // literal pipes in text and inline code spans never split GFM table columns on paste while

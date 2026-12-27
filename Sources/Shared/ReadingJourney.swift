@@ -8,6 +8,11 @@ enum ReadingViewMode: String, Codable, Equatable {
     case source
 }
 
+enum ReadingBlockKind: String, Codable, Equatable {
+    case heading
+    case block
+}
+
 struct ReadingSnapshot: Codable, Equatable {
     var id: String
     var hash: String
@@ -17,6 +22,7 @@ struct ReadingSnapshot: Codable, Equatable {
     var zoom: Double
     var sourceLine: Int?
     var mode: ReadingViewMode?
+    var kind: ReadingBlockKind?
     static let initial = ReadingSnapshot(id:"", hash:"", index:0, top:0, scrollY:0, zoom:1)
     var valid: Bool {
         let validLine = sourceLine.map { (1...10_000_000).contains($0) } ?? true
@@ -24,7 +30,7 @@ struct ReadingSnapshot: Codable, Equatable {
     }
     init?(body: Any) {
         let requiredKeys = Set(["id","hash","index","top","scrollY","zoom"])
-        let allowedKeys = requiredKeys.union(["sourceLine", "mode"])
+        let allowedKeys = requiredKeys.union(["sourceLine", "mode", "kind"])
         guard let value=body as? [String:Any],
               requiredKeys.isSubset(of: value.keys),
               Set(value.keys).isSubset(of: allowedKeys),
@@ -32,13 +38,14 @@ struct ReadingSnapshot: Codable, Equatable {
               let decoded=try? JSONDecoder().decode(Self.self,from:data), decoded.valid else {return nil}
         self=decoded
     }
-    init(id:String,hash:String,index:Int,top:Double,scrollY:Double,zoom:Double,sourceLine:Int? = nil,mode:ReadingViewMode? = nil) {
-        self.id=id;self.hash=hash;self.index=index;self.top=top;self.scrollY=scrollY;self.zoom=zoom;self.sourceLine=sourceLine;self.mode=mode
+    init(id:String,hash:String,index:Int,top:Double,scrollY:Double,zoom:Double,sourceLine:Int? = nil,mode:ReadingViewMode? = nil,kind:ReadingBlockKind? = nil) {
+        self.id=id;self.hash=hash;self.index=index;self.top=top;self.scrollY=scrollY;self.zoom=zoom;self.sourceLine=sourceLine;self.mode=mode;self.kind=kind
     }
     var object: [String:Any] {
         var dict: [String:Any] = ["id":id,"hash":hash,"index":index,"top":top,"scrollY":scrollY,"zoom":zoom]
         if let sourceLine { dict["sourceLine"] = sourceLine }
         if let mode { dict["mode"] = mode.rawValue }
+        if let kind { dict["kind"] = kind.rawValue }
         return dict
     }
 }

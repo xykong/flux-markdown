@@ -447,6 +447,29 @@ export function quickLookDocumentRecoveryTitle(language: string = currentRendere
     return openAppTitles[language] || openAppTitles.en;
 }
 
+export function quickLookRecoveryTitle(language: string = currentRendererLanguage()): string {
+    if (document.documentElement.getAttribute('data-can-open-in-host-app') === 'false') {
+        const revealTitles: Record<string, string> = {
+            en: 'Reveal in Finder',
+            zh: '在 Finder 中显示',
+            de: 'Im Finder zeigen',
+            fr: 'Afficher dans le Finder',
+            es: 'Mostrar en el Finder',
+            ar: 'إظهار في فايندر',
+        };
+        return revealTitles[language] || revealTitles.en;
+    }
+    const openAppTitles: Record<string, string> = {
+        en: 'Open in FluxMarkdown',
+        zh: '在 FluxMarkdown 中打开',
+        de: 'In FluxMarkdown öffnen',
+        fr: 'Ouvrir dans FluxMarkdown',
+        es: 'Abrir en FluxMarkdown',
+        ar: 'فتح في FluxMarkdown',
+    };
+    return openAppTitles[language] || openAppTitles.en;
+}
+
 /**
  * Captures a standalone renderer incident immediately at failure time through the shared numeric ID
  * allocator and builds disclosure + optional Review… + accessible fallback controls (W11-02, W14-10, W15-14).
@@ -454,6 +477,7 @@ export function quickLookDocumentRecoveryTitle(language: string = currentRendere
 export function createStandaloneIncidentFeedbackControls(options: {
     kind: ErrorKind;
     reason?: string;
+    recoveryAction?: NativeRecoveryAction;
     lineStart?: number;
     lineEnd?: number;
     extraClassName?: string;
@@ -467,6 +491,7 @@ export function createStandaloneIncidentFeedbackControls(options: {
     const eventGeneration = generation;
     const kind = options.kind;
     const reason = options.reason ?? 'operationFailed';
+    const recoveryAction = options.recoveryAction;
     const sourceRange = validateFeedbackSourceRange(options.lineStart, options.lineEnd);
     let id = '';
     let isFirstAllocationForID = false;
@@ -502,6 +527,7 @@ export function createStandaloneIncidentFeedbackControls(options: {
         generation: eventGeneration,
         id,
         reason,
+        ...(recoveryAction ? { recoveryAction } : {}),
         ...effectiveRange,
     });
 
@@ -595,15 +621,19 @@ export function createStandaloneIncidentFeedbackControls(options: {
     return { controls, reportButton, inspectButton, recover: () => post('recover'), dispose };
 }
 
-export function createLinkFailureFeedbackControls(): {
+export function createLinkFailureFeedbackControls(options?: {
+    recoveryAction?: NativeRecoveryAction;
+}): {
     controls: HTMLElement;
     reportButton: HTMLButtonElement;
     inspectButton: HTMLButtonElement;
+    recover: () => boolean;
     dispose: () => void;
 } {
     return createStandaloneIncidentFeedbackControls({
         kind: 'link',
         reason: 'operationFailed',
+        recoveryAction: options?.recoveryAction,
         extraClassName: 'link-open-failure-feedback',
     });
 }
@@ -749,29 +779,6 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 group.removeAttribute('aria-label');
             }
         });
-    }
-
-    function quickLookRecoveryTitle(language: string): string {
-        if (document.documentElement.getAttribute('data-can-open-in-host-app') === 'false') {
-            const revealTitles: Record<string, string> = {
-                en: 'Reveal in Finder',
-                zh: '在 Finder 中显示',
-                de: 'Im Finder zeigen',
-                fr: 'Afficher dans le Finder',
-                es: 'Mostrar en el Finder',
-                ar: 'إظهار في فايندر',
-            };
-            return revealTitles[language] || revealTitles.en;
-        }
-        const openAppTitles: Record<string, string> = {
-            en: 'Open in FluxMarkdown',
-            zh: '在 FluxMarkdown 中打开',
-            de: 'In FluxMarkdown öffnen',
-            fr: 'Ouvrir dans FluxMarkdown',
-            es: 'Abrir en FluxMarkdown',
-            ar: 'فتح في FluxMarkdown',
-        };
-        return openAppTitles[language] || openAppTitles.en;
     }
 
     function isRemoteImageLocalRetry(element: Element, kind: ErrorKind): boolean {

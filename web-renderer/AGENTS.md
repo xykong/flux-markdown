@@ -11,7 +11,7 @@ Strict TypeScript (`"strict": true`) + Vite 7 Markdown rendering engine for Flux
   - `src/typst-renderer.ts` & `src/typst-native.ts`: Quick Look Typst → MathJax 4 transpilation and Host-only Typst WASM compilation
   - `src/diagram-engines.ts` & `src/mermaid-preprocess.ts`: Lazy Mermaid 11 (with on-demand `.woff2`-only KaTeX CSS for `$$`), Vega, Vega-Lite, and Graphviz
   - `src/frontmatter.ts`, `src/code-highlight.ts`, `src/anchor-navigation.ts`, `src/link-status-bar.ts`, `src/html-export.ts`
-  - `src/table-of-contents.ts`, `src/search.ts`, `src/reading-state.ts`, `src/reading-controls.ts`, `src/help-overlay.ts`, `src/error-feedback.ts`, `src/selection-copy.ts`, `src/block-copy.ts`, `src/tsv-renderer.ts`
+  - `src/table-of-contents.ts`, `src/search.ts`, `src/reading-state.ts`, `src/reading-controls.ts`, `src/help-overlay.ts`, `src/error-feedback.ts`, `src/selection-copy.ts`, `src/block-copy.ts`, `src/tsv.ts`
 - `test/`: Jest unit test suites
 - `dist/`: Build output (gitignored; bundled by Xcode into `Contents/Resources/dist/` and served via `flux-renderer://`)
 - `vite.config.ts`: Vite 7 config with dependency-free `renderer-compat` chunk and `katex-woff2-only` CSS filter

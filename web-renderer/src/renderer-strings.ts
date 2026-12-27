@@ -57,6 +57,7 @@ export type RendererLabels = {
     diffDeleted: string;
     linkOpenFailed: string;
     missingSectionTarget: string;
+    hiddenSectionTarget: string;
     findInDocument: string;
     copyLink: string;
     linkCopied: string;
@@ -118,6 +119,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diffDeleted: 'deleted',
         linkOpenFailed: 'Could not open this link.',
         missingSectionTarget: 'Section not found in this document.',
+        hiddenSectionTarget: 'This section is hidden in this document and cannot be jumped to.',
         findInDocument: 'Find in Document',
         copyLink: 'Copy Link',
         linkCopied: 'Link copied.',
@@ -177,6 +179,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diffDeleted: '已删除',
         linkOpenFailed: '无法打开此链接。',
         missingSectionTarget: '文档中未找到此章节。',
+        hiddenSectionTarget: '此章节在文档中已隐藏，无法跳转。',
         findInDocument: '在文档中查找',
         copyLink: '复制链接',
         linkCopied: '已复制链接。',
@@ -236,6 +239,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diffDeleted: 'gelöscht',
         linkOpenFailed: 'Dieser Link konnte nicht geöffnet werden.',
         missingSectionTarget: 'Abschnitt wurde in diesem Dokument nicht gefunden.',
+        hiddenSectionTarget: 'Dieser Abschnitt ist in diesem Dokument ausgeblendet und kann nicht angesprungen werden.',
         findInDocument: 'Im Dokument suchen',
         copyLink: 'Link kopieren',
         linkCopied: 'Link kopiert.',
@@ -295,6 +299,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diffDeleted: 'supprimé',
         linkOpenFailed: 'Impossible d’ouvrir ce lien.',
         missingSectionTarget: 'Section introuvable dans ce document.',
+        hiddenSectionTarget: 'Cette section est masquée dans ce document et ne peut pas être atteinte.',
         findInDocument: 'Rechercher dans le document',
         copyLink: 'Copier le lien',
         linkCopied: 'Lien copié.',
@@ -354,6 +359,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diffDeleted: 'eliminado',
         linkOpenFailed: 'No se pudo abrir este enlace.',
         missingSectionTarget: 'No se encontró esa sección en este documento.',
+        hiddenSectionTarget: 'Esta sección está oculta en este documento y no se puede ir a ella.',
         findInDocument: 'Buscar en el documento',
         copyLink: 'Copiar enlace',
         linkCopied: 'Enlace copiado.',
@@ -413,6 +419,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diffDeleted: 'محذوف',
         linkOpenFailed: 'تعذر فتح هذا الرابط.',
         missingSectionTarget: 'لم يتم العثور على هذا القسم في المستند.',
+        hiddenSectionTarget: 'هذا القسم مخفي في هذا المستند ولا يمكن الانتقال إليه.',
         findInDocument: 'بحث في المستند',
         copyLink: 'نسخ الرابط',
         linkCopied: 'تم نسخ الرابط.',

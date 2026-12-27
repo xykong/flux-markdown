@@ -399,7 +399,7 @@ export function diagramExportUnavailableReason(host: Element): DiagramExportUnav
     if (hostHasOwnedFormulaFailure(host)) return 'formula-error';
     if (entry.drawing instanceof SVGSVGElement) {
         if (svgHasUnembeddedLinkedImages(entry.drawing)) return 'linked-image';
-        return resolveSVGExportDimensions(entry.drawing) !== null ? null : 'external-svg';
+        return resolveSVGExportDimensions(entry.drawing) !== null ? null : 'unknown-dimensions';
     }
     const img = entry.drawing as HTMLImageElement;
     const rawSource = img.currentSrc || img.src || img.getAttribute('src') || '';
@@ -416,7 +416,7 @@ export function diagramExportUnavailableReason(host: Element): DiagramExportUnav
         if (fragment && !/^gh-(?:dark|light)-mode-only$/i.test(fragment)) {
             if (!applySVGViewFragment(parsed, fragment)) return 'external-svg';
         }
-        return resolveSVGExportDimensions(parsed) !== null ? null : 'external-svg';
+        return resolveSVGExportDimensions(parsed) !== null ? null : 'unknown-dimensions';
     };
     const reason = computeReason();
     cachedImageExportUnavailability.set(img, { rawSource, reason });

@@ -65,7 +65,8 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
     ).forEach(node => {
         const svg = node.querySelector<SVGSVGElement>('mjx-container > svg');
         if (!svg) return;
-        const isInline = node.tagName === 'SPAN';
+        const isPhrasing = node.tagName === 'SPAN';
+        const isInline = isPhrasing && !node.classList.contains('flux-math-display-inline');
         // Apply narrower ancestor container widths (blockquote, list item, table cell) to display
         // and transpiled equations as well as inline spans so scale and readable source fallback
         // match the real printable column width (W26-09).
@@ -102,7 +103,7 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
             const sourceText = originalMathSource(node)
                 ?? originalDiagramSource(node)?.source
                 ?? (node.parentElement ? originalDiagramSource(node.parentElement)?.source : undefined);
-            if (sourceText && !isInline) {
+            if (sourceText && !isPhrasing) {
                 const fallback = document.createElement('pre');
                 fallback.className = 'math-print-overflow-source';
                 fallback.textContent = sourceText;

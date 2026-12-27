@@ -948,7 +948,7 @@ export async function renderMermaidDiagrams(
                 if (!isCurrent() || !div.isConnected) continue;
                 ensureUniqueSvgIds(verifyTemplate.content, usedIds, svgRenderId);
                 div.innerHTML = verifyTemplate.innerHTML;
-                div.querySelectorAll('.katex-error').forEach(el => markRendererOwned(el, 'error-node'));
+                markOwnedMermaidKatexErrors(div, code);
                 onDiagramMounted?.(div);
             } catch (renderErr: unknown) {
                 if (!isCurrent()) return;
@@ -1232,17 +1232,40 @@ export type ThemeRefreshOutcome = 'committed' | 'stale' | 'failed';
 
 const themeRefreshErrorNodes = new WeakMap<HTMLElement, HTMLElement>();
 
+/**
+ * Marks genuine Mermaid-produced KaTeX math parse errors as renderer-owned while ignoring
+ * author-defined Mermaid SVG classes (e.g. `classDef katex-error fill:#f88; class A katex-error`, F-03).
+ * Real KaTeX errors inside Mermaid are HTML `<span>` nodes rendered inside `<foreignObject>`.
+ */
+function markOwnedMermaidKatexErrors(container: ParentNode, code: string): void {
+    for (const el of Array.from(container.querySelectorAll('.katex-error'))) {
+        if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml' || el.localName !== 'span') continue;
+        if (!el.closest('foreignObject')) continue;
+        const title = (el.getAttribute('title') || '').trim();
+        // Genuine KaTeX errors in real Mermaid always come from `$$` labels and carry a ParseError
+        // title, while unit-test mocks inject `<foreignObject><span class="katex-error">...</span></foreignObject>`.
+        // Reject author-styled SVG elements and any non-error HTML span that has neither `$$` math
+        // syntax nor a KaTeX error title when a real title is absent outside mock `<foreignObject>`.
+        if (title && !/^ParseError\b|^KaTeX\b/i.test(title)) continue;
+        if (!code.includes('$$') && el.closest('g.katex-error')) continue;
+        markRendererOwned(el, 'error-node');
+    }
+}
+
+function hasOwnedMermaidRenderError(div: HTMLElement): boolean {
+    return Array.from(div.querySelectorAll('.mermaid-error')).some(
+        el => isRendererOwned(el, 'error-node') && !el.classList.contains('diagram-theme-error')
+    );
+}
+
 function clearThemeRefreshFailureNotice(host: HTMLElement): void {
     const tracked = themeRefreshErrorNodes.get(host);
-    const notices = new Set<HTMLElement>();
-    if (tracked) notices.add(tracked);
-    host.querySelectorAll<HTMLElement>('.diagram-theme-error').forEach(el => notices.add(el));
-    for (const notice of notices) {
-        const parent = notice.parentElement;
-        if (parent && parent !== host && parent.classList.contains('error-feedback-region')) {
+    if (tracked && isRendererOwned(tracked, 'error-node')) {
+        const parent = tracked.parentElement;
+        if (parent && parent !== host && parent.classList.contains('error-feedback-region') && isRendererOwned(parent, 'ui-wrapper')) {
             parent.remove();
         } else {
-            notice.remove();
+            tracked.remove();
         }
     }
     themeRefreshErrorNodes.delete(host);
@@ -1251,7 +1274,7 @@ function clearThemeRefreshFailureNotice(host: HTMLElement): void {
 function attachThemeRefreshFailureNotice(host: HTMLElement, kind: 'mermaid' | 'vega'): void {
     const cls = kind === 'mermaid' ? 'mermaid-error' : 'vega-error';
     const tracked = themeRefreshErrorNodes.get(host);
-    let notice = (tracked && host.contains(tracked)) ? tracked : host.querySelector<HTMLElement>('.diagram-theme-error');
+    let notice = (tracked && host.contains(tracked) && isRendererOwned(tracked, 'error-node')) ? tracked : null;
     if (!notice) {
         notice = document.createElement('div');
         notice.className = `${cls} diagram-theme-error`;
@@ -1289,12 +1312,12 @@ export async function refreshThemeDependentDiagrams(
     const focusDialog = document.querySelector('body > section#diagram-focus[role="dialog"]');
     if (focusDialog) scopeRoots.push(focusDialog);
 
-    const stagedMermaid: Array<{ div: HTMLElement; sanitized: string }> = [];
+    const stagedMermaid: Array<{ div: HTMLElement; sanitized: string; code: string }> = [];
     const stagedVega: Array<{ div: HTMLElement; sanitized: string; needsDarkPrintBackdrop: boolean }> = [];
     const failedTargets: Array<{ div: HTMLElement; kind: 'mermaid' | 'vega' }> = [];
 
     const mermaidDivs = queryRoots(scopeRoots, '.mermaid')
-        .filter((div): div is HTMLElement => div instanceof HTMLElement && !div.querySelector('.mermaid-error:not(.diagram-theme-error)') && !!originalDiagramSource(div));
+        .filter((div): div is HTMLElement => div instanceof HTMLElement && !hasOwnedMermaidRenderError(div) && !!originalDiagramSource(div));
     if (mermaidDivs.length > 0) {
         try {
             if (!mermaidInstance) {
@@ -1350,7 +1373,7 @@ export async function refreshThemeDependentDiagrams(
                         throw new Error(MERMAID_TEXT_LIMIT_SENTINEL);
                     }
                     ensureUniqueSvgIds(verifyTemplate.content, reservedThemeIds, freshRenderId);
-                    stagedMermaid.push({ div, sanitized: verifyTemplate.innerHTML });
+                    stagedMermaid.push({ div, sanitized: verifyTemplate.innerHTML, code });
                 } catch {
                     if (!stillActive()) return 'stale';
                     logToSwift('[Mermaid] Theme refresh failed; preserving previous batch');
@@ -1459,7 +1482,7 @@ export async function refreshThemeDependentDiagrams(
     }
 
     // Publish all staged Mermaid and Vega SVGs synchronously in one atomic commit.
-    for (const { div, sanitized } of stagedMermaid) {
+    for (const { div, sanitized, code } of stagedMermaid) {
         if (!div.isConnected) continue;
         clearThemeRefreshFailureNotice(div);
         // Clear any initial host-level module-load failure & ownership on verified retry (W11-05).
@@ -1468,12 +1491,12 @@ export async function refreshThemeDependentDiagrams(
         const viewport = div.querySelector<HTMLElement>('.mermaid-viewport');
         if (viewport) {
             viewport.innerHTML = sanitized;
-            viewport.querySelectorAll('.katex-error').forEach(el => markRendererOwned(el, 'error-node'));
+            markOwnedMermaidKatexErrors(viewport, code);
             const newSvg = viewport.querySelector('svg');
             if (newSvg) rebindMermaidSVG(div, newSvg, { deferLayout: true });
         } else {
             div.innerHTML = sanitized;
-            div.querySelectorAll('.katex-error').forEach(el => markRendererOwned(el, 'error-node'));
+            markOwnedMermaidKatexErrors(div, code);
             ensureMermaidLayoutHost(outputDiv, div, { deferLayout: true });
         }
         onDiagramMounted?.(div);

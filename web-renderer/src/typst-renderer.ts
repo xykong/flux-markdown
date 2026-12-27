@@ -334,9 +334,16 @@ function transpilePreparedTypst(cleaned: string): string {
             if (prevCh && /[0-9]/.test(prevCh)) {
                 let p = i - 1;
                 while (p >= 0 && /[0-9]/.test(cleaned[p])) p--;
-                if (p >= 0 && cleaned[p] === '.' && p > 0 && /[0-9]/.test(cleaned[p - 1])) {
-                    p--;
-                    while (p >= 0 && /[0-9]/.test(cleaned[p])) p--;
+                if (p >= 0 && cleaned[p] === '.') {
+                    if (p > 0 && /[0-9]/.test(cleaned[p - 1])) {
+                        p--;
+                        while (p >= 0 && /[0-9]/.test(cleaned[p])) p--;
+                    } else {
+                        const beforeDot = p > 0 ? cleaned[p - 1] : '';
+                        if (!beforeDot || !/[A-Za-z0-9.\\]/.test(beforeDot)) {
+                            p--;
+                        }
+                    }
                 }
                 const beforeNum = p >= 0 ? cleaned[p] : '';
                 isNumericAtomBoundary = !beforeNum || !/[A-Za-z.\\]/.test(beforeNum);

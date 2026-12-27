@@ -2,16 +2,16 @@ import { showZoomFeedback, workflowButton, workflowLabels } from './reading-work
 import { markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage } from './renderer-strings';
 
-const labels: Record<string, [string, string, string, string, string, string]> = {
-    en: ['Zoom out diagram', 'Reset diagram zoom', 'Zoom in diagram', 'Export is unavailable for external SVG images', 'Export is unavailable while this diagram contains a formula error', 'Export is unavailable for diagrams with linked images. Use Export HTML or PDF instead.'],
-    zh: ['缩小图表', '还原图表缩放', '放大图表', '外部 SVG 图片暂不支持直接复制或保存', '图表包含公式错误，暂不支持导出', '包含外部链接图片的图表暂不支持单独导出，请改用导出 HTML 或 PDF'],
-    de: ['Diagramm verkleinern', 'Diagrammzoom zurücksetzen', 'Diagramm vergrößern', 'Export ist für externe SVG-Bilder nicht verfügbar', 'Export ist nicht verfügbar, solange dieses Diagramm einen Formelfehler enthält', 'Export ist für Diagramme mit verknüpften Bildern nicht verfügbar. Verwende stattdessen HTML- oder PDF-Export.'],
-    fr: ['Réduire le diagramme', 'Réinitialiser le zoom du diagramme', 'Agrandir le diagramme', 'L’exportation n’est pas disponible pour les images SVG externes', 'L’exportation n’est pas disponible tant que ce diagramme contient une erreur de formule', 'L’exportation n’est pas disponible pour les diagrammes contenant des images liées. Utilisez plutôt l’exportation HTML ou PDF.'],
-    es: ['Alejar diagrama', 'Restablecer zoom del diagrama', 'Acercar diagrama', 'La exportación no está disponible para imágenes SVG externas', 'La exportación no está disponible mientras este diagrama contenga un error de fórmula', 'La exportación no está disponible para diagramas con imágenes enlazadas. Usa Exportar HTML o PDF.'],
-    ar: ['تصغير المخطط', 'إعادة تعيين تكبير المخطط', 'تكبير المخطط', 'التصدير غير متاح لصور SVG الخارجية', 'التصدير غير متاح ما دام هذا المخطط يحتوي على خطأ في الصيغة', 'التصدير غير متاح للمخططات التي تحتوي على صور مرتبطة. استخدم تصدير HTML أو PDF بدلًا من ذلك.'],
+const labels: Record<string, [string, string, string, string, string, string, string]> = {
+    en: ['Zoom out diagram', 'Reset diagram zoom', 'Zoom in diagram', 'Export is unavailable for external SVG images', 'Export is unavailable while this diagram contains a formula error', 'Export is unavailable for diagrams with linked images. Use Export HTML or PDF instead.', 'Export is unavailable because this SVG does not declare dimensions'],
+    zh: ['缩小图表', '还原图表缩放', '放大图表', '外部 SVG 图片暂不支持直接复制或保存', '图表包含公式错误，暂不支持导出', '包含外部链接图片的图表暂不支持单独导出，请改用导出 HTML 或 PDF', '此 SVG 未声明尺寸，暂不支持直接导出'],
+    de: ['Diagramm verkleinern', 'Diagrammzoom zurücksetzen', 'Diagramm vergrößern', 'Export ist für externe SVG-Bilder nicht verfügbar', 'Export ist nicht verfügbar, solange dieses Diagramm einen Formelfehler enthält', 'Export ist für Diagramme mit verknüpften Bildern nicht verfügbar. Verwende stattdessen HTML- oder PDF-Export.', 'Export ist nicht verfügbar, da dieses SVG keine Abmessungen angibt'],
+    fr: ['Réduire le diagramme', 'Réinitialiser le zoom du diagramme', 'Agrandir le diagramme', 'L’exportation n’est pas disponible pour les images SVG externes', 'L’exportation n’est pas disponible tant que ce diagramme contient une erreur de formule', 'L’exportation n’est pas disponible pour les diagrammes contenant des images liées. Utilisez plutôt l’exportation HTML ou PDF.', 'L’exportation n’est pas disponible car ce SVG n’indique pas de dimensions'],
+    es: ['Alejar diagrama', 'Restablecer zoom del diagrama', 'Acercar diagrama', 'La exportación no está disponible para imágenes SVG externas', 'La exportación no está disponible mientras este diagrama contenga un error de fórmula', 'La exportación no está disponible para diagramas con imágenes enlazadas. Usa Exportar HTML o PDF.', 'La exportación no está disponible porque este SVG no declara dimensiones'],
+    ar: ['تصغير المخطط', 'إعادة تعيين تكبير المخطط', 'تكبير المخطط', 'التصدير غير متاح لصور SVG الخارجية', 'التصدير غير متاح ما دام هذا المخطط يحتوي على خطأ في الصيغة', 'التصدير غير متاح للمخططات التي تحتوي على صور مرتبطة. استخدم تصدير HTML أو PDF بدلًا من ذلك.', 'التصدير غير متاح لأن ملف SVG هذا لا يحدد أبعاده'],
 };
 
-export type DiagramExportUnavailableReason = 'external-svg' | 'formula-error' | 'linked-image';
+export type DiagramExportUnavailableReason = 'external-svg' | 'formula-error' | 'linked-image' | 'unknown-dimensions';
 
 let explicitDiagramZoomListener: (() => void) | undefined;
 /** Registers a callback invoked before explicit diagram zoom button clicks (cancels queued pinches, W21-16). */
@@ -39,7 +39,9 @@ export function createDiagramZoomControls(className: string, changed: () => void
             ? strings[4]
             : unavailableReason === 'linked-image'
                 ? strings[5]
-                : strings[3];
+                : unavailableReason === 'unknown-dimensions'
+                    ? strings[6]
+                    : strings[3];
         for (const button of exportButtons) {
             button.disabled = !exportAvailable;
             if (!exportAvailable) {

@@ -80,8 +80,9 @@ export function lastBlockLine(tokens: Array<{ type?: string; level: number; nest
     return topLevel[idx].map[0];
 }
 
-/** The direct child that starts at a 1-based source line, searched from the end. */
+/** The earliest direct child that starts at a 1-based source line, searched from the end. */
 export function blockElement(root: ParentNode, sourceLine: number, allowEarlier = false): Element | undefined {
+    let earliestMatch: Element | undefined;
     for (let element = root.lastElementChild; element; element = element.previousElementSibling) {
         // Skip standalone sibling diagram error notices (e.g. .vega-error/.graphviz-error wrapped
         // in .error-feedback-region) so we match the actual source block preceding them (W6-04).
@@ -97,12 +98,19 @@ export function blockElement(root: ParentNode, sourceLine: number, allowEarlier 
             source = inner;
         }
         const value = source?.getAttribute('data-source-line') ?? null;
-        if (value === null) continue;
+        if (value === null) {
+            if (earliestMatch) break;
+            continue;
+        }
         const num = Number(value);
-        if (num === sourceLine) return element;
+        if (num === sourceLine) {
+            earliestMatch = element;
+            continue;
+        }
+        if (earliestMatch) return earliestMatch;
         if (!allowEarlier || num < sourceLine) return undefined;
     }
-    return undefined;
+    return earliestMatch;
 }
 
 /** Same algorithm as markdown-it-anchor, with O(1) amortized counter cache per slug (W10-07). */

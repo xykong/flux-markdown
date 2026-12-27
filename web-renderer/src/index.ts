@@ -47,6 +47,7 @@ import {
     resyncScrollPosition,
     navigateReadingHistory,
     updateNavigation,
+    isHistorySurfaceCommitted,
     jumpToReadingTarget,
     jumpToReadingTop,
     saveReadingState,
@@ -90,6 +91,7 @@ import {
     clearStagedFeedbackGeneration,
     commitFeedbackGeneration,
     createLinkFailureFeedbackControls,
+    quickLookRecoveryTitle,
     isFeedbackCommitPending,
     refreshErrorFeedbackLanguage,
     registerLocalRecoveryAction,
@@ -98,7 +100,7 @@ import {
     pendingFeedbackGeneration,
     pendingFeedbackGenerationRevision,
 } from './error-feedback';
-import { ExportTimeoutError, FrontMatterTruncatedExportError, waitForExportReady, prepareExport, trackSVGImageLoad, verifyCompletedZeroWidthImage } from './export-readiness';
+import { DiagramExportError, ExportTimeoutError, FrontMatterTruncatedExportError, waitForExportReady, prepareExport, trackSVGImageLoad, verifyCompletedZeroWidthImage } from './export-readiness';
 import { readAnchorHref, sanitizeDocumentFragment } from './safe-html';
 import { createTSVSourceNotice, renderTSVTable } from './tsv';
 import { installMathSyntax } from './math-syntax';
@@ -828,8 +830,9 @@ function installSourceRuleWrappers(instance: MarkdownIt): void {
                     const mathEnv = env as { mathmlBlocks?: MathMLBlockEntry[] };
                     const blocks = mathEnv.mathmlBlocks ?? (mathEnv.mathmlBlocks = []);
                     const idx = blocks.length;
+                    const originalRaw = (token.meta as { rawOriginalHtmlBlock?: string } | null)?.rawOriginalHtmlBlock;
                     blocks.push({
-                        raw: token.content.replace(/(?:\r\n|\r|\n)$/, ''),
+                        raw: originalRaw ?? token.content.replace(/(?:\r\n|\r|\n)$/, ''),
                         firstLine: token.map[0] + 1,
                         lastLine: token.map[1],
                         isInline: false,
@@ -879,10 +882,12 @@ function buildMd(
                     '"><div class="typst-loading">' + rendererLabels().typstLoading + '</div></div>';
             }
 
+            const codeClass = lang ? 'language-' + escapeHtml(lang) : '';
             if (resolvedLang) {
                 try {
                     if (hljs.getLanguage(resolvedLang)) {
-                        return '<pre class="hljs"><code>' +
+                        const classAttr = codeClass ? ' class="' + codeClass + '"' : '';
+                        return '<pre class="hljs"><code' + classAttr + '>' +
                             hljs.highlight(str, { language: resolvedLang, ignoreIllegals: true }).value +
                             '</code></pre>';
                     }
@@ -890,7 +895,6 @@ function buildMd(
                     // Fallback to unhighlighted code block if highlight.js lookup or highlight fails.
                 }
             }
-            const codeClass = lang ? 'language-' + escapeHtml(lang) : '';
             return '<pre class="hljs"><code class="' + codeClass + '">' + instance.utils.escapeHtml(str) + '</code></pre>';
         },
     });
@@ -1591,8 +1595,11 @@ function flushPendingProgressiveAnchorClick(): void {
         ? element.closest<HTMLElement>('.flux-math-source') || element
         : element;
     if (req.fromFocusDialog) closeDiagramFocus({ restoreState: false });
-    jumpToReadingTarget(scrollTarget, req.focusReturnState);
-    recordEarlyJumpRevealTarget(scrollTarget);
+    if (jumpToReadingTarget(scrollTarget, req.focusReturnState)) {
+        recordEarlyJumpRevealTarget(scrollTarget);
+    } else if (isHistorySurfaceCommitted() && scrollTarget.isConnected) {
+        showMissingSectionNotice(req.targetId, 'hidden');
+    }
 }
 let defaultCopyFormatRevision = 0;
 let renderMode: 'preview' | 'source' = 'preview';
@@ -2195,6 +2202,11 @@ async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRen
         const requireOwned = renderStatus === 'completed';
         await waitForExportReady(Math.max(1, timeoutMs - (Date.now() - started)), checkCurrent, requireOwned, signal);
         checkCurrent();
+        // R40 F-01: Keep an uncommitted/failed theme revision as an export blocker even if no
+        // DOM error notice was matched during `waitForExportReady`.
+        if (renderStatus === 'completed' && committedThemeRevision !== themeRevision) {
+            throw new DiagramExportError('Cannot export: diagram theme refresh did not complete');
+        }
     } catch (err) {
         checkCurrent();
         throw err;
@@ -2535,47 +2547,68 @@ function showLinkOpenFailureNotice(href: string): void {
 }
 
 /**
- * F-11: Surfaces actionable recovery when an in-document `#section` anchor definitely fails to
- * match any target in the committed document, offering localized Find, shared contextual link
- * feedback controls, and accessible dismissal without accumulating duplicate notices.
+ * F-11 & R40 F-12/F-13: Surfaces actionable recovery when an in-document `#section` anchor fails
+ * to resolve (missing) or points to an author-hidden element that cannot be jumped to, offering
+ * supported recovery per context (Open in FluxMarkdown in Finder; Find in Document after closing
+ * obstructing modals in App/Quick Look), shared contextual feedback controls, and accessible dismissal.
  */
-function showMissingSectionNotice(_targetId: string): void {
+function showMissingSectionNotice(_targetId: string, reason: 'missing' | 'hidden' = 'missing'): void {
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     hideLinkOpenFailureNotice();
     linkFailurePreviousFocus = previousFocus;
     const labels = rendererLabels();
+    const isFinder = currentContext === 'finder' || document.documentElement.getAttribute('data-context') === 'finder';
     const notice = document.createElement('div');
     notice.id = 'flux-link-open-failure-notice';
-    notice.className = 'link-open-failure-notice missing-section-notice';
+    notice.className = `link-open-failure-notice ${reason === 'hidden' ? 'hidden-section-notice' : 'missing-section-notice'}`;
     notice.setAttribute('role', 'alert');
     notice.style.cssText = 'position:fixed;left:16px;right:16px;bottom:16px;z-index:2147483000;display:flex;flex-wrap:wrap;align-items:center;gap:8px;max-height:calc(100vh - 32px);overflow-y:auto;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid var(--borderColor-default,#d1d9e0);background:var(--bgColor-default,#ffffff);color:var(--fgColor-default,#1f2328);box-shadow:0 6px 24px rgba(0,0,0,0.18);font-size:13px;';
     markRendererOwned(notice, 'ui-control');
 
     const msg = document.createElement('span');
     msg.className = 'link-open-failure-message';
-    msg.textContent = labels.missingSectionTarget;
+    msg.textContent = reason === 'hidden' ? labels.hiddenSectionTarget : labels.missingSectionTarget;
     notice.appendChild(msg);
 
-    const findBtn = document.createElement('button');
-    findBtn.type = 'button';
-    findBtn.className = 'link-open-failure-find';
-    findBtn.textContent = labels.findInDocument;
-    findBtn.addEventListener('click', ev => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        hideLinkOpenFailureNotice({ restoreFocus: false });
-        const focusDialog = document.querySelector('body > section#diagram-focus[role="dialog"]');
-        if (focusDialog) closeDiagramFocus({ restoreState: false });
-        if (searchUI) {
-            searchUI.show();
-        } else {
-            window.showSearch?.();
-        }
-    });
-    notice.appendChild(findBtn);
-
-    const feedback = createLinkFailureFeedbackControls();
+    const feedback = createLinkFailureFeedbackControls(isFinder ? { recoveryAction: 'openDocument' } : undefined);
     disposeLinkFailureFeedback = feedback.dispose;
+
+    let primaryBtn: HTMLButtonElement;
+    if (isFinder) {
+        const recoverBtn = document.createElement('button');
+        recoverBtn.type = 'button';
+        recoverBtn.className = 'link-open-failure-recover';
+        recoverBtn.textContent = quickLookRecoveryTitle();
+        recoverBtn.addEventListener('click', ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (feedback.recover()) {
+                hideLinkOpenFailureNotice({ restoreFocus: false });
+            }
+        });
+        notice.appendChild(recoverBtn);
+        primaryBtn = recoverBtn;
+    } else {
+        const findBtn = document.createElement('button');
+        findBtn.type = 'button';
+        findBtn.className = 'link-open-failure-find';
+        findBtn.textContent = labels.findInDocument;
+        findBtn.addEventListener('click', ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            // R40 F-12: Close obstructing modals (Help / Diagram Focus) BEFORE calling the shared
+            // `window.showSearch()` entry point, and dismiss the notice ONLY when search opens.
+            if (helpOverlay?.isOpen()) helpOverlay.hide();
+            const focusDialog = document.querySelector('body > section#diagram-focus[role="dialog"]');
+            if (focusDialog) closeDiagramFocus({ restoreState: false });
+            if (window.showSearch?.() === true) {
+                hideLinkOpenFailureNotice({ restoreFocus: false });
+            }
+        });
+        notice.appendChild(findBtn);
+        primaryBtn = findBtn;
+    }
+
     notice.appendChild(feedback.controls);
 
     const dismissBtn = document.createElement('button');
@@ -2595,11 +2628,11 @@ function showMissingSectionNotice(_targetId: string): void {
     (activeModal ?? document.body).appendChild(notice);
     linkFailureNoticeEl = notice;
     if (activeModal) {
-        findBtn.focus({ preventScroll: true });
+        primaryBtn.focus({ preventScroll: true });
     }
 }
 
-document.addEventListener('flux-overlay-changed', () => {
+const onFluxOverlayChanged = () => {
     if (!isDiagramFocusOpen() && deferredSearchRefresh) {
         const pending = deferredSearchRefresh;
         deferredSearchRefresh = null;
@@ -2608,7 +2641,7 @@ document.addEventListener('flux-overlay-changed', () => {
             scheduleFocusAwareSearchRefresh(outputDiv, pending);
         }
     }
-});
+};
 
 function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
     deferredSearchRefresh = null;
@@ -2891,20 +2924,22 @@ function attachRenderedImageLifecycle(
         return undefined;
     };
 
+    // R40 F-05: Whenever a `<picture>` element supplies a resolved or ambiguous source decision,
+    // use that decision exclusively instead of letting an unused `<img>` fallback candidate override it.
+    const effectiveEmptyCurrentSrcState = (hasPicture && pictureEmptyCurrentSrcState)
+        ? pictureEmptyCurrentSrcState
+        : imgEmptyCurrentSrcState;
+
     const syncFolderRecoveryAttr = () => {
         const failingOrig = resolveFailingOriginal();
         const failingIsLocal = isLocalImageOrigin(failingOrig)
             || ((presetAbsoluteLocal || presetLocalProvenance) && failingOrig === originalSrc);
-        // F-06: Resolve responsive/picture ambiguity BEFORE inspecting any fallback `src`
-        // attribute so an excluded `data:` fallback (e.g. `srcset` with explicit `1x` or `w`
-        // descriptors) never misclassifies a mixed failure as `embedded` / `invalidInput`.
-        const emptyCurrentSrcAmbiguous = !img.currentSrc && (
-            (hasPicture && pictureEmptyCurrentSrcState?.kind === 'ambiguous')
-            || imgEmptyCurrentSrcState?.kind === 'ambiguous'
-        );
-        const allowFallbackSrcInspection = !emptyCurrentSrcAmbiguous
-            && !imgEmptyCurrentSrcState
-            && !(hasPicture && pictureEmptyCurrentSrcState);
+        // F-06 & R40 F-05: Resolve responsive/picture ambiguity using the active decision
+        // (`pictureEmptyCurrentSrcState` when present, otherwise `imgEmptyCurrentSrcState`)
+        // BEFORE inspecting any fallback `src` attribute so neither an excluded `data:` fallback
+        // nor an unused mixed `<img>` fallback alters recovery or export provenance.
+        const emptyCurrentSrcAmbiguous = !img.currentSrc && effectiveEmptyCurrentSrcState?.kind === 'ambiguous';
+        const allowFallbackSrcInspection = !emptyCurrentSrcAmbiguous && !effectiveEmptyCurrentSrcState;
         const activeEmbeddedCandidate = img.currentSrc
             || (allowFallbackSrcInspection ? (img.getAttribute('src') || '') : '');
         const failingIsEmbedded = !emptyCurrentSrcAmbiguous
@@ -2936,23 +2971,41 @@ function attachRenderedImageLifecycle(
         }
     };
 
-    // Set initial attributes from Markdown provenance or img's effective candidate set (excluding
-    // unused fallback `src` when `srcset` already defines `w` or `1x` candidates — W34-09).
-    if (imgOwnHasLocal && (!imgEmptyCurrentSrcState || imgEmptyCurrentSrcState.kind === 'resolved')) {
-        img.dataset.imageProvenance = 'local';
-    } else if (imgEmptyCurrentSrcState?.kind === 'ambiguous') {
+    // Set initial attributes from `<picture>` decision when present, otherwise from Markdown
+    // provenance or `<img>`'s effective candidate set (W34-09, R40 F-05).
+    if (effectiveEmptyCurrentSrcState?.kind === 'resolved') {
+        const origin = effectiveEmptyCurrentSrcState.origin;
+        const isLocalOrigin = isLocalImageOrigin(origin) || (!hasPicture && (presetAbsoluteLocal || presetLocalProvenance));
+        if (isLocalOrigin) {
+            img.dataset.imageProvenance = 'local';
+            if (canChooseImageFolder) img.dataset.chooseImageFolder = 'true';
+            else delete img.dataset.chooseImageFolder;
+        } else if (isRemoteImageSource(origin)) {
+            img.dataset.imageProvenance = 'remote';
+            delete img.dataset.chooseImageFolder;
+        } else if (/^data:/i.test(origin)) {
+            img.dataset.imageProvenance = 'embedded';
+            delete img.dataset.chooseImageFolder;
+        } else {
+            delete img.dataset.imageProvenance;
+            delete img.dataset.chooseImageFolder;
+        }
+    } else if (effectiveEmptyCurrentSrcState?.kind === 'ambiguous') {
         img.dataset.imageProvenance = 'unknown';
+        delete img.dataset.chooseImageFolder;
+    } else if (imgOwnHasLocal) {
+        img.dataset.imageProvenance = 'local';
+        if (canChooseImageFolder) img.dataset.chooseImageFolder = 'true';
+        else delete img.dataset.chooseImageFolder;
     } else if (imgOwnCandidates.some(c => isRemoteImageSource(c))) {
         img.dataset.imageProvenance = 'remote';
+        delete img.dataset.chooseImageFolder;
     } else if (imgOwnCandidates.some(c => /^data:/i.test(c))) {
         img.dataset.imageProvenance = 'embedded';
-    } else {
-        delete img.dataset.imageProvenance;
-    }
-    if (!canChooseImageFolder || !imgOwnHasLocal || imgEmptyCurrentSrcState?.kind === 'ambiguous') {
         delete img.dataset.chooseImageFolder;
     } else {
-        img.dataset.chooseImageFolder = 'true';
+        delete img.dataset.imageProvenance;
+        delete img.dataset.chooseImageFolder;
     }
 
     const markFailed = () => {
@@ -4297,8 +4350,15 @@ async function renderMarkdownImpl(
                     : Math.max(firstLine, Number(sourceBlock?.getAttribute('data-source-line-end') || firstLine));
                 const id = `${mathNamespace}-mml-${mathSources.length}`;
                 mathSources.push({ id, kind: 'mathml', raw, payload, display, firstLine, lastLine });
-                const holder = document.createElement(display ? 'div' : 'span');
-                holder.className = 'flux-math-source';
+                // R40 F-10: Keep phrasing elements (`<span>` with block styling) inside inline/paragraph
+                // contexts so serialized/exported HTML never places a `<div>` inside `<p>`.
+                const hostParent = (mathmlHost ?? math).parentElement;
+                const inPhrasingContext = recorded?.isInline === true
+                    || !!hostParent?.closest('p, h1, h2, h3, h4, h5, h6, span, a, em, strong, del, s, ins, mark, sub, sup, small, abbr, cite, q, b, i, u, dt, summary, legend, caption, label');
+                const holder = document.createElement(display && !inPhrasingContext ? 'div' : 'span');
+                holder.className = display && inPhrasingContext
+                    ? 'flux-math-source flux-math-display-inline'
+                    : 'flux-math-source';
                 holder.dataset.mathId = id;
                 if (mathmlHost) {
                     if (!recorded?.isInline) {
@@ -4656,27 +4716,43 @@ async function renderMarkdownImpl(
         let slices: ChildNode[][] = [];
         if (previous) {
             const cut = blockElement(outputDiv, previous.restart.line + 1, true);
-            if (!cut) {
+            const hasPrecedingInlineTextBeforeCut = (node: Element): boolean => {
+                for (let sib = node.previousSibling; sib; sib = sib.previousSibling) {
+                    if (sib.nodeType === Node.ELEMENT_NODE) break;
+                    if (sib.nodeType === Node.TEXT_NODE && /\S/.test(sib.textContent || '')) return true;
+                }
+                return false;
+            };
+            if (!cut || hasPrecedingInlineTextBeforeCut(cut)) {
                 releaseFollowCommit?.();
                 followSnapshot = undefined;
                 return window.renderMarkdown(text, options);
             }
             const cutHasError = (node: Element): boolean => {
-                if (node.matches('.vega-error, .graphviz-error, .mermaid-error, .typst-error, .math-error') ||
-                    !!node.querySelector('.vega-error, .graphviz-error, .mermaid-error, .typst-error, .math-error')) {
+                const isOwnedErrorNode = (el: Element): boolean =>
+                    el.matches('.vega-error, .graphviz-error, .mermaid-error, .typst-error, .math-error')
+                    && isRendererOwned(el, 'error-node');
+                if (isOwnedErrorNode(node) || Array.from(node.querySelectorAll('.vega-error, .graphviz-error, .mermaid-error, .typst-error, .math-error')).some(isOwnedErrorNode)) {
                     return true;
                 }
                 for (let sib = node.nextElementSibling; sib; sib = sib.nextElementSibling) {
-                    if (sib.matches('.vega-error, .graphviz-error, .mermaid-error, .typst-error, .error-feedback-region')) return true;
+                    if (isOwnedErrorNode(sib) || (sib.matches('.error-feedback-region') && isRendererOwned(sib, 'ui-wrapper'))) return true;
                 }
                 return false;
             };
             const first = tempDiv.firstElementChild;
             const firstTypst = extractElementTypstSources(first ?? undefined);
+            const cutSourceEl = (cut.classList.contains('block-copy-host') || cut.classList.contains('error-feedback-region'))
+                ? (cut.querySelector(':scope > [data-source-line]') ?? cut)
+                : cut;
+            // R40 F-02: Never partially keep only the first sibling of a multi-root HTML token
+            // (`data-nav-only-source-line="true"`); replace cleanly from the earliest sibling onward.
+            const isNavOnlyMultiRootCut = cutSourceEl.hasAttribute('data-nav-only-source-line');
             // Compare stable HTML (excluding per-call Mermaid render IDs, W21-05) and out-of-band
             // Typst placeholder sources (W16-01) so unchanged final fences keep their live host/zoom
             // while edited open fences still re-render.
-            const keep = !!first
+            const keep = !isNavOnlyMultiRootCut
+                && !!first
                 && !cutHasError(cut)
                 && first.getAttribute('data-source-line') === String(previous.restart.line + 1)
                 && stableRestartHtml(first) === previous.restart.html
@@ -5665,6 +5741,8 @@ function handleAnchorClick(e: Event): void {
             if (fromFocusDialog) closeDiagramFocus({ restoreState: false });
             if (jumpToReadingTarget(scrollTarget, focusReturnState)) {
                 recordEarlyJumpRevealTarget(scrollTarget);
+            } else if (isHistorySurfaceCommitted() && scrollTarget.isConnected) {
+                showMissingSectionNotice(targetId, 'hidden');
             }
         } else {
             showMissingSectionNotice(targetId);
@@ -5689,14 +5767,12 @@ function handleAnchorClick(e: Event): void {
     }
 }
 
-document.addEventListener('click', handleAnchorClick, { capture: true, passive: false });
-document.addEventListener('toggle', event => {
+const onDetailsToggle = (event: Event) => {
     const preview = shellElementById('markdown-preview');
     if (event.target instanceof Element && event.target.tagName === 'DETAILS' && preview?.contains(event.target)) {
         document.dispatchEvent(new CustomEvent('reading-visibility-changed'));
     }
-}, true);
-installLinkStatusBar();
+};
 
 window.setZoomLevel = function (level: number, point?: ZoomPoint) {
     helpOverlay?.cancelPendingHold();
@@ -5740,7 +5816,7 @@ function applyZoomLevel(level: number): void {
     window.setZoomLevel(Math.max(0.5, Math.min(3.0, level)));
 }
 
-document.addEventListener('keydown', (e: KeyboardEvent) => {
+const onDocumentKeydown = (e: KeyboardEvent) => {
     if (isCommandOrControlOnly(e) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         // Do not move focus into the aria-hidden background while a modal dialog owns keyboard focus.
@@ -5765,7 +5841,7 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
         if (isDiagramFocusOpen()) { stepFocusedDiagram(-READING_ZOOM_STEP_DELTA); return; }
         applyZoomLevel(getCurrentReadingZoom() - READING_ZOOM_STEP_DELTA);
     }
-});
+};
 
 let currentDefaultCopyFormat: DefaultCopyFormat = 'rich-text';
 window.setDefaultCopyFormat = function (format: string) {
@@ -5773,11 +5849,11 @@ window.setDefaultCopyFormat = function (format: string) {
     currentDefaultCopyFormat = format === 'markdown' || format === 'plain-text' ? format : 'rich-text';
 };
 
-document.addEventListener('copy', (e: ClipboardEvent) => {
+const onDocumentCopy = (e: ClipboardEvent) => {
     const { context, documentFormat } = document.documentElement.dataset;
     const usePreference = documentFormat === 'markdown' && (context === 'app' || context === 'quicklook');
     copySelectionWithFormat(e, shellElementById('markdown-preview'), usePreference ? currentDefaultCopyFormat : 'rich-text');
-});
+};
 
 window.setFontSize = function (px: number) {
     ++fontSizeRevision;
@@ -5912,9 +5988,9 @@ window.toggleHelp = function (): boolean {
     }
 };
 
-window.addEventListener('afterprint', () => {
+const onAfterPrint = () => {
     document.documentElement.style.removeProperty('--print-font-size');
-});
+};
 
 logToSwift('rendererReady');
 
@@ -6155,5 +6231,36 @@ const windowBridgeExports: Pick<
 };
 Object.assign(window, windowBridgeExports);
 
-if (document.body) installErrorFeedback(document.body, { requireOwned: true });
-else document.addEventListener('DOMContentLoaded', () => installErrorFeedback(document.body, { requireOwned: true }), { once: true });
+// R40 F-15: Replace any prior module-instance document/window listeners atomically when the
+// renderer entry is re-evaluated on the same Document (e.g. Jest `resetModules()`), preventing
+// duplicate click/keydown/copy/observer handlers from accumulating across tests.
+const RENDERER_DOCUMENT_LISTENERS_KEY = Symbol.for('flux.markdown.rendererDocumentListeners');
+const listenerHost = document as Document & { [RENDERER_DOCUMENT_LISTENERS_KEY]?: () => void };
+listenerHost[RENDERER_DOCUMENT_LISTENERS_KEY]?.();
+
+document.addEventListener('flux-overlay-changed', onFluxOverlayChanged);
+document.addEventListener('click', handleAnchorClick, { capture: true, passive: false });
+document.addEventListener('toggle', onDetailsToggle, true);
+document.addEventListener('keydown', onDocumentKeydown);
+document.addEventListener('copy', onDocumentCopy);
+window.addEventListener('afterprint', onAfterPrint);
+const disposeLinkStatusBar = installLinkStatusBar();
+let disposeErrorFeedback: (() => void) | undefined;
+const onDomContentLoadedErrorFeedback = () => {
+    if (document.body) disposeErrorFeedback = installErrorFeedback(document.body, { requireOwned: true });
+};
+if (document.body) disposeErrorFeedback = installErrorFeedback(document.body, { requireOwned: true });
+else document.addEventListener('DOMContentLoaded', onDomContentLoadedErrorFeedback, { once: true });
+
+listenerHost[RENDERER_DOCUMENT_LISTENERS_KEY] = () => {
+    document.removeEventListener('flux-overlay-changed', onFluxOverlayChanged);
+    document.removeEventListener('click', handleAnchorClick, { capture: true });
+    document.removeEventListener('toggle', onDetailsToggle, true);
+    document.removeEventListener('keydown', onDocumentKeydown);
+    document.removeEventListener('copy', onDocumentCopy);
+    window.removeEventListener('afterprint', onAfterPrint);
+    document.removeEventListener('DOMContentLoaded', onDomContentLoadedErrorFeedback);
+    disposeLinkStatusBar();
+    disposeErrorFeedback?.();
+    disposeErrorFeedback = undefined;
+};
