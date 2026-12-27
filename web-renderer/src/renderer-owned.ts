@@ -7,6 +7,7 @@ export type OwnedNodeCategory =
     | 'diagnostic-notice'
     | 'ui-control'
     | 'ui-wrapper'
+    | 'overlay-shield'
     | 'blockquote-placeholder'
     | 'diff-marker'
     | 'diff-char-added'
@@ -31,6 +32,7 @@ const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'diagnostic-notice': new WeakSet(),
     'ui-control': new WeakSet(),
     'ui-wrapper': new WeakSet(),
+    'overlay-shield': new WeakSet(),
     'blockquote-placeholder': new WeakSet(),
     'diff-marker': new WeakSet(),
     'diff-char-added': new WeakSet(),

@@ -375,9 +375,6 @@ export async function verifyPackagedTypstArtifacts(
         document: createMinimalSvgDocument(),
         __fluxExports: fluxExports,
         __fluxDynImport: resolveDynamicImport,
-        // Provide direct snippet globals (`e`, `n`) for compact unit test fixtures.
-        e: new StubTypstSnippet(),
-        n: StubTypstSnippet,
     };
     vm.runInNewContext(runnable, sandbox, { timeout: 2000 });
 
@@ -460,17 +457,73 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                     fs.writeFileSync(path.join(dir, k), v);
                 }
             };
+            const realDepJs = [
+                'export class TypstSnippet {',
+                '  static disableDefaultFontAssets(){ return {}; }',
+                '  static preloadFonts(a){ return a; }',
+                '  use(){} setCompilerInitOptions(){} setRendererInitOptions(){} async svg(){ return "<svg></svg>"; }',
+                '}',
+            ].join('\n');
             const chunkRef = [
                 'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
                 'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
                 'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
                 '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                'async function renderTypstViaNative(){',
+                'const {TypstSnippet:n}=await import("./real-dep.js");',
+                'const e=new n();',
                 'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
                 'e.setCompilerInitOptions({getModule:()=>U});',
                 'e.setRendererInitOptions({getModule:()=>$});',
-                'async function renderTypstViaNative(){return await e.svg();}',
+                'return await e.svg();',
+                '}',
                 'export {renderTypstViaNative};',
             ].join('');
+
+            // R44 F-15: Chunks relying on undeclared globals (`e` / `n`) without explicit imports
+            // MUST fail verification with ReferenceError rather than passing via test-only VM globals.
+            const unboundModuleGlobalDir = path.join(tmpDir, 'unbound-global-e');
+            writeCase(unboundModuleGlobalDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                    'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
+                    'e.setCompilerInitOptions({getModule:()=>U});',
+                    'e.setRendererInitOptions({getModule:()=>$});',
+                    'async function renderTypstViaNative(){return await e.svg();}',
+                    'export {renderTypstViaNative};',
+                ].join(''),
+            });
+            await expect(verifyPackagedTypstArtifacts(unboundModuleGlobalDir, expectedSources)).rejects.toThrow(/is not defined/i);
+
+            const unboundLazyGlobalDir = path.join(tmpDir, 'unbound-global-n');
+            writeCase(unboundLazyGlobalDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                    'async function renderTypstViaNative(){',
+                    'const configured=new n();',
+                    'configured.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
+                    'configured.setCompilerInitOptions({getModule:()=>U});',
+                    'configured.setRendererInitOptions({getModule:()=>$});',
+                    'return await configured.svg();',
+                    '}',
+                    'export {renderTypstViaNative};',
+                ].join(''),
+            });
+            await expect(verifyPackagedTypstArtifacts(unboundLazyGlobalDir, expectedSources)).rejects.toThrow(/is not defined/i);
 
             const truncatedDir = path.join(tmpDir, 'truncated');
             writeCase(truncatedDir, {
@@ -478,6 +531,7 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': Buffer.from([0x00, 0x61, 0x73, 0x6d]),
                 'NewCMMath-Regular-c.otf': Buffer.from('OTTO', 'ascii'),
                 'NewCM10-Regular-d.otf': Buffer.from('OTTO', 'ascii'),
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': chunkRef,
             });
             await expect(verifyPackagedTypstArtifacts(truncatedDir, expectedSources)).rejects.toThrow(/Invalid WebAssembly/i);
@@ -488,6 +542,7 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.compilerWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': chunkRef,
             });
             await expect(verifyPackagedTypstArtifacts(swappedDir, expectedSources)).rejects.toThrow(/differs from locked/i);
@@ -503,23 +558,29 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': swappedBindingsChunk,
             });
             await expect(verifyPackagedTypstArtifacts(swappedBindingsDir, expectedSources)).rejects.toThrow(/Compiler init options bound to/i);
 
             // Negative & positive controls (W26-14): lexical parameter shadowing (`function init(U, $)`
             // called with reversed `init($, U)`) MUST be rejected, while `init(U, $)` MUST pass!
-            const wrappedBase = [
+            const wrappedBase = (callExpr: string) => [
                 'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
                 'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
                 'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
                 '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
-                'function init(U,$){',
+                'function init(e,n,U,$){',
                 'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
                 'e.setCompilerInitOptions({getModule:()=>U});',
                 'e.setRendererInitOptions({getModule:()=>$});',
                 '}',
-                'async function renderTypstViaNative(){return await e.svg();}',
+                'async function renderTypstViaNative(){',
+                'const {TypstSnippet:n}=await import("./real-dep.js");',
+                'const e=new n();',
+                callExpr,
+                'return await e.svg();',
+                '}',
                 'export {renderTypstViaNative};',
             ].join('');
             const scopedSwapDir = path.join(tmpDir, 'scoped-swap');
@@ -528,7 +589,8 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
-                'typst-native-x.js': wrappedBase + 'init($,U);',
+                'real-dep.js': realDepJs,
+                'typst-native-x.js': wrappedBase('init(e,n,$,U);'),
             });
             await expect(verifyPackagedTypstArtifacts(scopedSwapDir, expectedSources)).rejects.toThrow(/Compiler init options bound to/i);
 
@@ -538,7 +600,8 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
-                'typst-native-x.js': wrappedBase + 'init(U,$);',
+                'real-dep.js': realDepJs,
+                'typst-native-x.js': wrappedBase('init(e,n,U,$);'),
             });
             await expect(verifyPackagedTypstArtifacts(scopedValidDir, expectedSources)).resolves.toBeUndefined();
 
@@ -572,6 +635,7 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                     'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                     'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                     'NewCM10-Regular-d.otf': expectedSources.textFont,
+                    'real-dep.js': realDepJs,
                     'typst-native-x.js': brokenChunk,
                 });
                 await expect(verifyPackagedTypstArtifacts(subdirDir, expectedSources)).rejects.toThrow(pattern);
@@ -585,6 +649,7 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': chunkRef.replace(
                     'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
                     'n.disableDefaultFontAssets();n.preloadFonts([A,D]);'
@@ -598,6 +663,7 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': chunkRef.replace(
                     'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
                     'const other=new n();other.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));'
@@ -605,19 +671,19 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
             });
             await expect(verifyPackagedTypstArtifacts(wrongInstancePluginsDir, expectedSources)).rejects.toThrow(/did not install disableDefaultFontAssets/i);
 
-            // Negative & positive controls (W28-17): preconfiguring `e` at module load while
-            // rendering through an unconfigured `other.svg()`, OR omitting `renderTypstViaNative`,
-            // OR lazily configuring one instance while calling `other.svg()`, MUST fail; lazy and
-            // module-level configuration of the active receiver MUST pass.
+            // Negative & positive controls (W28-17): configuring `e` while rendering through an
+            // unconfigured `other.svg()`, OR omitting `renderTypstViaNative`, MUST fail; lazy
+            // explicit-import configuration of the active receiver MUST pass.
             const discardedReceiverDir = path.join(tmpDir, 'discarded-receiver');
             writeCase(discardedReceiverDir, {
                 'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': chunkRef.replace(
-                    'async function renderTypstViaNative(){return await e.svg();}',
-                    'const other=new n();async function renderTypstViaNative(){return await other.svg();}'
+                    'return await e.svg();',
+                    'const other=new n();return await other.svg();'
                 ),
             });
             await expect(verifyPackagedTypstArtifacts(discardedReceiverDir, expectedSources)).rejects.toThrow(/Active TypstSnippet svg\(\) receiver/i);
@@ -628,6 +694,7 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': chunkRef.replace('export {renderTypstViaNative};', ''),
             });
             await expect(verifyPackagedTypstArtifacts(missingExportDir, expectedSources)).rejects.toThrow(/does not export renderTypstViaNative/i);
@@ -638,12 +705,14 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': [
                     'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
                     'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
                     'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
                     '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
                     'async function renderTypstViaNative(){',
+                    'const {TypstSnippet:n}=await import("./real-dep.js");',
                     'const configured=new n();',
                     'configured.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
                     'configured.setCompilerInitOptions({getModule:()=>U});',
@@ -662,12 +731,14 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': [
                     'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
                     'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
                     'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
                     '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
                     'async function renderTypstViaNative(){',
+                    'const {TypstSnippet:n}=await import("./real-dep.js");',
                     'const configured=new n();',
                     'configured.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
                     'configured.setCompilerInitOptions({getModule:()=>U});',
@@ -687,12 +758,15 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': [
                     'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
                     'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
                     'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
                     '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
                     'async function renderTypstViaNative(){',
+                    'const {TypstSnippet:n}=await import("./real-dep.js");',
+                    'const e=new n();',
                     'const out=await e.svg();',
                     'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
                     'e.setCompilerInitOptions({getModule:()=>U});',
@@ -823,12 +897,14 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': [
                     'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
                     'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
                     'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
                     '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
                     'async function renderTypstViaNative(){',
+                    'const {TypstSnippet:n}=await import("./real-dep.js");',
                     'const inst=new n();',
                     'inst.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
                     'inst.setCompilerInitOptions({getModule:()=>U});',
@@ -848,6 +924,7 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
                 'NewCMMath-Regular-c.otf': expectedSources.mathFont,
                 'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': realDepJs,
                 'typst-native-x.js': chunkRef,
             });
             await expect(verifyPackagedTypstArtifacts(validBindingsDir, expectedSources)).resolves.toBeUndefined();

@@ -289,11 +289,56 @@ function processHtmlBlockWithScope(html: string, blockStack: HtmlScopeEntry[], p
     flushText(len);
 }
 
+const imageAltProseByElement = new WeakMap<Element, string>();
+
+/** Records the token-derived visible prose label for a Markdown-generated `<img>` element (R44 F-16). */
+export function rememberImageAltProse(el: Element, prose: string): void {
+    imageAltProseByElement.set(el, prose);
+}
+
+/**
+ * Extracts visible prose from a Markdown image token's inline children once so full-render token
+ * detection and incremental Follow DOM detection agree identically, omitting raw HTML tag names
+ * (`![<strong>مرحبا</strong>](img.png)`) while preserving literal escaped angle-bracket text (R44 F-16).
+ */
+export function extractVisibleImageAltProseFromTokens(children: ReadonlyArray<any> | null | undefined): string {
+    if (!Array.isArray(children) || children.length === 0) return '';
+    const parts: string[] = [];
+    const visit = (list: ReadonlyArray<any>): void => {
+        for (const child of list) {
+            if (!child) continue;
+            switch (child.type) {
+                case 'text':
+                case 'text_special':
+                    if (child.content) parts.push(String(child.content));
+                    break;
+                case 'softbreak':
+                case 'hardbreak':
+                    parts.push(' ');
+                    break;
+                case 'html_inline':
+                case 'code_inline':
+                case 'flux_math_inline':
+                case 'flux_math_block':
+                case 'flux_mathml_inline':
+                    break;
+                default:
+                    if (Array.isArray(child.children) && child.children.length > 0) {
+                        visit(child.children);
+                    }
+                    break;
+            }
+        }
+    };
+    visit(children);
+    return parts.join('');
+}
+
 /**
  * Extracts visible prose from parsed markdown-it tokens (keeping link labels and image alt text,
  * excluding hidden link/image destinations, Markdown syntax, code blocks/spans, math, and
  * author-hidden HTML subtrees — including split multi-block HTML containers and overridable
- * `visibility:hidden` -> `visibility:visible` overrides — W16-11, W21-12, W22-07, W23-17).
+ * `visibility:hidden` -> `visibility:visible` overrides — W16-11, W21-12, W22-07, W23-17, R44 F-16).
  */
 export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: string; content?: string; children?: ReadonlyArray<any> | null }>): string {
     const parts: string[] = [];
@@ -306,12 +351,14 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
             if (!child) continue;
             switch (child.type) {
                 case 'text':
+                case 'text_special':
                     if (isVisible() && child.content) parts.push(child.content);
                     break;
                 case 'image':
                     if (isVisible()) {
                         if (Array.isArray(child.children) && child.children.length > 0) {
-                            visitInline(child.children);
+                            const altProse = extractVisibleImageAltProseFromTokens(child.children);
+                            if (altProse) parts.push(altProse);
                         } else if (child.content) {
                             parts.push(child.content);
                         }
@@ -457,7 +504,9 @@ export function extractVisibleProseFromElement(root: Element): string {
                 !isExcludedAncestor(el.parentElement) &&
                 !isInsideClosedDetailsBody(el)
             ) {
-                const alt = el.getAttribute('alt');
+                const alt = imageAltProseByElement.has(el)
+                    ? imageAltProseByElement.get(el)
+                    : el.getAttribute('alt');
                 if (alt) parts.push(alt);
             }
             continue;

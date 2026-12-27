@@ -760,7 +760,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             afterSuffix: string;
             rawRestAfterAmount: string;
         } | null => {
-            const currencyAmount = /^(?:\d+(?:,\d+)*(?:\.\d+)?|\.\d+)/.exec(between);
+            const currencyAmount = /^(?:\p{Nd}+(?:,\p{Nd}+)*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:[kKmMbBtT])?/u.exec(between);
             if (!currencyAmount) return null;
             const enclosingPairs: Record<string, string> = {
                 '(': ')',
@@ -1103,7 +1103,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             if (parsedCurrency) {
                 scanStart = start + 1 + parsedCurrency.consumedLength;
             } else {
-                const currencyAmount = /^(?:\d+(?:,\d+)*(?:\.\d+)?|\.\d+)/.exec(between);
+                const currencyAmount = /^(?:\p{Nd}+(?:,\p{Nd}+)*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:[kKmMbBtT])?/u.exec(between);
                 if (!currencyAmount) return false;
                 const afterCurrency = between.slice(currencyAmount[0].length);
                 if (!afterCurrency || !/^\/[\p{L}\p{N}]/u.test(afterCurrency)) {

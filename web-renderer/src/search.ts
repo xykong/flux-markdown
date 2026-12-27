@@ -5,6 +5,12 @@ import { shellElementById } from './reading-controls';
 import { markCommittedViewportNavigation } from './reading-state';
 import { captureRootSelectionRestore } from './selection-preserve';
 
+let activeFindRevealListener: ((target: HTMLElement) => void) | null = null;
+/** Registers a callback notified when user-initiated Find reveals/scrolls to an active match (R44 F-06). */
+export function setActiveFindRevealListener(listener: ((target: HTMLElement) => void) | null): void {
+    activeFindRevealListener = listener;
+}
+
 /**
  * Search engine for finding and highlighting text in the rendered markdown content.
  * - Groups contiguous inline text runs within each block so whole-word matching and
@@ -1519,6 +1525,9 @@ export class SearchEngine {
             }
             // Record explicit Find navigation so a late diagram completion does not snap back (W23-09).
             markCommittedViewportNavigation();
+            if (revealCollapsed && targets[0] instanceof HTMLElement) {
+                activeFindRevealListener?.(targets[0]);
+            }
         }
     }
 }

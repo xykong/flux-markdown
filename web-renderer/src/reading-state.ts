@@ -70,42 +70,76 @@ function blocks(): HTMLElement[] {
 }
 const FINGERPRINT_BLOCK_SELECTOR = 'p,div,li,tr,td,th,h1,h2,h3,h4,h5,h6,blockquote,pre,dt,dd';
 
-function hasOwnedDiffMarkerAncestor(node: Element | null, boundary: Element): boolean {
+function hasOwnedIgnoredAncestor(node: Element | null, boundary: Element): boolean {
     let cur: Element | null = node;
-    while (cur && cur !== boundary) {
-        if (isRendererOwned(cur, 'diff-marker')) return true;
+    while (cur) {
+        if (isRendererOwned(cur, 'diff-marker') || isRendererOwned(cur, 'ui-control')) return true;
+        if (cur === boundary) break;
         cur = cur.parentElement;
     }
     return false;
 }
 
+/**
+ * Derives a stable discriminator for an `<img>` from its authored source reference (stripping
+ * transient `?v=<digits>` render-version query params) so image-only paragraphs and distinct
+ * images sharing an alt string hash uniquely without persisting raw paths (R44 F-09).
+ */
+function stableImageFingerprintToken(el: Element): string {
+    const raw = (el.getAttribute('data-original-image-source') || el.getAttribute('src') || '').trim();
+    if (!raw) return '';
+    // Strip transient render-version query param (`?v=123` or `&v=123`) while preserving fragments.
+    const hashIdx = raw.indexOf('#');
+    const basePart = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+    const fragPart = hashIdx >= 0 ? raw.slice(hashIdx) : '';
+    const qIdx = basePart.indexOf('?');
+    if (qIdx < 0) return raw;
+    const pathPart = basePart.slice(0, qIdx);
+    const params = basePart
+        .slice(qIdx + 1)
+        .split('&')
+        .filter(part => part.length > 0 && !/^v=\d+$/i.test(part));
+    return params.length > 0 ? `${pathPart}?${params.join('&')}${fragPart}` : `${pathPart}${fragPart}`;
+}
+
 function fingerprint(element: HTMLElement): string {
     let text='';
     let lastBlockHost: Element | null = null;
-    // Exclude renderer-owned diff removal markers (`.diff-char-removed` / `.diff-gutter-badge`) so a
-    // modified source row hashes identically before and after diff marks clear (W25-12), and include
-    // semantic `<img alt="...">` text in DOM order so distinct image-only headings hash uniquely (W30-12).
+    // Exclude ONLY renderer-owned UI controls and diff removal markers via WeakSet ownership
+    // (never unowned class names like authored `<div class="block-copy-tools">`, R44 F-18),
+    // and include both `<img alt>` and stable image source discriminators so distinct image-only
+    // or same-alt blocks hash uniquely across insertions and renderVersion changes (W30-12, R44 F-09).
     const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,{acceptNode:node=>{
         if (node.nodeType === Node.ELEMENT_NODE) {
             const el = node as Element;
-            if (el.matches('style,script,.diagram-tools,.block-copy-tools,.error-feedback-controls') || hasOwnedDiffMarkerAncestor(el, element)) {
+            if (el.matches('style,script') || hasOwnedIgnoredAncestor(el, element)) {
                 return NodeFilter.FILTER_REJECT;
             }
-            if (el.tagName === 'IMG' && (el.getAttribute('alt') || '').trim().length > 0 && el.getAttribute('aria-hidden') !== 'true') {
-                return NodeFilter.FILTER_ACCEPT;
+            if (el.tagName === 'IMG' && el.getAttribute('aria-hidden') !== 'true') {
+                const hasAlt = (el.getAttribute('alt') || '').trim().length > 0;
+                const hasSrc = stableImageFingerprintToken(el).length > 0;
+                if (hasAlt || hasSrc) return NodeFilter.FILTER_ACCEPT;
             }
             return NodeFilter.FILTER_SKIP;
         }
         const parent = node.parentElement;
         if (!parent) return NodeFilter.FILTER_ACCEPT;
-        if (parent.closest('style,script,.diagram-tools,.block-copy-tools,.error-feedback-controls')) return NodeFilter.FILTER_REJECT;
-        if (hasOwnedDiffMarkerAncestor(parent, element)) return NodeFilter.FILTER_REJECT;
+        if (parent.closest('style,script')) return NodeFilter.FILTER_REJECT;
+        if (hasOwnedIgnoredAncestor(parent, element)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
     }});
     let node:Node | null;
     while(text.length<4096 && (node=walker.nextNode())){
         const isImg = node.nodeType === Node.ELEMENT_NODE;
-        const chunk = isImg ? ((node as Element).getAttribute('alt') || '').trim() : (node.textContent || '');
+        let chunk: string;
+        if (isImg) {
+            const el = node as Element;
+            const alt = (el.getAttribute('alt') || '').trim();
+            const imgRef = stableImageFingerprintToken(el);
+            chunk = imgRef ? (alt ? `${alt}\u0000img:${imgRef}` : `\u0000img:${imgRef}`) : alt;
+        } else {
+            chunk = node.textContent || '';
+        }
         if (!chunk) continue;
         // Avoid inserting synthetic spaces at renderer-created inline boundaries (e.g. Find
         // highlighting splitting `alphabet` into `al` + `pha` + `bet`), separating only distinct

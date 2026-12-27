@@ -244,7 +244,11 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
                 lines.push(newLine());
                 return;
             }
-            if (tag === 'IMG' || tag === 'PICTURE' || tag === 'SVG' || tag === 'VIDEO' || tag === 'AUDIO' || tag === 'CANVAS') {
+            if (
+                tag === 'IMG' || tag === 'PICTURE' || tag === 'SVG' || tag === 'VIDEO' || tag === 'AUDIO' || tag === 'CANVAS' ||
+                tag === 'DETAILS' || tag === 'SUMMARY' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON' ||
+                tag === 'DIALOG' || tag === 'FORM' || tag === 'FIELDSET'
+            ) {
                 appendToCurrentLine(node);
                 return;
             }

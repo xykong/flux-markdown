@@ -48,8 +48,15 @@ converter.escape = (text: string): string => {
     out = out.replace(/\+/g, (ch, offset: number, str: string) => {
         const prev = offset > 0 ? str[offset - 1] : '';
         const next = offset + 1 < str.length ? str[offset + 1] : '';
-        return (!prev || !next || (prev === '\n' && next === ' ') || prev === '+' || next === '+') ? '\\+' : ch;
+        return (!prev || !next || (prev === '\n' && next === ' ') || prev === '+' || next === '+' || next === '-') ? '\\+' : ch;
     });
+    // R44 F-11: Protect literal prose triggers for enabled markdown-it-emoji (`:shortcode:`) and
+    // markdown-it typographer (`(c)`/`(r)`/`(tm)`/`(p)`, `...`, `--`/`---`) so copied literal text
+    // round-trips identically through the renderer without changing genuine emoji, code, or math.
+    out = out.replace(/:(?=[A-Za-z0-9_+-]+:)/g, '\\:');
+    out = out.replace(/\.{3,}/g, dots => dots.replace(/\./g, '\\.'));
+    out = out.replace(/--+/g, dashes => dashes.replace(/-/g, '\\-'));
+    out = out.replace(/\((c|r|tm|p)\)/gi, '&#40;$1&#41;');
     return out;
 };
 
@@ -974,7 +981,41 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
         }
         const copy = node.cloneNode(false) as Element;
         stripAuthoredSelectionAttrs(copy);
-        for (const child of Array.from(node.childNodes)) { const selected = clone(child, nested || sourceBlock); if (selected) copy.append(selected); }
+        // R44 F-04: When copying a partial ordered list as Markdown, compute the effective ordinal
+        // of the first surviving `<li>` in the original `<ol>` (respecting `start`, `reversed`, and
+        // explicit `<li value="...">`) so copied step numbers never shift back to `start` or `1`.
+        let olOrdinals: WeakMap<Element, number> | null = null;
+        let firstSurvivingLiOrdinal: number | null = null;
+        if (!source && format === 'markdown' && node.tagName === 'OL') {
+            const directLis = Array.from(node.children).filter(child => child.tagName === 'LI');
+            const isReversed = node.hasAttribute('reversed');
+            const parsedStart = Number.parseInt(node.getAttribute('start') ?? '', 10);
+            let ordinal = Number.isFinite(parsedStart) ? parsedStart : (isReversed ? directLis.length : 1);
+            olOrdinals = new WeakMap<Element, number>();
+            for (const li of directLis) {
+                const parsedValue = Number.parseInt(li.getAttribute('value') ?? '', 10);
+                if (Number.isFinite(parsedValue)) ordinal = parsedValue;
+                olOrdinals.set(li, ordinal);
+                ordinal += isReversed ? -1 : 1;
+            }
+        }
+        for (const child of Array.from(node.childNodes)) {
+            const selected = clone(child, nested || sourceBlock);
+            if (selected) {
+                if (olOrdinals && firstSurvivingLiOrdinal === null && child instanceof Element && child.tagName === 'LI') {
+                    const ord = olOrdinals.get(child);
+                    if (ord !== undefined) firstSurvivingLiOrdinal = ord;
+                }
+                copy.append(selected);
+            }
+        }
+        if (firstSurvivingLiOrdinal !== null && copy.tagName === 'OL') {
+            if (firstSurvivingLiOrdinal === 1) {
+                copy.removeAttribute('start');
+            } else {
+                copy.setAttribute('start', String(firstSurvivingLiOrdinal));
+            }
+        }
         if (!source && isVisibilityHidden(node) && copy.childNodes.length === 0) return null;
         if (node.tagName === 'A' && node.querySelector('img') && !copy.textContent?.trim() && !copy.querySelector('img')) return null;
         if (!source && format === 'markdown' && node.tagName === 'CODE' && !node.closest('pre')) {

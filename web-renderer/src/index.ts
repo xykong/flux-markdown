@@ -168,11 +168,17 @@ import {
     restoreReadingAnchor,
     shellElementById,
 } from './reading-controls';
-import { SearchEngine } from './search';
+import { SearchEngine, setActiveFindRevealListener } from './search';
 import { SearchUI } from './search-ui';
 import { HelpOverlay } from './help-overlay';
-import { BlockquoteCollapse, revealCollapsedAncestors } from './blockquote-collapse';
-import { detectRtlContent, extractVisibleProseFromElement, extractVisibleProseFromTokens } from './rtl';
+import { BlockquoteCollapse, getBlockquoteManualToggleRevision, revealCollapsedAncestors } from './blockquote-collapse';
+import {
+    detectRtlContent,
+    extractVisibleImageAltProseFromTokens,
+    extractVisibleProseFromElement,
+    extractVisibleProseFromTokens,
+    rememberImageAltProse,
+} from './rtl';
 import { DiffAnimator, buildPrintableSourceHTML, clearOwnedDiffMarks, pruneDisconnectedDiffMarks, suspendStaticDiffTintForPrint } from './diff-animator';
 import { computeLineDiff } from './diff-engine';
 import { currentRendererLanguage, rendererLabels } from './renderer-strings';
@@ -859,13 +865,47 @@ function installSourceRuleWrappers(instance: MarkdownIt): void {
     }
 }
 
+function extractMathMLAltText(rawMathML: string): string {
+    const openEnd = rawMathML.indexOf('>');
+    const openTag = openEnd > 0 ? rawMathML.slice(0, openEnd + 1) : rawMathML;
+    const decodeEntities = (value: string): string => value
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&apos;/g, "'")
+        .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+            const cp = parseInt(hex, 16);
+            return Number.isInteger(cp) && cp >= 0 && cp <= 0x10FFFF ? String.fromCodePoint(cp) : '';
+        })
+        .replace(/&#(\d+);/g, (_m, dec: string) => {
+            const cp = parseInt(dec, 10);
+            return Number.isInteger(cp) && cp >= 0 && cp <= 0x10FFFF ? String.fromCodePoint(cp) : '';
+        })
+        .replace(/&amp;/g, '&');
+
+    const authoredAttr = /\b(?:alttext|aria-label)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(openTag);
+    const authoredText = authoredAttr ? decodeEntities((authoredAttr[1] ?? authoredAttr[2] ?? '')).replace(/\s+/g, ' ').trim() : '';
+    if (authoredText) return authoredText;
+
+    if (typeof document !== 'undefined') {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = rawMathML;
+        tpl.content.querySelectorAll('annotation, annotation-xml').forEach(el => el.remove());
+        const visibleText = (tpl.content.textContent || '').replace(/\s+/g, ' ').trim();
+        if (visibleText) return visibleText;
+    }
+    return decodeEntities(rawMathML.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
 function buildMd(
     enableTypst = true,
     typstSources?: Map<string, string>,
     typstTokenPrefix = 't-',
     alertTitleIds?: Map<string, { type: string; customTitle?: string }>,
     alertTokenPrefix = 'a-',
-    footnoteToken?: string
+    footnoteToken?: string,
+    imageAltProseIds?: Map<string, string>,
+    imageAltTokenPrefix = 'ialt-'
 ): MarkdownIt {
     const instance = new MarkdownIt({
         html: true,
@@ -1041,7 +1081,9 @@ function buildMd(
         warning: '<svg class="octicon octicon-alert mr-2" viewBox="0 0 16 16" version="1.1" width="16" height="16" aria-hidden="true"><path d="M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 11a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"></path></svg>',
         caution: '<svg class="octicon octicon-stop mr-2" viewBox="0 0 16 16" version="1.1" width="16" height="16" aria-hidden="true"><path d="M4.47.22A.749.749 0 0 1 5 0h6c.199 0 .389.079.53.22l4.25 4.25c.141.14.22.331.22.53v6a.749.749 0 0 1-.22.53l-4.25 4.25A.749.749 0 0 1 11 16H5a.749.749 0 0 1-.53-.22L.22 11.53A.749.749 0 0 1 0 11V5c0-.199.079-.389.22-.53Zm.84 1.28L1.5 5.31v5.38l3.81 3.81h5.38l3.81-3.81V5.31L10.69 1.5ZM8 4a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 8 4Zm0 8a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>',
     };
-    const ALERT_MARKER_RE = /^\\?\[!(TIP|NOTE|IMPORTANT|WARNING|CAUTION)\]([^\n\r]*)/i;
+    // R44 F-12: Require whitespace or end-of-line after `[!TYPE]` so Markdown links at the start
+    // of a blockquote (`> [!NOTE](url)` or `> [!TIP][id]`) remain links rather than alert headings.
+    const ALERT_MARKER_RE = /^\\?\[!(TIP|NOTE|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+([^\n\r]*)|[ \t]*(?=\r?\n|$))/i;
     instance.core.ruler.at('github-alerts', state => {
         const tokens = state.tokens;
         for (let i = 0; i < tokens.length; i++) {
@@ -1068,7 +1110,7 @@ function buildMd(
             const match = firstContent.content.match(ALERT_MARKER_RE);
             if (!match) continue;
             const type = match[1].toLowerCase();
-            const customTitle = match[2].trim() || undefined;
+            const customTitle = (match[2] ?? '').trim() || undefined;
             const title = customTitle ?? (type.charAt(0).toUpperCase() + type.slice(1));
             const icon = DEFAULT_ALERT_ICONS[type] ?? '';
             firstContent.content = firstContent.content.slice(match[0].length).trimStart();
@@ -1202,9 +1244,21 @@ function buildMd(
                 token.attrs[srcIndex][1] = resolveImageSource(originalSrc, renderEnv);
             }
         }
-        // Convert inline math, inline code, and decoded `text_special` entities/escapes inside
-        // image alt descriptions to plain text so markdown-it's `renderInlineAsText` preserves
-        // `![A &lt; B](pic.png)`, `![A \$5 &amp; \#1](pic.png)`, code spans, and math (W8-07, W17-11, R43 F-08).
+        // R44 F-16: Derive visible prose contribution of Markdown image labels once (before
+        // converting math/code tokens into alt text) and bind it to the mounted `<img>` via a
+        // render-local opaque token so full-render token RTL detection and incremental Follow DOM
+        // RTL detection agree identically even when the label contains inline HTML tags.
+        if (imageAltProseIds) {
+            const altProse = (token.children && token.children.length > 0)
+                ? extractVisibleImageAltProseFromTokens(token.children)
+                : (token.content || '');
+            const altTokenId = `${imageAltTokenPrefix}${imageAltProseIds.size + 1}`;
+            imageAltProseIds.set(altTokenId, altProse);
+            token.attrSet('data-flux-img-alt-id', altTokenId);
+        }
+        // Convert inline math, inline MathML, inline code, and decoded `text_special` entities/escapes
+        // inside image alt descriptions to plain text so markdown-it's `renderInlineAsText` preserves
+        // `![A &lt; B](pic.png)`, `![A \$5 &amp; \#1](pic.png)`, code spans, and math (W8-07, W17-11, R43 F-08, R44 F-17).
         if (token.children && token.children.length > 0) {
             const convertAltTokensToText = (children: typeof token.children): void => {
                 if (!children) return;
@@ -1214,6 +1268,11 @@ function buildMd(
                         child.type = 'text';
                         child.tag = '';
                         child.content = raw;
+                    } else if (child.type === 'flux_mathml_inline') {
+                        const raw = (child.meta as { raw?: string } | undefined)?.raw ?? child.content ?? '';
+                        child.type = 'text';
+                        child.tag = '';
+                        child.content = extractMathMLAltText(raw);
                     } else if (child.type === 'code_inline' || child.type === 'text_special') {
                         child.type = 'text';
                         child.tag = '';
@@ -1429,7 +1488,12 @@ interface PendingProgressiveAnchorClick {
 }
 let pendingProgressiveAnchors: PendingProgressiveAnchorEntry[] = [];
 let pendingProgressiveAnchorClick: PendingProgressiveAnchorClick | null = null;
-let lastRevealedProgressiveAnchorTarget: { target: HTMLElement; generation: number; navRevision: number } | null = null;
+let lastRevealedProgressiveAnchorTarget: {
+    target: HTMLElement;
+    generation: number;
+    navRevision: number;
+    manualCollapseRevision: number;
+} | null = null;
 
 function clearProgressiveAnchorState(): void {
     pendingProgressiveAnchors = [];
@@ -1438,9 +1502,10 @@ function clearProgressiveAnchorState(): void {
 }
 
 function recordEarlyJumpRevealTarget(target: HTMLElement): void {
-    // W30-03: Preserve any successful early jump (direct bridge jumps, immediate anchor/TOC
-    // clicks, and deferred progressive clicks) made before initial blockquote collapse runs for
-    // the currently published generation, so initial collapse does not hide the destination.
+    // W30-03 & R44 F-06: Preserve any successful early jump (direct bridge jumps, immediate
+    // anchor/TOC clicks, deferred progressive clicks, and explicit Find activations) made before
+    // initial blockquote collapse runs for the currently published generation, while respecting
+    // any later user navigation or manual blockquote collapse toggle.
     if (renderStatus !== 'pending' || committedDomGeneration !== renderGeneration || renderGeneration <= 0) {
         return;
     }
@@ -1448,8 +1513,10 @@ function recordEarlyJumpRevealTarget(target: HTMLElement): void {
         target,
         generation: renderGeneration,
         navRevision: getReadingNavigationRevision(),
+        manualCollapseRevision: getBlockquoteManualToggleRevision(),
     };
 }
+setActiveFindRevealListener(target => recordEarlyJumpRevealTarget(target));
 
 /**
  * Resolves an anchor target consistently with the full parsed heading/explicit-ID inventory for the
@@ -1873,6 +1940,12 @@ interface PendingDeferredRender {
     /** False while waiting on selection without having aborted a still-running published render A (W26-02). */
     supersededLiveRender?: boolean;
     expectedLiveGen?: number;
+    /** R44 F-05: Generation, theme revision, and abort signals assigned when this deferred render promotes. */
+    promotedGeneration?: number;
+    promotedThemeRev?: number;
+    promotedRenderSignal?: AbortSignal;
+    promotedExportSignal?: AbortSignal;
+    onPromoted?: Array<() => void>;
     previousActiveRender?: Promise<RenderResult>;
     renderPromise?: Promise<RenderResult>;
 }
@@ -2126,12 +2199,13 @@ window.cancelPendingRender = (generation?: string): { cancelled: boolean; commit
 };
 
 async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRender = false): Promise<void> {
-    const generation = renderGeneration;
-    const expectedThemeRev = themeRevision;
-    const signal = activeExportAbort.signal;
+    let generation = renderGeneration;
+    let expectedThemeRev = themeRevision;
+    let signal = activeExportAbort.signal;
     const capturedRender = currentRender;
-    // W31-02: If we captured an unpromoted deferred replacement's promise, race against its own
-    // cancellation signal too so cancelling B rejects this stale waiter immediately without aborting A.
+    // W31-02 & R44 F-05: If we captured an unpromoted deferred replacement's promise, stay bound to
+    // that entry until it promotes; on promotion switch seamlessly to its newly assigned generation,
+    // theme revision, and export abort signal before old render A's signals abort.
     const capturedDeferred = (
         activePendingDeferredRender
         && !activePendingDeferredRender.committed
@@ -2143,11 +2217,22 @@ async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRen
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     let onDeferredAbort: (() => void) | undefined;
+    let onPromotedHandler: (() => void) | undefined;
     let expectedFocusRev: number | null = null;
+    const isPromoted = () => Boolean(capturedDeferred && capturedDeferred.promotedGeneration !== undefined);
     const checkCurrent = () => {
+        if (capturedDeferred && !isPromoted()) {
+            if (capturedDeferred.cancelled || deferredSignal?.aborted || renderStatus === 'invalidated') {
+                throw new Error('Document changed during export');
+            }
+            if (expectedFocusRev !== null && (isDiagramFocusOpen() || diagramFocusRevision() !== expectedFocusRev)) {
+                closeDiagramFocus();
+                throw new Error('Document changed during export');
+            }
+            return;
+        }
         if (
             signal.aborted
-            || (capturedDeferred && !capturedDeferred.committed && (capturedDeferred.cancelled || deferredSignal?.aborted))
             || generation !== renderGeneration
             || expectedThemeRev !== themeRevision
             || renderStatus === 'invalidated'
@@ -2162,28 +2247,54 @@ async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRen
     try {
         closeDiagramFocus();
         checkCurrent();
-        const themeWork = currentThemeRefreshGen === generation ? currentThemeRefresh : Promise.resolve();
+        const themeWork = !capturedDeferred && currentThemeRefreshGen === generation ? currentThemeRefresh : Promise.resolve();
         const abortPromise = new Promise<never>((_, reject) => {
-            if (signal.aborted || (capturedDeferred && !capturedDeferred.committed && (capturedDeferred.cancelled || deferredSignal?.aborted))) {
+            if (capturedDeferred && !isPromoted()) {
+                if (capturedDeferred.cancelled || deferredSignal?.aborted || renderStatus === 'invalidated') {
+                    reject(new Error('Document changed during export'));
+                    return;
+                }
+                onDeferredAbort = () => {
+                    if (!isPromoted()) {
+                        reject(new Error('Document changed during export'));
+                    }
+                };
+                deferredSignal?.addEventListener('abort', onDeferredAbort, { once: true });
+                onPromotedHandler = () => {
+                    if (!capturedDeferred || capturedDeferred.promotedGeneration === undefined) return;
+                    generation = capturedDeferred.promotedGeneration;
+                    expectedThemeRev = capturedDeferred.promotedThemeRev ?? themeRevision;
+                    signal = capturedDeferred.promotedExportSignal ?? activeExportAbort.signal;
+                    if (onDeferredAbort && deferredSignal) {
+                        deferredSignal.removeEventListener('abort', onDeferredAbort);
+                        onDeferredAbort = undefined;
+                    }
+                    if (signal.aborted) {
+                        reject(new Error('Document changed during export'));
+                        return;
+                    }
+                    onAbort = () => reject(new Error('Document changed during export'));
+                    signal.addEventListener('abort', onAbort, { once: true });
+                };
+                (capturedDeferred.onPromoted ??= []).push(onPromotedHandler);
+                return;
+            }
+            if (signal.aborted) {
                 reject(new Error('Document changed during export'));
                 return;
             }
             onAbort = () => reject(new Error('Document changed during export'));
             signal.addEventListener('abort', onAbort, { once: true });
-            if (deferredSignal) {
-                onDeferredAbort = () => {
-                    if (!capturedDeferred?.committed) {
-                        reject(new Error('Document changed during export'));
-                    }
-                };
-                deferredSignal.addEventListener('abort', onDeferredAbort, { once: true });
-            }
         });
         await Promise.race([
             Promise.all([capturedRender, themeWork]),
             abortPromise,
             new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new ExportTimeoutError('Export rendering timed out')), timeoutMs); }),
         ]);
+        if (capturedDeferred && !isPromoted()) {
+            // Replacement exited before ever promoting (e.g. pausedWhileWaiting or cancelled).
+            throw new Error('Document changed during export');
+        }
         checkCurrent();
         // Return any diagram host moved into #diagram-focus during render/theme waits before inspecting
         // `#markdown-preview` so theme-refresh errors inside focused hosts are never missed (W6-06).
@@ -2231,16 +2342,20 @@ async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRen
         if (timer !== undefined) clearTimeout(timer);
         if (onAbort) signal.removeEventListener('abort', onAbort);
         if (onDeferredAbort && deferredSignal) deferredSignal.removeEventListener('abort', onDeferredAbort);
+        if (onPromotedHandler && capturedDeferred?.onPromoted) {
+            const idx = capturedDeferred.onPromoted.indexOf(onPromotedHandler);
+            if (idx >= 0) capturedDeferred.onPromoted.splice(idx, 1);
+        }
     }
 }
 window.waitForExportReady = (timeoutMs = 15000) => waitForExportReadyInternal(timeoutMs, false);
 window.prepareExport = () => { closeDiagramFocus(); return prepareExport(() => waitForExportReadyInternal(15000, true)); };
 window.waitForRenderComplete = async () => {
-    const generation = renderGeneration;
-    const signal = activeRenderAbort.signal;
+    let generation = renderGeneration;
+    let signal = activeRenderAbort.signal;
     const capturedRender = currentRender;
-    // W31-02: Also race against an unpromoted replacement's cancellation signal so cancelling B
-    // rejects waiters that captured B immediately without aborting still-running live render A.
+    // W31-02 & R44 F-05: Bind waiters to an unpromoted deferred replacement until it promotes,
+    // then switch seamlessly to its newly assigned generation and render abort signal.
     const capturedDeferred = (
         activePendingDeferredRender
         && !activePendingDeferredRender.committed
@@ -2248,47 +2363,75 @@ window.waitForRenderComplete = async () => {
         && activePendingDeferredRender.renderPromise === capturedRender
     ) ? activePendingDeferredRender : null;
     const deferredSignal = capturedDeferred?.abortWait.signal;
+    const isPromoted = () => Boolean(capturedDeferred && capturedDeferred.promotedGeneration !== undefined);
     // Reject immediately if this generation is already invalidated, and race the captured render
     // against its render-generation abort signal so a hung obsolete engine promise can never strand
     // a completion waiter indefinitely (W20-02). Theme-only updates abort `activeThemeAbort` only.
     if (
         renderStatus === 'invalidated'
-        || signal.aborted
-        || (capturedDeferred && !capturedDeferred.committed && (capturedDeferred.cancelled || deferredSignal?.aborted))
+        || (!capturedDeferred && signal.aborted)
+        || (capturedDeferred && !isPromoted() && (capturedDeferred.cancelled || deferredSignal?.aborted))
     ) {
         throw new Error('Document changed during export');
     }
     let onAbort: (() => void) | undefined;
     let onDeferredAbort: (() => void) | undefined;
+    let onPromotedHandler: (() => void) | undefined;
     try {
         await Promise.race([
             capturedRender,
             new Promise<never>((_, reject) => {
-                if (signal.aborted || (capturedDeferred && !capturedDeferred.committed && (capturedDeferred.cancelled || deferredSignal?.aborted))) {
+                if (capturedDeferred && !isPromoted()) {
+                    if (capturedDeferred.cancelled || deferredSignal?.aborted || renderStatus === 'invalidated') {
+                        reject(new Error('Document changed during export'));
+                        return;
+                    }
+                    onDeferredAbort = () => {
+                        if (!isPromoted()) {
+                            reject(new Error('Document changed during export'));
+                        }
+                    };
+                    deferredSignal?.addEventListener('abort', onDeferredAbort, { once: true });
+                    onPromotedHandler = () => {
+                        if (!capturedDeferred || capturedDeferred.promotedGeneration === undefined) return;
+                        generation = capturedDeferred.promotedGeneration;
+                        signal = capturedDeferred.promotedRenderSignal ?? activeRenderAbort.signal;
+                        if (onDeferredAbort && deferredSignal) {
+                            deferredSignal.removeEventListener('abort', onDeferredAbort);
+                            onDeferredAbort = undefined;
+                        }
+                        if (signal.aborted) {
+                            reject(new Error('Document changed during export'));
+                            return;
+                        }
+                        onAbort = () => reject(new Error('Document changed during export'));
+                        signal.addEventListener('abort', onAbort, { once: true });
+                    };
+                    (capturedDeferred.onPromoted ??= []).push(onPromotedHandler);
+                    return;
+                }
+                if (signal.aborted) {
                     reject(new Error('Document changed during export'));
                     return;
                 }
                 onAbort = () => reject(new Error('Document changed during export'));
                 signal.addEventListener('abort', onAbort, { once: true });
-                if (deferredSignal) {
-                    onDeferredAbort = () => {
-                        if (!capturedDeferred?.committed) {
-                            reject(new Error('Document changed during export'));
-                        }
-                    };
-                    deferredSignal.addEventListener('abort', onDeferredAbort, { once: true });
-                }
             }),
         ]);
     } finally {
         if (onAbort) signal.removeEventListener('abort', onAbort);
         if (onDeferredAbort && deferredSignal) deferredSignal.removeEventListener('abort', onDeferredAbort);
+        if (onPromotedHandler && capturedDeferred?.onPromoted) {
+            const idx = capturedDeferred.onPromoted.indexOf(onPromotedHandler);
+            if (idx >= 0) capturedDeferred.onPromoted.splice(idx, 1);
+        }
     }
     const currentRenderStatus = (): RenderLifecycleStatus => renderStatus;
     if (
-        generation !== renderGeneration
+        (capturedDeferred && !isPromoted())
+        || generation !== renderGeneration
         || currentRenderStatus() === 'invalidated'
-        || (capturedDeferred && !capturedDeferred.committed && (capturedDeferred.cancelled || deferredSignal?.aborted))
+        || signal.aborted
     ) {
         throw new Error('Document changed during export');
     }
@@ -3894,11 +4037,6 @@ async function renderMarkdownImpl(
         if (promotedToLiveGeneration) return;
         promotedToLiveGeneration = true;
         callId = ++renderGeneration;
-        if (deferredEntry) {
-            deferredEntry.callId = callId;
-            deferredEntry.supersededLiveRender = true;
-            deferredEntry.restoreReading = true;
-        }
         currentThemeRefreshOwnerRender = null;
         currentThemeRefresh = Promise.resolve();
         currentThemeRefreshGen = callId;
@@ -3908,9 +4046,30 @@ async function renderMarkdownImpl(
         activeTheme = resolvedCommitTheme === 'dark' ? 'dark' : 'default';
         startThemeRev = ++themeRevision;
         renderedDiagramThemeRev = startThemeRev;
-        abortActiveWork(true);
+        // R44 F-05: Swap to fresh abort controllers and notify waiters bound to this deferred
+        // entry BEFORE aborting render A's old controllers so B's own completion/export waiters
+        // rebind to B's new generation/signals instead of rejecting on A's supersession.
+        const prevThemeAbort = activeThemeAbort;
+        const prevRenderAbort = activeRenderAbort;
+        const prevExportAbort = activeExportAbort;
+        activeThemeAbort = new AbortController();
+        activeRenderAbort = new AbortController();
+        activeExportAbort = new AbortController();
         renderSignal = activeRenderAbort.signal;
-        abortStaleExportWaits();
+        if (deferredEntry) {
+            deferredEntry.callId = callId;
+            deferredEntry.supersededLiveRender = true;
+            deferredEntry.restoreReading = true;
+            deferredEntry.promotedGeneration = callId;
+            deferredEntry.promotedThemeRev = startThemeRev;
+            deferredEntry.promotedRenderSignal = activeRenderAbort.signal;
+            deferredEntry.promotedExportSignal = activeExportAbort.signal;
+            const callbacks = deferredEntry.onPromoted?.splice(0) ?? [];
+            for (const cb of callbacks) cb();
+        }
+        prevThemeAbort.abort();
+        prevRenderAbort.abort();
+        prevExportAbort.abort();
         preservedReading = beginReadingRender(options.documentId, {
             preserveScroll: followingAtStart,
             localIdentity: documentIdentity,
@@ -4052,7 +4211,18 @@ async function renderMarkdownImpl(
         const alertTitleIds = new Map<string, { type: string; customTitle?: string }>();
         const alertTokenPrefix = `a-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}-`;
         const footnoteToken = `fn-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}`;
-        const parser = buildMd(options.enableTypst !== false, typstSources, typstTokenPrefix, alertTitleIds, alertTokenPrefix, footnoteToken);
+        const imageAltProseIds = new Map<string, string>();
+        const imageAltTokenPrefix = `ia-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}-`;
+        const parser = buildMd(
+            options.enableTypst !== false,
+            typstSources,
+            typstTokenPrefix,
+            alertTitleIds,
+            alertTokenPrefix,
+            footnoteToken,
+            imageAltProseIds,
+            imageAltTokenPrefix
+        );
         const largePreview = effectiveContext === 'quicklook' && body.length > LARGE_DOCUMENT_CHARS;
         if (options.enableEmoji !== false) parser.use(largePreview ? largePreviewEmoji : emoji);
         const enableTypst = options.enableTypst !== false;
@@ -4233,6 +4403,16 @@ async function renderMarkdownImpl(
                 else if (el.matches('a.footnote-backref')) markRendererOwned(el, 'footnote-backref');
             });
         };
+        const markImageAltProse = (container: ParentNode): void => {
+            if (imageAltProseIds.size === 0) return;
+            container.querySelectorAll<Element>('img[data-flux-img-alt-id]').forEach(el => {
+                const tokenId = el.getAttribute('data-flux-img-alt-id');
+                el.removeAttribute('data-flux-img-alt-id');
+                if (tokenId && imageAltProseIds.has(tokenId)) {
+                    rememberImageAltProse(el, imageAltProseIds.get(tokenId)!);
+                }
+            });
+        };
         const renderBatch = (index: number) => {
             const { start, end } = batches[index];
             const html = parser.renderer.render(tokens.slice(start, end), parser.options, environment);
@@ -4240,6 +4420,7 @@ async function renderMarkdownImpl(
             markOwnedTypstPlaceholders(frag);
             markOwnedAlertTitles(frag);
             markOwnedFootnotes(frag);
+            markImageAltProse(frag);
             // Register truncated frontmatter ownership in whichever batch actually mounts token 0
             // (including the final batch under tail-first Follow batching — W26-03).
             if (start === 0) markOwnedFrontMatterFallback(frag);
@@ -4254,6 +4435,7 @@ async function renderMarkdownImpl(
             markOwnedTypstPlaceholders(frag);
             markOwnedAlertTitles(frag);
             markOwnedFootnotes(frag);
+            markImageAltProse(frag);
             if (!previous) markOwnedFrontMatterFallback(frag);
             return frag;
         })();
@@ -4980,31 +5162,39 @@ async function renderMarkdownImpl(
             ]
             : [];
         pendingProgressiveAnchorClick = null;
-        // WR-15 & WR-05: Derive displayed Contents heading labels from the sanitized DOM using the shared
-        // visibility-aware extractor (excluding `<span hidden>`, `aria-hidden="true"`, `display:none`,
-        // `visibility:hidden`, and closed `<details>` bodies) while keeping heading anchor IDs intact.
+        // WR-15, WR-05 & R44 F-08: Derive displayed Contents heading labels from the sanitized DOM
+        // using the shared visibility-aware extractor AND exclude mounted headings that are
+        // permanently author-hidden (`hidden`, `display:none`, `visibility:hidden` without visible
+        // override) while keeping pending unmounted headings and headings inside revealable
+        // `<details>` / renderer-collapsed blockquotes eligible.
         markRendererOwned(outputDiv, 'rendered-root');
-        const syncVisibleHeadingTexts = (container: ParentNode): void => {
+        const syncVisibleHeadingTexts = (container: HTMLElement): typeof headings => {
             const domHeadingById = new Map<string, HTMLElement>();
             container.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]').forEach(el => {
                 if (el.id && !domHeadingById.has(el.id)) domHeadingById.set(el.id, el);
             });
+            const reachable: typeof headings = [];
             for (const h of headings) {
                 const domEl = domHeadingById.get(h.id);
                 if (domEl) {
+                    if (isAuthorHiddenElement(domEl, container, { includeAriaHidden: false })) {
+                        continue;
+                    }
                     h.text = extractVisibleHeadingText(domEl);
                 }
+                reachable.push(h);
             }
+            return reachable;
         };
-        syncVisibleHeadingTexts(outputDiv);
+        let reachableHeadings = syncVisibleHeadingTexts(outputDiv);
         if (toc && batchCount > 1) {
             const committed = new Set((slices[0] ?? []).flatMap(node => node instanceof Element
                 ? [...(node.matches('h1, h2, h3, h4, h5, h6') ? [node] : []), ...Array.from(node.querySelectorAll('h1, h2, h3, h4, h5, h6'))].map(heading => heading.id) : []));
-            let shown = headings.filter(heading => committed.has(heading.id));
-            if (!shown.length && headings.length) shown = [following ? headings[headings.length - 1] : headings[0]];
+            let shown = reachableHeadings.filter(heading => committed.has(heading.id));
+            if (!shown.length && reachableHeadings.length) shown = [following ? reachableHeadings[reachableHeadings.length - 1] : reachableHeadings[0]];
             toc.render(buildHeadingTree(shown.map(({ level, text, id }): HeadingNode => ({ level, text, id, children: [] }))));
         } else if (toc) {
-            toc.render(buildHeadingTree(headings.map(({ level, text, id }): HeadingNode => ({ level, text, id, children: [] }))));
+            toc.render(buildHeadingTree(reachableHeadings.map(({ level, text, id }): HeadingNode => ({ level, text, id, children: [] }))));
         }
         // Complete code line numbering (which records raw `<pre>` copy snapshots first) BEFORE
         // binding image listeners/recovery so `<pre class="hljs"><code><img ...>` nodes keep
@@ -5053,8 +5243,8 @@ async function renderMarkdownImpl(
         if (batchCount > 1) {
             await (document.visibilityState === 'hidden' ? nextTask() : new Promise<void>(resolve => setTimeout(resolve, 16)));
             if (!isCurrent()) return;
-            syncVisibleHeadingTexts(outputDiv);
-            if (toc) toc.render(buildHeadingTree(headings.map(({ level, text, id }): HeadingNode => ({ level, text, id, children: [] }))));
+            reachableHeadings = syncVisibleHeadingTexts(outputDiv);
+            if (toc) toc.render(buildHeadingTree(reachableHeadings.map(({ level, text, id }): HeadingNode => ({ level, text, id, children: [] }))));
             await nextTask();
             if (!isCurrent()) return;
             // Extend existing SVG zoom registration instead of tearing down active hosts (which would
@@ -5085,13 +5275,15 @@ async function renderMarkdownImpl(
                 blockquoteCollapse.setInitialState(options.collapseBlockquotes === true);
             }
         }
-        // W29-05: Keep an anchor target explicitly revealed by a deferred progressive link/TOC
-        // click open through initial blockquote collapse unless a newer navigation superseded it,
-        // without issuing redundant scrollIntoView calls when no ancestor was collapsed.
+        // W29-05 & R44 F-06: Keep an anchor or Find match explicitly revealed during progressive
+        // publication open through initial blockquote collapse unless a newer user navigation or
+        // manual blockquote collapse toggle superseded it, without issuing redundant scrollIntoView
+        // calls when no ancestor was collapsed.
         if (
             lastRevealedProgressiveAnchorTarget
             && lastRevealedProgressiveAnchorTarget.generation === callId
             && lastRevealedProgressiveAnchorTarget.navRevision === getReadingNavigationRevision()
+            && lastRevealedProgressiveAnchorTarget.manualCollapseRevision === getBlockquoteManualToggleRevision()
             && outputDiv.contains(lastRevealedProgressiveAnchorTarget.target)
             && lastRevealedProgressiveAnchorTarget.target.closest('blockquote[data-flux-collapsed="true"], .markdown-alert[data-flux-collapsed="true"]')
         ) {
@@ -5198,7 +5390,7 @@ async function renderMarkdownImpl(
             searchRevision: savedSearchRevision,
             revealCollapsed: false,
         });
-        const listedHeadingIds = new Set(headings.map(heading => heading.id));
+        const listedHeadingIds = new Set(reachableHeadings.map(heading => heading.id));
         readingStatus?.render(text, options.filename, options.prevContent, listedHeadingIds);
         followFile?.restoreAnchor();
         releaseFollowCommit?.();

@@ -468,9 +468,72 @@ function relativeLuminance(r: number, g: number, b: number): number {
 }
 
 /**
+ * Resolves static/constant Vega background declarations (`"#000"`, `{ value: "#000" }`, or
+ * `{ signal: "pageBg" }` backed by constant entries in `rawSpec.signals` / `rawSpec.params`)
+ * so signal-driven dark backdrops receive readable default foreground colors (R44 F-13).
+ */
+function resolveVegaDeclaredBackground(declared: unknown, rawSpec: Record<string, unknown>): unknown {
+    if (typeof declared === 'string') return declared;
+    if (typeof declared !== 'object' || declared === null) return declared;
+    const declObj = declared as Record<string, unknown>;
+    if (typeof declObj.value === 'string') return declObj.value;
+    if (typeof declObj.signal !== 'string') return declared;
+
+    const signalMap = new Map<string, Record<string, unknown>>();
+    const registerEntries = (list: unknown) => {
+        if (!Array.isArray(list)) return;
+        for (const item of list) {
+            if (typeof item === 'object' && item !== null) {
+                const rec = item as Record<string, unknown>;
+                if (typeof rec.name === 'string' && rec.name.trim()) {
+                    signalMap.set(rec.name.trim(), rec);
+                }
+            }
+        }
+    };
+    registerEntries(rawSpec.signals);
+    registerEntries(rawSpec.params);
+
+    const parseStaticStringExpr = (expr: string): string | undefined => {
+        const trimmed = expr.trim();
+        const m = /^(['"])([^'"\\]*)\1$/.exec(trimmed);
+        return m ? m[2] : undefined;
+    };
+
+    const visited = new Set<string>();
+    let currentExpr = declObj.signal.trim();
+    for (let depth = 0; depth < 8; depth++) {
+        const lit = parseStaticStringExpr(currentExpr);
+        if (lit !== undefined) return lit;
+        if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(currentExpr) || visited.has(currentExpr)) {
+            break;
+        }
+        visited.add(currentExpr);
+        const entry = signalMap.get(currentExpr);
+        if (!entry) break;
+        if (typeof entry.value === 'string') return entry.value;
+        if (typeof entry.expr === 'string') {
+            currentExpr = entry.expr.trim();
+            continue;
+        }
+        if (typeof entry.init === 'string') {
+            currentExpr = entry.init.trim();
+            continue;
+        }
+        if (typeof entry.update === 'string') {
+            currentExpr = entry.update.trim();
+            continue;
+        }
+        break;
+    }
+    return declared;
+}
+
+/**
  * Evaluates effective backdrop brightness after alpha compositing over the dark/light reading
  * surface so nearly-transparent backgrounds (`rgba(255,255,255,0.02)`) and explicit dark surfaces
- * (`#000`, `black`) still receive readable light defaults for unspecified foreground colors (W14-15).
+ * (`#000`, `black`, or constant signal-driven backgrounds) still receive readable light defaults
+ * for unspecified foreground colors (W14-15, R44 F-13).
  */
 function analyzeVegaAuthorBackground(rawSpec: unknown, isDark: boolean): VegaBackgroundPolicy {
     if (typeof rawSpec !== 'object' || rawSpec === null) {
@@ -489,7 +552,8 @@ function analyzeVegaAuthorBackground(rawSpec: unknown, isDark: boolean): VegaBac
     if (!hasDeclared) {
         return { specified: false, needsDarkForegroundDefaults: isDark, needsDarkPrintBackdrop: false };
     }
-    const parsed = parseCSSColor(declared);
+    const resolvedDeclared = resolveVegaDeclaredBackground(declared, obj);
+    const parsed = parseCSSColor(resolvedDeclared);
     if (!parsed) {
         // Unrecognized color format (e.g. CSS variable or custom color space): keep author colors conservatively.
         return { specified: true, needsDarkForegroundDefaults: false, needsDarkPrintBackdrop: false };

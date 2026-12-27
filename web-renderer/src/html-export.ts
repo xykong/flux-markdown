@@ -4,6 +4,7 @@ import { buildCleanStaticSourceHTML, restoreDiffStyledElement } from './diff-ani
 import { originalDisplayForCollapsedQuote } from './blockquote-collapse';
 import { escapeHtml, MAX_EXPORT_FRONTMATTER_YAML_CHARS } from './frontmatter';
 import { FrontMatterTruncatedExportError } from './export-readiness';
+import { isAuthorHiddenElement } from './authored-visibility';
 import { createUnambiguousAnchorResolver } from './anchor-navigation';
 import {
     eligiblePrecedingPictureSources,
@@ -860,6 +861,15 @@ function buildCleanPreviewCloneDom(
     };
 
     if (tokenizeLocalImages) {
+        // R44 F-02: Permanently author-hidden images (display:none, hidden, visibility:hidden
+        // without visible override) are skipped by export readiness and must never emit required
+        // slots or required responsive groups that block standalone HTML save when unavailable,
+        // while revealable <details> and renderer-collapsed blockquotes stay eligible.
+        const isAuthorHiddenClone = (el: Element): boolean => {
+            const orig = origins.get(el);
+            return !!orig && isAuthorHiddenElement(orig, previewDiv, { includeAriaHidden: false });
+        };
+
         // Generate an unpredictable per-export token prefix verified absent from serialized document content.
         const tokenPrefix = generateUniqueExportNonce(clone.innerHTML);
         let slotIndex = 0;
@@ -875,12 +885,14 @@ function buildCleanPreviewCloneDom(
             selectedURL: string;
             selectedOwner?: Element | null;
             hasNonLocalFallback: boolean;
+            authorHidden: boolean;
             usableSources?: WeakSet<HTMLSourceElement>;
         }>();
         clone.querySelectorAll<HTMLPictureElement>('picture').forEach(picture => {
             const img = Array.from(picture.children).find((c): c is HTMLImageElement => c.tagName === 'IMG') ?? picture.querySelector('img');
             if (!img) return;
             const origImg = origins.get(img);
+            const authorHidden = isAuthorHiddenClone(img);
             const selectedURL = origImg instanceof HTMLImageElement ? (origImg.currentSrc || '').trim() : '';
             const { eligibleSources, owner, browserRejectedAllSources } = resolvePictureSelectionOwner(picture, img, selectedURL);
             const imgAttrSrc = (img.getAttribute('src') || '').trim();
@@ -912,6 +924,7 @@ function buildCleanPreviewCloneDom(
                 selectedURL,
                 selectedOwner: owner,
                 hasNonLocalFallback,
+                authorHidden,
                 usableSources,
             });
         });
@@ -923,6 +936,7 @@ function buildCleanPreviewCloneDom(
             const parsedSrcset = parseSrcset(rawSrcset);
             if (parsedSrcset.length === 0) return;
             const origImg = origins.get(img);
+            const authorHidden = isAuthorHiddenClone(img);
             const selectedURL = origImg instanceof HTMLImageElement ? (origImg.currentSrc || '').trim() : '';
             const imgAttrSrc = (img.getAttribute('src') || '').trim();
             let hasNonLocalFallback = false;
@@ -936,6 +950,7 @@ function buildCleanPreviewCloneDom(
                 id: `img-${pictureGroupIndex++}`,
                 selectedURL,
                 hasNonLocalFallback,
+                authorHidden,
             });
         });
 
@@ -972,11 +987,11 @@ function buildCleanPreviewCloneDom(
                     token,
                     attribute: 'srcset',
                     required: false,
-                    groupId: (group.hasNonLocalFallback || isInactiveSource) ? undefined : group.id,
+                    groupId: (group.authorHidden || group.hasNonLocalFallback || isInactiveSource) ? undefined : group.id,
                     candidates,
                 });
             } else {
-                const isRequired = el.tagName === 'IMG' && !el.getAttribute('src');
+                const isRequired = el.tagName === 'IMG' && !el.getAttribute('src') && !isAuthorHiddenClone(el);
                 slots.push({ token, attribute: 'srcset', required: isRequired, candidates });
             }
             el.setAttribute('srcset', token);
@@ -999,14 +1014,14 @@ function buildCleanPreviewCloneDom(
                         token,
                         attribute: 'src',
                         required: false,
-                        groupId: group.hasNonLocalFallback ? undefined : group.id,
+                        groupId: (group.authorHidden || group.hasNonLocalFallback) ? undefined : group.id,
                         candidates: [{ url: resolved, isLocal: true, fragment, selected }],
                     });
                 } else {
                     slots.push({
                         token,
                         attribute: 'src',
-                        required: true,
+                        required: !isAuthorHiddenClone(img),
                         candidates: [{ url: resolved, isLocal: true, fragment }],
                     });
                 }
@@ -1039,7 +1054,7 @@ function buildCleanPreviewCloneDom(
                 slots.push({
                     token,
                     attribute,
-                    required: true,
+                    required: !isAuthorHiddenClone(svgImg),
                     candidates: [{ url: rawHref, isLocal: true, fragment }],
                 });
                 if (hasStandardHrefAttr) svgImg.setAttribute('href', token);
@@ -1047,6 +1062,10 @@ function buildCleanPreviewCloneDom(
             }
         });
     } else {
+        const isAuthorHiddenClone = (el: Element): boolean => {
+            const orig = origins.get(el);
+            return !!orig && isAuthorHiddenElement(orig, previewDiv, { includeAriaHidden: false });
+        };
         // Standalone synchronous JS export without native inliner: never leak local-md:// or file:// machine paths,
         // while preserving safe relative candidate originals and their descriptors (W32-10).
         // W34-01 & W35-04: Record which `<img>` groups originally had usable candidates before cleanup
@@ -1139,6 +1158,7 @@ function buildCleanPreviewCloneDom(
             }
         });
         for (const img of imgsWithOriginalCandidates) {
+            if (isAuthorHiddenClone(img)) continue;
             const pic = img.closest('picture');
             const hadLocalDrop = imgsWithDroppedLocal.has(img) || (pic !== null && picturesWithDroppedLocal.has(pic));
             if (!hadLocalDrop) continue;
@@ -1163,6 +1183,12 @@ function buildCleanPreviewCloneDom(
                 }
             }
             if (rawHref && !isAllowedStandaloneImageURL(rawHref)) {
+                if (isAuthorHiddenClone(svgImg)) {
+                    svgImg.removeAttribute('href');
+                    svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                    svgImg.removeAttribute('xlink:href');
+                    return;
+                }
                 // W35-03 & WR-16: Never emit CSP-blocked relative/local SVG `<image>` URLs or
                 // silently strip an essential local source during synchronous `exportHTML()`.
                 throw new Error('Cannot export local image with synchronous exportHTML(); use exportHTMLPackage() instead.');

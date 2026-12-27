@@ -18,6 +18,10 @@ interface CollapsedRecord {
 }
 
 const collapsedByTarget = new WeakMap<HTMLElement, CollapsedRecord>();
+let manualBlockquoteToggleRevision = 0;
+export function getBlockquoteManualToggleRevision(): number {
+    return manualBlockquoteToggleRevision;
+}
 
 /**
  * Expands a blockquote collapsed by `BlockquoteCollapse` without mutating author-hidden quotes.
@@ -194,6 +198,7 @@ export class BlockquoteCollapse {
     }
 
     toggle(): void {
+        manualBlockquoteToggleRevision++;
         this.collapsed = !this.collapsed;
         this.applyState();
     }

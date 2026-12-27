@@ -479,14 +479,19 @@ describe('Round 9 Web Renderer Regressions (W9-01..W9-32, Q9-09, Q9-10)', () => 
         scrollBySpy.mockRestore();
     });
 
-    test('W9-15: TOC keeps overlay open and does not set aria-current when jumping to an author-hidden heading fails', async () => {
+    test('W9-15: TOC excludes initially author-hidden headings and keeps overlay open without aria-current if a listed heading becomes hidden before click', async () => {
         Object.defineProperty(window, 'innerWidth', { value: 600, configurable: true });
         await window.renderMarkdown('# Visible\n\n<div hidden>\n\n## Secret\n\n</div>', { context: 'app' });
+        expect(Array.from(document.querySelectorAll<HTMLAnchorElement>('.toc-link')).map(a => a.textContent)).toEqual(['Visible']);
+
+        await window.renderMarkdown('# Visible\n\n<div class="toggle-wrap">\n\n## Secret\n\n</div>', { context: 'app' });
         const preview = document.getElementById('markdown-preview')!;
         preview.getBoundingClientRect = () => ({ top: 0, bottom: 500, left: 0, right: 500, width: 500, height: 500, x: 0, y: 0, toJSON: () => ({}) } as DOMRect);
         const h1 = preview.querySelector<HTMLElement>('h1')!;
         const h2 = preview.querySelector<HTMLElement>('h2')!;
+        const wrap = preview.querySelector<HTMLElement>('.toggle-wrap')!;
         h1.getClientRects = () => ([{ width: 200, height: 24 }] as unknown as DOMRectList);
+        wrap.hidden = true;
         h2.getClientRects = () => ([] as unknown as DOMRectList);
 
         const toggleBtn = document.querySelector<HTMLButtonElement>('.toc-toggle')!;

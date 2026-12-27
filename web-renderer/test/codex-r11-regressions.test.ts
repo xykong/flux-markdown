@@ -524,11 +524,16 @@ describe('Round 11 web-renderer regressions (W11-01..W11-21)', () => {
         expect(jumpToReadingTarget(hiddenH2)).toBe(false);
         expect(jumpToReadingTarget(restoredH3)).toBe(true);
 
-        // Clicking hidden heading in narrow TOC keeps TOC open; clicking restored heading closes it.
+        // R44 F-08: permanently visibility:hidden heading is excluded from Contents, while its
+        // visibility:visible descendant remains listed and closes the narrow TOC on jump.
         document.querySelector<HTMLButtonElement>('.toc-toggle')!.click();
         expect(document.querySelector<HTMLElement>('.toc-nav')!.hidden).toBe(false);
-        document.querySelector<HTMLAnchorElement>('.toc-link[href="#hidden-heading"]')!.click();
+        expect(document.querySelector<HTMLAnchorElement>('.toc-link[href="#hidden-heading"]')).toBeNull();
+        // If a listed heading becomes visibility:hidden before click, narrow TOC stays open.
+        restoredH3.style.visibility = 'hidden';
+        document.querySelector<HTMLAnchorElement>('.toc-link[href="#restored-heading"]')!.click();
         expect(document.querySelector<HTMLElement>('.toc-nav')!.hidden).toBe(false);
+        restoredH3.style.visibility = 'visible';
         document.querySelector<HTMLAnchorElement>('.toc-link[href="#restored-heading"]')!.click();
         expect(document.querySelector<HTMLElement>('.toc-nav')!.hidden).toBe(true);
     });

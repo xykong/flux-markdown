@@ -1,10 +1,9 @@
 import { diagramForHost } from './diagram-zoom-controls';
-import { markRendererOwned } from './renderer-owned';
+import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { captureReadingState, getReadingNavigationRevision, restoreReadingState, saveReadingState, type ReadingRestoreOutcome, type ReadingState } from './reading-state';
 import { clearPendingDiagramZoom, getCurrentReadingZoom } from './reading-zoom';
 import { isPlainTab } from './keyboard-shortcuts';
-import { isRendererOwned } from './renderer-owned';
 import { shellElementById } from './reading-controls';
 import { isAuthorHiddenElement } from './authored-visibility';
 let closeCurrent: ((restoreState?: boolean) => void) | undefined;
@@ -149,7 +148,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         dialog.appendChild(existingLinkNotice);
     }
     const hidden=Array.from(document.body.children).filter(el=>el!==dialog && el.id!=='zoom-feedback').map(el=>({el,value:el.getAttribute('aria-hidden')}));
-    hidden.forEach(({el})=>el.setAttribute('aria-hidden','true'));
+    hidden.forEach(({el})=>{markRendererOwned(el,'overlay-shield');el.setAttribute('aria-hidden','true');});
     const overflow=document.body.style.overflow;document.body.style.overflow='hidden';
     const isSequentiallyFocusable = (el: HTMLElement): boolean => {
         if (el.hasAttribute('hidden') || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
@@ -228,6 +227,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         dialog.hidden = true;
         document.body.style.overflow = overflow;
         hidden.forEach(({ el, value }) => {
+            unmarkRendererOwned(el, 'overlay-shield');
             if (value === null) el.removeAttribute('aria-hidden');
             else el.setAttribute('aria-hidden', value);
         });
@@ -243,7 +243,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
             entry.controls.setFactor(focusFactor);
             stage.scrollLeft = stageScrollLeft;
             stage.scrollTop = stageScrollTop;
-            hidden.forEach(({ el }) => el.setAttribute('aria-hidden', 'true'));
+            hidden.forEach(({ el }) => { markRendererOwned(el, 'overlay-shield'); el.setAttribute('aria-hidden', 'true'); });
             document.body.style.overflow = 'hidden';
             if (activeFocus && dialog.contains(activeFocus)) {
                 activeFocus.focus({ preventScroll: true });
@@ -269,7 +269,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
             document.body.appendChild(linkNotice);
         }
         entry.controls.setFactor(factor);dialog.remove();document.body.style.overflow=overflow;
-        hidden.forEach(({el,value})=>{if(value===null)el.removeAttribute('aria-hidden');else el.setAttribute('aria-hidden',value);});
+        hidden.forEach(({el,value})=>{unmarkRendererOwned(el,'overlay-shield');if(value===null)el.removeAttribute('aria-hidden');else el.setAttribute('aria-hidden',value);});
         if (shouldRestoreState) {
             restoreReadingState(returnState);
             if(previousFocus?.isConnected)previousFocus.focus({preventScroll:true});

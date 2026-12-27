@@ -733,10 +733,19 @@ function safeAnchorTarget(element: Element, root: HTMLElement): Element {
     if (anchor && root.contains(anchor) && anchor !== root) {
         target = anchor;
     }
+    // R44 F-07: Bound authored `aria-hidden="true"` climbing to the enclosing document or diagram
+    // focus surface and ignore temporary modal overlay shields (`HelpOverlay` / `DiagramFocus`)
+    // so an image error while Help is open never wraps `#reading-layout` outside `#markdown-preview`.
+    const surfaceBoundary = element.closest('#markdown-preview, #diagram-focus-body');
+    const ariaBoundary = (surfaceBoundary && root.contains(surfaceBoundary)) ? surfaceBoundary : root;
     let cur: Element | null = target;
     let outermostAriaHidden: Element | null = null;
-    while (cur && cur !== root) {
-        if (cur.getAttribute('aria-hidden') === 'true' && !cur.closest('mjx-container')) {
+    while (cur && cur !== ariaBoundary && cur !== root) {
+        if (
+            cur.getAttribute('aria-hidden') === 'true'
+            && !isRendererOwned(cur, 'overlay-shield')
+            && !cur.closest('mjx-container')
+        ) {
             outermostAriaHidden = cur;
         }
         cur = cur.parentElement;
@@ -1128,6 +1137,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         // controls so a <picture> candidate switch or multi-image <svg> promotion between remote
         // retry (`undefined`) and `chooseImageFolder` always keeps recorded and posted actions
         // identical while deduplicating equal decisions and prior decisions on revert (W13-05, WR-02, WR-05).
+        const expectedAnchor = safeAnchorTarget(element, root);
         if (
             attached.get(element) === generation
             && existing
@@ -1135,6 +1145,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             && existing.kind === kind
             && existing.reason === reason
             && existing.recoveryAction === recoveryAction
+            && expectedAnchor.parentElement === existing.region
         ) {
             syncControlLanguage(element, existing);
             return;
@@ -1416,12 +1427,15 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
     const observer = new MutationObserver(handleMutations);
     observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-choose-image-folder', 'data-image-provenance', 'data-math-limit-kind'] });
+    const onOverlayChanged = () => fullScan();
+    document.addEventListener('flux-overlay-changed', onOverlayChanged);
     activeScanners.add(fullScan);
     activeInvalidators.add(invalidateStaleControls);
     fullScan();
 
     return () => {
         observer.disconnect();
+        document.removeEventListener('flux-overlay-changed', onOverlayChanged);
         activeScanners.delete(fullScan);
         activeInvalidators.delete(invalidateStaleControls);
         for (const el of externalControls.keys()) {

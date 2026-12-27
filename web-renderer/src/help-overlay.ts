@@ -4,7 +4,7 @@ import { isPlainTab } from './keyboard-shortcuts';
 import { closeDiagramFocus, isDiagramFocusOpen } from './diagram-focus';
 import { subscribePassiveWheel } from './follow-file';
 import { escapeHtml } from './frontmatter';
-import { isRendererOwned } from './renderer-owned';
+import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 const FIRST_RUN_KEY = 'fluxmd-help-shown-v1';
 const CMD_HOLD_DELAY_MS = 2000;
 const CMD_HOLD_ENABLED_KEY = 'fluxmd-cmd-hold-enabled';
@@ -667,12 +667,14 @@ export class HelpOverlay {
         for (const sibling of Array.from(document.body.children)) {
             if (sibling === this.overlayEl) continue;
             this.shieldedSiblings.push({ el: sibling, prevAriaHidden: sibling.getAttribute('aria-hidden') });
+            markRendererOwned(sibling, 'overlay-shield');
             sibling.setAttribute('aria-hidden', 'true');
         }
     }
 
     private unshieldBackground(): void {
         for (const { el, prevAriaHidden } of this.shieldedSiblings) {
+            unmarkRendererOwned(el, 'overlay-shield');
             if (prevAriaHidden === null) el.removeAttribute('aria-hidden');
             else el.setAttribute('aria-hidden', prevAriaHidden);
         }

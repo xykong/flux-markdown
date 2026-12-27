@@ -192,6 +192,30 @@ function prepareTypstMathForTranspile(typstCode: string): { cleaned: string; lit
             continue;
         }
         if (ch === '\\') {
+            // R44 F-14: Decode unquoted Typst Unicode scalar escapes `\u{HEX}` outside strings
+            // and comments, rejecting malformed or surrogate scalars cleanly (matching native Typst).
+            if (typstCode[i + 1] === 'u' && typstCode[i + 2] === '{') {
+                const closeBrace = typstCode.indexOf('}', i + 3);
+                if (closeBrace <= i + 3) {
+                    throw new Error('Typst syntax error: invalid Unicode escape');
+                }
+                const hex = typstCode.slice(i + 3, closeBrace);
+                if (!/^[0-9a-fA-F]{1,6}$/.test(hex)) {
+                    throw new Error('Typst syntax error: invalid Unicode escape');
+                }
+                const cp = parseInt(hex, 16);
+                if (!Number.isInteger(cp) || cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                    throw new Error('Typst syntax error: invalid Unicode scalar value');
+                }
+                const decoded = String.fromCodePoint(cp);
+                if (cp < 0x80 && /[!-/:-@[-`{-~]/.test(decoded)) {
+                    emitLiteralToken(decoded);
+                } else {
+                    out.push(decoded);
+                }
+                i = closeBrace + 1;
+                continue;
+            }
             // In Typst math, `\` followed by whitespace or EOF is a line break (`\\` in LaTeX),
             // while `\` followed by ASCII punctuation (`\/`, `\~`, `\*`, `\%`, `\\`, etc.) is an
             // escaped literal character. Protect punctuation escapes unsupported by `tex2typst`
@@ -210,6 +234,17 @@ function prepareTypstMathForTranspile(typstCode: string): { cleaned: string; lit
                 out.push(ch);
                 i++;
             }
+            continue;
+        }
+        // R44 F-14: Separate `...` ellipses from directly adjacent identifiers/digits (`a...b`)
+        // so `typst2tex` tokenizes them as `\dots` rather than an invalid macro name `\a...b`.
+        if (ch === '.' && typstCode.startsWith('...', i)) {
+            const prevOut = out.length > 0 ? out[out.length - 1] : '';
+            const needLeadSpace = prevOut.length > 0 && /[A-Za-z0-9)\]}!]$/.test(prevOut);
+            const afterDots = i + 3 < len ? typstCode[i + 3] : '';
+            const needTrailSpace = afterDots !== '' && /[A-Za-z0-9(\[{]/.test(afterDots);
+            out.push(`${needLeadSpace ? ' ' : ''}...${needTrailSpace ? ' ' : ''}`);
+            i += 3;
             continue;
         }
         // R43 F-13: Map Typst double map arrow shorthand `|=>` (`sym.arrow.r.double.bar`, U+2907)
@@ -302,6 +337,283 @@ function makeUniqueTokenPrefix(source: string, base: string): string {
         prefix += 'X';
     }
     return prefix;
+}
+
+interface TypstMathToken {
+    kind: 'ws' | 'str' | 'esc' | 'group' | 'atom' | 'op' | 'script' | 'slash' | 'bang';
+    text: string;
+    open?: string;
+    close?: string;
+    inner?: string;
+}
+
+function tokenizePreparedTypst(source: string): TypstMathToken[] {
+    const tokens: TypstMathToken[] = [];
+    const len = source.length;
+    let i = 0;
+    const isAtomLetter = (c: string): boolean => /[\p{L}]/u.test(c);
+
+    while (i < len) {
+        const ch = source[i];
+        if (/\s/.test(ch)) {
+            let j = i + 1;
+            while (j < len && /\s/.test(source[j])) j++;
+            tokens.push({ kind: 'ws', text: source.slice(i, j) });
+            i = j;
+            continue;
+        }
+        if (ch === '"') {
+            let j = i + 1;
+            while (j < len) {
+                if (source[j] === '\\') { j += 2; continue; }
+                if (source[j] === '"') { j++; break; }
+                j++;
+            }
+            tokens.push({ kind: 'str', text: source.slice(i, j) });
+            i = j;
+            continue;
+        }
+        if (ch === '\\') {
+            const end = Math.min(len, i + 2);
+            tokens.push({ kind: 'esc', text: source.slice(i, end) });
+            i = end;
+            continue;
+        }
+        if (ch === '(' || ch === '[' || ch === '{') {
+            const closeCh = ch === '(' ? ')' : ch === '[' ? ']' : '}';
+            let depth = 1;
+            let j = i + 1;
+            let inStr = false;
+            while (j < len && depth > 0) {
+                const c = source[j];
+                if (inStr) {
+                    if (c === '\\') { j += 2; continue; }
+                    if (c === '"') inStr = false;
+                    j++;
+                    continue;
+                }
+                if (c === '"') { inStr = true; j++; continue; }
+                if (c === '\\') { j += 2; continue; }
+                if (c === ch) depth++;
+                else if (c === closeCh) depth--;
+                j++;
+            }
+            if (depth === 0) {
+                const inner = source.slice(i + 1, j - 1);
+                tokens.push({ kind: 'group', text: source.slice(i, j), open: ch, close: closeCh, inner });
+                i = j;
+                continue;
+            }
+            tokens.push({ kind: 'op', text: ch });
+            i++;
+            continue;
+        }
+        if (ch === '^' || ch === '_') {
+            tokens.push({ kind: 'script', text: ch });
+            i++;
+            continue;
+        }
+        if (ch === '/') {
+            tokens.push({ kind: 'slash', text: ch });
+            i++;
+            continue;
+        }
+        if (ch === '!') {
+            if (i + 1 < len && source[i + 1] === '=') {
+                tokens.push({ kind: 'op', text: '!=' });
+                i += 2;
+                continue;
+            }
+            tokens.push({ kind: 'bang', text: '!' });
+            i++;
+            continue;
+        }
+        if (ch === '.' && source.startsWith('...', i)) {
+            tokens.push({ kind: 'op', text: '...' });
+            i += 3;
+            continue;
+        }
+        if (/[0-9]/.test(ch)) {
+            let j = i + 1;
+            while (j < len && /[0-9]/.test(source[j])) j++;
+            if (j < len && source[j] === '.' && j + 1 < len && /[0-9]/.test(source[j + 1])) {
+                j++;
+                while (j < len && /[0-9]/.test(source[j])) j++;
+            }
+            tokens.push({ kind: 'atom', text: source.slice(i, j) });
+            i = j;
+            continue;
+        }
+        if (isAtomLetter(ch)) {
+            let j = i + 1;
+            while (j < len && (/[A-Za-z0-9]/.test(source[j]) || (source[j] === '.' && j + 1 < len && /[A-Za-z]/.test(source[j + 1])))) {
+                j++;
+            }
+            tokens.push({ kind: 'atom', text: source.slice(i, j) });
+            i = j;
+            continue;
+        }
+        tokens.push({ kind: 'op', text: ch });
+        i++;
+    }
+    return tokens;
+}
+
+/**
+ * Normalizes Typst math streams before `typst2tex`:
+ * - R44 F-14: Right-associatively groups chained identical scripts (`x^2^3` -> `x^(2^3)`,
+ *   `a_b_c` -> `a_(b_c)`) and rejects incomplete scripts (`x^`, `a__b`).
+ * - R44 F-01: Binds postfix factorials (`n!`, `n!!`, `(a+b)!`, `x^n!`) to their complete
+ *   operands around `/` fractions (`x^n/n!` -> `x^n/(n!)`, `n!/k!` -> `(n!)/(k!)`) without
+ *   touching `!=`, prefix `!`, or string literals.
+ */
+function normalizeTypstScriptsAndFactorials(source: string): string {
+    const rawTokens = tokenizePreparedTypst(source);
+    // Recursively normalize inside balanced group tokens first.
+    const tokens: TypstMathToken[] = rawTokens.map(tok => {
+        if (tok.kind === 'group' && tok.open !== undefined && tok.close !== undefined && tok.inner !== undefined) {
+            const innerNorm = normalizeTypstScriptsAndFactorials(tok.inner);
+            return { ...tok, inner: innerNorm, text: `${tok.open}${innerNorm}${tok.close}` };
+        }
+        return tok;
+    });
+
+    const isOperandStart = (tok: TypstMathToken | undefined): boolean =>
+        tok !== undefined && (tok.kind === 'atom' || tok.kind === 'str' || tok.kind === 'group');
+
+    interface Node {
+        kind: 'ws' | 'slash' | 'other' | 'expr';
+        text: string;
+        hasTrailingBang?: boolean;
+    }
+
+    const skipWs = (idx: number): number => {
+        while (idx < tokens.length && tokens[idx].kind === 'ws') idx++;
+        return idx;
+    };
+
+    const parseBaseAtom = (startIdx: number): { text: string; next: number } | null => {
+        const tok = tokens[startIdx];
+        if (!isOperandStart(tok)) return null;
+        let text = tok.text;
+        let next = startIdx + 1;
+        // Function call atom like `sin(x)` or `f(n)` (no space between identifier and `(`).
+        if (tok.kind === 'atom' && next < tokens.length && tokens[next].kind === 'group' && tokens[next].open === '(') {
+            text += tokens[next].text;
+            next++;
+        }
+        return { text, next };
+    };
+
+    const parseScriptOperand = (startIdx: number, parentOp: string): { text: string; next: number } => {
+        const idx = skipWs(startIdx);
+        const base = parseBaseAtom(idx);
+        if (!base) {
+            throw new Error(`Typst syntax error: expected operand after ${parentOp}`);
+        }
+        let text = base.text;
+        let cur = base.next;
+        // Attach following scripts; if the SAME script operator repeats (`x^2^3`, `a_b_c`),
+        // right-associate into explicit parentheses matching native Typst.
+        const look = skipWs(cur);
+        if (look < tokens.length && tokens[look].kind === 'script') {
+            const nextOp = tokens[look].text;
+            const rhs = parseScriptOperand(look + 1, nextOp);
+            if (nextOp === parentOp) {
+                text = `(${text}${nextOp}${rhs.text})`;
+            } else {
+                text = `${text}${nextOp}${rhs.text}`;
+            }
+            cur = rhs.next;
+        }
+        return { text, next: cur };
+    };
+
+    const nodes: Node[] = [];
+    let i = 0;
+    while (i < tokens.length) {
+        const tok = tokens[i];
+        if (tok.kind === 'ws') {
+            nodes.push({ kind: 'ws', text: tok.text });
+            i++;
+            continue;
+        }
+        if (tok.kind === 'slash') {
+            nodes.push({ kind: 'slash', text: '/' });
+            i++;
+            continue;
+        }
+        if (tok.kind === 'script') {
+            throw new Error(`Typst syntax error: unexpected ${tok.text} without base expression`);
+        }
+        const base = parseBaseAtom(i);
+        if (!base) {
+            nodes.push({ kind: 'other', text: tok.text });
+            i++;
+            continue;
+        }
+        let exprText = base.text;
+        let cur = base.next;
+        let seenSup = false;
+        let seenSub = false;
+        while (true) {
+            const look = skipWs(cur);
+            if (look >= tokens.length || tokens[look].kind !== 'script') break;
+            const op = tokens[look].text;
+            const rhs = parseScriptOperand(look + 1, op);
+            if ((op === '^' && seenSup) || (op === '_' && seenSub)) {
+                exprText = `(${exprText})${op}${rhs.text}`;
+            } else {
+                exprText = `${exprText}${op}${rhs.text}`;
+            }
+            if (op === '^') seenSup = true;
+            else seenSub = true;
+            cur = rhs.next;
+        }
+        // Attach any trailing postfix factorial(s) (`!`, `!!`) to this complete operand.
+        let hasBang = false;
+        while (cur < tokens.length && tokens[cur].kind === 'bang') {
+            exprText += '!';
+            hasBang = true;
+            cur++;
+        }
+        // Also support scripts attached after a factorial (e.g. `n!^2`).
+        while (hasBang) {
+            const look = skipWs(cur);
+            if (look >= tokens.length || tokens[look].kind !== 'script') break;
+            const op = tokens[look].text;
+            const rhs = parseScriptOperand(look + 1, op);
+            exprText = `(${exprText})${op}${rhs.text}`;
+            cur = rhs.next;
+        }
+        nodes.push({ kind: 'expr', text: exprText, hasTrailingBang: hasBang });
+        i = cur;
+    }
+
+    // Wrap any factorial-bearing operand immediately adjacent to `/` in `(...)` so `typst2tex`
+    // places the factorial strictly inside the numerator/denominator and strips the grouping parens.
+    const nextNonWs = (idx: number): number => {
+        let j = idx + 1;
+        while (j < nodes.length && nodes[j].kind === 'ws') j++;
+        return j;
+    };
+    const prevNonWs = (idx: number): number => {
+        let j = idx - 1;
+        while (j >= 0 && nodes[j].kind === 'ws') j--;
+        return j;
+    };
+    for (let idx = 0; idx < nodes.length; idx++) {
+        const node = nodes[idx];
+        if (node.kind !== 'expr' || !node.hasTrailingBang) continue;
+        const pIdx = prevNonWs(idx);
+        const nIdx = nextNonWs(idx);
+        const adjacentToSlash = (pIdx >= 0 && nodes[pIdx].kind === 'slash')
+            || (nIdx < nodes.length && nodes[nIdx].kind === 'slash');
+        if (adjacentToSlash) {
+            node.text = `(${node.text})`;
+        }
+    }
+    return nodes.map(n => n.text).join('');
 }
 
 /**
@@ -471,7 +783,8 @@ function transpilePreparedTypst(cleaned: string): string {
         i++;
     }
 
-    let tex = typst2tex(out.join(''), { blockMathMode: true });
+    const normalized = normalizeTypstScriptsAndFactorials(out.join(''));
+    let tex = typst2tex(normalized, { blockMathMode: true });
     if (replacements.size > 0) {
         const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const replacementMap = new Map<string, string>();
