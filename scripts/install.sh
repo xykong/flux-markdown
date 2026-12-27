@@ -2425,7 +2425,7 @@ reconcile_interrupted_install_txn() {
     fi
     local rec_exports=""
     if ! rec_exports=$(python3 - "$TXN_FILE" "$TARGET_APP" "$QL_USER_COMMIT_STATE_FILE" "$QUARANTINE_JOURNAL_FILE" <<'PY_TXN_REC'
-import ctypes, json, os, plistlib, shutil, shlex, signal, stat, sys, tempfile
+import ctypes, fcntl, json, os, plistlib, shutil, shlex, signal, stat, sys, tempfile
 from pathlib import Path
 
 txn_path, target_app, commit_state_path = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
@@ -2597,6 +2597,14 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
         "pluginkit-use.out",
         "rereg-ls.out",
         "rereg-pk.out",
+        "editor-state-before.json",
+        "default-md-state.out",
+        "default-md-state.err",
+        "editor-reconcile.out",
+        "editor-reconcile.err",
+    }
+    lock_files = {
+        "editor-state-before.json.lock",
     }
     if allow_previous_backup and bak_id:
         known_files.add("previous.app")
@@ -2639,32 +2647,32 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
                 )
                 return 2
         elif name in lock_files:
-        try:
-            est = os.lstat(full)
-            is_reg = stat.S_ISREG(est.st_mode)
-        except OSError:
-            is_reg = False
-        if not is_reg:
-            sys.stderr.write(f"⚠️  Unexpected non-regular-file lock entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n")
-            raise SystemExit(2)
-        if est.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != est.st_uid):
-            sys.stderr.write(f"⚠️  Lock entry {name!r} in {stage_dir} has unexpected owner uid={est.st_uid}; retaining {stage_dir} untouched.\n")
-            raise SystemExit(2)
-        try:
-            lfd = os.open(full, os.O_RDWR)
-        except OSError as exc:
-            sys.stderr.write(f"⚠️  Could not open lock entry {name!r} in {stage_dir} ({exc}); retaining cleanup record.\n")
-            raise SystemExit(3)
-        try:
             try:
-                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                est = os.lstat(full)
+                is_reg = stat.S_ISREG(est.st_mode)
             except OSError:
-                sys.stderr.write(f"⚠️  Lock entry {name!r} in {stage_dir} is held by another process; retaining cleanup record.\n")
-                raise SystemExit(3)
-            fcntl.flock(lfd, fcntl.LOCK_UN)
-        finally:
-            os.close(lfd)
-    elif name in known_files:
+                is_reg = False
+            if not is_reg:
+                sys.stderr.write(f"⚠️  Unexpected non-regular-file lock entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n")
+                return 2
+            if est.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != est.st_uid):
+                sys.stderr.write(f"⚠️  Lock entry {name!r} in {stage_dir} has unexpected owner uid={est.st_uid}; retaining {stage_dir} untouched.\n")
+                return 2
+            try:
+                lfd = os.open(full, os.O_RDWR)
+            except OSError as exc:
+                sys.stderr.write(f"⚠️  Could not open lock entry {name!r} in {stage_dir} ({exc}); retaining cleanup record.\n")
+                return 3
+            try:
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    sys.stderr.write(f"⚠️  Lock entry {name!r} in {stage_dir} is held by another process; retaining cleanup record.\n")
+                    return 3
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            finally:
+                os.close(lfd)
+        elif name in known_files:
             # B28-04: Require a regular file (never a directory, symlink, or special object) for
             # every non-bundle scratch entry before recursive stage cleanup!
             try:
