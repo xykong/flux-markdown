@@ -475,8 +475,23 @@ describe('Round 32 Codex audit regressions (W32-01..W32-16)', () => {
         expect(preview.querySelector('pre')?.textContent).toBe('Before digraph { a -> b } After');
     });
 
-    test('W32-15: resetDocumentSurface clears TSV status flags, view mode, format attribute, and source-mode-active class', () => {
+    test('W32-15: resetDocumentSurface clears TSV status flags, view mode, format attribute, and source-mode-active class', async () => {
         const rows = Array.from({ length: 1005 }, (_, i) => `c1_${i}\tc2_${i}`).join('\n');
+        // Preview TSV sets both tsvLimited (>1000 rows) and tsvTruncated (isTruncated=true); resetDocumentSurface clears both.
+        await window.renderMarkdown(rows, {
+            context: 'app',
+            format: 'tsv',
+            isTruncated: true,
+            documentId: 'doc-w32-15-preview',
+        });
+        expect(window.lastRenderStatus().mode).toBe('preview');
+        expect(window.lastRenderStatus().tsvLimited).toBe(true);
+        expect(window.lastRenderStatus().tsvTruncated).toBe(true);
+        window.resetDocumentSurface();
+        expect(window.lastRenderStatus().tsvLimited).toBe(false);
+        expect(window.lastRenderStatus().tsvTruncated).toBe(false);
+
+        // Source TSV renders full text in <pre> (H35-08: tsvLimited=false, tsvTruncated=true) with source-mode-active.
         window.renderSource(rows, 'default', undefined, {
             context: 'app',
             format: 'tsv',
@@ -484,7 +499,7 @@ describe('Round 32 Codex audit regressions (W32-01..W32-16)', () => {
             documentId: 'doc-w32-15',
         });
         expect(window.lastRenderStatus().mode).toBe('source');
-        expect(window.lastRenderStatus().tsvLimited).toBe(true);
+        expect(window.lastRenderStatus().tsvLimited).toBe(false);
         expect(window.lastRenderStatus().tsvTruncated).toBe(true);
         expect(document.body.classList.contains('source-mode-active')).toBe(true);
 
