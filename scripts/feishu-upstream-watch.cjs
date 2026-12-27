@@ -144,6 +144,39 @@ function matchesLegacyCommentDigestV1(storedDigest, comment) {
   return false;
 }
 
+function effectiveCommentDigestVersion(state, cid) {
+  if (isPlainObject(state.commentDigestVersions) && state.commentDigestVersions[cid] !== undefined) {
+    return state.commentDigestVersions[cid];
+  }
+  return state.commentDigestVersion;
+}
+
+function recordCommentDigestV2(state, cid, digest) {
+  if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
+  state.commentDigests[cid] = digest;
+  if (state.commentDigestVersion !== COMMENT_DIGEST_VERSION) {
+    if (!isPlainObject(state.commentDigestVersions)) state.commentDigestVersions = {};
+    state.commentDigestVersions[cid] = COMMENT_DIGEST_VERSION;
+  }
+}
+
+function maybePromoteGlobalCommentDigestVersion(state) {
+  if (state.commentDigestVersion === COMMENT_DIGEST_VERSION) {
+    if (state.commentDigestVersions !== undefined) delete state.commentDigestVersions;
+    return;
+  }
+  const commentIds = isPlainObject(state.comments) ? Object.keys(state.comments) : [];
+  const allMigrated = commentIds.every(cid => {
+    const hasUnverified = isPlainObject(state.unverifiedCommentTimestamps) && state.unverifiedCommentTimestamps[cid] !== undefined;
+    if (hasUnverified) return false;
+    return effectiveCommentDigestVersion(state, cid) === COMMENT_DIGEST_VERSION;
+  });
+  if (allMigrated) {
+    state.commentDigestVersion = COMMENT_DIGEST_VERSION;
+    if (state.commentDigestVersions !== undefined) delete state.commentDigestVersions;
+  }
+}
+
 /**
  * B22-76 & B25-25: Validate restored cursor version and minimum required fields strictly BEFORE
  * ANY resolve, retry, save, or webhook send operation. Explicitly distinguishes a genuinely empty
@@ -207,6 +240,18 @@ function validateRestoredCursorState(state, { requireEstablished = false } = {})
       throw new Error(
         `Unsupported commentDigestVersion (${JSON.stringify(state.commentDigestVersion)}); refusing resolve, save, or delivery.`
       );
+    }
+  }
+  if (state.commentDigestVersions !== undefined) {
+    if (!isPlainObject(state.commentDigestVersions)) {
+      throw new Error(
+        `Malformed upstream watch state: 'commentDigestVersions' must be a plain object mapping comment IDs to digest versions.`
+      );
+    }
+    for (const [cid, ver] of Object.entries(state.commentDigestVersions)) {
+      if (!/^[1-9]\d*$/.test(cid) || !Number.isInteger(ver) || (ver !== 1 && ver !== COMMENT_DIGEST_VERSION)) {
+        throw new Error(`Malformed commentDigestVersions entry for key ${JSON.stringify(cid)}: ${JSON.stringify(ver)}`);
+      }
     }
   }
   // B31-28: Strictly validate `unverifiedCommentTimestamps` shape, IDs, ISO timestamps, and
@@ -1275,16 +1320,20 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
     const tsMatches = hasStoredTs && tsCmp === 0;
     const storedDigest = isPlainObject(state.commentDigests) ? state.commentDigests[cid] : undefined;
+    const storedDigestVersion = effectiveCommentDigestVersion(state, cid);
     if (tsMatches) {
       if (storedDigest === curDigest) {
+        if (storedDigestVersion !== COMMENT_DIGEST_VERSION) {
+          recordCommentDigestV2(state, cid, curDigest);
+          migratedCommentDigests = true;
+        }
         clearUnverifiedCommentTimestamp(state, cid);
         continue;
       }
-      if (storedDigest !== undefined && state.commentDigestVersion !== COMMENT_DIGEST_VERSION && matchesLegacyCommentDigestV1(storedDigest, c)) {
-        // R42 F-18: Quietly migrate pre-v2 comment digests (including author-login/pull-vs-issues
-        // URL metadata equivalence) to version 2 without replaying historical edit notifications.
-        if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
-        state.commentDigests[cid] = curDigest;
+      if (storedDigest !== undefined && storedDigestVersion !== COMMENT_DIGEST_VERSION && matchesLegacyCommentDigestV1(storedDigest, c)) {
+        // R42 F-18 & R43 F-14: Quietly migrate pre-v2 comment digests per comment without
+        // prematurely promoting global commentDigestVersion while other retained entries remain v1.
+        recordCommentDigestV2(state, cid, curDigest);
         clearUnverifiedCommentTimestamp(state, cid);
         migratedCommentDigests = true;
         continue;
@@ -1306,8 +1355,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
         // B22-76 & B23-49: Explicit migration of pre-digest v2 timestamp-only cursor entries:
         // record the current content digest without re-sending an already-seen comment, AND
         // persist the migrated digests via a bumped generation so CI commits them between runs!
-        if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
-        state.commentDigests[cid] = curDigest;
+        recordCommentDigestV2(state, cid, curDigest);
         migratedCommentDigests = true;
         continue;
       }
@@ -1377,9 +1425,10 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
     persistedResolution = true;
   } else if (migratedCommentDigests) {
-    // B23-49 & R42 F-18: When legacy timestamp-only or v1 digest comment entries were migrated
-    // to version 2 content digests, record commentDigestVersion, bump generation, and persist!
-    state.commentDigestVersion = COMMENT_DIGEST_VERSION;
+    // B23-49, R42 F-18 & R43 F-14: Promote global commentDigestVersion to v2 ONLY once EVERY
+    // retained comment in state.comments has been migrated to v2; partial/stale polls retain
+    // per-comment versions so unmigrated retained comments are not falsely flagged as edited!
+    maybePromoteGlobalCommentDigestVersion(state);
     advanceGeneration(state, effectiveFloor);
     save();
     return { status: 'migrated-digests', hasPending: false, persisted: true, generation: state.generation, inconsistentObservations };
@@ -1471,12 +1520,15 @@ async function deliverPending(state, send, save, options = {}) {
     if (!isPlainObject(state.comments)) state.comments = {};
     state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
     if (canonicalTransition.contentSha256) {
-      if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
-      state.commentDigests[canonicalTransition.commentId] = canonicalTransition.contentSha256;
+      recordCommentDigestV2(state, canonicalTransition.commentId, canonicalTransition.contentSha256);
       clearUnverifiedCommentTimestamp(state, canonicalTransition.commentId);
+      maybePromoteGlobalCommentDigestVersion(state);
     } else {
       if (isPlainObject(state.commentDigests)) {
         delete state.commentDigests[canonicalTransition.commentId];
+      }
+      if (isPlainObject(state.commentDigestVersions)) {
+        delete state.commentDigestVersions[canonicalTransition.commentId];
       }
       if (!isPlainObject(state.unverifiedCommentTimestamps)) state.unverifiedCommentTimestamps = {};
       state.unverifiedCommentTimestamps[canonicalTransition.commentId] = canonicalTransition.updatedAt;

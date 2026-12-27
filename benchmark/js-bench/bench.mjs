@@ -502,17 +502,69 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   return { outPath, latestPath };
 }
 
-// R41 F-20: Bounded single page-close helper preventing double close() calls and unbounded stalls!
+// R41 F-20 & R43 F-19: Bounded single page-close helper preventing double close() calls AND
+// propagating a distinct cleanup error on rejection or timeout so leaked pages never silently
+// continue sampling or overwrite latest benchmark results!
 export async function closePageBounded(page, closeTimeoutMs = 2000) {
   if (!page || typeof page.close !== 'function') return;
-  if (page.__fluxCloseAttempted) return;
+  if (page.__fluxClosePromise) {
+    return await page.__fluxClosePromise;
+  }
+  const effectiveTimeout = Number.isFinite(closeTimeoutMs) && closeTimeoutMs > 0 ? closeTimeoutMs : 2000;
   page.__fluxCloseAttempted = true;
+  const runClose = (async () => {
+    let timer = null;
+    const rawClose = Promise.resolve().then(() => page.close());
+    // Prevent an unhandled rejection if timeout settles before a late close() rejection.
+    rawClose.catch(() => {});
+    try {
+      await Promise.race([
+        rawClose.catch((err) => {
+          const wrapped = new Error(`Benchmark page cleanup failed: ${err?.message || String(err)}`);
+          wrapped.code = 'BENCH_PAGE_CLEANUP_FAILED';
+          wrapped.cause = err;
+          throw wrapped;
+        }),
+        new Promise((_, rejectClose) => {
+          timer = setTimeout(() => {
+            const timeoutErr = new Error(`Benchmark page cleanup timed out after ${effectiveTimeout}ms`);
+            timeoutErr.code = 'BENCH_PAGE_CLEANUP_TIMEOUT';
+            rejectClose(timeoutErr);
+          }, effectiveTimeout);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  })();
+  // Attach no-op handler so caching a rejected promise across calls never emits unhandledRejection.
+  runClose.catch(() => {});
+  page.__fluxClosePromise = runClose;
+  return await runClose;
+}
+
+// R43 F-19: Bounded browser shutdown propagating rejection or timeout as a distinct cleanup error
+// so benchmark publication is withheld whenever browser teardown fails.
+export async function closeBrowserBounded(browser, closeTimeoutMs = 5000) {
+  if (!browser || typeof browser.close !== 'function') return;
+  const effectiveTimeout = Number.isFinite(closeTimeoutMs) && closeTimeoutMs > 0 ? closeTimeoutMs : 5000;
   let timer = null;
+  const rawClose = Promise.resolve().then(() => browser.close());
+  rawClose.catch(() => {});
   try {
     await Promise.race([
-      Promise.resolve(page.close()).catch(() => {}),
-      new Promise((resolveClose) => {
-        timer = setTimeout(resolveClose, closeTimeoutMs);
+      rawClose.catch((err) => {
+        const wrapped = new Error(`Benchmark browser cleanup failed: ${err?.message || String(err)}`);
+        wrapped.code = 'BENCH_BROWSER_CLEANUP_FAILED';
+        wrapped.cause = err;
+        throw wrapped;
+      }),
+      new Promise((_, rejectClose) => {
+        timer = setTimeout(() => {
+          const timeoutErr = new Error(`Benchmark browser cleanup timed out after ${effectiveTimeout}ms`);
+          timeoutErr.code = 'BENCH_BROWSER_CLEANUP_TIMEOUT';
+          rejectClose(timeoutErr);
+        }, effectiveTimeout);
       }),
     ]);
   } finally {
@@ -570,7 +622,7 @@ export async function measureOnPage(page, fixtureContent, fixtureName, measureOp
     if (timedOut) {
       // Prevent an unhandled rejection if closing the page rejects the pending evaluate() call.
       sampleWork.catch(() => {});
-      await closePageBounded(page, closeTimeoutMs);
+      await closePageBounded(page, closeTimeoutMs).catch(() => {});
     }
     throw err;
   } finally {
@@ -678,7 +730,7 @@ async function createAndPreparePageBounded(browser, baseUrl, fixtureName, label,
     await waitForRenderer(page, readyRemaining);
     return page;
   } catch (err) {
-    await closePageBounded(page, closeTimeoutMs);
+    await closePageBounded(page, closeTimeoutMs).catch(() => {});
     throw err;
   }
 }
@@ -710,15 +762,22 @@ export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureNam
     const tag = i < coldWarmupRuns ? `cold-warmup-${i}` : `cold-${i - coldWarmupRuns}`;
     const page = await createAndPreparePageBounded(browser, baseUrl, fixtureName, tag, sampleTimeoutMs, closeTimeoutMs);
     let result;
+    let sampleErr = null;
     try {
       result = await measureOnPage(page, content, fixtureName, {
         iterationLabel: tag,
         timeoutMs: sampleTimeoutMs,
         closeTimeoutMs,
       });
-    } finally {
-      await closePageBounded(page, closeTimeoutMs);
+    } catch (err) {
+      sampleErr = err;
     }
+    try {
+      await closePageBounded(page, closeTimeoutMs);
+    } catch (cleanupErr) {
+      if (!sampleErr) throw cleanupErr;
+    }
+    if (sampleErr) throw sampleErr;
 
     if (i >= coldWarmupRuns) {
       coldSamples.push(result.t_js_total_ms);
@@ -731,6 +790,7 @@ export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureNam
   // ── WARM runs (same page, multiple renders) ──────────────────────────────
   console.log(`     Warm runs (${warmupRuns} warmup + ${benchRuns} measured)...`);
   const warmPage = await createAndPreparePageBounded(browser, baseUrl, fixtureName, 'warm-setup', sampleTimeoutMs, closeTimeoutMs);
+  let warmErr = null;
   try {
     // Warmup on the warm page
     for (let i = 0; i < warmupRuns; i++) {
@@ -753,9 +813,15 @@ export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureNam
       allRuns.push({ run_type: 'warm', iteration: i, ...result });
       process.stdout.write(`     [warm-${i}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
     }
-  } finally {
-    await closePageBounded(warmPage, closeTimeoutMs);
+  } catch (err) {
+    warmErr = err;
   }
+  try {
+    await closePageBounded(warmPage, closeTimeoutMs);
+  } catch (cleanupErr) {
+    if (!warmErr) throw cleanupErr;
+  }
+  if (warmErr) throw warmErr;
 
   const mermaidCount = allRuns.find(r => r.run_type === 'warm')?.mermaid_count ?? 0;
   const htmlLengthKB = ((allRuns.find(r => r.run_type === 'warm')?.html_length ?? 0) / 1024).toFixed(1);
@@ -781,6 +847,46 @@ export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureNam
     },
     raw_runs: allRuns,
   };
+}
+
+// R43 F-19: Exported suite runner that executes fixtures, guarantees bounded browser & HTTP server
+// shutdown, and propagates browser cleanup rejection/timeout BEFORE any report is published!
+export async function runFixturesWithBrowserCleanup(
+  browser,
+  server,
+  baseUrl,
+  fixtures,
+  runtimeOptions = {}
+) {
+  const results = [];
+  let runErr = null;
+  let cleanupErr = null;
+  const browserCloseTimeoutMs = Number.isFinite(runtimeOptions?.browserCloseTimeoutMs) && runtimeOptions.browserCloseTimeoutMs > 0
+    ? runtimeOptions.browserCloseTimeoutMs
+    : 5000;
+  try {
+    for (const fixture of fixtures) {
+      const result = await benchmarkFixture(browser, baseUrl, fixture.path, fixture.name, runtimeOptions);
+      results.push(result);
+    }
+  } catch (err) {
+    runErr = err;
+  } finally {
+    try {
+      await closeBrowserBounded(browser, browserCloseTimeoutMs);
+    } catch (err) {
+      cleanupErr = err;
+    } finally {
+      try {
+        if (server && typeof server.close === 'function') server.close();
+      } catch {
+        // best-effort shutdown
+      }
+    }
+  }
+  if (runErr) throw runErr;
+  if (cleanupErr) throw cleanupErr;
+  return results;
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -827,33 +933,7 @@ async function main() {
   const { chromium } = await import('playwright');
   const { server, url: baseUrl } = await startDistServer(DIST_DIR);
   const browser = await chromium.launch({ headless: true });
-  const results = [];
-
-  try {
-    for (const fixture of fixtures) {
-      const result = await benchmarkFixture(browser, baseUrl, fixture.path, fixture.name);
-      results.push(result);
-    }
-  } finally {
-    // R41 F-20: Bound browser.close() and guarantee HTTP server shutdown even if Chromium stalls!
-    try {
-      let browserCloseTimer = null;
-      await Promise.race([
-        Promise.resolve(browser.close()).catch(() => {}),
-        new Promise((resolveClose) => {
-          browserCloseTimer = setTimeout(resolveClose, 5000);
-        }),
-      ]).finally(() => {
-        if (browserCloseTimer !== null) clearTimeout(browserCloseTimer);
-      });
-    } finally {
-      try {
-        server.close();
-      } catch {
-        // best-effort shutdown
-      }
-    }
-  }
+  const results = await runFixturesWithBrowserCleanup(browser, server, baseUrl, fixtures);
 
   // ── Summary table ──────────────────────────────────────────────────────
   console.log('\n\n═══════════════════════════════════════════════════════════');

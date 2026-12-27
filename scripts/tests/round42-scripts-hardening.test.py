@@ -19,12 +19,36 @@ import textwrap
 import threading
 import time
 import unittest
+import urllib.parse
 import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "tests"))
 import ql_test_isolation  # noqa: E402
+
+_GIT_OVERRIDE_KEYS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+)
+
+
+def _clean_git_env(**extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_OVERRIDE_KEYS}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env.update(extra)
+    return env
 
 
 def _load_py_module(name: str, path: Path):
@@ -843,27 +867,28 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
             tmp = Path(d)
             origin = tmp / "origin.git"
             tap = tmp / "Tap's Checkout Dir"
-            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
-            subprocess.run(["git", "clone", str(origin), str(tap)], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(tap), "config", "user.email", "t@example.com"], check=True)
-            subprocess.run(["git", "-C", str(tap), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(tap), "checkout", "-b", "master"], check=True, capture_output=True)
+            git_env = _clean_git_env()
+            subprocess.run(["git", "init", "--bare", str(origin)], env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(origin), str(tap)], env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(tap), "config", "user.email", "t@example.com"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(tap), "config", "user.name", "Test"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(tap), "checkout", "-b", "master"], env=git_env, check=True, capture_output=True)
             (tap / "Casks").mkdir()
             (tap / "Drafts").mkdir()
             (tap / "Casks" / "flux-markdown.rb").write_text('cask "flux-markdown" do\n  version "1.0.0"\nend\n', encoding="utf-8")
             (tap / "Drafts" / "flux-markdown-official.rb").write_text('cask "flux-markdown" do\n  version "1.0.0"\nend\n', encoding="utf-8")
-            subprocess.run(["git", "-C", str(tap), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(tap), "commit", "-m", "base"], check=True, capture_output=True)
-            base_oid = subprocess.check_output(["git", "-C", str(tap), "rev-parse", "HEAD"], text=True).strip()
-            subprocess.run(["git", "-C", str(tap), "push", "-u", "origin", "master"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(tap), "add", "."], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(tap), "commit", "-m", "base"], env=git_env, check=True, capture_output=True)
+            base_oid = subprocess.check_output(["git", "-C", str(tap), "rev-parse", "HEAD"], env=git_env, text=True).strip()
+            subprocess.run(["git", "-C", str(tap), "push", "-u", "origin", "master"], env=git_env, check=True, capture_output=True)
 
             # Fast-forward unrelated commit on origin/master
             (tap / "README.md").write_text("unrelated\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(tap), "add", "README.md"], check=True)
-            subprocess.run(["git", "-C", str(tap), "commit", "-m", "unrelated"], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(tap), "push", "origin", "master"], check=True, capture_output=True)
-            ff_oid = subprocess.check_output(["git", "-C", str(tap), "rev-parse", "HEAD"], text=True).strip()
-            subprocess.run(["git", "-C", str(tap), "reset", "--hard", base_oid], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(tap), "add", "README.md"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(tap), "commit", "-m", "unrelated"], env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(tap), "push", "origin", "master"], env=git_env, check=True, capture_output=True)
+            ff_oid = subprocess.check_output(["git", "-C", str(tap), "rev-parse", "HEAD"], env=git_env, text=True).strip()
+            subprocess.run(["git", "-C", str(tap), "reset", "--hard", base_oid], env=git_env, check=True, capture_output=True)
 
             ver = "9.99.999"
             pending = tap / f".flux-cask-pending-v{ver}.json"
@@ -890,12 +915,11 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
             r_err = subprocess.run(
                 ["/bin/bash", str(ROOT / "scripts/update-homebrew-cask.sh"), "--refresh-handoff-base", ver],
                 cwd=str(ROOT),
-                env={
-                    **os.environ,
-                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-                    "HOMEBREW_TAP_DIR": str(tap),
-                    "FLUX_ALLOW_LOCAL_TAP_ORIGIN": "1",
-                },
+                env=_clean_git_env(
+                    PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    HOMEBREW_TAP_DIR=str(tap),
+                    FLUX_ALLOW_LOCAL_TAP_ORIGIN="1",
+                ),
                 capture_output=True, text=True, timeout=20,
             )
             self.assertNotEqual(r_err.returncode, 0, "F-11: Failing ls-tree must reject handoff refresh")
@@ -908,11 +932,10 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
             r_ok = subprocess.run(
                 ["/bin/bash", str(ROOT / "scripts/update-homebrew-cask.sh"), "--refresh-handoff-base", ver],
                 cwd=str(other_cwd),
-                env={
-                    **os.environ,
-                    "HOMEBREW_TAP_DIR": rel_tap,
-                    "FLUX_ALLOW_LOCAL_TAP_ORIGIN": "1",
-                },
+                env=_clean_git_env(
+                    HOMEBREW_TAP_DIR=rel_tap,
+                    FLUX_ALLOW_LOCAL_TAP_ORIGIN="1",
+                ),
                 capture_output=True, text=True, timeout=20,
             )
             self.assertEqual(r_ok.returncode, 0, f"F-11/F-26 refresh failed:\n{r_ok.stdout}\n{r_ok.stderr}")
@@ -938,16 +961,17 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
             tmp = Path(d)
             repo_a = tmp / "repoA"
             repo_b = tmp / "repoB"
+            git_env = _clean_git_env()
             for r in (repo_a, repo_b):
                 r.mkdir()
-                subprocess.run(["git", "init", "-b", "master"], cwd=r, check=True, capture_output=True)
-                subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=r, check=True)
-                subprocess.run(["git", "config", "user.name", "Test"], cwd=r, check=True)
+                subprocess.run(["git", "init", "-b", "master"], cwd=r, env=git_env, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=r, env=git_env, check=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=r, env=git_env, check=True)
 
             # Repo B has only one clean doc; Repo A has that clean doc + a broken link doc!
             (repo_b / "README.md").write_text("# Clean B\n", encoding="utf-8")
-            subprocess.run(["git", "add", "README.md"], cwd=repo_b, check=True)
-            subprocess.run(["git", "commit", "-m", "init B"], cwd=repo_b, check=True, capture_output=True)
+            subprocess.run(["git", "add", "README.md"], cwd=repo_b, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-m", "init B"], cwd=repo_b, env=git_env, check=True, capture_output=True)
 
             (repo_a / "scripts").mkdir()
             shutil.copy2(ROOT / "scripts" / "check-links.sh", repo_a / "scripts" / "check-links.sh")
@@ -955,16 +979,15 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
             (repo_a / "web-renderer" / "node_modules").symlink_to(ROOT / "web-renderer" / "node_modules")
             (repo_a / "README.md").write_text("# Clean A\n", encoding="utf-8")
             (repo_a / "BROKEN.md").write_text("[Missing](does-not-exist.md)\n", encoding="utf-8")
-            subprocess.run(["git", "add", "README.md", "BROKEN.md", "scripts/check-links.sh"], cwd=repo_a, check=True)
-            subprocess.run(["git", "commit", "-m", "init A"], cwd=repo_a, check=True, capture_output=True)
+            subprocess.run(["git", "add", "README.md", "BROKEN.md", "scripts/check-links.sh"], cwd=repo_a, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-m", "init A"], cwd=repo_a, env=git_env, check=True, capture_output=True)
 
             # Run check-links.sh from repoA with GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE pointing to repoB!
-            polluted_env = {
-                **os.environ,
-                "GIT_DIR": str(repo_b / ".git"),
-                "GIT_WORK_TREE": str(repo_b),
-                "GIT_INDEX_FILE": str(repo_b / ".git" / "index"),
-            }
+            polluted_env = _clean_git_env(
+                GIT_DIR=str(repo_b / ".git"),
+                GIT_WORK_TREE=str(repo_b),
+                GIT_INDEX_FILE=str(repo_b / ".git" / "index"),
+            )
             r_links = subprocess.run(
                 ["/bin/bash", str(repo_a / "scripts" / "check-links.sh")],
                 cwd=str(repo_a), env=polluted_env, capture_output=True, text=True, timeout=20,
@@ -1129,6 +1152,7 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
         fn_src = m_fn.group(1)
 
         def run_reconcile(pages_by_num, *, per_page=100, started_at=""):
+            visited_pages: list[int] = []
             ns = {
                 "datetime": __import__("datetime"),
                 "json": json,
@@ -1141,8 +1165,9 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
 
             def fake_run_bounded(argv):
                 ep = argv[-1]
-                m = re.search(r"page=(\d+)", ep)
-                pno = int(m.group(1)) if m else 1
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(ep).query)
+                pno = int(qs["page"][0]) if "page" in qs else 1
+                visited_pages.append(pno)
                 payload = pages_by_num(pno)
                 return 0, json.dumps(payload), ""
 
@@ -1151,7 +1176,7 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
             os.environ["FLUX_TEST_REMOTE_DISPATCH_PAGE_SIZE"] = str(per_page)
             try:
                 exec(fn_src, ns)
-                return ns["reconcile_pending_dispatch"]("tok123", started_at)
+                return ns["reconcile_pending_dispatch"]("tok123", started_at), visited_pages
             finally:
                 if old_ps is None:
                     os.environ.pop("FLUX_TEST_REMOTE_DISPATCH_PAGE_SIZE", None)
@@ -1159,35 +1184,52 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
                     os.environ["FLUX_TEST_REMOTE_DISPATCH_PAGE_SIZE"] = old_ps
 
         match_row = {"id": 1001, "head_sha": "a" * 40, "display_title": "Release [tok123]", "html_url": "https://example/1001", "created_at": "2026-12-27T12:00:00Z"}
+        match_row_2 = {"id": 1002, "head_sha": "a" * 40, "display_title": "Release [tok123]", "html_url": "https://example/1002", "created_at": "2026-12-27T12:00:00Z"}
         other_row = lambda rid, ts="2026-12-27T12:00:00Z": {"id": rid, "head_sha": "b" * 40, "display_title": "Other", "html_url": f"https://example/{rid}", "created_at": ts}
 
         # 1) Short page inconsistent with total_count=2 -> MUST return transient-error (NOT found!)
-        st1, _, _, _ = run_reconcile(lambda p: {"total_count": 2, "workflow_runs": [match_row]})
+        (st1, _, _, _), pages1 = run_reconcile(lambda p: {"total_count": 2, "workflow_runs": [match_row]})
         self.assertEqual(st1, "transient-error", "F-17: Short page with total_count=2 must not return found")
+        self.assertEqual(pages1, [1])
 
-        # 2) Exhausts 50-page cap with no cutoff -> MUST return transient-error (NOT found!)
-        st2, _, _, _ = run_reconcile(
+        # 2) Exhausts 50-page cap with no cutoff -> MUST visit pages 1..50 and return transient-error (NOT found!)
+        (st2, _, _, _), pages2 = run_reconcile(
             lambda p: {"total_count": 5001, "workflow_runs": [match_row] if p == 1 else [other_row(2000 + p)]},
             per_page=1,
             started_at="",
         )
         self.assertEqual(st2, "transient-error", "F-17: Hitting 50-page cap without cutoff must not return found")
+        self.assertEqual(pages2, list(range(1, 51)), "R43 F-24: Must visit distinct pages 1..50 (never parse per_page=1 as page=1)")
 
-        # 3) Repeated identical page (seen distinct < total_count) -> transient-error!
-        st3, _, _, _ = run_reconcile(lambda p: {"total_count": 5, "workflow_runs": [match_row] if p == 1 else []})
+        # 3) Repeated/empty second page (seen distinct < total_count) -> transient-error!
+        (st3, _, _, _), pages3 = run_reconcile(
+            lambda p: {"total_count": 5, "workflow_runs": [match_row] if p == 1 else []},
+            per_page=1,
+        )
         self.assertEqual(st3, "transient-error")
+        self.assertEqual(pages3, [1, 2])
 
         # 4) True unique match at verified end -> found!
-        st4, rid4, _, _ = run_reconcile(lambda p: {"total_count": 1, "workflow_runs": [match_row]})
+        (st4, rid4, _, _), pages4 = run_reconcile(lambda p: {"total_count": 1, "workflow_runs": [match_row]})
         self.assertEqual((st4, rid4), ("found", "1001"))
+        self.assertEqual(pages4, [1])
 
         # 5) Verified date cutoff reached with 1 match -> found!
-        st5, rid5, _, _ = run_reconcile(
+        (st5, rid5, _, _), pages5 = run_reconcile(
             lambda p: {"total_count": 500, "workflow_runs": [match_row, other_row(2002, "2026-12-27T10:00:00Z")]},
             per_page=2,
             started_at="2026-12-27T12:00:00Z",
         )
         self.assertEqual((st5, rid5), ("found", "1001"))
+        self.assertEqual(pages5, [1])
+
+        # 6) R43 F-24: Duplicate matching dispatch token on a later page MUST be classified as ambiguous!
+        (st6, _, _, _), pages6 = run_reconcile(
+            lambda p: {"total_count": 2, "workflow_runs": [match_row] if p == 1 else ([match_row_2] if p == 2 else [])},
+            per_page=1,
+        )
+        self.assertEqual(st6, "ambiguous", "R43 F-24: Duplicate matching token on page 2 must be ambiguous")
+        self.assertEqual(pages6, [1, 2, 3])
 
     # ------------------------------------------------------------------
     # F-18 (P2): feishu-upstream-watch.cjs ignores login renames & /pull/ vs /issues/ URL churn

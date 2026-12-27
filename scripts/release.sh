@@ -30,22 +30,11 @@ if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
     exit 1
 fi
 
-# B31-05: Reject an alternate GIT_INDEX_FILE upfront before any preflight or ref mutation so
-# preflight, commits, and atomic index synchronization always operate on the repo's real index!
-if [ -n "${GIT_INDEX_FILE:-}" ]; then
-    python3 - "$GIT_INDEX_FILE" <<'PY_CHECK_GIT_INDEX'
-import os, subprocess, sys
-from pathlib import Path
-custom = Path(sys.argv[1]).resolve()
-git_dir_raw = subprocess.check_output(["git", "rev-parse", "--git-dir"], text=True).strip()
-default_idx = (Path(git_dir_raw).resolve() / "index").resolve()
-if custom != default_idx:
-    sys.exit(
-        f"❌ Error: Custom GIT_INDEX_FILE={sys.argv[1]!r} is not supported during release preparation "
-        f"(expected default index {default_idx}); unset GIT_INDEX_FILE and retry."
-    )
-PY_CHECK_GIT_INDEX
-fi
+# B31-05 & R43 F-01: Reject redirected Git environment variables (`GIT_DIR`, `GIT_WORK_TREE`,
+# `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`), verify physical
+# script root == cwd == `git rev-parse --show-toplevel`, and validate/clear `GIT_INDEX_FILE`
+# upfront before any lock, preflight, or ref/file mutation.
+require_unredirected_release_checkout "$SCRIPT_DIR/.." "release preparation"
 
 if [ "$#" -gt 1 ]; then
     echo "❌ Error: Too many arguments. Usage: $0 [major|minor|patch|--resume]" >&2

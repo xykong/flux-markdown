@@ -657,7 +657,6 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
     matches: list[tuple[str, str]] = []
     seen_ids: set[str] = set()
     seen_all_run_ids: set[str] = set()
-    seen_anonymous_runs = 0
     expected_total_count: int | None = None
     reached_verified_end = False
     reached_cutoff = False
@@ -694,13 +693,33 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
 
         oldest_created_on_page: datetime.datetime | None = None
         for r in runs:
+            # R43 F-10: Require every counted workflow-run entry to be an object with a valid
+            # numeric run ID so anonymous or malformed rows never masquerade as a complete listing
+            # or hide a duplicate matching dispatch token.
             if not isinstance(r, dict):
-                continue
-            any_rid = str(r.get('id') or r.get('databaseId') or '').strip()
-            if any_rid:
-                seen_all_run_ids.add(any_rid)
+                return (
+                    'transient-error',
+                    '',
+                    '',
+                    f'Malformed workflow run entry on page {page} while reconciling {dispatch_token}',
+                )
+            raw_id = r.get('id') if r.get('id') is not None else r.get('databaseId')
+            if isinstance(raw_id, bool):
+                rid = ''
+            elif isinstance(raw_id, int):
+                rid = str(raw_id) if raw_id > 0 else ''
+            elif isinstance(raw_id, str):
+                rid = raw_id.strip()
             else:
-                seen_anonymous_runs += 1
+                rid = ''
+            if not re.fullmatch(r'[0-9]+', rid):
+                return (
+                    'transient-error',
+                    '',
+                    '',
+                    f'Workflow run missing valid numeric id on page {page} while reconciling {dispatch_token}',
+                )
+            seen_all_run_ids.add(rid)
             created_dt = _parse_iso_utc(r.get('created_at') or r.get('createdAt'))
             if created_dt is not None and (oldest_created_on_page is None or created_dt < oldest_created_on_page):
                 oldest_created_on_page = created_dt
@@ -709,18 +728,27 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
                 continue
             title = str(r.get('display_title') or r.get('displayTitle') or r.get('name') or '')
             if marker in title:
-                rid = str(r.get('id') or r.get('databaseId') or '').strip()
-                if re.fullmatch(r'[0-9]+', rid) and rid not in seen_ids:
+                if rid not in seen_ids:
                     seen_ids.add(rid)
                     matches.append((rid, str(r.get('html_url') or r.get('url') or '').strip()))
 
+        # R43 F-10: Validate short-page consistency BEFORE accepting the time cutoff so a
+        # contradictory truncated page (`len(runs) < per_page` with fewer distinct valid runs
+        # than `total_count`) cannot be accepted as complete via an old timestamp on that page.
+        if len(runs) < per_page:
+            observed_total = len(seen_all_run_ids)
+            if expected_total_count is not None and observed_total < expected_total_count:
+                return (
+                    'transient-error',
+                    '',
+                    '',
+                    f'Contradictory short workflow runs page {page} while reconciling {dispatch_token} '
+                    f'(seen={observed_total}, total_count={expected_total_count})',
+                )
+            reached_verified_end = True
+            break
         if cutoff_dt is not None and oldest_created_on_page is not None and oldest_created_on_page < cutoff_dt:
             reached_cutoff = True
-            break
-        if len(runs) < per_page:
-            observed_total = len(seen_all_run_ids) + seen_anonymous_runs
-            if expected_total_count is None or observed_total >= expected_total_count:
-                reached_verified_end = True
             break
         page += 1
 
@@ -729,7 +757,7 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
         return 'ambiguous', '', '', f'Multiple workflow runs ({ids}) matched dispatch token {dispatch_token}'
     # R42 F-17: Never accept an incomplete or page-cap-truncated run listing as unique or absent!
     if not (reached_verified_end or reached_cutoff):
-        observed_total = len(seen_all_run_ids) + seen_anonymous_runs
+        observed_total = len(seen_all_run_ids)
         return (
             'transient-error',
             '',

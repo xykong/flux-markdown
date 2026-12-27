@@ -288,10 +288,21 @@ def cmd_verify_appcast_invariance(args: argparse.Namespace) -> int:
             _fail(f"Expected exactly 1 existing target item for v{ver} in {before_path}, found {len(b_items)}")
         if len(a_items) != 1:
             _fail(f"Expected exactly 1 target item for v{ver} in {after_path}, found {len(a_items)}")
-        old_desc = b_items[0].find("description")
-        new_desc = a_items[0].find("description")
-        if old_desc is None or new_desc is None:
-            _fail(f"Missing <description> element for target version v{ver}")
+        old_descs = b_items[0].findall("description")
+        new_descs = a_items[0].findall("description")
+        if len(old_descs) != 1 or len(new_descs) != 1:
+            _fail(
+                f"Expected exactly 1 <description> element for target version v{ver} "
+                f"(before={len(old_descs)}, after={len(new_descs)})"
+            )
+        old_desc = old_descs[0]
+        new_desc = new_descs[0]
+        # R43 F-25: Reject empty, whitespace-only, or child-element-only replacement descriptions
+        # BEFORE masking target text so a blank description can never pass pre-push invariance.
+        if len(list(new_desc)) > 0:
+            _fail(f"Target <description> for v{ver} must contain text/CDATA only (found child elements)")
+        if not (new_desc.text or "").strip():
+            _fail(f"Target <description> for v{ver} must be non-empty")
         new_desc.text = old_desc.text
 
     if ET.tostring(before_root, encoding="unicode") != ET.tostring(after_root, encoding="unicode"):

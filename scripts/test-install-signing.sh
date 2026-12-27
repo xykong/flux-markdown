@@ -210,13 +210,24 @@ sys.exit(0)
     temp_script.write_text(script_text, encoding="utf-8")
     temp_script.chmod(0o755)
 
-    # B25-49, B33-45 & B-09: Strip ALL inherited FLUX_QL_* (including FLUX_QL_NATIVE_*),
-    # installer, and test vars and supply private paths for all four Quick Look coordination files!
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("FLUX_QL_", "FLUX_INSTALL_", "FLUX_TEST_"))
-    }
+    # B25-49, B33-45, B-09 & R43 F-23: Build environment from a small explicit allowlist (stripping
+    # ALL inherited FLUX_* including FLUX_EDITOR_RECONCILE_BIN / FLUX_SET_DEFAULT_EDITOR and GIT_*)
+    # and supply private paths for all four Quick Look coordination files!
+    allowed_env_keys = (
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "SHELL",
+        "DEVELOPER_DIR",
+        "SDKROOT",
+        "XCODE_DEVELOPER_DIR_PATH",
+    )
+    env = {k: os.environ[k] for k in allowed_env_keys if k in os.environ}
     env.update(
         PATH=f"{shims}:/usr/bin:/bin:/usr/sbin:/sbin",
         FLUX_INSTALL_APPDIR=str(apps),

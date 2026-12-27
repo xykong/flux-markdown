@@ -47,6 +47,9 @@ function hasRenderedDirectText(el) {
 }
 function hasGeneratedGlyphContent(pseudoStyle) {
   if (!pseudoStyle || typeof pseudoStyle.content !== 'string') return false;
+  // R43 F-20: Verify the pseudo-element itself is actually visible before crediting generated glyphs!
+  if (pseudoStyle.display === 'none' || pseudoStyle.visibility === 'hidden' || pseudoStyle.visibility === 'collapse') return false;
+  if (pseudoStyle.opacity !== undefined && pseudoStyle.opacity !== '' && parseFloat(pseudoStyle.opacity) === 0) return false;
   const raw = pseudoStyle.content.trim();
   if (!raw || raw === 'none' || raw === 'normal' || raw === '""' || raw === "''") return false;
   const unquoted = raw.replace(/^["']|["']$/g, '');
@@ -171,13 +174,17 @@ async function render(items) {
   MathJax.typesetClear([root]); MathJax.texReset(); root.replaceChildren();
   for(const item of items){const el=document.createElement('section');el.id=item.id;if(item.kind==='mathml')el.innerHTML=item.tex;else el.textContent=(item.display?'\\[':'\\(')+item.tex+(item.display?'\\]':'\\)');root.append(el);}
   const start=performance.now();await MathJax.typesetPromise([root]); for(let pass=0;pass<6;pass++){root.getBoundingClientRect();await document.fonts.ready;root.getBoundingClientRect();if(![...document.fonts].some(f=>f.status==='loading'))break;}
-  const fontCheck=inspectFonts(root);
+  // R43 F-21: Freeze typesetting elapsed timestamp immediately after layout & font readiness
+  // BEFORE evidence collection (`inspectFonts`) so DOM-depth inspection cost is never charged to typesetting!
   const elapsed=performance.now()-start;
+  const inspectStart=performance.now();
+  const fontCheck=inspectFonts(root);
+  const inspectionMs=performance.now()-inspectStart;
   if(root.querySelectorAll('mjx-container').length!==items.length)throw new Error('Mathematical items were lost during benchmarking');
   if(root.querySelectorAll('mjx-assistive-mml math').length!==items.length)throw new Error('Assistive MathML was lost during benchmarking');
   const errors=root.querySelectorAll('[data-mml-node="merror"],mjx-merror').length;
   if(errors!==items.filter(item=>item.expect==='error').length)throw new Error('Unexpected math error count during benchmarking');
-  return {elapsed,fontStatus:fontCheck.fontStatus,usedFontFamilies:fontCheck.usedFontFamilies};
+  return {elapsed,inspectionMs,fontStatus:fontCheck.fontStatus,usedFontFamilies:fontCheck.usedFontFamilies};
 }
 const firstRender=await render(cases);
 const firstMs=firstRender.elapsed;

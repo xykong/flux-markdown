@@ -2173,3 +2173,44 @@ PY_REQ_DEF_IDX
         unset GIT_INDEX_FILE
     fi
 }
+
+# R43 F-01: Reject inherited Git repository-redirection environment variables and bind physical
+# script root, current working directory, and `git rev-parse --show-toplevel` BEFORE any lock,
+# preflight read, or ref/file mutation so release preparation can never edit one checkout while
+# advancing another clone's Git state.
+require_unredirected_release_checkout() {
+    local expected_root="$1"
+    local context="${2:-release operation}"
+    local var_name
+    for var_name in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; do
+        if [ "${!var_name+x}" = "x" ] && [ -n "${!var_name}" ]; then
+            echo "❌ Error: Redirected Git environment variable ${var_name} is not supported during ${context}; unset ${var_name} and run from the target checkout." >&2
+            return 1
+        fi
+    done
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+    local phys_expected phys_cwd git_top phys_top
+    phys_expected=$(cd "$expected_root" && pwd -P) || {
+        echo "❌ Error: Could not resolve physical repository root for ${context}: ${expected_root}" >&2
+        return 1
+    }
+    phys_cwd=$(pwd -P)
+    if [ "$phys_cwd" != "$phys_expected" ]; then
+        echo "❌ Error: ${context} must run from repository root ${phys_expected} (current working directory is ${phys_cwd})." >&2
+        return 1
+    fi
+    git_top=$(git rev-parse --show-toplevel 2>/dev/null) || {
+        echo "❌ Error: Could not resolve Git repository top-level during ${context}." >&2
+        return 1
+    }
+    phys_top=$(cd "$git_top" && pwd -P) || {
+        echo "❌ Error: Could not resolve physical Git top-level (${git_top}) during ${context}." >&2
+        return 1
+    }
+    if [ "$phys_top" != "$phys_expected" ] || [ "$phys_top" != "$phys_cwd" ]; then
+        echo "❌ Error: Git top-level (${phys_top}) disagrees with checkout root (${phys_expected}) during ${context}; refusing cross-checkout operation." >&2
+        return 1
+    fi
+    require_default_git_index_for_repo "$phys_expected" "$context"
+}

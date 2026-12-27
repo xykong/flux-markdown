@@ -117,18 +117,24 @@ final class Round42HostAppTests: XCTestCase {
         )
     }
 
+    /// R43 F-16: Route ZIP extraction through the shared bounded subprocess runner.
     private func extractZIPEntryBytes(from zipURL: URL, entry: String) throws -> Data {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        proc.arguments = ["-p", zipURL.path, entry]
-        let outPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = Pipe()
-        try proc.run()
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        XCTAssertEqual(proc.terminationStatus, 0, "unzip -p failed for \(entry)")
-        return data
+        try extractZIPEntryBytesBounded(from: zipURL, entry: entry)
+    }
+
+    /// R43 F-27: Verify both raw-byte absence AND valid UTF-8 decoding so a malformed/invalid-UTF-8
+    /// prefix before a leaked marker can never falsely pass cleared-history checks.
+    private func validateCleanUTF8DiagnosticsBytes(_ data: Data, forbidding marker: String) -> String? {
+        if data.range(of: Data(marker.utf8)) != nil {
+            return "Raw diagnostics bytes contain forbidden marker '\(marker)'"
+        }
+        guard let decoded = String(data: data, encoding: .utf8) else {
+            return "Diagnostics entry is not valid UTF-8 (\(data.count) bytes)"
+        }
+        if decoded.contains(marker) {
+            return "Decoded diagnostics text contains forbidden marker '\(marker)'"
+        }
+        return nil
     }
 
     // MARK: - F-01 (P0): Retrying a failed draft load never overwrites newer local notes/diagnostics with higher disk rev
@@ -617,9 +623,16 @@ final class Round42HostAppTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 5.0) { FileManager.default.fileExists(atPath: zipURL.path) })
 
         let diagBytes = try extractZIPEntryBytes(from: zipURL, entry: "diagnostics.txt")
-        let diagText = String(data: diagBytes, encoding: .utf8) ?? ""
-        XCTAssertFalse(diagText.contains("UNIQUE-CLEARED-EVENT-F05"),
-                       "F-05: Cleared settings history must NOT be packaged into ZIP from open materials window")
+        XCTAssertNil(validateCleanUTF8DiagnosticsBytes(diagBytes, forbidding: "UNIQUE-CLEARED-EVENT-F05"),
+                     "F-05/R43 F-27: Cleared settings history must NOT be packaged into ZIP and diagnostics.txt must decode as valid UTF-8")
+        // R43 F-27 controls: invalid-UTF-8 prefix before leaked marker MUST fail, while clean UTF-8 passes!
+        var poisonedBytes = Data([0xFF])
+        poisonedBytes.append(Data("UNIQUE-CLEARED-EVENT-F05".utf8))
+        XCTAssertNotNil(validateCleanUTF8DiagnosticsBytes(poisonedBytes, forbidding: "UNIQUE-CLEARED-EVENT-F05"),
+                        "R43 F-27: Invalid UTF-8 prefix before leaked marker must be caught")
+        XCTAssertNotNil(validateCleanUTF8DiagnosticsBytes(Data([0xFF, 0xFE]), forbidding: "UNIQUE-CLEARED-EVENT-F05"),
+                        "R43 F-27: Invalid UTF-8 diagnostics bytes must be rejected")
+        XCTAssertNil(validateCleanUTF8DiagnosticsBytes(Data("Clean settings report\n".utf8), forbidding: "UNIQUE-CLEARED-EVENT-F05"))
 
         // Contrast: manually edited diagnostics in an archived draft MUST survive Clear Settings History!
         let storeM = GeneralFeedbackDraftStore.shared
@@ -647,7 +660,9 @@ final class Round42HostAppTests: XCTestCase {
         matM.saveZIPDestinationProviderForTesting = { zipM }
         matM.triggerSaveZIPForTesting()
         XCTAssertTrue(waitUntil(timeout: 5.0) { FileManager.default.fileExists(atPath: zipM.path) })
-        let diagTextM = String(data: try extractZIPEntryBytes(from: zipM, entry: "diagnostics.txt"), encoding: .utf8) ?? ""
+        let diagBytesM = try extractZIPEntryBytes(from: zipM, entry: "diagnostics.txt")
+        let diagTextM = try XCTUnwrap(String(data: diagBytesM, encoding: .utf8),
+                                      "F-05/R43 F-27: Manual diagnostics.txt must decode as valid UTF-8")
         XCTAssertTrue(diagTextM.contains("KEEP-MANUAL-F05"),
                       "F-05: Manually edited diagnostics must survive Clear Settings History")
     }

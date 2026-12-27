@@ -24,9 +24,10 @@ RUN_START_EPOCH=$(/bin/date +%s)
 
 LOG_BIN="${FLUX_LOG_BIN:-/usr/bin/log}"
 QLMANAGE_BIN="${FLUX_QLMANAGE_BIN:-qlmanage}"
-# B12-41: Validate FLUX_LOG_WAIT_TICKS up front as a bounded positive integer before starting helpers!
+# B12-41 & R43 F-26: Validate FLUX_LOG_WAIT_TICKS up front using bounded lexical length (1-4 decimal
+# digits, 1..3600) BEFORE integer comparison so 64-bit overflowing digit strings never bypass checks!
 LOG_WAIT_TICKS="${FLUX_LOG_WAIT_TICKS:-75}"
-if ! [[ "$LOG_WAIT_TICKS" =~ ^[1-9][0-9]*$ ]] || [ "$LOG_WAIT_TICKS" -gt 3600 ]; then
+if ! [[ "$LOG_WAIT_TICKS" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$LOG_WAIT_TICKS" -gt 3600 ]; then
     echo "❌ Invalid FLUX_LOG_WAIT_TICKS ('$LOG_WAIT_TICKS'): must be a positive integer between 1 and 3600." >&2
     exit 2
 fi
@@ -165,7 +166,7 @@ wait_bounded() {
     WAIT_TIMED_OUT=0
     WAIT_EXIT_CODE=0
     [ -n "$pid" ] || return 0
-    if ! [[ "$max_ticks" =~ ^[0-9]+$ ]]; then
+    if ! [[ "$max_ticks" =~ ^[0-9]{1,5}$ ]]; then
         max_ticks=25
     fi
     local budget_ms=$(( max_ticks * 200 ))
@@ -496,25 +497,39 @@ start_supervised_child() {
             }
             exit($timed_out ? 124 : 143);
         }
+        # R43 F-15: Recheck deadline immediately at leader reap and after natural descendant drain,
+        # cap natural drain grace to remaining budget, and return a distinct non-zero status (126)
+        # whenever lingering descendants required forced termination after a zero-exit leader.
+        my $reaped_after_dl = (clock_gettime(CLOCK_MONOTONIC) >= $dl) ? 1 : 0;
+        my $forced_descendant_cleanup = 0;
         if (kill(0, -$cpid)) {
-            my $nat_dl = clock_gettime(CLOCK_MONOTONIC) + 0.15;
+            my $rem_nat = $dl - clock_gettime(CLOCK_MONOTONIC);
+            my $nat_grace = $rem_nat > 0.15 ? 0.15 : ($rem_nat > 0 ? $rem_nat : 0);
+            my $nat_dl = clock_gettime(CLOCK_MONOTONIC) + $nat_grace;
             while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
             if (kill(0, -$cpid)) {
+                $forced_descendant_cleanup = 1;
                 kill("TERM", -$cpid);
                 my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
                 while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
             }
             if (kill(0, -$cpid)) {
+                $forced_descendant_cleanup = 1;
                 kill("KILL", -$cpid);
                 my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
                 while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
             }
             exit 125 if kill(0, -$cpid);
         }
+        my $finished_after_dl = ($reaped_after_dl || clock_gettime(CLOCK_MONOTONIC) >= $dl) ? 1 : 0;
         $write_quiesced->();
         # B27-27: Never drop a latched interruption signal received while draining descendants!
         exit(128 + $stop_sig) if $stop_sig;
-        exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
+        my $leader_rc = ($st & 127) ? (128 + ($st & 127)) : ($st >> 8);
+        exit($leader_rc) if $leader_rc != 0;
+        exit(124) if $finished_after_dl && !$forced_descendant_cleanup;
+        exit(126) if $forced_descendant_cleanup;
+        exit(0);
     ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "${PS_BIN:-/bin/ps}" "$@" </dev/null >/dev/null 2>&1 &
 }
 

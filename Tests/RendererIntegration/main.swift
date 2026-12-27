@@ -64,6 +64,40 @@ private func validateDiagramPNG(_ pngData: Data, label: String, minWidth: Int, m
     return (decoded, nil)
 }
 
+private func writeNonBlockingStderrBestEffort(_ message: String) {
+    let flags = fcntl(STDERR_FILENO, F_GETFL, 0)
+    if flags >= 0 {
+        _ = fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK)
+    }
+    _ = message.withCString { Darwin.write(STDERR_FILENO, $0, strlen($0)) }
+}
+
+/// R43 F-17: Decouple watchdog timeout `_exit(124)` from blocking stderr writes so a full
+/// undrained stderr pipe can NEVER prevent the process from exiting within the grace window.
+private func terminateOnWatchdogTimeout(_ message: String, code: Int32 = 124) -> Never {
+    DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(50)) {
+        Darwin._exit(code)
+    }
+    writeNonBlockingStderrBestEffort(message)
+    Darwin._exit(code)
+}
+
+private func parseInlineStyleProperties(_ style: String?) -> [String: String] {
+    guard let style, !style.isEmpty else { return [:] }
+    var props: [String: String] = [:]
+    for decl in style.split(separator: ";") {
+        let parts = decl.split(separator: ":", maxSplits: 1)
+        guard parts.count == 2 else { continue }
+        let key = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var val = parts[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let bang = val.range(of: "!important") {
+            val = val[..<bang.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !key.isEmpty { props[key] = val }
+    }
+    return props
+}
+
 private func validateExportedDiagramArtifacts(
     copyData: Data,
     pngData: Data,
@@ -109,25 +143,93 @@ private func validateExportedDiagramArtifacts(
     guard let root = xmlDoc.rootElement(), root.localName?.lowercased() == "svg" else {
         return "exported SVG root element is not <svg>"
     }
-    let drawableTags: Set<String> = ["path", "rect", "polygon", "circle", "ellipse", "line", "polyline", "text", "foreignobject", "image"]
-    var drawableCount = 0
-    var stack: [XMLElement] = [root]
-    while let el = stack.popLast() {
+
+    // R43 F-18: Index elements by ID so <use href="#..."> references can resolve definitions,
+    // while strictly skipping unreferenced <defs>/non-rendered subtrees and hidden elements
+    // (`display:none`, `visibility:hidden`/`collapse`, `opacity:0`) when validating visible
+    // geometry and diagram labels!
+    var elementsByID: [String: XMLElement] = [:]
+    var indexStack: [XMLElement] = [root]
+    while let el = indexStack.popLast() {
+        if let idAttr = el.attribute(forName: "id")?.stringValue, !idAttr.isEmpty, elementsByID[idAttr] == nil {
+            elementsByID[idAttr] = el
+        }
         for child in el.children ?? [] {
-            guard let childEl = child as? XMLElement else { continue }
-            if let name = childEl.localName?.lowercased(), drawableTags.contains(name) {
-                drawableCount += 1
+            if let childEl = child as? XMLElement {
+                indexStack.append(childEl)
             }
-            stack.append(childEl)
         }
     }
-    guard drawableCount > 0 else {
-        return "exported SVG contains no drawable elements"
+
+    let nonRenderedTags: Set<String> = [
+        "defs", "symbol", "clippath", "mask", "pattern", "marker", "filter",
+        "lineargradient", "radialgradient", "metadata", "title", "desc", "style", "script"
+    ]
+    let drawableTags: Set<String> = [
+        "path", "rect", "polygon", "circle", "ellipse", "line", "polyline", "text", "foreignobject", "image"
+    ]
+    var visibleDrawableCount = 0
+    var visibleTextChunks: [String] = []
+
+    func walkRendered(_ el: XMLElement, inheritedVisible: Bool, inReferencedSubtree: Bool, visitedUseIDs: Set<String>) {
+        let tag = el.localName?.lowercased() ?? ""
+        if !inReferencedSubtree && nonRenderedTags.contains(tag) {
+            return
+        }
+        let styleProps = parseInlineStyleProperties(el.attribute(forName: "style")?.stringValue)
+        let displayVal = styleProps["display"] ?? el.attribute(forName: "display")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if displayVal == "none" {
+            return
+        }
+        let opacityRaw = styleProps["opacity"] ?? el.attribute(forName: "opacity")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let opacityRaw, let opacityNum = Double(opacityRaw), opacityNum <= 0.0 {
+            return
+        }
+        let visVal = styleProps["visibility"] ?? el.attribute(forName: "visibility")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isVisible: Bool
+        if visVal == "hidden" || visVal == "collapse" {
+            isVisible = false
+        } else if visVal == "visible" {
+            isVisible = true
+        } else {
+            isVisible = inheritedVisible
+        }
+
+        if tag == "use" {
+            let href = el.attribute(forName: "href")?.stringValue
+                ?? el.attribute(forName: "xlink:href")?.stringValue
+                ?? el.attributes?.first(where: { $0.localName?.lowercased() == "href" })?.stringValue
+            if let href, href.hasPrefix("#") {
+                let targetID = String(href.dropFirst())
+                if !targetID.isEmpty, !visitedUseIDs.contains(targetID), let targetEl = elementsByID[targetID] {
+                    var nextVisited = visitedUseIDs
+                    nextVisited.insert(targetID)
+                    walkRendered(targetEl, inheritedVisible: isVisible, inReferencedSubtree: true, visitedUseIDs: nextVisited)
+                }
+            }
+            return
+        }
+
+        if isVisible && drawableTags.contains(tag) {
+            visibleDrawableCount += 1
+        }
+        for node in el.children ?? [] {
+            if let childEl = node as? XMLElement {
+                walkRendered(childEl, inheritedVisible: isVisible, inReferencedSubtree: false, visitedUseIDs: visitedUseIDs)
+            } else if isVisible && node.kind == .text, let txt = node.stringValue, !txt.isEmpty {
+                visibleTextChunks.append(txt)
+            }
+        }
     }
-    let svgTextContent = root.stringValue ?? ""
+
+    walkRendered(root, inheritedVisible: true, inReferencedSubtree: false, visitedUseIDs: [])
+    guard visibleDrawableCount > 0 else {
+        return "exported SVG contains no visible drawable elements"
+    }
+    let visibleText = visibleTextChunks.joined()
     for expected in expectedLabels {
-        if !svgTextContent.contains(expected) {
-            return "exported SVG is missing expected diagram label '\(expected)'"
+        if !visibleText.contains(expected) {
+            return "exported SVG is missing expected visible diagram label '\(expected)'"
         }
     }
     return nil
@@ -1565,6 +1667,24 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
     private var imageDirectoryURL: URL!
 
     func run() {
+        // B22-73 & R43 F-17: Arm the independent background-queue DispatchSourceTimer watchdog at
+        // the VERY START of `run()` BEFORE any file I/O, stderr logging, rule-store compilation, or
+        // WebView launch so even an early blocked stderr write or stalled setup exits 124 promptly!
+        let timeoutSeconds: Double = {
+            if let raw = ProcessInfo.processInfo.environment["FLUX_WEBKIT_TIMEOUT_SECONDS"],
+               let val = Double(raw), val.isFinite, val > 0, val <= 600 {
+                return val
+            }
+            return 240.0
+        }()
+        let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        watchdog.schedule(deadline: .now() + timeoutSeconds)
+        watchdog.setEventHandler {
+            terminateOnWatchdogTimeout("FAIL integration timeout (watchdog \(timeoutSeconds)s)\n", code: 124)
+        }
+        watchdog.resume()
+        self.integrationWatchdog = watchdog
+
         if let filter = ProcessInfo.processInfo.environment["FLUX_WEBKIT_CASE_FILTER"] {
             cases = cases.filter { $0.0.localizedCaseInsensitiveContains(filter) }
             guard !cases.isEmpty else { fputs("FAIL no matching integration cases\n", stderr); exitProbe(1) }
@@ -1694,31 +1814,14 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         // Block external http:// and https:// network requests by default during offline WebKit
         // integration runs so protocol-relative / srcset remote URL assertions never trigger real
         // DNS or HTTP traffic (B9-48).
-        // B22-73: Arm an independent background-queue DispatchSourceTimer watchdog BEFORE rule-store
-        // compilation and WebView launch so a missing completion callback or blocked main queue
-        // can NEVER hang the native integration probe!
-        let timeoutSeconds: Double = {
-            if let raw = ProcessInfo.processInfo.environment["FLUX_WEBKIT_TIMEOUT_SECONDS"],
-               let val = Double(raw), val.isFinite, val > 0, val <= 600 {
-                return val
-            }
-            return 240.0
-        }()
-        let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
-        watchdog.schedule(deadline: .now() + timeoutSeconds)
-        watchdog.setEventHandler {
-            fputs("FAIL integration timeout (watchdog \(timeoutSeconds)s)\n", stderr)
-            fflush(stderr)
-            _exit(124)
-        }
-        watchdog.resume()
-        self.integrationWatchdog = watchdog
-
         let launchWebView: () -> Void = {
             self.webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
             self.webView.load(URLRequest(url: RendererBundleSchemeHandler.rendererURL()))
             // The 2 MiB Follow and progressive-commit cases take about 70 s on a shared CI runner.
-            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) { fputs("FAIL integration timeout\n", stderr); self.exitProbe(124) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) {
+                writeNonBlockingStderrBestEffort("FAIL integration timeout\n")
+                self.exitProbe(124)
+            }
         }
         if ProcessInfo.processInfo.environment["FLUX_WEBKIT_ALLOW_NETWORK"] == "1" {
             launchWebView()

@@ -2077,11 +2077,47 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
         if [ "$TAP_HAS_ORIGIN" -eq 1 ] && [ -n "${TAP_REMOTE_BASE_OID:-}" ]; then
             base_oid="$TAP_REMOTE_BASE_OID"
         fi
+        # R43 F-11: Use strict single-blob `git ls-tree -z` lookup (never `|| true` fallback
+        # inventing 100644 over 100755 on a transient Git error) before persisting handoff metadata.
         local base_tap_mode base_off_mode
-        base_tap_mode=$(git ls-tree "$base_oid" -- "$CASK_REL" 2>/dev/null | awk '{print $1}' | head -n 1 || true)
-        base_off_mode=$(git ls-tree "$base_oid" -- "$OFFICIAL_REL" 2>/dev/null | awk '{print $1}' | head -n 1 || true)
-        [ -n "$base_tap_mode" ] || base_tap_mode="100644"
-        [ -n "$base_off_mode" ] || base_off_mode="100644"
+        base_tap_mode=$(python3 - "$TAP_DIR" "$base_oid" "$CASK_REL" <<'PY_STRICT_MODE'
+import re, subprocess, sys
+tap_dir, commit_oid, rel_path = sys.argv[1:4]
+entry_re = re.compile(r"^(100644|100755) blob ([0-9a-f]{40})\t(.+)$")
+r = subprocess.run(["git", "-C", tap_dir, "ls-tree", "-z", commit_oid, "--", rel_path], capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(f"❌ Failed to read Git tree entry for {rel_path} at {commit_oid[:12]} (exit {r.returncode}): {r.stderr.strip()}\n")
+    sys.exit(4)
+records = [rec for rec in r.stdout.split("\0") if rec]
+if len(records) != 1:
+    sys.stderr.write(f"❌ Expected exactly 1 blob entry for {rel_path} at {commit_oid[:12]}, found {len(records)}; refusing to persist handoff.\n")
+    sys.exit(4)
+m = entry_re.match(records[0])
+if not m or m.group(3) != rel_path:
+    sys.stderr.write(f"❌ Unexpected tree entry for {rel_path} at {commit_oid[:12]}: {records[0]!r}; refusing to persist handoff.\n")
+    sys.exit(4)
+print(m.group(1))
+PY_STRICT_MODE
+        ) || return $?
+        base_off_mode=$(python3 - "$TAP_DIR" "$base_oid" "$OFFICIAL_REL" <<'PY_STRICT_MODE'
+import re, subprocess, sys
+tap_dir, commit_oid, rel_path = sys.argv[1:4]
+entry_re = re.compile(r"^(100644|100755) blob ([0-9a-f]{40})\t(.+)$")
+r = subprocess.run(["git", "-C", tap_dir, "ls-tree", "-z", commit_oid, "--", rel_path], capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(f"❌ Failed to read Git tree entry for {rel_path} at {commit_oid[:12]} (exit {r.returncode}): {r.stderr.strip()}\n")
+    sys.exit(4)
+records = [rec for rec in r.stdout.split("\0") if rec]
+if len(records) != 1:
+    sys.stderr.write(f"❌ Expected exactly 1 blob entry for {rel_path} at {commit_oid[:12]}, found {len(records)}; refusing to persist handoff.\n")
+    sys.exit(4)
+m = entry_re.match(records[0])
+if not m or m.group(3) != rel_path:
+    sys.stderr.write(f"❌ Unexpected tree entry for {rel_path} at {commit_oid[:12]}: {records[0]!r}; refusing to persist handoff.\n")
+    sys.exit(4)
+print(m.group(1))
+PY_STRICT_MODE
+        ) || return $?
         python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$base_oid" "$TAP_HAS_ORIGIN" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$SHA256" "$COMMIT_MSG" "$EXPECTED_TAP_REPO_LOWER" "$MANIFEST_RECORD_SHA256" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" "$base_tap_mode" "$base_off_mode" "$EXISTING_PENDING_MATCH" "$PENDING_MANUAL_DEV_INO" "$PENDING_MANUAL_SHA256" "${CHANGED_FILES[@]}" <<'PY_SAVE_PENDING'
 import ctypes, hashlib, json, os, sys, tempfile
 from pathlib import Path
@@ -2376,17 +2412,51 @@ PY_COMMIT_INT
     fi
 fi
 
-# B31-29: Pin exact expected Git tree modes from the verified local pre-update baseline
-# (`TAP_PRE_UPDATE_HEAD`, falling back to 100644) and compare BOTH remote blob digests AND
-# `ls-tree` modes in ALL completion paths (interactive push AND no-change branch)!
-MODE_BASE_OID="${TAP_PRE_UPDATE_HEAD:-$(git rev-parse --verify HEAD 2>/dev/null || true)}"
+# B31-29 & R43 F-11: Pin exact expected Git tree modes strictly from the verified local pre-update
+# baseline (`TAP_PRE_UPDATE_HEAD`) via validated single-blob `git ls-tree -z` lookup (never `|| true`
+# inventing 100644) and compare BOTH remote blob digests AND `ls-tree` modes in ALL completion paths!
+MODE_BASE_OID="${TAP_PRE_UPDATE_HEAD:-$(git rev-parse --verify HEAD)}"
 if [ -z "${EXPECTED_TAP_TREE_MODE:-}" ]; then
-    EXPECTED_TAP_TREE_MODE=$(git ls-tree "$MODE_BASE_OID" -- "$CASK_REL" 2>/dev/null | awk '{print $1}' | head -n 1 || true)
-    [ -n "$EXPECTED_TAP_TREE_MODE" ] || EXPECTED_TAP_TREE_MODE="100644"
+    EXPECTED_TAP_TREE_MODE=$(python3 - "$TAP_DIR" "$MODE_BASE_OID" "$CASK_REL" <<'PY_STRICT_MODE'
+import re, subprocess, sys
+tap_dir, commit_oid, rel_path = sys.argv[1:4]
+entry_re = re.compile(r"^(100644|100755) blob ([0-9a-f]{40})\t(.+)$")
+r = subprocess.run(["git", "-C", tap_dir, "ls-tree", "-z", commit_oid, "--", rel_path], capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(f"❌ Failed to read Git tree entry for {rel_path} at {commit_oid[:12]} (exit {r.returncode}): {r.stderr.strip()}\n")
+    sys.exit(4)
+records = [rec for rec in r.stdout.split("\0") if rec]
+if len(records) != 1:
+    sys.stderr.write(f"❌ Expected exactly 1 blob entry for {rel_path} at {commit_oid[:12]}, found {len(records)}.\n")
+    sys.exit(4)
+m = entry_re.match(records[0])
+if not m or m.group(3) != rel_path:
+    sys.stderr.write(f"❌ Unexpected tree entry for {rel_path} at {commit_oid[:12]}: {records[0]!r}.\n")
+    sys.exit(4)
+print(m.group(1))
+PY_STRICT_MODE
+    ) || exit $?
 fi
 if [ -z "${EXPECTED_OFF_TREE_MODE:-}" ]; then
-    EXPECTED_OFF_TREE_MODE=$(git ls-tree "$MODE_BASE_OID" -- "$OFFICIAL_REL" 2>/dev/null | awk '{print $1}' | head -n 1 || true)
-    [ -n "$EXPECTED_OFF_TREE_MODE" ] || EXPECTED_OFF_TREE_MODE="100644"
+    EXPECTED_OFF_TREE_MODE=$(python3 - "$TAP_DIR" "$MODE_BASE_OID" "$OFFICIAL_REL" <<'PY_STRICT_MODE'
+import re, subprocess, sys
+tap_dir, commit_oid, rel_path = sys.argv[1:4]
+entry_re = re.compile(r"^(100644|100755) blob ([0-9a-f]{40})\t(.+)$")
+r = subprocess.run(["git", "-C", tap_dir, "ls-tree", "-z", commit_oid, "--", rel_path], capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(f"❌ Failed to read Git tree entry for {rel_path} at {commit_oid[:12]} (exit {r.returncode}): {r.stderr.strip()}\n")
+    sys.exit(4)
+records = [rec for rec in r.stdout.split("\0") if rec]
+if len(records) != 1:
+    sys.stderr.write(f"❌ Expected exactly 1 blob entry for {rel_path} at {commit_oid[:12]}, found {len(records)}.\n")
+    sys.exit(4)
+m = entry_re.match(records[0])
+if not m or m.group(3) != rel_path:
+    sys.stderr.write(f"❌ Unexpected tree entry for {rel_path} at {commit_oid[:12]}: {records[0]!r}.\n")
+    sys.exit(4)
+print(m.group(1))
+PY_STRICT_MODE
+    ) || exit $?
 fi
 
 # Verify BOTH remote origin/master blobs AND modes from the SAME captured REMOTE_MASTER_NOW OID (never

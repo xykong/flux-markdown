@@ -597,3 +597,80 @@ func runBoundedSubprocess(
         statusUnavailable: outcome.statusUnavailable
     )
 }
+
+/// R43 F-16: Shared bounded ZIP extraction helper built on `runBoundedSubprocess` so test suites
+/// never deadlock on undrained stderr pipes or hang indefinitely behind stalled children/descendants.
+func extractZIPEntryBytesBounded(
+    from zipURL: URL,
+    entry: String,
+    executable: String = "/usr/bin/unzip",
+    timeout: TimeInterval = 15.0,
+    maxBytes: Int = 2 * 1024 * 1024
+) throws -> Data {
+    let result = try runBoundedSubprocess(
+        executable: executable,
+        arguments: ["-p", zipURL.path, entry],
+        timeout: timeout
+    )
+    if result.unresolvedOwnership {
+        throw NSError(
+            domain: "ZIPExtract",
+            code: 125,
+            userInfo: [NSLocalizedDescriptionKey: "unzip -p left unresolved child ownership for '\(entry)'"]
+        )
+    }
+    if result.timedOut {
+        throw NSError(
+            domain: "ZIPExtract",
+            code: 124,
+            userInfo: [NSLocalizedDescriptionKey: "unzip -p timed out after \(timeout)s for '\(entry)'"]
+        )
+    }
+    if result.killedSurvivingDescendants || !result.leaderReaped || result.statusUnavailable {
+        throw NSError(
+            domain: "ZIPExtract",
+            code: 126,
+            userInfo: [NSLocalizedDescriptionKey: "unzip -p required forced descendant cleanup or had incomplete exit state for '\(entry)'"]
+        )
+    }
+    guard result.terminationStatus == 0 else {
+        let errText = String(data: result.stderr, encoding: .utf8) ?? ""
+        throw NSError(
+            domain: "ZIPExtract",
+            code: Int(result.terminationStatus),
+            userInfo: [NSLocalizedDescriptionKey: "unzip -p failed (status=\(result.terminationStatus)) for '\(entry)': \(errText)"]
+        )
+    }
+    if result.stdout.count > maxBytes {
+        throw NSError(
+            domain: "ZIPExtract",
+            code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "Entry '\(entry)' exceeded \(maxBytes)-byte limit (got \(result.stdout.count))"]
+        )
+    }
+    return result.stdout
+}
+
+/// R43 F-16: Shared bounded ZIP creation helper built on `runBoundedSubprocess`.
+func createZIPArchiveBounded(
+    at zipURL: URL,
+    fromDirectory directory: URL,
+    files: [String],
+    executable: String = "/usr/bin/zip",
+    timeout: TimeInterval = 15.0
+) throws {
+    let result = try runBoundedSubprocess(
+        executable: executable,
+        arguments: ["-q", zipURL.path] + files,
+        currentDirectory: directory,
+        timeout: timeout
+    )
+    if result.unresolvedOwnership || result.timedOut || result.killedSurvivingDescendants || !result.leaderReaped || result.statusUnavailable || result.terminationStatus != 0 {
+        let errText = String(data: result.stderr, encoding: .utf8) ?? ""
+        throw NSError(
+            domain: "ZIPCreate",
+            code: Int(result.terminationStatus),
+            userInfo: [NSLocalizedDescriptionKey: "zip failed (status=\(result.terminationStatus), timedOut=\(result.timedOut), killedDescendants=\(result.killedSurvivingDescendants)): \(errText)"]
+        )
+    }
+}

@@ -271,44 +271,86 @@ def _make_lock_obeying_role_helper(
 
 class Round41ScriptsHardeningTests(unittest.TestCase):
     # ------------------------------------------------------------------
-    # F-01 (P0): Round 40 Homebrew test isolates inherited GIT_INDEX_FILE / GIT_DIR.
+    # F-01 (P0) & R43 F-02 (P1): Round 40 & Round 42 Git tests isolate inherited GIT_INDEX_FILE / GIT_DIR.
     # ------------------------------------------------------------------
     def test_f01_round40_homebrew_test_isolates_caller_git_index(self):
         with tempfile.TemporaryDirectory(prefix="flux-r41-f01-") as d:
             tmp = Path(d)
             caller = tmp / "caller-repo"
             caller.mkdir()
-            _git(caller, "init", "-b", "master")
+            iso_cfg = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            _git(caller, "init", "-b", "master", env=iso_cfg)
+            (caller / "README.md").write_text("# Keep my staged caller README (size != # Clean B)\n", encoding="utf-8")
             (caller / "user-note.md").write_text("# Keep my staged note\n", encoding="utf-8")
             alt_index = tmp / "caller.index"
-            _git(caller, "add", "user-note.md", env={"GIT_INDEX_FILE": str(alt_index)})
+            _git(caller, "add", "README.md", "user-note.md", env={**iso_cfg, "GIT_INDEX_FILE": str(alt_index)})
             before_index = alt_index.read_bytes()
-            before_ls = _git(caller, "ls-files", env={"GIT_INDEX_FILE": str(alt_index)}).stdout
+            before_ls = _git(caller, "ls-files", "--stage", env={**iso_cfg, "GIT_INDEX_FILE": str(alt_index)}).stdout
+            clean_ref_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+            }
+            clean_ref_env.update(iso_cfg)
+            before_refs = subprocess.run(
+                ["git", "-C", str(caller), "show-ref"],
+                env=clean_ref_env, capture_output=True, text=True,
+            ).stdout
             before_cfg = (caller / ".git" / "config").read_bytes()
 
-            poisoned_env = dict(
-                os.environ,
-                GIT_DIR=str(caller / ".git"),
-                GIT_WORK_TREE=str(caller),
-                GIT_INDEX_FILE=str(alt_index),
-                PYTHONDONTWRITEBYTECODE="1",
-            )
-            r = subprocess.run(
-                [
-                    sys.executable,
+            targets = [
+                (
                     str(ROOT / "scripts" / "tests" / "round40-scripts-hardening.test.py"),
                     "Round40ScriptsHardeningTests.test_f12_homebrew_finalizer_and_retirement_reject_duplicate_receipt_keys",
-                ],
-                cwd=str(ROOT),
-                env=poisoned_env,
-                capture_output=True,
-                text=True,
-                timeout=45,
-            )
-            self.assertEqual(r.returncode, 0, f"F-01/F-13 test failed:\n{r.stdout}\n{r.stderr}")
-            self.assertEqual(alt_index.read_bytes(), before_index, "F-01: Caller GIT_INDEX_FILE bytes changed!")
-            self.assertEqual(_git(caller, "ls-files", env={"GIT_INDEX_FILE": str(alt_index)}).stdout, before_ls)
-            self.assertEqual((caller / ".git" / "config").read_bytes(), before_cfg)
+                    True,
+                ),
+                (
+                    str(ROOT / "scripts" / "tests" / "round42-scripts-hardening.test.py"),
+                    "Round42ScriptsHardeningTests.test_f11_and_f26_refresh_handoff_base_rejects_ls_tree_errors_and_quotes_tap_paths",
+                    False,
+                ),
+                (
+                    str(ROOT / "scripts" / "tests" / "round42-scripts-hardening.test.py"),
+                    "Round42ScriptsHardeningTests.test_f12_check_links_and_issue64_scripts_ignore_caller_git_env_overrides",
+                    False,
+                ),
+            ]
+            for script_path, test_name, set_git_dir in targets:
+                poisoned_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+                }
+                poisoned_env.update(
+                    GIT_INDEX_FILE=str(alt_index),
+                    GIT_CONFIG_NOSYSTEM="1",
+                    GIT_CONFIG_GLOBAL="/dev/null",
+                    PYTHONDONTWRITEBYTECODE="1",
+                )
+                if set_git_dir:
+                    poisoned_env["GIT_DIR"] = str(caller / ".git")
+                    poisoned_env["GIT_WORK_TREE"] = str(caller)
+                r = subprocess.run(
+                    [sys.executable, "-B", script_path, test_name],
+                    cwd=str(ROOT),
+                    env=poisoned_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(r.returncode, 0, f"F-01/R43 F-02 test {test_name} failed:\n{r.stdout}\n{r.stderr}")
+                self.assertEqual(alt_index.read_bytes(), before_index, f"{test_name}: Caller GIT_INDEX_FILE bytes changed!")
+                self.assertEqual(
+                    _git(caller, "ls-files", "--stage", env={**iso_cfg, "GIT_INDEX_FILE": str(alt_index)}).stdout,
+                    before_ls,
+                )
+                self.assertEqual(
+                    subprocess.run(
+                        ["git", "-C", str(caller), "show-ref"],
+                        env=clean_ref_env, capture_output=True, text=True,
+                    ).stdout,
+                    before_refs,
+                )
+                self.assertEqual((caller / ".git" / "config").read_bytes(), before_cfg)
 
     # ------------------------------------------------------------------
     # F-02 (P0): release.sh stages release_notes.md atomically, preserving hard links & refusing symlinks.

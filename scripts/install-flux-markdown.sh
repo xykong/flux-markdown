@@ -1663,9 +1663,14 @@ cleanup_verified_vendor_stage_dir() {
                 }
                 flock($lfh, LOCK_UN);
                 close($lfh);
-            } elsif ($name =~ /^(?:ql-ledger-live\.plist\.cmd-\d+\.(?:out|err)|editor-state-before\.json\.tmp\.\d+|ql-changes\.json\.edckpt\.\d+)$/) {
-                if (-l $full || !-f _) {
+            } elsif ($name =~ /^(?:ql-ledger-live\.plist\.cmd-\d+\.(?:out|err)|editor-state-before\.json\.tmp\.\d+|ql-changes\.json\.edckpt\.\d+|ql-changes\.json\.elec\.tmp\.\d+)$/) {
+                # R43 F-22: Verify regular-file type AND matching owner UID for temp checkpoint files.
+                if (!@est || -l $full || !-f _) {
                     warn "Unexpected non-file scratch entry \"$name\" in $sdir; retaining $sdir untouched.\n";
+                    exit 2;
+                }
+                if ($est[4] != $< || ($owner_uid =~ /^\d+$/ && $owner_uid != $est[4])) {
+                    warn "Temp scratch entry \"$name\" in $sdir has unexpected owner uid=$est[4]; retaining $sdir untouched.\n";
                     exit 2;
                 }
             } elsif ($known{$name}) {
@@ -3042,16 +3047,50 @@ JXA_TXN_RB_FB
 
     local all_post_ok=true
 
-    # R41 F-06 & R42 F-03: Complete pending LaunchServices/Quick Look re-registration FIRST before
-    # clearing no-ledger repair_in_progress, reconciling editors, or removing rollback_slot so any
-    # fresh takeover by re-registering the previous app is always reconciled afterwards (and clear
-    # any pre-rollback ledger `editorsRestored=true` so fresh role reconciliation runs!).
+    # R43 F-04: Evaluate user-scoped supersession BEFORE re-registration and editor reconciliation
+    # so an older rollback in directory A can never undo a newer explicit default-editor choice
+    # committed from directory B, while preserving newer roles through any required re-registration!
+    local rec_ed_sup_rc=1
+    if [ -n "${rec_ql_base_seq:-}" ] || [ -n "${rec_ql_base_epoch:-}" ]; then
+        rec_ed_sup_rc=0
+        ql_rollback_superseded_by_later_commit "$rec_ql_base_seq" "$rec_ql_base_epoch" || rec_ed_sup_rc=$?
+    fi
+
+    # R41 F-06, R42 F-03, R43 F-04 & R43 F-09: Complete pending LaunchServices/Quick Look re-registration
+    # FIRST before clearing no-ledger repair_in_progress, reconciling editors, or removing rollback_slot,
+    # handling exit 125 BEFORE deleting rec_tmp so captured logs and unresolved status survive!
     local rec_rereg_ran="false"
     if [ "$rec_rereg_p" = "true" ]; then
-        if [ -n "$rec_ql_work" ] && { [ -f "$rec_ql_work/editor-state-before.json" ] || { [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; }; }; then
+        if [ "$rec_ed_sup_rc" -eq 1 ] && [ -n "$rec_ql_work" ] && { [ -f "$rec_ql_work/editor-state-before.json" ] || { [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; }; }; then
             rec_editors_p="true"
         fi
         if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
+            local rec_live_roles_tmp="" rec_live_roles_file="" rec_live_helper=""
+            if [ "$rec_ed_sup_rc" -eq 0 ]; then
+                if [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ -x "${FLUX_EDITOR_RECONCILE_BIN}" ]; then
+                    rec_live_helper="$FLUX_EDITOR_RECONCILE_BIN"
+                elif [ -n "$rec_rb_slot" ] && [ -x "$rec_rb_slot/Contents/MacOS/FluxMarkdown" ]; then
+                    rec_live_helper="$rec_rb_slot/Contents/MacOS/FluxMarkdown"
+                elif [ -n "${source_app:-}" ] && [ -x "$source_app/Contents/MacOS/FluxMarkdown" ]; then
+                    rec_live_helper="$source_app/Contents/MacOS/FluxMarkdown"
+                elif [ -x "$target/Contents/MacOS/FluxMarkdown" ]; then
+                    rec_live_helper="$target/Contents/MacOS/FluxMarkdown"
+                fi
+                if [ -n "$rec_live_helper" ]; then
+                    rec_live_roles_tmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-vendor-live-roles.XXXXXX")
+                    local cap_lr_rc=0
+                    run_bounded_cmd_streams "$rec_live_roles_tmp/editor-state-before.json" "$rec_live_roles_tmp/editor-state-before.err" "$rec_live_helper" --default-md-roles || cap_lr_rc=$?
+                    if [ "$cap_lr_rc" -eq 125 ]; then
+                        unresolved_child_ownership=true
+                        keep_work_on_exit=true
+                        printf 'Interrupted rollback live-role capture left unresolved child ownership (rc=125); preserving %s and %s.\n' "$rec_live_roles_tmp" "$txn_file" >&2
+                        return 125
+                    fi
+                    if [ "$cap_lr_rc" -eq 0 ] && [ -s "$rec_live_roles_tmp/editor-state-before.json" ]; then
+                        rec_live_roles_file="$rec_live_roles_tmp/editor-state-before.json"
+                    fi
+                fi
+            fi
             local rec_tmp
             rec_tmp=$(mktemp -d "${TMPDIR:-/tmp}/flux-vendor-rec.XXXXXX")
             local ls_rc=0 pk_rc=0
@@ -3060,9 +3099,27 @@ JXA_TXN_RB_FB
                 rec_rereg_ran="true"
                 run_bounded_cmd "$rec_tmp/rereg-pk.out" "$pluginkit_bin" -a "$target/Contents/PlugIns/MarkdownPreview.appex" || pk_rc=$?
             fi
+            if [ "$ls_rc" -eq 125 ] || [ "$pk_rc" -eq 125 ]; then
+                unresolved_child_ownership=true
+                keep_work_on_exit=true
+                [ -n "$rec_live_roles_tmp" ] && rm -rf "$rec_live_roles_tmp" || true
+                printf 'Interrupted rollback re-registration left unresolved child ownership (ls=%s, pk=%s); preserving logs in %s and retaining %s.\n' "$ls_rc" "$pk_rc" "$rec_tmp" "$txn_file" >&2
+                return 125
+            fi
             rm -rf "$rec_tmp" || true
             if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
-                if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ] && [ ! -L "$rec_ql_ledger" ]; then
+                if [ "$rec_ed_sup_rc" -eq 0 ] && [ -n "$rec_live_roles_file" ]; then
+                    local live_ed_rc=0
+                    reconcile_interrupted_editor_state "$rec_live_roles_tmp" "" "false" "${rec_rb_slot:-}" "true" || live_ed_rc=$?
+                    if [ "$live_ed_rc" -eq 125 ]; then
+                        unresolved_child_ownership=true
+                        keep_work_on_exit=true
+                        printf 'Post-reregistration newer-role preservation left unresolved child ownership (rc=125); preserving %s and %s.\n' "$rec_live_roles_tmp" "$txn_file" >&2
+                        return 125
+                    fi
+                fi
+                [ -n "$rec_live_roles_tmp" ] && rm -rf "$rec_live_roles_tmp" || true
+                if [ "$rec_ed_sup_rc" -ne 0 ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ] && [ ! -L "$rec_ql_ledger" ]; then
                     if ! invalidate_ledger_editors_restored "$rec_ql_ledger"; then
                         all_post_ok=false
                         printf 'Failed to invalidate pre-reregistration editorsRestored flag in %s; retaining recovery state.\n' "$rec_ql_ledger" >&2
@@ -3077,6 +3134,7 @@ JXA_TXN_RB_FB
                     printf 'Failed to checkpoint completed re-registration in %s; retaining recovery state.\n' "$txn_file" >&2
                 fi
             else
+                [ -n "$rec_live_roles_tmp" ] && rm -rf "$rec_live_roles_tmp" || true
                 all_post_ok=false
                 printf 'Interrupted rollback re-registration failed (ls=%s, pk=%s); retaining %s.\n' "$ls_rc" "$pk_rc" "$txn_file" >&2
             fi
@@ -3273,9 +3331,21 @@ JXA_RIP_CMP
 
     if [ "$rec_editors_p" = "true" ] || [ "$rec_prefs_p" = "true" ] || [ "$rec_elec_p" = "true" ]; then
         if [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
-            # B05, F-02 & R41 F-06: Only reconcile and clear `editors_pending` AFTER `rec_rereg_p` is clear!
+            # B05, F-02, R41 F-06 & R43 F-04: Only reconcile and clear `editors_pending` AFTER `rec_rereg_p` is clear,
+            # and skip obsolete editor rollback when superseded by a later committed install!
             if [ "$rec_rereg_p" = "true" ]; then
                 all_post_ok=false
+            elif [ "$rec_ed_sup_rc" -eq 0 ]; then
+                printf 'Notice: Default Markdown editor rollback for %s superseded by a later committed installation; preserving newer user editor choice.\n' "$target" >&2
+                if [ "$rec_editors_p" = "true" ]; then
+                    rec_editors_p="false"
+                    write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
+                        "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "false" || all_post_ok=false
+                fi
+            elif [ "$rec_ed_sup_rc" -eq 2 ]; then
+                all_post_ok=false
+                printf 'Could not verify user-scoped editor coordination state before rollback; retaining %s without blind editor restoration.\n' "$txn_file" >&2
             else
                 local ledger_ed_rc=0
                 local force_ed="false"
@@ -3339,6 +3409,12 @@ JXA_RIP_CMP
         elif [ "$rec_editors_p" = "true" ] && [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ -f "$rec_ql_work/editor-state-before.json" ]; then
             if [ "$rec_rereg_p" = "true" ]; then
                 all_post_ok=false
+            elif [ "$rec_ed_sup_rc" -eq 0 ]; then
+                printf 'Notice: Default Markdown editor rollback for %s superseded by a later committed installation; preserving newer user editor choice.\n' "$target" >&2
+                rec_editors_p="false"
+            elif [ "$rec_ed_sup_rc" -eq 2 ]; then
+                all_post_ok=false
+                printf 'Could not verify user-scoped editor coordination state before rollback; retaining %s without blind editor restoration.\n' "$txn_file" >&2
             else
                 local flat_ed_rc=0
                 reconcile_interrupted_editor_state "$rec_ql_work" "" "true" "${rec_rb_slot:-}" || flat_ed_rc=$?
@@ -3498,11 +3574,16 @@ reconcile_interrupted_editor_state() {
         return 0
     fi
 
+    local ed_companion=""
+    if [ "$ed_mode" = "ledger" ] && [ -n "$ed_work" ] && [ -f "$ed_work/editor-state-before.json" ] && [ ! -L "$ed_work/editor-state-before.json" ]; then
+        ed_companion="$ed_work/editor-state-before.json"
+    fi
+
     local ed_check=""
     if ! ed_check=$(/usr/bin/perl -MJSON::PP -e '
         use strict;
         use warnings;
-        my ($path, $mode, $force) = @ARGV;
+        my ($path, $mode, $force, $companion) = @ARGV;
         open(my $fh, "<:raw", $path) or exit 2;
         local $/ = undef;
         my $raw = <$fh>;
@@ -3510,6 +3591,30 @@ reconcile_interrupted_editor_state() {
         my $obj = eval { JSON::PP->new->utf8->decode($raw) };
         exit 2 unless ref($obj) eq "HASH";
         my $self_id = "com.xykong.markdown";
+        my $valid_role_map = sub {
+            my ($roles) = @_;
+            return 0 unless ref($roles) eq "HASH";
+            for my $uti (keys %$roles) {
+                return 0 unless defined($uti) && length($uti) > 0;
+                my $rm = $roles->{$uti};
+                return 0 unless ref($rm) eq "HASH";
+                for my $rk (keys %$rm) {
+                    return 0 unless $rk eq "all" || $rk eq "viewer" || $rk eq "editor";
+                    my $v = $rm->{$rk};
+                    return 0 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                }
+            }
+            return 1;
+        };
+        my $role_map_has_non_self = sub {
+            my ($roles) = @_;
+            for my $rm (values %$roles) {
+                for my $v (values %$rm) {
+                    return 1 if length($v) > 0 && lc($v) ne $self_id;
+                }
+            }
+            return 0;
+        };
         if ($mode eq "ledger") {
             if (exists $obj->{editorsRestored}) {
                 if (!JSON::PP::is_bool($obj->{editorsRestored})) {
@@ -3523,29 +3628,52 @@ reconcile_interrupted_editor_state() {
                 print "legacy-none\n";
                 exit 0;
             }
-            if (!exists($obj->{preEditorRoles}) && !exists($obj->{preEditors})) {
-                print "legacy-none\n";
-                exit 0;
-            }
             my $has_non_self = 0;
+            my $use_companion_roles = 0;
             if (exists $obj->{preEditors}) {
                 exit 2 unless ref($obj->{preEditors}) eq "HASH";
                 for my $v (values %{$obj->{preEditors}}) {
-                    exit 2 unless defined($v) && !ref($v);
+                    exit 2 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
                     $has_non_self = 1 if length($v) > 0 && lc($v) ne $self_id;
                 }
             }
             if (exists $obj->{preEditorRoles}) {
-                exit 2 unless ref($obj->{preEditorRoles}) eq "HASH";
-                for my $rm (values %{$obj->{preEditorRoles}}) {
-                    exit 2 unless ref($rm) eq "HASH";
-                    for my $v (values %$rm) {
-                        exit 2 unless defined($v) && !ref($v);
+                exit 2 unless $valid_role_map->($obj->{preEditorRoles});
+                $has_non_self = 1 if $role_map_has_non_self->($obj->{preEditorRoles});
+            } elsif (defined($companion) && length($companion) > 0) {
+                # R43 F-06: Select and validate the richer role-handlers companion snapshot BEFORE
+                # classifying restoration needs even when ledger preEditors is empty or self-only!
+                open(my $cfh, "<:raw", $companion) or exit 2;
+                local $/ = undef;
+                my $craw = <$cfh>;
+                close($cfh);
+                my $cobj = eval { JSON::PP->new->utf8->decode($craw) };
+                exit 2 unless ref($cobj) eq "HASH";
+                if (exists($cobj->{format}) && defined($cobj->{format}) && !ref($cobj->{format}) && $cobj->{format} eq "role-handlers") {
+                    my $csv = $cobj->{schemaVersion};
+                    exit 2 unless defined($csv) && !ref($csv) && !JSON::PP::is_bool($csv) && $csv == 1;
+                    exit 2 unless $valid_role_map->($cobj->{roles});
+                    $use_companion_roles = 1;
+                    $has_non_self = 1 if $role_map_has_non_self->($cobj->{roles});
+                } elsif (exists($cobj->{preEditorRoles})) {
+                    exit 2 unless $valid_role_map->($cobj->{preEditorRoles});
+                    $use_companion_roles = 1;
+                    $has_non_self = 1 if $role_map_has_non_self->($cobj->{preEditorRoles});
+                } else {
+                    for my $v (values %$cobj) {
+                        exit 2 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
                         $has_non_self = 1 if length($v) > 0 && lc($v) ne $self_id;
                     }
                 }
+            } elsif (!exists($obj->{preEditors})) {
+                print "legacy-none\n";
+                exit 0;
             }
-            print($has_non_self ? "needs-restore\n" : "no-non-self\n");
+            if ($has_non_self) {
+                print($use_companion_roles ? "needs-restore-companion\n" : "needs-restore\n");
+            } else {
+                print "no-non-self\n";
+            }
             exit 0;
         }
         my $has_non_self = 0;
@@ -3553,25 +3681,18 @@ reconcile_interrupted_editor_state() {
         if (exists($obj->{format}) && defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers") {
             my $sv = $obj->{schemaVersion};
             exit 2 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
-            my $roles = $obj->{roles};
-            exit 2 unless ref($roles) eq "HASH";
-            for my $rm (values %$roles) {
-                exit 2 unless ref($rm) eq "HASH";
-                for my $v (values %$rm) {
-                    exit 2 unless defined($v) && !ref($v);
-                    $has_non_self = 1 if length($v) > 0 && lc($v) ne $self_id;
-                }
-            }
+            exit 2 unless $valid_role_map->($obj->{roles});
+            $has_non_self = $role_map_has_non_self->($obj->{roles});
             print($has_non_self ? "needs-restore\n" : "no-non-self\n");
             exit 0;
         }
         for my $v (values %$obj) {
-            exit 2 unless defined($v) && !ref($v);
+            exit 2 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
             $has_non_self = 1 if length($v) > 0 && lc($v) ne $self_id;
         }
         print($has_non_self ? "needs-restore\n" : "no-non-self\n");
         exit 0;
-    ' -- "$ed_baseline_file" "$ed_mode" "$ed_force_reconcile" 2>/dev/null); then
+    ' -- "$ed_baseline_file" "$ed_mode" "$ed_force_reconcile" "$ed_companion" 2>/dev/null); then
         printf 'Pre-registration editor baseline %s is malformed or unreadable; retaining %s.\n' "$ed_baseline_file" "$txn_file" >&2
         return 1
     fi
@@ -3587,7 +3708,7 @@ reconcile_interrupted_editor_state() {
         return 0
     fi
 
-    if [ "$ed_check" = "needs-restore" ]; then
+    if [ "$ed_check" = "needs-restore" ] || [ "$ed_check" = "needs-restore-companion" ]; then
         # R42 F-07: Prefer verified CURRENT helper (explicit override -> retained rollback slot ->
         # verified source bundle) BEFORE falling back to a potentially older restored target binary,
         # and verify the postcondition readback so a no-op binary can NEVER retire editor recovery!
@@ -3605,21 +3726,10 @@ reconcile_interrupted_editor_state() {
             printf 'Cannot reconcile interrupted default Markdown editor changes: no verified FluxMarkdown helper binary available; retaining %s.\n' "$txn_file" >&2
             return 1
         fi
-        # R42 F-03: If the ledger lacks role-aware preEditorRoles while durable editor-state-before.json
-        # has full role-handlers, reconcile against the richer role-handlers baseline!
+        # R42 F-03 & R43 F-06: Use the richer validated role-handlers companion snapshot whenever selected.
         local effective_baseline="$ed_baseline_file"
-        if [ "$ed_mode" = "ledger" ] && [ -n "$ed_work" ] && [ -f "$ed_work/editor-state-before.json" ] && [ ! -L "$ed_work/editor-state-before.json" ]; then
-            if /usr/bin/perl -MJSON::PP -e '
-                use strict; use warnings;
-                my ($lp, $ep) = @ARGV;
-                open(my $lf, "<:raw", $lp) or exit 1; local $/ = undef; my $lobj = eval { JSON::PP->new->utf8->decode(<$lf>) }; close($lf);
-                exit 1 unless ref($lobj) eq "HASH" && !exists($lobj->{preEditorRoles});
-                open(my $ef, "<:raw", $ep) or exit 1; my $eobj = eval { JSON::PP->new->utf8->decode(<$ef>) }; close($ef);
-                exit 0 if ref($eobj) eq "HASH" && defined($eobj->{format}) && $eobj->{format} eq "role-handlers";
-                exit 1;
-            ' -- "$ed_baseline_file" "$ed_work/editor-state-before.json" 2>/dev/null; then
-                effective_baseline="$ed_work/editor-state-before.json"
-            fi
+        if [ "$ed_check" = "needs-restore-companion" ] && [ -n "$ed_companion" ]; then
+            effective_baseline="$ed_companion"
         fi
         local ed_out="$ed_work/editor-reconcile.out"
         local ed_err="$ed_work/editor-reconcile.err"
@@ -3677,20 +3787,37 @@ reconcile_interrupted_editor_state() {
                 open(my $lf, "<:raw", $live_p) or exit 1; my $live = eval { JSON::PP->new->utf8->decode(<$lf>) }; close($lf);
                 exit 1 unless ref($base) eq "HASH" && ref($live) eq "HASH";
                 my $self_id = "com.xykong.markdown";
+                my $is_valid_non_self_bid = sub {
+                    my ($v) = @_;
+                    return 0 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                    (my $t = $v) =~ s/^\s+|\s+$//g;
+                    return 0 unless length($t) > 0;
+                    return 0 if lc($t) eq $self_id;
+                    return 1;
+                };
+                # R43 F-07: Validate live response schema strictly and require a usable non-empty,
+                # non-self scalar observation for EVERY protected role (missing, empty, boolean,
+                # or nested-object values fail closed so pending recovery is never silently dropped).
                 if ($want_roles eq "true") {
-                    exit 1 unless defined($live->{format}) && $live->{format} eq "role-handlers" && ref($live->{roles}) eq "HASH";
+                    exit 1 unless defined($live->{format}) && !ref($live->{format}) && $live->{format} eq "role-handlers";
+                    my $sv_live = $live->{schemaVersion};
+                    exit 1 unless defined($sv_live) && !ref($sv_live) && !JSON::PP::is_bool($sv_live) && $sv_live == 1;
+                    exit 1 unless ref($live->{roles}) eq "HASH";
+                    for my $lk (keys %$live) {
+                        exit 1 unless $lk eq "format" || $lk eq "schemaVersion" || $lk eq "roles";
+                    }
                     my $saved_roles = exists($base->{preEditorRoles}) ? $base->{preEditorRoles} : $base->{roles};
                     exit 1 unless ref($saved_roles) eq "HASH";
                     my $live_roles = $live->{roles};
                     for my $uti (keys %$saved_roles) {
                         my $srm = $saved_roles->{$uti};
                         next unless ref($srm) eq "HASH";
-                        my $lrm = ref($live_roles->{$uti}) eq "HASH" ? $live_roles->{$uti} : {};
                         for my $rk (keys %$srm) {
                             my $sv = $srm->{$rk};
-                            next unless defined($sv) && !ref($sv) && length($sv) && lc($sv) ne $self_id;
-                            my $lv = $lrm->{$rk};
-                            exit 1 if defined($lv) && !ref($lv) && lc($lv) eq $self_id;
+                            next unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && length($sv) && lc($sv) ne $self_id;
+                            exit 1 unless exists($live_roles->{$uti}) && ref($live_roles->{$uti}) eq "HASH";
+                            my $lrm = $live_roles->{$uti};
+                            exit 1 unless exists($lrm->{$rk}) && $is_valid_non_self_bid->($lrm->{$rk});
                         }
                     }
                     exit 0;
@@ -3699,9 +3826,8 @@ reconcile_interrupted_editor_state() {
                     exit 1 unless ref($saved_flat) eq "HASH";
                     for my $uti (keys %$saved_flat) {
                         my $sv = $saved_flat->{$uti};
-                        next unless defined($sv) && !ref($sv) && length($sv) && lc($sv) ne $self_id;
-                        my $lv = $live->{$uti};
-                        exit 1 if defined($lv) && !ref($lv) && lc($lv) eq $self_id;
+                        next unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && length($sv) && lc($sv) ne $self_id;
+                        exit 1 unless exists($live->{$uti}) && $is_valid_non_self_bid->($live->{$uti});
                     }
                     exit 0;
                 }
@@ -5322,14 +5448,41 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                 } else {
                     $rc = $rc_raw >> 8;
                 }
-                my $out = "";
-                if (open(my $of, "<:raw", $out_f)) { local $/ = undef; $out = <$of> // ""; close($of); }
-                my $err = "";
-                if (open(my $ef, "<:raw", $err_f)) { local $/ = undef; $err = <$ef> // ""; close($ef); }
+                # R43 F-08: Strictly read supervised stdout/stderr capture files (verifying regular
+                # non-symlink file + clean open/read/close) so a missing or unreadable pluginkit
+                # stdout capture NEVER masquerades as empty output and retires an active GUI ledger!
+                my $read_cap_strict = sub {
+                    my ($cpath, $label) = @_;
+                    my @cst = lstat($cpath);
+                    return (0, "", "missing capture file $label ($cpath): $!") unless @cst;
+                    return (0, "", "unsafe non-regular capture file $label ($cpath)") if -l _ || !-f _;
+                    open(my $cfh, "<:raw", $cpath) or return (0, "", "cannot open capture file $label ($cpath): $!");
+                    my $buf = "";
+                    while (1) {
+                        my $n = sysread($cfh, my $chunk, 65536);
+                        if (!defined $n) {
+                            my $e = "$!";
+                            close($cfh);
+                            return (0, "", "read error on capture file $label ($cpath): $e");
+                        }
+                        last if $n == 0;
+                        $buf .= $chunk;
+                    }
+                    close($cfh) or return (0, "", "close error on capture file $label ($cpath): $!");
+                    return (1, $buf, "");
+                };
+                my ($out_ok, $out, $out_io_err) = $read_cap_strict->($out_f, "stdout");
+                my ($err_ok, $err, $err_io_err) = $read_cap_strict->($err_f, "stderr");
                 unlink($out_f, $err_f);
                 if ($rc == 125) {
                     warn "Native Quick Look ledger reconciliation left unresolved child ownership.\n";
                     exit 125;
+                }
+                if (!$out_ok) {
+                    die "Supervised command stdout capture unreadable ($out_io_err); keeping $ledger_path.\n";
+                }
+                if (!$err_ok && $rc != 0) {
+                    $err = $err_io_err;
                 }
                 return ($rc, $out, $err);
             }
@@ -5718,7 +5871,15 @@ verify_source_distinct_from_journal_cleanup_paths || exit 2
 # reconciling interrupted install transactions or admitting rollback!
 reconcile_ql_user_pending_commit
 reconcile_pending_quarantine_cleanup
-reconcile_interrupted_install_txn
+rec_txn_rc=0
+reconcile_interrupted_install_txn || rec_txn_rc=$?
+if [ "$rec_txn_rc" -ne 0 ]; then
+    if [ "$rec_txn_rc" -eq 125 ]; then
+        unresolved_child_ownership=true
+        keep_work_on_exit=true
+    fi
+    exit "$rec_txn_rc"
+fi
 # B23-07: Initialize/read durable per-user commit state (seq + epoch) AFTER reconciling prior journals!
 IFS=$'\t' read -r ql_base_commit_seq ql_base_commit_epoch < <(ensure_ql_user_commit_state_initialized)
 ql_commit_tx_id=$(/usr/bin/perl -e 'open(my $f, "<:raw", "/dev/urandom") or die; read($f, my $b, 16) == 16 or die; print unpack("H*", $b);')

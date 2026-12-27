@@ -1059,12 +1059,17 @@ jobs:
             const pairedAdditivePrefixRe = new RegExp(`\\bnot\\s+only\\s+(?:${advNoOnly}\\s+){0,2}$`, 'i');
             const pairedAdditiveSuffixRe = /(?:,?\s*\bbut\b(?:\s+[^.;!?]{0,80})?\balso\b|,\s*[^.;!?]{0,40}\balso\b)/i;
             const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\s+(?:(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#)|#)(\d+)\b/gi;
-            // R42 F-19: Mask quoted titles governed by a revert verb (`Revert "Fixes #12" and fixes #14`)
+            // R42 F-19 & R43 F-13: Mask quoted or parenthesized titles governed by a revert verb
+            // (`Revert "Fixes #12" and fixes #14`, `Reverts commit abc123 (Fixes #42), but resolves #43`)
             // so reverted commit/PR titles never trigger pending-release while independent affirmative clauses survive.
-            const revertQuotedTitleRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\s+(?:(?:of|the|pr|pull\s+request|commit|merge|change)\s+(?:#\d+\s+)?)?(?:\(\s*)?(?:"(?:\\.|[^"\\\n]){1,300}"|'(?:\\.|[^'\\\n]){1,300}'|“[^”\n]{1,300}”|‘[^’\n]{1,300}’)(?:\s*\))?/gi;
+            const revertQuotedTitleRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\s+(?:(?:of|the|a|an)\s+)?(?:(?:pr|pull\s+request|commit|merge|patch|change|fix|hotfix)\s+)?(?:(?:#\d+|[0-9a-f]{6,40})\s+)?(?:\(\s*)?(?:"(?:\\.|[^"\\\n]){1,300}"|'(?:\\.|[^'\\\n]){1,300}'|“[^”\n]{1,300}”|‘[^’\n]{1,300}’)(?:\s*\))?/gi;
+            const revertParenTitleRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\s+(?:(?:of|the|a|an)\s+)?(?:(?:pr|pull\s+request|commit|merge|patch|change|fix|hotfix)\s+)?(?:(?:#\d+|[0-9a-f]{6,40})\s*)?\([^()\n]{1,300}\)/gi;
+            const unquotedRevertClauseRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\b(?:\s+[^.;!?,]{0,120})?(?:\b(?:that|which|who)\b(?:\s+[^.;!?,]{0,40})?|:)?\s*$/i;
             const issueSet = new Set();
             for (const rawParagraph of proseParagraphs) {
-              const paragraph = rawParagraph.replace(revertQuotedTitleRe, ' ');
+              const paragraph = rawParagraph
+                .replace(revertQuotedTitleRe, ' ')
+                .replace(revertParenTitleRe, ' ');
               pattern.lastIndex = 0;
               for (const match of paragraph.matchAll(pattern)) {
                 const rawPrefix = paragraph.slice(Math.max(0, match.index - 320), match.index);
@@ -1173,6 +1178,12 @@ jobs:
                 const interrogativeOrUncertainRe = /^\s*(?:(?:do(?:es)?|did|will|would|could|can|should|might|may|is|are|was|were|has|have|had)\s+(?:this(?:\s+(?:pr|pull\s+request|change|patch|commit|fix|update|work))?|it|that|these|they|we)|if\s+(?:this(?:\s+(?:pr|pull\s+request|change|patch|commit|fix|update|work))?|it|that|these|they|we|the\s+(?:pr|pull\s+request|change|patch|commit|fix|update)))\b|\b(?:might|may|could|maybe|perhaps|possibly|probably|hopefully|potentially|tentatively|doubt(?:s|ed|ing)?|skeptical|unclear\s+(?:if|whether)|unsure\s+(?:if|whether)|not\s+(?:sure|certain|convinced|confident|claiming|saying|thinking)\b|wonder(?:s|ed|ing)?\s+(?:if|whether)|check(?:ing)?\s+(?:if|whether)|see(?:ing)?\s+(?:if|whether)|investigat(?:e|ing)\s+(?:if|whether)|question(?:ing)?\s+(?:if|whether)|whether\s+(?:this|it|that)|(?:do(?:es)?\s+not|don['’]t|doesn['’]t|did\s+not|didn['’]t)\s+(?:think|believe|expect|claim|know|guarantee|promise|suppose|assume|mean|imply|prove|intend)\b|(?:cannot|can\s+not|can['’]t)\s+(?:say|confirm|claim|guarantee|tell|verify)|todo|fixme|follow[\s-]up(?:\s+(?:pr|pull\s+request|issue|work|change|commit|task|patch))?|(?:future|subsequent|later|separate|next)\s+(?:pr|pull\s+request|change|commit|patch|work|release|update)|defer(?:s|red|ring)?|postpon(?:e[sd]?|ing))\b/i;
                 const trailingUncertainRe = /\b(?:maybe|perhaps|possibly|probably|hopefully|potentially|tentatively|presumably|doubt(?:s|ed|ing|ful)?|skeptical|uncertain|unclear|unsure|unconfirmed|unverified|not\s+(?:sure|certain|convinced|confident|confirmed|verified)\b|(?:do(?:es)?\s+not|don['’]t|doesn['’]t)\s+(?:think|believe|know|guarantee|confirm|claim)\b|(?:cannot|can\s+not|can['’]t)\s+(?:say|confirm|claim|guarantee|tell|verify)|i\s+(?:think|guess|suppose|hope)|in\s+(?:a\s+)?(?:follow[\s-]up|future|subsequent|later|separate|next)\s+(?:pr|pull\s+request|change|commit|patch|release|update)|later|eventually|todo|fixme)\b/i;
                 if (interrogativeOrUncertainRe.test(uncertainClausePrefix) || trailingUncertainRe.test(uncertainClauseSuffix)) {
+                  continue;
+                }
+                // R43 F-13: Exclude closing verbs governed by an unquoted revert clause in the
+                // active clause (e.g. `This change reverts the patch that fixes #42`), while
+                // preserving independent affirmative clauses after contrast conjunctions (`but`).
+                if (unquotedRevertClauseRe.test(uncertainClausePrefix)) {
                   continue;
                 }
                 // B21-18: Handle affirmative paired additive clauses (`not only fixes #12 but also resolves #13`)

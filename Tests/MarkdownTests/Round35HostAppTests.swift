@@ -218,77 +218,22 @@ final class Round35HostAppTests: XCTestCase {
         XCTAssertEqual(observedMainSyncCalls, 0, "TSV Preview render commit must never invoke synchronous ReadingJourneyStore.path on MainActor")
     }
 
-    /// B16: Bounded ZIP entry extraction helper that drains stdout/stderr concurrently during
-    /// execution (avoiding pipe deadlocks on large regressions), requires normal exit status 0,
-    /// enforces a byte cap, and returns exact raw bytes rather than coalescing errors to `""`.
+    /// B16 & R43 F-16: Bounded ZIP entry extraction delegated to the shared `runBoundedSubprocess`
+    /// helper (file-backed stdout/stderr, monotonic deadline, descendant-group cleanup, byte cap).
     private func extractZIPEntryBytes(
         from zipURL: URL,
         entry: String,
+        executable: String = "/usr/bin/unzip",
+        timeout: TimeInterval = 15.0,
         maxBytes: Int = 2 * 1024 * 1024
     ) throws -> Data {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        proc.arguments = ["-p", zipURL.path, entry]
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        let lock = NSLock()
-        var stdoutData = Data()
-        var stderrData = Data()
-        var exceededLimit = false
-
-        let drainGroup = DispatchGroup()
-        drainGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { drainGroup.leave() }
-            let handle = outPipe.fileHandleForReading
-            while true {
-                let chunk = handle.availableData
-                if chunk.isEmpty { break }
-                lock.lock()
-                if stdoutData.count + chunk.count > maxBytes {
-                    exceededLimit = true
-                } else {
-                    stdoutData.append(chunk)
-                }
-                lock.unlock()
-            }
-        }
-        drainGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { drainGroup.leave() }
-            let handle = errPipe.fileHandleForReading
-            while true {
-                let chunk = handle.availableData
-                if chunk.isEmpty { break }
-                lock.lock()
-                if stderrData.count < 64 * 1024 {
-                    stderrData.append(chunk)
-                }
-                lock.unlock()
-            }
-        }
-
-        try proc.run()
-        proc.waitUntilExit()
-        drainGroup.wait()
-
-        let (rawBytes, errText, overCap) = lock.withLock {
-            (stdoutData, String(data: stderrData, encoding: .utf8) ?? "", exceededLimit)
-        }
-        if overCap {
-            throw NSError(domain: "ZIPExtract", code: 2, userInfo: [NSLocalizedDescriptionKey: "Entry '\(entry)' exceeded \(maxBytes)-byte limit"])
-        }
-        guard proc.terminationReason == .exit && proc.terminationStatus == 0 else {
-            throw NSError(
-                domain: "ZIPExtract",
-                code: Int(proc.terminationStatus),
-                userInfo: [NSLocalizedDescriptionKey: "unzip -p failed (reason=\(proc.terminationReason.rawValue), status=\(proc.terminationStatus)): \(errText)"]
-            )
-        }
-        return rawBytes
+        try extractZIPEntryBytesBounded(
+            from: zipURL,
+            entry: entry,
+            executable: executable,
+            timeout: timeout,
+            maxBytes: maxBytes
+        )
     }
 
     func testB16_ZIPExtractionHelperRejectsMissingEntryCorruptArchiveAndNonEmptyBinaryData() throws {
@@ -304,19 +249,49 @@ final class Round35HostAppTests: XCTestCase {
         let invalidUTF8 = Data([0xFF, 0xFE, 0xFD, 0x80])
         try invalidUTF8.write(to: stageDir.appendingPathComponent("diagnostics.txt"))
         let validZIP = isolation.rootDirectory.appendingPathComponent("b16-valid.zip")
-        let zipProc = Process()
-        zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-        zipProc.currentDirectoryURL = stageDir
-        zipProc.arguments = ["-q", validZIP.path, "diagnostics.txt"]
-        try zipProc.run()
-        zipProc.waitUntilExit()
-        XCTAssertEqual(zipProc.terminationStatus, 0)
+        try createZIPArchiveBounded(at: validZIP, fromDirectory: stageDir, files: ["diagnostics.txt"])
 
         let extracted = try extractZIPEntryBytes(from: validZIP, entry: "diagnostics.txt")
         XCTAssertEqual(extracted.count, invalidUTF8.count, "B16: Nonempty binary/invalid-UTF-8 entry must preserve exact nonzero byte count")
         XCTAssertEqual(extracted, invalidUTF8)
         XCTAssertThrowsError(try extractZIPEntryBytes(from: validZIP, entry: "missing-entry.txt"),
                              "B16: Absent entry must fail extraction instead of passing empty check")
+
+        // 3. R43 F-16: Extractor that floods stderr (>128 KiB) before writing stdout must NOT deadlock!
+        let floodStub = isolation.rootDirectory.appendingPathComponent("stub-flood-stderr.sh")
+        try """
+        #!/bin/sh
+        /usr/bin/perl -e 'print STDERR "E" x 140000; print STDOUT "OK-AFTER-STDERR";'
+        """.write(to: floodStub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: floodStub.path)
+        let floodOut = try extractZIPEntryBytes(from: validZIP, entry: "diagnostics.txt", executable: floodStub.path, timeout: 5.0)
+        XCTAssertEqual(floodOut, Data("OK-AFTER-STDERR".utf8))
+
+        // 4. R43 F-16: Silent stalled extractor must fail promptly at deadline and clean up!
+        let stallStub = isolation.rootDirectory.appendingPathComponent("stub-stall.sh")
+        try "#!/bin/sh\nsleep 30\n".write(to: stallStub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stallStub.path)
+        let t0 = Date()
+        XCTAssertThrowsError(try extractZIPEntryBytes(from: validZIP, entry: "diagnostics.txt", executable: stallStub.path, timeout: 0.25))
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 4.0, "R43 F-16: Silent stalled extractor must time out promptly")
+
+        // 5. R43 F-16: Leader exiting 0 while a descendant holds stdout open must be cleaned up and rejected!
+        let childPidFile = isolation.rootDirectory.appendingPathComponent("descendant.pid")
+        let leakStub = isolation.rootDirectory.appendingPathComponent("stub-leak-descendant.sh")
+        try """
+        #!/bin/sh
+        /bin/sleep 30 &
+        echo "$!" > "\(childPidFile.path)"
+        printf "partial-ok"
+        exit 0
+        """.write(to: leakStub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: leakStub.path)
+        XCTAssertThrowsError(try extractZIPEntryBytes(from: validZIP, entry: "diagnostics.txt", executable: leakStub.path, timeout: 1.0),
+                             "R43 F-16: Lingering descendant holding streams open must fail extraction and be killed")
+        if let pidStr = try? String(contentsOf: childPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let dpid = pid_t(pidStr), dpid > 0 {
+            XCTAssertNotEqual(kill(dpid, 0), 0, "R43 F-16: Surviving descendant must be confirmed dead after cleanup")
+        }
     }
 
     // MARK: - H-02

@@ -74,6 +74,15 @@ struct SeparateCallProbeMain {
         let nanos = Int64(clampedTimeout * 1_000_000_000.0)
         watchdog.schedule(deadline: .now() + .nanoseconds(Int(min(nanos, Int64(Int.max)))))
         watchdog.setEventHandler {
+            // R43 F-17: Decouple final timeout _exit(124) from blocking stderr writes so a full
+            // undrained stderr pipe can never stall the watchdog exit.
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(50)) {
+                Darwin._exit(124)
+            }
+            let flags = fcntl(STDERR_FILENO, F_GETFL, 0)
+            if flags >= 0 {
+                _ = fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK)
+            }
             let msg = "Probe timeout\n"
             _ = msg.withCString { Darwin.write(STDERR_FILENO, $0, strlen($0)) }
             Darwin._exit(124)
