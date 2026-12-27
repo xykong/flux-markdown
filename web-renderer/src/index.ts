@@ -144,7 +144,12 @@ import definitionLists from 'markdown-it-deflist';
 import abbreviations from 'markdown-it-abbr';
 import insertions from 'markdown-it-ins';
 
-import { findSourceLineTarget, type DocumentPosition } from './position-navigation';
+import {
+    buildTextRangeForOffsets,
+    findSourceLineTarget,
+    resolveTSVSourceLineSpan,
+    type DocumentPosition,
+} from './position-navigation';
 import { extractHeadings, buildHeadingTree, headingSlug, isShellReservedId, safeHeadingDomId, type HeadingNode } from './outline';
 import { TableOfContents } from './table-of-contents';
 import { ReadingStatus, extractVisibleHeadingText } from './reading-status';
@@ -846,7 +851,7 @@ function buildMd(
     enableTypst = true,
     typstSources?: Map<string, string>,
     typstTokenPrefix = 't-',
-    alertTitleIds?: Set<string>,
+    alertTitleIds?: Map<string, { type: string; customTitle?: string }>,
     alertTokenPrefix = 'a-',
     footnoteToken?: string
 ): MarkdownIt {
@@ -1012,16 +1017,70 @@ function buildMd(
         }
     });
     instance.use(githubAlerts);
+    // F-02 & F-07: Replace markdown-it-github-alerts' depth-unaware token scan with a nesting-aware
+    // rule that pairs each `blockquote_open` with its exact depth-matched `blockquote_close` (so
+    // nested blockquotes inside alerts never close the alert early or duplicate following paragraphs)
+    // and records whether the author supplied a custom title separately from the default label.
+    const DEFAULT_ALERT_ICONS: Record<string, string> = {
+        note: '<svg class="octicon octicon-info mr-2" viewBox="0 0 16 16" version="1.1" width="16" height="16" aria-hidden="true"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>',
+        tip: '<svg class="octicon octicon-light-bulb mr-2" viewBox="0 0 16 16" version="1.1" width="16" height="16" aria-hidden="true"><path d="M8 1.5c-2.363 0-4 1.69-4 3.75 0 .984.424 1.625.984 2.304l.214.253c.223.264.47.556.673.848.284.411.537.896.621 1.49a.75.75 0 0 1-1.484.211c-.04-.282-.163-.547-.37-.847a8.456 8.456 0 0 0-.542-.68c-.084-.1-.173-.205-.268-.32C3.201 7.75 2.5 6.766 2.5 5.25 2.5 2.31 4.863 0 8 0s5.5 2.31 5.5 5.25c0 1.516-.701 2.5-1.328 3.259-.095.115-.184.22-.268.319-.207.245-.383.453-.541.681-.208.3-.33.565-.37.847a.751.751 0 0 1-1.485-.212c.084-.593.337-1.078.621-1.489.203-.292.45-.584.673-.848.075-.088.147-.173.213-.253.561-.679.985-1.32.985-2.304 0-2.06-1.637-3.75-4-3.75ZM5.75 12h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM6 15.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z"></path></svg>',
+        important: '<svg class="octicon octicon-report mr-2" viewBox="0 0 16 16" version="1.1" width="16" height="16" aria-hidden="true"><path d="M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"></path></svg>',
+        warning: '<svg class="octicon octicon-alert mr-2" viewBox="0 0 16 16" version="1.1" width="16" height="16" aria-hidden="true"><path d="M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 11a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"></path></svg>',
+        caution: '<svg class="octicon octicon-stop mr-2" viewBox="0 0 16 16" version="1.1" width="16" height="16" aria-hidden="true"><path d="M4.47.22A.749.749 0 0 1 5 0h6c.199 0 .389.079.53.22l4.25 4.25c.141.14.22.331.22.53v6a.749.749 0 0 1-.22.53l-4.25 4.25A.749.749 0 0 1 11 16H5a.749.749 0 0 1-.53-.22L.22 11.53A.749.749 0 0 1 0 11V5c0-.199.079-.389.22-.53Zm.84 1.28L1.5 5.31v5.38l3.81 3.81h5.38l3.81-3.81V5.31L10.69 1.5ZM8 4a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 8 4Zm0 8a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>',
+    };
+    const ALERT_MARKER_RE = /^\\?\[!(TIP|NOTE|IMPORTANT|WARNING|CAUTION)\]([^\n\r]*)/i;
+    instance.core.ruler.at('github-alerts', state => {
+        const tokens = state.tokens;
+        for (let i = 0; i < tokens.length; i++) {
+            if (tokens[i].type !== 'blockquote_open') continue;
+            const open = tokens[i];
+            let depth = 1;
+            let endIndex = -1;
+            for (let j = i + 1; j < tokens.length; j++) {
+                if (tokens[j].type === 'blockquote_open') depth++;
+                else if (tokens[j].type === 'blockquote_close') {
+                    depth--;
+                    if (depth === 0) {
+                        endIndex = j;
+                        break;
+                    }
+                }
+            }
+            if (endIndex < 0) continue;
+            // Inspect only the alert's own first direct paragraph, never an inline inside a nested blockquote.
+            if (i + 2 >= endIndex || tokens[i + 1].type !== 'paragraph_open' || tokens[i + 2].type !== 'inline') {
+                continue;
+            }
+            const firstContent = tokens[i + 2];
+            const match = firstContent.content.match(ALERT_MARKER_RE);
+            if (!match) continue;
+            const type = match[1].toLowerCase();
+            const customTitle = match[2].trim() || undefined;
+            const title = customTitle ?? (type.charAt(0).toUpperCase() + type.slice(1));
+            const icon = DEFAULT_ALERT_ICONS[type] ?? '';
+            firstContent.content = firstContent.content.slice(match[0].length).trimStart();
+            open.type = 'alert_open';
+            open.tag = 'div';
+            open.meta = { title, customTitle, type, icon };
+            const close = tokens[endIndex];
+            close.type = 'alert_close';
+            close.tag = 'div';
+        }
+    });
     // Tag generated GitHub alert title elements with a per-render opaque token so DOM RTL
     // scanning excludes only renderer-generated titles and keeps authored `.markdown-alert-title`
-    // prose aligned with token-based detection across Follow appends (W28-11).
+    // prose aligned with token-based detection across Follow appends (W28-11, F-07).
     if (alertTitleIds) {
         const origAlertOpen = instance.renderer.rules.alert_open;
         if (origAlertOpen) {
             instance.renderer.rules.alert_open = (tokens, idx, options, env, self) => {
                 const html = origAlertOpen(tokens, idx, options, env, self);
+                const meta = tokens[idx].meta as { type?: string; customTitle?: string } | null;
                 const tokenId = `${alertTokenPrefix}${alertTitleIds.size + 1}`;
-                alertTitleIds.add(tokenId);
+                alertTitleIds.set(tokenId, {
+                    type: (meta?.type || 'note').toUpperCase(),
+                    customTitle: meta?.customTitle,
+                });
                 return html.replace(
                     '<p class="markdown-alert-title">',
                     `<p class="markdown-alert-title" data-flux-alert-id="${tokenId}">`
@@ -1524,7 +1583,10 @@ function flushPendingProgressiveAnchorClick(): void {
     const { element, deferred } = resolveAnchorForCurrentGeneration(req.targetId);
     if (deferred) return;
     pendingProgressiveAnchorClick = null;
-    if (!element || !root?.contains(element)) return;
+    if (!element || !root?.contains(element)) {
+        showMissingSectionNotice(req.targetId);
+        return;
+    }
     const scrollTarget = req.isMathRef
         ? element.closest<HTMLElement>('.flux-math-source') || element
         : element;
@@ -1877,14 +1939,23 @@ function restorePublishedSurface(
             });
         };
 
+        const hasRegisteredMermaidSvg = (container: Element): boolean =>
+            Array.from(container.querySelectorAll('.mermaid')).some(
+                el => originalDiagramSource(el)?.language === 'mermaid' && !!el.querySelector('svg')
+            );
+        const hasRegisteredThemeDiagramsIn = (container: Element): boolean =>
+            container.matches('.vega-diagram')
+            || (container.matches('.mermaid') && originalDiagramSource(container)?.language === 'mermaid')
+            || !!container.querySelector('.vega-diagram')
+            || Array.from(container.querySelectorAll('.mermaid')).some(el => originalDiagramSource(el)?.language === 'mermaid');
         const focusedHost = outputDiv ? focusedDiagramHostForRoot(outputDiv) : null;
         const hasThemeDiagrams = !!outputDiv && (
-            !!outputDiv.querySelector('.mermaid, .vega-diagram')
-            || !!(focusedHost && (focusedHost.matches('.mermaid, .vega-diagram') || focusedHost.querySelector('.mermaid, .vega-diagram')))
+            hasRegisteredThemeDiagramsIn(outputDiv)
+            || !!(focusedHost && hasRegisteredThemeDiagramsIn(focusedHost))
         );
 
         // Reconcile the restored surface's theme revision and diagrams when updateTheme arrived
-        // while the cancelled/paused replacement was pending (W25-03, W25-05).
+        // while the cancelled/paused replacement was pending (W25-03, W25-05, F-05).
         if (outputDiv && hasThemeDiagrams && activeTheme !== previousSurface.committedTheme) {
             const myThemeRev = ++themeRevision;
             abortActiveWork(false);
@@ -1907,8 +1978,8 @@ function restorePublishedSurface(
                 { protectSelection: currentContext === 'quicklook', signal: themeSignal }
             ).then((outcome) => {
                 if (outcome === 'committed' && isCurrent()) {
-                    if (!disposeMermaidLayout && outputDiv.querySelector('.mermaid svg')) {
-                        disposeMermaidLayout = installMermaidLayout(outputDiv);
+                    if (!disposeMermaidLayout && hasRegisteredMermaidSvg(outputDiv)) {
+                        disposeMermaidLayout = installMermaidLayout(outputDiv, { onlyRegisteredHosts: true });
                     }
                     committedThemeRevision = myThemeRev;
                     lastCommittedTheme = targetTheme;
@@ -2463,6 +2534,71 @@ function showLinkOpenFailureNotice(href: string): void {
     }
 }
 
+/**
+ * F-11: Surfaces actionable recovery when an in-document `#section` anchor definitely fails to
+ * match any target in the committed document, offering localized Find, shared contextual link
+ * feedback controls, and accessible dismissal without accumulating duplicate notices.
+ */
+function showMissingSectionNotice(_targetId: string): void {
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    hideLinkOpenFailureNotice();
+    linkFailurePreviousFocus = previousFocus;
+    const labels = rendererLabels();
+    const notice = document.createElement('div');
+    notice.id = 'flux-link-open-failure-notice';
+    notice.className = 'link-open-failure-notice missing-section-notice';
+    notice.setAttribute('role', 'alert');
+    notice.style.cssText = 'position:fixed;left:16px;right:16px;bottom:16px;z-index:2147483000;display:flex;flex-wrap:wrap;align-items:center;gap:8px;max-height:calc(100vh - 32px);overflow-y:auto;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid var(--borderColor-default,#d1d9e0);background:var(--bgColor-default,#ffffff);color:var(--fgColor-default,#1f2328);box-shadow:0 6px 24px rgba(0,0,0,0.18);font-size:13px;';
+    markRendererOwned(notice, 'ui-control');
+
+    const msg = document.createElement('span');
+    msg.className = 'link-open-failure-message';
+    msg.textContent = labels.missingSectionTarget;
+    notice.appendChild(msg);
+
+    const findBtn = document.createElement('button');
+    findBtn.type = 'button';
+    findBtn.className = 'link-open-failure-find';
+    findBtn.textContent = labels.findInDocument;
+    findBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        hideLinkOpenFailureNotice({ restoreFocus: false });
+        const focusDialog = document.querySelector('body > section#diagram-focus[role="dialog"]');
+        if (focusDialog) closeDiagramFocus({ restoreState: false });
+        if (searchUI) {
+            searchUI.show();
+        } else {
+            window.showSearch?.();
+        }
+    });
+    notice.appendChild(findBtn);
+
+    const feedback = createLinkFailureFeedbackControls();
+    disposeLinkFailureFeedback = feedback.dispose;
+    notice.appendChild(feedback.controls);
+
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'link-open-failure-dismiss';
+    dismissBtn.setAttribute('aria-label', labels.dismiss);
+    dismissBtn.textContent = '×';
+    dismissBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        hideLinkOpenFailureNotice({ restoreFocus: true });
+    });
+    notice.appendChild(dismissBtn);
+
+    const activeModal = document.querySelector<HTMLElement>('#help-overlay.help-overlay-visible')
+        ?? document.querySelector<HTMLElement>('body > section#diagram-focus[role="dialog"]');
+    (activeModal ?? document.body).appendChild(notice);
+    linkFailureNoticeEl = notice;
+    if (activeModal) {
+        findBtn.focus({ preventScroll: true });
+    }
+}
+
 document.addEventListener('flux-overlay-changed', () => {
     if (!isDiagramFocusOpen() && deferredSearchRefresh) {
         const pending = deferredSearchRefresh;
@@ -2759,11 +2895,25 @@ function attachRenderedImageLifecycle(
         const failingOrig = resolveFailingOriginal();
         const failingIsLocal = isLocalImageOrigin(failingOrig)
             || ((presetAbsoluteLocal || presetLocalProvenance) && failingOrig === originalSrc);
-        const activeSrc = img.currentSrc || img.getAttribute('src') || '';
-        const failingIsEmbedded = !failingIsLocal
+        // F-06: Resolve responsive/picture ambiguity BEFORE inspecting any fallback `src`
+        // attribute so an excluded `data:` fallback (e.g. `srcset` with explicit `1x` or `w`
+        // descriptors) never misclassifies a mixed failure as `embedded` / `invalidInput`.
+        const emptyCurrentSrcAmbiguous = !img.currentSrc && (
+            (hasPicture && pictureEmptyCurrentSrcState?.kind === 'ambiguous')
+            || imgEmptyCurrentSrcState?.kind === 'ambiguous'
+        );
+        const allowFallbackSrcInspection = !emptyCurrentSrcAmbiguous
+            && !imgEmptyCurrentSrcState
+            && !(hasPicture && pictureEmptyCurrentSrcState);
+        const activeEmbeddedCandidate = img.currentSrc
+            || (allowFallbackSrcInspection ? (img.getAttribute('src') || '') : '');
+        const failingIsEmbedded = !emptyCurrentSrcAmbiguous
+            && !failingIsLocal
             && !(failingOrig && isRemoteImageSource(failingOrig))
-            && ((!!failingOrig && /^data:/i.test(failingOrig)) || /^data:/i.test(activeSrc));
-        if (failingIsLocal) {
+            && ((!!failingOrig && /^data:/i.test(failingOrig)) || /^data:/i.test(activeEmbeddedCandidate));
+        if (emptyCurrentSrcAmbiguous) {
+            img.dataset.imageProvenance = 'unknown';
+        } else if (failingIsLocal) {
             img.dataset.imageProvenance = 'local';
         } else if (failingOrig && isRemoteImageSource(failingOrig)) {
             img.dataset.imageProvenance = 'remote';
@@ -2771,11 +2921,7 @@ function attachRenderedImageLifecycle(
             // Mark literal embedded data-URI payloads so broken embedded images expose a
             // source-oriented primary recovery action without offering folder access (W12-09).
             img.dataset.imageProvenance = 'embedded';
-        } else if (
-            (hasPicture && pictureEmptyCurrentSrcState?.kind === 'ambiguous')
-            || imgEmptyCurrentSrcState?.kind === 'ambiguous'
-            || hasPicture
-        ) {
+        } else if (hasPicture) {
             // W32-11 & W34-09: When a `<picture>` or responsive `<img>` fails with empty `currentSrc`
             // and mixed/ambiguous candidates, do not offer folder access or remote retry for an
             // unrelated candidate; expose context-appropriate document recovery instead.
@@ -3802,7 +3948,7 @@ async function renderMarkdownImpl(
 
         const typstSources = new Map<string, string>();
         const typstTokenPrefix = `t-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}-`;
-        const alertTitleIds = new Set<string>();
+        const alertTitleIds = new Map<string, { type: string; customTitle?: string }>();
         const alertTokenPrefix = `a-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}-`;
         const footnoteToken = `fn-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}`;
         const parser = buildMd(options.enableTypst !== false, typstSources, typstTokenPrefix, alertTitleIds, alertTokenPrefix, footnoteToken);
@@ -3925,7 +4071,8 @@ async function renderMarkdownImpl(
             : parsedExplicitIds;
         const tempDiv = document.createElement('div');
         const canBatch = largePreview &&
-            options.progressive !== false && !previous && !(following && wasFollowing) && !mathSources.length && !environment.footnotes;
+            options.progressive !== false && !previous && !(following && wasFollowing)
+            && !mathSources.length && !environment.mathmlBlocks.length && !environment.footnotes;
         const batches = canBatch ? quickLookTokenBatches(tokens, following) : [];
         const markOwnedTypstPlaceholders = (container: ParentNode): void => {
             if (typstSources.size === 0) return;
@@ -3960,18 +4107,13 @@ async function renderMarkdownImpl(
             if (alertTitleIds.size === 0) return;
             container.querySelectorAll('p.markdown-alert-title[data-flux-alert-id]').forEach(el => {
                 const aid = el.getAttribute('data-flux-alert-id');
-                if (aid && alertTitleIds.has(aid)) {
+                const meta = aid ? alertTitleIds.get(aid) : undefined;
+                if (meta) {
                     markRendererOwned(el, 'alert-title');
                     el.removeAttribute('data-flux-alert-id');
                     const alertBox = el.parentElement;
                     if (alertBox && alertBox.classList.contains('markdown-alert')) {
-                        const typeClass = Array.from(alertBox.classList).find(
-                            c => c.startsWith('markdown-alert-') && c !== 'markdown-alert-title'
-                        );
-                        const alertType = typeClass ? typeClass.slice('markdown-alert-'.length).toUpperCase() : undefined;
-                        if (alertType) {
-                            markOwnedGitHubAlert(alertBox, alertType);
-                        }
+                        markOwnedGitHubAlert(alertBox, meta.type, meta.customTitle);
                     }
                 }
             });
@@ -4934,9 +5076,14 @@ async function renderMarkdownImpl(
             followSnapshot = pendingFollowSnapshot;
         }
         if (isCurrent()) {
+            const hasRegisteredThemeDiagramsIn = (container: Element): boolean =>
+                container.matches('.vega-diagram')
+                || (container.matches('.mermaid') && originalDiagramSource(container)?.language === 'mermaid')
+                || !!container.querySelector('.vega-diagram')
+                || Array.from(container.querySelectorAll('.mermaid')).some(el => originalDiagramSource(el)?.language === 'mermaid');
             const focusedHost = focusedDiagramHostForRoot(outputDiv);
-            const hasThemeDiagrams = !!outputDiv.querySelector('.mermaid, .vega-diagram')
-                || !!(focusedHost && (focusedHost.matches('.mermaid, .vega-diagram') || focusedHost.querySelector('.mermaid, .vega-diagram')));
+            const hasThemeDiagrams = hasRegisteredThemeDiagramsIn(outputDiv)
+                || !!(focusedHost && hasRegisteredThemeDiagramsIn(focusedHost));
             updateDiagramThemeRefreshCache(options, hasThemeDiagrams);
         }
         if (!themeReconcileFailed && renderedDiagramThemeRev === themeRevision) {
@@ -5122,6 +5269,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             const notice = createTSVSourceNotice(text, isByteTruncated);
             if (notice) outputDiv.appendChild(notice);
             const pre = document.createElement('pre');
+            pre.dataset.tsvSource = 'true';
+            pre.dataset.sourceLineStart = String(windowLine + 1);
             pre.textContent = text;
             outputDiv.appendChild(pre);
             ++publishedSurfaceId;
@@ -5326,9 +5475,18 @@ window.updateTheme = function (theme: string) {
             currentThemeRefresh = currentRender.then(() => {});
         } else {
             currentThemeRefreshOwnerRender = null;
+            const hasRegisteredMermaidSvg = (container: Element): boolean =>
+                Array.from(container.querySelectorAll('.mermaid')).some(
+                    el => originalDiagramSource(el)?.language === 'mermaid' && !!el.querySelector('svg')
+                );
+            const hasRegisteredThemeDiagramsIn = (container: Element): boolean =>
+                container.matches('.vega-diagram')
+                || (container.matches('.mermaid') && originalDiagramSource(container)?.language === 'mermaid')
+                || !!container.querySelector('.vega-diagram')
+                || Array.from(container.querySelectorAll('.mermaid')).some(el => originalDiagramSource(el)?.language === 'mermaid');
             const focusedHost = focusedDiagramHostForRoot(outputDiv);
-            const hasThemeDiagrams = !!outputDiv.querySelector('.mermaid, .vega-diagram')
-                || !!(focusedHost && (focusedHost.matches('.mermaid, .vega-diagram') || focusedHost.querySelector('.mermaid, .vega-diagram')));
+            const hasThemeDiagrams = hasRegisteredThemeDiagramsIn(outputDiv)
+                || !!(focusedHost && hasRegisteredThemeDiagramsIn(focusedHost));
             if (!hasThemeDiagrams) {
                 // Pure CSS-only theme change: keep existing text nodes, Find highlight spans,
                 // active DOM selections, and pending copy receipts completely intact (W12-02),
@@ -5386,8 +5544,8 @@ window.updateTheme = function (theme: string) {
                 { protectSelection: currentContext === 'quicklook', signal: themeSignal }
             ).then((outcome) => {
                 if (outcome === 'committed' && isCurrent()) {
-                    if (!disposeMermaidLayout && outputDiv.querySelector('.mermaid svg')) {
-                        disposeMermaidLayout = installMermaidLayout(outputDiv);
+                    if (!disposeMermaidLayout && hasRegisteredMermaidSvg(outputDiv)) {
+                        disposeMermaidLayout = installMermaidLayout(outputDiv, { onlyRegisteredHosts: true });
                     }
                     committedThemeRevision = myThemeRev;
                     lastCommittedTheme = activeTheme;
@@ -5508,6 +5666,8 @@ function handleAnchorClick(e: Event): void {
             if (jumpToReadingTarget(scrollTarget, focusReturnState)) {
                 recordEarlyJumpRevealTarget(scrollTarget);
             }
+        } else {
+            showMissingSectionNotice(targetId);
         }
         return;
     }
@@ -5784,7 +5944,54 @@ window.navigateDocumentPosition = function (position: DocumentPosition): boolean
             hasPendingLine: progressiveActive ? hasPendingProgressiveLine : undefined,
         })
         : anchorResolution?.element ?? null;
-    if (!target || !root.contains(target)) return false;
+    if (!target || !root.contains(target)) {
+        // F-12: Support exact line jumps inside TSV Source view (`<pre data-tsv-source="true">`)
+        // via bounded UTF-16 line-to-offset resolution without altering tabs, newlines, or copy/export text.
+        if (position.line !== undefined) {
+            const tsvPre = root.querySelector<HTMLPreElement>('pre[data-tsv-source="true"]');
+            if (tsvPre && root.contains(tsvPre)) {
+                if (typeof getComputedStyle === 'function') {
+                    const computed = getComputedStyle(tsvPre);
+                    if (computed.display === 'none' || computed.visibility === 'hidden' || computed.visibility === 'collapse') {
+                        return false;
+                    }
+                }
+                const firstLineNum = Number(tsvPre.dataset.sourceLineStart || '1');
+                const span = resolveTSVSourceLineSpan(tsvPre.textContent || '', position.line, firstLineNum);
+                if (!span) return false;
+                const textRange = buildTextRangeForOffsets(tsvPre, span.startOffset, span.endOffset);
+                if (!textRange) return false;
+                pendingProgressiveAnchorClick = null;
+                revealCollapsedAncestors(tsvPre, { focus: false });
+                const hasLayout = root.getBoundingClientRect().height > 0;
+                const preRect = tsvPre.getBoundingClientRect();
+                const rangeRect = typeof textRange.getBoundingClientRect === 'function'
+                    ? textRange.getBoundingClientRect()
+                    : preRect;
+                let targetTop: number;
+                if (hasLayout && (rangeRect.height > 0 || rangeRect.width > 0)) {
+                    targetTop = Math.max(0, Math.round(rangeRect.top + window.scrollY));
+                } else if (hasLayout && preRect.height > 0 && span.totalLines > 0) {
+                    const lineStep = preRect.height / span.totalLines;
+                    targetTop = Math.max(0, Math.round(preRect.top + window.scrollY + span.localIndex * lineStep));
+                } else {
+                    targetTop = Math.max(0, Math.round(preRect.top + window.scrollY));
+                }
+                const requestedLeft = window.scrollX;
+                if (typeof window.scrollTo === 'function') {
+                    try { window.scrollTo({ top: targetTop, left: requestedLeft, behavior: 'auto' }); }
+                    catch { window.scrollTo(requestedLeft, targetTop); }
+                } else {
+                    tsvPre.scrollIntoView({ behavior: 'auto', block: 'start' });
+                }
+                recordProgrammaticJumpScroll(targetTop, requestedLeft);
+                markExplicitReadingNavigation();
+                recordEarlyJumpRevealTarget(tsvPre);
+                return true;
+            }
+        }
+        return false;
+    }
     pendingProgressiveAnchorClick = null;
     revealCollapsedAncestors(target, { focus: false });
     if (typeof getComputedStyle === 'function') {

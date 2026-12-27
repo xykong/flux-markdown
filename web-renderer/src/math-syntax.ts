@@ -919,12 +919,25 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                         .replace(/\+\+(?=[^\s+$])([^$]*?[^\s+$])\+\+/g, ' $1 ')
                         .replace(/(\*{1,3})(?=[^\s*$])([^$]*?[^\s*$])\1/g, ' $2 ')
                         .replace(/(^|[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘])(_{1,3})(?=[^\s_$])([^$]*?[^\s_$])\2(?=$|[\s,，،;；؛:：.。۔!！?？؟\-–—、)\]}"'”’])/g, '$1 $3 ');
-                    const hasMathSyntax = /[\\^_=+*]/.test(restWithoutEmphasis);
+                    const hasMathSyntaxBase = /[\\^_=+*]/.test(restWithoutEmphasis);
+                    // F-09: Recognize a prose-labelled formula after a currency clause (e.g.
+                    // `Price $5. Total=$x^2$.`, `售价 $5，折后价=$x$。`) where a single trailing
+                    // assignment `=` precedes a complete inner `$...$` formula, while keeping
+                    // genuine `$5 + x$`, `$5/x$`, and `$5 = y$` math untouched.
+                    const trailingLabelEq = /^([\s\S]*?)[\s]*=$/.exec(restWithoutEmphasis);
+                    const prefixBeforeEq = trailingLabelEq ? trailingLabelEq[1] : restWithoutEmphasis;
+                    const hasProseClauseBeforeEq = trailingLabelEq !== null && (
+                        /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}，。；：！？、،؛؟۔]/u.test(prefixBeforeEq)
+                        || /(?:^|[\s,،;؛:(\[{'"“‘\-–—.!?。！？])([A-Za-z]{2,})(?=$|[\s,،.;؛:!?؟)\]}'"”’\-–—])/.test(prefixBeforeEq)
+                        || (/^[.,，،;；؛:：。۔!！?？؟]/.test(rawRest) && /\S/.test(prefixBeforeEq.replace(/^[.,，،;；؛:：。۔!！?？؟\s]+/, '')))
+                    );
+                    const effectiveRest = hasProseClauseBeforeEq ? prefixBeforeEq : restWithoutEmphasis;
+                    const hasMathSyntax = hasProseClauseBeforeEq ? /[\\^_=+*]/.test(effectiveRest) : hasMathSyntaxBase;
                     if (!hasMathSyntax) {
-                        const hasCjkOrProsePunct = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}，。；：！？、،؛؟۔]/u.test(restWithoutEmphasis);
-                        const hasProseWord = /(?:^|[\s,،;؛:(\[{'"“‘\-–—])([A-Za-z]{2,})(?=$|[\s,،.;؛:!?؟)\]}'"”’\-–—])/.test(restWithoutEmphasis);
+                        const hasCjkOrProsePunct = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}，。；：！？、،؛؟۔]/u.test(effectiveRest);
+                        const hasProseWord = /(?:^|[\s,،;؛:(\[{'"“‘\-–—.!?。！？])([A-Za-z]{2,})(?=$|[\s,،.;؛:!?؟)\]}'"”’\-–—])/.test(effectiveRest);
                         const endsWithClausePunct = /[，,،;:；؛：.۔!?؟。！？]$/.test(rest);
-                        if (hasMarkdownLink || hasCjkOrProsePunct || hasProseWord || endsWithClausePunct) {
+                        if (hasMarkdownLink || hasCjkOrProsePunct || hasProseWord || endsWithClausePunct || hasProseClauseBeforeEq) {
                             return true;
                         }
                     }
@@ -1329,9 +1342,55 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             }
             return false;
         };
+        // F-10: Lazily collect CommonMark link reference definitions anywhere in the document
+        // (outside fenced code blocks) so standalone reference links/images (`[Manual][doc]`,
+        // `[Manual][]`, `[Manual]`, `![Alt][doc]`) between an unmatched `$$` opener and a later
+        // paired `$$...$$` block are recognized even when `[doc]: url` appears later in the file.
+        let scannedDocumentRefDefs: Set<string> | null = null;
+        const hasDocumentReferenceDefinition = (rawLabel: string): boolean => {
+            const normalized = state.md.utils.normalizeReference(rawLabel);
+            if (!normalized) return false;
+            const envRefs = (state.env as { references?: Record<string, unknown> } | undefined)?.references;
+            if (envRefs && Object.prototype.hasOwnProperty.call(envRefs, normalized)) {
+                return true;
+            }
+            if (!scannedDocumentRefDefs) {
+                scannedDocumentRefDefs = new Set<string>();
+                let inFenceChar: '`' | '~' | null = null;
+                let inFenceLen = 0;
+                for (let li = 0; li < state.lineMax; li++) {
+                    const indent = state.sCount[li] - state.blkIndent;
+                    const rawLine = state.src.slice(state.bMarks[li] + state.tShift[li], state.eMarks[li]).trim();
+                    if (inFenceChar) {
+                        if (indent < 4 && rawLine.length >= inFenceLen && [...rawLine].every(ch => ch === inFenceChar)) {
+                            inFenceChar = null;
+                            inFenceLen = 0;
+                        }
+                        continue;
+                    }
+                    if (indent >= 4) continue;
+                    const fBack = /^(`{3,})[^`]*$/.exec(rawLine);
+                    if (fBack) { inFenceChar = '`'; inFenceLen = fBack[1].length; continue; }
+                    const fTilde = /^(~{3,})/.exec(rawLine);
+                    if (fTilde) { inFenceChar = '~'; inFenceLen = fTilde[1].length; continue; }
+                    const defMatch = /^\[((?:\\.|[^\]\\])+)\]:[ \t]*(.*)$/.exec(rawLine);
+                    if (!defMatch) continue;
+                    let destPart = defMatch[2].trim();
+                    if (!destPart && li + 1 < state.lineMax) {
+                        destPart = state.src.slice(state.bMarks[li + 1] + state.tShift[li + 1], state.eMarks[li + 1]).trim();
+                    }
+                    if (destPart && !destPart.startsWith('[')) {
+                        const key = state.md.utils.normalizeReference(defMatch[1]);
+                        if (key) scannedDocumentRefDefs.add(key);
+                    }
+                }
+            }
+            return scannedDocumentRefDefs.has(normalized);
+        };
         const isStandaloneMarkdownLinkOrImageLine = (candidate: string): boolean => {
-            // W34-06: Recognize a standalone CommonMark link `[label](dest)`, image `![alt](dest)`,
-            // or URI/email autolink `<scheme:...>` occupying a blank-separated paragraph line.
+            // W34-06 & F-10: Recognize a standalone CommonMark inline link `[label](dest)`,
+            // reference link/image `[label][ref]` / `[label][]` / `[label]` backed by a document
+            // reference definition, image `![alt](dest)`, or URI/email autolink `<scheme:...>`.
             if (/^(?:<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+>)$/.test(candidate)) {
                 return true;
             }
@@ -1348,9 +1407,29 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 else if (qc === ']') bDepth--;
                 q++;
             }
-            if (bDepth !== 0 || q >= candidate.length || candidate[q] !== '(') return false;
+            if (bDepth !== 0) return false;
             const label = candidate.slice(pos + 1, q - 1);
             if (!isImg && /\\[A-Za-z]/.test(label)) return false;
+            // F-10: Shortcut reference link/image (`[Manual]` / `![Alt]`).
+            if (q === candidate.length) {
+                return hasDocumentReferenceDefinition(label);
+            }
+            // F-10: Full or collapsed reference link/image (`[Manual][doc]`, `[Manual][]`, `![Alt][doc]`).
+            if (candidate[q] === '[') {
+                let r = q + 1;
+                let refClosed = false;
+                while (r < candidate.length) {
+                    const rc = candidate[r];
+                    if (rc === '\\') { r += 2; continue; }
+                    if (rc === '[') return false;
+                    if (rc === ']') { refClosed = true; break; }
+                    r++;
+                }
+                if (!refClosed || r !== candidate.length - 1) return false;
+                const refLabel = candidate.slice(q + 1, r);
+                return hasDocumentReferenceDefinition(refLabel.length > 0 ? refLabel : label);
+            }
+            if (candidate[q] !== '(') return false;
             const destOpen = q;
             let r = destOpen + 1;
             let parenDepth = 1;

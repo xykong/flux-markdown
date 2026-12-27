@@ -56,6 +56,8 @@ export type RendererLabels = {
     mathModuleUnavailableGuidance: string;
     diffDeleted: string;
     linkOpenFailed: string;
+    missingSectionTarget: string;
+    findInDocument: string;
     copyLink: string;
     linkCopied: string;
     linkManualCopyLabel: string;
@@ -115,6 +117,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathModuleUnavailableGuidance: 'Could not initialize the math renderer. Try again or reload the preview; export is unavailable until this formula renders.',
         diffDeleted: 'deleted',
         linkOpenFailed: 'Could not open this link.',
+        missingSectionTarget: 'Section not found in this document.',
+        findInDocument: 'Find in Document',
         copyLink: 'Copy Link',
         linkCopied: 'Link copied.',
         linkManualCopyLabel: 'Link URL to copy manually',
@@ -172,6 +176,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathModuleUnavailableGuidance: '无法初始化数学公式渲染模块。请重试或重新加载预览；在该公式成功渲染前暂无法导出。',
         diffDeleted: '已删除',
         linkOpenFailed: '无法打开此链接。',
+        missingSectionTarget: '文档中未找到此章节。',
+        findInDocument: '在文档中查找',
         copyLink: '复制链接',
         linkCopied: '已复制链接。',
         linkManualCopyLabel: '需手动复制的链接地址',
@@ -229,6 +235,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathModuleUnavailableGuidance: 'Der Formel-Renderer konnte nicht initialisiert werden. Versuche es erneut oder lade die Vorschau neu; der Export ist erst nach dem Rendern verfügbar.',
         diffDeleted: 'gelöscht',
         linkOpenFailed: 'Dieser Link konnte nicht geöffnet werden.',
+        missingSectionTarget: 'Abschnitt wurde in diesem Dokument nicht gefunden.',
+        findInDocument: 'Im Dokument suchen',
         copyLink: 'Link kopieren',
         linkCopied: 'Link kopiert.',
         linkManualCopyLabel: 'Link-URL zum manuellen Kopieren',
@@ -286,6 +294,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathModuleUnavailableGuidance: 'Impossible d’initialiser le moteur de rendu mathématique. Réessayez ou rechargez l’aperçu ; l’exportation est indisponible tant que cette formule n’est pas affichée.',
         diffDeleted: 'supprimé',
         linkOpenFailed: 'Impossible d’ouvrir ce lien.',
+        missingSectionTarget: 'Section introuvable dans ce document.',
+        findInDocument: 'Rechercher dans le document',
         copyLink: 'Copier le lien',
         linkCopied: 'Lien copié.',
         linkManualCopyLabel: 'URL du lien à copier manuellement',
@@ -343,6 +353,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathModuleUnavailableGuidance: 'No se pudo inicializar el renderizador matemático. Inténtalo de nuevo o recarga la vista previa; la exportación no estará disponible hasta que esta fórmula se renderice.',
         diffDeleted: 'eliminado',
         linkOpenFailed: 'No se pudo abrir este enlace.',
+        missingSectionTarget: 'No se encontró esa sección en este documento.',
+        findInDocument: 'Buscar en el documento',
         copyLink: 'Copiar enlace',
         linkCopied: 'Enlace copiado.',
         linkManualCopyLabel: 'URL del enlace para copiar manualmente',
@@ -400,6 +412,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathModuleUnavailableGuidance: 'تعذر تهيئة وحدة عرض الصيغ الرياضية. أعد المحاولة أو أعد تحميل المعاينة؛ التصدير غير متاح حتى يكتمل عرض هذه الصيغة.',
         diffDeleted: 'محذوف',
         linkOpenFailed: 'تعذر فتح هذا الرابط.',
+        missingSectionTarget: 'لم يتم العثور على هذا القسم في المستند.',
+        findInDocument: 'بحث في المستند',
         copyLink: 'نسخ الرابط',
         linkCopied: 'تم نسخ الرابط.',
         linkManualCopyLabel: 'رابط النسخ اليدوي',

@@ -55,14 +55,23 @@ export function unmarkRendererOwned(element: Element, category: OwnedNodeCategor
     registries[category].delete(element);
 }
 
-const ownedGitHubAlertTypes = new WeakMap<Element, string>();
+export interface OwnedGitHubAlertInfo {
+    type: string;
+    customTitle?: string;
+}
 
-export function markOwnedGitHubAlert(element: Element, alertType: string): void {
-    ownedGitHubAlertTypes.set(element, alertType);
+const ownedGitHubAlerts = new WeakMap<Element, OwnedGitHubAlertInfo>();
+
+export function markOwnedGitHubAlert(element: Element, alertType: string, customTitle?: string): void {
+    ownedGitHubAlerts.set(element, { type: alertType, customTitle });
 }
 
 export function ownedGitHubAlertType(element: Element): string | undefined {
-    return ownedGitHubAlertTypes.get(element);
+    return ownedGitHubAlerts.get(element)?.type;
+}
+
+export function ownedGitHubAlertInfo(element: Element): OwnedGitHubAlertInfo | undefined {
+    return ownedGitHubAlerts.get(element);
 }
 
 export function isRendererOwned(element: Element, category: OwnedNodeCategory): boolean {

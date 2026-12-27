@@ -4,7 +4,7 @@ import { blockPlainText, directTableRows, preOriginalSnapshot, soleCodeChild } f
 import { originalMathSource, originalNestedMathSource } from './math-source-store';
 import { originalDiagramSource } from './diagram-source-store';
 import { relativeImageSource } from './image-source';
-import { isRendererOwned, ownedGitHubAlertType } from './renderer-owned';
+import { isRendererOwned, ownedGitHubAlertInfo } from './renderer-owned';
 
 export type CopyFormat = 'plain' | 'markdown';
 export type DefaultCopyFormat = 'rich-text' | 'markdown' | 'plain-text';
@@ -711,15 +711,28 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             block.setAttribute('data-source-line-end', node.getAttribute('data-source-line-end')!);
             return block;
         }
-        // WR-03: When raw source restoration is bypassed (e.g. reference links or hidden content)
-        // on a wholly selected renderer-generated GitHub alert, reconstruct `> [!TYPE]` with
-        // resolved body Markdown, omitting the generated title and quoting every body line.
-        const alertType = (!source && format === 'markdown') ? ownedGitHubAlertType(node) : undefined;
-        if (alertType && wholly(node) && Array.from(node.querySelectorAll('pre')).every(pre => whollyPre(pre))) {
+        // WR-03 & F-07: When raw source restoration is bypassed (e.g. reference links or hidden content)
+        // on a wholly selected renderer-generated GitHub alert, reconstruct `> [!TYPE]` (including
+        // any visible author-supplied custom title while omitting generated default titles and icons)
+        // with resolved body Markdown, quoting every body line.
+        const alertInfo = (!source && format === 'markdown') ? ownedGitHubAlertInfo(node) : undefined;
+        if (alertInfo && wholly(node) && Array.from(node.querySelectorAll('pre')).every(pre => whollyPre(pre))) {
             if (isVisibilityHidden(node)) return null;
+            let visibleCustomTitle = '';
             const bodyContainer = document.createElement('div');
             for (const child of Array.from(node.childNodes)) {
-                if (child instanceof Element && isRendererOwned(child, 'alert-title')) continue;
+                if (child instanceof Element && isRendererOwned(child, 'alert-title')) {
+                    if (alertInfo.customTitle && !isVisibilityHidden(child) && getCachedStyle(child).display !== 'none') {
+                        const titleClone = document.createElement('div');
+                        for (const tChild of Array.from(child.childNodes)) {
+                            if (tChild instanceof Element && tChild.namespaceURI === 'http://www.w3.org/2000/svg') continue;
+                            const clonedPart = clone(tChild, true);
+                            if (clonedPart) titleClone.append(clonedPart);
+                        }
+                        visibleCustomTitle = blockPlainText(titleClone).replace(/\s+/g, ' ').trim();
+                    }
+                    continue;
+                }
                 const selected = clone(child, true);
                 if (selected) bodyContainer.append(selected);
             }
@@ -727,7 +740,10 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             const quotedLines = bodyMd
                 ? bodyMd.split('\n').map(line => (line.length > 0 ? `> ${line}` : '>'))
                 : [];
-            const alertMd = [`> [!${alertType}]`, ...quotedLines].join('\n');
+            const headerLine = visibleCustomTitle
+                ? `> [!${alertInfo.type}] ${visibleCustomTitle}`
+                : `> [!${alertInfo.type}]`;
+            const alertMd = [headerLine, ...quotedLines].join('\n');
             const block = document.createElement('div');
             block.textContent = alertMd;
             block.dataset.selectionSource = alertMd;
@@ -960,6 +976,31 @@ converter.addRule('selection-raw', {
     filter: node => node.hasAttribute('data-selection-raw'),
     replacement: (_content, node) => (node as HTMLElement).dataset.selectionRaw || '',
 });
+// F-03: Preserve ordinary superscript/subscript semantics (e.g. `10^3^`, `H~2~O`) during DOM-to-Markdown
+// conversion (triggered by reference links or partial selections), keeping generated footnote refs on
+// their own path and falling back to safe inline `<sup>`/`<sub>` when delimiter syntax is ambiguous.
+function serializeInlineScript(tag: 'sup' | 'sub', delimiter: '^' | '~', content: string, node: Node): string {
+    if (!content) return '';
+    const el = node as Element;
+    const prevText = el.previousSibling?.textContent ?? '';
+    const nextText = el.nextSibling?.textContent ?? '';
+    const touchesSameDelimiter = prevText.endsWith(delimiter) || nextText.startsWith(delimiter);
+    const simpleSafe = !touchesSameDelimiter
+        && !content.includes(delimiter)
+        && !/[\s\\<>]/.test(content);
+    if (simpleSafe) {
+        return `${delimiter}${content}${delimiter}`;
+    }
+    return `<${tag}>${content}</${tag}>`;
+}
+converter.addRule('flux-superscript', {
+    filter: node => node.nodeName === 'SUP' && !(node.classList.contains('footnote-ref') && isRendererOwned(node, 'footnote-ref')),
+    replacement: (content, node) => serializeInlineScript('sup', '^', content, node),
+});
+converter.addRule('flux-subscript', {
+    filter: node => node.nodeName === 'SUB',
+    replacement: (content, node) => serializeInlineScript('sub', '~', content, node),
+});
 function escapeGfmTableCellContent(content: string): string {
     // WR-02: Escape unescaped `|` characters (preceded by an even number of backslashes) so
     // literal pipes in text and inline code spans never split GFM table columns on paste while
@@ -983,8 +1024,17 @@ converter.addRule('gfm-table-cell-escaped', {
 });
 converter.addRule('partial-selection-table', {
     filter: node => node.tagName === 'TABLE' && (!node.querySelector('tr > th') || !!node.querySelector('[data-selection-partial]')),
-    replacement: (_content, node) => '\n\n' + directTableRows(node as Element).map(row =>
-        Array.from(row.children).map(cell => converter.escape(blockPlainText(cell))).join('\t')).join('  \n') + '\n\n',
+    replacement: (_content, node) => {
+        const table = node as Element;
+        // F-08: Preserve any selected, visible direct `<caption>` ahead of selected rows so
+        // caption-only or caption-plus-cell selections keep units and table context in Markdown copy.
+        const caption = Array.from(table.children).find(child => child.tagName === 'CAPTION');
+        const captionText = caption ? converter.escape(blockPlainText(caption).trim()) : '';
+        const rows = directTableRows(table).map(row =>
+            Array.from(row.children).map(cell => converter.escape(blockPlainText(cell))).join('\t'));
+        const serialized = [...(captionText ? [captionText] : []), ...rows];
+        return serialized.length ? `\n\n${serialized.join('  \n')}\n\n` : '';
+    },
 });
 
 function isEditableInput(node: Node | null): boolean {

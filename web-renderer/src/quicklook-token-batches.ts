@@ -6,6 +6,9 @@ interface TokenBatch { start: number; end: number }
 function needsWholeFragment(token: Token): boolean {
     // A raw element can open in one Markdown block and close in another.
     if (token.type === 'html_block' || token.type === 'html_inline') return true;
+    // Inline/block MathML tokens require full-document MathJax conversion, source registration,
+    // and input-limit enforcement across every block (F-01).
+    if (token.type === 'flux_mathml_inline' || token.type === 'flux_mathml_block') return true;
     if (token.type === 'fence' && /^(?:mermaid|typst(?:-math)?|vega(?:-lite)?|dot|graphviz)\b/i.test(token.info.trim())) return true;
     return token.children?.some(needsWholeFragment) ?? false;
 }

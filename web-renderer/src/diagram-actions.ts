@@ -384,6 +384,11 @@ export function svgHasUnembeddedLinkedImages(svg: SVGSVGElement): boolean {
     return false;
 }
 
+const cachedImageExportUnavailability = new WeakMap<
+    HTMLImageElement,
+    { rawSource: string; reason: DiagramExportUnavailableReason | null }
+>();
+
 /**
  * Shared exportability check used by toolbar controls, Diagram Focus, and `requestDiagramAction` (W24-13).
  * Returns `null` when standalone SVG/PNG export is supported, or a localized unavailability reason.
@@ -398,15 +403,24 @@ export function diagramExportUnavailableReason(host: Element): DiagramExportUnav
     }
     const img = entry.drawing as HTMLImageElement;
     const rawSource = img.currentSrc || img.src || img.getAttribute('src') || '';
-    const { base, fragment } = splitSVGDataSource(rawSource);
-    if (!/^data:image\/svg\+xml[;,]/i.test(base)) return 'external-svg';
-    const parsed = decodeSVGDataURI(base);
-    if (!parsed) return 'external-svg';
-    if (svgHasUnembeddedLinkedImages(parsed)) return 'linked-image';
-    if (fragment && !/^gh-(?:dark|light)-mode-only$/i.test(fragment)) {
-        if (!applySVGViewFragment(parsed, fragment)) return 'external-svg';
+    const cached = cachedImageExportUnavailability.get(img);
+    if (cached && cached.rawSource === rawSource) {
+        return cached.reason;
     }
-    return resolveSVGExportDimensions(parsed) !== null ? null : 'external-svg';
+    const computeReason = (): DiagramExportUnavailableReason | null => {
+        const { base, fragment } = splitSVGDataSource(rawSource);
+        if (!/^data:image\/svg\+xml[;,]/i.test(base)) return 'external-svg';
+        const parsed = decodeSVGDataURI(base);
+        if (!parsed) return 'external-svg';
+        if (svgHasUnembeddedLinkedImages(parsed)) return 'linked-image';
+        if (fragment && !/^gh-(?:dark|light)-mode-only$/i.test(fragment)) {
+            if (!applySVGViewFragment(parsed, fragment)) return 'external-svg';
+        }
+        return resolveSVGExportDimensions(parsed) !== null ? null : 'external-svg';
+    };
+    const reason = computeReason();
+    cachedImageExportUnavailability.set(img, { rawSource, reason });
+    return reason;
 }
 
 export function canExportDiagramHost(host: Element): boolean {
