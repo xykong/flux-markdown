@@ -85,7 +85,7 @@ def _make_fake_app(bundle: Path, version: str = '1.0.0', build: str = '1') -> No
         encoding='utf-8',
     )
     exe = bundle / 'Contents/MacOS/FluxMarkdown'
-    exe.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    exe.write_text('#!/bin/sh\nif [ "${1:-}" = "--default-md-state" ]; then echo "{}"; exit 0; fi\nexit 0\n', encoding='utf-8')
     exe.chmod(0o755)
     appex = bundle / 'Contents/PlugIns/MarkdownPreview.appex'
     (appex / 'Contents/MacOS').mkdir(parents=True, exist_ok=True)

@@ -640,7 +640,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             if !isRestoringOrResetting && oldValue != includeDiagnostics {
                 diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
                 explicitDiagnosticsChoice = true
-                FeedbackMaterialWindow.recordLiveSessionDiagnosticsToggle(for: trackingIncident.id)
+                FeedbackMaterialWindow.recordLiveSessionDiagnosticsToggle(
+                    for: trackingIncident.id,
+                    includeDiagnostics: includeDiagnostics,
+                    revision: diagnosticsEditRevision
+                )
                 retireStaleBrowserActionFailureIfNeeded()
                 notifyOpenMaterialsWindow()
             }

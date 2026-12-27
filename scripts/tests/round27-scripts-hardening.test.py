@@ -59,7 +59,7 @@ def _load_py_module(name: str, path: Path):
     return mod
 
 
-def _make_disposable_app(app_path: Path, *, version: str = '1.0.0', exe_body: str = '#!/bin/bash\nexit 0\n') -> Path:
+def _make_disposable_app(app_path: Path, *, version: str = '1.0.0', exe_body: str = '#!/bin/bash\nif [ "${1:-}" = "--default-md-state" ]; then echo "{}"; exit 0; fi\nexit 0\n') -> Path:
     contents = app_path / 'Contents'
     macos = contents / 'MacOS'
     ext_root = contents / 'PlugIns/MarkdownPreview.appex'

@@ -1834,11 +1834,11 @@ struct MarkdownWebView: NSViewRepresentable {
                     showSearchExplicitly(in: webView, retiringMissingTargetGroupKey: pendingFind.missingTargetNoticeGroupKey)
                 }
             }
-            // H12-23 & H-16: Route position/search canonical fallback through the shared coalescer
-            // with a replaceable per-identity position slot so repeated Source renders with a stalled
-            // resolver and an unrelated pending position never accumulate queued lookups, and
-            // teardown cancels the waiter cleanly.
+            // H12-23, H27-13 & H-16: Route position/search canonical fallback through the shared
+            // coalescer with a replaceable per-identity position slot, and skip spawning extra path
+            // resolvers when storage analysis workers are already saturated (e.g. stalled volume).
             if !matchedAny, resolvedCanonical == nil,
+               self.analysisWorkerLimiter.hasAvailableCapacity,
                (DocumentPositionStore.shared.hasPendingRequests
                 || DocumentPositionStore.searchRequests.hasPendingRequests
                 || DocumentWindowPlacementStore.shared.hasPendingPlacements) {
@@ -3568,7 +3568,8 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                         matchedSearch = true
                     }
-                    if (hasPos && !matchedPos) || (hasSearch && !matchedSearch) {
+                    if ((hasPos && !matchedPos) || (hasSearch && !matchedSearch)),
+                       self.analysisWorkerLimiter.hasAvailableCapacity {
                         let lookupGen = canonicalLookupGeneration
                         let capturedURLIdentityGen = documentURLIdentityGeneration
                         let resolver = canonicalPathResolverForTesting ?? { DocumentOpenSupport.canonicalPhysicalPath(for: $0) }

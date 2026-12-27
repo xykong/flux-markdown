@@ -288,7 +288,7 @@ class Round8ScriptsHardeningTests(unittest.TestCase):
             cl = tmp / 'CHANGELOG.md'
             cl.write_text(
                 '## [Unreleased]\n'
-                '- **Fixed**: Fixed crash thanks to [Person][p] ([#1](https://github.com/xykong/flux-markdown/issues/1))\n'
+                '- **Fixed**: Fixed crash thanks to [@person-example][p] ([#1](https://github.com/xykong/flux-markdown/issues/1))\n'
                 '* **CI**: Internal build script tweak\n'
                 '+ **Test**: Internal test tweak\n'
                 '1. **Internal**: Internal numbered cleanup\n'
@@ -331,7 +331,7 @@ class Round8ScriptsHardeningTests(unittest.TestCase):
             html_out = r_html.stdout
             self.assertIn('Fixed crash', html_out)
             self.assertIn('Real feature after fence', html_out)
-            self.assertIn('<a href="https://github.com/person-example">Person</a>', html_out)
+            self.assertIn('<a href="https://github.com/person-example">@person-example</a>', html_out)
             self.assertIn('<a href="https://example.org/docs" title="Docs">Outside</a>', html_out)
             self.assertNotIn('Internal build script tweak', html_out)
 

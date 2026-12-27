@@ -1479,9 +1479,31 @@ class Round35ScriptsHardeningTests(unittest.TestCase):
         self.assertIsNotNone(m_pin_http)
 
         with tempfile.TemporaryDirectory(prefix="r35-b27-") as td:
+            import importlib.util
             root = Path(td)
             (root / "http-resource-boundary").mkdir()
-            (root / "math-resource-boundary.json").write_text('{"ok": true}\n', encoding="utf-8")
+            validator_py = ROOT / "scripts/issue64/verify-math-resource-http.py"
+            vspec = importlib.util.spec_from_file_location("vmr_r35_b27", str(validator_py))
+            assert vspec is not None and vspec.loader is not None
+            vmod = importlib.util.module_from_spec(vspec)
+            vspec.loader.exec_module(vmod)
+            valid_math_payload = {
+                "recovered": True,
+                "recoveryFormulaRendered": True,
+                "recoveryFormulaText": "y=2",
+                "cases": [
+                    {
+                        "caseId": cid,
+                        "observedSource": vmod.expected_math_case_source(cid, "issue64-forbidden-math-glyph.svg"),
+                        "sourcePreserved": True,
+                        "followingFormulaRendered": True,
+                        "exportRejected": True,
+                        "feedbackTriggerPresent": True,
+                    }
+                    for cid in sorted(vmod.EXPECTED_MATH_CASE_IDS)
+                ],
+            }
+            (root / "math-resource-boundary.json").write_text(json.dumps(valid_math_payload) + "\n", encoding="utf-8")
             (root / "math-resource-boundary.log").write_text("clean log\n", encoding="utf-8")
             http_rep = root / "http-resource-boundary/report.json"
             http_rep.write_text(
@@ -1500,7 +1522,7 @@ class Round35ScriptsHardeningTests(unittest.TestCase):
             pin_math_py.write_text(m_pin_math.group(1), encoding="utf-8")
             pin_http_py = root / "pin_http.py"
             pin_http_py.write_text(m_pin_http.group(1), encoding="utf-8")
-            run_checked([sys.executable, "-B", str(pin_math_py), str(root)])
+            run_checked([sys.executable, "-B", str(pin_math_py), str(root), str(validator_py)])
             run_checked([sys.executable, "-B", str(pin_http_py), str(root)])
 
             # Negative control 1: incomplete HTTP report rejected immediately by PY_PIN_HTTP_BOUNDARY!
@@ -1510,8 +1532,14 @@ class Round35ScriptsHardeningTests(unittest.TestCase):
 
             # Negative control 2: forbidden request in math-resource-boundary.log rejected by PY_PIN_MATH_BOUNDARY!
             (root / "math-resource-boundary.log").write_text("FORBIDDEN_MATH_RESOURCE_REQUEST\n", encoding="utf-8")
-            r_bad_math = run_cmd([sys.executable, "-B", str(pin_math_py), str(root)])
+            r_bad_math = run_cmd([sys.executable, "-B", str(pin_math_py), str(root), str(validator_py)])
             self.assertNotEqual(r_bad_math.returncode, 0, "Forbidden math resource request must fail pinning!")
+
+            # Negative control 3 (B15): shallow {"ok": true} payload without verified MathML cases is rejected!
+            (root / "math-resource-boundary.log").write_text("clean log\n", encoding="utf-8")
+            (root / "math-resource-boundary.json").write_text('{"ok": true}\n', encoding="utf-8")
+            r_shallow_math = run_cmd([sys.executable, "-B", str(pin_math_py), str(root), str(validator_py)])
+            self.assertNotEqual(r_shallow_math.returncode, 0, "Shallow math-resource-boundary.json must fail pinning!")
 
             # Verify aggregation block re-checks pinned SHA-256 and semantic invariants!
             self.assertIn("http-resource-boundary/report.json changed after stage completion", src)

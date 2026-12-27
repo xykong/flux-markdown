@@ -82,7 +82,7 @@ def make_disposable_app(path: Path, marker: str = 'v1', with_ext: bool = True, e
     (path / 'Contents/Resources').mkdir(parents=True, exist_ok=True)
     exe = path / 'Contents/MacOS/FluxMarkdown'
     exe.write_text(
-        exe_body or '#!/bin/bash\nif [ "${1:-}" = "--default-md-state" ]; then echo "other"; exit 0; fi\nexit 0\n',
+        exe_body or '#!/bin/bash\nif [ "${1:-}" = "--default-md-state" ]; then echo "{}"; exit 0; fi\nexit 0\n',
         encoding='utf-8',
     )
     exe.chmod(0o755)
@@ -322,7 +322,7 @@ class Round21ScriptsHardeningTests(unittest.TestCase):
         move_line = f'  mv "{move_target[0]}" "{move_target[1]}"\n' if move_target else ''
         return (
             '#!/bin/bash\n'
-            'if [ "${1:-}" = "--default-md-state" ]; then echo "other"; exit 0; fi\n'
+            'if [ "${1:-}" = "--default-md-state" ]; then echo "{}"; exit 0; fi\n'
             'if [ "${1:-}" = "--repair-quicklook" ]; then\n'
             '  if [ -n "${FLUX_QL_CHANGE_LEDGER:-}" ]; then\n'
             '    cat > "$FLUX_QL_CHANGE_LEDGER" <<\'JSON\'\n'

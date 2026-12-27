@@ -623,7 +623,7 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
         XCTAssertNotNil(unconfirmedNotice)
         let unconfirmedText = unconfirmedNotice?.allTextFieldStringsForTesting.joined(separator: "\n") ?? ""
         XCTAssertTrue(
-            unconfirmedText.contains(ErrorFeedback.text("FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again.")),
+            unconfirmedText.contains(ErrorFeedback.text("Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again.")),
             "Expected unconfirmed timeout guidance, got: \(unconfirmedText)"
         )
 
@@ -645,7 +645,7 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
         let failedNotice = hostView.subviews.compactMap { $0 as? IncidentNotice }.last
         let failedText = failedNotice?.allTextFieldStringsForTesting.joined(separator: "\n") ?? ""
         XCTAssertTrue(
-            failedText.contains(ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown.")),
+            failedText.contains(ErrorFeedback.text("Could not open FluxMarkdown to review this report. Copy the report, then use Help → Report an Issue in FluxMarkdown.")),
             "Expected definite failure guidance, got: \(failedText)"
         )
     }

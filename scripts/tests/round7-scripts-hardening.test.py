@@ -474,6 +474,7 @@ elif cmd == "delete":
                 exe.write_text(
                     '#!/bin/bash\n'
                     'if [ "$1" = "--default-md-state" ]; then echo \'{"net.daringfireball.markdown":"com.example.Ed"}\'; exit 0; fi\n'
+                    'if [ "$1" = "--reconcile-editor-state" ]; then exit 0; fi\n'
                     'if [ "$1" = "--repair-quicklook" ]; then\n' + repair_body + '\nexit 42\nfi\nexit 2\n',
                     encoding='utf-8',
                 )

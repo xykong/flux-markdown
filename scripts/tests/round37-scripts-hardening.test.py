@@ -12,6 +12,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -660,6 +661,67 @@ assert.deepStrictEqual(parseIssues('Fixes #12 on macOS 11.0.'), [12]);
         bad_rec = dict(good, recoveryFormulaText="z=9")
         with self.assertRaises(ValueError):
             mod.validate_math_probe_payload(json.dumps(bad_rec), resource_url=url)
+        # 6. Execute embedded PY_PIN_MATH_BOUNDARY and PYNATIVE blocks from test-issue64-math.sh end-to-end!
+        math_sh = (ROOT / "scripts" / "test-issue64-math.sh").read_text(encoding="utf-8")
+        self.assertNotIn("frozen_val_dir", math_sh, "Embedded Python blocks must reference frozen_val, not undefined frozen_val_dir")
+        m_pin = re.search(r"<<'PY_PIN_MATH_BOUNDARY'\n(.*?)\nPY_PIN_MATH_BOUNDARY\n", math_sh, re.S)
+        m_nat = re.search(r"<<'PYNATIVE'\n(.*?)\nPYNATIVE\n", math_sh, re.S)
+        self.assertIsNotNone(m_pin)
+        self.assertIsNotNone(m_nat)
+        with tempfile.TemporaryDirectory(prefix="flux-r37-b15-") as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+            (repo / "web-renderer").mkdir()
+            env = _clean_git_env(tmp)
+            subprocess.run(["git", "init", "-q", "-b", "master"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=env, check=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=env, check=True)
+            head_oid = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True).strip()
+            status_sha = hashlib.sha256(subprocess.check_output(["git", "status", "--porcelain", "-z"], cwd=repo, env=env)).hexdigest()
+            frozen_dist = tmp / "dist"
+            frozen_dist.mkdir()
+            (frozen_dist / "index.html").write_text("<html></html>", encoding="utf-8")
+            dist_tree = hashlib.sha256(
+                json.dumps({"index.html": {"type": "file", "sha256": hashlib.sha256(b"<html></html>").hexdigest()}}, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            frozen_val = tmp / "frozen-val"
+            (frozen_val / "scripts/issue64").mkdir(parents=True)
+            shutil.copy2(ROOT / "scripts/issue64/verify-math-resource-http.py", frozen_val / "scripts/issue64/verify-math-resource-http.py")
+            run_dir = tmp / "run"
+            run_dir.mkdir()
+            (run_dir / "start-pin.json").write_text(json.dumps({
+                "startCommit": head_oid,
+                "startStatusSha256": status_sha,
+                "validationSourceHashes": {},
+                "rendererInputTreeHashes": {},
+            }), encoding="utf-8")
+            (run_dir / "frozen-dist-pin.json").write_text(json.dumps({"treeDigest": dist_tree}), encoding="utf-8")
+            (run_dir / "report.json").write_text(json.dumps({"nativeInteractiveSuite": "pending"}), encoding="utf-8")
+            (run_dir / "native-suite.log").write_text("PASS\n", encoding="utf-8")
+            (run_dir / "math-resource-boundary.json").write_text(json.dumps(good) + "\n", encoding="utf-8")
+            (run_dir / "math-resource-boundary.log").write_text("clean\n", encoding="utf-8")
+            r_pin = subprocess.run(
+                [sys.executable, "-B", "-c", m_pin.group(1), str(run_dir), str(frozen_val / "scripts/issue64/verify-math-resource-http.py")],
+                cwd=repo, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r_pin.returncode, 0, r_pin.stderr)
+            r_nat = subprocess.run(
+                [sys.executable, "-B", "-c", m_nat.group(1), str(run_dir), "passed", "0", str(frozen_dist), str(frozen_val)],
+                cwd=repo, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r_nat.returncode, 0, r_nat.stderr)
+            self.assertEqual(json.loads((run_dir / "report.json").read_text(encoding="utf-8"))["nativeInteractiveSuite"], "passed")
+            # Missing math-resource-boundary-pin.json MUST block status=='passed'!
+            (run_dir / "math-resource-boundary-pin.json").unlink()
+            r_nat_missing = subprocess.run(
+                [sys.executable, "-B", "-c", m_nat.group(1), str(run_dir), "passed", "0", str(frozen_dist), str(frozen_val)],
+                cwd=repo, env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_nat_missing.returncode, 0, "PYNATIVE status=='passed' must reject missing math-resource-boundary-pin.json")
 
     # ------------------------------------------------------------------
     # B16, B18 & B21: ql-bench launch signal latching, checked NUL discovery, exclusive archives

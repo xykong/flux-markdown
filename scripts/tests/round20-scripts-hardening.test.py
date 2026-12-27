@@ -70,7 +70,7 @@ def make_disposable_app(path: Path, marker: str = 'v1', with_ext: bool = True) -
     (path / 'Contents/MacOS').mkdir(parents=True, exist_ok=True)
     (path / 'Contents/Resources').mkdir(parents=True, exist_ok=True)
     exe = path / 'Contents/MacOS/FluxMarkdown'
-    exe.write_text('#!/bin/bash\nif [ "${1:-}" = "--default-md-state" ]; then echo "other"; exit 0; fi\nexit 0\n', encoding='utf-8')
+    exe.write_text('#!/bin/bash\nif [ "${1:-}" = "--default-md-state" ]; then echo "{}"; exit 0; fi\nexit 0\n', encoding='utf-8')
     exe.chmod(0o755)
     (path / 'Contents/Info.plist').write_bytes(plistlib.dumps({
         'CFBundleIdentifier': 'com.xykong.Markdown',

@@ -4577,7 +4577,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         spillProtectionByIncident.removeAll()
         activeEditorAdoptedSlotVersions.removeAll()
         closedVerifiedBackingByIncident.removeAll()
-        liveSessionDiagnosticsToggleIncidents.removeAll()
+        liveSessionDiagnosticsToggleByIncident.removeAll()
         activeStandaloneTerminationSpillByIncident.removeAll()
         pendingFollowUpTerminationSpillByIncident.removeAll()
         incidentsWithSpillFiles.removeAll()
@@ -4695,17 +4695,33 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// Preserves the missing backing filename after the user chooses Keep Open so subsequent close
     /// re-prompts or quit saves a fresh version until explicit deletion acceptance or durable save (`H26-18`).
     private var pendingMissingBackingFilename: String? = nil
-    /// Tracks incident IDs whose diagnostics inclusion was explicitly toggled in this live session
-    /// (from either the parent report window or the materials window), so even closing/reopening
-    /// the materials window before decoding unreadable disk files preserves the live session choice (`H-03`).
-    private static var liveSessionDiagnosticsToggleIncidents: Set<UUID> = []
+    /// Tracks the latest explicit diagnostics inclusion toggle per incident in this live session
+    /// (from either the parent report window or the materials window), paired with its value and
+    /// revision so closing/reopening the materials window preserves a live session opt-out while
+    /// reopening with a stale unedited draft still adopts saved spill preferences (`H-03`, `H21-03`).
+    private struct LiveSessionDiagnosticsToggle {
+        let includeDiagnostics: Bool
+        let revision: UInt64
+    }
+    private static var liveSessionDiagnosticsToggleByIncident: [UUID: LiveSessionDiagnosticsToggle] = [:]
 
-    static func recordLiveSessionDiagnosticsToggle(for incidentID: UUID) {
-        liveSessionDiagnosticsToggleIncidents.insert(incidentID)
+    static func recordLiveSessionDiagnosticsToggle(
+        for incidentID: UUID,
+        includeDiagnostics: Bool,
+        revision: UInt64
+    ) {
+        if let existing = liveSessionDiagnosticsToggleByIncident[incidentID],
+           existing.revision > revision {
+            return
+        }
+        liveSessionDiagnosticsToggleByIncident[incidentID] = LiveSessionDiagnosticsToggle(
+            includeDiagnostics: includeDiagnostics,
+            revision: revision
+        )
     }
 
     static func clearLiveSessionDiagnosticsToggle(for incidentID: UUID) {
-        liveSessionDiagnosticsToggleIncidents.remove(incidentID)
+        liveSessionDiagnosticsToggleByIncident.removeValue(forKey: incidentID)
     }
 
     /// True once the user explicitly changed diagnostics inclusion in this live session so a
@@ -4967,7 +4983,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         spillProtectionByIncident.removeAll()
         activeEditorAdoptedSlotVersions.removeAll()
         closedVerifiedBackingByIncident.removeAll()
-        liveSessionDiagnosticsToggleIncidents.removeAll()
+        liveSessionDiagnosticsToggleByIncident.removeAll()
         activeStandaloneTerminationSpillByIncident.removeAll()
         pendingFollowUpTerminationSpillByIncident.removeAll()
         incidentsWithSpillFiles.removeAll()
@@ -5482,7 +5498,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         self.draft = draft
         self.handoffRevision = draft.materialRevision
         let id = draft.incident.id
-        self.sessionDiagnosticsToggleModified = Self.liveSessionDiagnosticsToggleIncidents.contains(id)
+        if let liveToggle = Self.liveSessionDiagnosticsToggleByIncident[id],
+           draft.explicitDiagnosticsChoice,
+           draft.diagnosticsEditRevision >= liveToggle.revision,
+           draft.includeDiagnostics == liveToggle.includeDiagnostics {
+            self.sessionDiagnosticsToggleModified = true
+        } else {
+            self.sessionDiagnosticsToggleModified = false
+        }
         let restoredFromMemory = Self.preservedStates[id] ?? Self.spillingEvictedStates[id]
         if let preserved = restoredFromMemory {
             self.activeSnapshotID = preserved.activeSnapshotID ?? preserved.stateVersion ?? UUID()
@@ -7957,11 +7980,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             cancelPendingCloseLeavingWindowOpen()
         }
         sessionDiagnosticsToggleModified = true
-        Self.liveSessionDiagnosticsToggleIncidents.insert(draft.incident.id)
         provisionalDiagToggleRevision = nil
         draft.includeDiagnostics = include.state == .on
         draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         draft.explicitDiagnosticsChoice = true
+        Self.recordLiveSessionDiagnosticsToggle(
+            for: draft.incident.id,
+            includeDiagnostics: draft.includeDiagnostics,
+            revision: draft.diagnosticsEditRevision
+        )
         activeSnapshotID = UUID()
         invalidatePendingZIP()
     }
@@ -8043,7 +8070,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 // report window too so Keep Both promotes them above older disk revisions.
                 if toggledInclusion {
                     sessionDiagnosticsToggleModified = true
-                    Self.liveSessionDiagnosticsToggleIncidents.insert(draft.incident.id)
+                    Self.recordLiveSessionDiagnosticsToggle(
+                        for: draft.incident.id,
+                        includeDiagnostics: draft.includeDiagnostics,
+                        revision: draft.diagnosticsEditRevision
+                    )
                 }
                 stateChanged = true
             }
@@ -10888,6 +10919,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             Self.unresolvedFailedSpillByIncident.removeValue(forKey: id)
             Self.activeEditorAdoptedSlotVersions.removeValue(forKey: id)
             Self.closedVerifiedBackingByIncident.removeValue(forKey: id)
+            if Self.liveSessionDiagnosticsToggleByIncident[id]?.revision == draft.diagnosticsEditRevision {
+                Self.liveSessionDiagnosticsToggleByIncident.removeValue(forKey: id)
+            }
             Self.preservedStates.removeValue(forKey: id)
             Self.spillingEvictedStates.removeValue(forKey: id)
             Self.preservedOrder.removeAll { $0 == id }
@@ -10908,6 +10942,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             Self.unresolvedFailedSpillByIncident.removeValue(forKey: id)
             Self.activeEditorAdoptedSlotVersions.removeValue(forKey: id)
             Self.closedVerifiedBackingByIncident.removeValue(forKey: id)
+            if Self.liveSessionDiagnosticsToggleByIncident[id]?.revision == draft.diagnosticsEditRevision {
+                Self.liveSessionDiagnosticsToggleByIncident.removeValue(forKey: id)
+            }
             Self.preservedStates.removeValue(forKey: id)
             Self.spillingEvictedStates.removeValue(forKey: id)
             Self.preservedOrder.removeAll { $0 == id }

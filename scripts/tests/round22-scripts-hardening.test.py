@@ -97,7 +97,10 @@ def make_disposable_app(path: Path, marker: str = 'v1', with_ext: bool = True, r
     macos.mkdir(parents=True, exist_ok=True)
     res.mkdir(parents=True, exist_ok=True)
     exe = macos / 'FluxMarkdown'
-    exe.write_text(f'#!/bin/bash\n{repair_body}\n', encoding='utf-8')
+    exe.write_text(
+        f'#!/bin/bash\nif [ "${{1:-}}" = "--default-md-state" ]; then echo "{{}}"; exit 0; fi\n{repair_body}\n',
+        encoding='utf-8',
+    )
     exe.chmod(0o755)
     (res / 'marker').write_text(marker, encoding='utf-8')
     info = {

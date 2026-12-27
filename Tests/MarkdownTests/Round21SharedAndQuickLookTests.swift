@@ -555,7 +555,7 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
         XCTAssertTrue(win.hostHandoffRetryButtonForTesting.isHidden, "Direct submission failure must replace stale My Feedback retry button")
         XCTAssertEqual(
             win.statusTextForTesting,
-            ErrorFeedback.text("FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again.")
+            ErrorFeedback.text("Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again.")
         )
         XCTAssertFalse(win.isFailureActionsHiddenForTesting)
         XCTAssertEqual(win.notesTextForTesting, "User edited notes")

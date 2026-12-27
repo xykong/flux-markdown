@@ -432,7 +432,7 @@ final class Round30SharedAndQuickLookTests: XCTestCase {
         let fallbackWin = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: inc4.id))
         openedWindows.append(fallbackWin)
         XCTAssertTrue(
-            fallbackWin.statusTextForTesting.contains("did not confirm"),
+            fallbackWin.statusTextForTesting.contains(ErrorFeedback.text("Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again.")),
             "Q-04: Fallback window must show unconfirmed timeout guidance instead of hard failure: \(fallbackWin.statusTextForTesting)"
         )
         // Untouched retry MUST reuse the exact same operationID because notes were frozen before first dispatch!
