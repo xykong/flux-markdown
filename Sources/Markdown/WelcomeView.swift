@@ -31,6 +31,7 @@ struct WelcomeView: View {
         })
         .onAppear {
             closeIfAnyDocumentIsOpen()
+            preference.observePreferenceChangesNonBlocking { _ in }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification)) { _ in
             closeIfAnyDocumentIsOpen()
@@ -38,7 +39,7 @@ struct WelcomeView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             closeIfAnyDocumentIsOpen()
         }
-        .interfaceLayoutDirection(for: preference.uiLanguage)
+        .interfaceLayoutDirection(for: preference.cachedUILanguage)
     }
 
     private var background: some View {

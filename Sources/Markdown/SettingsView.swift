@@ -157,7 +157,8 @@ struct SettingsView: View {
         }
         .frame(minWidth: Self.preferredWidth, minHeight: Self.preferredHeight)
         .background(SettingsWindowSizer(minSize: NSSize(width: Self.preferredWidth, height: Self.preferredHeight)))
-        .interfaceLayoutDirection(for: preference.uiLanguage)
+        .onAppear { preference.observePreferenceChangesNonBlocking { _ in } }
+        .interfaceLayoutDirection(for: preference.cachedUILanguage)
     }
 
     static func sidebarRowAccessibility(tab: SettingsTab, selectedTab: SettingsTab?) -> SelectableRowAccessibilityState {
@@ -277,7 +278,7 @@ struct AppearanceSettingsView: View {
                 }
                 Spacer()
                 Picker(NSLocalizedString("Contents Position", comment: "Contents position setting"),
-                       selection: Binding(get: { preference.contentsSide }, set: { preference.contentsSide = $0 })) {
+                       selection: Binding(get: { preference.cachedContentsSide }, set: { preference.contentsSide = $0 })) {
                     ForEach(ContentsSidebarSide.allCases) { side in
                         Text(side.displayName).tag(side)
                     }
@@ -297,31 +298,31 @@ struct AppearanceSettingsView: View {
 
             VStack(spacing: 0) {
                 LanguageOptionRow(label: NSLocalizedString("System Default", comment: "Follow OS language"),
-                                  value: "system", current: preference.uiLanguage) {
+                                  value: "system", current: preference.cachedUILanguage) {
                     preference.uiLanguage = "system"
                 }
                 Divider().padding(.leading, 12)
-                LanguageOptionRow(label: "English", value: "en", current: preference.uiLanguage) {
+                LanguageOptionRow(label: "English", value: "en", current: preference.cachedUILanguage) {
                     preference.uiLanguage = "en"
                 }
                 Divider().padding(.leading, 12)
-                LanguageOptionRow(label: "Deutsch", value: "de", current: preference.uiLanguage) {
+                LanguageOptionRow(label: "Deutsch", value: "de", current: preference.cachedUILanguage) {
                     preference.uiLanguage = "de"
                 }
                 Divider().padding(.leading, 12)
-                LanguageOptionRow(label: "Français", value: "fr", current: preference.uiLanguage) {
+                LanguageOptionRow(label: "Français", value: "fr", current: preference.cachedUILanguage) {
                     preference.uiLanguage = "fr"
                 }
                 Divider().padding(.leading, 12)
-                LanguageOptionRow(label: "Español", value: "es", current: preference.uiLanguage) {
+                LanguageOptionRow(label: "Español", value: "es", current: preference.cachedUILanguage) {
                     preference.uiLanguage = "es"
                 }
                 Divider().padding(.leading, 12)
-                LanguageOptionRow(label: "中文", value: "zh", current: preference.uiLanguage) {
+                LanguageOptionRow(label: "中文", value: "zh", current: preference.cachedUILanguage) {
                     preference.uiLanguage = "zh"
                 }
                 Divider().padding(.leading, 12)
-                LanguageOptionRow(label: "العربية", value: "ar", current: preference.uiLanguage) {
+                LanguageOptionRow(label: "العربية", value: "ar", current: preference.cachedUILanguage) {
                     preference.uiLanguage = "ar"
                 }
             }
@@ -332,7 +333,7 @@ struct AppearanceSettingsView: View {
                     .stroke(Color(NSColor.separatorColor), lineWidth: 1)
             )
 
-            if Self.needsRestartForLanguage(currentPreference: preference.uiLanguage, launchPreference: LocalizationManager.launchPreference) {
+            if Self.needsRestartForLanguage(currentPreference: preference.cachedUILanguage, launchPreference: LocalizationManager.launchPreference) {
                 HStack(spacing: 10) {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .foregroundColor(.accentColor)
@@ -459,49 +460,49 @@ struct RenderingSettingsView: View {
                     title: NSLocalizedString("Mermaid Diagrams", comment: "Mermaid toggle title"),
                     subtitle: NSLocalizedString("Flowcharts, sequence diagrams, and more", comment: "Mermaid toggle subtitle"),
                     icon: "point.topleft.down.curvedto.point.bottomright.up",
-                    isOn: Binding(get: { preference.enableMermaid }, set: { preference.enableMermaid = $0 })
+                    isOn: Binding(get: { preference.cachedEnableMermaid }, set: { preference.enableMermaid = $0 })
                 )
                 Divider().padding(.leading, 52)
                 FeatureToggleRow(
                     title: NSLocalizedString("Mathematical Formulas", comment: "Mathematical rendering toggle title"),
                     subtitle: NSLocalizedString("Mathematical expressions and equations", comment: "Mathematical rendering toggle subtitle"),
                     icon: "function",
-                    isOn: Binding(get: { preference.enableKatex }, set: { preference.enableKatex = $0 })
+                    isOn: Binding(get: { preference.cachedEnableKatex }, set: { preference.enableKatex = $0 })
                 )
                 Divider().padding(.leading, 52)
                 FeatureToggleRow(
                     title: NSLocalizedString("Emoji Support", comment: "Emoji toggle title"),
                     subtitle: NSLocalizedString("GitHub flavored emoji codes like :smile:", comment: "Emoji toggle subtitle"),
                     icon: "face.smiling",
-                    isOn: Binding(get: { preference.enableEmoji }, set: { preference.enableEmoji = $0 })
+                    isOn: Binding(get: { preference.cachedEnableEmoji }, set: { preference.enableEmoji = $0 })
                 )
                 Divider().padding(.leading, 52)
                 FeatureToggleRow(
                     title: NSLocalizedString("Typst Math", comment: "Typst toggle title"),
                     subtitle: NSLocalizedString("Typst math expressions in ```typst code blocks", comment: "Typst toggle subtitle"),
                     icon: "x.squareroot",
-                    isOn: Binding(get: { preference.enableTypst }, set: { preference.enableTypst = $0 })
+                    isOn: Binding(get: { preference.cachedEnableTypst }, set: { preference.enableTypst = $0 })
                 )
                 Divider().padding(.leading, 52)
                 FeatureToggleRow(
                     title: NSLocalizedString("Collapse Blockquotes by Default", comment: "Blockquote collapse toggle title"),
                     subtitle: NSLocalizedString("Collapse blockquote sections when opening a document", comment: "Blockquote collapse toggle subtitle"),
                     icon: "text.quote",
-                    isOn: Binding(get: { preference.collapseBlockquotesByDefault }, set: { preference.collapseBlockquotesByDefault = $0 })
+                    isOn: Binding(get: { preference.cachedCollapseBlockquotesByDefault }, set: { preference.collapseBlockquotesByDefault = $0 })
                 )
                 Divider().padding(.leading, 52)
                 FeatureToggleRow(
                     title: NSLocalizedString("Show Line Numbers", comment: "Line numbers toggle title"),
                     subtitle: NSLocalizedString("Display source line numbers in rendered preview and source view", comment: "Line numbers toggle subtitle"),
                     icon: "list.number",
-                    isOn: Binding(get: { preference.showLineNumbers }, set: { preference.showLineNumbers = $0 })
+                    isOn: Binding(get: { preference.cachedShowLineNumbers }, set: { preference.showLineNumbers = $0 })
                 )
                 Divider().padding(.leading, 52)
                 FeatureToggleRow(
                     title: NSLocalizedString("Show Copy Buttons", comment: "Block copy setting"),
                     subtitle: NSLocalizedString("Copy code and quotes. Reload open Quick Look previews to apply.", comment: "Block copy setting description"),
                     icon: "doc.on.doc",
-                    isOn: Binding(get: { preference.showCopyButtons }, set: { preference.showCopyButtons = $0 })
+                    isOn: Binding(get: { preference.cachedShowCopyButtons }, set: { preference.showCopyButtons = $0 })
                 )
                 Divider().padding(.leading, 52)
                 HStack(spacing: 12) {
@@ -522,7 +523,7 @@ struct RenderingSettingsView: View {
 
                     Picker(
                         NSLocalizedString("Default Copy Format (⌘C)", comment: "Default copy format setting title"),
-                        selection: Binding(get: { preference.defaultCopyFormat }, set: { preference.defaultCopyFormat = $0 })
+                        selection: Binding(get: { preference.cachedDefaultCopyFormat }, set: { preference.defaultCopyFormat = $0 })
                     ) {
                         ForEach(DefaultCopyFormat.allCases) { format in
                             Text(format.displayName).tag(format)
@@ -591,7 +592,7 @@ struct EditorSettingsView: View {
                         Text(NSLocalizedString("Font Size", comment: "Font size label"))
                             .font(.system(size: 13))
                         Spacer()
-                        Text("\(Int(preference.baseFontSize))px")
+                        Text("\(Int(preference.cachedBaseFontSize))px")
                             .font(.system(size: 13, weight: .medium, design: .monospaced))
                             .foregroundColor(.accentColor)
                     }
@@ -604,7 +605,7 @@ struct EditorSettingsView: View {
                         Text("A").font(.system(size: 11)).foregroundColor(.secondary).accessibilityHidden(true)
                         Slider(
                             value: Binding(
-                                get: { preference.baseFontSize },
+                                get: { preference.cachedBaseFontSize },
                                 set: { preference.baseFontSize = $0 }
                             ),
                             in: 12...24,
@@ -612,7 +613,7 @@ struct EditorSettingsView: View {
                         )
                         .accentColor(.accentColor)
                         .accessibilityLabel(Text(NSLocalizedString("Font Size", comment: "Font size label")))
-                        .accessibilityValue(Text("\(Int(preference.baseFontSize))px"))
+                        .accessibilityValue(Text("\(Int(preference.cachedBaseFontSize))px"))
                         Text("A").font(.system(size: 20)).foregroundColor(.secondary).accessibilityHidden(true)
                     }
                     .padding(.horizontal, 12)
@@ -638,7 +639,7 @@ struct EditorSettingsView: View {
                         Text(NSLocalizedString("Font Size", comment: "Font size label"))
                             .font(.system(size: 13))
                         Spacer()
-                        Text("\(Int(preference.finderPaneFontSize))px")
+                        Text("\(Int(preference.cachedFinderPaneFontSize))px")
                             .font(.system(size: 13, weight: .medium, design: .monospaced))
                             .foregroundColor(.accentColor)
                     }
@@ -651,7 +652,7 @@ struct EditorSettingsView: View {
                         Text("A").font(.system(size: 11)).foregroundColor(.secondary).accessibilityHidden(true)
                         Slider(
                             value: Binding(
-                                get: { preference.finderPaneFontSize },
+                                get: { preference.cachedFinderPaneFontSize },
                                 set: { preference.finderPaneFontSize = $0 }
                             ),
                             in: 10...24,
@@ -659,7 +660,7 @@ struct EditorSettingsView: View {
                         )
                         .accentColor(.accentColor)
                         .accessibilityLabel(Text(NSLocalizedString("Finder Preview Font Size", comment: "Finder pane font size section title")))
-                        .accessibilityValue(Text("\(Int(preference.finderPaneFontSize))px"))
+                        .accessibilityValue(Text("\(Int(preference.cachedFinderPaneFontSize))px"))
                         Text("A").font(.system(size: 20)).foregroundColor(.secondary).accessibilityHidden(true)
                     }
                     .padding(.horizontal, 12)
@@ -711,7 +712,7 @@ struct EditorSettingsView: View {
     }
 
     private func CodeThemeRow(name: String, id: String, color: Color) -> some View {
-        let a11y = Self.codeThemeRowAccessibility(name: name, id: id, current: preference.codeHighlightTheme)
+        let a11y = Self.codeThemeRowAccessibility(name: name, id: id, current: preference.cachedCodeHighlightTheme)
         let isSelected = a11y.isSelected
         return Button(action: { preference.codeHighlightTheme = id }) {
             HStack(spacing: 10) {
@@ -1433,7 +1434,8 @@ final class AppRelaunchCoordinator: ObservableObject {
     private let presentFailure: (ErrorIncident, String, @escaping () -> Void) -> Void
     private let presentHistoryWarning: (ErrorIncident, Bool, @escaping () -> Void) -> Void
     private let deferLaunchUntilTerminationConfirmed: Bool
-    private let synchronizeStandardDefaults: () -> Bool
+    private let synchronizeStandardDefaults: @Sendable () -> Bool
+    private let standardDefaultsSyncTimeout: TimeInterval
 
     init(
         flushPreferences: ((@escaping (Bool) -> Void) -> Void)? = nil,
@@ -1456,7 +1458,8 @@ final class AppRelaunchCoordinator: ObservableObject {
             )
         },
         deferLaunchUntilTerminationConfirmed: Bool = false,
-        synchronizeStandardDefaults: @escaping () -> Bool = { UserDefaults.standard.synchronize() }
+        synchronizeStandardDefaults: @escaping @Sendable () -> Bool = { UserDefaults.standard.synchronize() },
+        standardDefaultsSyncTimeout: TimeInterval = 2.5
     ) {
         if let flushPreferencesDetailed {
             self.flushPreferencesDetailed = flushPreferencesDetailed
@@ -1481,14 +1484,53 @@ final class AppRelaunchCoordinator: ObservableObject {
         self.presentHistoryWarning = presentHistoryWarning
         self.deferLaunchUntilTerminationConfirmed = deferLaunchUntilTerminationConfirmed
         self.synchronizeStandardDefaults = synchronizeStandardDefaults
+        self.standardDefaultsSyncTimeout = max(0.05, standardDefaultsSyncTimeout)
     }
 
-    private func presentPreferenceSaveFailure() {
+    /// Runs `UserDefaults.standard.synchronize()` off the main actor under a bounded wall-clock
+    /// deadline so slow or wedged cfprefsd storage never freezes the UI before or during quit (R42 Host F-11).
+    private func synchronizeStandardDefaultsOffMain(
+        completion: @escaping @MainActor (Bool, Error?) -> Void
+    ) {
+        let syncBlock = synchronizeStandardDefaults
+        let timeoutSeconds = standardDefaultsSyncTimeout
+        final class SyncOnceBox: @unchecked Sendable {
+            let lock = NSLock()
+            var settled = false
+            func claim() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !settled else { return false }
+                settled = true
+                return true
+            }
+        }
+        let once = SyncOnceBox()
+        let timeoutWork = DispatchWorkItem {
+            guard once.claim() else { return }
+            let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+            Task { @MainActor in
+                completion(false, timeoutErr)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutWork)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = syncBlock()
+            guard once.claim() else { return }
+            timeoutWork.cancel()
+            Task { @MainActor in
+                completion(ok, nil)
+            }
+        }
+    }
+
+    private func presentPreferenceSaveFailure(error: Error? = nil) {
         activeRequestID = nil
         awaitingHistoryWarningRequestID = nil
         isRelaunching = false
         pendingConfirmedBundleURL = nil
-        let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
+        // R42 Host F-10: Capture from cached preferences so stalled storage never blocks error recovery.
+        let incident = ErrorFeedback.capture(.relaunch, error: error, reason: .operationFailed, stage: "preference-save", useCachedPreferences: true)
         presentFailure(incident, "Try Again") { [weak self] in
             self?.requestRelaunch()
         }
@@ -1497,36 +1539,38 @@ final class AppRelaunchCoordinator: ObservableObject {
     private func continueRelaunchAfterPreferencesSaved(requestID: UUID) {
         guard activeRequestID == requestID else { return }
         isRelaunching = true
-        // H-13: Gate both deferred and immediate relaunch branches on standard UserDefaults
-        // synchronization so unconfirmed standard-domain selections route through preference-save
-        // recovery instead of relaunching with unconfirmed settings.
-        guard synchronizeStandardDefaults() else {
-            presentPreferenceSaveFailure()
-            return
-        }
-        let bundleURL = Bundle.main.bundleURL
-        if deferLaunchUntilTerminationConfirmed {
-            // Defer launching the replacement instance until `applicationShouldTerminate`
-            // confirms termination, so cancelling quit never leaves two live host apps (H10-21).
-            pendingConfirmedBundleURL = bundleURL
-            terminateApp()
-            return
-        }
-        launchReplacement(bundleURL) { [weak self] succeeded, error in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeRequestID == requestID else { return }
-                if succeeded {
-                    self.terminateApp()
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.activeRequestID == requestID else { return }
+        // H-13 & R42 Host F-11: Verify standard UserDefaults synchronization OFF the main actor
+        // under a bounded deadline, rechecking request identity on completion.
+        synchronizeStandardDefaultsOffMain { [weak self] synced, syncError in
+            guard let self, self.activeRequestID == requestID else { return }
+            guard synced else {
+                self.presentPreferenceSaveFailure(error: syncError)
+                return
+            }
+            let bundleURL = Bundle.main.bundleURL
+            if self.deferLaunchUntilTerminationConfirmed {
+                // Defer launching the replacement instance until `applicationShouldTerminate`
+                // confirms termination, so cancelling quit never leaves two live host apps (H10-21).
+                self.pendingConfirmedBundleURL = bundleURL
+                self.terminateApp()
+                return
+            }
+            self.launchReplacement(bundleURL) { [weak self] succeeded, error in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeRequestID == requestID else { return }
+                    if succeeded {
+                        self.terminateApp()
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.activeRequestID == requestID else { return }
+                            self.isRelaunching = false
+                        }
+                    } else {
+                        self.activeRequestID = nil
                         self.isRelaunching = false
-                    }
-                } else {
-                    self.activeRequestID = nil
-                    self.isRelaunching = false
-                    let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch")
-                    self.presentFailure(incident, "Quit FluxMarkdown") { [weak self] in
-                        self?.terminateApp()
+                        let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch", useCachedPreferences: true)
+                        self.presentFailure(incident, "Quit FluxMarkdown") { [weak self] in
+                            self?.terminateApp()
+                        }
                     }
                 }
             }
@@ -1547,7 +1591,7 @@ final class AppRelaunchCoordinator: ObservableObject {
                     self.awaitingHistoryWarningRequestID = nil
                     self.isRelaunching = false
                     self.pendingConfirmedBundleURL = nil
-                    let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
+                    let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save", useCachedPreferences: true)
                     self.presentFailure(incident, "Try Again") { [weak self] in
                         self?.requestRelaunch()
                     }
@@ -1561,7 +1605,7 @@ final class AppRelaunchCoordinator: ObservableObject {
                     self.isRelaunching = false
                     self.pendingConfirmedBundleURL = nil
                     self.awaitingHistoryWarningRequestID = requestID
-                    let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "diagnostic-history-save")
+                    let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "diagnostic-history-save", useCachedPreferences: true)
                     self.presentHistoryWarning(incident, result.historyUnreadableOnDisk) { [weak self] in
                         guard let self,
                               self.activeRequestID == requestID,
@@ -1595,40 +1639,53 @@ final class AppRelaunchCoordinator: ObservableObject {
             completion(true)
             return
         }
-        // H-13: Re-verify standard-domain synchronization right before launching the replacement
-        // after confirmed termination so unconfirmed selections cancel quit and present recovery.
-        guard synchronizeStandardDefaults() else {
-            presentPreferenceSaveFailure()
-            completion(false)
-            return
-        }
-        pendingConfirmedBundleURL = nil
-        launchReplacement(bundleURL) { [weak self] succeeded, error in
-            Task { @MainActor [weak self] in
-                guard let self else {
-                    completion(succeeded)
-                    return
-                }
-                if succeeded {
-                    completion(true)
-                } else {
-                    self.activeRequestID = nil
-                    self.isRelaunching = false
-                    let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch")
-                    var completionDelivered = false
-                    var userChoseQuitSynchronously = false
-                    self.presentFailure(incident, "Quit FluxMarkdown") { [weak self] in
-                        self?.pendingConfirmedBundleURL = nil
-                        if !completionDelivered {
-                            userChoseQuitSynchronously = true
-                        } else {
-                            DispatchQueue.main.async { [weak self] in
-                                self?.terminateApp()
+        let capturedRequestID = activeRequestID
+        // H-13 & R42 Host F-11: Re-verify standard-domain synchronization OFF the main actor under
+        // a bounded deadline right before launching the replacement so slow defaults never freeze
+        // the termination reply and cancelled requests never launch a late replacement.
+        synchronizeStandardDefaultsOffMain { [weak self] synced, syncError in
+            guard let self else {
+                completion(false)
+                return
+            }
+            guard self.activeRequestID == capturedRequestID,
+                  self.pendingConfirmedBundleURL == bundleURL else {
+                completion(false)
+                return
+            }
+            guard synced else {
+                self.presentPreferenceSaveFailure(error: syncError)
+                completion(false)
+                return
+            }
+            self.pendingConfirmedBundleURL = nil
+            self.launchReplacement(bundleURL) { [weak self] succeeded, error in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        completion(succeeded)
+                        return
+                    }
+                    if succeeded {
+                        completion(true)
+                    } else {
+                        self.activeRequestID = nil
+                        self.isRelaunching = false
+                        let incident = ErrorFeedback.capture(.relaunch, error: error, stage: "relaunch", useCachedPreferences: true)
+                        var completionDelivered = false
+                        var userChoseQuitSynchronously = false
+                        self.presentFailure(incident, "Quit FluxMarkdown") { [weak self] in
+                            self?.pendingConfirmedBundleURL = nil
+                            if !completionDelivered {
+                                userChoseQuitSynchronously = true
+                            } else {
+                                DispatchQueue.main.async { [weak self] in
+                                    self?.terminateApp()
+                                }
                             }
                         }
+                        completionDelivered = true
+                        completion(userChoseQuitSynchronously)
                     }
-                    completionDelivered = true
-                    completion(userChoseQuitSynchronously)
                 }
             }
         }

@@ -1375,7 +1375,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         primaryAction: FollowUpFailure.PrimaryAction = .defaultForKey,
         issueNumber: Int? = nil
     ) {
-        let incident = ErrorFeedback.capture(kind, error: error, reason: .operationFailed, stage: stage)
+        // R42 Host F-10: Capture follow-up failures from cached preferences so stalled storage
+        // never blocks error presentation on the main actor.
+        let incident = ErrorFeedback.capture(kind, error: error, reason: .operationFailed, stage: stage, useCachedPreferences: true)
         scopedFailures[key] = FollowUpFailure(
             key: key,
             incident: incident,
@@ -6309,7 +6311,7 @@ private struct FeedbackFollowUpView: View {
         }
         }
         .frame(minWidth: 460, minHeight: 320)
-        .interfaceLayoutDirection(for: preference.uiLanguage)
+        .interfaceLayoutDirection(for: preference.cachedUILanguage)
     }
 }
 

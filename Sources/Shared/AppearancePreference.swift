@@ -703,6 +703,44 @@ public class AppearancePreference: ObservableObject {
         Self.validatedUILanguage(sharedStore.cachedSnapshot()[uiLanguageKey] as? String)
     }
 
+    /// Validated in-memory cached view getters with ZERO synchronous disk I/O (R42 Host F-09).
+    var cachedContentsSide: ContentsSidebarSide {
+        ContentsSidebarSide(rawValue: sharedStore.cachedSnapshot()[contentsSideKey] as? String ?? "right") ?? .right
+    }
+    var cachedBaseFontSize: Double {
+        Self.validatedBaseFontSize(sharedStore.cachedSnapshot()[baseFontSizeKey])
+    }
+    var cachedFinderPaneFontSize: Double {
+        Self.validatedFinderPaneFontSize(sharedStore.cachedSnapshot()[finderPaneFontSizeKey])
+    }
+    var cachedCodeHighlightTheme: String {
+        Self.validatedCodeHighlightTheme(sharedStore.cachedSnapshot()[codeHighlightThemeKey])
+    }
+    var cachedEnableMermaid: Bool {
+        Self.validatedBool(sharedStore.cachedSnapshot()[enableMermaidKey], defaultValue: true)
+    }
+    var cachedEnableKatex: Bool {
+        Self.validatedBool(sharedStore.cachedSnapshot()[enableKatexKey], defaultValue: true)
+    }
+    var cachedEnableEmoji: Bool {
+        Self.validatedBool(sharedStore.cachedSnapshot()[enableEmojiKey], defaultValue: true)
+    }
+    var cachedEnableTypst: Bool {
+        Self.validatedBool(sharedStore.cachedSnapshot()[enableTypstKey], defaultValue: true)
+    }
+    var cachedCollapseBlockquotesByDefault: Bool {
+        Self.validatedBool(sharedStore.cachedSnapshot()[collapseBlockquotesByDefaultKey], defaultValue: false)
+    }
+    var cachedShowLineNumbers: Bool {
+        Self.validatedBool(sharedStore.cachedSnapshot()[showLineNumbersKey], defaultValue: false)
+    }
+    var cachedShowCopyButtons: Bool {
+        Self.validatedBool(sharedStore.cachedSnapshot()[showCopyButtonsKey], defaultValue: true)
+    }
+    var cachedDefaultCopyFormat: DefaultCopyFormat {
+        DefaultCopyFormat(rawValue: sharedStore.cachedSnapshot()[defaultCopyFormatKey] as? String ?? DefaultCopyFormat.richText.rawValue) ?? .richText
+    }
+
     /// Coherent in-memory snapshot of rendering settings with ZERO synchronous disk I/O so SwiftUI
     /// scene updates and `MarkdownWebView.executeRender` never block the main thread on stalled storage (H-07).
     struct RenderPreferencesSnapshot: Equatable {

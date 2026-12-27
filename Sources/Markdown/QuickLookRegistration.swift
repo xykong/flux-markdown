@@ -2650,16 +2650,27 @@ enum QuickLookRegistration {
             }
             if let explicitRoles = explicitEditorRoles?[uti] {
                 let pre = preRegisterRoles[uti]
-                func resolveRole(saved: String?, live: String?) -> String? {
+                let savedAll = explicitRoles["all"]
+                func resolveRole(saved: String?, live: String?, fallbackAll: String?) -> String? {
                     if preserveConcurrentExplicitEditors, let live, !isSelfApp(live), !sameApp(live, saved) {
                         return live
                     }
-                    return saved ?? live
+                    if let saved {
+                        return saved
+                    }
+                    // R42 Host F-04: When a sparse `role-handlers` snapshot supplies an external
+                    // `all` default and omits `viewer`/`editor`, apply `all` whenever live is nil
+                    // or FluxMarkdown while still preserving explicit self choices and distinct
+                    // live third-party handlers.
+                    if let fallbackAll, !isSelfApp(fallbackAll), (live == nil || isSelfApp(live)) {
+                        return fallbackAll
+                    }
+                    return live
                 }
                 return EditorRoleHandlers(
-                    all: resolveRole(saved: explicitRoles["all"], live: pre?.all),
-                    viewer: resolveRole(saved: explicitRoles["viewer"], live: pre?.viewer),
-                    editor: resolveRole(saved: explicitRoles["editor"], live: pre?.editor)
+                    all: resolveRole(saved: savedAll, live: pre?.all, fallbackAll: nil),
+                    viewer: resolveRole(saved: explicitRoles["viewer"], live: pre?.viewer, fallbackAll: savedAll),
+                    editor: resolveRole(saved: explicitRoles["editor"], live: pre?.editor, fallbackAll: savedAll)
                 )
             }
             let pre = preRegisterRoles[uti] ?? EditorRoleHandlers(all: targets[uti], viewer: nil, editor: nil)

@@ -178,15 +178,16 @@ case .registerOnly:
 case .gui:
     let applicationLanguagesBeforeBootstrap = DiagnosticEnvironment.applicationLanguages()
 
-    // Install the runtime localization swizzle and apply the persisted language
-    // preference before any view, menu or scene is built.
-    LocalizationManager.bootstrap(initialPreference: AppearancePreference.shared.uiLanguage)
+    // R42 Host F-09: Resolve the initial persisted preference snapshot ONCE and use cached
+    // in-memory reads during GUI launch instead of re-entering synchronous store `stat`/reloads.
+    let preference = AppearancePreference.shared
+    let initialLanguage = preference.cachedUILanguage
+    LocalizationManager.bootstrap(initialPreference: initialLanguage)
 
     // Install the AppKit restore override before SwiftUI creates its application singleton.
     _ = LaunchRestorationApplication.shared
-    let preference = AppearancePreference.shared
-    var environment = DiagnosticEnvironment.current()
+    var environment = DiagnosticEnvironment.current(languagePreference: initialLanguage)
     environment["applicationLanguagesBeforeBootstrap"] = applicationLanguagesBeforeBootstrap
-    preference.history?.startSession(settings: preference.diagnosticSettings, environment: environment)
+    preference.history?.startSession(settings: preference.cachedDiagnosticSettings, environment: environment)
     MarkdownApp.main()
 }

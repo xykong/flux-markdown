@@ -31,8 +31,11 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
     override func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
         // Close Sparkle's checking/progress windows before presenting recovery.
         dismissUpdateInstallation()
-        let draft = IncidentDraft(ErrorFeedback.capture(.update, error: error, targetVersion: targetVersionProvider()))
-        let response = presentRecovery(UpdateRecoveryPanel(draft: draft))
+        // R42 Host F-10: Capture update error diagnostics & panel direction from cached preferences
+        // so a stalled home volume never freezes manual update recovery.
+        let cachedLang = ErrorFeedback.preferenceProvider().cachedUILanguage
+        let draft = IncidentDraft(ErrorFeedback.capture(.update, error: error, targetVersion: targetVersionProvider(), useCachedPreferences: true))
+        let response = presentRecovery(UpdateRecoveryPanel(draft: draft, languagePreference: cachedLang))
         var shouldReportAfterAcknowledgement = (response == .alertSecondButtonReturn)
         let shouldPrepareMaterialsAfterAcknowledgement = (response == UpdateRecoveryPanel.materialsResponse)
         defer {
@@ -161,7 +164,7 @@ final class UpdateRecoveryPanel: NSObject {
 
     init(
         draft: IncidentDraft,
-        languagePreference: String = ErrorFeedback.preferenceProvider().uiLanguage,
+        languagePreference: String = ErrorFeedback.preferenceProvider().cachedUILanguage,
         visibleScreenFrameProvider: (() -> CGRect?)? = nil
     ) {
         self.draftForTesting = draft

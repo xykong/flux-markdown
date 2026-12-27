@@ -588,7 +588,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private static var maxPreservedByteBudget: Int { maxPreservedByteBudgetForTesting ?? (24 * 1024 * 1024) }
     private static var maxSpillEntryBytes: Int { maxSpillEntryBytesForTesting ?? (48 * 1024 * 1024) }
     private static var maxSpillTotalBytes: Int { maxSpillTotalBytesForTesting ?? (64 * 1024 * 1024) }
-    private static var busyOperationTimeout: TimeInterval { max(0.02, busyOperationTimeoutForTesting ?? 10.0) }
+    static var busyOperationTimeout: TimeInterval { max(0.02, busyOperationTimeoutForTesting ?? 10.0) }
     /// Serialized background worker owning spill I/O; tracked by identity so timeouts rotate
     /// ONLY the currently active queue and release abandoned worker slots as each queue drains (H15-16, H22-41, H24-16).
     private final class SpillWorkerQueue: @unchecked Sendable {
@@ -7111,7 +7111,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     } else {
                         self.presentPendingSiblingCleanupRecoveryIfNeeded()
                     }
-                    GeneralFeedbackDraftStore.shared.markRecoveredDraftLoadCompleted(for: id)
+                    GeneralFeedbackDraftStore.shared.markRecoveredDraftLoadCompleted(for: id, wasEmpty: true)
                     self.syncSpillRecoveryVisibility()
                     self.updateActionAvailability()
                     self.resumePendingCloseIfReady()
@@ -7539,7 +7539,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     } else {
                         self.presentPendingSiblingCleanupRecoveryIfNeeded()
                     }
-                    GeneralFeedbackDraftStore.shared.markRecoveredDraftLoadCompleted(for: id)
+                    GeneralFeedbackDraftStore.shared.markRecoveredDraftLoadCompleted(for: id, wasEmpty: true)
                     self.syncSpillRecoveryVisibility()
                     self.resumePendingCloseIfReady()
                     return
@@ -9301,7 +9301,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             self.cancelPendingCloseLeavingWindowOpen()
             self.setStatus(.key("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample."))
             let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
-            self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: timeoutErr, reason: .operationFailed, stage: "material-read"))
+            self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: timeoutErr, reason: .operationFailed, stage: "material-read", useCachedPreferences: true))
             self.updateActionAvailability()
         }
         activeDocumentChooseWatchdog = watchdog
@@ -10060,7 +10060,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             self.zipOperationRevision &+= 1
             self.setStatus(.key("Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample.", tone: .error))
             let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
-            self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: timeoutErr, reason: .operationFailed, stage: "material-package"))
+            self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: timeoutErr, reason: .operationFailed, stage: "material-package", useCachedPreferences: true))
             self.updateActionAvailability()
         }
         activePrepareZIPWatchdog = prepareWatchdog

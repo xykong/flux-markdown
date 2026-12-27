@@ -2572,7 +2572,10 @@ struct MarkdownWebView: NSViewRepresentable {
             activeExternalEditorCancel = nil
             externalEditorAttemptSequence &+= 1
             let attemptSeq = externalEditorAttemptSequence
-            let capturedScope = errorRegistry.scope
+            // R42 Host F-16: Bind external editor launch completion/timeout to document identity
+            // (`documentURLIdentityGeneration`) and URL rather than renderer `errorRegistry.scope`,
+            // so switching Preview <-> Source on the same document does not hide a failed launch.
+            let capturedDocIdentityGen = documentURLIdentityGeneration
             var settled = false
             var timeoutWork: DispatchWorkItem?
 
@@ -2586,8 +2589,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     self.activeExternalEditorCancel = nil
                 }
                 guard self.externalEditorAttemptSequence == attemptSeq,
+                      self.documentURLIdentityGeneration == capturedDocIdentityGen,
                       self.currentFileURL == url,
-                      self.errorRegistry.scope == capturedScope else { return }
+                      self.currentWebView != nil else { return }
                 guard error != nil || status != 0 else { return }
                 // Preserve nonzero external-editor exit status in a dedicated safe error domain so
                 // feedback incidents record the exit code distinctly from launch/POSIX errors (H24-37).
@@ -3782,6 +3786,38 @@ struct MarkdownWebView: NSViewRepresentable {
                     dispatchNextThemeUpdate(in: webView)
                 }
                 return
+            }
+
+            // R42 Host F-15: Skip redundant full Source renders when only an independent setter
+            // (such as Default Copy Format or Contents Position) changed on an already-healthy,
+            // committed Source view, preserving DOM selection, diff marks, and export generation.
+            if !forceFullRender,
+               viewMode == .source,
+               lastViewMode == .source,
+               !renderingPositionContent,
+               isDOMMountedForCurrentURL,
+               committedDOMFileURL == fileURL,
+               lastCommittedNativeGeneration == requestedNativeGeneration,
+               lastRenderedContent.utf8.elementsEqual(content.utf8),
+               fileURL == lastRenderedFileURL,
+               lastRenderedTruncated == (diskIsTruncated ?? modelIsTruncated),
+               lastRenderedFeatures == features,
+               collapseBlockquotesByDefault == lastCollapseBlockquotesByDefault,
+               showLineNumbers == lastShowLineNumbers,
+               showCopyButtons == lastShowCopyButtons,
+               !themeSyncFailed,
+               inFlightThemeTarget == nil {
+                let resolvedTheme = WebRendererHost.resolvedTheme(for: webView)
+                let target = ResolvedThemeTarget(mode: appearanceMode, resolvedTheme: resolvedTheme)
+                let hasPendingRenderFailure = webView.subviews.compactMap { $0 as? IncidentNotice }.contains {
+                    !$0.isFallbackOverlay && ($0.failureKind == .renderer || $0.failureKind == .source)
+                }
+                if lastAppliedThemeTarget == target,
+                   (requestedThemeTarget == nil || requestedThemeTarget == target),
+                   !hasPendingRenderFailure {
+                    for cb in reloadCompletions { cb(true) }
+                    return
+                }
             }
 
             os_log("🟡 FULL RENDER: viewMode=%{public}@ lastViewMode was=%{public}@", log: logger, type: .debug, String(describing: viewMode), String(describing: lastViewMode))

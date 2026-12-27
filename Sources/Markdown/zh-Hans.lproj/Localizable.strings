@@ -929,6 +929,11 @@
 "An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Open FluxMarkdown and choose Keep Disabled Setting, or re-enable the extension in System Settings > Login Items & Extensions > Quick Look before retrying `FluxMarkdown --repair-quicklook`." = "上一次快速查看修复未正常完成，且快速查看扩展当前已在“系统设置”中被显式停用。请打开 FluxMarkdown 并选择“保留已停用设置”，或先在“系统设置 > 登录项与扩展 > 快速查看”中重新启用扩展后再重试 `FluxMarkdown --repair-quicklook`。";
 
 "Usage: FluxMarkdown --reconcile-editor-state <path>" = "用法：FluxMarkdown --reconcile-editor-state <path>";
+"Unexpected option after --reconcile-editor-state; use `--` or `./--name` before filenames starting with `--`." = "--reconcile-editor-state 后出现了意外选项；对于以 `--` 开头的文件名，请在前面使用 `--` 或 `./--name`。";
+"The previously saved draft file could not be found on disk. Any new edits you typed were kept. Rescan saved drafts or report this problem." = "磁盘上找不到先前保存的草稿文件。您新输入的内容已保留。请重新扫描已保存的草稿或报告此问题。";
+"Rescan Saved Drafts" = "重新扫描已保存草稿";
+"Previously saved draft is still loading from disk. Wait for it to finish before saving a complete report." = "先前保存的草稿仍在从磁盘加载，请等待加载完成后再保存完整报告。";
+"Your previous saved draft is still loading from disk. Start a new report while keeping it recoverable, or cancel to wait for it to finish loading." = "先前保存的草稿仍在从磁盘加载。您可以新建报告并保留该草稿以便恢复，或取消并等待其加载完成。";
 "Check the command syntax and retry `FluxMarkdown --reconcile-editor-state <path>` with a readable baseline file." = "请检查命令语法，并提供可读的基线文件后重试 `FluxMarkdown --reconcile-editor-state <path>`。";
 "Another Quick Look repair or editor reconciliation is currently holding the lock. Wait a moment and retry `FluxMarkdown --reconcile-editor-state <path>`." = "另一个 Quick Look 修复或默认编辑器对账操作正在持有锁。请稍候再重试 `FluxMarkdown --reconcile-editor-state <path>`。";
 "Could not read or validate the editor baseline file. Check that the file exists, is readable, and contains a valid baseline, then retry `FluxMarkdown --reconcile-editor-state <path>`." = "无法读取或校验默认编辑器基线文件。请确认文件存在、可读且包含有效基线后，重试 `FluxMarkdown --reconcile-editor-state <path>`。";

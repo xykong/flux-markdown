@@ -713,7 +713,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     } else {
                         quitStage = "quit-save"
                     }
-                    let frozenIncident = ErrorFeedback.capture(.general, reason: .operationFailed, stage: quitStage)
+                    // R42 Host F-10: Capture quit-timeout diagnostics strictly from cached preferences
+                    // so a stalled preference store never freezes the termination decision alert.
+                    let frozenIncident = ErrorFeedback.capture(.general, reason: .operationFailed, stage: quitStage, useCachedPreferences: true)
                     let frozenDraft = IncidentDraft(frozenIncident)
 
                     let alert = NSAlert()

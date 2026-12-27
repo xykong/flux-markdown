@@ -31,6 +31,8 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     private var lastQueryCompleted = false
     private var lastQueryFailureStatus: Int32?
     private var isProgrammaticClose = false
+    private var preparedExtensionInfo: (executableURL: URL, version: String, build: String)?
+    private var activeSetupTimeoutWorkItem: DispatchWorkItem?
 
     /// Test-injectable UserDefaults store so tests never write `quickLookLastProbe*` into `UserDefaults.standard`.
     var defaultsStoreForTesting: UserDefaults?
@@ -43,6 +45,12 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     /// Test-injectable extension bundle metadata so hidden XCTest runs exercise all 8 polls
     /// even when the test host bundle does not embed `MarkdownPreview.appex` (H17-31).
     var extensionInfoProviderForTesting: (() -> (executableURL: URL, version: String, build: String)?)?
+    /// R42 Host F-12: Test-injectable bounded off-main fixture setup/cleanup hooks and timeouts.
+    var createDirectoryForTesting: ((URL) throws -> Void)?
+    var writeFixtureForTesting: ((String, URL) throws -> Void)?
+    var removeDirectoryForTesting: ((URL) throws -> Void)?
+    var setupTimeoutForTesting: TimeInterval?
+    var cleanupTimeoutForTesting: TimeInterval?
 
     private var defaultsStore: UserDefaults { defaultsStoreForTesting ?? .standard }
 
@@ -86,34 +94,122 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         completedQueryCount = 0
         lastQueryCompleted = false
         lastQueryFailureStatus = nil
-        do {
-            // Use an exclusive per-run directory keyed by internal runID so concurrent runs
-            // with the same caller-supplied probeToken never share or delete each other's files.
-            let directory = FileManager.default.temporaryDirectory
-                .appendingPathComponent("FluxMarkdown-QuickLook-\(token)-\(runID.uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            self.directory = directory
-            let nonce = runID.uuidString
-            let file = directory.appendingPathComponent(QuickLookProbeEvidence.filename(token: token, nonce: nonce))
-            try QuickLookProbeEvidence.fixture(nonce: nonce).write(to: file, atomically: true, encoding: .utf8)
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
-                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-            window.title = NSLocalizedString("Test Quick Look", comment: "QuickLook self-test")
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-            guard let preview = QLPreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), style: .normal) else {
-                finish(.setupFailed); return
+        preparedExtensionInfo = nil
+        activeSetupTimeoutWorkItem?.cancel()
+        activeSetupTimeoutWorkItem = nil
+
+        // R42 Host F-12: Perform fixture directory creation, atomic file write, and immutable
+        // extension bundle inspection OFF the main thread under a bounded deadline so slow
+        // temporary storage never freezes AppKit or blocks the CLI exit path.
+        let capturedRunID = runID
+        let capturedToken = token
+        let nonce = capturedRunID.uuidString
+        let targetDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FluxMarkdown-QuickLook-\(capturedToken)-\(nonce)", isDirectory: true)
+        let targetFile = targetDirectory.appendingPathComponent(QuickLookProbeEvidence.filename(token: capturedToken, nonce: nonce))
+        let fixtureText = QuickLookProbeEvidence.fixture(nonce: nonce)
+        let createDir = createDirectoryForTesting ?? { url in
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        }
+        let writeFixture = writeFixtureForTesting ?? { text, url in
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        let removeDir = removeDirectoryForTesting ?? { url in
+            try FileManager.default.removeItem(at: url)
+        }
+        let extInfoProvider = extensionInfoProviderForTesting
+        let hasCustomPollRunner = (pollRunnerForTesting != nil)
+        let mainBundleURL = Bundle.main.bundleURL
+
+        let setupTimeout = max(0.05, setupTimeoutForTesting ?? 5.0)
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == newGen, self.completion != nil else { return }
+            self.activeSetupTimeoutWorkItem = nil
+            self.finish(.setupFailed)
+        }
+        activeSetupTimeoutWorkItem = timeoutItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + setupTimeout, execute: timeoutItem)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var createdDirectory = false
+            do {
+                guard self?.isGenerationActive(newGen) == true else { return }
+                try createDir(targetDirectory)
+                createdDirectory = true
+                guard self?.isGenerationActive(newGen) == true else {
+                    try? removeDir(targetDirectory)
+                    return
+                }
+                try writeFixture(fixtureText, targetFile)
+                guard self?.isGenerationActive(newGen) == true else {
+                    try? removeDir(targetDirectory)
+                    return
+                }
+                let resolvedExtInfo: (executableURL: URL, version: String, build: String)?
+                if hasCustomPollRunner {
+                    resolvedExtInfo = nil
+                } else if let extInfoProvider {
+                    resolvedExtInfo = extInfoProvider()
+                } else {
+                    let extensionURL = mainBundleURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
+                    if let bundle = Bundle(url: extensionURL),
+                       let bundleExecutableURL = bundle.executableURL,
+                       let bundleVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                       let bundleBuild = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+                        resolvedExtInfo = (bundleExecutableURL, bundleVersion, bundleBuild)
+                    } else {
+                        resolvedExtInfo = nil
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard let self else {
+                        try? removeDir(targetDirectory)
+                        return
+                    }
+                    guard self.generation == newGen, self.completion != nil else {
+                        DispatchQueue.global(qos: .utility).async {
+                            try? removeDir(targetDirectory)
+                        }
+                        return
+                    }
+                    self.activeSetupTimeoutWorkItem?.cancel()
+                    self.activeSetupTimeoutWorkItem = nil
+                    self.directory = targetDirectory
+                    self.preparedExtensionInfo = resolvedExtInfo
+                    if !hasCustomPollRunner && resolvedExtInfo == nil {
+                        self.finish(.setupFailed)
+                        return
+                    }
+                    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+                                          styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+                    window.title = NSLocalizedString("Test Quick Look", comment: "QuickLook self-test")
+                    window.isReleasedWhenClosed = false
+                    window.delegate = self
+                    guard let preview = QLPreviewView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), style: .normal) else {
+                        self.finish(.setupFailed); return
+                    }
+                    self.window = window; self.preview = preview
+                    preview.autoresizingMask = [.width, .height]
+                    window.contentView = preview
+                    preview.previewItem = targetFile as NSURL
+                    if !FeedbackPanelStyle.isRunningUnderXCTest {
+                        window.center(); window.makeKeyAndOrderFront(nil)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    self.poll()
+                }
+            } catch {
+                if createdDirectory {
+                    try? removeDir(targetDirectory)
+                }
+                DispatchQueue.main.async {
+                    guard let self, self.generation == newGen, self.completion != nil else { return }
+                    self.activeSetupTimeoutWorkItem?.cancel()
+                    self.activeSetupTimeoutWorkItem = nil
+                    self.finish(.setupFailed)
+                }
             }
-            self.window = window; self.preview = preview
-            preview.autoresizingMask = [.width, .height]
-            window.contentView = preview
-            preview.previewItem = file as NSURL
-            if !FeedbackPanelStyle.isRunningUnderXCTest {
-                window.center(); window.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-            }
-            poll()
-        } catch { finish(.setupFailed) }
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -140,12 +236,50 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     private func invalidateActiveGenerationAndCancelScheduledPoll() {
         let nextGen = UUID()
         generation = nextGen
+        activeSetupTimeoutWorkItem?.cancel()
+        activeSetupTimeoutWorkItem = nil
         pollStateLock.lock()
         activeGeneration = nextGen
         let pending = pendingPollWorkItem
         pendingPollWorkItem = nil
         pollStateLock.unlock()
         pending?.cancel()
+    }
+
+    private func cleanupDirectoryOffMainAndComplete(_ dirToRemove: URL?, completion: ((Outcome) -> Void)?, outcome: Outcome) {
+        guard let dirToRemove else {
+            completion?(outcome)
+            return
+        }
+        let removeDir = removeDirectoryForTesting ?? { url in
+            try FileManager.default.removeItem(at: url)
+        }
+        let cleanupTimeout = max(0.05, cleanupTimeoutForTesting ?? 2.0)
+        final class CleanupOnceBox: @unchecked Sendable {
+            let lock = NSLock()
+            var delivered = false
+            func claim() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !delivered else { return false }
+                delivered = true
+                return true
+            }
+        }
+        let once = CleanupOnceBox()
+        let deadlineItem = DispatchWorkItem {
+            guard once.claim() else { return }
+            completion?(outcome)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + cleanupTimeout, execute: deadlineItem)
+        DispatchQueue.global(qos: .utility).async {
+            try? removeDir(dirToRemove)
+            guard once.claim() else { return }
+            deadlineItem.cancel()
+            DispatchQueue.main.async {
+                completion?(outcome)
+            }
+        }
     }
 
     private func cancelFromUserClose() {
@@ -162,9 +296,10 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             isProgrammaticClose = false
         }
         window = nil
-        if let directory { try? FileManager.default.removeItem(at: directory) }
+        let dirToRemove = directory
         directory = nil
-        completion?(.cancelled)
+        preparedExtensionInfo = nil
+        cleanupDirectoryOffMainAndComplete(dirToRemove, completion: completion, outcome: .cancelled)
     }
 
     private func poll() {
@@ -181,27 +316,12 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             }
             return
         }
-        let executableURL: URL
-        let version: String
-        let build: String
-        if let provider = extensionInfoProviderForTesting {
-            guard let info = provider() else {
-                finish(.setupFailed); return
-            }
-            executableURL = info.executableURL
-            version = info.version
-            build = info.build
-        } else {
-            let extensionURL = Bundle.main.bundleURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
-            guard let bundle = Bundle(url: extensionURL), let bundleExecutableURL = bundle.executableURL,
-                  let bundleVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-                  let bundleBuild = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String else {
-                finish(.setupFailed); return
-            }
-            executableURL = bundleExecutableURL
-            version = bundleVersion
-            build = bundleBuild
+        guard let info = preparedExtensionInfo else {
+            finish(.setupFailed); return
         }
+        let executableURL = info.executableURL
+        let version = info.version
+        let build = info.build
         attempts += 1
         let startFormatter = DateFormatter()
         startFormatter.locale = Locale(identifier: "en_US_POSIX")
@@ -276,8 +396,9 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             isProgrammaticClose = false
         }
         window = nil
-        if let directory { try? FileManager.default.removeItem(at: directory) }
+        let dirToRemove = directory
         directory = nil
+        preparedExtensionInfo = nil
         let now = Date()
         let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
         switch outcome {
@@ -310,7 +431,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         case .alreadyRunning, .cancelled:
             break
         }
-        completion?(outcome)
+        cleanupDirectoryOffMainAndComplete(dirToRemove, completion: completion, outcome: outcome)
     }
 
     /// Test hook to simulate an active run without launching QLPreviewView or writing UserDefaults.
@@ -326,7 +447,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             case .alreadyRunning, .cancelled:
                 return
             case .setupFailed:
-                let incident = ErrorFeedback.capture(.quickLook, reason: .resourceUnavailable, stage: "self-test-setup")
+                let incident = ErrorFeedback.capture(.quickLook, reason: .resourceUnavailable, stage: "self-test-setup", useCachedPreferences: true)
                 let guidance = NSLocalizedString(
                     "The Quick Look self-test could not create its fixture or preview window. Verify FluxMarkdown is installed in Applications and try again.",
                     comment: "QuickLook self-test setup failure guidance"
@@ -342,7 +463,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                     if code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
                     return NSError(domain: "other", code: Int(code))
                 }
-                let incident = ErrorFeedback.capture(.quickLook, error: queryError, reason: .operationFailed, stage: "self-test-log-unavailable")
+                let incident = ErrorFeedback.capture(.quickLook, error: queryError, reason: .operationFailed, stage: "self-test-log-unavailable", useCachedPreferences: true)
                 let guidance = NSLocalizedString(
                     "FluxMarkdown could not query macOS Quick Look logs to verify rendering. Test Quick Look manually by selecting a Markdown file in Finder and pressing Space.",
                     comment: "QuickLook self-test evidence unavailable guidance"
@@ -353,7 +474,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                     ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: "Try Again", recovery: { self.show() })
                 }
             case .unconfirmed:
-                let incident = ErrorFeedback.capture(.quickLook, stage: "self-test-unconfirmed")
+                let incident = ErrorFeedback.capture(.quickLook, stage: "self-test-unconfirmed", useCachedPreferences: true)
                 if let presentFailure {
                     presentFailure(incident)
                 } else {
