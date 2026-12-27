@@ -1219,8 +1219,8 @@ struct MarkdownApp: App {
                     kind: .general,
                     source: .app,
                     phase: .failed,
-                    environment: DiagnosticEnvironment.current(languagePreference: ErrorFeedback.preferenceProvider().uiLanguage),
-                    settings: DiagnosticSettings.sanitize(ErrorFeedback.preferenceProvider().diagnosticSettings),
+                    environment: DiagnosticEnvironment.current(languagePreference: ErrorFeedback.preferenceProvider().cachedUILanguage),
+                    settings: DiagnosticSettings.sanitize(ErrorFeedback.preferenceProvider().cachedDiagnosticSettings),
                     stage: "history-clear"
                 )
                 draft = IncidentDraft(incident)
@@ -1288,7 +1288,7 @@ private struct DocumentPreviewScene: View {
     init(file: FileDocumentConfiguration<MarkdownDocument>, preference: AppearancePreference) {
         self.file = file
         self.preference = preference
-        let savedFrame = AppearancePreference.shared.hostWindowFrame
+        let savedFrame = preference.hostWindowFrame
         self.initialContentSize = WindowAccessor.initialDocumentContentSize(savedFrame: savedFrame)
     }
 
@@ -1442,7 +1442,7 @@ private struct DocumentPreviewScene: View {
         // Match the renderer's physical right-edge reservation in every language.
         .environment(\.layoutDirection, .leftToRight)
         StarReminderCard(session: starReminder)
-            .preferredColorScheme(preference.currentMode == .system ? nil : (preference.currentMode == .dark ? .dark : .light))
+            .preferredColorScheme(renderPrefs.appearanceMode == .system ? nil : (renderPrefs.appearanceMode == .dark ? .dark : .light))
         }
         .onDisappear { starReminder.invalidate() }
         .onChange(of: file.fileURL) { url in
@@ -1490,7 +1490,7 @@ private struct DocumentPreviewScene: View {
         .background(DocumentViewModeContext(isSource: viewMode == .source) {
             viewMode = (viewMode == .preview) ? .source : .preview
         })
-        .interfaceLayoutDirection(for: preference.uiLanguage)
+        .interfaceLayoutDirection(for: renderPrefs.uiLanguage)
     }
 
     private func showToolbarToast(_ message: String) {

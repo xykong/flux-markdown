@@ -211,7 +211,7 @@ struct WelcomeView: View {
         guard let first = failures.first else { return nil }
         guard failures.count > 1 else { return nil }
         let guidance = String(
-            format: NSLocalizedString("%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files.", comment: "Batch open failure summary"),
+            format: NSLocalizedString("%d files could not be opened. Check that they are readable Markdown or TSV files within the 32 MB limit, or choose other files.", comment: "Batch open failure summary"),
             failures.count
         )
         return (primary: first, summaryGuidance: guidance)

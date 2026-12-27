@@ -496,7 +496,7 @@
 "Share a random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. Uploads occur at most hourly while in use." = "共享随机安装标识符、应用/系统版本、CPU 架构、系统时区、每日阅读时长、查看次数以及首次使用统计。不包含文档名称或内容。使用时最多每小时上传一次。";
 "What is shared…" = "共享字段说明…";
 "Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look) with a random daily counter ID and update sequence, and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected." = "包含字段：随机安装 UUID（关闭后重新开启会重置）、应用版本、macOS 版本、CPU 架构、时区、上传时间戳、按来源（主应用或快速查看）统计的每日活跃秒数与查看次数（附带随机每日计数器 ID 和更新序号），以及一次性首次使用生命周期事件元数据（事件 ID、时间戳、来源、标识来源）。绝不收集文档路径、标题或内容。";
-"%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "有 %d 个文件无法打开。请检查它们是否为 32 MB 以内的可读 Markdown 文件，或选择其他文件。";
+"%d files could not be opened. Check that they are readable Markdown or TSV files within the 32 MB limit, or choose other files." = "有 %d 个文件无法打开。请检查它们是否为 32 MB 以内的可读 Markdown 或 TSV 文件，或选择其他文件。";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "使用统计已开启：包含随机安装标识符、应用/系统版本、CPU 架构、系统时区、每日阅读时长、查看次数及首次使用统计，不包含文档名称或内容。您可在“设置”中关闭。";
 "Another window updated this Issue conflict. Review the latest link and choose again." = "另一个窗口已更新此 Issue 冲突。请查看最新关联后重新选择。";
 
@@ -953,3 +953,14 @@
 "Reveal Preserved Copy" = "在访达中显示保留的副本";
 "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "导出期间其他保存操作修改了目标文件。另一份已保存的内容已保留在本地隐藏临时文件中，请另存为可见副本以免丢失。";
 "Another save changed the destination during export. The other saved file was preserved alongside it." = "导出期间其他保存操作修改了目标文件。另一份已保存的内容已保留在同一目录的副本中。";
+"Error: invalid --editor-state value. Expected either a flat JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers, or a role-handlers schemaVersion 1 JSON snapshot mapping each UTI to all, viewer, and editor bundle identifiers." = "错误：--editor-state 参数无效。需要扁平 JSON 对象（将 Markdown UTI：net.daringfireball.markdown、public.markdown、net.ia.markdown 映射到有效应用标识符），或 role-handlers schemaVersion 1 JSON 快照（将每个 UTI 映射到 all、viewer 和 editor 应用标识符）。";
+"Generate a valid snapshot with `FluxMarkdown --default-md-roles` (recommended when viewer and editor defaults differ) or `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically." = "请使用 `FluxMarkdown --default-md-roles`（查看器与编辑器默认应用不同时推荐）或 `FluxMarkdown --default-md-state` 生成有效快照，或省略 `--editor-state` 以自动保留当前默认应用。";
+"Error: the current default Markdown handlers cannot be serialized into a valid --default-md-roles snapshot." = "错误：当前的默认 Markdown 处理应用无法序列化为有效的 --default-md-roles 快照。";
+"Check your default Markdown apps in Finder (Get Info > Open With) and select standard apps before retrying `FluxMarkdown --default-md-roles` or `FluxMarkdown --repair-quicklook`." = "请在访达（显示简介 > 打开方式）中检查您的默认 Markdown 应用并选择标准应用，然后重试 `FluxMarkdown --default-md-roles` 或 `FluxMarkdown --repair-quicklook`。";
+"Could not check saved reproduction drafts on disk. Any existing saved files were left untouched. Try again or report this problem." = "无法检查磁盘上已保存的复现材料草稿。所有已有保存文件均已原样保留。请重试或报告此问题。";
+"Could not read previously saved reproduction drafts on disk. Existing files were left untouched. Try again or report this problem." = "无法读取磁盘上之前保存的复现材料草稿。已有文件均已原样保留。请重试或报告此问题。";
+"Restoring saved draft…" = "正在恢复已保存的草稿…";
+"Could not load the previously saved draft from disk. The report shown may be incomplete. Try again or report this problem." = "无法从磁盘加载之前保存的草稿。当前显示的报告可能不完整。请重试或报告此问题。";
+"Copied incomplete report. Previously saved draft is still loading from disk." = "已复制不完整的报告。之前保存的草稿仍在从磁盘加载中。";
+"Copied incomplete report. Previously saved draft could not be loaded from disk." = "已复制不完整的报告。无法从磁盘加载之前保存的草稿。";
+"Saved an incomplete copy of the oldest draft. Uncovered reproduction material slots were retained until you review or explicitly discard the draft." = "已保存最早草稿的不完整副本。未涵盖的复现材料槽位已保留，直到您检查或明确放弃该草稿。";

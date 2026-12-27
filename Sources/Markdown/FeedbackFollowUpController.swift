@@ -2582,6 +2582,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         capturedRevision: UInt64,
         succeededResolutions: [UUID: FeedbackConflictResolution] = [:],
         succeededRelinks: [UUID: PendingRelinkIntent] = [:],
+        succeededUnlinks: [UUID: Int] = [:],
         resettingIncidentToDisk resetID: UUID? = nil
     ) {
         let onDiskIDs = Set(disk.reports.map(\.incident))
@@ -2601,6 +2602,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         for (id, applied) in succeededResolutions {
             if pendingConflictResolutions[id] == applied {
                 pendingConflictResolutions.removeValue(forKey: id)
+            }
+        }
+        for (id, unlinkedNum) in succeededUnlinks {
+            // R41 F-07: Retire a pending conditional unlink ONLY once a persisted transaction
+            // including it has succeeded (and only if it was not superseded by a newer unlink).
+            if pendingUnlinkedIssues[id] == unlinkedNum,
+               disk.reports.first(where: { $0.incident == id })?.issue?.number != unlinkedNum {
+                pendingUnlinkedIssues.removeValue(forKey: id)
             }
         }
         for (id, relink) in succeededRelinks {
@@ -2776,7 +2785,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             capturedLoadedFromDisk: loadedIDs,
                             capturedRevision: capturedRevision,
                             succeededResolutions: resolutions,
-                            succeededRelinks: relinkedMap
+                            succeededRelinks: relinkedMap,
+                            succeededUnlinks: unlinkedMap
                         )
                         self.hasUnsavedSessionChanges = true
                         self.persistAsync(onSuccessStatusKey: onSuccessStatusKey)
@@ -3005,7 +3015,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             if let priorUnlinkedConflict {
                 pendingClearedUnlinkedConflicts[incident] = priorUnlinkedConflict
             }
-            pendingUnlinkedIssues.removeValue(forKey: incident)
+            // R41 F-07: Only cancel a pending conditional unlink when re-linking the SAME Issue;
+            // keep an unsaved unlink of A alive until a persisted transaction applies it before joining B!
+            if pendingUnlinkedIssues[incident] == afterIssueNumber {
+                pendingUnlinkedIssues.removeValue(forKey: incident)
+            }
             retireIssueOpenRecovery(for: incident, keepingIssueNumber: afterIssueNumber)
             // Retire stale manual-link & former-Issue comment-limit failures whenever this report
             // gains a new primary Issue (H15-18, H22-50).
@@ -3642,11 +3656,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             }
 
             let issueBoundaryKey: @Sendable ([String: Any]) -> String? = { row in
-                guard let num = (row["number"] as? Int) ?? (row["number"] as? NSNumber)?.intValue else { return nil }
+                guard let num = Self.decodeExactPositiveInt(row["number"]) else { return nil }
                 return "\(num)|\(row["updated_at"] as? String ?? "")"
             }
             let commentBoundaryKey: @Sendable ([String: Any]) -> String? = { row in
-                guard let id = (row["id"] as? Int64) ?? (row["id"] as? NSNumber)?.int64Value else { return nil }
+                guard let id = Self.decodeExactPositiveInt64(row["id"]) else { return nil }
                 return String(id)
             }
 
@@ -4785,8 +4799,15 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                                 lastPageLastRow: fetched.lastPageLastRow
                                             )
                                         }
-                                        let postPrevLastID = (postPrev.lastPageLastRow?["id"] as? Int64) ?? (postPrev.lastPageLastRow?["id"] as? NSNumber)?.int64Value
-                                        guard postPrevLastID == expectedLastID else {
+                                        if let rawPostID = postPrev.lastPageLastRow?["id"] {
+                                            guard let postPrevLastID = Self.decodeExactPositiveInt64(rawPostID) else {
+                                                hitMalformedDuringProbe = true
+                                                break commentFetchLoop
+                                            }
+                                            guard postPrevLastID == expectedLastID else {
+                                                throw FeedbackGitHubError.pageBoundaryDrifted
+                                            }
+                                        } else {
                                             throw FeedbackGitHubError.pageBoundaryDrifted
                                         }
                                         unverifiedBoundaryForRateLimit = nil
@@ -4833,8 +4854,15 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                                         lastPageLastRow: rest.lastPageLastRow
                                                     )
                                                 }
-                                                let recheckP1Last = (recheckP1.lastPageLastRow?["id"] as? Int64) ?? (recheckP1.lastPageLastRow?["id"] as? NSNumber)?.int64Value
-                                                guard recheckP1Last == prevDecoded.replies.last?.id else {
+                                                if let rawRecheckID = recheckP1.lastPageLastRow?["id"] {
+                                                    guard let recheckP1Last = Self.decodeExactPositiveInt64(rawRecheckID) else {
+                                                        hitMalformedDuringProbe = true
+                                                        break commentFetchLoop
+                                                    }
+                                                    guard recheckP1Last == prevDecoded.replies.last?.id else {
+                                                        throw FeedbackGitHubError.pageBoundaryDrifted
+                                                    }
+                                                } else {
                                                     throw FeedbackGitHubError.pageBoundaryDrifted
                                                 }
                                                 pendingPrefixItemsBeforeRest = []
@@ -5290,8 +5318,38 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         return (matches, ambiguous, hasMalformed)
     }
 
+    /// Single exact positive 64-bit integer decoder shared across issue rows, comment rows,
+    /// intra-batch boundary keys, and post-fetch page rechecks, rejecting CFBoolean, floating-point
+    /// values (e.g. `42.5`), non-positive values, and unsigned overflow above `Int64.max` (R41 F-17).
+    nonisolated static func decodeExactPositiveInt64(_ raw: Any?) -> Int64? {
+        guard let raw else { return nil }
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+            let objCType = String(cString: num.objCType)
+            switch objCType {
+            case "d", "f":
+                return nil
+            case "Q":
+                let u = num.uint64Value
+                guard u > 0, u <= UInt64(Int64.max) else { return nil }
+                return Int64(u)
+            default:
+                let v = num.int64Value
+                return v > 0 ? v : nil
+            }
+        }
+        if let v = raw as? Int64 { return v > 0 ? v : nil }
+        if let v = raw as? Int { return v > 0 ? Int64(v) : nil }
+        return nil
+    }
+
+    nonisolated static func decodeExactPositiveInt(_ raw: Any?) -> Int? {
+        guard let v = decodeExactPositiveInt64(raw), let narrowed = Int(exactly: v) else { return nil }
+        return narrowed
+    }
+
     private nonisolated static func issue(_ raw: [String: Any]) -> FeedbackIssue? {
-        guard let number = raw["number"] as? Int, number > 0,
+        guard let number = Self.decodeExactPositiveInt(raw["number"]),
               let title = raw["title"] as? String,
               let created = date(raw["created_at"]) else { return nil }
         // H22-51: Distinguish explicitly supported empty-body representations ("" or JSON null)
@@ -5313,7 +5371,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         return FeedbackIssue(number: number, title: String(title.prefix(500)), body: parsedBody, author: author, createdAt: created)
     }
     private nonisolated static func reply(_ raw: [String: Any]) -> FeedbackReply? {
-        guard let id = raw["id"] as? Int64, id > 0,
+        guard let id = Self.decodeExactPositiveInt64(raw["id"]),
               let created = date(raw["created_at"]) else { return nil }
         // F-13: Match `issue(_:)` body validation so unexpected non-string/non-null `body`
         // values (or missing `body`) fail as a malformed page instead of silently synthesizing

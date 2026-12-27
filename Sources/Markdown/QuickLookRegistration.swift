@@ -162,10 +162,19 @@ enum CLIArgumentRouter {
             guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --default-md-roles", mode: first) }
             return .defaultMDRoles
         case "--reconcile-editor-state":
-            guard rest.count == 1, !rest[0].isEmpty else {
+            var positional = rest
+            let hadTerminator = positional.first == "--"
+            if hadTerminator { positional.removeFirst() }
+            guard positional.count == 1, !positional[0].isEmpty else {
                 return .invalid(message: "Usage: FluxMarkdown --reconcile-editor-state <path>", mode: "--reconcile-editor-state")
             }
-            return .reconcileEditorState(baselinePath: rest[0])
+            if !hadTerminator && positional[0].hasPrefix("--") {
+                return .invalid(
+                    message: "Unexpected option after --reconcile-editor-state; use `--` or `./--name` before filenames starting with `--`.",
+                    mode: "--reconcile-editor-state"
+                )
+            }
+            return .reconcileEditorState(baselinePath: positional[0])
         case "--quicklook-diagnostics":
             guard rest.isEmpty else { return .invalid(message: "Unexpected arguments for --quicklook-diagnostics", mode: first) }
             return .quickLookDiagnostics
@@ -1286,6 +1295,48 @@ enum QuickLookRegistration {
         case lockFailed(scope: CoordinatedLedgerLockScope)
     }
 
+    /// Optional test override for inherited global lock FD handoff (`build_scripts_tests` F-04).
+    static var inheritedGlobalLockFDForTesting: Int32?
+
+    /// Verifies that `inheritedFD` refers to the EXACT same regular file inode as `globalLockURL`
+    /// AND that `inheritedFD`'s open file description currently owns an active exclusive `flock`.
+    /// Fails closed (returns `false`) on any mismatch, symlink, unlocked FD, or lock held by another
+    /// open file description so unrelated external repairs remain strictly serialized (R41 F-04).
+    private static func verifyInheritedGlobalLockOwnership(fd inheritedFD: Int32, globalLockURL: URL) -> Bool {
+        guard inheritedFD >= 3 else { return false }
+        var fdStat = stat()
+        var pathStat = stat()
+        guard Darwin.fstat(inheritedFD, &fdStat) == 0,
+              Darwin.lstat(globalLockURL.path, &pathStat) == 0,
+              (fdStat.st_mode & S_IFMT) == S_IFREG,
+              (pathStat.st_mode & S_IFMT) == S_IFREG,
+              fdStat.st_dev == pathStat.st_dev,
+              fdStat.st_ino == pathStat.st_ino else {
+            return false
+        }
+        // Step 1: Open a fresh independent open file description to `globalLockURL` and confirm
+        // non-blocking LOCK_EX fails with EWOULDBLOCK/EAGAIN (proving an exclusive flock is held).
+        let probeFD = Darwin.open(globalLockURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard probeFD >= 0 else { return false }
+        let probeResult = flock(probeFD, LOCK_EX | LOCK_NB)
+        let probeErrno = errno
+        if probeResult == 0 {
+            // Nobody held LOCK_EX on `globalLockURL` -> inherited FD was NOT locked; reject handoff.
+            _ = flock(probeFD, LOCK_UN)
+            Darwin.close(probeFD)
+            return false
+        }
+        Darwin.close(probeFD)
+        guard probeErrno == EWOULDBLOCK || probeErrno == EAGAIN else {
+            return false
+        }
+        // Step 2: Re-confirm LOCK_EX on `inheritedFD`'s open file description. On macOS/BSD,
+        // `flock` binds to the open file description shared across fork/exec, so re-locking the
+        // owning description returns 0 immediately whereas an unlocked FD competing with another
+        // process's lock returns EWOULDBLOCK.
+        return flock(inheritedFD, LOCK_EX | LOCK_NB) == 0
+    }
+
     private static func withCoordinatedLedgerLock<T>(
         for ledgerURL: URL,
         createParentDirectory: Bool,
@@ -1307,18 +1358,38 @@ enum QuickLookRegistration {
         }
         defer { globalMutex.unlock() }
 
-        let globalFD: Int32
-        switch acquireNonBlockingFileLock(at: globalLockURL, createParentDirectory: true, deadlineUptimeNs: deadlineUptimeNs) {
-        case .acquired(let fd):
-            globalFD = fd
-        case .busy:
-            return .lockBusy(scope: .global)
-        case .failed:
-            return .lockFailed(scope: .global)
+        let inheritedFD: Int32? = {
+            if let testFD = inheritedGlobalLockFDForTesting {
+                return testFD
+            }
+            if let raw = ProcessInfo.processInfo.environment["FLUX_QL_GLOBAL_LOCK_INHERITED_FD"],
+               let parsed = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+               parsed >= 3 {
+                return parsed
+            }
+            return nil
+        }()
+
+        let globalFD: Int32?
+        if let inheritedFD, verifyInheritedGlobalLockOwnership(fd: inheritedFD, globalLockURL: globalLockURL) {
+            // Verified single-owner handoff from parent installer holding LOCK_EX on this inode;
+            // parent retains unlock/close responsibility so sibling processes remain serialized.
+            globalFD = nil
+        } else {
+            switch acquireNonBlockingFileLock(at: globalLockURL, createParentDirectory: true, deadlineUptimeNs: deadlineUptimeNs) {
+            case .acquired(let fd):
+                globalFD = fd
+            case .busy:
+                return .lockBusy(scope: .global)
+            case .failed:
+                return .lockFailed(scope: .global)
+            }
         }
         defer {
-            _ = flock(globalFD, LOCK_UN)
-            Darwin.close(globalFD)
+            if let globalFD {
+                _ = flock(globalFD, LOCK_UN)
+                Darwin.close(globalFD)
+            }
         }
 
         if perLedgerLockURL.path != globalLockURL.path {
@@ -2532,17 +2603,27 @@ enum QuickLookRegistration {
 
         // Compute ONE unified effective role triple `(all, viewer, editor)` BEFORE persisting the
         // pre-registration baseline ledger and reuse it across restoration, verification, and
-        // crash recovery so interrupted repair and uninterrupted repair always converge identically (H17-08, H18-08).
+        // crash recovery so interrupted repair and uninterrupted repair always converge identically (H17-08, H18-08, R41 F-06).
+        func hasDistinctLivePreSplit(for uti: String) -> Bool {
+            guard let r = preRegisterRoles[uti] else { return false }
+            let distinct = Set([r.all, r.viewer, r.editor].compactMap { $0?.lowercased() })
+            return distinct.count > 1
+        }
+        func savedSelectionIsUnambiguousSelf(for uti: String, savedEditor: String) -> Bool {
+            if let explicitRoles = explicitEditorRoles?[uti] {
+                return isSelfApp(explicitRoles["all"])
+                    && isSelfApp(explicitRoles["viewer"])
+                    && isSelfApp(explicitRoles["editor"])
+            }
+            return isSelfApp(savedEditor)
+        }
         var explicitSelfTypes: Set<String> = []
         var effectiveLedgerEditors = preRegisterBaseline
         if let explicitEditors {
             if preserveConcurrentExplicitEditors {
                 for (type, savedEditor) in explicitEditors {
-                    let preRoles = preRegisterRoles[type]
-                    let hasDistinctPreSplit = preRoles.map { r in
-                        r.viewer != nil && r.editor != nil && !sameApp(r.viewer, r.editor)
-                    } ?? false
-                    if isSelfApp(savedEditor) && !hasDistinctPreSplit {
+                    let hasSplit = hasDistinctLivePreSplit(for: type)
+                    if savedSelectionIsUnambiguousSelf(for: type, savedEditor: savedEditor) && !hasSplit {
                         explicitSelfTypes.insert(type)
                         effectiveLedgerEditors[type] = appIdentifier
                     } else if let preReg = preRegisterBaseline[type],
@@ -2561,6 +2642,12 @@ enum QuickLookRegistration {
         }
 
         func computeUnifiedRoleTargets(for uti: String, targets: [String: String]) -> EditorRoleHandlers {
+            // R41 F-06: Honor an explicit all-three-self snapshot BEFORE resolving per-role
+            // fallbacks so a temporary upgrade-gap fallback B never overrides FluxMarkdown when
+            // live roles have not split.
+            if explicitSelfTypes.contains(uti) {
+                return EditorRoleHandlers(all: appIdentifier, viewer: appIdentifier, editor: appIdentifier)
+            }
             if let explicitRoles = explicitEditorRoles?[uti] {
                 let pre = preRegisterRoles[uti]
                 func resolveRole(saved: String?, live: String?) -> String? {
@@ -2574,9 +2661,6 @@ enum QuickLookRegistration {
                     viewer: resolveRole(saved: explicitRoles["viewer"], live: pre?.viewer),
                     editor: resolveRole(saved: explicitRoles["editor"], live: pre?.editor)
                 )
-            }
-            if explicitSelfTypes.contains(uti) {
-                return EditorRoleHandlers(all: appIdentifier, viewer: appIdentifier, editor: appIdentifier)
             }
             let pre = preRegisterRoles[uti] ?? EditorRoleHandlers(all: targets[uti], viewer: nil, editor: nil)
             let hasExplicitUpgradeSnapshot = (explicitEditors != nil)
@@ -2848,14 +2932,10 @@ enum QuickLookRegistration {
                     effectiveTargets[type] = preReg
                 }
                 for (type, savedEditor) in explicitEditors {
-                    let preRoles = preRegisterRoles[type]
-                    let hasDistinctPreSplit = preRoles.map { r in
-                        if let v = r.viewer, let e = r.editor, !sameApp(v, e) { return true }
-                        return false
-                    } ?? false
-                    if isSelfApp(savedEditor) && !hasDistinctPreSplit {
+                    let hasSplit = hasDistinctLivePreSplit(for: type)
+                    if savedSelectionIsUnambiguousSelf(for: type, savedEditor: savedEditor) && !hasSplit {
                         // Preserve unambiguous explicit-self selection across the uninstall/upgrade
-                        // gap instead of writing a temporary LaunchServices fallback handler back (H10-24).
+                        // gap instead of writing a temporary LaunchServices fallback handler back (H10-24, R41 F-06).
                         explicitSelfTypes.insert(type)
                         effectiveTargets[type] = appIdentifier
                     } else if let preReg = preRegisterBaseline[type],

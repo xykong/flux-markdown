@@ -2002,11 +2002,11 @@ enum CLIErrorGuidance {
         )
         incident.reason = .invalidInput
         let header = localized(
-            "Error: invalid --editor-state value. Expected a JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers.",
+            "Error: invalid --editor-state value. Expected either a flat JSON object mapping Markdown UTIs (net.daringfireball.markdown, public.markdown, net.ia.markdown) to valid bundle identifiers, or a role-handlers schemaVersion 1 JSON snapshot mapping each UTI to all, viewer, and editor bundle identifiers.",
             languagePreference: languagePreference
         )
         let nextStep = localized(
-            "Generate a valid snapshot with `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically.",
+            "Generate a valid snapshot with `FluxMarkdown --default-md-roles` (recommended when viewer and editor defaults differ) or `FluxMarkdown --default-md-state`, or omit `--editor-state` to preserve the current default editors automatically.",
             languagePreference: languagePreference
         )
         let nextLabel = localized("Next step:", languagePreference: languagePreference)
@@ -2037,12 +2037,17 @@ enum CLIErrorGuidance {
             stage: stage
         )
         incident.reason = .invalidInput
+        let isRolesCapture = (stage == "default-md-roles-capture")
         let header = localized(
-            "Error: the current default Markdown handler cannot be serialized into a valid --editor-state snapshot.",
+            isRolesCapture
+                ? "Error: the current default Markdown handlers cannot be serialized into a valid --default-md-roles snapshot."
+                : "Error: the current default Markdown handler cannot be serialized into a valid --editor-state snapshot.",
             languagePreference: languagePreference
         )
         let nextStep = localized(
-            "Check your default Markdown apps in Finder (Get Info > Open With) and select a standard app before retrying `FluxMarkdown --default-md-state` or `FluxMarkdown --repair-quicklook`.",
+            isRolesCapture
+                ? "Check your default Markdown apps in Finder (Get Info > Open With) and select standard apps before retrying `FluxMarkdown --default-md-roles` or `FluxMarkdown --repair-quicklook`."
+                : "Check your default Markdown apps in Finder (Get Info > Open With) and select a standard app before retrying `FluxMarkdown --default-md-state` or `FluxMarkdown --repair-quicklook`.",
             languagePreference: languagePreference
         )
         let nextLabel = localized("Next step:", languagePreference: languagePreference)

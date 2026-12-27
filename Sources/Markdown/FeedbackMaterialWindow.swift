@@ -289,6 +289,23 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             return out
         }
 
+        /// Resolves the snapshot owning the parent report (`liveParentOwnerSnapshotID`), keeping
+        /// active editor selection B separate from recorded parent owner A on rotated Keep Both
+        /// restores (R41 F-08).
+        func parentOwnerSnapshot() -> RetainedConflictSnapshot {
+            let active = asConflictSnapshot()
+            guard let ownerID = liveParentOwnerSnapshotID else {
+                return active
+            }
+            if ownerID == active.id {
+                return active
+            }
+            if let alt = allAlternates.first(where: { $0.id == ownerID }) {
+                return alt
+            }
+            return active
+        }
+
         var approximateByteSize: Int {
             sampleSlot.text.utf8.count
                 + (documentSlot?.text.utf8.count ?? 0)
@@ -497,7 +514,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     private enum SpillConflictBannerState: Equatable {
-        case unreadable
+        case scanFailed
+        case unreadableData
         case conflict(diskCount: Int, hasUnsavedLocalEdit: Bool)
         case pendingCleanup(count: Int)
     }
@@ -514,7 +532,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     static func formattedByteCount(_ byteCount: Int, languagePreference: String? = nil) -> String {
         let clamped = max(0, byteCount)
-        let pref = languagePreference ?? ErrorFeedback.preferenceProvider().uiLanguage
+        let pref = languagePreference ?? ErrorFeedback.preferenceProvider().cachedUILanguage
         let localeIdentifier: String = {
             if pref != "system", !pref.isEmpty {
                 return pref
@@ -942,6 +960,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// unsaved edit spill failures so dismissing a cleanup-only banner does not strand quit warnings
     /// while unrelated dirty spills still block a clean quit (H22-43, H26-17).
     private static var unresolvedCleanupFailuresByIncident: [UUID: UnresolvedSpillFailureMarker] = [:]
+    /// Tracks failed unclaimed-file discards separately from unsaved local content so a
+    /// pre-mutation obsolete-inventory refusal settles on a confirming rescan while true
+    /// rollback/I/O failures and dirty drafts still block quit (R41 F-11).
+    private static var unresolvedUnclaimedDiscardByIncident: [UUID: (marker: UnresolvedSpillFailureMarker, preMutationInventoryMismatch: Bool)] = [:]
+    /// Tracks the exact `stateVersion` durably committed to disk for closed materials per incident
+    /// separately from `incidentsWithSpillFiles` (which may reflect uncertain inventory after a
+    /// timed-out initial probe, R41 F-01).
+    private static var durableClosedStateVersionByIncident: [UUID: UUID] = [:]
 
     /// Test hooks for deterministic fault injection on discard transaction commit writes and
     /// rollback file writes/removals (H29-06, H29-09).
@@ -1268,7 +1294,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     private static var spillBatchOutcomes: [UInt64: Bool] = [:]
-    private static var activeSpillSaveTokens: [UUID: (batchID: UInt64, incidentID: UUID, isCleanupOnly: Bool, isProbeWait: Bool)] = [:]
+    private static var activeSpillSaveTokens: [UUID: (batchID: UInt64, incidentID: UUID, isCleanupOnly: Bool, isProbeWait: Bool, isUnclaimedDiscard: Bool)] = [:]
     private static var activeSpillSaveHadFailureOrDirtyEdit = false
     private static var spillSaveTerminationWaiters: [(id: UUID, batchID: UInt64?, timer: DispatchSourceTimer, completion: (Bool) -> Void)] = []
     /// Optional test overrides for spill I/O, close-confirmation alert, and plain-text save (H12-13, H13-01, H13-11..H13-13, H15-14, H15-16, H17-18, H17-34, H17-48, H18-05, H25-02..H25-07).
@@ -1318,6 +1344,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             || retained.values.contains(where: { $0.isSpillSaveInFlight || !$0.hasCompletedInitialSpillProbe || $0.isSpillRestoreInFlight })
             || !unresolvedFailedSpillByIncident.isEmpty
             || !unresolvedCleanupFailuresByIncident.isEmpty
+            || !unresolvedUnclaimedDiscardByIncident.isEmpty
     }
 
     static var hasOpenWindowsWithPendingSpillProbe: Bool {
@@ -1325,7 +1352,29 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     static var hasUnresolvedSpillFailures: Bool {
-        !unresolvedFailedSpillByIncident.isEmpty || !unresolvedCleanupFailuresByIncident.isEmpty
+        !unresolvedFailedSpillByIncident.isEmpty
+            || !unresolvedCleanupFailuresByIncident.isEmpty
+            || !unresolvedUnclaimedDiscardByIncident.isEmpty
+    }
+
+    /// Returns the active unclaimed-discard failure token for `incidentID` when a pre-mutation
+    /// inventory mismatch occurred so a confirming rescan settles ONLY that attempt (R41 F-11).
+    static func currentUnclaimedDiscardFailureToken(for incidentID: UUID) -> UUID? {
+        unresolvedUnclaimedDiscardByIncident[incidentID]?.marker.token
+    }
+
+    /// Settles a pre-mutation obsolete-discard refusal for `incidentID` after a confirming rescan
+    /// succeeds, scoped strictly to `expectedToken`; never clears a true rollback/I/O failure or
+    /// any unsaved local draft failure (R41 F-11).
+    static func settlePreMutationUnclaimedDiscardMismatch(for incidentID: UUID, expectedToken: UUID?) {
+        guard let entry = unresolvedUnclaimedDiscardByIncident[incidentID],
+              entry.preMutationInventoryMismatch else {
+            return
+        }
+        if let expectedToken, entry.marker.token != expectedToken {
+            return
+        }
+        unresolvedUnclaimedDiscardByIncident.removeValue(forKey: incidentID)
     }
 
     /// Returns the active cleanup-failure token for `incidentID` so UI recovery rows bind
@@ -1607,7 +1656,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         userEditedDiagnostics: Bool,
         customDiagnostics: String?
     ) -> Bool {
-        guard !hasOpenRetainedWindow(for: incidentID) else { return false }
+        guard !hasOpenRetainedWindow(for: incidentID),
+              activeDiscardRecoveryByIncident[incidentID] == nil else { return false }
         if preservedStates[incidentID] != nil {
             let merged = mergedStateForGeneralDraftTermination(
                 incidentID: incidentID,
@@ -2129,6 +2179,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
                 if let wroteURL {
                     Self.incidentsWithSpillFiles.insert(id)
+                    if let writtenVer = effectiveState.stateVersion {
+                        Self.durableClosedStateVersionByIncident[id] = writtenVer
+                    }
                     if !unexpectedSiblings.isEmpty {
                         var rec = Self.spillProtectionByIncident[id] ?? SpillProtectionRecord()
                         rec.protectedFilenames.formUnion(unexpectedSiblings)
@@ -2197,12 +2250,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         var startedAny = false
         for (id, state) in preservedStates {
             guard !handledIncidentIDs.contains(id),
+                  activeDiscardRecoveryByIncident[id] == nil,
                   !hasOpenRetainedWindow(for: id),
                   activeStandaloneTerminationSpillByIncident[id] == nil,
                   pendingFollowUpTerminationSpillByIncident[id] == nil,
-                  spillingEvictedStates[id] == nil,
-                  (unresolvedFailedSpillByIncident[id] != nil || !incidentsWithSpillFiles.contains(id)) else { continue }
-            let hasContent = !state.sampleSlot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  spillingEvictedStates[id] == nil else { continue }
+            // R41 F-01: Track exact-revision durability separately from `incidentsWithSpillFiles`
+            // (which is set on uncertain probe timeouts even when no file exists for this edit).
+            let exactRevisionDurableOnDisk: Bool = {
+                guard unresolvedFailedSpillByIncident[id] == nil,
+                      let version = state.stateVersion else { return false }
+                return durableClosedStateVersionByIncident[id] == version
+            }()
+            guard !exactRevisionDurableOnDisk else { continue }
+            // R41 F-04: Preserve non-empty delimiter-only raw samples (e.g. `\t\t\n\t\t\n`) too!
+            let hasContent = !state.sampleSlot.text.isEmpty
                 || (state.documentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)
                 || (state.previousDocumentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)
                 || !state.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -2216,27 +2278,72 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         return startedAny ? capturePendingSpillSaveBatchID() : nil
     }
 
-    /// Loads the newest readable spilled `PreservedMaterialState` for `incidentID` off-main so
-    /// restoring a recovered general draft recovers notes/diagnostics even before a materials window opens (H34-02).
-    static func readRecoveredDraftStateAsync(
+    enum RecoveredDraftReadResult {
+        case loaded(PreservedMaterialState)
+        case empty
+        case failed(Error?)
+    }
+
+    /// Loads the newest readable spilled `PreservedMaterialState` for `incidentID` off-main with
+    /// explicit failure reporting so parent restoration never claims success before saved bytes
+    /// arrive or when disk reads fail (H34-02, R41 F-16).
+    static func readRecoveredDraftStateResultAsync(
         for incidentID: UUID,
-        completion: @escaping (PreservedMaterialState?) -> Void
+        completion: @escaping (RecoveredDraftReadResult) -> Void
     ) {
         let dir = Self.spillDirectory
         let maxTotal = Self.maxSpillTotalBytes
         let reader = Self.spillFileReaderForTesting
         let enumerator = Self.spillDirectoryEnumeratorForTesting
         DispatchQueue.global(qos: .userInitiated).async {
-            let urls = (try? Self.listIncidentSpillURLsOnWorker(for: incidentID, in: dir, enumerator: enumerator)) ?? []
-            var recovered: PreservedMaterialState? = nil
+            let urls: [URL]
+            do {
+                urls = try Self.listIncidentSpillURLsOnWorker(for: incidentID, in: dir, enumerator: enumerator)
+            } catch {
+                DispatchQueue.main.async {
+                    completion(.failed(error))
+                }
+                return
+            }
+            var firstError: Error? = nil
+            var sawAnyCandidate = false
             for url in urls {
-                if case .restored(let state, _, _) = Self.loadSpillStateOnWorker(at: url, maxTotalBytes: maxTotal, reader: reader) {
-                    recovered = state
-                    break
+                sawAnyCandidate = true
+                switch Self.loadSpillStateOnWorker(at: url, maxTotalBytes: maxTotal, reader: reader) {
+                case .restored(let state, _, _):
+                    DispatchQueue.main.async {
+                        completion(.loaded(state))
+                    }
+                    return
+                case .unreadable(let err, _):
+                    if firstError == nil { firstError = err }
+                case .absent:
+                    continue
                 }
             }
             DispatchQueue.main.async {
-                completion(recovered)
+                if let firstError {
+                    completion(.failed(firstError))
+                } else if sawAnyCandidate {
+                    completion(.empty)
+                } else {
+                    completion(.empty)
+                }
+            }
+        }
+    }
+
+    /// Loads the newest readable spilled `PreservedMaterialState` for `incidentID` off-main so
+    /// restoring a recovered general draft recovers notes/diagnostics even before a materials window opens (H34-02).
+    static func readRecoveredDraftStateAsync(
+        for incidentID: UUID,
+        completion: @escaping (PreservedMaterialState?) -> Void
+    ) {
+        readRecoveredDraftStateResultAsync(for: incidentID) { result in
+            if case .loaded(let state) = result {
+                completion(state)
+            } else {
+                completion(nil)
             }
         }
     }
@@ -2249,6 +2356,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     @discardableResult
     static func beginSpillSavesForOpenWindowsOnTermination() -> UInt64? {
         for window in Array(retained.values) {
+            if activeDiscardRecoveryByIncident[window.draft.incident.id] != nil {
+                continue
+            }
             if !window.isClosed && (!window.hasCompletedInitialSpillProbe || window.isSpillRestoreInFlight) {
                 window.registerTerminationWaitForInFlightProbe()
             } else {
@@ -2352,15 +2462,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         let maxDirty = unresolvedFailedSpillByIncident.values.map(\.batchID).max()
         let maxCleanup = unresolvedCleanupFailuresByIncident.values.map(\.batchID).max()
-        switch (maxDirty, maxCleanup) {
-        case let (a?, b?): return max(a, b)
-        case let (a?, nil): return a
-        case let (nil, b?): return b
-        case (nil, nil): return nil
-        }
+        let maxUnclaimed = unresolvedUnclaimedDiscardByIncident.values.map(\.marker.batchID).max()
+        return [maxDirty, maxCleanup, maxUnclaimed].compactMap { $0 }.max()
     }
 
-    private static func beginTrackedSpillSave(for incidentID: UUID, isCleanupOnly: Bool = false, isProbeWait: Bool = false) -> UUID {
+    private static func beginTrackedSpillSave(
+        for incidentID: UUID,
+        isCleanupOnly: Bool = false,
+        isProbeWait: Bool = false,
+        isUnclaimedDiscard: Bool = false
+    ) -> UUID {
         let token = UUID()
         if activeSpillSaveTokens.isEmpty {
             currentSpillSaveBatchID &+= 1
@@ -2368,7 +2479,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             activeSpillSaveHadFailureOrDirtyEdit = false
         }
         let batchID = activeSpillSaveBatchID ?? currentSpillSaveBatchID
-        activeSpillSaveTokens[token] = (batchID: batchID, incidentID: incidentID, isCleanupOnly: isCleanupOnly, isProbeWait: isProbeWait)
+        activeSpillSaveTokens[token] = (
+            batchID: batchID,
+            incidentID: incidentID,
+            isCleanupOnly: isCleanupOnly,
+            isProbeWait: isProbeWait,
+            isUnclaimedDiscard: isUnclaimedDiscard
+        )
         return token
     }
 
@@ -2376,7 +2493,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         _ token: UUID,
         incidentID: UUID,
         durableForLatestRevision: Bool,
-        cancelledWaitOnly: Bool = false
+        cancelledWaitOnly: Bool = false,
+        preMutationInventoryMismatch: Bool = false
     ) {
         // H24-14: Require removing an ACTIVE token before mutating failure markers or concurrent
         // batch outcomes so a late superseded completion after watchdog/discard/dealloc can NEVER
@@ -2388,6 +2506,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let resolvedIncidentID = removed.incidentID
         let isCleanupOnly = removed.isCleanupOnly
         let isProbeWait = removed.isProbeWait
+        let isUnclaimedDiscard = removed.isUnclaimedDiscard
         if cancelledWaitOnly {
             // H25-12: Canceling quit during an in-flight lookup ends this termination wait
             // without recording a persistent write failure for the incident.
@@ -2395,7 +2514,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         } else if !durableForLatestRevision {
             activeSpillSaveHadFailureOrDirtyEdit = true
             let marker = UnresolvedSpillFailureMarker(batchID: finishedBatchID, token: token)
-            if isCleanupOnly {
+            if isUnclaimedDiscard {
+                unresolvedUnclaimedDiscardByIncident[resolvedIncidentID] = (
+                    marker: marker,
+                    preMutationInventoryMismatch: preMutationInventoryMismatch
+                )
+            } else if isCleanupOnly {
                 unresolvedCleanupFailuresByIncident[resolvedIncidentID] = marker
             } else {
                 unresolvedFailedSpillByIncident[resolvedIncidentID] = marker
@@ -2403,7 +2527,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         } else {
             // Clear ONLY this incident's failure marker; never erase another incident's unresolved
             // dirty revision OR clear a real write failure when a probe-wait settles (H18-07, H22-43, H25-12).
-            if isCleanupOnly {
+            if isUnclaimedDiscard {
+                unresolvedUnclaimedDiscardByIncident.removeValue(forKey: resolvedIncidentID)
+            } else if isCleanupOnly {
                 unresolvedCleanupFailuresByIncident.removeValue(forKey: resolvedIncidentID)
             } else if !isProbeWait {
                 unresolvedFailedSpillByIncident.removeValue(forKey: resolvedIncidentID)
@@ -2417,7 +2543,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         if spillBatchOutcomes.count > 64, let oldestKey = spillBatchOutcomes.keys.min() {
             spillBatchOutcomes.removeValue(forKey: oldestKey)
         }
-        let overallOK = batchOK && unresolvedFailedSpillByIncident.isEmpty && unresolvedCleanupFailuresByIncident.isEmpty
+        let overallOK = batchOK
+            && unresolvedFailedSpillByIncident.isEmpty
+            && unresolvedCleanupFailuresByIncident.isEmpty
+            && unresolvedUnclaimedDiscardByIncident.isEmpty
         let waiters = spillSaveTerminationWaiters
         spillSaveTerminationWaiters.removeAll()
         for waiter in waiters {
@@ -2443,14 +2572,20 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 } else {
                     batchOK = true
                 }
-                let overallOK = batchOK && unresolvedFailedSpillByIncident.isEmpty && unresolvedCleanupFailuresByIncident.isEmpty
+                let overallOK = batchOK
+                    && unresolvedFailedSpillByIncident.isEmpty
+                    && unresolvedCleanupFailuresByIncident.isEmpty
+                    && unresolvedUnclaimedDiscardByIncident.isEmpty
                 DispatchQueue.main.async { completion(overallOK) }
                 return
             }
             if let batchID,
                let settledOK = spillBatchOutcomes[batchID],
                activeSpillSaveBatchID != batchID {
-                let overallOK = settledOK && unresolvedFailedSpillByIncident.isEmpty && unresolvedCleanupFailuresByIncident.isEmpty
+                let overallOK = settledOK
+                    && unresolvedFailedSpillByIncident.isEmpty
+                    && unresolvedCleanupFailuresByIncident.isEmpty
+                    && unresolvedUnclaimedDiscardByIncident.isEmpty
                 DispatchQueue.main.async { completion(overallOK) }
                 return
             }
@@ -2509,6 +2644,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let selectedResourceNames: [String]
         let hasDistinctAlternateDiagnostics: Bool
         let hasUncoveredIndependentNotes: Bool
+        let hasUncoveredRawSlots: Bool
         let exportedInventory: ExportedMaterialInventory
         var hasSelectedResources: Bool { !selectedResourceNames.isEmpty }
     }
@@ -2665,12 +2801,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     }
                 }
             }
+            var seenRawSlotTexts: Set<String> = []
             func appendSlot(_ heading: String, _ slot: MaterialSlot?) {
                 guard let slot else { return }
                 recordResources(from: slot)
-                let trimmed = slot.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return }
+                // R41 F-04: Preserve EVERY non-empty raw slot verbatim — including delimiter-only
+                // TSV samples like `\t\t\n\t\t\n` that would trim to empty!
+                guard !slot.text.isEmpty else { return }
+                let rawSig = Self.textCoverageSignature(slot.text)
                 let key = Self.textCoverageSignature("\(heading)\u{0}\(slot.text)")
+                seenRawSlotTexts.insert(rawSig)
                 guard seenBodies.insert(key).inserted else { return }
                 let nameSuffix = slot.displayName.map { " (\($0))" } ?? ""
                 sections.append("### \(heading)\(nameSuffix)\n\n\(slot.text)")
@@ -2732,17 +2872,30 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     )
                 }
             }
-            // R40 F-01: Require coverage of EVERY non-empty independent note (across both active
-            // snapshots, retained alternates, and any skipped matching adopted disk backing) before
-            // Save Oldest Draft cleanup is permitted to close the editor or remove backing files.
+            // R40 F-01 & R41 F-04: Require coverage of EVERY non-empty independent note AND EVERY
+            // non-empty raw slot (including delimiter-only TSV samples) before Save Oldest Draft
+            // cleanup is permitted to close the editor or remove backing files.
             var hasUncoveredIndependentNotes = false
+            var hasUncoveredRawSlots = false
+            func checkSlotCoverage(_ slot: MaterialSlot?) {
+                guard let slot, !slot.text.isEmpty else { return }
+                if !seenRawSlotTexts.contains(Self.textCoverageSignature(slot.text)) {
+                    hasUncoveredRawSlots = true
+                }
+            }
             for st in states + skippedAdoptedDiskStates {
+                checkSlotCoverage(st.sampleSlot)
+                checkSlotCoverage(st.documentSlot)
+                checkSlotCoverage(st.previousDocumentSlot)
                 if !st.notesCopiedFromParent && !st.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     if !seenNotes.contains(Self.textCoverageSignature(st.notes)) {
                         hasUncoveredIndependentNotes = true
                     }
                 }
                 for alt in st.allAlternates {
+                    checkSlotCoverage(alt.sampleSlot)
+                    checkSlotCoverage(alt.documentSlot)
+                    checkSlotCoverage(alt.previousDocumentSlot)
                     if !alt.notesCopiedFromParent && !alt.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         if !seenNotes.contains(Self.textCoverageSignature(alt.notes)) {
                             hasUncoveredIndependentNotes = true
@@ -2764,6 +2917,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 selectedResourceNames: selectedNames,
                 hasDistinctAlternateDiagnostics: hasDistinctAlternateDiag,
                 hasUncoveredIndependentNotes: hasUncoveredIndependentNotes,
+                hasUncoveredRawSlots: hasUncoveredRawSlots,
                 exportedInventory: ExportedMaterialInventory(
                     persistentMaterialVersionDigest: persistentDigest,
                     diskEntries: diskEntries
@@ -2925,7 +3079,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             return true
         }
         if let archived = preservedStates[incidentID] ?? spillingEvictedStates[incidentID] {
-            if !archived.sampleSlot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !archived.sampleSlot.text.isEmpty
                 || archived.documentSlot != nil
                 || archived.previousDocumentSlot != nil
                 || !archived.allAlternates.isEmpty {
@@ -3232,10 +3386,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let previousHadSpillFiles = incidentsWithSpillFiles.contains(incidentID)
         let previousSpillSummary = spillSummaryByIncident[incidentID]
         let previousPendingCleanupDebt = pendingSiblingCleanupDebtByIncident[incidentID]
-        // H27-11: Register the discard `cleanupToken` BEFORE closing `open.window` so settling
-        // any active close verification token on `open` inside `windowWillClose` transfers quit
-        // ownership cleanly to `cleanupToken` with ZERO gap where active tokens hit empty!
-        let cleanupToken = beginTrackedSpillSave(for: incidentID, isCleanupOnly: isEvictedCleanup)
+        // H27-11 & R41 F-11: Register the discard `cleanupToken` BEFORE closing `open.window`
+        // and track unclaimed-file cleanup separately from unsaved local content.
+        let isUnclaimedDiscard = (expectedUnclaimedDiskInventory != nil)
+        let cleanupToken = beginTrackedSpillSave(
+            for: incidentID,
+            isCleanupOnly: isEvictedCleanup,
+            isUnclaimedDiscard: isUnclaimedDiscard
+        )
         var capturedLiveEditorState: PreservedMaterialState? = nil
         if let open = retained[incidentID] {
             // H22-34: Capture the latest live open editor edits & resources BEFORE closing, and
@@ -3324,6 +3482,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             var firstError: Error? = nil
             var incompleteRollback = false
             var cancelledBeforeMutation = false
+            var mutatedDisk = false
             var inventoryDivergedFilenames: [String] = []
             var recoveredDiskStates: [PreservedMaterialState] = []
             var hadAnyCandidates = false
@@ -3519,6 +3678,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         }
                         let rc = Self.performProductionDiscardRename(from: pair.original, to: pair.staged, exclusive: false, hook: prodRename)
                         if rc == 0 {
+                            mutatedDisk = true
                             stagedPairs.append(pair)
                         } else if errno != ENOENT {
                             firstError = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -3906,6 +4066,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     }
                     do {
                         try effectiveRemover(entry.url)
+                        mutatedDisk = true
                         removedEntries.append(entry)
                     } catch {
                         if !isNoSuchFileError(error) {
@@ -4021,8 +4182,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         preservedOrder.removeAll { $0 == incidentID }
                         preservedOrder.append(incidentID)
                     }
+                    let isPreMutationInventoryMismatch = isUnclaimedDiscard
+                        && !mutatedDisk
+                        && !incompleteRollback
+                        && (((finalError as NSError?)?.userInfo["inventoryChanged"] as? Bool) == true)
                     completion(false, finalError)
-                    finishTrackedSpillSave(cleanupToken, incidentID: incidentID, durableForLatestRevision: false)
+                    finishTrackedSpillSave(
+                        cleanupToken,
+                        incidentID: incidentID,
+                        durableForLatestRevision: false,
+                        preMutationInventoryMismatch: isPreMutationInventoryMismatch
+                    )
                 } else {
                     if wasUnwound {
                         // H24-15, H25-02 & H26-17: Discard already unwound on timeout/quit-cancel.
@@ -4036,9 +4206,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             preservedStates.removeValue(forKey: incidentID)
                             preservedOrder.removeAll { $0 == incidentID }
                             incidentsWithSpillFiles.remove(incidentID)
+                            durableClosedStateVersionByIncident.removeValue(forKey: incidentID)
                             spillSummaryByIncident.removeValue(forKey: incidentID)
                             spillProtectionByIncident.removeValue(forKey: incidentID)
-                            if isEvictedCleanup {
+                            if isUnclaimedDiscard {
+                                if unresolvedUnclaimedDiscardByIncident[incidentID]?.marker.token == cleanupToken {
+                                    unresolvedUnclaimedDiscardByIncident.removeValue(forKey: incidentID)
+                                }
+                            } else if isEvictedCleanup {
                                 if unresolvedCleanupFailuresByIncident[incidentID]?.token == cleanupToken {
                                     unresolvedCleanupFailuresByIncident.removeValue(forKey: incidentID)
                                 }
@@ -4050,8 +4225,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         }
                     } else {
                         bumpMaterialEditRevision(for: incidentID)
+                        durableClosedStateVersionByIncident.removeValue(forKey: incidentID)
                         unresolvedFailedSpillByIncident.removeValue(forKey: incidentID)
                         unresolvedCleanupFailuresByIncident.removeValue(forKey: incidentID)
+                        unresolvedUnclaimedDiscardByIncident.removeValue(forKey: incidentID)
                         pendingSiblingCleanupDebtByIncident.removeValue(forKey: incidentID)
                     }
                     completion(true, nil)
@@ -4917,6 +5094,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeSpillSaveBatchID = nil
         unresolvedFailedSpillByIncident.removeAll()
         unresolvedCleanupFailuresByIncident.removeAll()
+        unresolvedUnclaimedDiscardByIncident.removeAll()
+        durableClosedStateVersionByIncident.removeAll()
         pendingSiblingCleanupDebtByIncident.removeAll()
         activeDiscardRecoveryByIncident.removeAll()
         spillBatchOutcomes.removeAll()
@@ -5070,6 +5249,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// Snapshot fingerprint captured when entering unreadable or multi-version conflict state so
     /// Resolve Drafts detects genuine local edits rather than synthetic revision bumps (H35-13).
     private var materialEditFingerprintAtConflictOrUnreadable: PersistedEditFingerprint? = nil
+    /// Latches once genuine local edits occur while a spill probe is unreadable, timed out, or in
+    /// conflict so repeated failed retries never reset the comparison baseline and overwrite edits (R41 F-03).
+    private var hasLocalEditsDuringUnreadableOrConflict = false
     internal private(set) var lastConflictPromptInformativeTextForTesting: String? = nil
     private var activeDocumentChooseCancelFlag: MaterialReadCancelFlag? = nil
     private var activeResourceValidationCancelFlag: MaterialReadCancelFlag? = nil
@@ -5288,11 +5470,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     var packageURLForTesting: URL? { packageURL }
     var resourceSelectionRevisionForTesting: UInt64 { resourceSelectionRevision }
     var spillRecoveryLabelTextForTesting: String { spillRecoveryLabel.stringValue }
+    var activeNotesCopiedFromParentForTesting: Bool { activeNotesCopiedFromParent }
     func setSourceTextForTesting(_ text: String) {
         source.string = text
         commitCurrentEditorText()
         rotateActiveSnapshotID()
         hasUserEditedLocalMaterials = true
+        if hasProtectedUnreadableSpill || hasSpillConflict || isSpillRestoreInFlight || !hasCompletedInitialSpillProbe {
+            hasLocalEditsDuringUnreadableOrConflict = true
+        }
         resourceSelectionRevision &+= 1
     }
     func recordOperationFailureForTesting(_ incident: ErrorIncident) {
@@ -5300,6 +5486,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
     static func registerRetainedForTesting(_ controller: FeedbackMaterialWindow) {
         retained[controller.draft.incident.id] = controller
+    }
+    static func clearRetainedForTesting(incidentID: UUID) {
+        retained.removeValue(forKey: incidentID)
     }
     static func markIncidentHasSpillForTesting(_ incidentID: UUID) {
         incidentsWithSpillFiles.insert(incidentID)
@@ -5349,6 +5538,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeSpillSaveBatchID = nil
         unresolvedFailedSpillByIncident.removeAll()
         unresolvedCleanupFailuresByIncident.removeAll()
+        unresolvedUnclaimedDiscardByIncident.removeAll()
+        durableClosedStateVersionByIncident.removeAll()
         pendingSiblingCleanupDebtByIncident.removeAll()
         activeDiscardRecoveryByIncident.removeAll()
         spillBatchOutcomes.removeAll()
@@ -5434,7 +5625,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// when the app's UI language changes (H11-37).
     func applyLocalization() {
         window?.title = ErrorFeedback.text("Attach Reproduction Materials…")
-        let lang = ErrorFeedback.preferenceProvider().uiLanguage
+        let lang = ErrorFeedback.preferenceProvider().cachedUILanguage
         window?.contentView?.userInterfaceLayoutDirection = InterfaceLayoutDirection.appKit(for: lang)
         disclosureLabel.stringValue = ErrorFeedback.text("Choose a sample or the complete document. Contents and selected resources may be public on GitHub. Review them before attaching. Creating a ZIP does not upload it.")
         let selectedMode = mode.indexOfSelectedItem
@@ -5561,6 +5752,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     private static func storePreservedStateInMemory(_ state: PreservedMaterialState, for id: UUID) {
         let incomingBytes = state.approximateByteSize
+        Self.durableClosedStateVersionByIncident.removeValue(forKey: id)
         Self.preservedStates.removeValue(forKey: id)
         Self.spillingEvictedStates.removeValue(forKey: id)
         Self.preservedOrder.removeAll { $0 == id }
@@ -5770,6 +5962,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 DispatchQueue.main.async {
                     if wrote {
                         Self.incidentsWithSpillFiles.insert(id)
+                        if let writtenVer = state.stateVersion {
+                            Self.durableClosedStateVersionByIncident[id] = writtenVer
+                        }
                         if !unexpectedSiblings.isEmpty {
                             var rec = Self.spillProtectionByIncident[id] ?? SpillProtectionRecord()
                             rec.protectedFilenames.formUnion(unexpectedSiblings)
@@ -6336,27 +6531,40 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         updateActionAvailability()
     }
 
-    private func presentUnreadableSpillRecovery(error: Error?) {
+    private func presentUnreadableSpillRecovery(error: Error?, isScanFailure: Bool = false) {
         hadPriorUnreadableSpillFailure = true
-        materialEditFingerprintAtConflictOrUnreadable = currentPersistedEditFingerprint()
-        let incident = ErrorFeedback.capture(.fileRead, error: error, stage: "material-spill-restore")
+        // R41 F-03: Preserve the initial pre-edit baseline across repeated failed retries so a
+        // second failed read never resets the baseline to post-edit text and overwrites local edits.
+        if materialEditFingerprintAtConflictOrUnreadable == nil {
+            materialEditFingerprintAtConflictOrUnreadable = currentPersistedEditFingerprint()
+        }
+        if hasUserEditedLocalMaterials {
+            hasLocalEditsDuringUnreadableOrConflict = true
+        }
+        let incident = ErrorFeedback.capture(.fileRead, error: error, stage: isScanFailure ? "material-spill-scan" : "material-spill-restore")
         spillRecoveryIncident = incident
         let d = IncidentDraft(incident)
         d.includeDocument = false
         d.materialContext = nil
         d.includeDiagnostics = (includeSpillFailureDiagnosticsCheckbox.state == .on)
         spillRecoveryDraft = d
-        let key = "Could not restore previously saved oversized edits. Retry restoring them or discard them to start fresh."
+        // R41 F-14: Distinguish directory scan failure from unreadable saved files, omit unavailable
+        // Discard actions, and accurately report that existing files were preserved untouched.
+        let key = isScanFailure
+            ? "Could not check saved reproduction drafts on disk. Any existing saved files were left untouched. Try again or report this problem."
+            : "Could not read previously saved reproduction drafts on disk. Existing files were left untouched. Try again or report this problem."
         spillRecoveryMessageKey = key
-        spillConflictBannerState = .unreadable
+        spillConflictBannerState = isScanFailure ? .scanFailed : .unreadableData
         refreshSpillRecoveryBannerText()
         syncSpillRecoveryVisibility()
     }
 
     private func refreshSpillRecoveryBannerText() {
         switch spillConflictBannerState {
-        case .unreadable:
-            spillRecoveryLabel.stringValue = ErrorFeedback.text("Could not restore previously saved oversized edits. Retry restoring them or discard them to start fresh.")
+        case .scanFailed:
+            spillRecoveryLabel.stringValue = ErrorFeedback.text("Could not check saved reproduction drafts on disk. Any existing saved files were left untouched. Try again or report this problem.")
+        case .unreadableData:
+            spillRecoveryLabel.stringValue = ErrorFeedback.text("Could not read previously saved reproduction drafts on disk. Existing files were left untouched. Try again or report this problem.")
         case .conflict(let diskCount, let hasUnsavedLocalEdit):
             if diskCount <= 1 && hasUnsavedLocalEdit {
                 spillRecoveryLabel.stringValue = ErrorFeedback.text("A saved draft on disk differs from your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version.")
@@ -6481,6 +6689,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeModeIndex = preserved.activeModeIndex
         hasUserEditedLocalMaterials = true
 
+        // R41 F-08: When restoring a rotated Keep Both file where a retained alternate A owns the
+        // live parent while active view B is displayed in the materials editor, restore B's exact
+        // `notesCopiedFromParent` and keep B's editor fields separate from owner A!
+        let parentOwnerAltIndex: Int? = {
+            guard let ownerID = liveParentOwnerSnapshotID, ownerID != activeSnapshotID else { return nil }
+            return retainedAlternates.firstIndex(where: { $0.id == ownerID })
+        }()
+
         let liveParent = replaceProvisionalMetadata
             ? (liveParentDraftProvider ?? ErrorFeedback.liveGeneralDraftSnapshotProvider)?(id)
             : nil
@@ -6494,85 +6710,135 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let parentHasPostProbeNotesEdit = replaceProvisionalMetadata
             && (liveParent?.textEditRevision ?? 0) > notesBaseline
 
-        let shouldReplaceDiagToggle = replaceProvisionalMetadata
-            && !sessionDiagnosticsToggleModified
-            && !parentHasPostProbeDiagToggleEdit
-            && ((provisionalDiagToggleRevision != nil && provisionalDiagToggleRevision == draft.diagnosticsEditRevision)
-                || draft.diagnosticsEditRevision <= maxScannedRevisionAtProvisionalConflict)
-        if preserveLiveDiagToggle || sessionDiagnosticsToggleModified {
-            draft.diagnosticsEditRevision = max(draft.diagnosticsEditRevision, ErrorFeedback.nextEditRevision(for: id))
-            provisionalDiagToggleRevision = nil
-        } else if parentHasPostProbeDiagToggleEdit, let liveParent {
-            draft.includeDiagnostics = liveParent.includeDiagnostics
-            draft.diagnosticsEditRevision = liveParent.diagnosticsEditRevision
-            draft.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice || liveParent.explicitDiagnosticsChoice
-            provisionalDiagToggleRevision = nil
-        } else if preserved.diagnosticsEditRevision > draft.diagnosticsEditRevision || shouldReplaceDiagToggle {
-            draft.includeDiagnostics = preserved.includeDiagnostics
-            if replaceProvisionalMetadata {
-                // H35-04 & H28-11: Commit explicit Resolve Drafts selection with a fresh revision
-                // above the scanned maximum so parent & ZIP preparation never reinstate an older
-                // provisional preview, while retaining `provisionalDiagToggleRevision` so a second
-                // Resolve Drafts selection can still switch cleanly to another version!
-                draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: id)
-                draft.explicitDiagnosticsChoice = true
-                provisionalDiagToggleRevision = draft.diagnosticsEditRevision
-            } else {
-                draft.diagnosticsEditRevision = preserved.diagnosticsEditRevision
-                draft.explicitDiagnosticsChoice = preserved.explicitDiagnosticsChoice
-                if markAsProvisional {
-                    provisionalDiagToggleRevision = draft.diagnosticsEditRevision
-                }
-            }
-        }
-
-        let shouldReplaceDiagContent = replaceProvisionalMetadata
-            && !parentHasPostProbeDiagContentEdit
-            && ((provisionalDiagContentRevision != nil && provisionalDiagContentRevision == draft.diagnosticsContentRevision)
-                || draft.diagnosticsContentRevision <= maxScannedRevisionAtProvisionalConflict)
-        if preserveLiveDiagContent {
-            draft.diagnosticsContentRevision = max(draft.diagnosticsContentRevision, ErrorFeedback.nextEditRevision(for: id))
-            provisionalDiagContentRevision = nil
-        } else if parentHasPostProbeDiagContentEdit, let liveParent {
-            draft.customDiagnostics = liveParent.customDiagnostics
-            draft.diagnosticsContentRevision = liveParent.diagnosticsContentRevision
-            draft.userEditedDiagnostics = liveParent.userEditedDiagnostics
-            provisionalDiagContentRevision = nil
-        } else if preserved.diagnosticsContentRevision > draft.diagnosticsContentRevision || shouldReplaceDiagContent {
+        if let ownerIdx = parentOwnerAltIndex {
+            // Active view B is a distinct alternate: restore B's exact fields & copy flag verbatim.
+            activeNotesCopiedFromParent = preserved.notesCopiedFromParent
+            draft.restoreNotes(preserved.notes)
+            draft.textEditRevision = preserved.textEditRevision
             draft.customDiagnostics = preserved.customDiagnostics
             draft.userEditedDiagnostics = preserved.userEditedDiagnostics
-            if replaceProvisionalMetadata {
-                draft.diagnosticsContentRevision = ErrorFeedback.nextEditRevision(for: id)
-                provisionalDiagContentRevision = draft.diagnosticsContentRevision
+            draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
+            if preserveLiveDiagToggle || sessionDiagnosticsToggleModified {
+                draft.diagnosticsEditRevision = max(draft.diagnosticsEditRevision, ErrorFeedback.nextEditRevision(for: id))
+                provisionalDiagToggleRevision = nil
+            } else if parentHasPostProbeDiagToggleEdit, let liveParent {
+                draft.includeDiagnostics = liveParent.includeDiagnostics
+                draft.diagnosticsEditRevision = liveParent.diagnosticsEditRevision
+                draft.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice || liveParent.explicitDiagnosticsChoice
+                provisionalDiagToggleRevision = nil
             } else {
-                draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
-                if markAsProvisional {
-                    provisionalDiagContentRevision = draft.diagnosticsContentRevision
+                draft.includeDiagnostics = preserved.includeDiagnostics
+                draft.diagnosticsEditRevision = preserved.diagnosticsEditRevision
+                draft.explicitDiagnosticsChoice = preserved.explicitDiagnosticsChoice
+            }
+            // Route any post-probe live parent edits strictly to recorded owner A.
+            var ownerSnap = retainedAlternates[ownerIdx]
+            if parentHasPostProbeNotesEdit, let liveParent {
+                ownerSnap.notes = liveParent.notes
+                ownerSnap.textEditRevision = liveParent.textEditRevision
+                ownerSnap.notesCopiedFromParent = true
+            }
+            if parentHasPostProbeDiagContentEdit, let liveParent {
+                ownerSnap.customDiagnostics = liveParent.customDiagnostics
+                ownerSnap.diagnosticsContentRevision = liveParent.diagnosticsContentRevision
+                ownerSnap.userEditedDiagnostics = liveParent.userEditedDiagnostics
+            }
+            if parentHasPostProbeDiagToggleEdit, let liveParent {
+                ownerSnap.includeDiagnostics = liveParent.includeDiagnostics
+                ownerSnap.diagnosticsEditRevision = liveParent.diagnosticsEditRevision
+                ownerSnap.explicitDiagnosticsChoice = ownerSnap.explicitDiagnosticsChoice || liveParent.explicitDiagnosticsChoice
+            } else if preserveLiveDiagToggle || sessionDiagnosticsToggleModified {
+                ownerSnap.includeDiagnostics = draft.includeDiagnostics
+                ownerSnap.diagnosticsEditRevision = max(ownerSnap.diagnosticsEditRevision, draft.diagnosticsEditRevision)
+                ownerSnap.explicitDiagnosticsChoice = true
+            }
+            retainedAlternates[ownerIdx] = ownerSnap
+        } else {
+            let shouldReplaceDiagToggle = replaceProvisionalMetadata
+                && !sessionDiagnosticsToggleModified
+                && !parentHasPostProbeDiagToggleEdit
+                && ((provisionalDiagToggleRevision != nil && provisionalDiagToggleRevision == draft.diagnosticsEditRevision)
+                    || draft.diagnosticsEditRevision <= maxScannedRevisionAtProvisionalConflict)
+            if preserveLiveDiagToggle || sessionDiagnosticsToggleModified {
+                draft.diagnosticsEditRevision = max(draft.diagnosticsEditRevision, ErrorFeedback.nextEditRevision(for: id))
+                provisionalDiagToggleRevision = nil
+            } else if parentHasPostProbeDiagToggleEdit, let liveParent {
+                draft.includeDiagnostics = liveParent.includeDiagnostics
+                draft.diagnosticsEditRevision = liveParent.diagnosticsEditRevision
+                draft.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice || liveParent.explicitDiagnosticsChoice
+                provisionalDiagToggleRevision = nil
+            } else if preserved.diagnosticsEditRevision > draft.diagnosticsEditRevision || shouldReplaceDiagToggle {
+                draft.includeDiagnostics = preserved.includeDiagnostics
+                if replaceProvisionalMetadata {
+                    // H35-04 & H28-11: Commit explicit Resolve Drafts selection with a fresh revision
+                    // above the scanned maximum so parent & ZIP preparation never reinstate an older
+                    // provisional preview, while retaining `provisionalDiagToggleRevision` so a second
+                    // Resolve Drafts selection can still switch cleanly to another version!
+                    draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: id)
+                    draft.explicitDiagnosticsChoice = true
+                    provisionalDiagToggleRevision = draft.diagnosticsEditRevision
+                } else {
+                    draft.diagnosticsEditRevision = preserved.diagnosticsEditRevision
+                    draft.explicitDiagnosticsChoice = preserved.explicitDiagnosticsChoice
+                    if markAsProvisional {
+                        provisionalDiagToggleRevision = draft.diagnosticsEditRevision
+                    }
                 }
             }
-        }
 
-        let shouldReplaceNotes = replaceProvisionalMetadata
-            && !parentHasPostProbeNotesEdit
-            && ((provisionalNotesRevision != nil && provisionalNotesRevision == draft.textEditRevision)
-                || draft.textEditRevision <= maxScannedRevisionAtProvisionalConflict)
-        if preserveLiveNotes {
-            draft.textEditRevision = max(draft.textEditRevision, ErrorFeedback.nextEditRevision(for: id))
-            provisionalNotesRevision = nil
-        } else if parentHasPostProbeNotesEdit, let liveParent {
-            draft.restoreNotes(liveParent.notes)
-            draft.textEditRevision = liveParent.textEditRevision
-            provisionalNotesRevision = nil
-        } else if preserved.textEditRevision > draft.textEditRevision || shouldReplaceNotes {
-            draft.restoreNotes(preserved.notes)
-            if replaceProvisionalMetadata {
-                draft.textEditRevision = ErrorFeedback.nextEditRevision(for: id)
-                provisionalNotesRevision = draft.textEditRevision
-            } else {
-                draft.textEditRevision = preserved.textEditRevision
-                if markAsProvisional {
-                    provisionalNotesRevision = draft.textEditRevision
+            let shouldReplaceDiagContent = replaceProvisionalMetadata
+                && !parentHasPostProbeDiagContentEdit
+                && ((provisionalDiagContentRevision != nil && provisionalDiagContentRevision == draft.diagnosticsContentRevision)
+                    || draft.diagnosticsContentRevision <= maxScannedRevisionAtProvisionalConflict)
+            if preserveLiveDiagContent {
+                draft.diagnosticsContentRevision = max(draft.diagnosticsContentRevision, ErrorFeedback.nextEditRevision(for: id))
+                provisionalDiagContentRevision = nil
+            } else if parentHasPostProbeDiagContentEdit, let liveParent {
+                draft.customDiagnostics = liveParent.customDiagnostics
+                draft.diagnosticsContentRevision = liveParent.diagnosticsContentRevision
+                draft.userEditedDiagnostics = liveParent.userEditedDiagnostics
+                provisionalDiagContentRevision = nil
+            } else if preserved.diagnosticsContentRevision > draft.diagnosticsContentRevision || shouldReplaceDiagContent {
+                draft.customDiagnostics = preserved.customDiagnostics
+                draft.userEditedDiagnostics = preserved.userEditedDiagnostics
+                if replaceProvisionalMetadata {
+                    draft.diagnosticsContentRevision = ErrorFeedback.nextEditRevision(for: id)
+                    provisionalDiagContentRevision = draft.diagnosticsContentRevision
+                } else {
+                    draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
+                    if markAsProvisional {
+                        provisionalDiagContentRevision = draft.diagnosticsContentRevision
+                    }
                 }
+            }
+
+            let shouldReplaceNotes = replaceProvisionalMetadata
+                && !parentHasPostProbeNotesEdit
+                && ((provisionalNotesRevision != nil && provisionalNotesRevision == draft.textEditRevision)
+                    || draft.textEditRevision <= maxScannedRevisionAtProvisionalConflict)
+            if preserveLiveNotes {
+                draft.textEditRevision = max(draft.textEditRevision, ErrorFeedback.nextEditRevision(for: id))
+                provisionalNotesRevision = nil
+                activeNotesCopiedFromParent = true
+            } else if parentHasPostProbeNotesEdit, let liveParent {
+                draft.restoreNotes(liveParent.notes)
+                draft.textEditRevision = liveParent.textEditRevision
+                provisionalNotesRevision = nil
+                activeNotesCopiedFromParent = true
+            } else if preserved.textEditRevision > draft.textEditRevision || shouldReplaceNotes {
+                draft.restoreNotes(preserved.notes)
+                activeNotesCopiedFromParent = preserved.notesCopiedFromParent
+                if replaceProvisionalMetadata {
+                    draft.textEditRevision = ErrorFeedback.nextEditRevision(for: id)
+                    provisionalNotesRevision = draft.textEditRevision
+                } else {
+                    draft.textEditRevision = preserved.textEditRevision
+                    if markAsProvisional {
+                        provisionalNotesRevision = draft.textEditRevision
+                    }
+                }
+            } else {
+                activeNotesCopiedFromParent = preserved.notesCopiedFromParent
             }
         }
 
@@ -6587,10 +6853,27 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         invalidatePendingZIP(clearStatusMessage: false)
         updateFiles()
         updateActionAvailability()
-        // H32-02 & H35-04: Synchronize confirmed recovered notes/diagnostics back to the parent
-        // report window, but keep provisional conflict previews strictly local until the user selects a version!
+        // H32-02, H35-04 & R41 F-08: Synchronize confirmed recovered notes/diagnostics back to the
+        // parent report window using the RECORDED OWNER snapshot (A), keeping active alternate B
+        // separate in the materials window, and keeping provisional previews strictly local!
         if !markAsProvisional {
-            GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(from: draft)
+            let parentSyncDraft: IncidentDraft
+            if let ownerIdx = parentOwnerAltIndex {
+                let ownerSnap = retainedAlternates[ownerIdx]
+                let ownerDraft = IncidentDraft(draft.incident)
+                ownerDraft.restoreNotes(ownerSnap.notes)
+                ownerDraft.textEditRevision = ownerSnap.textEditRevision
+                ownerDraft.includeDiagnostics = ownerSnap.includeDiagnostics
+                ownerDraft.diagnosticsEditRevision = ownerSnap.diagnosticsEditRevision
+                ownerDraft.explicitDiagnosticsChoice = ownerSnap.explicitDiagnosticsChoice
+                ownerDraft.customDiagnostics = ownerSnap.customDiagnostics
+                ownerDraft.diagnosticsContentRevision = ownerSnap.diagnosticsContentRevision
+                ownerDraft.userEditedDiagnostics = ownerSnap.userEditedDiagnostics
+                parentSyncDraft = ownerDraft
+            } else {
+                parentSyncDraft = draft
+            }
+            GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(from: parentSyncDraft)
         }
     }
 
@@ -6661,7 +6944,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             let stalledWorkerID = self.activeSpillProbeWorkerID
             self.activeSpillProbeWorkerID = nil
             Self.rotateSpillIOQueueAfterTimeout(forWorkerID: stalledWorkerID)
-            self.presentUnreadableSpillRecovery(error: timeoutErr)
+            self.presentUnreadableSpillRecovery(error: timeoutErr, isScanFailure: true)
+            GeneralFeedbackDraftStore.shared.recordRecoveredDraftLoadFailure(for: id, error: timeoutErr)
             self.cancelPendingCloseLeavingWindowOpen()
             self.updateActionAvailability()
             self.completeTerminationProbeWaitIfNeeded()
@@ -6783,13 +7067,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     if initialHadMemoryState || userEditedDuringProbe {
                         self.hasUnresolvedLocalSnapshotFromOpen = true
                         self.hasDirtyOriginFromProtectedDiskSpill = true
+                        self.hasLocalEditsDuringUnreadableOrConflict = true
                     }
                     protect(filenames: [], error: directoryScanError, uncertainInventory: true)
                     self.materialEditRevisionAtUnreadableLoad = self.resourceSelectionRevision
                     if initialHadMemoryState || userEditedDuringProbe {
                         self.resourceSelectionRevision &+= 1
                     }
-                    self.presentUnreadableSpillRecovery(error: directoryScanError)
+                    self.presentUnreadableSpillRecovery(error: directoryScanError, isScanFailure: true)
+                    GeneralFeedbackDraftStore.shared.recordRecoveredDraftLoadFailure(for: id, error: directoryScanError)
                     self.cancelPendingCloseLeavingWindowOpen()
                     self.updateActionAvailability()
                     return
@@ -6807,6 +7093,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.hasProtectedUnreadableSpill = false
                     self.hadPriorUnreadableSpillFailure = false
                     self.materialEditFingerprintAtConflictOrUnreadable = nil
+                    self.hasLocalEditsDuringUnreadableOrConflict = false
                     self.hasSpillConflict = false
                     self.hasDirtyOriginFromProtectedDiskSpill = false
                     self.pendingPrimarySpillConflictState = nil
@@ -6824,6 +7111,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     } else {
                         self.presentPendingSiblingCleanupRecoveryIfNeeded()
                     }
+                    GeneralFeedbackDraftStore.shared.markRecoveredDraftLoadCompleted(for: id)
                     self.syncSpillRecoveryVisibility()
                     self.updateActionAvailability()
                     self.resumePendingCloseIfReady()
@@ -6867,12 +7155,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         self.pendingSecondarySpillConflictState = restoredItems.dropFirst().first?.state
                     } else if initialHadMemoryState || userEditedDuringProbe {
                         self.hasDirtyOriginFromProtectedDiskSpill = true
+                        self.hasLocalEditsDuringUnreadableOrConflict = true
                     }
                     self.materialEditRevisionAtUnreadableLoad = self.resourceSelectionRevision
                     if initialHadMemoryState || userEditedDuringProbe || !restoredItems.isEmpty {
                         self.resourceSelectionRevision &+= 1
                     }
-                    self.presentUnreadableSpillRecovery(error: unreadableItems.first?.error)
+                    self.presentUnreadableSpillRecovery(error: unreadableItems.first?.error, isScanFailure: false)
+                    if restoredItems.isEmpty {
+                        GeneralFeedbackDraftStore.shared.recordRecoveredDraftLoadFailure(for: id, error: unreadableItems.first?.error)
+                    }
                     self.cancelPendingCloseLeavingWindowOpen()
                     self.updateActionAvailability()
                     return
@@ -6985,6 +7277,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 self.hasProtectedUnreadableSpill = false
                 self.hadPriorUnreadableSpillFailure = false
                 self.materialEditFingerprintAtConflictOrUnreadable = nil
+                self.hasLocalEditsDuringUnreadableOrConflict = false
                 self.hasSpillConflict = false
                 self.spillRecoveryMessageKey = nil
                 self.spillConflictBannerState = nil
@@ -7112,7 +7405,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             let stalledWorkerID = self.activeSpillProbeWorkerID
             self.activeSpillProbeWorkerID = nil
             Self.rotateSpillIOQueueAfterTimeout(forWorkerID: stalledWorkerID)
-            self.presentUnreadableSpillRecovery(error: timeoutErr)
+            self.presentUnreadableSpillRecovery(error: timeoutErr, isScanFailure: true)
+            GeneralFeedbackDraftStore.shared.recordRecoveredDraftLoadFailure(for: id, error: timeoutErr)
             self.cancelPendingCloseLeavingWindowOpen()
             self.updateActionAvailability()
             self.completeTerminationProbeWaitIfNeeded()
@@ -7210,7 +7504,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     rec.lastError = directoryScanError
                     Self.spillProtectionByIncident[id] = rec
                     Self.incidentsWithSpillFiles.insert(id)
-                    self.presentUnreadableSpillRecovery(error: directoryScanError)
+                    self.presentUnreadableSpillRecovery(error: directoryScanError, isScanFailure: true)
+                    GeneralFeedbackDraftStore.shared.recordRecoveredDraftLoadFailure(for: id, error: directoryScanError)
                     self.cancelPendingCloseLeavingWindowOpen()
                     return
                 }
@@ -7227,6 +7522,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.hasProtectedUnreadableSpill = false
                     self.hadPriorUnreadableSpillFailure = false
                     self.materialEditFingerprintAtConflictOrUnreadable = nil
+                    self.hasLocalEditsDuringUnreadableOrConflict = false
                     self.hasSpillConflict = false
                     self.pendingPrimarySpillConflictState = nil
                     self.pendingSecondarySpillConflictState = nil
@@ -7243,6 +7539,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     } else {
                         self.presentPendingSiblingCleanupRecoveryIfNeeded()
                     }
+                    GeneralFeedbackDraftStore.shared.markRecoveredDraftLoadCompleted(for: id)
                     self.syncSpillRecoveryVisibility()
                     self.resumePendingCloseIfReady()
                     return
@@ -7256,14 +7553,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     Self.spillProtectionByIncident[id] = rec
                     Self.incidentsWithSpillFiles.insert(id)
                     self.hasProtectedUnreadableSpill = true
-                    self.presentUnreadableSpillRecovery(error: firstUnreadable.error)
+                    self.presentUnreadableSpillRecovery(error: firstUnreadable.error, isScanFailure: false)
+                    if restoredItems.isEmpty {
+                        GeneralFeedbackDraftStore.shared.recordRecoveredDraftLoadFailure(for: id, error: firstUnreadable.error)
+                    }
                     self.cancelPendingCloseLeavingWindowOpen()
                     return
                 }
 
-                // H24-09 & H35-13: Compare the actual live snapshot against the recovered version
-                // AND distinguish genuine local edits and documented prior unreadable failures from
-                // clean multi-version conflicts so Resolve Drafts never fabricates edits or read errors!
+                // H24-09, H35-13 & R41 F-03: Compare the actual live snapshot against the recovered
+                // version, keeping the latched local-edit flag intact across repeated failed retries!
                 let liveSnapBeforeChoice = self.currentPreservedStateSnapshot()
                 let singleMatchesLive = (restoredItems.count == 1)
                     && self.matchesBackingState(liveSnapBeforeChoice, backing: restoredItems[0].state)
@@ -7282,7 +7581,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             || capturedRevision > self.materialEditRevisionAtUnreadableLoad)
                 }()
                 let hasActualLocalEdits = (self.hasUnresolvedLocalSnapshotFromOpen && !singleMatchesLive)
-                    || (liveFingerprintDiffersFromConflictOpen && !singleMatchesLive)
+                    || ((liveFingerprintDiffersFromConflictOpen || self.hasLocalEditsDuringUnreadableOrConflict) && !singleMatchesLive)
                 let currentHasNewEdits = hasMultipleReadable
                     || self.hasSpillConflict
                     || hasActualLocalEdits
@@ -7555,6 +7854,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         self.retainedAlternates = reconciledAlternates
                         self.include.state = self.draft.includeDiagnostics ? .on : .off
                         self.hasProtectedUnreadableSpill = false
+                        self.hadPriorUnreadableSpillFailure = false
+                        self.materialEditFingerprintAtConflictOrUnreadable = nil
+                        self.hasLocalEditsDuringUnreadableOrConflict = false
                         self.hasSpillConflict = false
                         self.pendingPrimarySpillConflictState = nil
                         self.pendingSecondarySpillConflictState = nil
@@ -8010,6 +8312,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 self.hasProtectedUnreadableSpill = false
                 self.hadPriorUnreadableSpillFailure = false
                 self.materialEditFingerprintAtConflictOrUnreadable = nil
+                self.hasLocalEditsDuringUnreadableOrConflict = false
                 self.spillRecoveryIncident = nil
                 self.spillRecoveryDraft = nil
                 self.resourceSelectionRevision &+= 1
@@ -8344,6 +8647,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     func textDidChange(_ notification: Notification) {
         cancelPendingCloseLeavingWindowOpen()
         hasUserEditedLocalMaterials = true
+        if hasProtectedUnreadableSpill || hasSpillConflict || isSpillRestoreInFlight || !hasCompletedInitialSpillProbe {
+            hasLocalEditsDuringUnreadableOrConflict = true
+        }
         rotateActiveSnapshotID()
         resourceSelectionRevision &+= 1
         // H-13: Reuse full cancellation + queued waiter withdrawal on edit (not just timer/UI cancel)
@@ -11054,6 +11360,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
                 if let wroteURL {
                     Self.incidentsWithSpillFiles.insert(id)
+                    if let writtenVer = state.stateVersion {
+                        Self.durableClosedStateVersionByIncident[id] = writtenVer
+                    }
                     if !unexpectedSiblings.isEmpty {
                         var rec = Self.spillProtectionByIncident[id] ?? SpillProtectionRecord()
                         rec.protectedFilenames.formUnion(unexpectedSiblings)
@@ -11324,6 +11633,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 self.updateActionAvailability()
                 if let wroteURL {
                     Self.incidentsWithSpillFiles.insert(id)
+                    if let writtenVer = state.stateVersion {
+                        Self.durableClosedStateVersionByIncident[id] = writtenVer
+                    }
                     if !unexpectedSiblings.isEmpty {
                         var rec = Self.spillProtectionByIncident[id] ?? SpillProtectionRecord()
                         rec.protectedFilenames.formUnion(unexpectedSiblings)

@@ -436,6 +436,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 committedDOMFileURL = nil
                 committedDOMCanonicalPath = nil
                 committedDOMGeneration = nil
+                pendingReadingJourneyNavigation = nil
                 stagedDOMFileURLByGeneration.removeAll()
                 stagedDOMCanonicalPathByGeneration.removeAll()
                 diagramExportBridge.cancelAll()
@@ -937,6 +938,11 @@ struct MarkdownWebView: NSViewRepresentable {
         private var committedDOMFileURL: URL?
         private var committedDOMCanonicalPath: String?
         internal var committedDOMCanonicalPathForTesting: String? { committedDOMCanonicalPath }
+        internal func setCurrentCanonicalPathForTesting(_ path: String?) { currentCanonicalFilePath = path }
+        internal func clearCommittedCanonicalPathForTesting() { committedDOMCanonicalPath = nil }
+        /// Buffers a reading-journey `"navigate"` action received while the mounted DOM's
+        /// canonical path is still resolving asynchronously, replaying it once bound (R41 F-09).
+        private var pendingReadingJourneyNavigation: (body: [String: Any], generation: String, url: URL)?
         private var inFlightLateCanonicalBind: (generation: String, canonicalPath: String)?
         internal var lastLateReadingIdentityBindResultForTesting: (generation: String, bound: Bool)?
         private var committedDOMGeneration: String?
@@ -2700,7 +2706,7 @@ struct MarkdownWebView: NSViewRepresentable {
             let exportReadGen = requestedReadGeneration
             let exportThemeSeq = themeUpdateSequence
             let defaultFilename = defaultExportFilename(extension: "html")
-            let frozenSettings = ErrorFeedback.preferenceProvider().diagnosticSettings
+            let frozenSettings = ErrorFeedback.preferenceProvider().cachedDiagnosticSettings
             let htmlSettleLock = NSLock()
             var htmlSettled = false
             var htmlTimeoutWorkItem: DispatchWorkItem?
@@ -3384,7 +3390,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 themeSeq: themeUpdateSequence,
                 attemptSequence: pdfEntryAttemptSeq
             )
-            let effectiveFontSize = appearancePreferences.baseFontSize * webView.readingZoom
+            // R41 F-10: Use cached baseFontSize so PDF setup never blocks on preference storage.
+            let effectiveFontSize = appearancePreferences.cachedRenderPreferencesSnapshot().baseFontSize * webView.readingZoom
             let defaultFilename = defaultExportFilename(extension: "pdf")
 
             if let testProvider = pdfSavePanelProviderForTesting {
@@ -3574,6 +3581,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 committedDOMFileURL = nil
                 committedDOMCanonicalPath = nil
                 committedDOMGeneration = nil
+                pendingReadingJourneyNavigation = nil
                 isDOMMountedForCurrentURL = false
                 stagedDOMFileURLByGeneration.removeAll()
                 stagedDOMCanonicalPathByGeneration.removeAll()
@@ -4552,8 +4560,7 @@ struct MarkdownWebView: NSViewRepresentable {
                   committedDOMFileURL == fileURL,
                   isDOMMountedForCurrentURL,
                   let boundGeneration = committedDOMGeneration,
-                  !boundGeneration.isEmpty,
-                  committedDOMCanonicalPath == nil || committedDOMCanonicalPath == canonicalPath else {
+                  !boundGeneration.isEmpty else {
                 return
             }
             if let inFlight = inFlightLateCanonicalBind,
@@ -4609,6 +4616,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         self.stagedDOMCanonicalPathByGeneration[boundGeneration] = canonicalPath
                         ReadingJourneyBridge.restore(webView, canonicalPath: canonicalPath)
                         self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
+                        self.replayPendingReadingJourneyNavigationIfReady(in: webView, for: fileURL, canonicalPath: canonicalPath, generation: boundGeneration)
                         ReadingJourneyBridge.update(webView)
                     } else {
                         self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
@@ -4731,6 +4739,11 @@ struct MarkdownWebView: NSViewRepresentable {
                 committedDOMCanonicalPath = stagedCanonical ?? currentCanonicalFilePath
                 committedDOMGeneration = generation
                 isDOMMountedForCurrentURL = (currentFileURL == stagedURL)
+                if let webView = currentWebView,
+                   let canonical = committedDOMCanonicalPath,
+                   let mountedURL = committedDOMFileURL {
+                    replayPendingReadingJourneyNavigationIfReady(in: webView, for: mountedURL, canonicalPath: canonical, generation: generation)
+                }
             }
             if promoted {
                 stagedDOMFileURLByGeneration.removeAll()
@@ -4758,7 +4771,7 @@ struct MarkdownWebView: NSViewRepresentable {
             diskIsTruncated = nil
             requestedNativeGeneration = max(1, requestedNativeGeneration)
             lastCommittedNativeGeneration = requestedNativeGeneration
-            let currentUILanguage = appearancePreferences.uiLanguage
+            let currentUILanguage = appearancePreferences.cachedUILanguage
             lastRenderedFeatures = RenderFeatureConfiguration(
                 fontSize: lastBaseFontSize,
                 mermaid: lastEnableMermaid,
@@ -4958,6 +4971,31 @@ struct MarkdownWebView: NSViewRepresentable {
             return true
         }
 
+        private func replayPendingReadingJourneyNavigationIfReady(
+            in webView: WKWebView,
+            for fileURL: URL,
+            canonicalPath: String,
+            generation: String
+        ) {
+            guard let pending = pendingReadingJourneyNavigation else { return }
+            guard pending.url == fileURL, pending.generation == generation else {
+                pendingReadingJourneyNavigation = nil
+                return
+            }
+            pendingReadingJourneyNavigation = nil
+            var updatedBody = pending.body
+            updatedBody["documentId"] = ReadingJourneyStore.documentID(canonicalPath: canonicalPath)
+            ReadingJourneyBridge.handleBody(
+                updatedBody,
+                webView: webView,
+                url: fileURL,
+                canonicalPath: canonicalPath,
+                generation: generation,
+                allowNavigation: true,
+                allowSynchronousPathResolution: false
+            )
+        }
+
         @discardableResult
         internal func routeReadingJourneyBody(_ body: Any, webView: WKWebView?) -> Bool {
             // Ignore document-scoped reading-position events when renderer is lost or new URL has no
@@ -4968,13 +5006,25 @@ struct MarkdownWebView: NSViewRepresentable {
                   (webView == nil || currentWebView === webView) else { return false }
             let generation = committedDOMGeneration ?? errorRegistry.scope.uuidString
             guard errorRegistry.scope.uuidString == generation else { return false }
+            let resolvedCanonical = committedDOMCanonicalPath ?? currentCanonicalFilePath
+            // R41 F-09: Never perform synchronous symlink resolution on the main thread in the
+            // host bridge; buffer a navigation request while canonical identity is still resolving.
+            if resolvedCanonical == nil,
+               let url = committedDOMFileURL,
+               let dict = body as? [String: Any],
+               dict["generation"] as? String == generation,
+               dict["action"] as? String == "navigate" {
+                pendingReadingJourneyNavigation = (body: dict, generation: generation, url: url)
+                return true
+            }
             ReadingJourneyBridge.handleBody(
                 body,
                 webView: webView,
                 url: committedDOMFileURL,
-                canonicalPath: committedDOMCanonicalPath ?? currentCanonicalFilePath,
+                canonicalPath: resolvedCanonical,
                 generation: generation,
-                allowNavigation: true
+                allowNavigation: true,
+                allowSynchronousPathResolution: false
             )
             return true
         }
@@ -4996,7 +5046,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 _ = routeReadingJourneyBody(message.body, webView: message.webView)
                 return
             }
-            if message.name == "blockCopy" { blockCopyBridge.handle(message, generation: errorRegistry.scope.uuidString, enabled: appearancePreferences.showCopyButtons); return }
+            // R41 F-10: Use cached showCopyButtons so blockCopy never stalls on preference I/O.
+            if message.name == "blockCopy" { blockCopyBridge.handle(message, generation: errorRegistry.scope.uuidString, enabled: appearancePreferences.cachedRenderPreferencesSnapshot().showCopyButtons); return }
             if message.name == "errorFeedback" { errorRegistry.handle(message.body); return }
             if message.name == "logger", let body = message.body as? String {
                 os_log("JS Log: %{private}@", log: logger, type: .debug, body)
@@ -5299,13 +5350,13 @@ struct MarkdownWebView: NSViewRepresentable {
             // confirmation (BEFORE prepare) so external sentinels and reversed prepares are both
             // handled safely (H11-03, Q22-01).
             let pdfDestinationTicket = DestinationPublicationQueue.shared.reserveTicket(for: destinationURL)
-            let resolvedSize = fontSize ?? (appearancePreferences.baseFontSize * ((webView as? NativeMagnifyingWebView)?.readingZoom ?? 1))
+            let resolvedSize = fontSize ?? (appearancePreferences.cachedRenderPreferencesSnapshot().baseFontSize * ((webView as? NativeMagnifyingWebView)?.readingZoom ?? 1))
             let exportScope = errorRegistry.scope
             let exportGen = requestedNativeGeneration
             let exportReadGen = requestedReadGeneration
             let exportThemeSeq = themeUpdateSequence
             let exportFileURL = currentFileURL
-            let frozenSettings = ErrorFeedback.preferenceProvider().diagnosticSettings
+            let frozenSettings = ErrorFeedback.preferenceProvider().cachedDiagnosticSettings
             let reopenOverride = pdfReopenDocumentForTesting
             let prepareLock = NSLock()
             var prepareSettled = false
@@ -6271,13 +6322,13 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.lastKnownFileSize = rev.size
                             self.lastKnownFileModificationDate = rev.modificationDate
                             self.hostFileMonitor.updateKnownRevision(rev)
-                            // H-15 & H-10: Invalidate the cached physical canonical path and prior
-                            // identity waiters ONLY when a real disk revision change occurs (not on
-                            // the initial `previousKnownRev == nil` baseline read where an initial
-                            // canonical lookup for the same document may still be resolving!).
+                            // H-15, H-10 & R41 F-09: Invalidate ONLY the cached lookup path (`currentCanonicalFilePath`)
+                            // and prior identity waiters on a real disk revision change; retain
+                            // `committedDOMCanonicalPath` until the replacement DOM actually commits so
+                            // scroll/save events from the live prior DOM never see nil and never trigger
+                            // synchronous main-thread path resolution!
                             if let prevRev = previousKnownRev, rev != prevRev {
                                 self.currentCanonicalFilePath = nil
-                                self.committedDOMCanonicalPath = nil
                                 self.canonicalLookupGeneration &+= 1
                                 self.documentURLIdentityGeneration &+= 1
                                 self.clearAllCanonicalLookupWaiters()
@@ -6307,12 +6358,12 @@ struct MarkdownWebView: NSViewRepresentable {
                                     n.removeFromSuperview()
                                 }
                             }
-                            // H-10: If the mounted render still lacks a canonical binding (e.g. a
-                            // slow TSV lookup exceeded grace or was dropped) and no lookup is in
-                            // flight for this identity generation, start one fresh late-bind lookup!
+                            // H-10 & R41 F-09: If `currentCanonicalFilePath` is nil (e.g. a slow
+                            // TSV lookup exceeded grace or a same-bytes revision cleared the lookup
+                            // cache) and no lookup is in flight for this identity generation, start
+                            // one fresh late-bind lookup!
                             let activeIdentityGen = self.documentURLIdentityGeneration
                             if self.currentCanonicalFilePath == nil,
-                               self.committedDOMCanonicalPath == nil,
                                self.isDOMMountedForCurrentURL,
                                !self.hasInFlightCanonicalLookup(for: url, identityGeneration: activeIdentityGen),
                                self.analysisWorkerLimiter.hasAvailableCapacity {
@@ -6333,7 +6384,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                         }
                                         if let liveWebView = self.currentWebView,
                                            self.committedDOMFileURL == url,
-                                           self.committedDOMCanonicalPath == nil,
+                                           self.committedDOMCanonicalPath != resolved,
                                            self.isDOMMountedForCurrentURL {
                                             self.bindResolvedCanonicalPathToCurrentRender(resolved, for: url, in: liveWebView)
                                         }
