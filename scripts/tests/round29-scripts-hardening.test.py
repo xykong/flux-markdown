@@ -656,7 +656,7 @@ class Round29ScriptsHardeningTests(unittest.TestCase):
             # Simulate crash right after git update-ref (HEAD updated, index still at parent!)
             r_crash = subprocess.run(
                 [sys.executable, '-c', commit_code, new_sha, '100644', old_idx_sha, '100644', old_idx_oid,
-                 'chore(sparkle): update appcast.xml for v1.99.999', str(ROOT / 'scripts')],
+                 'chore(sparkle): update appcast.xml for v1.99.999', str(ROOT / 'scripts'), old_head],
                 cwd=repo,
                 env=clean_git_env(FLUX_TEST_STOP_AFTER_APPCAST_UPDATE_REF='1'),
                 capture_output=True, text=True, timeout=15,

@@ -1390,18 +1390,18 @@ private struct DocumentPreviewScene: View {
                     helpText: viewMode == .source
                         ? NSLocalizedString("Show Preview", comment: "Show preview tooltip")
                         : NSLocalizedString("Show Source", comment: "Show source tooltip"),
-                    appearance: preference.currentMode.nsAppearance
+                    appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
                     viewMode = (viewMode == .preview) ? .source : .preview
                 }
 
                 CircularToolbarIconButton(
-                    systemName: preference.currentMode == .light ? "sun.max.fill" : preference.currentMode == .dark ? "moon.fill" : "circle.lefthalf.filled",
-                    foregroundColor: preference.currentMode == .light ? .yellow : Color(NSColor.labelColor),
+                    systemName: renderPrefs.appearanceMode == .light ? "sun.max.fill" : renderPrefs.appearanceMode == .dark ? "moon.fill" : "circle.lefthalf.filled",
+                    foregroundColor: renderPrefs.appearanceMode == .light ? .yellow : Color(NSColor.labelColor),
                     helpText: NSLocalizedString("Toggle Theme (System / Light / Dark)", comment: "Theme toggle tooltip"),
-                    appearance: preference.currentMode.nsAppearance
+                    appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
-                    switch preference.currentMode {
+                    switch renderPrefs.appearanceMode {
                     case .system: preference.setAppearance(.light, source: .toolbar)
                     case .light:  preference.setAppearance(.dark, source: .toolbar)
                     case .dark:   preference.setAppearance(.system, source: .toolbar)

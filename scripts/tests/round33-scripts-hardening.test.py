@@ -1090,9 +1090,13 @@ assert.throws(() => validatePhaseTimings({ t_js_total_ms: 10, t_md_render_ms: nu
 // Simulated page environment executing INSTRUMENT_SCRIPT against a mock renderMarkdown emitting real lifecycle logs
 const mockDiv = {
   innerHTML: '<div class="mermaid"><svg></svg></div>',
+  textContent: 'hi',
+  querySelector(sel) { return sel.includes('svg') ? {} : null; },
   querySelectorAll(sel) { return sel === '.mermaid svg' ? [{}, {}] : []; },
 };
+let mockStatus = { status: 'idle', generation: 0 };
 globalThis.window = {
+  lastRenderStatus: () => mockStatus,
   renderMarkdown: async () => {
     const post = globalThis.window.webkit.messageHandlers.logger.postMessage;
     post('[renderMarkdown:1] START textLen=100');
@@ -1103,6 +1107,7 @@ globalThis.window = {
     post('[renderMarkdown:1] MERMAID START count=2');
     await new Promise(r => setTimeout(r, 5));
     post('[renderMarkdown:1] MERMAID COMPLETE');
+    mockStatus = { status: 'completed', generation: 1 };
     post('[renderMarkdown:1] COMPLETE');
   },
 };

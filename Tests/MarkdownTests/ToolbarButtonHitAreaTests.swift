@@ -92,7 +92,7 @@ final class ToolbarButtonHitAreaTests: XCTestCase {
 
         // WHEN the eight floating toolbar buttons are constructed.
         let appearanceBindings = mainAppSource
-            .components(separatedBy: "appearance: preference.currentMode.nsAppearance")
+            .components(separatedBy: "appearance: renderPrefs.appearanceMode.nsAppearance")
             .count - 1
 
         // THEN every button must receive the same explicit appearance as the preview.

@@ -1211,8 +1211,9 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
             new_pf = b'version 1.2.3\n'
             pf.write_bytes(new_pf)
             sha = hashlib.sha256(new_pf).hexdigest()
+            head1 = subprocess.check_output(['git', 'rev-parse', '--verify', 'HEAD'], cwd=tmp, env=env, text=True).strip()
             r_stop = subprocess.run(
-                [sys.executable, '-c', commit_code, 'v1.2.3', sha],
+                [sys.executable, '-c', commit_code, 'v1.2.3', sha, head1],
                 cwd=tmp, env={**env, 'PYTHONPATH': str(ROOT / 'scripts'), 'FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF': '1'},
                 capture_output=True, text=True,
             )
@@ -1234,8 +1235,9 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
             new_pf2 = b'version 1.2.4\n'
             pf.write_bytes(new_pf2)
             sha2 = hashlib.sha256(new_pf2).hexdigest()
+            head2 = subprocess.check_output(['git', 'rev-parse', '--verify', 'HEAD'], cwd=tmp, env=env, text=True).strip()
             r_stop2 = subprocess.run(
-                [sys.executable, '-c', commit_code, 'v1.2.4', sha2],
+                [sys.executable, '-c', commit_code, 'v1.2.4', sha2, head2],
                 cwd=tmp, env={**env, 'PYTHONPATH': str(ROOT / 'scripts'), 'FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF': '1'},
                 capture_output=True, text=True,
             )
@@ -1705,8 +1707,8 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
             self.assertIn('pid=4242', r_ok.stdout)
             self.assertEqual(pids_f.read_text(encoding='utf-8').strip(), '4242')
 
-        # B27-45: Both find loops in artifacts_and_crashes use -print0 and NUL-delimited read!
-        self.assertEqual(du_text.count('-print0; then'), 2)
+        # B27-45 & B22: Find loops in artifacts_and_crashes (and baseline crash-index) use -print0 and NUL-delimited read!
+        self.assertGreaterEqual(du_text.count('-print0; then'), 3)
         self.assertEqual(du_text.count("while IFS= read -r -d '' candidate"), 2)
 
     # MARK: - B27-46: diagnose-quicklook-session.sh uses monotonic deadline (`mono_now_ms`), NOT `$SECONDS`

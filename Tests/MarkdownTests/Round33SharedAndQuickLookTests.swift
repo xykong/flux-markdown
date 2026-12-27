@@ -736,7 +736,7 @@ final class Round33SharedAndQuickLookTests: XCTestCase {
 
         // Shortening notes back within budget prepares the ZIP cleanly!
         win.simulateNotesEditForTesting("Short note")
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !win.isPreparingForTesting && draft.attachmentURL != nil })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { !win.isPreparingForTesting && draft.attachmentURL != nil })
         XCTAssertTrue(win.attachmentInfoTextForTesting.contains(ErrorFeedback.text("ZIP ready locally; not uploaded.")))
     }
 

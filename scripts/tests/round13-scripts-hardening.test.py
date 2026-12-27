@@ -1258,7 +1258,7 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
 
         # 6. B13-20: publish-release.sh re-verifies remote tag immediately before appcast push AND in post-push readback!
         pub_src = (ROOT / 'scripts/publish-release.sh').read_text(encoding='utf-8')
-        sparkle_idx = pub_src.index('SPARKLE_PUSH_COMMIT=$(git rev-parse --verify HEAD)')
+        sparkle_idx = pub_src.index('SPARKLE_PUSH_COMMIT="$PREFLIGHT_HEAD_OID"')
         push_idx = pub_src.index('git push --no-follow-tags origin "${SPARKLE_PUSH_COMMIT}:refs/heads/master"', sparkle_idx)
         done_idx = pub_src.index('SPARKLE_CHANNEL_STATUS="complete"', push_idx)
         self.assertIn('verify_remote_tag_matches_commit', pub_src[sparkle_idx:push_idx],

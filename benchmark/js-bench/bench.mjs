@@ -247,14 +247,15 @@ export const INSTRUMENT_SCRIPT = `
     result.render_generation = afterStatus && typeof afterStatus.generation === 'number' ? afterStatus.generation : null;
     result.generation_advanced = typeof result.render_generation === 'number' && result.render_generation > prevGen;
     result.had_error_log = tracker.hadError === true;
-    result.error_ui_visible = Boolean(outputDiv && outputDiv.querySelector('.render-error, .error-message, [data-render-error="true"]'));
+    const hasQuerySelector = Boolean(outputDiv && typeof outputDiv.querySelector === 'function');
+    result.error_ui_visible = Boolean(hasQuerySelector && outputDiv.querySelector('.render-error, .error-message, [data-render-error="true"]'));
     result.completed_signal = isTsv ? (tracker.tsvRenderedAt !== null) : (tracker.completeAt !== null);
     if (outputDiv && !result.error_ui_visible) {
       if (isTsv) {
-        result.has_expected_content = Boolean(outputDiv.querySelector('table'));
+        result.has_expected_content = Boolean(hasQuerySelector && outputDiv.querySelector('table'));
       } else {
         const hasText = (outputDiv.textContent || '').trim().length > 0;
-        const hasVisual = Boolean(outputDiv.querySelector('svg, img, math, table, pre, code'));
+        const hasVisual = Boolean(hasQuerySelector && outputDiv.querySelector('svg, img, math, table, pre, code'));
         result.has_expected_content = outputDiv.innerHTML.trim().length > 0 && (hasText || hasVisual);
       }
     }

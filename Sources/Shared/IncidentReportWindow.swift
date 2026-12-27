@@ -404,6 +404,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             notes.string = newValue
             draft.notes = newValue
             draft.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
+            displayedTextEditRevision = draft.textEditRevision
         }
     }
     func clickSubmitForTesting() { openPage() }

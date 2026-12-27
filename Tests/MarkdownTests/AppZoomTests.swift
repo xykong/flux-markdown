@@ -232,7 +232,7 @@ final class AppZoomTests: XCTestCase {
             encoding: .utf8
         )
         XCTAssertTrue(source.contains("ForEach(NativeMagnifyingWebView.ZoomKeyAction.menuOrder"))
-        XCTAssertTrue(source.contains("action.postNotification()"))
+        XCTAssertTrue(source.contains("action.postNotification(target: target)"))
         XCTAssertTrue(source.contains(".keyboardShortcut(KeyEquivalent(action.shortcutCharacter), modifiers: .command)"))
     }
 

@@ -540,6 +540,7 @@ final class Round36HostAppTests: XCTestCase {
         }
 
         let destURL = isolation.rootDirectory.appendingPathComponent("h06-out.md")
+        let ticketsBefore = DestinationPublicationQueue.shared.inFlightTicketCountForTesting
         var writeCount = 0
         var retryResult: Bool?
         store.retrySaveFailedReportSnapshot(
@@ -554,7 +555,7 @@ final class Round36HostAppTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 3.0) { retryResult != nil },
                       "H-06: Stalled material scan must settle via deadline instead of hanging indefinitely")
         XCTAssertEqual(retryResult, false)
-        XCTAssertFalse(DestinationPublicationQueue.shared.hasPendingConfirmedWrites,
+        XCTAssertEqual(DestinationPublicationQueue.shared.inFlightTicketCountForTesting, ticketsBefore,
                        "H-06: Timed-out material scan must cancel its reserved publication ticket")
         XCTAssertFalse(store.inFlightFailedSaveRetryIDs.contains(rowID),
                        "H-06: Timed-out material scan must end retry tracking")
