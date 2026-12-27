@@ -3404,10 +3404,22 @@ enum MarkdownImageDataCollector {
         if content.utf8.count > 512 * 1024 {
             return .inconclusive
         }
-        return extractDocumentImageDestinations(
+        // QS-10: Filter out non-local schemes (http/https/data) so remote-only Markdown documents
+        // return `.none` instead of triggering false local-image warnings when analysis slots stall.
+        let destinations = extractDocumentImageDestinations(
             in: content,
             stripLeadingFrontMatter: stripLeadingFrontMatter
-        ).isEmpty ? .none : .confirmedLocal
+        )
+        let hasLocalDestination = destinations.contains { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            let lower = trimmed.lowercased()
+            if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("data:") {
+                return false
+            }
+            return true
+        }
+        return hasLocalDestination ? .confirmedLocal : .none
     }
 
     /// Fast pure-in-memory check (zero filesystem I/O) indicating whether `content` could reference

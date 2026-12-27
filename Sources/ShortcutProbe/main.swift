@@ -155,16 +155,23 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
         }
         AXUIElementSetMessagingTimeout(element, 0.1)
         let roleQuery = attributeWithStatus(element, kAXRoleAttribute as CFString)
-        let roleErr = isFatalAXReadError(roleQuery.error)
+        let decodedRole = QuickLookShortcutProbeScanner.decodeStringAttribute(
+            errorCode: roleQuery.error.rawValue,
+            rawValue: roleQuery.value
+        )
+        let roleErr = decodedRole.axError
         if Date() >= deadline {
             return QuickLookShortcutProbeScanner.NodeResult(axErrorOccurred: roleErr)
         }
         let idQuery = attributeWithStatus(element, kAXIdentifierAttribute as CFString)
-        var nodeErr = roleErr
-            || isFatalAXReadError(idQuery.error)
+        let decodedID = QuickLookShortcutProbeScanner.decodeStringAttribute(
+            errorCode: idQuery.error.rawValue,
+            rawValue: idQuery.value
+        )
+        var nodeErr = roleErr || decodedID.axError
 
-        let role = roleQuery.value as? String ?? ""
-        let identifier = idQuery.value as? String ?? ""
+        let role = decodedRole.value
+        let identifier = decodedID.value
         if Date() >= deadline {
             return QuickLookShortcutProbeScanner.NodeResult(
                 role: role,
@@ -177,8 +184,12 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
         if QuickLookShortcutIdentity.viewID(from: identifier) != nil {
             var actions: CFArray?
             let actionsErr = AXUIElementCopyActionNames(element, &actions)
-            if isFatalAXReadError(actionsErr) { nodeErr = true }
-            hasPress = actionsErr == .success && (actions as? [String] ?? []).contains(kAXPressAction as String)
+            let decodedActions = QuickLookShortcutProbeScanner.decodeActionNames(
+                errorCode: actionsErr.rawValue,
+                rawActions: actions
+            )
+            if decodedActions.axError { nodeErr = true }
+            hasPress = !decodedActions.axError && decodedActions.actions.contains(kAXPressAction as String)
             if Date() >= deadline {
                 return QuickLookShortcutProbeScanner.NodeResult(
                     role: role,

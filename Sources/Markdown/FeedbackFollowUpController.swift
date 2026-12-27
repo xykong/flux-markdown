@@ -3342,6 +3342,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 case .localDiscarded:
                     self.deletedAttachmentKeys[incidentID, default: []].insert(expectedKey)
                     self.confirmedDeletedTargets.insert(target)
+                    ErrorFeedback.invalidateAttachmentReceipt(for: incidentID, deletedKey: expectedKey)
                     self.setStatusKey("Local attachment draft discarded.", for: opKey)
                 case .notFound:
                     // Missing local record proves only local absence; never claim local draft
@@ -3363,10 +3364,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 case .serverRevoked:
                     self.deletedAttachmentKeys[incidentID, default: []].insert(expectedKey)
                     self.confirmedDeletedTargets.insert(target)
+                    ErrorFeedback.invalidateAttachmentReceipt(for: incidentID, deletedKey: expectedKey)
                     self.setStatusKey("Uploaded attachment deleted.", for: opKey)
                 case .absentOnServerDiscarded:
                     self.deletedAttachmentKeys[incidentID, default: []].insert(expectedKey)
                     self.confirmedDeletedTargets.insert(target)
+                    ErrorFeedback.invalidateAttachmentReceipt(for: incidentID, deletedKey: expectedKey)
                     self.setStatusKey("No server upload was found; local draft removed.", for: opKey)
                 case .recoveredValid:
                     self.setStatusKey("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.", for: opKey)

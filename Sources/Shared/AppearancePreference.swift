@@ -498,9 +498,11 @@ public class AppearancePreference: ObservableObject {
     }
 
     /// Coalesces rapid preference changes into a single non-blocking background disk write
-    /// so cross-process `flock` contention never freezes the UI thread (H7-12).
-    private func scheduleSyncToSharedStore() {
-        syncObservedBaselinesAfterLocalWrite()
+    /// so cross-process `flock` contention never freezes the UI thread (H7-12, QS-16).
+    private func scheduleSyncToSharedStore(skipBaselineSync: Bool = false) {
+        if !skipBaselineSync {
+            syncObservedBaselinesAfterLocalWrite()
+        }
         pendingSyncWorkItem?.cancel()
         weak var weakItem: DispatchWorkItem?
         let workItem = DispatchWorkItem { [weak self] in
@@ -790,17 +792,19 @@ public class AppearancePreference: ObservableObject {
         return cached
     }
 
-    private func syncObservedBaselinesAfterLocalWrite(language: String? = nil) {
-        let snap = sharedStore.snapshot()
+    private func syncObservedBaselinesAfterLocalWrite(from snapshot: [String: Any]? = nil, language: String? = nil) {
+        // QS-16: Use the in-memory cached snapshot (ZERO synchronous disk I/O) so local UI/toolbar
+        // mutations never stall on a slow home volume; external changes sync via bounded async refresh.
+        let snap = snapshot ?? sharedStore.cachedSnapshot()
         if let language {
             lastObservedLanguage = Self.validatedUILanguage(language)
         }
         lastObservedSettings = Self.diagnosticSettings(from: snap).mapValues { String(describing: $0) }
     }
 
-    private func recordSetting(key: String, newValue: Any, source: SettingChangeSource) {
+    private func recordSetting(key: String, newValue: Any, source: SettingChangeSource, beforeSnapshot: [String: Any]? = nil) {
         guard let history else { return }
-        let snap = observePreferenceChanges()
+        let snap = beforeSnapshot ?? sharedStore.cachedSnapshot()
         let raw = snap[key]
         history.record(key: key, oldValue: DiagnosticSettings.effectiveValue(raw, key: key),
                        newValue: DiagnosticSettings.effectiveValue(newValue, key: key),
@@ -808,11 +812,13 @@ public class AppearancePreference: ObservableObject {
     }
 
     func setAppearance(_ mode: AppearanceMode, source: SettingChangeSource) {
-        recordSetting(key: key, newValue: mode.rawValue, source: source)
+        // QS-16: Capture old and new cached values in ONE serialized in-memory mutation with ZERO
+        // synchronous filesystem reads on the main thread, then refresh external changes asynchronously.
+        let (before, after) = sharedStore.setReturningSnapshots(mode.rawValue, forKey: key)
+        recordSetting(key: key, newValue: mode.rawValue, source: source, beforeSnapshot: before)
         _currentMode = mode
-        sharedStore.set(mode.rawValue, forKey: key)
-        syncObservedBaselinesAfterLocalWrite()
-        scheduleSyncToSharedStore()
+        syncObservedBaselinesAfterLocalWrite(from: after)
+        scheduleSyncToSharedStore(skipBaselineSync: true)
     }
 
     private let maxScrollPositions = 100

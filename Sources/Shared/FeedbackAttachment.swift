@@ -310,7 +310,13 @@ final class FeedbackAttachmentClient {
         }
     }
 
-    func upload(_ bytes: Data, incident: UUID, key: String, sharePublic: Bool = false) async throws -> FeedbackAttachmentReceipt {
+    func upload(
+        _ bytes: Data,
+        incident: UUID,
+        key: String,
+        sharePublic: Bool = false,
+        beforePost: (() async throws -> Void)? = nil
+    ) async throws -> FeedbackAttachmentReceipt {
         guard !bytes.isEmpty, bytes.count <= FeedbackAttachmentJob.maxArchiveBytes, FeedbackAttachmentReceipt.hex(key) else {
             throw FeedbackAttachmentError.tooLarge
         }
@@ -320,6 +326,10 @@ final class FeedbackAttachmentClient {
         let data: Data
         if status == 200 { data = statusData }
         else if status == 404 {
+            try Task.checkCancellation()
+            if let beforePost {
+                try await beforePost()
+            }
             try Task.checkCancellation()
             let (posted, code) = try await send(
                 request(
@@ -1708,6 +1718,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 draft.uploadedAttachmentReference = (!draft.shareAttachment && receipt.visibility == "private") ? receipt.reference : nil
                 draft.uploadedAttachmentFingerprint = fingerprint
                 draft.uploadedAttachmentVisibility = receipt.visibility
+                draft.uploadedAttachmentRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incident.id)
             } else {
                 draft.uploadedAttachment = nil
                 draft.uploadedAttachmentReference = nil
@@ -1743,13 +1754,20 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         return removed
     }
 
-    /// Atomically verifies under the cross-process lock that the job still matches key and `.revoked`
-    /// before removing the folder (S2-01).
-    fileprivate static func removeRevokedFolderIfMatching(incident id: UUID, expectedKey: String) throws -> Bool {
+    /// Atomically verifies under the cross-process lock that the job still matches key, expected
+    /// revision (when provided), and `.revoked` before removing the folder (S2-01, QS-01).
+    fileprivate static func removeRevokedFolderIfMatching(
+        incident id: UUID,
+        expectedKey: String,
+        expectedRevision: Int? = nil
+    ) throws -> Bool {
         let removed: Bool = try FeedbackAttachmentJournalLock.withLock(root: Self.root) {
             guard let current = try loadMetadataIfPresent(id),
                   current.key == expectedKey,
                   current.effectiveUploadState == .revoked else {
+                return false
+            }
+            if let expectedRevision, current.effectiveRevision != expectedRevision {
                 return false
             }
             try FileManager.default.removeItem(at: current.folder)
@@ -1757,6 +1775,54 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         }
         if removed { Self.postJobsDidChange(incidentID: id) }
         return removed
+    }
+
+    /// Cross-process per-incident advisory send lease (`<root>/.send-lease-<UUID>.lock`) held
+    /// across POST dispatch and receipt persistence so a suspended sender cannot POST after
+    /// another process discards the job, and `revoke` never discards a job while any process
+    /// actively holds a send lease (QS-02).
+    fileprivate final class SendLease {
+        private let fd: Int32
+        private var released = false
+
+        private init(fd: Int32) {
+            self.fd = fd
+        }
+
+        private static func leaseURL(root: URL, incident: UUID) -> URL {
+            root.appendingPathComponent(".send-lease-\(incident.uuidString).lock", isDirectory: false)
+        }
+
+        static func acquire(root: URL, incident: UUID, nonBlocking: Bool) -> SendLease? {
+            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let url = leaseURL(root: root, incident: incident)
+            let flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW
+            let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { return -1 }
+                return Darwin.open(path, flags, mode_t(0o600))
+            }
+            guard fd >= 0 else { return nil }
+            let op: Int32 = nonBlocking ? (LOCK_EX | LOCK_NB) : LOCK_EX
+            while true {
+                if flock(fd, op) == 0 {
+                    return SendLease(fd: fd)
+                }
+                if errno == EINTR { continue }
+                Darwin.close(fd)
+                return nil
+            }
+        }
+
+        func release() {
+            guard !released else { return }
+            released = true
+            _ = flock(fd, LOCK_UN)
+            Darwin.close(fd)
+        }
+
+        deinit {
+            release()
+        }
     }
 
     fileprivate static func postJobsDidChange(incidentID: UUID? = nil) {
@@ -1807,6 +1873,10 @@ actor FeedbackAttachmentCoordinator {
     var beforeStagedRemoveHook: (() async -> Void)?
     /// Test hook invoked when a concurrent caller queues behind an active per-incident owner in `acquire(_:)` (B10-39).
     var onAcquireWaiterQueuedForTesting: ((UUID) -> Void)?
+    /// QS-02 test hook invoked after 404 lookup and right BEFORE acquiring the send lease / revalidating metadata.
+    var afterLookupBeforeSendLeaseHookForTesting: (() async -> Void)?
+    /// QS-02 test hook invoked right AFTER acquiring the send lease and updating `lastAttemptAt`, BEFORE sending POST.
+    var afterSendLeaseBeforePostHookForTesting: (() async -> Void)?
 
     func setBeforeStagedRemoveHookForTesting(_ hook: (() async -> Void)?) {
         beforeStagedRemoveHook = hook
@@ -1814,6 +1884,14 @@ actor FeedbackAttachmentCoordinator {
 
     func setOnAcquireWaiterQueuedForTesting(_ hook: ((UUID) -> Void)?) {
         onAcquireWaiterQueuedForTesting = hook
+    }
+
+    func setAfterLookupBeforeSendLeaseHookForTesting(_ hook: (() async -> Void)?) {
+        afterLookupBeforeSendLeaseHookForTesting = hook
+    }
+
+    func setAfterSendLeaseBeforePostHookForTesting(_ hook: (() async -> Void)?) {
+        afterSendLeaseBeforePostHookForTesting = hook
     }
 
     private static let activeUploadsLock = NSLock()
@@ -2066,7 +2144,7 @@ actor FeedbackAttachmentCoordinator {
         sharePublic: Bool,
         client: FeedbackAttachmentClient,
         allowReplacementUpload: Bool = false,
-        now: () -> Date = Date.init
+        now: @escaping () -> Date = Date.init
     ) async throws -> FeedbackAttachmentReceipt {
         await acquire(incident)
         defer { release(incident) }
@@ -2195,8 +2273,65 @@ actor FeedbackAttachmentCoordinator {
         Self.markUploadActive(activeUploadToken, active: true)
         defer { Self.markUploadActive(activeUploadToken, active: false) }
 
+        var heldSendLease: FeedbackAttachmentJob.SendLease? = nil
+        defer { heldSendLease?.release() }
+        let beforeLeaseHook = afterLookupBeforeSendLeaseHookForTesting
+        let afterLeaseHook = afterSendLeaseBeforePostHookForTesting
+        let journalRoot = FeedbackAttachmentJob.root
+
         do {
-            let receipt = try await client.upload(bytes, incident: job.incident.id, key: job.key, sharePublic: sharePublic)
+            let receipt = try await client.upload(
+                bytes,
+                incident: job.incident.id,
+                key: job.key,
+                sharePublic: sharePublic,
+                beforePost: {
+                    // QS-02: Revalidate the job & deletion flag AFTER the 404 lookup and hold a
+                    // cross-process per-job send lease across POST + receipt persistence, updating
+                    // `lastAttemptAt` right at dispatch so the commit grace window measures from the
+                    // actual send and `revoke` cannot discard while a sender can still commit.
+                    if let beforeLeaseHook {
+                        await beforeLeaseHook()
+                    }
+                    try Task.checkCancellation()
+                    guard let lease = FeedbackAttachmentJob.SendLease.acquire(
+                        root: journalRoot,
+                        incident: incident,
+                        nonBlocking: false
+                    ) else {
+                        throw FeedbackAttachmentError.busy
+                    }
+                    heldSendLease = lease
+                    var revalidatedOK = false
+                    let revalidated = try FeedbackAttachmentJob.updateMetadataCAS(
+                        incident: incident,
+                        expectedKey: expectedKey,
+                        migrateLegacyDocument: false
+                    ) { current in
+                        guard current.uncertainDeletionRequestedAt == nil,
+                              current.effectiveUploadState != .revoked,
+                              current.receipt == nil else {
+                            return false
+                        }
+                        current.uploadState = .uploading
+                        current.lastAttemptAt = now()
+                        revalidatedOK = true
+                        return true
+                    }
+                    guard revalidatedOK,
+                          let revalidated,
+                          revalidated.effectiveUploadState == .uploading,
+                          revalidated.uncertainDeletionRequestedAt == nil,
+                          revalidated.receipt == nil else {
+                        lease.release()
+                        heldSendLease = nil
+                        throw FeedbackAttachmentError.busy
+                    }
+                    if let afterLeaseHook {
+                        await afterLeaseHook()
+                    }
+                }
+            )
             // Durably persist the confirmed receipt via metadata-only CAS (never depends on document.txt).
             // Reset stale `linked` / `linkedIssueNumber` / `opened` whenever a replacement receipt ID is
             // stored so `associate` never skips linking the new object (Q22-44).
@@ -2282,6 +2417,7 @@ actor FeedbackAttachmentCoordinator {
                     expectedRevision: observedRevision
                 ) {
                     advanceRevocationGeneration(for: incident)
+                    ErrorFeedback.invalidateAttachmentReceipt(for: incident, deletedKey: key)
                     return .localDiscarded
                 }
                 // Another process claimed or modified this job between read and removal; reload and reconcile (S2-01).
@@ -2289,49 +2425,83 @@ actor FeedbackAttachmentCoordinator {
             }
 
             let receipt: FeedbackAttachmentReceipt?
+            let receiptCameFromJournal: Bool
             if let saved = job.receipt {
                 receipt = saved
+                receiptCameFromJournal = true
             } else if let bytes = try? job.readVerifiedZIP() {
                 receipt = try await client.lookup(bytes, key: key)
+                receiptCameFromJournal = false
             } else if let size = job.zipSize, let sha = job.zipSHA256 {
                 receipt = try await client.lookup(size: size, sha256: sha, key: key)
+                receiptCameFromJournal = false
             } else {
                 throw FeedbackAttachmentError.tampered
             }
 
             if let receipt {
                 try await client.delete(receipt)
+                // QS-01: Bind the revoke commit strictly to BOTH the observed revision and the
+                // deleted receipt ID so a concurrent replacement upload (R2) saved under the same
+                // key while DELETE(R1) was in flight is NEVER marked revoked or deleted from disk!
+                var didMarkRevoked = false
                 let markedRevoked = try FeedbackAttachmentJob.updateMetadataCAS(
                     incident: incident,
                     expectedKey: key,
+                    expectedRevision: observedRevision,
                     allowRevoked: true,
                     migrateLegacyDocument: false
                 ) { current in
+                    if receiptCameFromJournal {
+                        guard current.receipt?.id == receipt.id else { return false }
+                    } else {
+                        guard current.receipt == nil || current.receipt?.id == receipt.id else { return false }
+                    }
                     current.uploadState = .revoked
+                    didMarkRevoked = true
                     return true
                 }
-                if markedRevoked == nil {
-                    if (try? FeedbackAttachmentJob.loadMetadataIfPresent(incident)) == nil {
+                guard didMarkRevoked,
+                      let markedRevoked,
+                      markedRevoked.effectiveUploadState == .revoked else {
+                    guard let live = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident) else {
                         advanceRevocationGeneration(for: incident)
+                        ErrorFeedback.invalidateAttachmentReceipt(for: incident, deletedKey: key)
                         return .serverRevoked
+                    }
+                    if live.key != key || (live.receipt != nil && live.receipt?.id != receipt.id) {
+                        // A replacement object was recorded concurrently; keep the journal intact
+                        // and require explicit review before deleting the replacement (QS-01).
+                        return .keyMismatch
                     }
                     continue
                 }
-                guard try FeedbackAttachmentJob.removeRevokedFolderIfMatching(incident: incident, expectedKey: key)
-                        || (try? FeedbackAttachmentJob.loadMetadataIfPresent(incident)) == nil else {
+                guard try FeedbackAttachmentJob.removeRevokedFolderIfMatching(
+                          incident: incident,
+                          expectedKey: key,
+                          expectedRevision: markedRevoked.effectiveRevision
+                      ) || (try? FeedbackAttachmentJob.loadMetadataIfPresent(incident)) == nil else {
                     continue
                 }
                 advanceRevocationGeneration(for: incident)
+                ErrorFeedback.invalidateAttachmentReceipt(for: incident, deletedKey: key)
                 return .serverRevoked
             }
 
             // Lookup returned 404 for an `.uncertain` / `.uploading` job.
-            // Do NOT finalize deletion on a single miss while a previously transmitted POST may still commit!
+            // Do NOT finalize deletion on a single miss while a previously transmitted POST may still commit,
+            // OR while ANY process currently holds the per-job send lease (QS-02)!
             let currentNow = now()
             let referenceTime = observedAttemptAt ?? job.created
             let withinCommitWindow = currentNow.timeIntervalSince(referenceTime) < FeedbackAttachmentJob.uncertainCommitGraceSeconds
             let firstLookupMiss = (observedDeletionRequestedAt == nil)
-            if firstLookupMiss || withinCommitWindow {
+            let sendLeaseForRetirement: FeedbackAttachmentJob.SendLease? = (!firstLookupMiss && !withinCommitWindow)
+                ? FeedbackAttachmentJob.SendLease.acquire(root: FeedbackAttachmentJob.root, incident: incident, nonBlocking: true)
+                : nil
+            defer { sendLeaseForRetirement?.release() }
+            let activeSenderLeaseHeld = (!firstLookupMiss && !withinCommitWindow && sendLeaseForRetirement == nil)
+
+            if firstLookupMiss || withinCommitWindow || activeSenderLeaseHeld {
                 let updated = try FeedbackAttachmentJob.updateMetadataCAS(
                     incident: incident,
                     expectedKey: key,
@@ -2355,8 +2525,8 @@ actor FeedbackAttachmentCoordinator {
                 return .pendingConfirmation
             }
 
-            // Confirmed absent on server after the full resource-timeout grace window has elapsed.
-            // Bind the final retirement to the exact observed revision and attempt so a newer attempt is never discarded (S2-01).
+            // Confirmed absent on server after the full resource-timeout grace window has elapsed
+            // AND with the cross-process send lease held so no sender can race POST dispatch (S2-01, QS-02).
             let retired = try FeedbackAttachmentJob.updateMetadataCAS(
                 incident: incident,
                 expectedKey: key,
@@ -2376,11 +2546,15 @@ actor FeedbackAttachmentCoordinator {
             guard let retired, retired.effectiveUploadState == .revoked else {
                 continue
             }
-            guard try FeedbackAttachmentJob.removeRevokedFolderIfMatching(incident: incident, expectedKey: key)
-                    || (try? FeedbackAttachmentJob.loadMetadataIfPresent(incident)) == nil else {
+            guard try FeedbackAttachmentJob.removeRevokedFolderIfMatching(
+                incident: incident,
+                expectedKey: key,
+                expectedRevision: retired.effectiveRevision
+            ) || (try? FeedbackAttachmentJob.loadMetadataIfPresent(incident)) == nil else {
                 continue
             }
             advanceRevocationGeneration(for: incident)
+            ErrorFeedback.invalidateAttachmentReceipt(for: incident, deletedKey: key)
             // Distinguish confirmed absence after grace window from an executed server DELETE (Q7-23).
             return .absentOnServerDiscarded
         }

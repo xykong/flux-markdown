@@ -94,6 +94,40 @@ enum QuickLookShortcutProbeScanner {
         return .noFocusedWindow
     }
 
+    /// QS-18: Validates string-typed AX attributes (`kAXRoleAttribute`, `kAXIdentifierAttribute`)
+    /// so `.success` with a missing or non-string value flags an AX error (`inconclusive-scan`,
+    /// exit 5) instead of silently collapsing to `""`, while `.attributeUnsupported` (-25205) and
+    /// `.noValue` (-25212) remain clean absence.
+    static func decodeStringAttribute(
+        errorCode: Int32,
+        rawValue: Any?
+    ) -> (value: String, axError: Bool) {
+        let isAbsenceError = (errorCode == -25212 || errorCode == -25205)
+        if errorCode != 0 {
+            return ("", !isAbsenceError)
+        }
+        if let str = rawValue as? String {
+            return (str, false)
+        }
+        return ("", true)
+    }
+
+    /// QS-18: Validates `AXUIElementCopyActionNames` output so `.success` with a malformed or
+    /// non-string-array payload flags an AX error instead of silently disabling press support.
+    static func decodeActionNames(
+        errorCode: Int32,
+        rawActions: Any?
+    ) -> (actions: [String], axError: Bool) {
+        let isAbsenceError = (errorCode == -25212 || errorCode == -25205)
+        if errorCode != 0 {
+            return ([], !isAbsenceError)
+        }
+        if let list = rawActions as? [String] {
+            return (list, false)
+        }
+        return ([], true)
+    }
+
     /// Evaluates already-known truncation or error flags from `AXUIElementGetAttributeValueCount`
     /// without issuing any further Accessibility calls — used both by `resolveChildrenSlice` and
     /// when a deadline expires immediately after child counting returns (Q34-17).

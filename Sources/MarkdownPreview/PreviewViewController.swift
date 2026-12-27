@@ -820,11 +820,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var activeReadingLimitRecheckToken: UInt64?
     private var readingLimitRecheckTokenCounter: UInt64 = 0
     private var activeReadingLimitRecheckKey: (docGen: Int, url: URL)?
+    /// QS-09: Tracks which notice-owned open attempt (if any) owns the active reading open or
+    /// preflight size check so dismissing that notice detaches only its own waiter without touching
+    /// independent diagram-save waiters.
+    private var readingOpenNoticeAttemptCounter: UInt64 = 0
+    private var activeReadingLimitRecheckNoticeAttempt: UInt64?
+    private var activeReadingOpenNoticeAttempt: UInt64?
     /// Q30-11: Coalesces active "Open in FluxMarkdown" reading launches by `(docGen, url)` and
     /// gives each accepted launch a monotonic intent token so superseded timeouts cannot attach
     /// an error notice after a successful launch.
     private var activeReadingOpenToken: UInt64 = 0
     private var activeReadingOpenKey: (docGen: Int, url: URL)?
+    /// QS-11: Throttled independent preference refresh timestamp during routine/paused polls.
+    private var lastAsyncPreferencePollUptime: TimeInterval = 0
+    internal var preferencePollMinIntervalForTesting: TimeInterval?
     /// Coalesces physical `Open in FluxMarkdown` preflight size probes by `(docGen, pathKey)` and
     /// caps concurrent physical workers so retrying a stalled check attaches to the running call
     /// instead of starting additional blocked `stat`/`lstat` threads (Q27-09), while maintaining an
@@ -883,6 +892,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 entry.deadline.cancel()
             }
         }
+        /// QS-09: Detaches ONLY the waiter matching `ownerKey` (and optional `token`), preserving
+        /// concurrent independent waiters (e.g. diagram Save preflights) sharing the physical probe.
+        func detachWaiter(ownerKey: String, token: UInt64? = nil) {
+            for existing in waiters where existing.ownerKey == ownerKey && (token == nil || existing.token == token) {
+                existing.deadline.cancel()
+            }
+            waiters.removeAll { $0.ownerKey == ownerKey && (token == nil || $0.token == token) }
+        }
     }
     private let readingLimitProbeCapLock = NSLock()
     private var activePhysicalReadingLimitProbesTotal = 0
@@ -904,19 +921,23 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
     private var activeSearchLaunchKey: SearchLaunchCoalesceKey?
     /// Tracks bounded physical search-size probes so bursts and retries after UI deadlines share
-    /// an already-blocked physical `stat`/`lstat` for the same `(docGen, path, revision)` and cap
-    /// concurrent physical workers even across revision changes (Q26-04).
+    /// an already-blocked physical `stat`/`lstat` for the same `(docGen, path, revision, readEpoch, sizeEpoch)`
+    /// and cap concurrent physical workers even across revision changes (Q26-04, QS-07).
     private final class ActivePhysicalSearchSizeProbe {
         let docGen: Int
         let pathKey: String
         let revision: PreviewFileRevision?
+        let startReadEpoch: UInt64
+        let startSizeEpoch: UInt64
         var waiterToken: UInt64?
         var waiterDeadline: DispatchWorkItem?
         var waiterHandler: ((Result<UInt64, Error>) -> Void)?
-        init(docGen: Int, pathKey: String, revision: PreviewFileRevision?) {
+        init(docGen: Int, pathKey: String, revision: PreviewFileRevision?, startReadEpoch: UInt64, startSizeEpoch: UInt64) {
             self.docGen = docGen
             self.pathKey = pathKey
             self.revision = revision
+            self.startReadEpoch = startReadEpoch
+            self.startSizeEpoch = startSizeEpoch
         }
         func attachWaiter(token: UInt64, timeout: TimeInterval, handler: @escaping (Result<UInt64, Error>) -> Void) {
             waiterDeadline?.cancel()
@@ -1525,6 +1546,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let capturedDocGen = documentGeneration
             let capturedURL = currentURL
             let isLimitNotice = (kind == .previewLimit || kind == .previewLimitBeyondApp)
+            readingOpenNoticeAttemptCounter &+= 1
+            let noticeAttemptID = readingOpenNoticeAttemptCounter
             weak var mountedNotice: IncidentNotice?
             mountedNotice = IncidentNotice.attach(to: view, incident: incident, guidance: guidance, recoveryTitle: "Open in FluxMarkdown", recovery: { [weak self] in
                 guard let self, let url = self.currentURL,
@@ -1546,13 +1569,31 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     kind: kind,
                     isLimitNotice: isLimitNotice,
                     preferFinderOnLimit: false,
+                    noticeAttemptID: noticeAttemptID,
                     onSuccess: { mountedNotice?.removeFromSuperview() }
                 )
             }, dismissesOnRecovery: false, onDismiss: { [weak self] in
-                if let self, let activeOpen = self.activeReadingOpenKey,
+                guard let self else {
+                    onDismiss?()
+                    return
+                }
+                // QS-09: Cancel BOTH any pending host launch AND any pending size preflight owned
+                // by this dismissed notice without disturbing independent diagram-save waiters.
+                if self.activeReadingOpenNoticeAttempt == noticeAttemptID,
+                   let activeOpen = self.activeReadingOpenKey,
                    activeOpen.docGen == capturedDocGen, activeOpen.url == capturedURL {
                     self.activeReadingOpenToken &+= 1
                     self.activeReadingOpenKey = nil
+                    self.activeReadingOpenNoticeAttempt = nil
+                }
+                if self.activeReadingLimitRecheckNoticeAttempt == noticeAttemptID,
+                   let recheckToken = self.activeReadingLimitRecheckToken {
+                    self.activeReadingLimitRecheckToken = nil
+                    self.activeReadingLimitRecheckKey = nil
+                    self.activeReadingLimitRecheckNoticeAttempt = nil
+                    for probe in self.activePhysicalReadingLimitProbes {
+                        probe.detachWaiter(ownerKey: "open-reading", token: recheckToken)
+                    }
                 }
                 onDismiss?()
             }, noticeGroupKey: groupKey)
@@ -1571,6 +1612,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         isLimitNotice: Bool,
         preferFinderOnLimit: Bool,
         recheckDepth: Int = 0,
+        noticeAttemptID: UInt64? = nil,
         onSuccess: (() -> Void)? = nil
     ) {
         // Q30-11: Coalesce duplicate "Open in FluxMarkdown" launches while an open for the same
@@ -1599,6 +1641,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.activeReadingOpenToken &+= 1
             let launchToken = self.activeReadingOpenToken
             self.activeReadingOpenKey = (docGen: capturedDocGen, url: url)
+            self.activeReadingOpenNoticeAttempt = noticeAttemptID
             self.performReadingDocumentOpen(url) { [weak self] outcome in
                 guard let self,
                       self.documentGeneration == capturedDocGen,
@@ -1608,6 +1651,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                    activeOpen.docGen == capturedDocGen,
                    activeOpen.url == url {
                     self.activeReadingOpenKey = nil
+                    self.activeReadingOpenNoticeAttempt = nil
                 }
                 switch outcome {
                 case .confirmed, .confirmedTrackingPending:
@@ -1667,6 +1711,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let recheckToken = readingLimitRecheckTokenCounter
             activeReadingLimitRecheckToken = recheckToken
             activeReadingLimitRecheckKey = (docGen: capturedDocGen, url: url)
+            activeReadingLimitRecheckNoticeAttempt = noticeAttemptID
             let capturedReadEpoch = previewReadEpoch
             let capturedSizeEpoch = previewSizeObservationEpoch
             let rejectSymlink = !currentURLOriginallySymlink
@@ -1734,6 +1779,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.activeReadingLimitRecheckToken == recheckToken else { return }
                 self.activeReadingLimitRecheckToken = nil
                 self.activeReadingLimitRecheckKey = nil
+                self.activeReadingLimitRecheckNoticeAttempt = nil
                 let observedEpochForCheck = preDeliverySizeEpoch ?? self.previewSizeObservationEpoch
                 // Recheck the latest known size state BEFORE using any in-flight lookup so an
                 // oversized replacement observed while this probe ran immediately routes to Finder
@@ -1756,6 +1802,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             isLimitNotice: isLimitNotice,
                             preferFinderOnLimit: preferFinderOnLimit,
                             recheckDepth: recheckDepth + 1,
+                            noticeAttemptID: noticeAttemptID,
                             onSuccess: onSuccess
                         )
                     } else {
@@ -1848,16 +1895,26 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         capturedDocGen: Int,
         generation: String,
         recheckDepth: Int = 0,
+        deadlineUptime: TimeInterval? = nil,
         completion: @escaping (DiagramOpenPreflightOutcome) -> Void
     ) {
         if isObservedBeyondAppLimit && !(followState.enabled && (followState.paused || followState.linesWaiting)) {
             completion(.oversized)
             return
         }
+        // QS-08: Bind the entire diagram preflight (including epoch-drift retries) to ONE monotonic
+        // deadline so chained probes can never exceed the renderer's stage timeout and launch the
+        // host app after the renderer has already reported failure.
+        let stageTimeout = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
+        let effectiveDeadline = deadlineUptime ?? (ProcessInfo.processInfo.systemUptime + stageTimeout)
+        let remainingTimeout = effectiveDeadline - ProcessInfo.processInfo.systemUptime
+        guard remainingTimeout > 0 else {
+            completion(.failed(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+            return
+        }
         let pathKey = url.standardizedFileURL.path
         let rejectSymlink = !currentURLOriginallySymlink
         let revLookup = readingLimitRecheckForTesting
-        let timeoutSeconds = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
         let capturedReadEpoch = previewReadEpoch
         let capturedSizeEpoch = previewSizeObservationEpoch
         readingLimitRecheckTokenCounter &+= 1
@@ -1881,6 +1938,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 completion(.oversized)
                 return
             }
+            if ProcessInfo.processInfo.systemUptime >= effectiveDeadline {
+                completion(.failed(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                return
+            }
             if observedEpochForCheck != capturedSizeEpoch || self.previewReadEpoch != capturedReadEpoch {
                 if recheckDepth < 2 {
                     self.preflightDiagramOpenForReading(
@@ -1888,6 +1949,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         capturedDocGen: capturedDocGen,
                         generation: generation,
                         recheckDepth: recheckDepth + 1,
+                        deadlineUptime: effectiveDeadline,
                         completion: completion
                     )
                 } else {
@@ -1918,7 +1980,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 && $0.startReadEpoch == capturedReadEpoch
                 && $0.startSizeEpoch == capturedSizeEpoch
         }) {
-            existingProbe.attachWaiter(ownerKey: ownerKey, token: recheckToken, timeout: timeoutSeconds, handler: finish)
+            existingProbe.attachWaiter(ownerKey: ownerKey, token: recheckToken, timeout: remainingTimeout, handler: finish)
             return
         }
         let maxCap = max(1, maxPhysicalReadingLimitProbesForTesting ?? defaultMaxPhysicalReadingLimitProbes)
@@ -1942,7 +2004,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             startSizeEpoch: capturedSizeEpoch
         )
         activePhysicalReadingLimitProbes.append(probe)
-        probe.attachWaiter(ownerKey: ownerKey, token: recheckToken, timeout: timeoutSeconds, handler: finish)
+        probe.attachWaiter(ownerKey: ownerKey, token: recheckToken, timeout: remainingTimeout, handler: finish)
         DispatchQueue.global(qos: .userInitiated).async { [weak self, weak probe] in
             let result = Result<UInt64, Error> {
                 if let revLookup {
@@ -3740,6 +3802,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let (cachedSnap, cachedRev) = appearancePreferences.cachedSharedSnapshotWithRevision()
         guard lastSubmittedRenderingDocGen == documentGeneration,
               cachedRev > lastSubmittedRenderingPreferenceRevision else { return false }
+        // QS-11: When Follow is paused or has waiting lines, apply native toolbar/notice label
+        // updates without triggering a disruptive re-render that could lose selection or commit waiting lines.
+        if followState.enabled && (followState.paused || followState.linesWaiting) {
+            reconcileNativePreferenceLabelsIfNeeded(from: cachedSnap, revision: cachedRev)
+            return false
+        }
         reconcileRefreshedPreferences(cachedSnap, revision: cachedRev, forDocGen: documentGeneration)
         return isRenderBusy
     }
@@ -4245,6 +4313,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         url: URL,
         capturedDocGen: Int,
         revision: PreviewFileRevision?,
+        startReadEpoch: UInt64,
+        startSizeEpoch: UInt64,
         recheckToken: UInt64,
         rejectSymlink: Bool,
         timeoutSeconds: TimeInterval,
@@ -4252,8 +4322,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         finish: @escaping (Result<UInt64, Error>) -> Void
     ) {
         let pathKey = currentDocumentCanonicalPath ?? url.standardizedFileURL.path
+        // QS-07: Reuse an active physical search size probe ONLY when both read and size epochs
+        // match, so a second Find never joins a stale probe started before a newer observation.
         if let existing = activePhysicalSearchSizeProbes.first(where: {
-            $0.docGen == capturedDocGen && $0.pathKey == pathKey && $0.revision == revision
+            $0.docGen == capturedDocGen
+                && $0.pathKey == pathKey
+                && $0.revision == revision
+                && $0.startReadEpoch == startReadEpoch
+                && $0.startSizeEpoch == startSizeEpoch
         }) {
             existing.attachWaiter(token: recheckToken, timeout: timeoutSeconds, handler: finish)
             return
@@ -4268,7 +4344,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         activePhysicalSearchSizeProbesTotal += 1
         searchSizeProbeCapLock.unlock()
 
-        let probe = ActivePhysicalSearchSizeProbe(docGen: capturedDocGen, pathKey: pathKey, revision: revision)
+        let probe = ActivePhysicalSearchSizeProbe(
+            docGen: capturedDocGen,
+            pathKey: pathKey,
+            revision: revision,
+            startReadEpoch: startReadEpoch,
+            startSizeEpoch: startSizeEpoch
+        )
         probe.attachWaiter(token: recheckToken, timeout: timeoutSeconds, handler: finish)
         activePhysicalSearchSizeProbes.append(probe)
 
@@ -4387,6 +4469,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 url: capturedURL,
                 capturedDocGen: capturedDocGen,
                 revision: capturedRevision,
+                startReadEpoch: capturedReadEpoch,
+                startSizeEpoch: capturedSizeEpoch,
                 recheckToken: recheckToken,
                 rejectSymlink: rejectSymlink,
                 timeoutSeconds: timeoutSeconds,
@@ -4470,6 +4554,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     url: capturedURL,
                     capturedDocGen: capturedDocGen,
                     revision: capturedRevision,
+                    startReadEpoch: capturedReadEpoch,
+                    startSizeEpoch: capturedSizeEpoch,
                     recheckToken: recheckToken,
                     rejectSymlink: rejectSymlink,
                     timeoutSeconds: timeoutSeconds,
@@ -4587,6 +4673,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 url: capturedURL,
                 capturedDocGen: capturedDocGen,
                 revision: capturedRevision,
+                startReadEpoch: capturedReadEpoch,
+                startSizeEpoch: capturedSizeEpoch,
                 recheckToken: recheckToken,
                 rejectSymlink: rejectSymlink,
                 timeoutSeconds: timeoutSeconds,
@@ -7293,9 +7381,33 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         )
     }
 
+    /// QS-11: Schedules a throttled off-main shared-preference refresh independent of content reads
+    /// so paused Follow previews still pick up UI language and appearance updates in toolbar/notice
+    /// labels without committing waiting tail lines or disturbing active text selections.
+    private func refreshSharedPreferencesIfDue() {
+        let minInterval = preferencePollMinIntervalForTesting ?? 2.0
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastAsyncPreferencePollUptime >= minInterval else { return }
+        lastAsyncPreferencePollUptime = now
+        let capturedDocGen = documentGeneration
+        _ = appearancePreferences.observePreferenceChangesNonBlockingWithRevision(timeout: 1.0) { [weak self] refreshedSnap, refreshedRev in
+            guard let self, self.documentGeneration == capturedDocGen else { return }
+            let isPausedOrWaitingFollow = self.followState.enabled && (self.followState.paused || self.followState.linesWaiting)
+            if isPausedOrWaitingFollow {
+                // Apply native toolbar/notice labels & theme immediately without disrupting paused
+                // Follow content, scroll position, or selection.
+                self.reconcileNativePreferenceLabelsIfNeeded(from: refreshedSnap, revision: refreshedRev)
+                self.latestRefreshedPreferencesForDoc = (docGen: capturedDocGen, revision: refreshedRev, prefs: refreshedSnap)
+                return
+            }
+            self.reconcileRefreshedPreferences(refreshedSnap, revision: refreshedRev, forDocGen: capturedDocGen)
+        }
+    }
+
     private func pollFileForChanges() {
         // Defer routine poll ticks while an unstable resample owns the active reload (Q19-07).
         guard !isRenderBusy, activeFollowStatusPollToken == nil, pendingUnstableResampleWorkItem == nil else { return }
+        refreshSharedPreferencesIfDue()
         if reconcileCachedPreferencesIfNeeded() { return }
         if followState.enabled {
             // Defer Follow status polling until this WebView has completed its `rendererReady`
@@ -8488,5 +8600,27 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
     internal func triggerReconcileRefreshedPreferencesForTesting(_ prefs: [String: Any], revision: UInt64) {
         reconcileRefreshedPreferences(prefs, revision: revision, forDocGen: documentGeneration)
+    }
+    internal var isObservedBeyondAppLimitForTesting: Bool { isObservedBeyondAppLimit }
+    internal func recordObservedFileSizeForTesting(_ size: UInt64) {
+        previewFileSize = size
+        previewFileSizeState = size > UInt64(BoundedFileReader.documentLimit) ? .unstable(lastObserved: size) : .stable(size)
+        previewSizeObservationEpoch &+= 1
+    }
+    internal func runDiagramPreflightForTesting(completion: @escaping (DiagramOpenPreflightOutcome) -> Void) {
+        guard let url = currentURL else {
+            completion(.failed(CocoaError(.fileNoSuchFile)))
+            return
+        }
+        preflightDiagramOpenForReading(
+            url: url,
+            capturedDocGen: documentGeneration,
+            generation: errorRegistry.scope.uuidString,
+            completion: completion
+        )
+    }
+    internal func attachOpenNoticeForTesting() {
+        let incident = errorRegistry.nativeFailure(.link)
+        attachFailureNotice(kind: .link, incident: incident, capturedResourceGen: activeImageResourceGeneration)
     }
 }

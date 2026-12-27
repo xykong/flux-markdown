@@ -122,7 +122,23 @@ enum FeedbackReproduction {
     /// Supports cooperative cancellation so superseded or timed-out material picks abort between chunks (H35-12).
     static func document(_ url: URL, shouldCancel: (() -> Bool)? = nil) throws -> Snapshot {
         if shouldCancel?() == true { throw CancellationError() }
-        let data = try BoundedFileReader.read(url, maxBytes: inputLimit, rejectSymlink: true, shouldCancel: shouldCancel)
+        // QS-12: Capture a revision-verified snapshot on a single open descriptor so an in-place
+        // rewrite or truncation mid-read is rejected rather than captured as a mixed document.
+        let readResult: (data: Data, revision: BoundedFileReader.FileRevisionSnapshot, changedDuringRead: Bool)
+        do {
+            readResult = try BoundedFileReader.readWithRevision(
+                url,
+                maxBytes: inputLimit,
+                rejectSymlink: true,
+                shouldCancel: shouldCancel
+            )
+        } catch let wrapped as BoundedFileReader.ReadWithRevisionError {
+            throw wrapped.underlying
+        }
+        if readResult.changedDuringRead || UInt64(readResult.data.count) != readResult.revision.size {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let data = readResult.data
         if shouldCancel?() == true { throw CancellationError() }
         let source = try DocumentTextDecoder.decode(data).text
         if shouldCancel?() == true { throw CancellationError() }
@@ -226,13 +242,20 @@ enum FeedbackReproduction {
                 throw CocoaError(.fileReadNoPermission)
             }
             let components = name.split(separator: "/").map(String.init)
-            // Descriptor-safe read relative to canonical base directory with O_NOFOLLOW on every segment.
+            // Descriptor-safe read relative to canonical base directory with O_NOFOLLOW on every segment,
+            // plus pre/post `fstat` and byte-count stability validation so concurrent rewrites are never
+            // archived as mixed bytes (QS-12).
             let secureRead = try BoundedFileReader.readSecure(
                 relativeTo: canonicalBase,
                 relativeComponents: components,
                 maxBytes: inputLimit - total,
                 shouldCancel: shouldCancel
             )
+            let preRev = BoundedFileReader.FileRevisionSnapshot(secureRead.stat)
+            let postRev = BoundedFileReader.FileRevisionSnapshot(secureRead.postStat)
+            guard preRev == postRev, UInt64(secureRead.data.count) == preRev.size else {
+                throw CocoaError(.fileReadUnknown)
+            }
             total += secureRead.data.count
             entries.append(Entry(name: name, data: secureRead.data))
             included.insert(name)

@@ -384,8 +384,26 @@ struct ErrorIncident: Codable {
         }.joined(separator: "&")
     }
 
-    /// Test counter tracking URL query-encoding passes inside `feedbackURLWithMetadata` (Q12-11).
-    static var urlBuildCountForTesting: Int = 0
+    /// Thread-safe test counter tracking URL query-encoding passes inside `feedbackURLWithMetadata` (Q12-11, QS-17).
+    private static let urlBuildCountLock = NSLock()
+    private static var _urlBuildCountForTesting: Int = 0
+    static var urlBuildCountForTesting: Int {
+        get {
+            urlBuildCountLock.lock()
+            defer { urlBuildCountLock.unlock() }
+            return _urlBuildCountForTesting
+        }
+        set {
+            urlBuildCountLock.lock()
+            _urlBuildCountForTesting = newValue
+            urlBuildCountLock.unlock()
+        }
+    }
+    private static func incrementUrlBuildCountForTesting() {
+        urlBuildCountLock.lock()
+        _urlBuildCountForTesting &+= 1
+        urlBuildCountLock.unlock()
+    }
 
     func feedbackURLWithMetadata(
         includeDiagnostics: Bool = true,
@@ -413,7 +431,7 @@ struct ErrorIncident: Codable {
         let issueTitle = kind == .general ? titleForReport : "[\(kind.rawValue)] \(titleForReport)"
 
         func buildURL(omission: String, notesValue: String, diagValue: String) -> URL {
-            Self.urlBuildCountForTesting &+= 1
+            Self.incrementUrlBuildCountForTesting()
             var c = URLComponents(string: "https://github.com/xykong/flux-markdown/issues/new")!
             let description = omission + fixedHeader + notesValue
             var items = [URLQueryItem(name: "title", value: issueTitle)]

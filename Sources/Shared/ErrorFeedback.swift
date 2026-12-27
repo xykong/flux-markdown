@@ -48,23 +48,33 @@ final class IncidentDraft {
     /// `preparedAttachmentJobKey` available for deletion (Q20-01).
     var uploadedAttachmentFingerprint: String?
     var uploadedAttachmentVisibility: String?
+    /// QS-04: Records `FeedbackAttachmentCoordinator.currentRevocationGeneration(for:)` at the
+    /// time an upload receipt was attached so a deleted attachment can never be exported from a
+    /// stale cached draft even after its report window has closed.
+    var uploadedAttachmentRevocationGeneration: UInt64?
 
     func clearUploadedReceipt() {
         uploadedAttachment = nil
         uploadedAttachmentReference = nil
         uploadedAttachmentFingerprint = nil
         uploadedAttachmentVisibility = nil
+        uploadedAttachmentRevocationGeneration = nil
+    }
+
+    var isUploadedReceiptRevocationCurrent: Bool {
+        guard let capturedGen = uploadedAttachmentRevocationGeneration else { return true }
+        return FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incident.id) == capturedGen
     }
 
     var effectiveUploadedAttachmentURL: URL? {
-        guard includeDocument, shareAttachment, let url = uploadedAttachment else { return nil }
+        guard includeDocument, shareAttachment, isUploadedReceiptRevocationCurrent, let url = uploadedAttachment else { return nil }
         if let uploadedFP = uploadedAttachmentFingerprint, attachmentFingerprint != uploadedFP { return nil }
         if let vis = uploadedAttachmentVisibility, vis != "public" { return nil }
         return url
     }
 
     var effectiveUploadedAttachmentReference: String? {
-        guard includeDocument, !shareAttachment, let ref = uploadedAttachmentReference else { return nil }
+        guard includeDocument, !shareAttachment, isUploadedReceiptRevocationCurrent, let ref = uploadedAttachmentReference else { return nil }
         if let uploadedFP = uploadedAttachmentFingerprint, attachmentFingerprint != uploadedFP { return nil }
         if let vis = uploadedAttachmentVisibility, vis != "private" { return nil }
         return ref
@@ -446,6 +456,7 @@ enum ErrorFeedback {
                     }
                     existing.materialRevision = max(existing.materialRevision &+ 1, incoming.materialRevision)
                     existing.explicitMaterialSelection = true
+                    existing.restoredSourceDocumentMissing = false
                     existing.shareAttachment = false
                     existing.restoredUpload = false
                     existing.requiresDiagnosticsReview = false
@@ -495,10 +506,12 @@ enum ErrorFeedback {
                     existing.preparedAttachmentJobKey = incomingKey
                     existing.displayedNotesBucketKey = incomingKey
                     existing.restoredUpload = incoming.restoredUpload
+                    existing.restoredSourceDocumentMissing = incoming.restoredSourceDocumentMissing
                     existing.uploadedAttachment = incoming.uploadedAttachment
                     existing.uploadedAttachmentReference = incoming.uploadedAttachmentReference
                     existing.uploadedAttachmentFingerprint = incoming.uploadedAttachmentFingerprint
                     existing.uploadedAttachmentVisibility = incoming.uploadedAttachmentVisibility
+                    existing.uploadedAttachmentRevocationGeneration = incoming.uploadedAttachmentRevocationGeneration
                     existing.explicitMaterialSelection = false
                     existing.materialRevision &+= 1
                     return (existing, true)
@@ -1024,6 +1037,29 @@ enum ErrorFeedback {
         return incident
     }
 
+    /// QS-04: Invalidates cached uploaded attachment receipts on confirmed deletion even when no
+    /// report window is currently open for `incidentID`, so a subsequent direct notice report
+    /// never exports a link or reference to a deleted attachment.
+    static func invalidateAttachmentReceipt(for incidentID: UUID, deletedKey: String) {
+        let apply = {
+            guard let cached = drafts[incidentID] else { return }
+            if cached.preparedAttachmentJobKey == nil || cached.preparedAttachmentJobKey == deletedKey {
+                cached.clearUploadedReceipt()
+                cached.attachmentURL = nil
+                cached.attachmentZipSHA256 = nil
+                cached.attachmentZipVerified = false
+                cached.preparedAttachmentJobKey = nil
+                cached.restoredUpload = false
+                cached.restoredSourceDocumentMissing = false
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
     private struct FrozenBrowserLaunchPayload {
         let incident: ErrorIncident
         let includeDiagnostics: Bool
@@ -1038,9 +1074,13 @@ enum ErrorFeedback {
             self.includeDiagnostics = draft.includeDiagnostics
             self.notes = draft.notes
             self.customDiagnostics = draft.customDiagnostics
-            self.attachedPublic = draft.includeDocument && draft.shareAttachment ? draft.uploadedAttachment : nil
-            self.attachedPrivate = draft.includeDocument && !draft.shareAttachment ? draft.uploadedAttachmentReference : nil
-            self.preparedJobKey = draft.preparedAttachmentJobKey
+            // QS-04: Honor effective receipt eligibility (including revocation generation) before
+            // freezing a browser launch URL so deleted attachments are never exported.
+            self.attachedPublic = draft.effectiveUploadedAttachmentURL
+            self.attachedPrivate = draft.effectiveUploadedAttachmentReference
+            self.preparedJobKey = (self.attachedPublic != nil || self.attachedPrivate != nil)
+                ? draft.preparedAttachmentJobKey
+                : nil
         }
 
         func makeFallbackDraft() -> IncidentDraft {
@@ -1738,10 +1778,27 @@ enum ErrorFeedback {
         }
     }
 
+    private struct HostHandoffAttemptKey: Hashable {
+        let incidentID: UUID
+        let action: QuickLookHostHandoffAction
+    }
+
     private static var hostHandoffAttemptSequence: UInt64 = 0
+    /// QS-15: Tracks the latest dispatched attempt token per `(incidentID, hostAction)` (including
+    /// successes when no report window exists) so an older delayed timeout/failure can never
+    /// clear opIDs or reopen a fallback panel after a newer attempt succeeded.
+    private static var latestHostHandoffAttemptByKey: [HostHandoffAttemptKey: UInt64] = [:]
+
     private static func nextHostHandoffAttemptToken() -> UInt64 {
         hostHandoffAttemptSequence &+= 1
         return hostHandoffAttemptSequence
+    }
+
+    static func resetHostHandoffAttemptsForTesting() {
+        latestHostHandoffAttemptByKey.removeAll()
+    }
+    static func rememberForTesting(_ incoming: IncidentDraft) -> (IncidentDraft, Bool) {
+        remember(incoming)
     }
 
     /// Test seam overriding the Quick Look "Continue in FluxMarkdown" confirmation modal (Q20-08).
@@ -1798,6 +1855,8 @@ enum ErrorFeedback {
         }
         request.operationID = draft.quickLookOperationID(for: opKey)
         let attemptToken = nextHostHandoffAttemptToken()
+        let attemptKey = HostHandoffAttemptKey(incidentID: draft.incident.id, action: .hostMaterials)
+        latestHostHandoffAttemptByKey[attemptKey] = attemptToken
         // Q29-27: Check exact payload-size violation BEFORE dispatching so a combined sample + notes
         // overflow reports the combined limit on the VERY FIRST attempt instead of a generic host
         // open failure or blaming the description alone on retry.
@@ -1805,7 +1864,7 @@ enum ErrorFeedback {
             draft.clearQuickLookOperationID(for: opKey)
             showDraft(
                 draft,
-                failed: false,
+                failed: nil,
                 hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed, attemptToken: attemptToken),
                 payloadLimitError: (transport: .hostMaterials, violation: violation)
             )
@@ -1815,20 +1874,25 @@ enum ErrorFeedback {
             draft.clearQuickLookOperationID(for: opKey)
             showDraft(
                 draft,
-                failed: false,
+                failed: nil,
                 hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed, attemptToken: attemptToken),
                 payloadLimitError: (transport: .hostMaterials, violation: .combinedPayloadExceeded)
             )
             return
         }
         let finish: (SearchLaunchOutcome) -> Void = { outcome in
+            // QS-15: Ignore stale callbacks from attempts superseded by a newer attempt for the
+            // same incident & host action (whether or not a window is currently open).
+            guard latestHostHandoffAttemptByKey[attemptKey] == attemptToken else { return }
             if outcome != .unconfirmedTimeout {
                 draft.clearQuickLookOperationID(for: opKey)
             }
             if outcome == .confirmed {
                 windows[draft.incident.id]?.clearHostHandoffFailure(matching: .hostMaterials, attemptToken: attemptToken)
             } else {
-                showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: outcome, attemptToken: attemptToken))
+                // QS-14: Pass `failed: nil` on host-only failures so an independent
+                // `replyTrackingPending` state on an open report window is preserved.
+                showDraft(draft, failed: nil, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: outcome, attemptToken: attemptToken))
             }
         }
         if let outcomeSender = quickLookReportOutcomeSenderForTesting {
@@ -1858,18 +1922,23 @@ enum ErrorFeedback {
         request.followUp = true
         request.operationID = draft.quickLookOperationID(for: opKey)
         let attemptToken = nextHostHandoffAttemptToken()
+        let attemptKey = HostHandoffAttemptKey(incidentID: draft.incident.id, action: .hostFollowUp)
+        latestHostHandoffAttemptByKey[attemptKey] = attemptToken
         guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
-            showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: .failed, attemptToken: attemptToken))
+            showDraft(draft, failed: nil, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: .failed, attemptToken: attemptToken))
             return
         }
         let finish: (SearchLaunchOutcome) -> Void = { outcome in
+            // QS-15: Ignore stale callbacks from attempts superseded by a newer attempt.
+            guard latestHostHandoffAttemptByKey[attemptKey] == attemptToken else { return }
             if outcome != .unconfirmedTimeout {
                 draft.clearQuickLookOperationID(for: opKey)
             }
             if outcome == .confirmed {
                 windows[draft.incident.id]?.clearHostHandoffFailure(matching: .hostFollowUp, attemptToken: attemptToken)
             } else {
-                showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: outcome, attemptToken: attemptToken))
+                // QS-14: Pass `failed: nil` on host-only failures so `replyTrackingPending` survives.
+                showDraft(draft, failed: nil, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: outcome, attemptToken: attemptToken))
             }
         }
         if let outcomeSender = quickLookReportOutcomeSenderForTesting {
@@ -1931,7 +2000,7 @@ enum ErrorFeedback {
 
     static func showDraft(
         _ incoming: IncidentDraft,
-        failed: Bool = false,
+        failed: Bool? = false,
         unconfirmed: Bool = false,
         bringForward: Bool = true,
         forceInvalidateConsent: Bool = false,

@@ -100,6 +100,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var replyTrackingPending = false
     /// Retains honest host-handoff outcome (failed vs unconfirmed timeout) for Quick Look host actions (Q20-08).
     private var hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure?
+    /// QS-15: Records the latest confirmed host-handoff attempt token per action even when no
+    /// failure banner was visible, so a late older failure can never reopen recovery after success.
+    private var latestConfirmedHostHandoffTokenByAction: [ErrorFeedback.QuickLookHostHandoffAction: UInt64] = [:]
     /// Tracks local Quick Look payload-size validation failure independently from `hostHandoffFailure`
     /// so shortening notes restores "Continue in FluxMarkdown" without losing the pending action (Q26-10, Q29-27).
     private var quickLookPayloadSizeValidationAction: ErrorFeedback.QuickLookFeedbackTransport?
@@ -321,6 +324,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         attachmentVerifyCapLock.unlock()
     }
     private var displayedMaterialRevision: UInt64
+    private var displayedTextEditRevision: UInt64
     private var displayedDiagnosticsEditRevision: UInt64
     private var displayedIncludeDiagnostics: Bool
     private var displayedDeleteJobState: DeleteJobBindingState = .none
@@ -336,7 +340,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var activeMetadataRefreshCompletions: [(FeedbackAttachmentMetadataInspection) -> Void] = []
     private var queuedMetadataRefreshCompletions: [(FeedbackAttachmentMetadataInspection) -> Void] = []
     private var lastRestoredArchivedBucket: String?
-    private var pendingRefreshState: (invalidateConsent: Bool, failed: Bool, unconfirmed: Bool, trackingPending: Bool?)?
+    private var pendingRefreshState: (invalidateConsent: Bool, failed: Bool?, unconfirmed: Bool, trackingPending: Bool?)?
     /// Test hook for explicit local-discard confirmation on confirmed-corrupt attachment metadata (H10-01).
     var confirmCorruptLocalDiscardForTesting: (() -> Bool)?
     private var lastObservedRevocationGeneration: UInt64
@@ -430,6 +434,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // Quick Look fallback window — keep attachment controls hidden locally while preserving the
         // cached draft's captured document selection for any later explicit host review!
         self.displayedMaterialRevision = draft.materialRevision
+        self.displayedTextEditRevision = draft.textEditRevision
         self.displayedDiagnosticsEditRevision = draft.diagnosticsEditRevision
         self.displayedIncludeDiagnostics = draft.includeDiagnostics
         self.lastObservedRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id)
@@ -901,7 +906,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// Synchronizes the entire review panel when a new material revision or reopened draft arrives.
     func refreshFromDraft(
         invalidateConsent: Bool,
-        failed: Bool,
+        failed: Bool?,
         unconfirmed: Bool = false,
         hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil,
         trackingPending: Bool? = nil,
@@ -910,9 +915,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if uploadTask != nil {
             // Queue the handoff while upload/delete is busy and apply atomically when the task completes (H08).
             let existing = pendingRefreshState
+            let mergedFailed: Bool? = {
+                if let failed {
+                    return (existing?.failed ?? false) || failed
+                }
+                return existing?.failed
+            }()
             pendingRefreshState = (
                 invalidateConsent: (existing?.invalidateConsent ?? false) || invalidateConsent,
-                failed: (existing?.failed ?? false) || failed,
+                failed: mergedFailed,
                 unconfirmed: (existing?.unconfirmed ?? false) || unconfirmed,
                 trackingPending: trackingPending ?? existing?.trackingPending
             )
@@ -922,6 +933,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             return
         }
         displayedMaterialRevision = draft.materialRevision
+        displayedTextEditRevision = draft.textEditRevision
         displayedDiagnosticsEditRevision = draft.diagnosticsEditRevision
         displayedIncludeDiagnostics = draft.includeDiagnostics
         // Populate displayed notes and diagnostic toggles BEFORE `updateStatus` so prefill
@@ -986,8 +998,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         revealFile.isEnabled = false
     }
 
+    private var hasSyncedDisplayedNotes: Bool {
+        uploadTask == nil
+            && displayedMaterialRevision == draft.materialRevision
+            && displayedTextEditRevision == draft.textEditRevision
+    }
+
     private var hasUnsyncedDisplayedControls: Bool {
         displayedMaterialRevision != draft.materialRevision
+            || displayedTextEditRevision != draft.textEditRevision
             || displayedDiagnosticsEditRevision != draft.diagnosticsEditRevision
             || displayedIncludeDiagnostics != draft.includeDiagnostics
             || (includeDiagnosticsCheckbox.state == .on) != draft.includeDiagnostics
@@ -1004,7 +1023,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 trackingPending: pending.trackingPending
             )
         } else if revisionDrifted {
-            refreshFromDraft(invalidateConsent: true, failed: false)
+            refreshFromDraft(invalidateConsent: true, failed: nil)
         }
     }
 
@@ -1385,6 +1404,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         pendingConsent = nil
         draft.notes = notes.string
         draft.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
+        displayedTextEditRevision = draft.textEditRevision
         let hadActiveVerify = verifyingReviewedResources
         if !isQuickLookFallback && draft.includeDiagnostics {
             // Editing notes changes `diagnostics.txt` inside the ZIP: invalidate any in-flight restored-ZIP
@@ -1648,6 +1668,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         matching action: ErrorFeedback.QuickLookHostHandoffAction? = nil,
         attemptToken: UInt64? = nil
     ) {
+        // QS-15: Record confirmed attempt token per action even when no failure banner is visible
+        // so a delayed older timeout/failure can never reopen recovery after a newer success.
+        if let action, let attemptToken, attemptToken > 0 {
+            latestConfirmedHostHandoffTokenByAction[action] = max(
+                latestConfirmedHostHandoffTokenByAction[action] ?? 0,
+                attemptToken
+            )
+        }
         guard hostHandoffFailure != nil || quickLookPayloadSizeValidationAction != nil else { return }
         if let action {
             // Q32-06: Only retire recovery controls belonging to the exact action & non-superseded
@@ -1680,7 +1708,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     @objc private func retryHostHandoffAction() {
-        draft.notes = notes.string
+        if hasSyncedDisplayedNotes {
+            draft.notes = notes.string
+        }
         // Q29-27 & Q31-09: Allow continuing without the captured sample fragment ONLY when a
         // non-mutating check confirms that dropping `sample` resolves the overflow.
         if quickLookPayloadSizeViolation == .combinedPayloadExceeded,
@@ -1824,7 +1854,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             if trackingPending { statusErrorRevision &+= 1 }
         }
         if let newHostFailure {
-            if let existing = hostHandoffFailure,
+            let confirmedFloor = latestConfirmedHostHandoffTokenByAction[newHostFailure.action] ?? 0
+            if newHostFailure.attemptToken > 0 && newHostFailure.attemptToken <= confirmedFloor {
+                // QS-15: Ignore stale host handoff failure from before a newer confirmed success.
+            } else if let existing = hostHandoffFailure,
                existing.attemptToken > 0,
                newHostFailure.attemptToken > 0,
                newHostFailure.attemptToken < existing.attemptToken {
@@ -2871,17 +2904,32 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     isPostUploadTransientReadError = false
                 }
                 self.applyDeleteJobBinding(from: postUploadInspection, forceRebind: isPostUploadTransientReadError)
-                let persistedKeyMatches: Bool
-                if case .loaded(let liveMeta) = postUploadInspection {
-                    persistedKeyMatches = (liveMeta.key == key)
+                // QS-05: Require confirmed `.uploaded` state, no pending deletion or receipt-ID
+                // conflict, matching archive digest, and exact matching persisted receipt before
+                // announcing success or exporting the link/reference to GitHub.
+                let persistedReceiptMatches: Bool
+                if case .loaded(let liveMeta) = postUploadInspection,
+                   liveMeta.key == key,
+                   liveMeta.effectiveUploadState == .uploaded,
+                   liveMeta.receiptIDConflictDetected != true,
+                   liveMeta.uncertainDeletionRequestedAt == nil,
+                   liveMeta.zipSHA256 == expectedSHA,
+                   let liveReceipt = liveMeta.receipt,
+                   liveReceipt.id == receipt.id,
+                   liveReceipt.visibility == receipt.visibility,
+                   liveReceipt.sha256 == receipt.sha256,
+                   liveReceipt.url == receipt.url,
+                   liveReceipt.reference == receipt.reference,
+                   ((sharePublic && liveReceipt.visibility == "public") || (!sharePublic && liveReceipt.visibility == "private")) {
+                    persistedReceiptMatches = true
                 } else {
-                    persistedKeyMatches = false
+                    persistedReceiptMatches = false
                 }
                 guard self.displayedMaterialRevision == capturedMaterialRevision,
                       self.draft.materialRevision == capturedMaterialRevision,
                       self.draft.preparedAttachmentJobKey == key,
                       FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incidentID) == capturedRevGen,
-                      persistedKeyMatches else {
+                      persistedReceiptMatches else {
                     self.draft.clearUploadedReceipt()
                     if isPostUploadTransientReadError {
                         // Q30-03: Never leave busy upload text stuck after a post-upload metadata
@@ -2912,6 +2960,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.draft.uploadedAttachmentReference = receipt.visibility == "private" ? receipt.reference : nil
                 self.draft.uploadedAttachmentFingerprint = preparedJob.fingerprint
                 self.draft.uploadedAttachmentVisibility = receipt.visibility
+                self.draft.uploadedAttachmentRevocationGeneration = capturedRevGen
                 self.syncManualCopyFallbackIfVisible()
                 self.attachmentInfo.stringValue = ErrorFeedback.text(receipt.visibility == "private" ? "Attachment submitted privately; maintainers retrieve it through audited access, and host administrators have storage access." : "Attachment uploaded and download verified.")
                 self.openFeedback(self.draft)
@@ -3775,7 +3824,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         prepareAttachment(consent: consent)
     }
     @objc private func copyReport() {
-        draft.notes = notes.string
+        // QS-03: Only sync `notes.string` back to `draft.notes` when the displayed editor matches
+        // the latest merged material and text revisions so an unsynced busy editor never overwrites newer notes.
+        if hasSyncedDisplayedNotes {
+            draft.notes = notes.string
+        }
         let attemptedReport = draft.finalReportText
         if copyToPasteboard(attemptedReport) {
             let wasVisible = !(manualCopyBox?.isHidden ?? true)
@@ -3817,6 +3870,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     func setNotesForTesting(_ text: String) {
         notes.string = text
         draft.notes = text
+        displayedTextEditRevision = draft.textEditRevision
     }
 
     func saveReportForTesting() {
@@ -3826,7 +3880,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     @objc private func saveReport() {
         // Sandboxed Quick Look cannot write arbitrary folders via NSSavePanel (Q23-16).
         guard !isQuickLookFallback || saveReportDestinationProviderForTesting != nil else { return }
-        draft.notes = notes.string
+        if hasSyncedDisplayedNotes {
+            draft.notes = notes.string
+        }
         let reportText = draft.finalReportText
         let writtenBytes = Data(reportText.utf8)
         let expectedDraftID = draft.incident.id
@@ -3946,7 +4002,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         // accurately reports a previous snapshot instead of claiming current state was saved (H14-15, Q15-12).
                         guard self.statusErrorRevision == capturedErrorRev else { return }
                         let liveCopy = IncidentDraft(self.draft.incident)
-                        liveCopy.notes = self.notes.string
+                        liveCopy.notes = self.hasSyncedDisplayedNotes ? self.notes.string : self.draft.notes
                         liveCopy.includeDiagnostics = self.draft.includeDiagnostics
                         liveCopy.customDiagnostics = self.draft.customDiagnostics
                         liveCopy.includeDocument = self.draft.includeDocument
@@ -4002,7 +4058,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         uploadTask?.cancel()
         // Retire temporary preparation directories created by this window (persisted journal ZIPs live elsewhere) (Q8-09).
         retireSupersededTemporaryAttachments(keeping: nil)
-        draft.notes = notes.string
+        // QS-03: Never overwrite newer merged notes with a stale editor buffer when closing while
+        // an upload or queued material handoff kept `notes.string` unsynchronized.
+        if hasSyncedDisplayedNotes {
+            draft.notes = notes.string
+        }
         onClose?()
     }
 }

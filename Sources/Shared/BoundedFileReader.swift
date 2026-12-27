@@ -2163,7 +2163,8 @@ enum PreviewFileReader {
                     rejectSymlink: rejectSymlink,
                     maxPrefixScanBytes: maxPrefixScanBytes,
                     shouldCancel: shouldCancel,
-                    beforeFinalTailSeekForTesting: beforeFinalTailSeekForTesting
+                    beforeFinalTailSeekForTesting: beforeFinalTailSeekForTesting,
+                    beforePostReadStabilityCheckForTesting: beforePostReadStabilityCheckForTesting
                 )
             }
             detectedEncoding = DocumentTextDecoder.detectEncoding(fromSample: headerSample, truncated: size > UInt64(headerSample.count))
@@ -2684,7 +2685,8 @@ enum PreviewFileReader {
         rejectSymlink: Bool = false,
         maxPrefixScanBytes: UInt64 = defaultMaxPrefixScanBytes,
         shouldCancel: (() -> Bool)?,
-        beforeFinalTailSeekForTesting: (() -> Void)? = nil
+        beforeFinalTailSeekForTesting: (() -> Void)? = nil,
+        beforePostReadStabilityCheckForTesting: (() -> Void)? = nil
     ) throws -> Snapshot {
         let size = revision.size
         let bom = UInt64(info.bomLength)
@@ -2943,6 +2945,7 @@ enum PreviewFileReader {
         if scanRewriteDetected {
             prefixScanBounded = true
         }
+        beforePostReadStabilityCheckForTesting?()
         let tailStability = evaluateTailReadStability(
             file: file,
             url: url,

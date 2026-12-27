@@ -832,24 +832,37 @@ public class SharedPreferenceStore {
 
         refreshIOQueue.async { [weak self] in
             guard let self else { return }
-            let currentFP = Self.fileFingerprint(of: url)
+            let statProbe = Self.probeStat(of: url)
+            let currentFP: FileFingerprint?
             let needsRead: Bool
-            if let currentFP {
+            switch statProbe {
+            case .present(let fp):
+                currentFP = fp
                 switch currentState {
-                case .valid(let prev) where prev == currentFP:
+                case .valid(let prev) where prev == fp:
                     needsRead = false
-                case .invalidOnDisk(let bad) where bad == currentFP:
+                case .invalidOnDisk(let bad) where bad == fp:
                     needsRead = false
-                case .uninitialized where backoffUntil > ProcessInfo.processInfo.systemUptime && lastTransientFP == currentFP:
+                case .uninitialized where backoffUntil > ProcessInfo.processInfo.systemUptime && lastTransientFP == fp:
                     needsRead = false
                 default:
                     needsRead = true
                 }
-            } else {
+            case .absentConfirmed:
+                currentFP = nil
                 if currentState == .uninitialized && backoffUntil > ProcessInfo.processInfo.systemUptime && lastTransientFP == nil {
                     needsRead = false
                 } else {
-                    needsRead = !(currentState == .absent && !FileManager.default.fileExists(atPath: url.path))
+                    needsRead = !(currentState == .absent && reader == nil)
+                }
+            case .error:
+                // QS-13: A permission or I/O stat failure is NOT confirmed absence; fall through
+                // to the validated reader so `.absent` transitions out of `.verifiedMissing` to `.uninitialized`.
+                currentFP = nil
+                if currentState == .uninitialized && backoffUntil > ProcessInfo.processInfo.systemUptime && lastTransientFP == nil {
+                    needsRead = false
+                } else {
+                    needsRead = true
                 }
             }
 
@@ -974,6 +987,16 @@ public class SharedPreferenceStore {
 
     public func set(_ value: String, forKey key: String) {
         queue.sync { setDirtyLocked(value, forKey: key) }
+    }
+
+    /// Atomically captures the cached pre-mutation snapshot, applies a local dirty write, and
+    /// returns the updated snapshot with ZERO synchronous filesystem I/O (QS-16).
+    public func setReturningSnapshots(_ value: Any, forKey key: String) -> (before: [String: Any], after: [String: Any]) {
+        queue.sync {
+            let before = cache
+            setDirtyLocked(value, forKey: key)
+            return (before, cache)
+        }
     }
 
     public func set(_ value: Bool, forKey key: String) {
@@ -1162,9 +1185,15 @@ public class SharedPreferenceStore {
     /// Uses nanosecond stat fingerprint (device, inode, size, mtime, ctime) with before/after
     /// validation, distinguishes verified absence from on-disk parse corruption (S2-23), and
     /// suppresses repeated parse attempts for the exact same invalid on-disk revision (Q22-15).
+    private enum StatProbeResult {
+        case present(FileFingerprint)
+        case absentConfirmed
+        case error(Int32)
+    }
+
     private func reloadIfNeeded() {
-        let current = Self.fileFingerprint(of: fileURL)
-        if let current {
+        switch Self.probeStat(of: fileURL) {
+        case .present(let current):
             if case .valid(let prev) = snapshotState, prev == current {
                 return
             }
@@ -1175,12 +1204,19 @@ public class SharedPreferenceStore {
                 return
             }
             reloadFromDisk(preCapturedFingerprint: current)
-        } else {
-            // File is absent (or unstatable): only skip reload when we ALREADY verified absence.
-            // If the previous state was `.valid` or `.invalidOnDisk`, reload so stale cached keys clear (S2-23).
-            if snapshotState == .absent && !FileManager.default.fileExists(atPath: fileURL.path) {
+        case .absentConfirmed:
+            // File is confirmed absent (ENOENT/ENOTDIR): only skip reload when we ALREADY verified absence
+            // and no custom reader hook is active.
+            if snapshotState == .absent && diskDataReaderForTesting == nil {
                 return
             }
+            if shouldSkipForTransientBackoffLocked(currentFingerprint: nil) {
+                return
+            }
+            reloadFromDisk(preCapturedFingerprint: nil)
+        case .error:
+            // QS-13: Permission/I/O errors (EACCES, EPERM, EIO, etc.) must NOT be treated as
+            // confirmed absence; run the validated reader so `.absent` transitions to `.uninitialized`.
             if shouldSkipForTransientBackoffLocked(currentFingerprint: nil) {
                 return
             }
@@ -1200,14 +1236,25 @@ public class SharedPreferenceStore {
         applyLoadedOutcomeLocked(outcome, preCapturedFingerprint: preCapturedFingerprint)
     }
 
-    private static func fileFingerprint(of url: URL) -> FileFingerprint? {
+    private static func probeStat(of url: URL) -> StatProbeResult {
         var st = stat()
+        var err: Int32 = 0
         let ok = url.withUnsafeFileSystemRepresentation { path -> Bool in
-            guard let path else { return false }
-            return stat(path, &st) == 0
+            guard let path else {
+                err = EINVAL
+                return false
+            }
+            if stat(path, &st) == 0 { return true }
+            err = errno
+            return false
         }
-        guard ok else { return nil }
-        return FileFingerprint(
+        guard ok else {
+            if err == ENOENT || err == ENOTDIR {
+                return .absentConfirmed
+            }
+            return .error(err)
+        }
+        return .present(FileFingerprint(
             device: st.st_dev,
             inode: st.st_ino,
             size: st.st_size,
@@ -1215,6 +1262,13 @@ public class SharedPreferenceStore {
             mtimeNsec: st.st_mtimespec.tv_nsec,
             ctimeSec: st.st_ctimespec.tv_sec,
             ctimeNsec: st.st_ctimespec.tv_nsec
-        )
+        ))
+    }
+
+    private static func fileFingerprint(of url: URL) -> FileFingerprint? {
+        if case .present(let fp) = probeStat(of: url) {
+            return fp
+        }
+        return nil
     }
 }
