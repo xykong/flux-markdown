@@ -701,8 +701,9 @@ final class HostFileMonitor {
         startupFallbackActive = false
         didObserveFallbackPollRevision = false
         unavailableNotifiedInGeneration = false
-        // R43 F-08: Clear stale revision state from any previous document binding on reuse.
-        lastObservedDiskRevision = nil
+        // R43 F-08: Disassociate any prior document's observed revision from future generations
+        // (start() clears `lastObservedDiskRevision` on rebind, while stop() keeps the last
+        // observed snapshot inspectable alongside `lastKnownRevision`, H13).
         lastObservedDiskRevisionGeneration = 0
         isPollProbeInFlight = false
         stopDispatchMonitor()
