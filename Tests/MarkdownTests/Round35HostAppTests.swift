@@ -592,12 +592,31 @@ final class Round35HostAppTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 3.0) { mat.isClosedForTesting })
         XCTAssertTrue(FeedbackMaterialWindow.hasClosedVerifiedBacking(for: incidentID))
 
-        // 1. Quit without editing parent -> must NOT write a second empty-sample spill file!
+        // 1. Quit without editing parent -> R40 F-03 revalidates backing on disk under `.spill.lock`
+        //    without rewriting or spawning a duplicate spill file!
+        let origInode = (try FileManager.default.attributesOfItem(atPath: origFile.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        let writeCountLock = NSLock()
+        var uneditedWriteCount = 0
+        FeedbackMaterialWindow.spillFileWriterForTesting = { data, url in
+            writeCountLock.withLock { uneditedWriteCount += 1 }
+            try data.write(to: url, options: .atomic)
+        }
         let uneditedBatch = store.persistUnsavedDraftsOnTermination()
-        XCTAssertNil(uneditedBatch, "Unedited close of verified recovered draft must not write a duplicate spill file on quit")
+        if let uneditedBatch {
+            var uneditedOK: Bool?
+            FeedbackMaterialWindow.waitForPendingSpillSavesAsync(forBatchID: uneditedBatch, timeout: 4.0) { uneditedOK = $0 }
+            XCTAssertTrue(waitUntil(timeout: 4.0) { uneditedOK != nil })
+            XCTAssertEqual(uneditedOK, true)
+        }
+        FeedbackMaterialWindow.spillFileWriterForTesting = nil
+        XCTAssertEqual(writeCountLock.withLock { uneditedWriteCount }, 0,
+                       "Unedited close of verified recovered draft must revalidate intact backing without rewriting")
         let filesAfterUneditedQuit = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent.hasPrefix(incidentID.uuidString) && $0.pathExtension == "json" }
         XCTAssertEqual(filesAfterUneditedQuit.count, 1)
+        XCTAssertEqual(filesAfterUneditedQuit.first?.lastPathComponent, origFile.lastPathComponent)
+        let afterInode = (try FileManager.default.attributesOfItem(atPath: origFile.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        XCTAssertEqual(afterInode, origInode, "Intact backing file must be reused in place without rewrite")
 
         // 2. Edit parent notes after closing materials, then quit -> must merge into verified backing
         //    and replace ONLY that backing file in place (still 1 file, preserving PRESERVED_SAMPLE_PAYLOAD)!

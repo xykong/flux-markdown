@@ -270,9 +270,11 @@ final class Round27HostAppTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileA.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileB.path))
 
-        // Close window cleanly (A still verifies on disk), then allow deletions and externally delete A!
+        // Close window cleanly via windowShouldClose (A still verifies on disk -> .alreadyPreserved),
+        // then allow deletions and externally delete A!
         win1.window?.isReleasedWhenClosed = false
-        win1.window?.close()
+        _ = win1.windowShouldClose(try XCTUnwrap(win1.window))
+        XCTAssertTrue(waitUntil(timeout: 4.0) { win1.isClosedForTesting })
         removeLock.withLock { failRemoveB = false }
         try FileManager.default.removeItem(at: fileA)
 
@@ -304,7 +306,8 @@ final class Round27HostAppTests: XCTestCase {
         win2.clickRetrySpillRestoreForTesting()
         XCTAssertTrue(waitUntil(timeout: 4.0) { !FeedbackMaterialWindow.pendingSiblingCleanupItems(for: id).isEmpty })
         win2.window?.isReleasedWhenClosed = false
-        win2.window?.close()
+        _ = win2.windowShouldClose(try XCTUnwrap(win2.window))
+        XCTAssertTrue(waitUntil(timeout: 4.0) { win2.isClosedForTesting })
         removeLock.withLock { failRemoveB = false }
         try FileManager.default.removeItem(at: fileA2)
 

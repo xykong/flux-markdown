@@ -360,9 +360,24 @@ final class Round37HostAppTests: XCTestCase {
             .filter { $0.contains(id.uuidString) }
         XCTAssertEqual(filesAfterQuit1.count, 1)
 
-        // Second quit with UNCHANGED notes -> must reuse verified backing (no second file created!).
+        // Second quit with UNCHANGED notes -> R40 F-03 revalidates backing on disk under `.spill.lock`
+        // and reuses intact backing with ZERO redundant write and ZERO duplicate files!
+        let quit2WriteLock = NSLock()
+        var quit2Writes = 0
+        FeedbackMaterialWindow.spillFileWriterForTesting = { data, url in
+            quit2WriteLock.withLock { quit2Writes += 1 }
+            try data.write(to: url, options: .atomic)
+        }
         let batch2 = store.persistUnsavedDraftsOnTermination()
-        XCTAssertNil(batch2, "H-04: Unchanged notes after completed first quit should require no redundant write")
+        if let batch2 {
+            var ok2: Bool?
+            FeedbackMaterialWindow.waitForPendingSpillSavesAsync(forBatchID: batch2, timeout: 4.0) { ok2 = $0 }
+            XCTAssertTrue(waitUntil { ok2 != nil })
+            XCTAssertEqual(ok2, true)
+        }
+        FeedbackMaterialWindow.spillFileWriterForTesting = nil
+        XCTAssertEqual(quit2WriteLock.withLock { quit2Writes }, 0,
+                       "H-04: Unchanged notes after completed first quit should require no redundant write when backing is intact")
         let filesAfterQuit2 = try FileManager.default.contentsOfDirectory(atPath: spillDir.path)
             .filter { $0.contains(id.uuidString) }
         XCTAssertEqual(filesAfterQuit2, filesAfterQuit1, "H-04: Unchanged second quit must not spawn duplicate spill files")
