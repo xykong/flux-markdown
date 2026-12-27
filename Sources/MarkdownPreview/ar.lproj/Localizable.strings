@@ -335,6 +335,8 @@
 
 /* Round 14 Quick Look & Shared Core */
 "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "لم يؤكد FluxMarkdown فتح هذا التقرير في الوقت المحدد. إذا لم تُفتح نافذة التقرير، فانسخ التقرير أو حاول مرة أخرى.";
+"Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again." = "تعذّر تأكيد فتح صفحة الملاحظات في الوقت المحدد. إذا لم تُفتح صفحة GitHub في متصفحك، فانسخ التقرير أو حاول مرة أخرى.";
+"Could not open FluxMarkdown to review this report. Copy the report, then use Help → Report an Issue in FluxMarkdown." = "تعذّر فتح FluxMarkdown لمراجعة هذا التقرير. انسخ التقرير، ثم استخدم «مساعدة» ← «الإبلاغ عن مشكلة» في FluxMarkdown.";
 "Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "انتهت مهلة تحضير المرفق. يمكنك المحاولة مرة أخرى، أو اختيار مستند آخر، أو المتابعة بدون مرفق.";
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "تم الوصول إلى حد تخزين المرفقات (100 مرفق محفوظ). افتح «ملاحظاتي» لحذف مرفق قديم ثم حاول مرة أخرى، أو استبعد الملف للمتابعة.";
 "Open My Feedback" = "فتح ملاحظاتي";

@@ -87,6 +87,68 @@ final class DestinationPublicationQueue {
         }
     }
 
+    fileprivate final class KeyBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private let semaphore = DispatchSemaphore(value: 0)
+        private var resolved: String??
+        private var waiters: Int = 0
+
+        func fulfill(_ value: String?) {
+            lock.lock()
+            guard resolved == nil else {
+                lock.unlock()
+                return
+            }
+            resolved = .some(value)
+            let toSignal = waiters
+            waiters = 0
+            lock.unlock()
+            for _ in 0..<toSignal {
+                semaphore.signal()
+            }
+        }
+
+        func awaitResult(timeout: TimeInterval) -> String? {
+            lock.lock()
+            if let value = resolved {
+                lock.unlock()
+                return value
+            }
+            if timeout <= 0 {
+                resolved = .some(nil)
+                let toSignal = waiters
+                waiters = 0
+                lock.unlock()
+                for _ in 0..<toSignal {
+                    semaphore.signal()
+                }
+                return nil
+            }
+            waiters += 1
+            lock.unlock()
+            let waitResult = semaphore.wait(timeout: .now() + timeout)
+            lock.lock()
+            if let value = resolved {
+                lock.unlock()
+                return value
+            }
+            if waitResult == .timedOut {
+                waiters = max(0, waiters - 1)
+                resolved = .some(nil)
+                let toSignal = waiters
+                waiters = 0
+                lock.unlock()
+                for _ in 0..<toSignal {
+                    semaphore.signal()
+                }
+                return nil
+            }
+            let finalValue = resolved ?? nil
+            lock.unlock()
+            return finalValue
+        }
+    }
+
     struct Ticket: Hashable {
         fileprivate let sequence: UInt64
         fileprivate let expectationBox: ExpectationBox
@@ -238,8 +300,18 @@ final class DestinationPublicationQueue {
         return !inFlightTickets.isEmpty
     }
     private let defaultExpectationCaptureTimeout: TimeInterval = 5.0
+    /// Optional test cap on concurrent physical destination-key resolutions (QS-03).
+    var maxPhysicalKeyLookupsForTesting: Int?
+    private let defaultMaxPhysicalKeyLookups = 8
+    private let keyLookupCapLock = NSLock()
+    private var activePhysicalKeyLookups = 0
     private let expectationCaptureQueue = DispatchQueue(
         label: "com.xykong.Markdown.DestinationPublication.Expectation",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let keyResolveQueue = DispatchQueue(
+        label: "com.xykong.Markdown.DestinationPublication.KeyResolve",
         qos: .userInitiated,
         attributes: .concurrent
     )
@@ -486,7 +558,8 @@ final class DestinationPublicationQueue {
         let ticket = existingTicket ?? reserveTicket()
         let mySeq = ticket.sequence
         let expectationBox = ticket.expectationBox
-        let captureTimeout = ticket.captureTimeout
+        let effectiveBudget = max(0.05, ticket.captureTimeout > 0 ? ticket.captureTimeout : (expectationCaptureTimeoutForTesting ?? defaultExpectationCaptureTimeout))
+        let deadlineUptime = ProcessInfo.processInfo.systemUptime + effectiveBudget
         let resolver = canonicalPathResolverForTesting
         let caseOverride = volumeCaseSensitiveOverrideForTesting
 
@@ -495,12 +568,11 @@ final class DestinationPublicationQueue {
                 execute({ true }, expectationBox.immediateValue ?? .captureTimedOut, nil, { _, _ in })
                 return
             }
-            let ticketExpectation = expectationBox.immediateValue ?? expectationBox.awaitResult(timeout: captureTimeout)
-            if ticketExpectation == .captureTimedOut {
-                // H26-01 & Q29-24: Wait for the caller's once-only `done` cleanup completion
+            let settleTimedOutTicket: () -> Void = {
+                // H26-01, Q29-24 & QS-03: Wait for the caller's once-only `done` cleanup completion
                 // (even when `execute` dispatches asynchronously onto `ioQueue`) BEFORE retiring
                 // the ticket and waking drain waiters so flush never reports drained while a
-                // timed-out PDF runner or its staging file is still active.
+                // timed-out runner or its staging file is still active.
                 let finishLock = NSLock()
                 var finished = false
                 let finishOnce: (PublicationOutcome, BoundedFileReader.FileRevisionSnapshot?) -> Void = { [weak self] _, _ in
@@ -518,9 +590,57 @@ final class DestinationPublicationQueue {
                     self.notifyDrainedWaiters(waiters)
                 }
                 execute({ false }, .captureTimedOut, nil, finishOnce)
+            }
+
+            let expRemaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
+            let ticketExpectation: DestinationExpectation
+            if let immediate = expectationBox.immediateValue {
+                ticketExpectation = immediate
+            } else if expRemaining <= 0 {
+                ticketExpectation = .captureTimedOut
+            } else {
+                ticketExpectation = expectationBox.awaitResult(timeout: expRemaining)
+            }
+            if ticketExpectation == .captureTimedOut {
+                settleTimedOutTicket()
                 return
             }
-            let destKey = resolver?(url) ?? Self.canonicalDestinationKey(for: url, volumeCaseSensitiveOverride: caseOverride)
+
+            // QS-03: Bound physical destination-key lookups under the SAME monotonic deadline as
+            // expectation capture so a stalled parent/volume query settles cleanly via `.captureTimedOut`.
+            let keyRemaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
+            guard keyRemaining > 0 else {
+                settleTimedOutTicket()
+                return
+            }
+            let maxLookups = max(1, self.maxPhysicalKeyLookupsForTesting ?? self.defaultMaxPhysicalKeyLookups)
+            self.keyLookupCapLock.lock()
+            let acquiredSlot: Bool
+            if self.activePhysicalKeyLookups < maxLookups {
+                self.activePhysicalKeyLookups += 1
+                acquiredSlot = true
+            } else {
+                acquiredSlot = false
+            }
+            self.keyLookupCapLock.unlock()
+            guard acquiredSlot else {
+                settleTimedOutTicket()
+                return
+            }
+            let keyBox = KeyBox()
+            self.keyResolveQueue.async { [weak self] in
+                let computed = resolver?(url) ?? Self.canonicalDestinationKey(for: url, volumeCaseSensitiveOverride: caseOverride)
+                if let self {
+                    self.keyLookupCapLock.lock()
+                    self.activePhysicalKeyLookups = max(0, self.activePhysicalKeyLookups - 1)
+                    self.keyLookupCapLock.unlock()
+                }
+                keyBox.fulfill(computed)
+            }
+            guard let destKey = keyBox.awaitResult(timeout: keyRemaining) else {
+                settleTimedOutTicket()
+                return
+            }
 
             self.lock.lock()
             let existingHigh = self.highWaterByKey[destKey] ?? 0

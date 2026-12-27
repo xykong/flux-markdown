@@ -974,6 +974,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var activePhysicalSearchSizeProbes: [ActivePhysicalSearchSizeProbe] = []
     internal var maxPhysicalSearchSizeProbesForTesting: Int?
     private let defaultMaxPhysicalSearchSizeProbes = 2
+    /// Monotonic deadline and retry counter bound to one original Find request across epoch changes (QS-05).
+    private var activeSearchRequestDeadlineUptime: TimeInterval?
+    private var activeSearchSizeRecheckAttempts: Int = 0
+    internal var maxSearchSizeRecheckAttemptsForTesting: Int?
+    private let defaultMaxSearchSizeRecheckAttempts = 3
     internal var activePhysicalSearchSizeProbeCountForTesting: Int {
         searchSizeProbeCapLock.lock()
         defer { searchSizeProbeCapLock.unlock() }
@@ -4275,6 +4280,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         activeSearchLaunchToken = nil
         activeSearchSizeRecheckToken = nil
         activeSearchLaunchKey = nil
+        activeSearchRequestDeadlineUptime = nil
+        activeSearchSizeRecheckAttempts = 0
     }
 
     private func requestSearch() {
@@ -4393,6 +4400,35 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             pausedFollow: isPausedFollow
         )
 
+        let fullSearchBudget = max(0.05, fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval)
+        let ensureSearchRequestDeadline: () -> TimeInterval = {
+            if let existing = self.activeSearchRequestDeadlineUptime {
+                return existing
+            }
+            let deadline = ProcessInfo.processInfo.systemUptime + fullSearchBudget
+            self.activeSearchRequestDeadlineUptime = deadline
+            return deadline
+        }
+        let maxEpochRechecks = max(0, maxSearchSizeRecheckAttemptsForTesting ?? defaultMaxSearchSizeRecheckAttempts)
+        let shouldRetrySearchAfterEpochChange: () -> Bool = {
+            // QS-05: Always accept genuinely newer `.stable` size immediately without counting
+            // against failing retries; otherwise honor ONE original Find deadline and retry cap.
+            if case .stable = self.previewFileSizeState {
+                return true
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            let remaining = (self.activeSearchRequestDeadlineUptime ?? 0) - now
+            guard remaining > 0.05, self.activeSearchSizeRecheckAttempts < maxEpochRechecks else {
+                return false
+            }
+            self.activeSearchSizeRecheckAttempts += 1
+            return true
+        }
+        let clearSearchRequestBudget: () -> Void = {
+            self.activeSearchRequestDeadlineUptime = nil
+            self.activeSearchSizeRecheckAttempts = 0
+        }
+
         // When Follow is paused (or waiting lines arrived while paused), ALWAYS run a bounded
         // metadata-only size recheck before launching or rejecting Search — even if `previewFileSizeState`
         // was `.stable` — so growth past 32 MiB or shrinkage back under 32 MiB is reflected without
@@ -4400,6 +4436,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if isPausedFollow {
             pendingSearchRequest = false
             pendingSearchRequestBoundToDocument = false
+            let deadline = ensureSearchRequestDeadline()
+            let remainingBudget = deadline - ProcessInfo.processInfo.systemUptime
+            guard remainingBudget > 0.01 else {
+                activeSearchLaunchKey = nil
+                clearSearchRequestBudget()
+                showSearchSizeCheckFailure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+                return
+            }
             let capturedDocGen = documentGeneration
             let capturedURL = currentURL
             let capturedReadEpoch = previewReadEpoch
@@ -4411,7 +4455,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             activeSearchSizeRecheckToken = recheckToken
             activeSearchLaunchKey = coalesceKey
             let sizeProbe = searchSizeRecheckForTesting ?? readingLimitRecheckForTesting
-            let timeoutSeconds = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
+            let timeoutSeconds = remainingBudget
             var settled = false
             let finishPausedRecheck: (Result<UInt64, Error>) -> Void = { [weak self] res in
                 guard !settled else { return }
@@ -4424,14 +4468,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     self.activeSearchSizeRecheckToken = nil
                 }
                 // If a newer snapshot or size observation arrived while this paused-Follow size probe
-                // was in flight, re-evaluate Search against the latest state (Q23-08, Q26-05).
+                // was in flight, re-evaluate Search within the original Find budget (Q23-08, Q26-05, QS-05).
                 if self.previewReadEpoch != capturedReadEpoch || self.previewSizeObservationEpoch != capturedSizeEpoch {
-                    self.activeSearchLaunchKey = nil
-                    self.pendingSearchRequest = true
-                    self.pendingSearchRequestBoundToDocument = true
-                    self.completePendingSearchRequest()
-                    return
+                    if shouldRetrySearchAfterEpochChange() {
+                        self.activeSearchLaunchKey = nil
+                        self.pendingSearchRequest = true
+                        self.pendingSearchRequestBoundToDocument = true
+                        self.completePendingSearchRequest()
+                        return
+                    }
                 }
+                clearSearchRequestBudget()
                 switch res {
                 case .success(let freshSize):
                     self.previewFileSize = freshSize
@@ -4490,6 +4537,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             if hasUnresolvedReloadContentFailure && failedContentRevision != nil {
                 pendingSearchRequest = false
                 pendingSearchRequestBoundToDocument = false
+                let deadline = ensureSearchRequestDeadline()
+                let remainingBudget = deadline - ProcessInfo.processInfo.systemUptime
+                guard remainingBudget > 0.01 else {
+                    activeSearchLaunchKey = nil
+                    clearSearchRequestBudget()
+                    showSearchSizeCheckFailure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+                    return
+                }
                 let capturedDocGen = documentGeneration
                 let capturedURL = currentURL
                 let capturedReadEpoch = previewReadEpoch
@@ -4501,7 +4556,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 activeSearchSizeRecheckToken = recheckToken
                 activeSearchLaunchKey = coalesceKey
                 let sizeProbe = searchSizeRecheckForTesting ?? readingLimitRecheckForTesting
-                let timeoutSeconds = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
+                let timeoutSeconds = remainingBudget
                 var settled = false
                 let finishSuppressedSizeCheck: (Result<UInt64, Error>) -> Void = { [weak self] res in
                     guard !settled else { return }
@@ -4514,12 +4569,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.activeSearchSizeRecheckToken = nil
                     }
                     if self.previewReadEpoch != capturedReadEpoch || self.previewSizeObservationEpoch != capturedSizeEpoch {
-                        self.activeSearchLaunchKey = nil
-                        self.pendingSearchRequest = true
-                        self.pendingSearchRequestBoundToDocument = true
-                        self.completePendingSearchRequest()
-                        return
+                        if shouldRetrySearchAfterEpochChange() {
+                            self.activeSearchLaunchKey = nil
+                            self.pendingSearchRequest = true
+                            self.pendingSearchRequestBoundToDocument = true
+                            self.completePendingSearchRequest()
+                            return
+                        }
                     }
+                    clearSearchRequestBudget()
                     switch res {
                     case .success(let freshSize):
                         self.previewFileSize = freshSize
@@ -4575,6 +4633,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
             pendingSearchRequest = false
             pendingSearchRequestBoundToDocument = false
+            clearSearchRequestBudget()
             showFailure(.search)
             let hint = lastObserved > UInt64(BoundedFileReader.documentLimit)
                 ? ErrorFeedback.text(PreviewLimitNotice.revealGuidance)
@@ -4590,6 +4649,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         case .stable(let stableSize) where stableSize > UInt64(BoundedFileReader.documentLimit):
             pendingSearchRequest = false
             pendingSearchRequestBoundToDocument = false
+            clearSearchRequestBudget()
             showFailure(.search)
             showToast(
                 message: NSLocalizedString("Search in FluxMarkdown", comment: "Search guidance title"),
@@ -4602,9 +4662,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         case .unknown, .failed:
             // Never launch the host app for Find while the file size is unknown or previously failed;
             // run a bounded metadata-only recheck first so >32 MiB or unavailable files stay in Quick
-            // Look while recovered volumes allow explicit Find retries cleanly (Q21-04, Q32-04).
+            // Look while recovered volumes allow explicit Find retries cleanly (Q21-04, Q32-04, QS-05).
             pendingSearchRequest = false
             pendingSearchRequestBoundToDocument = false
+            let deadline = ensureSearchRequestDeadline()
+            let remainingBudget = deadline - ProcessInfo.processInfo.systemUptime
+            guard remainingBudget > 0.01 else {
+                activeSearchLaunchKey = nil
+                clearSearchRequestBudget()
+                previewFileSizeState = .failed
+                previewSizeObservationEpoch &+= 1
+                showSearchSizeCheckFailure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+                return
+            }
             let capturedDocGen = documentGeneration
             let capturedURL = currentURL
             let capturedReadEpoch = previewReadEpoch
@@ -4616,7 +4686,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             activeSearchSizeRecheckToken = recheckToken
             activeSearchLaunchKey = coalesceKey
             let sizeProbe = searchSizeRecheckForTesting ?? readingLimitRecheckForTesting
-            let timeoutSeconds = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
+            let timeoutSeconds = remainingBudget
             var settled = false
             let finishUnknownRecheck: (Result<UInt64, Error>) -> Void = { [weak self] res in
                 guard !settled else { return }
@@ -4628,16 +4698,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 if self.activeSearchSizeRecheckToken == recheckToken {
                     self.activeSearchSizeRecheckToken = nil
                 }
-                // Q31-01: If a newer disk read or size observation arrived while this `.unknown`/`.failed`
-                // metadata lookup was in flight (e.g. a successful reload established `.stable`),
-                // re-evaluate Search against the latest state instead of overwriting it with `.failed`!
+                // Q31-01 & QS-05: If a newer disk read or size observation arrived while this
+                // `.unknown`/`.failed` lookup was in flight, accept `.stable` immediately or retry
+                // within the original Find deadline & retry cap; otherwise settle with recovery!
                 if self.previewReadEpoch != capturedReadEpoch || self.previewSizeObservationEpoch != capturedSizeEpoch {
-                    self.activeSearchLaunchKey = nil
-                    self.pendingSearchRequest = true
-                    self.pendingSearchRequestBoundToDocument = true
-                    self.completePendingSearchRequest()
-                    return
+                    if shouldRetrySearchAfterEpochChange() {
+                        self.activeSearchLaunchKey = nil
+                        self.pendingSearchRequest = true
+                        self.pendingSearchRequestBoundToDocument = true
+                        self.completePendingSearchRequest()
+                        return
+                    }
                 }
+                clearSearchRequestBudget()
                 switch res {
                 case .success(let freshSize):
                     self.previewFileSize = freshSize
@@ -4683,6 +4756,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             )
             return
         case .stable:
+            clearSearchRequestBudget()
             break
         }
         pendingSearchRequest = false
@@ -4938,6 +5012,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         currentDocumentCanonicalPath = nil
 
         windowStartByte = 0; windowEndByte = 0; windowStartLine = 0; windowStartLineUnknown = false; windowHasIncompleteTrailingSequence = false; scrollToTopAfterRender = false
+        // QS-10: Reset working truncation flag & read limit alongside displayed state so a failed
+        // next document never inherits the prior preview's 52pt inset or truncation banner on resize.
+        previewIsTruncated = false; previewReadLimit = MarkdownPreviewPolicy.previewLimit
         displayedPreviewIsTruncated = false; displayedWindowStartByte = 0; displayedWindowEndByte = 0; displayedWindowStartLine = 0; displayedWindowStartLineUnknown = false; displayedPreviewFileSize = 0; displayedReadLimit = MarkdownPreviewPolicy.previewLimit; displayedHasIncompleteTrailingSequence = false
         previewFileSize = 0
         windowObservedFileSize = 0
@@ -4948,6 +5025,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         activeReadingOpenToken &+= 1
         activeReadingOpenKey = nil
         activeSearchLaunchKey = nil
+        activeSearchRequestDeadlineUptime = nil
+        activeSearchSizeRecheckAttempts = 0
         failedImageResourceGeneration = nil
         incompleteImageAnalysisGeneration = nil
         lastPresentedReloadFailureSignature = nil
@@ -5729,11 +5808,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             if !isSameDocumentReload {
                 self.activeCopyGeneration = feedbackGeneration
             }
-            // Q35-01: Apply desired Follow state AFTER announcing a new-document generation
-            // (`sameDocument: false` clears any queued pre-handshake toggle and advances JS's
-            // feedbackEpoch) and BEFORE `renderMarkdown(...)` mounts `FollowFile`.
+            // Q35-01 & QS-04: Apply desired Follow state on new pages AFTER announcing generation,
+            // but NEVER emit `setQuickLookFollow(true)` on same-document reloads OR same-session
+            // Follow appends (`isSameScopeAppend`), so a reader's wheel-scroll pause & anchor
+            // during async image preparation are preserved intact.
+            let preservesExistingFollowSession = isSameDocumentReload || isSameScopeAppend
             let syncFollowScript: String
-            if !isSameDocumentReload {
+            if !preservesExistingFollowSession {
                 let desiredFollow = self.followEligible
                     && self.followState.enabled
                     && (followSession == nil || self.followState.session == followSession)
@@ -5741,7 +5822,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             } else {
                 syncFollowScript = ""
             }
-            let generationScript = "window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)', { sameDocument: \(isSameDocumentReload ? "true" : "false") });\(syncFollowScript)"
+            let generationScript = "window.setFeedbackGeneration && window.setFeedbackGeneration('\(feedbackGeneration)', { sameDocument: \(preservesExistingFollowSession ? "true" : "false") });\(syncFollowScript)"
             if let runner = self.evalScriptRunnerForTesting {
                 runner(generationScript) { _, _ in }
             } else {
@@ -8442,6 +8523,58 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var hasActiveRenderOwnerForTesting: Bool { activeRenderOwner != nil }
     internal var stagedFeedbackGenerationForTesting: String? { stagedCommittedSnapshot?.generation }
     internal var previewFileSizeForTesting: UInt64 { previewFileSize }
+    internal var workingPreviewIsTruncatedForTesting: Bool { previewIsTruncated }
+    internal var truncationBottomInsetForTesting: CGFloat {
+        guard let webView else { return 0 }
+        return webView.frame.origin.y
+    }
+    internal var isTruncationLabelVisibleForTesting: Bool {
+        guard let label = truncationNotice else { return false }
+        return !label.isHidden
+    }
+
+    internal func hasVisibleFailureNoticeForTesting(kind: FailureKind) -> Bool {
+        view.subviews.compactMap { $0 as? IncidentNotice }.contains { $0.failureKind == kind }
+    }
+
+    internal func setPreviewFileSizeStateFailedForTesting() {
+        previewFileSizeState = .failed
+        previewSizeObservationEpoch &+= 1
+    }
+
+    internal func setPreviewFileSizeStableForTesting(_ size: UInt64) {
+        previewFileSize = size
+        windowObservedFileSize = size
+        previewFileSizeState = .stable(size)
+        previewSizeObservationEpoch &+= 1
+    }
+
+    internal func bumpPreviewSizeObservationEpochForTesting(stillFailed: Bool) {
+        if stillFailed {
+            previewFileSizeState = .failed
+        }
+        previewSizeObservationEpoch &+= 1
+    }
+
+    internal func enableFollowAndSimulateCommittedForTesting(content: String) {
+        setWebViewLoadedForTesting(true)
+        pendingMarkdown = content
+        lastCommittedPreviewContent = content
+        hasCommittedUsableRenderForCurrentDocument = true
+        followState.start()
+        followState.paused = false
+    }
+
+    internal func triggerSameScopeAppendRenderForTesting(fullContent: String, appendedSuffix: String) {
+        let baseLen = (lastCommittedPreviewContent ?? "").utf16.count
+        pendingMarkdown = fullContent
+        renderPendingMarkdown(
+            appending: appendedSuffix,
+            toLength: baseLen,
+            isAutomaticFollowTail: true,
+            followSession: followState.session
+        )
+    }
     internal var hasLoadedPreviewFileSizeForTesting: Bool { hasLoadedPreviewFileSize }
     internal var windowStartLineForTesting: Int { windowStartLine }
     internal var windowStartLineUnknownForTesting: Bool { windowStartLineUnknown }

@@ -35,6 +35,52 @@ enum QuickLookShortcutIdentity {
 /// deadline exhaustion, AX read errors, or mid-scan Finder/window focus shifts) return
 /// `inconclusive-scan` instead of overstating a verified unique target (Q22-53).
 enum QuickLookShortcutProbeScanner {
+    /// Monotonic elapsed-time budget immune to forward/backward wall-clock adjustments (QS-13).
+    struct MonotonicBudget {
+        let now: () -> UInt64
+        let deadlineNanos: UInt64
+
+        init(durationSeconds: Double, now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) {
+            self.now = now
+            let clamped = (durationSeconds.isFinite && durationSeconds > 0) ? durationSeconds : 0
+            let delta = UInt64(clamped * 1_000_000_000.0)
+            let start = now()
+            let (sum, overflow) = start.addingReportingOverflow(delta)
+            self.deadlineNanos = overflow ? UInt64.max : sum
+        }
+
+        var isExpired: Bool {
+            now() >= deadlineNanos
+        }
+
+        var remainingSeconds: TimeInterval {
+            let current = now()
+            guard current < deadlineNanos else { return 0 }
+            return TimeInterval(deadlineNanos - current) / 1_000_000_000.0
+        }
+    }
+
+    /// Waits up to `timeoutSeconds` of monotonic elapsed time for Finder to become frontmost,
+    /// bounding each sleep tick by the remaining monotonic budget (QS-13).
+    @discardableResult
+    static func waitForFinderFrontmost(
+        timeoutSeconds: Double,
+        pollIntervalSeconds: Double = 0.05,
+        now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        isFinderFrontmost: () -> Bool,
+        sleepFor: (TimeInterval) -> Void
+    ) -> Bool {
+        let budget = MonotonicBudget(durationSeconds: timeoutSeconds, now: now)
+        while !isFinderFrontmost() {
+            let remaining = budget.remainingSeconds
+            if remaining <= 0 {
+                return false
+            }
+            sleepFor(min(max(0.001, pollIntervalSeconds), remaining))
+        }
+        return true
+    }
+
     struct NodeResult {
         var role: String = ""
         var identifier: String = ""

@@ -51,6 +51,17 @@ enum PrivateFileWriter {
     /// Optional test seam for intercepting `lstatRevision` calls (e.g. verifying zero main-thread
     /// metadata syscalls during spill watchdogs and quit cancellation, H26-20).
     static var lstatRevisionProviderForTesting: ((URL) -> BoundedFileReader.FileRevisionSnapshot?)?
+    /// Optional test seam invoked after pre-check `lstat` and immediately before atomic `RENAME_SWAP`
+    /// replacement to exercise concurrent independent saves inside the TOCTOU window (QS-01).
+    static var beforeReplaceExchangeHookForTesting: ((URL) -> Void)?
+    /// Optional test seam invoked immediately after publication and before post-publication byte/revision
+    /// verification to exercise same-length in-place edits by independent writers (QS-02).
+    static var afterPublishBeforeRevisionVerifyHookForTesting: ((URL) -> Void)?
+    /// Optional test seam simulating filesystems without `RENAME_SWAP` support (`ENOTSUP`) (QS-01).
+    static var forceAtomicExchangeUnsupportedForTesting = false
+    /// Records the last conflict-preserved sibling URL moved out of staging when swap-back could not
+    /// restore the displaced independent save directly to `destinationURL` (QS-01).
+    static var lastPreservedConflictURLForTesting: URL?
 
     static func lstatRevision(at url: URL) -> BoundedFileReader.FileRevisionSnapshot? {
         if let provider = lstatRevisionProviderForTesting {
@@ -63,6 +74,261 @@ enum PrivateFileWriter {
         }
         guard rc == 0 else { return nil }
         return BoundedFileReader.FileRevisionSnapshot(st)
+    }
+
+    private static let maxPreSwapContentVerifyBytes: UInt64 = 32 * 1024 * 1024
+
+    private static func sha256(of data: Data) -> Data {
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        data.withUnsafeBytes { raw in
+            _ = CC_SHA256(raw.baseAddress, CC_LONG(raw.count), &digest)
+        }
+        return Data(digest)
+    }
+
+    /// Reads an open regular-file descriptor from offset 0 via `pread` (without moving the file
+    /// offset) and computes its exact byte count and SHA-256 digest, failing if the file exceeds
+    /// `maxBytes` or any read error occurs (QS-01, QS-02).
+    private static func sha256AndSize(fd: Int32, maxBytes: UInt64? = nil) -> (digest: Data, size: UInt64)? {
+        guard fd >= 0 else { return nil }
+        var ctx = CC_SHA256_CTX()
+        CC_SHA256_Init(&ctx)
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        var offset: off_t = 0
+        var total: UInt64 = 0
+        while true {
+            let maxToRead: Int
+            if let maxBytes {
+                if total > maxBytes { return nil }
+                let remainingPlusOne = (maxBytes - total) + 1
+                maxToRead = Int(min(UInt64(buffer.count), remainingPlusOne))
+            } else {
+                maxToRead = buffer.count
+            }
+            let n = buffer.withUnsafeMutableBytes { raw -> ssize_t in
+                guard let base = raw.baseAddress else { errno = EINVAL; return -1 }
+                return Darwin.pread(fd, base, maxToRead, offset)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            total += UInt64(n)
+            if let maxBytes, total > maxBytes {
+                return nil
+            }
+            offset += off_t(n)
+            buffer.withUnsafeBytes { raw in
+                _ = CC_SHA256_Update(&ctx, raw.baseAddress, CC_LONG(n))
+            }
+        }
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        CC_SHA256_Final(&digest, &ctx)
+        return (Data(digest), total)
+    }
+
+    private struct ApprovedTargetSnapshot {
+        let revision: BoundedFileReader.FileRevisionSnapshot
+        let modeType: mode_t
+        let digest: Data?
+    }
+
+    /// `renamex_np(..., RENAME_SWAP)` updates `st_ctimespec` on APFS while preserving `(st_dev, st_ino)`,
+    /// `st_size`, and `st_mtimespec`; compare those invariant fields (paired with byte-digest check).
+    private static func revisionMatchesApprovedAfterSwap(
+        _ displaced: BoundedFileReader.FileRevisionSnapshot,
+        approved: BoundedFileReader.FileRevisionSnapshot
+    ) -> Bool {
+        displaced.identity == approved.identity
+            && displaced.size == approved.size
+            && displaced.modifiedSec == approved.modifiedSec
+            && displaced.modifiedNsec == approved.modifiedNsec
+    }
+
+    private static func captureApprovedTargetSnapshot(
+        at destinationURL: URL,
+        matching approvedRevisions: [BoundedFileReader.FileRevisionSnapshot]
+    ) throws -> ApprovedTargetSnapshot? {
+        var st = stat()
+        let lstatRC = destinationURL.withUnsafeFileSystemRepresentation { p -> Int32 in
+            guard let p else { errno = EINVAL; return -1 }
+            return Darwin.lstat(p, &st)
+        }
+        if lstatRC != 0 {
+            if errno == ENOENT { return nil }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let modeType = st.st_mode & S_IFMT
+        guard modeType != S_IFDIR else {
+            throw DestinationPublicationError.destinationChanged
+        }
+        let liveRev = BoundedFileReader.FileRevisionSnapshot(st)
+        guard approvedRevisions.contains(liveRev) else {
+            throw DestinationPublicationError.destinationChanged
+        }
+        var capturedDigest: Data? = nil
+        if modeType == S_IFREG, liveRev.size <= maxPreSwapContentVerifyBytes {
+            let fd = destinationURL.withUnsafeFileSystemRepresentation { p -> Int32 in
+                guard let p else { return -1 }
+                return Darwin.open(p, O_RDONLY | O_NOFOLLOW)
+            }
+            guard fd >= 0 else {
+                throw DestinationPublicationError.destinationChanged
+            }
+            defer { Darwin.close(fd) }
+            var beforeSt = stat()
+            guard Darwin.fstat(fd, &beforeSt) == 0,
+                  (beforeSt.st_mode & S_IFMT) == S_IFREG,
+                  BoundedFileReader.FileRevisionSnapshot(beforeSt) == liveRev,
+                  let hashed = sha256AndSize(fd: fd, maxBytes: liveRev.size),
+                  hashed.size == liveRev.size else {
+                throw DestinationPublicationError.destinationChanged
+            }
+            var afterSt = stat()
+            guard Darwin.fstat(fd, &afterSt) == 0,
+                  BoundedFileReader.FileRevisionSnapshot(afterSt) == liveRev else {
+                throw DestinationPublicationError.destinationChanged
+            }
+            capturedDigest = hashed.digest
+        }
+        return ApprovedTargetSnapshot(revision: liveRev, modeType: modeType, digest: capturedDigest)
+    }
+
+    private static func displacedFileMatchesApproved(
+        at displacedURL: URL,
+        approved: ApprovedTargetSnapshot
+    ) -> Bool {
+        var st = stat()
+        let rc = displacedURL.withUnsafeFileSystemRepresentation { p -> Int32 in
+            guard let p else { return -1 }
+            return Darwin.lstat(p, &st)
+        }
+        guard rc == 0 else { return false }
+        guard (st.st_mode & S_IFMT) == approved.modeType else { return false }
+        let displacedRev = BoundedFileReader.FileRevisionSnapshot(st)
+        guard revisionMatchesApprovedAfterSwap(displacedRev, approved: approved.revision) else {
+            return false
+        }
+        if let expectedDigest = approved.digest {
+            let fd = displacedURL.withUnsafeFileSystemRepresentation { p -> Int32 in
+                guard let p else { return -1 }
+                return Darwin.open(p, O_RDONLY | O_NOFOLLOW)
+            }
+            guard fd >= 0 else { return false }
+            defer { Darwin.close(fd) }
+            var beforeSt = stat()
+            guard Darwin.fstat(fd, &beforeSt) == 0,
+                  (beforeSt.st_mode & S_IFMT) == S_IFREG,
+                  BoundedFileReader.FileRevisionSnapshot(beforeSt) == displacedRev,
+                  let hashed = sha256AndSize(fd: fd, maxBytes: approved.revision.size),
+                  hashed.size == approved.revision.size,
+                  hashed.digest == expectedDigest else {
+                return false
+            }
+            var afterSt = stat()
+            guard Darwin.fstat(fd, &afterSt) == 0,
+                  BoundedFileReader.FileRevisionSnapshot(afterSt) == displacedRev else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Moves a displaced conflicting file out of staging cleanup to a visible sibling path when
+    /// atomic swap-back could not restore it directly onto `originalDestination` (QS-01).
+    @discardableResult
+    private static func preserveDisplacedConflictFile(from displacedURL: URL, originalDestination: URL) -> URL? {
+        let dir = originalDestination.deletingLastPathComponent()
+        let ext = originalDestination.pathExtension
+        let rawStem = ext.isEmpty
+            ? originalDestination.lastPathComponent
+            : originalDestination.deletingPathExtension().lastPathComponent
+        let safeStem = String(rawStem.prefix(120))
+        let suffix = " (preserved-\(UUID().uuidString.prefix(8)))"
+        let candidateName = ext.isEmpty ? "\(safeStem)\(suffix)" : "\(safeStem)\(suffix).\(ext)"
+        let preservedURL = dir.appendingPathComponent(candidateName)
+        do {
+            try publishExclusiveMove(from: displacedURL, to: preservedURL)
+            lastPreservedConflictURLForTesting = preservedURL
+            return preservedURL
+        } catch {
+            return nil
+        }
+    }
+
+    /// Atomically exchanges `stagingURL` and `destinationURL` via `renamex_np(..., RENAME_SWAP)` so
+    /// an independent save inserted between pre-check and replacement is NEVER discarded. Validates
+    /// the displaced file sitting at `stagingURL` against `approved` before unlinking it; on conflict
+    /// atomically swaps the independent save back to `destinationURL` (or preserves it as a sibling
+    /// file if `destinationURL` already moved again) and throws `.destinationChanged` (QS-01).
+    private static func atomicExchangeReplace(
+        from stagingURL: URL,
+        to destinationURL: URL,
+        stagingIdentity: FileIdentity?,
+        approved: ApprovedTargetSnapshot,
+        preserveStagingOnError: inout Bool
+    ) throws {
+        beforeReplaceExchangeHookForTesting?(destinationURL)
+        if forceAtomicExchangeUnsupportedForTesting {
+            throw DestinationPublicationError.destinationChanged
+        }
+        let swapRC: Int32 = stagingURL.withUnsafeFileSystemRepresentation { src in
+            guard let src else { errno = EINVAL; return -1 }
+            return destinationURL.withUnsafeFileSystemRepresentation { dst in
+                guard let dst else { errno = EINVAL; return -1 }
+                return Darwin.renamex_np(src, dst, UInt32(RENAME_SWAP))
+            }
+        }
+        if swapRC != 0 {
+            let err = errno
+            if err == ENOENT {
+                // Approved target disappeared in the interim; create exclusively so any newly
+                // created competing file is never overwritten.
+                try publishExclusiveMove(from: stagingURL, to: destinationURL)
+                return
+            }
+            if err == ENOTSUP || err == ENOSYS {
+                // Filesystem cannot atomically preserve the displaced file during replacement;
+                // refuse destructive overwrite so callers offer exclusive creation under a new name.
+                throw DestinationPublicationError.destinationChanged
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        // `destinationURL` now points to our staged file, and `stagingURL` holds whatever file
+        // occupied `destinationURL` at the exact instant of the kernel swap.
+        if displacedFileMatchesApproved(at: stagingURL, approved: approved) {
+            _ = stagingURL.withUnsafeFileSystemRepresentation { p -> Int32 in
+                guard let p else { return -1 }
+                return Darwin.unlink(p)
+            }
+            return
+        }
+
+        // Conflict detected: the displaced file at `stagingURL` is NOT the approved revision.
+        // Restore it atomically back to `destinationURL` if `destinationURL` still holds our staged inode.
+        var restoredBackToDestination = false
+        if let stagingIdentity,
+           lstatRevision(at: destinationURL)?.identity == stagingIdentity {
+            let rollbackRC: Int32 = stagingURL.withUnsafeFileSystemRepresentation { src in
+                guard let src else { errno = EINVAL; return -1 }
+                return destinationURL.withUnsafeFileSystemRepresentation { dst in
+                    guard let dst else { errno = EINVAL; return -1 }
+                    return Darwin.renamex_np(src, dst, UInt32(RENAME_SWAP))
+                }
+            }
+            if rollbackRC == 0,
+               lstatRevision(at: stagingURL)?.identity == stagingIdentity {
+                restoredBackToDestination = true
+            }
+        }
+        if !restoredBackToDestination {
+            if preserveDisplacedConflictFile(from: stagingURL, originalDestination: destinationURL) == nil {
+                preserveStagingOnError = true
+            }
+        }
+        throw DestinationPublicationError.destinationChanged
     }
 
     private static func publishExclusiveMove(from stagingURL: URL, to destinationURL: URL) throws {
@@ -105,33 +371,46 @@ enum PrivateFileWriter {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(renameErr))
     }
 
-    /// Verifies that `destinationURL` currently resolves to the exact open staging file descriptor
-    /// and expected byte count before returning a reusable `selfPublishedRevision` to the queue.
-    /// If another process replaced or modified the path between the move and the path sample,
-    /// returns `nil` so overlapping tickets never silently overwrite an independent save (Q28-01).
+    /// Verifies that `destinationURL` currently resolves to the exact open staging file descriptor,
+    /// expected byte count, AND exact staged SHA-256 content with bracketing `fstat`/`lstat` checks
+    /// before returning a reusable `selfPublishedRevision` to the queue. If another process replaced
+    /// or modified the bytes in place (even with identical length) between publication and verification,
+    /// returns `nil` so overlapping tickets never silently overwrite independent edits (Q28-01, QS-02).
     private static func verifiedPublishedRevision(
         at destinationURL: URL,
         stagingFD: Int32,
-        expectedSize: UInt64?
+        expectedSize: UInt64?,
+        expectedSHA256: Data?
     ) -> BoundedFileReader.FileRevisionSnapshot? {
-        guard stagingFD >= 0 else { return nil }
-        var fdStat = stat()
-        guard Darwin.fstat(stagingFD, &fdStat) == 0 else { return nil }
-        guard (fdStat.st_mode & S_IFMT) == S_IFREG else { return nil }
-        if let expectedSize, UInt64(max(0, fdStat.st_size)) != expectedSize {
+        afterPublishBeforeRevisionVerifyHookForTesting?(destinationURL)
+        guard stagingFD >= 0, let expectedSize, let expectedSHA256 else { return nil }
+        var beforeStat = stat()
+        guard Darwin.fstat(stagingFD, &beforeStat) == 0 else { return nil }
+        guard (beforeStat.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard UInt64(max(0, beforeStat.st_size)) == expectedSize else { return nil }
+        let beforeRev = BoundedFileReader.FileRevisionSnapshot(beforeStat)
+        guard lstatRevision(at: destinationURL) == beforeRev else { return nil }
+
+        guard let hashed = sha256AndSize(fd: stagingFD, maxBytes: expectedSize),
+              hashed.size == expectedSize,
+              hashed.digest == expectedSHA256 else {
             return nil
         }
-        guard let liveRev = lstatRevision(at: destinationURL) else { return nil }
-        let fdRev = BoundedFileReader.FileRevisionSnapshot(fdStat)
-        guard liveRev == fdRev else { return nil }
-        return liveRev
+
+        var afterStat = stat()
+        guard Darwin.fstat(stagingFD, &afterStat) == 0 else { return nil }
+        let afterRev = BoundedFileReader.FileRevisionSnapshot(afterStat)
+        guard afterRev == beforeRev else { return nil }
+        guard lstatRevision(at: destinationURL) == beforeRev else { return nil }
+        return beforeRev
     }
 
     /// Publishes an already-written sibling staging file to `destinationURL` honoring `expectation`:
     /// - `.mustNotExist`: fails without overwriting if a file now exists (unless it matches an
     ///   earlier ticket published by our own `DestinationPublicationQueue` via `selfPublishedRevision`).
     /// - `.replaceExisting(expected)`: verifies the current leaf still matches `expected` (or
-    ///   `selfPublishedRevision`) before replacing; if deleted in the interim, falls back to exclusive publish.
+    ///   `selfPublishedRevision`) via atomic `RENAME_SWAP` before unlinking the displaced file;
+    ///   if deleted in the interim, falls back to exclusive publish.
     /// - `.allowOverwrite`: atomic `rename`.
     @discardableResult
     static func publishStagingFile(
@@ -141,32 +420,68 @@ enum PrivateFileWriter {
         selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil,
         useReplaceItemAtForExisting: Bool = false,
         stagingFD: Int32 = -1,
-        expectedSize: UInt64? = nil
+        expectedSize: UInt64? = nil,
+        expectedSHA256: Data? = nil
     ) throws -> BoundedFileReader.FileRevisionSnapshot? {
+        var preserveStagingOnError = false
+        return try publishStagingFileInternal(
+            at: stagingURL,
+            to: destinationURL,
+            expectation: expectation,
+            selfPublishedRevision: selfPublishedRevision,
+            useReplaceItemAtForExisting: useReplaceItemAtForExisting,
+            stagingFD: stagingFD,
+            expectedSize: expectedSize,
+            expectedSHA256: expectedSHA256,
+            preserveStagingOnError: &preserveStagingOnError
+        )
+    }
+
+    private static func publishStagingFileInternal(
+        at stagingURL: URL,
+        to destinationURL: URL,
+        expectation: DestinationExpectation,
+        selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot?,
+        useReplaceItemAtForExisting: Bool,
+        stagingFD: Int32,
+        expectedSize: UInt64?,
+        expectedSHA256: Data?,
+        preserveStagingOnError: inout Bool
+    ) throws -> BoundedFileReader.FileRevisionSnapshot? {
+        _ = useReplaceItemAtForExisting
         let localFD: Int32
-        let resolvedExpectedSize: UInt64?
         if stagingFD >= 0 {
             localFD = -1
-            resolvedExpectedSize = expectedSize
         } else {
-            let opened = stagingURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+            localFD = stagingURL.withUnsafeFileSystemRepresentation { path -> Int32 in
                 guard let path else { return -1 }
                 return Darwin.open(path, O_RDONLY | O_NOFOLLOW)
-            }
-            localFD = opened
-            if let expectedSize {
-                resolvedExpectedSize = expectedSize
-            } else if opened >= 0 {
-                var st = stat()
-                resolvedExpectedSize = Darwin.fstat(opened, &st) == 0 ? UInt64(max(0, st.st_size)) : nil
-            } else {
-                resolvedExpectedSize = nil
             }
         }
         defer {
             if localFD >= 0 { Darwin.close(localFD) }
         }
         let verifyFD = stagingFD >= 0 ? stagingFD : localFD
+
+        var stagingIdentity: FileIdentity? = nil
+        var resolvedExpectedSize = expectedSize
+        var resolvedExpectedDigest = expectedSHA256
+        if verifyFD >= 0 {
+            var st = stat()
+            if Darwin.fstat(verifyFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                stagingIdentity = FileIdentity(st)
+                if resolvedExpectedSize == nil {
+                    resolvedExpectedSize = UInt64(max(0, st.st_size))
+                }
+                if resolvedExpectedDigest == nil,
+                   let hashed = sha256AndSize(fd: verifyFD) {
+                    resolvedExpectedDigest = hashed.digest
+                    if resolvedExpectedSize == nil {
+                        resolvedExpectedSize = hashed.size
+                    }
+                }
+            }
+        }
 
         switch expectation {
         case .captureTimedOut:
@@ -183,91 +498,89 @@ enum PrivateFileWriter {
             guard rc == 0 else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
-            return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
+            return verifiedPublishedRevision(
+                at: destinationURL,
+                stagingFD: verifyFD,
+                expectedSize: resolvedExpectedSize,
+                expectedSHA256: resolvedExpectedDigest
+            )
 
         case .mustNotExist:
             if let selfRev = selfPublishedRevision,
-               let liveRev = lstatRevision(at: destinationURL),
-               liveRev == selfRev {
-                let rc: Int32 = stagingURL.withUnsafeFileSystemRepresentation { src in
-                    guard let src else { errno = EINVAL; return -1 }
-                    return destinationURL.withUnsafeFileSystemRepresentation { dst in
-                        guard let dst else { errno = EINVAL; return -1 }
-                        return Darwin.rename(src, dst)
-                    }
-                }
-                guard rc == 0 else {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-                }
-                return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
+               let approved = try? captureApprovedTargetSnapshot(at: destinationURL, matching: [selfRev]) {
+                try atomicExchangeReplace(
+                    from: stagingURL,
+                    to: destinationURL,
+                    stagingIdentity: stagingIdentity,
+                    approved: approved,
+                    preserveStagingOnError: &preserveStagingOnError
+                )
+                return verifiedPublishedRevision(
+                    at: destinationURL,
+                    stagingFD: verifyFD,
+                    expectedSize: resolvedExpectedSize,
+                    expectedSHA256: resolvedExpectedDigest
+                )
             }
             try publishExclusiveMove(from: stagingURL, to: destinationURL)
-            return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
+            return verifiedPublishedRevision(
+                at: destinationURL,
+                stagingFD: verifyFD,
+                expectedSize: resolvedExpectedSize,
+                expectedSHA256: resolvedExpectedDigest
+            )
 
         case .unconfirmedExisting(let observed):
             // An existing file was observed after save confirmation without revision-bound consent:
-            // permit replacement ONLY when it matches an earlier ticket published by our own queue;
-            // never overwrite an independently created file without fresh consent (Q27-01).
+            // permit replacement ONLY when it matches an earlier ticket published by our own queue
+            // and passes atomic swap validation; never overwrite an independently created file (Q27-01, QS-01).
             if let selfRev = selfPublishedRevision,
-               let liveRev = lstatRevision(at: destinationURL),
-               liveRev == selfRev,
-               liveRev == observed {
-                let rc: Int32 = stagingURL.withUnsafeFileSystemRepresentation { src in
-                    guard let src else { errno = EINVAL; return -1 }
-                    return destinationURL.withUnsafeFileSystemRepresentation { dst in
-                        guard let dst else { errno = EINVAL; return -1 }
-                        return Darwin.rename(src, dst)
-                    }
-                }
-                guard rc == 0 else {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-                }
-                return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
+               selfRev == observed,
+               let approved = try captureApprovedTargetSnapshot(at: destinationURL, matching: [selfRev]) {
+                try atomicExchangeReplace(
+                    from: stagingURL,
+                    to: destinationURL,
+                    stagingIdentity: stagingIdentity,
+                    approved: approved,
+                    preserveStagingOnError: &preserveStagingOnError
+                )
+                return verifiedPublishedRevision(
+                    at: destinationURL,
+                    stagingFD: verifyFD,
+                    expectedSize: resolvedExpectedSize,
+                    expectedSHA256: resolvedExpectedDigest
+                )
             }
             throw DestinationPublicationError.destinationChanged
 
         case .replaceExisting(let expected):
-            var st = stat()
-            let lstatRC = destinationURL.withUnsafeFileSystemRepresentation { p -> Int32 in
-                guard let p else { errno = EINVAL; return -1 }
-                return Darwin.lstat(p, &st)
+            var approvedList = [expected]
+            if let selfRev = selfPublishedRevision, selfRev != expected {
+                approvedList.append(selfRev)
             }
-            if lstatRC != 0 {
-                if errno == ENOENT {
-                    try publishExclusiveMove(from: stagingURL, to: destinationURL)
-                    return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
-                }
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            guard let approved = try captureApprovedTargetSnapshot(at: destinationURL, matching: approvedList) else {
+                // Approved target disappeared before swap; publish exclusively so any newly created file is protected.
+                try publishExclusiveMove(from: stagingURL, to: destinationURL)
+                return verifiedPublishedRevision(
+                    at: destinationURL,
+                    stagingFD: verifyFD,
+                    expectedSize: resolvedExpectedSize,
+                    expectedSHA256: resolvedExpectedDigest
+                )
             }
-            // Reject directories and any unexpected replacement/modification after user confirmation.
-            guard (st.st_mode & S_IFMT) != S_IFDIR else {
-                throw DestinationPublicationError.destinationChanged
-            }
-            let liveRev = BoundedFileReader.FileRevisionSnapshot(st)
-            let matchesExpected = (liveRev == expected)
-            let matchesSelfPublished = (selfPublishedRevision != nil && liveRev == selfPublishedRevision!)
-            guard matchesExpected || matchesSelfPublished else {
-                throw DestinationPublicationError.destinationChanged
-            }
-            if useReplaceItemAtForExisting {
-                do {
-                    _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagingURL)
-                } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
-                    try publishExclusiveMove(from: stagingURL, to: destinationURL)
-                }
-            } else {
-                let rc: Int32 = stagingURL.withUnsafeFileSystemRepresentation { src in
-                    guard let src else { errno = EINVAL; return -1 }
-                    return destinationURL.withUnsafeFileSystemRepresentation { dst in
-                        guard let dst else { errno = EINVAL; return -1 }
-                        return Darwin.rename(src, dst)
-                    }
-                }
-                guard rc == 0 else {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-                }
-            }
-            return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
+            try atomicExchangeReplace(
+                from: stagingURL,
+                to: destinationURL,
+                stagingIdentity: stagingIdentity,
+                approved: approved,
+                preserveStagingOnError: &preserveStagingOnError
+            )
+            return verifiedPublishedRevision(
+                at: destinationURL,
+                stagingFD: verifyFD,
+                expectedSize: resolvedExpectedSize,
+                expectedSHA256: resolvedExpectedDigest
+            )
         }
     }
 
@@ -300,15 +613,17 @@ enum PrivateFileWriter {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: directoryPermissions])
         // Use a fixed-length UUID temp basename so valid 214..255-byte user filenames never hit ENAMETOOLONG (Q19-10).
+        // Open O_RDWR so post-publication byte verification reads through the exact published descriptor (QS-02).
         let tempURL = dir.appendingPathComponent(".flux-tmp-\(UUID().uuidString).tmp")
-        let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, filePermissions)
+        let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, filePermissions)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         var succeeded = false
+        var preserveTempOnFailure = false
         defer {
             Darwin.close(fd)
-            if !succeeded { try? FileManager.default.removeItem(at: tempURL) }
+            if !succeeded && !preserveTempOnFailure { try? FileManager.default.removeItem(at: tempURL) }
         }
         try data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
@@ -322,19 +637,24 @@ enum PrivateFileWriter {
                 written += n
             }
         }
+        let expectedDigest = sha256(of: data)
         if verifyWrittenBytes {
-            let staged = try Data(contentsOf: tempURL)
-            guard staged == data else {
+            guard let staged = sha256AndSize(fd: fd, maxBytes: UInt64(data.count)),
+                  staged.size == UInt64(data.count),
+                  staged.digest == expectedDigest else {
                 throw NSError(domain: "DiagramExport", code: 4)
             }
         }
-        let published = try publishStagingFile(
+        let published = try publishStagingFileInternal(
             at: tempURL,
             to: url,
             expectation: expectation,
             selfPublishedRevision: selfPublishedRevision,
+            useReplaceItemAtForExisting: false,
             stagingFD: fd,
-            expectedSize: UInt64(data.count)
+            expectedSize: UInt64(data.count),
+            expectedSHA256: expectedDigest,
+            preserveStagingOnError: &preserveTempOnFailure
         )
         succeeded = true
         return published

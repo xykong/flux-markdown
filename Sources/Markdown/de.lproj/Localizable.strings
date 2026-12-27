@@ -639,6 +639,8 @@
 
 /* Round 14 Quick Look & Shared Core */
 "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "FluxMarkdown hat das Öffnen dieses Berichts nicht rechtzeitig bestätigt. Wenn sich das Berichtsfenster nicht geöffnet hat, kopieren Sie den Bericht oder versuchen Sie es erneut.";
+"Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again." = "Das Öffnen der Feedbackseite konnte nicht rechtzeitig bestätigt werden. Wenn sich die GitHub-Seite nicht in Ihrem Browser geöffnet hat, kopieren Sie den Bericht oder versuchen Sie es erneut.";
+"Could not open FluxMarkdown to review this report. Copy the report, then use Help → Report an Issue in FluxMarkdown." = "FluxMarkdown konnte zum Prüfen dieses Berichts nicht geöffnet werden. Kopieren Sie den Bericht und wählen Sie in FluxMarkdown Hilfe → Problem melden.";
 "Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "Die Vorbereitung des Anhangs hat das Zeitlimit überschritten. Versuchen Sie es erneut, wählen Sie ein anderes Dokument oder fahren Sie ohne Anhang fort.";
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "Das Speicherlimit für Anhänge (100 gespeicherte Anhänge) wurde erreicht. Öffnen Sie „Mein Feedback“, um einen älteren Anhang zu löschen, und versuchen Sie es erneut, oder schließen Sie die Datei aus, um fortzufahren.";
 "Open My Feedback" = "Mein Feedback öffnen";

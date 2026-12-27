@@ -166,27 +166,31 @@ function safeDecodeURIComponent(value: string): string | undefined {
     }
 }
 
-function lookupInlineMap(
-    candidates: Set<string>,
-    imageData?: Record<string, string>,
+function lookupAliasMap(
+    rawCandidates: Set<string>,
     imageAssets?: Record<string, string>,
     imageAliases?: Record<string, string>
 ): string | undefined {
-    if (imageAssets && imageAliases) {
-        for (const key of candidates) {
-            if (Object.prototype.hasOwnProperty.call(imageAliases, key)) {
-                const assetID = imageAliases[key];
-                if (assetID && Object.prototype.hasOwnProperty.call(imageAssets, assetID) && imageAssets[assetID]) {
-                    return imageAssets[assetID];
-                }
+    if (!imageAssets || !imageAliases) return undefined;
+    for (const key of rawCandidates) {
+        if (Object.prototype.hasOwnProperty.call(imageAliases, key)) {
+            const assetID = imageAliases[key];
+            if (assetID && Object.prototype.hasOwnProperty.call(imageAssets, assetID) && imageAssets[assetID]) {
+                return imageAssets[assetID];
             }
         }
     }
-    if (imageData) {
-        for (const key of candidates) {
-            if (Object.prototype.hasOwnProperty.call(imageData, key) && imageData[key]) {
-                return imageData[key];
-            }
+    return undefined;
+}
+
+function lookupImageDataMap(
+    candidates: Set<string>,
+    imageData?: Record<string, string>
+): string | undefined {
+    if (!imageData) return undefined;
+    for (const key of candidates) {
+        if (Object.prototype.hasOwnProperty.call(imageData, key) && imageData[key]) {
+            return imageData[key];
         }
     }
     return undefined;
@@ -200,27 +204,42 @@ export function imageDataForSource(
 ): string | undefined {
     if (!imageData && !(imageAssets && imageAliases)) return undefined;
 
-    const candidates = new Set<string>();
-    const addVariants = (raw: string): void => {
+    const addVariants = (target: Set<string>, raw: string): void => {
         if (!raw) return;
-        candidates.add(raw);
+        target.add(raw);
         const clean = raw.startsWith('./') ? raw.slice(2) : raw;
-        candidates.add(clean);
+        target.add(clean);
         if (!raw.startsWith('/') && !/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
-            candidates.add(`./${clean}`);
+            target.add(`./${clean}`);
         }
     };
 
+    const rawCandidates = new Set<string>();
     const { path: stripped } = splitLocalImageSuffix(source);
-    addVariants(source);
-    if (stripped !== source) addVariants(stripped);
+    addVariants(rawCandidates, source);
+    if (stripped !== source) addVariants(rawCandidates, stripped);
 
-    const decodedSource = safeDecodeURIComponent(source);
-    if (decodedSource) addVariants(decodedSource);
-    const decodedStripped = safeDecodeURIComponent(stripped);
-    if (decodedStripped) addVariants(decodedStripped);
+    // QS-06: Match Quick Look's raw-spelling `imageAliases` ONLY against raw source spellings and
+    // equivalent relative spellings — NEVER percent-decoded strings — so missing `plot%2520A.png`
+    // (which decodes to `plot%20A.png`) cannot collide with `plot%20A.png` (`plot A.png`).
+    const aliasHit = lookupAliasMap(rawCandidates, imageAssets, imageAliases);
+    if (aliasHit) return aliasHit;
 
-    return lookupInlineMap(candidates, imageData, imageAssets, imageAliases);
+    // For legacy `imageData` maps, prefer exact raw spellings first before falling back to
+    // percent-decoded file-path keys.
+    const rawDataHit = lookupImageDataMap(rawCandidates, imageData);
+    if (rawDataHit) return rawDataHit;
+
+    if (imageData) {
+        const decodedCandidates = new Set<string>();
+        const decodedSource = safeDecodeURIComponent(source);
+        if (decodedSource) addVariants(decodedCandidates, decodedSource);
+        const decodedStripped = safeDecodeURIComponent(stripped);
+        if (decodedStripped) addVariants(decodedCandidates, decodedStripped);
+        return lookupImageDataMap(decodedCandidates, imageData);
+    }
+
+    return undefined;
 }
 
 export function resolveImageSource(source: string, options: RenderOptions): string {

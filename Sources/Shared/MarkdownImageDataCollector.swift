@@ -520,6 +520,15 @@ enum MarkdownImageDataCollector {
             let strippedPath = stripLocalImageSuffix(imagePath)
             var keys = [imagePath]
             if strippedPath != imagePath { keys.append(strippedPath) }
+            // QS-06: For Markdown angle-bracket destinations containing literal spaces or non-ASCII
+            // (e.g. `![a](<plot A.png>)`), markdown-it emits RFC-encoded `src="plot%20A.png"`.
+            // Add that URL-encoded raw spelling without double-encoding existing `%XX` escapes so
+            // raw-only alias lookup still hits while never aliasing `plot%2520A.png` to `plot A.png`.
+            for rawKey in Array(keys) {
+                if let encoded = Self.markdownRenderedURLSpelling(for: rawKey), encoded != rawKey, !keys.contains(encoded) {
+                    keys.append(encoded)
+                }
+            }
 
             for key in keys {
                 var variants = [key]
@@ -571,6 +580,40 @@ enum MarkdownImageDataCollector {
         }
 
         return InlineImagePayload(assets: assets, aliases: aliases)
+    }
+
+    /// Encodes literal spaces and non-ASCII characters in a raw Markdown image destination the way
+    /// `markdown-it` normalizes URLs without double-encoding existing `%XX` escapes (QS-06).
+    private static func markdownRenderedURLSpelling(for raw: String) -> String? {
+        guard !raw.isEmpty else { return nil }
+        let bytes = Array(raw.utf8)
+        var out = String()
+        out.reserveCapacity(bytes.count + 8)
+        var changed = false
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 0x25, i + 2 < bytes.count,
+               isASCIIHexDigit(bytes[i + 1]), isASCIIHexDigit(bytes[i + 2]) {
+                out.append(Character(UnicodeScalar(b)))
+                out.append(Character(UnicodeScalar(bytes[i + 1])))
+                out.append(Character(UnicodeScalar(bytes[i + 2])))
+                i += 3
+                continue
+            }
+            if b <= 0x20 || b >= 0x7F || b == 0x22 || b == 0x3C || b == 0x3E || b == 0x5C || b == 0x5E || b == 0x60 || b == 0x7B || b == 0x7C || b == 0x7D {
+                out.append(String(format: "%%%02X", b))
+                changed = true
+            } else {
+                out.append(Character(UnicodeScalar(b)))
+            }
+            i += 1
+        }
+        return changed ? out : nil
+    }
+
+    private static func isASCIIHexDigit(_ byte: UInt8) -> Bool {
+        (0x30...0x39).contains(byte) || (0x41...0x46).contains(byte) || (0x61...0x66).contains(byte)
     }
 
     /// Upper-bound exact UTF-8 byte count produced by Foundation's `JSONSerialization` for a JSON string literal.

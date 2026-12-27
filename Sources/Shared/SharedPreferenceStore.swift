@@ -804,12 +804,46 @@ public class SharedPreferenceStore {
         for (key, value) in dirtyValues {
             loaded[key] = value
         }
-        let prevComparable = cache.mapValues { String(describing: $0) }
-        let nextComparable = loaded.mapValues { String(describing: $0) }
+        let changed = !Self.plistDictionariesEqual(cache, loaded)
         cache = loaded
-        if prevComparable != nextComparable {
+        if changed {
             cacheRevision &+= 1
         }
+    }
+
+    /// Compares typed plist dictionaries strictly by runtime value type (distinguishing e.g.
+    /// string `"18"` vs integer `18`, and `CFBoolean` `true` vs integer `1`) so correcting a
+    /// mistyped preference value always advances `cacheRevision` for live previews (QS-12).
+    static func plistValuesEqual(_ lhs: Any, _ rhs: Any) -> Bool {
+        if let lNum = lhs as? NSNumber, let rNum = rhs as? NSNumber {
+            let lIsBool = CFGetTypeID(lNum) == CFBooleanGetTypeID()
+            let rIsBool = CFGetTypeID(rNum) == CFBooleanGetTypeID()
+            if lIsBool != rIsBool { return false }
+            if lIsBool { return lNum.boolValue == rNum.boolValue }
+            return lNum.isEqual(to: rNum)
+        }
+        if let lStr = lhs as? String, let rStr = rhs as? String { return lStr == rStr }
+        if let lData = lhs as? Data, let rData = rhs as? Data { return lData == rData }
+        if let lDate = lhs as? Date, let rDate = rhs as? Date { return lDate == rDate }
+        if let lArr = lhs as? [Any], let rArr = rhs as? [Any] {
+            guard lArr.count == rArr.count else { return false }
+            for idx in 0..<lArr.count where !plistValuesEqual(lArr[idx], rArr[idx]) {
+                return false
+            }
+            return true
+        }
+        if let lDict = lhs as? [String: Any], let rDict = rhs as? [String: Any] {
+            return plistDictionariesEqual(lDict, rDict)
+        }
+        return false
+    }
+
+    static func plistDictionariesEqual(_ lhs: [String: Any], _ rhs: [String: Any]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (key, lVal) in lhs {
+            guard let rVal = rhs[key], plistValuesEqual(lVal, rVal) else { return false }
+        }
+        return true
     }
 
     private func shouldSkipForTransientBackoffLocked(currentFingerprint: FileFingerprint?) -> Bool {
@@ -1234,6 +1268,10 @@ public class SharedPreferenceStore {
             afterReadHook: afterDiskReadBeforeFingerprintCapture
         )
         applyLoadedOutcomeLocked(outcome, preCapturedFingerprint: preCapturedFingerprint)
+    }
+
+    internal var currentCacheRevisionForTesting: UInt64 {
+        queue.sync { cacheRevision }
     }
 
     private static func probeStat(of url: URL) -> StatProbeResult {

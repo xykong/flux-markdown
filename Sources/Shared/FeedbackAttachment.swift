@@ -1703,13 +1703,17 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         draft.attachmentFingerprint = fingerprint
         draft.attachmentZipSHA256 = zipSHA256
         draft.shareAttachment = sharePublic ?? false
-        // Q35-02: Retain conflicted/uncertain receipts in the journal for deletion, but export
-        // attachment links/references into the live draft ONLY from a confirmed `.uploaded` job
-        // with matching verified ZIP, matching visibility, no receipt-ID conflict, and no pending deletion.
+        // Q35-02 & QS-07: Retain conflicted/uncertain/mismatched jobs via `preparedAttachmentJobKey`
+        // for deletion, but export attachment links/references into the live draft ONLY from a
+        // confirmed `.uploaded` job with matching verified ZIP, matching visibility, no receipt-ID
+        // conflict, no pending deletion, no required diagnostics review, and matching diagnostic inputs.
         let canExportConfirmedReceipt = effectiveUploadState == .uploaded
             && receiptIDConflictDetected != true
             && uncertainDeletionRequestedAt == nil
             && hasVerifiedZipOnDisk
+            && !draft.requiresDiagnosticsReview
+            && draft.includeDiagnostics == includeDiagnostics
+            && draft.customDiagnosticsDigest == customDiagnosticsSHA256
         if canExportConfirmedReceipt, let receipt {
             let receiptMatchesShare = (draft.shareAttachment && receipt.visibility == "public")
                 || (!draft.shareAttachment && receipt.visibility == "private")

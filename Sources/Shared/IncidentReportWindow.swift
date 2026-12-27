@@ -92,6 +92,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var browserLaunchFailed = false
     /// Distinguishes an unconfirmed direct-launch timeout from a confirmed failure (Q21-07).
     private var browserLaunchUnconfirmed = false
+    /// Preserves the failing Quick Look transport (`.directGitHub` vs `.hostReview`) so status copy
+    /// accurately directs users to either their browser or FluxMarkdown (QS-11).
+    private var browserLaunchDeliveryTransport: ErrorFeedback.QuickLookFeedbackTransport = .directGitHub
     /// Monotonic attempt token of the latest browser launch failure so an older delayed browser
     /// confirmation never clears a newer browser failure (Q34-08).
     private var latestBrowserLaunchFailureToken: UInt64 = 0
@@ -911,7 +914,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         unconfirmed: Bool = false,
         hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil,
         trackingPending: Bool? = nil,
-        payloadLimitError: (transport: ErrorFeedback.QuickLookFeedbackTransport, violation: ErrorFeedback.QuickLookPayloadLimitViolation)? = nil
+        payloadLimitError: (transport: ErrorFeedback.QuickLookFeedbackTransport, violation: ErrorFeedback.QuickLookPayloadLimitViolation)? = nil,
+        deliveryTransport: ErrorFeedback.QuickLookFeedbackTransport? = nil
     ) {
         if uploadTask != nil {
             // Queue the handoff while upload/delete is busy and apply atomically when the task completes (H08).
@@ -953,7 +957,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             failed: failed,
             unconfirmed: unconfirmed,
             hostHandoffFailure: hostHandoffFailure,
-            trackingPending: trackingPending
+            trackingPending: trackingPending,
+            deliveryTransport: deliveryTransport
         )
         if let payloadLimitError {
             presentQuickLookPayloadSizeError(
@@ -1086,9 +1091,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let restoredConfirmation = ErrorFeedback.text("Restored previous draft notes.")
         if browserLaunchFailed {
             status.stringValue = restoredConfirmation + " " + ErrorFeedback.text(
-                isQuickLookFallback
-                    ? "The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."
-                    : "The feedback page could not be opened. Copy or save this report and try again later."
+                IncidentNotice.fallbackStatusKey(
+                    transport: browserLaunchDeliveryTransport,
+                    unconfirmed: browserLaunchUnconfirmed,
+                    isQuickLookFallback: isQuickLookFallback
+                )
             )
         } else if truncated {
             status.stringValue = restoredConfirmation + " " + ErrorFeedback.text(
@@ -1825,12 +1832,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         unconfirmed: Bool = false,
         hostHandoffFailure newHostFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil,
         trackingPending: Bool? = nil,
-        rebuildAttachmentIfNeeded: Bool = true
+        rebuildAttachmentIfNeeded: Bool = true,
+        deliveryTransport: ErrorFeedback.QuickLookFeedbackTransport? = nil
     ) {
         if let failed {
             browserLaunchFailed = failed
             browserLaunchUnconfirmed = failed && unconfirmed
             if failed {
+                browserLaunchDeliveryTransport = deliveryTransport ?? draft.lastFailedQuickLookTransport
                 quickLookPayloadSizeValidationAction = nil
                 quickLookPayloadSizeViolation = nil
                 hostHandoffFailure = nil
@@ -1914,11 +1923,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             hostHandoffRetryButton.isHidden = true
             if isFailed {
                 status.stringValue = ErrorFeedback.text(
-                    isUnconfirmed
-                        ? "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."
-                        : (isQuickLookFallback
-                            ? "The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."
-                            : "The feedback page could not be opened. Copy or save this report and try again later.")
+                    IncidentNotice.fallbackStatusKey(
+                        transport: browserLaunchDeliveryTransport,
+                        unconfirmed: isUnconfirmed,
+                        isQuickLookFallback: isQuickLookFallback
+                    )
                 )
             } else if let handoffNote = draft.handoffMaterialUnavailableNotice {
                 status.stringValue = handoffNote

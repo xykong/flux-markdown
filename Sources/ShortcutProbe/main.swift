@@ -72,10 +72,15 @@ if let index = args.firstIndex(of: "--wait-seconds"), args.indices.contains(inde
    let value = Double(args[index + 1]), value.isFinite {
     waitSeconds = min(15, max(0, value))
 }
-let waitDeadline = Date().addingTimeInterval(waitSeconds)
-while NSWorkspace.shared.frontmostApplication?.bundleIdentifier != "com.apple.finder", Date() < waitDeadline {
-    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-}
+// QS-13: Measure the Finder-wait budget using a monotonic clock so wall-clock jumps never extend or truncate the wait.
+_ = QuickLookShortcutProbeScanner.waitForFinderFrontmost(
+    timeoutSeconds: waitSeconds,
+    pollIntervalSeconds: 0.05,
+    isFinderFrontmost: { NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" },
+    sleepFor: { step in
+        RunLoop.current.run(until: Date().addingTimeInterval(step))
+    }
+)
 guard let finder = NSWorkspace.shared.frontmostApplication, finder.bundleIdentifier == "com.apple.finder" else {
     report(["permissionGranted": true, "finderFrontmost": false, "status": "finder-not-frontmost"], exitCode: 4)
 }
@@ -120,7 +125,8 @@ guard let rawWindow = initialWindowQuery.value else {
 let window = unsafeBitCast(rawWindow, to: AXUIElement.self)
 var elementsByID: [Int: AXUIElement] = [0: window]
 var nextElementID = 1
-let deadline = Date().addingTimeInterval(1)
+// QS-13: Measure the 1-second AX scan budget using a monotonic clock immune to wall-clock shifts.
+let scanBudget = QuickLookShortcutProbeScanner.MonotonicBudget(durationSeconds: 1.0)
 
 let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
     rootID: 0,
@@ -128,7 +134,7 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
     maxDepth: 10,
     finderPID: finder.processIdentifier,
     permissionGranted: trusted,
-    isDeadlineExceeded: { Date() >= deadline },
+    isDeadlineExceeded: { scanBudget.isExpired },
     checkFocus: {
         guard let currentFront = NSWorkspace.shared.frontmostApplication,
               currentFront.bundleIdentifier == "com.apple.finder",
@@ -150,7 +156,7 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
         guard let element = elementsByID[nodeID] else {
             return QuickLookShortcutProbeScanner.NodeResult(axErrorOccurred: true)
         }
-        if Date() >= deadline {
+        if scanBudget.isExpired {
             return QuickLookShortcutProbeScanner.NodeResult()
         }
         AXUIElementSetMessagingTimeout(element, 0.1)
@@ -160,7 +166,7 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
             rawValue: roleQuery.value
         )
         let roleErr = decodedRole.axError
-        if Date() >= deadline {
+        if scanBudget.isExpired {
             return QuickLookShortcutProbeScanner.NodeResult(axErrorOccurred: roleErr)
         }
         let idQuery = attributeWithStatus(element, kAXIdentifierAttribute as CFString)
@@ -172,7 +178,7 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
 
         let role = decodedRole.value
         let identifier = decodedID.value
-        if Date() >= deadline {
+        if scanBudget.isExpired {
             return QuickLookShortcutProbeScanner.NodeResult(
                 role: role,
                 identifier: identifier,
@@ -190,7 +196,7 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
             )
             if decodedActions.axError { nodeErr = true }
             hasPress = !decodedActions.axError && decodedActions.actions.contains(kAXPressAction as String)
-            if Date() >= deadline {
+            if scanBudget.isExpired {
                 return QuickLookShortcutProbeScanner.NodeResult(
                     role: role,
                     identifier: identifier,
@@ -206,7 +212,7 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
                 nodeErr = true
             }
         }
-        if Date() >= deadline {
+        if scanBudget.isExpired {
             return QuickLookShortcutProbeScanner.NodeResult(
                 role: role,
                 identifier: identifier,
@@ -223,7 +229,7 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
         var childIDs: [Int] = []
         var childCount: CFIndex = 0
         let countErr = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &childCount)
-        if Date() >= deadline {
+        if scanBudget.isExpired {
             // Q34-17: Compute any truncation flags already established by the completed count and
             // remaining budget without issuing another AX read when the deadline expires here.
             let countSummary = QuickLookShortcutProbeScanner.evaluateChildCountWithoutFetching(
@@ -247,7 +253,7 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
             childCount: Int(childCount),
             budget: budget,
             fetchSlice: { toFetch -> (errorCode: Int32, elements: [AXUIElement]?) in
-                if Date() >= deadline {
+                if scanBudget.isExpired {
                     return (AXError.cannotComplete.rawValue, nil)
                 }
                 var values: CFArray?

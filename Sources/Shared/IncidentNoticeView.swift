@@ -11,6 +11,9 @@ final class IncidentFeedbackControls: NSStackView {
     }
     init(draft: IncidentDraft, prepareMaterials: (() -> Void)? = nil) {
         self.draft = draft
+        // QS-09: Prepare default summary notes before presenting review controls so the preview
+        // matches what will be submitted and clearing the field stays empty.
+        draft.prepareDefaultContent()
         // Alert feedback controls submit directly to GitHub via "Report This Problem" (`review: false`),
         // deriving disclosure dynamically from `draft.includeDiagnostics` so opting out updates
         // both visible copy and accessibility help immediately (Q15-13, Q32-08).
@@ -44,8 +47,19 @@ final class IncidentFeedbackControls: NSStackView {
         infoLabel.stringValue = updated
         includeCheckbox.setAccessibilityHelp(updated)
     }
+    internal func previewedReviewReportForTesting() -> String {
+        draft.prepareDefaultContent()
+        return draft.report
+    }
+
+    internal func applyReviewedNotesForTesting(_ value: String) {
+        draft.restoreNotes(value)
+        ErrorFeedback.rememberEditedDraft(draft)
+    }
+
     @objc private func review() {
         // Optional inspection works even while an error alert has a modal runloop.
+        draft.prepareDefaultContent()
         let alert = NSAlert(); alert.messageText = ErrorFeedback.text("Review Feedback…")
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 520, height: 300))
         let view = NSTextView(frame: scroll.bounds); view.isEditable = false; view.string = draft.report
@@ -58,7 +72,9 @@ final class IncidentFeedbackControls: NSStackView {
         scroll.widthAnchor.constraint(equalToConstant: 520).isActive = true; scroll.heightAnchor.constraint(equalToConstant: 300).isActive = true
         notesScroll.widthAnchor.constraint(equalToConstant: 520).isActive = true; notesScroll.heightAnchor.constraint(equalToConstant: 80).isActive = true
         alert.accessoryView = stack; alert.addButton(withTitle: ErrorFeedback.text("Done")); alert.runModal()
-        draft.notes = notes.string
+        // QS-09: Record reviewed notes via `restoreNotes` so explicitly leaving or clearing the
+        // field stays empty instead of re-injecting default fields on Report This Problem.
+        draft.restoreNotes(notes.string)
         // Persist edited notes in ErrorFeedback's draft cache so closing the outer alert or choosing
         // a recovery action never discards notes entered in Review Feedback (H7-17).
         ErrorFeedback.rememberEditedDraft(draft)
@@ -483,14 +499,17 @@ final class IncidentNotice: NSView {
             reviewItem?.toolTip
         )
     }
-    private func makeHostBoundFailurePresenter() -> (IncidentDraft, Bool) -> Bool {
+    private func makeHostBoundFailurePresenter(
+        transport: ErrorFeedback.QuickLookFeedbackTransport? = nil
+    ) -> (IncidentDraft, Bool) -> Bool {
         weak let hostView = superview
         let capturedToken = Self.documentToken(for: hostView)
         let flag = dismissalFlag
         return { failedDraft, unconfirmed in
             guard let hostView, !flag.dismissed else { return false }
             guard Self.documentToken(for: hostView) == capturedToken else { return false }
-            Self.fallback(in: hostView, draft: failedDraft, unconfirmed: unconfirmed)
+            let resolvedTransport = transport ?? failedDraft.lastFailedQuickLookTransport
+            Self.fallback(in: hostView, draft: failedDraft, unconfirmed: unconfirmed, transport: resolvedTransport)
             return true
         }
     }
@@ -520,13 +539,13 @@ final class IncidentNotice: NSView {
     }
 
     @objc private func report() {
-        let onFailure = makeHostBoundFailurePresenter()
+        let onFailure = makeHostBoundFailurePresenter(transport: .directGitHub)
         let onTrackingPending = makeHostBoundTrackingPendingPresenter()
         let onConfirmed = makeHostBoundConfirmedHandler()
         ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending, onConfirmed: onConfirmed)
     }
     @objc private func review() {
-        let onFailure = makeHostBoundFailurePresenter()
+        let onFailure = makeHostBoundFailurePresenter(transport: .hostReview)
         let onTrackingPending = makeHostBoundTrackingPendingPresenter()
         // Q35-03: Opening Review Feedback enters local/host inspection rather than confirming
         // a failed GitHub launch or reply-tracking registration, so never pass `onConfirmed`.
@@ -747,10 +766,41 @@ final class IncidentNotice: NSView {
         mount(notice, in: view, preserveOtherKinds: true)
     }
 
-    static func fallback(in view: NSView, draft: IncidentDraft, unconfirmed: Bool = false) {
-        let initialStatusKey = unconfirmed
-            ? "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."
-            : "The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."
+    /// Returns the localized fallback status key distinguishing direct GitHub browser launches
+    /// from FluxMarkdown review window handoffs, and definite failures from unconfirmed timeouts (QS-11).
+    static func fallbackStatusKey(
+        transport: ErrorFeedback.QuickLookFeedbackTransport,
+        unconfirmed: Bool,
+        isQuickLookFallback: Bool = true
+    ) -> String {
+        switch transport {
+        case .directGitHub:
+            if unconfirmed {
+                return "Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again."
+            }
+            return isQuickLookFallback
+                ? "The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."
+                : "The feedback page could not be opened. Copy or save this report and try again later."
+        case .hostReview, .hostDocumentReview, .hostMaterials, .hostFollowUp:
+            if unconfirmed {
+                return "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."
+            }
+            return "Could not open FluxMarkdown to review this report. Copy the report, then use Help → Report an Issue in FluxMarkdown."
+        }
+    }
+
+    static func fallback(
+        in view: NSView,
+        draft: IncidentDraft,
+        unconfirmed: Bool = false,
+        transport: ErrorFeedback.QuickLookFeedbackTransport? = nil
+    ) {
+        let resolvedTransport = transport ?? draft.lastFailedQuickLookTransport
+        let initialStatusKey = Self.fallbackStatusKey(
+            transport: resolvedTransport,
+            unconfirmed: unconfirmed,
+            isQuickLookFallback: true
+        )
         var currentStatusKey = initialStatusKey
         let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text(initialStatusKey))
         var selectableBox: NSScrollView?

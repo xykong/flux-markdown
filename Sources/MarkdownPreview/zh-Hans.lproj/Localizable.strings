@@ -340,6 +340,8 @@
 
 /* Round 14 Quick Look & Shared Core */
 "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "FluxMarkdown 未在限定时间内确认打开此报告。如果报告窗口未打开，请复制报告或重试。";
+"Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again." = "未能在限定时间内确认打开反馈页面。如果浏览器中未打开 GitHub 页面，请复制报告或重试。";
+"Could not open FluxMarkdown to review this report. Copy the report, then use Help → Report an Issue in FluxMarkdown." = "无法打开 FluxMarkdown 查看此报告。请复制报告，然后在 FluxMarkdown 中选择“帮助 → 报告问题”。";
 "Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "准备附件超时。您可以重试、选择其他文档，或不附带附件继续。";
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "已达到附件存储上限（100 个已保存附件）。请打开“我的反馈”删除较早的附件后重试，或排除此文件以继续。";
 "Open My Feedback" = "打开“我的反馈”";

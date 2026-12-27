@@ -34,6 +34,7 @@ import MarkdownIt from 'markdown-it';
 import { installMathSyntax } from '../src/math-syntax';
 import { diagramSVG } from '../src/diagram-actions';
 import { selectedContent } from '../src/selection-content';
+import { imageDataForSource } from '../src/image-source';
 import { SearchEngine } from '../src/search';
 import '../src/index';
 
@@ -414,5 +415,23 @@ describe('Round 37 Web Renderer regressions (WR-01..WR-10)', () => {
         expect(alphaExported.classList.contains('svg-search-highlight')).toBe(true);
         engine.clear();
         expect(alphaText.classList.contains('svg-search-highlight')).toBe(true);
+    });
+
+    test('QS-06: Quick Look imageAliases matches raw spellings only so missing plot%2520A.png never displays plot%20A.png', () => {
+        const assetA = 'data:image/png;base64,AAAA';
+        const assetB = 'data:image/png;base64,BBBB';
+
+        // Case 1: Only `plot A.png` exists (`imageAliases["plot%20A.png"]`), `plot%20A.png` (literal `%20`) is missing.
+        const assetsMissingB = { a1: assetA };
+        const aliasesMissingB = { 'plot%20A.png': 'a1', './plot%20A.png': 'a1' };
+        expect(imageDataForSource('plot%20A.png', undefined, assetsMissingB, aliasesMissingB)).toBe(assetA);
+        expect(imageDataForSource('./plot%20A.png', undefined, assetsMissingB, aliasesMissingB)).toBe(assetA);
+        expect(imageDataForSource('plot%2520A.png', undefined, assetsMissingB, aliasesMissingB)).toBeUndefined();
+
+        // Case 2: Both `plot A.png` and `plot%20A.png` exist -> distinct assets returned for each spelling.
+        const assetsBoth = { a1: assetA, a2: assetB };
+        const aliasesBoth = { 'plot%20A.png': 'a1', 'plot%2520A.png': 'a2' };
+        expect(imageDataForSource('plot%20A.png', undefined, assetsBoth, aliasesBoth)).toBe(assetA);
+        expect(imageDataForSource('plot%2520A.png', undefined, assetsBoth, aliasesBoth)).toBe(assetB);
     });
 });

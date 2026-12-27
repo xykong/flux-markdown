@@ -12,7 +12,9 @@ extension UsageTelemetry {
         onSuccess: ((Bool) -> Void)? = nil
     ) {
         let stage = requestedEnabled ? "usage-enable" : "usage-disable"
-        let incident = ErrorFeedback.capture(.usageSettings, stage: stage)
+        // QS-08: Capture from the in-memory preference snapshot so a stalled preference directory
+        // never blocks presenting the usage-preference recovery dialog on the main thread.
+        let incident = ErrorFeedback.capture(.usageSettings, stage: stage, useCachedPreferences: true)
         let titleKey = requestedEnabled ? "Turn On Usage Statistics" : "Turn Off Usage Statistics"
         let guidanceKey = incident.guidance
         let retryAction: () -> Void = retryActionOverride ?? {

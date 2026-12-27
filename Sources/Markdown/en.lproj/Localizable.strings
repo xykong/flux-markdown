@@ -639,6 +639,8 @@
 
 /* Round 14 Quick Look & Shared Core */
 "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again.";
+"Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again." = "Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again.";
+"Could not open FluxMarkdown to review this report. Copy the report, then use Help → Report an Issue in FluxMarkdown." = "Could not open FluxMarkdown to review this report. Copy the report, then use Help → Report an Issue in FluxMarkdown.";
 "Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.";
 "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue.";
 "Open My Feedback" = "Open My Feedback";
