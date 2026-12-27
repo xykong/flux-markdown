@@ -923,3 +923,5 @@
 "The original draft is no longer available. Select Save Frozen Text Only again to save only the frozen report text without reproduction materials; this entry will stay open for recovery." = "原草稿已不可用。再次选择“仅保存冻结文本…”将仅保存不含复现材料的冻结报告文本，且此条目会保留以便后续恢复。";
 "An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Keep your disabled setting to finish cleanup, or inspect System Settings." = "上一次快速查看修复未正常完成，且快速查看扩展当前已在“系统设置”中被显式停用。你可以保留已停用设置以完成清理，或前往“系统设置”检查。";
 "Keep Disabled Setting" = "保留已停用设置";
+"Copy Frozen Text Only" = "仅复制冻结文本";
+"An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Open FluxMarkdown and choose Keep Disabled Setting, or re-enable the extension in System Settings > Login Items & Extensions > Quick Look before retrying `FluxMarkdown --repair-quicklook`." = "上一次快速查看修复未正常完成，且快速查看扩展当前已在“系统设置”中被显式停用。请打开 FluxMarkdown 并选择“保留已停用设置”，或先在“系统设置 > 登录项与扩展 > 快速查看”中重新启用扩展后再重试 `FluxMarkdown --repair-quicklook`。";

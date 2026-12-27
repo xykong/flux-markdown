@@ -656,6 +656,22 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var attachmentScanWatchdog: DispatchWorkItem?
     private var attachmentScanQueueRotationCount = 0
     private static let maxAttachmentScanQueueRotations = 4
+    private final class AttachmentScanCancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+        func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+    }
+    private var activeAttachmentScanCancelFlag: AttachmentScanCancelFlag?
+    /// Tracks physical attachment-scan workers currently executing (reclaimed when each exits) so
+    /// recovered timeouts never exhaust capacity and saturated retries coalesce cleanly (H-14).
+    nonisolated(unsafe) private var activePhysicalAttachmentScanWorkers = 0
+    private static let maxPhysicalAttachmentScanWorkers = 4
+    internal var activePhysicalAttachmentScanWorkerCountForTesting: Int {
+        attachmentScanStateLock.lock()
+        defer { attachmentScanStateLock.unlock() }
+        return activePhysicalAttachmentScanWorkers
+    }
     internal static var defaultAttachmentScanTimeoutForTesting: TimeInterval? = nil
     internal var attachmentScanTimeoutForTesting: TimeInterval? = nil
     internal var shouldShowEmptyState: Bool {
@@ -723,9 +739,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var persistDrainContinuations: [CheckedContinuation<Void, Never>] = []
     private var terminationFlushWaiters: [(id: UUID, timer: DispatchWorkItem, completion: (Bool) -> Void)] = []
     private let attachmentScanStateLock = NSLock()
-    private var attachmentJobsScanRevision: UInt64 = 0
-    private var isAttachmentScanRunning = false
-    private var hasPendingCoalescedAttachmentScan = false
+    nonisolated(unsafe) private var attachmentJobsScanRevision: UInt64 = 0
+    nonisolated(unsafe) private var isAttachmentScanRunning = false
+    nonisolated(unsafe) private var hasPendingCoalescedAttachmentScan = false
     private var attachmentJobsReloadCompletions: [() -> Void] = []
     /// Target-scoped review & delete arbitration so deleting unrelated job B never cancels review
     /// of job A, repeated Review/Delete clicks coalesce per key, and confirmed deletions stay terminal (H22-53, H22-54, H22-55, H34-12).
@@ -1651,9 +1667,29 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         attachmentJobsScanRevision &+= 1
         let capturedRev = attachmentJobsScanRevision
         let alreadyRunning = isAttachmentScanRunning
-        if alreadyRunning {
+        let saturated = activePhysicalAttachmentScanWorkers >= Self.maxPhysicalAttachmentScanWorkers
+        if alreadyRunning || saturated {
             hasPendingCoalescedAttachmentScan = true
             attachmentScanStateLock.unlock()
+            if saturated && !alreadyRunning {
+                // H-14: All physical attachment-scan slots are occupied by stalled workers; fail
+                // fast with a bounded timeout instead of queueing unbounded redundant scans, and
+                // run ONE coalesced scan automatically as soon as any worker exits!
+                self.isLoadingInitialAttachments = false
+                let busyErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                self.applyAttachmentScanResult(
+                    FeedbackAttachmentMetadataScanResult(
+                        jobs: [],
+                        unreadableIncidentIDs: [],
+                        corruptIncidentIDs: [],
+                        rootError: busyErr
+                    ),
+                    fromExplicitRefresh: explicitRefresh
+                )
+                let callbacks = self.attachmentJobsReloadCompletions
+                self.attachmentJobsReloadCompletions.removeAll()
+                for cb in callbacks { cb() }
+            }
             return
         }
         isAttachmentScanRunning = true
@@ -1666,19 +1702,27 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let scanner = attachmentScanProvider
         activeAttachmentScanToken &+= 1
         let scanToken = activeAttachmentScanToken
+        let cancelFlag = AttachmentScanCancelFlag()
+        activeAttachmentScanCancelFlag?.cancel()
+        activeAttachmentScanCancelFlag = cancelFlag
         let scanQueue = attachmentIOQueue
         let timeoutBudget = max(0.02, attachmentScanTimeoutForTesting ?? Self.defaultAttachmentScanTimeoutForTesting ?? 10.0)
         attachmentScanWatchdog?.cancel()
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self, self.activeAttachmentScanToken == scanToken else { return }
             self.attachmentScanWatchdog = nil
-            // Fence the stalled scan so any late worker return is completely ignored (H35-11).
+            // H-14: Cancel the timed-out worker flag BEFORE rotating or returning so queued
+            // stale blocks never invoke `scanner()` when the queue unblocks!
+            cancelFlag.cancel()
+            if self.activeAttachmentScanCancelFlag === cancelFlag {
+                self.activeAttachmentScanCancelFlag = nil
+            }
             self.activeAttachmentScanToken &+= 1
             self.attachmentScanStateLock.lock()
             self.isAttachmentScanRunning = false
-            self.hasPendingCoalescedAttachmentScan = false
+            let activeWorkers = self.activePhysicalAttachmentScanWorkers
             self.attachmentScanStateLock.unlock()
-            if self.attachmentScanQueueRotationCount < Self.maxAttachmentScanQueueRotations {
+            if activeWorkers < Self.maxPhysicalAttachmentScanWorkers {
                 self.attachmentScanQueueRotationCount += 1
                 self.attachmentIOQueue = DispatchQueue(
                     label: "com.xykong.Markdown.FeedbackFollowUp.AttachmentIO.\(self.attachmentScanQueueRotationCount)",
@@ -1703,18 +1747,53 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         attachmentScanWatchdog = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + timeoutBudget, execute: watchdog)
 
+        attachmentScanStateLock.lock()
+        activePhysicalAttachmentScanWorkers += 1
+        attachmentScanStateLock.unlock()
+
         scanQueue.async { [weak self] in
             guard let self else { return }
-            // Discard superseded work BEFORE executing expensive scanner I/O (H22-58).
+            defer {
+                self.attachmentScanStateLock.lock()
+                self.activePhysicalAttachmentScanWorkers = max(0, self.activePhysicalAttachmentScanWorkers - 1)
+                let shouldDrainCoalesced = !self.isAttachmentScanRunning
+                    && self.hasPendingCoalescedAttachmentScan
+                    && self.activePhysicalAttachmentScanWorkers < Self.maxPhysicalAttachmentScanWorkers
+                var nextRev: UInt64 = 0
+                if shouldDrainCoalesced {
+                    self.isAttachmentScanRunning = true
+                    self.hasPendingCoalescedAttachmentScan = false
+                    nextRev = self.attachmentJobsScanRevision
+                }
+                self.attachmentScanStateLock.unlock()
+                if shouldDrainCoalesced {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.attachmentScanQueueRotationCount += 1
+                        self.attachmentIOQueue = DispatchQueue(
+                            label: "com.xykong.Markdown.FeedbackFollowUp.AttachmentIO.\(self.attachmentScanQueueRotationCount)",
+                            qos: .utility
+                        )
+                        self.dispatchAttachmentScanOnWorker(startingRevision: nextRev, explicitRefresh: true)
+                    }
+                }
+            }
+            // H-14: Check synchronized cancellation BEFORE invoking scanner I/O so an already
+            // timed-out or superseded request never performs redundant directory scans!
+            guard !cancelFlag.isCancelled else { return }
             let liveRevBeforeScan = self.currentAttachmentScanRevisionThreadSafe()
             let scanRev = liveRevBeforeScan
             let scan = scanner()
+            guard !cancelFlag.isCancelled else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 // Ignore late results from timed-out or superseded attachment scans (H35-11).
                 guard self.activeAttachmentScanToken == scanToken else { return }
                 self.attachmentScanWatchdog?.cancel()
                 self.attachmentScanWatchdog = nil
+                if self.activeAttachmentScanCancelFlag === cancelFlag {
+                    self.activeAttachmentScanCancelFlag = nil
+                }
                 self.attachmentScanStateLock.lock()
                 let latestRev = self.attachmentJobsScanRevision
                 let needsAnotherPass = self.hasPendingCoalescedAttachmentScan || latestRev != scanRev

@@ -1834,20 +1834,25 @@ struct MarkdownWebView: NSViewRepresentable {
                     showSearchExplicitly(in: webView, retiringMissingTargetGroupKey: pendingFind.missingTargetNoticeGroupKey)
                 }
             }
-            // If canonical path is not cached yet and any store has pending items (e.g. symlink alias),
-            // resolve off-main once per URL generation instead of calling resolvingSymlinksInPath() on main (H12-23).
+            // H12-23 & H-16: Route position/search canonical fallback through the shared coalescer
+            // with a replaceable per-identity position slot so repeated Source renders with a stalled
+            // resolver and an unrelated pending position never accumulate queued lookups, and
+            // teardown cancels the waiter cleanly.
             if !matchedAny, resolvedCanonical == nil,
                (DocumentPositionStore.shared.hasPendingRequests
                 || DocumentPositionStore.searchRequests.hasPendingRequests
                 || DocumentWindowPlacementStore.shared.hasPendingPlacements) {
                 let expectedScope = errorRegistry.scope
+                let capturedURLIdentityGen = documentURLIdentityGeneration
                 canonicalLookupGeneration &+= 1
                 let lookupGen = canonicalLookupGeneration
-                positionResolutionIOQueue.async { [weak self, weak webView] in
-                    let resolved = DocumentOpenSupport.canonicalPhysicalPath(for: fileURL)
+                let resolver = canonicalPathResolverForTesting ?? { DocumentOpenSupport.canonicalPhysicalPath(for: $0) }
+                let slotKey = "position:\(capturedURLIdentityGen)"
+                _ = requestCoalescedCanonicalPathLookup(for: fileURL, slotKey: slotKey, resolver: resolver) { [weak self, weak webView] resolved in
                     DispatchQueue.main.async {
                         guard let self, let webView,
                               self.canonicalLookupGeneration == lookupGen,
+                              self.documentURLIdentityGeneration == capturedURLIdentityGen,
                               self.currentWebView === webView,
                               self.currentFileURL == fileURL,
                               self.errorRegistry.scope == expectedScope else { return }
@@ -2008,7 +2013,13 @@ struct MarkdownWebView: NSViewRepresentable {
                         )
                     } else if case .failure(let err) = waitOutcome {
                         presentSearchRetryFailure(error: err)
-                    } else if !webView.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { !$0.isFallbackOverlay && $0.failureKind == .search }) {
+                    } else if !webView.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: {
+                        !$0.isFallbackOverlay
+                            && $0.failureKind == .search
+                            && ($0.noticeGroupKey == Self.findNoticeGroupKey || $0.noticeGroupKey == nil)
+                    }) {
+                        // H-20: Use the same Find-group predicate as `allowOverlayWait == false` so
+                        // an unrelated missing-heading notice never hides a timed-out Find failure.
                         presentSearchRetryFailure(error: nil)
                     }
                 }
@@ -3559,11 +3570,14 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                     if (hasPos && !matchedPos) || (hasSearch && !matchedSearch) {
                         let lookupGen = canonicalLookupGeneration
-                        positionResolutionIOQueue.async { [weak self] in
-                            let resolved = DocumentOpenSupport.canonicalPhysicalPath(for: url)
+                        let capturedURLIdentityGen = documentURLIdentityGeneration
+                        let resolver = canonicalPathResolverForTesting ?? { DocumentOpenSupport.canonicalPhysicalPath(for: $0) }
+                        let slotKey = "position-init:\(capturedURLIdentityGen)"
+                        _ = requestCoalescedCanonicalPathLookup(for: url, slotKey: slotKey, resolver: resolver) { [weak self] resolved in
                             DispatchQueue.main.async {
                                 guard let self,
                                       self.canonicalLookupGeneration == lookupGen,
+                                      self.documentURLIdentityGeneration == capturedURLIdentityGen,
                                       self.currentFileURL == url else { return }
                                 self.currentCanonicalFilePath = resolved
                                 if let pendingPos = DocumentPositionStore.shared.peek(for: url, canonicalPath: resolved, allowBlockingResolve: false),
@@ -6111,12 +6125,28 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                         self.pendingReloadWhileReading = false
                         self.pendingUnverifiedWriteWhileReading = false
+                        let previousKnownRev = self.lastKnownFileRevision
+                        let diskIdentityChanged: Bool
                         if let rev {
+                            diskIdentityChanged = (previousKnownRev != nil && rev.identity != previousKnownRev!.identity)
                             self.lastKnownFileRevision = rev
                             self.lastObservedDiskRevision = rev
                             self.lastKnownFileSize = rev.size
                             self.lastKnownFileModificationDate = rev.modificationDate
                             self.hostFileMonitor.updateKnownRevision(rev)
+                            // H-15: When a same-URL reload adopts a new disk revision (e.g. a
+                            // symlinked parent directory retargeted from A -> B), invalidate the
+                            // cached physical canonical path and prior identity waiters so render
+                            // analysis refreshes the physical identity off-main for the new revision!
+                            if previousKnownRev == nil || rev != previousKnownRev {
+                                self.currentCanonicalFilePath = nil
+                                self.committedDOMCanonicalPath = nil
+                                self.canonicalLookupGeneration &+= 1
+                                self.documentURLIdentityGeneration &+= 1
+                                self.clearAllCanonicalLookupWaiters()
+                            }
+                        } else {
+                            diskIdentityChanged = false
                         }
                         // Capture the truncation flag already displayed or in-flight BEFORE overwriting
                         // `diskIsTruncated` so a TSV growing past 500 KiB with an identical prefix never
@@ -6128,12 +6158,12 @@ struct MarkdownWebView: NSViewRepresentable {
                         self.diskIsTruncated = truncated
                         self.onDiskReload?(newContent, truncated, preservedOriginalData)
                         // If a startup reconciliation read confirms disk bytes already match the displayed/pending content
-                        // byte-for-byte (preserving NFC vs NFD distinctions, H6-25), record the verified revision without
-                        // forcing a redundant full re-render (H13).
+                        // byte-for-byte (preserving NFC vs NFD distinctions, H6-25) AND file identity did not change (H-15),
+                        // record the verified revision without forcing a redundant full re-render (H13).
                         let matchesLastRendered = self.lastRenderedContent.utf8.elementsEqual(newContent.utf8)
                         let matchesPending = self.pendingRenderRequest.map { $0.content.utf8.elementsEqual(newContent.utf8) } ?? false
                         let alreadyDisplayedWithSameTruncation = (matchesLastRendered && self.pendingRenderRequest == nil && displayedOrInFlightTruncated == truncated)
-                        if isReconciliation && !recoveredFromAccessFailure && (alreadyDisplayedWithSameTruncation || matchesPending) {
+                        if isReconciliation && !recoveredFromAccessFailure && !diskIdentityChanged && (alreadyDisplayedWithSameTruncation || matchesPending) {
                             if let webView = self.currentWebView {
                                 for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
                                     where !n.isFallbackOverlay && n.failureKind == .reload {

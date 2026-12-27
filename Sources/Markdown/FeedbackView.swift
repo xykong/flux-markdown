@@ -293,13 +293,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         var includeDiagnostics: Bool
     }
 
-    /// Row-scoped contextual failure banner for timed-out or failed earlier-session material discard (H33-16).
+    /// Row-scoped contextual failure banner for timed-out or failed earlier-session material discard (H33-16, H-11).
     struct RecoveredDraftDiscardFailure: Identifiable {
         var id: UUID { incidentID }
         let incidentID: UUID
         let messageKey: String
         let failureDraft: IncidentDraft
         var includeDiagnostics: Bool
+        var requiresRescan: Bool = false
     }
 
     private struct PersistedFailedSaveRecord: Codable {
@@ -404,6 +405,37 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 materialReadFailed: materialReadFailed,
                 snapshotCorrupted: snapshotCorrupted,
                 lastRetryErrorKey: lastRetryErrorKey,
+                includeFailureDiagnostics: includeFailureDiagnostics,
+                isOverflow: isOverflow,
+                persistedIncident: persistedIncident
+            )
+        }
+
+        func clearingCorrupted(warningKey: String) -> PersistedFailedSaveRecord {
+            PersistedFailedSaveRecord(
+                id: id,
+                originIncidentID: originIncidentID,
+                originNotesRevision: originNotesRevision,
+                originDiagnosticsRevision: originDiagnosticsRevision,
+                originDiagnosticsContentRevision: originDiagnosticsContentRevision,
+                originSaveRequestID: originSaveRequestID,
+                snapshotDigestSHA256: snapshotDigestSHA256,
+                snapshotByteSize: snapshotByteSize,
+                spilledFilename: spilledFilename,
+                storageGeneration: storageGeneration,
+                metadataRevision: metadataRevision,
+                defaultFilename: defaultFilename,
+                isArchivedOldestDraft: isArchivedOldestDraft,
+                needsMaterialReassembly: needsMaterialReassembly,
+                expectedMaterialEditRevision: expectedMaterialEditRevision,
+                expectedPersistentMaterialVersionDigest: expectedPersistentMaterialVersionDigest,
+                unverifiableMaterialBaseline: unverifiableMaterialBaseline,
+                parentNotesAtFailure: parentNotesAtFailure,
+                parentIncludeDiagnosticsAtFailure: parentIncludeDiagnosticsAtFailure,
+                materialsDriftDetected: materialsDriftDetected,
+                materialReadFailed: materialReadFailed,
+                snapshotCorrupted: false,
+                lastRetryErrorKey: lastRetryErrorKey == warningKey ? nil : lastRetryErrorKey,
                 includeFailureDiagnostics: includeFailureDiagnostics,
                 isOverflow: isOverflow,
                 persistedIncident: persistedIncident
@@ -608,6 +640,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             if !isRestoringOrResetting && oldValue != includeDiagnostics {
                 diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
                 explicitDiagnosticsChoice = true
+                FeedbackMaterialWindow.recordLiveSessionDiagnosticsToggle(for: trackingIncident.id)
                 retireStaleBrowserActionFailureIfNeeded()
                 notifyOpenMaterialsWindow()
             }
@@ -2145,6 +2178,27 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
         }
 
+        // H-08: Compute authoritative disk + pending retirement generations BEFORE merging so a
+        // second app instance publishing its stale cached snapshot under the cross-process lock
+        // can NEVER resurrect a dismissed report whose unlink failed (while newer generations win).
+        var retiredGenByID: [UUID: UInt64] = [:]
+        var retiredGenByFilename: [String: UInt64] = [:]
+        for item in diskRetired where !prunedRetiredFilenames.contains(item.spilledFilename) {
+            retiredGenByID[item.id] = max(retiredGenByID[item.id] ?? 0, item.storageGeneration)
+            retiredGenByFilename[item.spilledFilename] = max(retiredGenByFilename[item.spilledFilename] ?? 0, item.storageGeneration)
+        }
+        for item in additionalRetiredRecords where !prunedRetiredFilenames.contains(item.spilledFilename) {
+            retiredGenByID[item.id] = max(retiredGenByID[item.id] ?? 0, item.storageGeneration)
+            retiredGenByFilename[item.spilledFilename] = max(retiredGenByFilename[item.spilledFilename] ?? 0, item.storageGeneration)
+        }
+        func isRetiredOrStale(_ rec: PersistedFailedSaveRecord) -> Bool {
+            if explicitlyRemovedIDs.contains(rec.id) { return true }
+            let gen = rec.effectiveStorageGeneration
+            if let rGen = retiredGenByID[rec.id], gen <= rGen { return true }
+            if let fGen = retiredGenByFilename[rec.spilledFilename], gen <= fGen { return true }
+            return false
+        }
+
         func buildMerged(
             _ localList: [PersistedFailedSaveRecord],
             pendingList: [PersistedFailedSaveRecord]
@@ -2152,6 +2206,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             var byID: [UUID: PersistedFailedSaveRecord] = [:]
             var orderedIDs: [UUID] = []
             func upsert(_ rec: PersistedFailedSaveRecord) {
+                guard !isRetiredOrStale(rec) else { return }
                 if let existing = byID[rec.id] {
                     byID[rec.id] = mergePair(existing: existing, incoming: rec)
                 } else {
@@ -2159,18 +2214,18 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     byID[rec.id] = rec
                 }
             }
-            for rec in diskEntries where !explicitlyRemovedIDs.contains(rec.id) {
+            for rec in diskEntries {
                 upsert(rec)
             }
-            for rec in retainedUnreadableRecords.values where !explicitlyRemovedIDs.contains(rec.id) {
+            for rec in retainedUnreadableRecords.values {
                 if byID[rec.id] == nil {
                     upsert(rec)
                 }
             }
-            for rec in pendingList where !explicitlyRemovedIDs.contains(rec.id) {
+            for rec in pendingList {
                 upsert(rec)
             }
-            for rec in localList where !explicitlyRemovedIDs.contains(rec.id) {
+            for rec in localList {
                 upsert(rec)
             }
             return orderedIDs.compactMap { id in
@@ -2708,9 +2763,19 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         }()
                         switch payloadStatus {
                         case .valid:
-                            validRecords.append((rec, fileURL))
-                            retainedRecordsForIndex.append(rec)
-                            keptFilenames.insert(rec.spilledFilename)
+                            // H-19: When a previously quarantined record passes fresh byte-size,
+                            // digest, and UTF-8 validation (byte-exact repair), clear its quarantine
+                            // flag and matching warning key and republish the repaired index record.
+                            let repaired: PersistedFailedSaveRecord
+                            if rec.snapshotCorrupted || rec.lastRetryErrorKey == Self.corruptedSnapshotWarningKey {
+                                repaired = rec.clearingCorrupted(warningKey: Self.corruptedSnapshotWarningKey)
+                                indexChanged = true
+                            } else {
+                                repaired = rec
+                            }
+                            validRecords.append((repaired, fileURL))
+                            retainedRecordsForIndex.append(repaired)
+                            keptFilenames.insert(repaired.spilledFilename)
                         case .transientIOError:
                             // H25-01 & H26-06: Preserve temporarily unreadable payloads AND retain
                             // their index records across subsequent store mutations!
@@ -3280,49 +3345,95 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Adopts recovered notes/diagnostics metadata loaded from a spilled `FeedbackMaterialWindow`
-    /// back into the parent store when the matching incident is active and has no newer local edits (H32-02).
+    /// back into the parent store — updating EITHER the active draft OR a matching archived draft
+    /// when the user switched reports before recovery finished (`H32-02`, `H-05`, `H-06`).
     func adoptRecoveredMaterialMetadataIfUnedited(from recoveredDraft: IncidentDraft) {
-        guard !isDiscardingDraft, trackingIncident.id == recoveredDraft.incident.id else { return }
+        guard !isDiscardingDraft else { return }
+        let targetID = recoveredDraft.incident.id
         let maxRev = max(
             recoveredDraft.textEditRevision,
             max(recoveredDraft.diagnosticsEditRevision, recoveredDraft.diagnosticsContentRevision)
         )
-        ErrorFeedback.rebaseEditRevision(for: recoveredDraft.incident.id, atLeast: maxRev)
-        isRestoringOrResetting = true
-        isApplyingGeneratedDiagnostics = true
-        defer {
-            isApplyingGeneratedDiagnostics = false
-            isRestoringOrResetting = false
-        }
-        if recoveredDraft.textEditRevision > notesEditRevision {
-            notes = recoveredDraft.notes
-            notesEditRevision = recoveredDraft.textEditRevision
-        }
-        if recoveredDraft.diagnosticsEditRevision > diagnosticsEditRevision {
-            includeDiagnostics = recoveredDraft.includeDiagnostics
-            diagnosticsEditRevision = recoveredDraft.diagnosticsEditRevision
-            explicitDiagnosticsChoice = explicitDiagnosticsChoice || recoveredDraft.explicitDiagnosticsChoice
-        }
-        if recoveredDraft.diagnosticsContentRevision > diagnosticsContentRevision {
-            if let recoveredDiag = recoveredDraft.customDiagnostics {
-                diagnostics = recoveredDiag
-                hasInitializedDiagnostics = true
-                // H-20: Preserve the stored edited flag instead of marking generated diagnostics as user-edited.
-                userEditedDiagnostics = recoveredDraft.userEditedDiagnostics
-                diagnosticsContentRevision = recoveredDraft.diagnosticsContentRevision
-                if recoveredDraft.userEditedDiagnostics {
-                    userDiagnosticsEditRevision = max(userDiagnosticsEditRevision, recoveredDraft.diagnosticsContentRevision)
-                }
-            } else if !recoveredDraft.userEditedDiagnostics {
-                userEditedDiagnostics = false
-                diagnosticsContentRevision = recoveredDraft.diagnosticsContentRevision
+        ErrorFeedback.rebaseEditRevision(for: targetID, atLeast: maxRev)
+        if trackingIncident.id == targetID {
+            isRestoringOrResetting = true
+            isApplyingGeneratedDiagnostics = true
+            defer {
+                isApplyingGeneratedDiagnostics = false
+                isRestoringOrResetting = false
             }
+            if recoveredDraft.textEditRevision > notesEditRevision {
+                notes = recoveredDraft.notes
+                notesEditRevision = recoveredDraft.textEditRevision
+            }
+            if recoveredDraft.diagnosticsEditRevision > diagnosticsEditRevision {
+                includeDiagnostics = recoveredDraft.includeDiagnostics
+                diagnosticsEditRevision = recoveredDraft.diagnosticsEditRevision
+                explicitDiagnosticsChoice = explicitDiagnosticsChoice || recoveredDraft.explicitDiagnosticsChoice
+            }
+            if recoveredDraft.diagnosticsContentRevision > diagnosticsContentRevision {
+                if let recoveredDiag = recoveredDraft.customDiagnostics {
+                    diagnostics = recoveredDiag
+                    hasInitializedDiagnostics = true
+                    // H-20: Preserve the stored edited flag instead of marking generated diagnostics as user-edited.
+                    userEditedDiagnostics = recoveredDraft.userEditedDiagnostics
+                    diagnosticsContentRevision = recoveredDraft.diagnosticsContentRevision
+                    if recoveredDraft.userEditedDiagnostics {
+                        userDiagnosticsEditRevision = max(userDiagnosticsEditRevision, recoveredDraft.diagnosticsContentRevision)
+                    }
+                } else if !recoveredDraft.userEditedDiagnostics {
+                    userEditedDiagnostics = false
+                    diagnosticsContentRevision = recoveredDraft.diagnosticsContentRevision
+                }
+            }
+            // H-20: When a notes-only recovered draft has diagnostics enabled with no edited payload
+            // while FeedbackView is already visible, populate fresh diagnostics for the same incident
+            // guarded against subsequent edits or draft switches.
+            if includeDiagnostics && !userEditedDiagnostics && diagnostics.isEmpty {
+                regenerateDiagnosticsIfNeededAfterRecovery(for: targetID)
+            }
+            return
         }
-        // H-20: When a notes-only recovered draft has diagnostics enabled with no edited payload
-        // while FeedbackView is already visible, populate fresh diagnostics for the same incident
-        // guarded against subsequent edits or draft switches.
-        if includeDiagnostics && !userEditedDiagnostics && diagnostics.isEmpty {
-            regenerateDiagnosticsIfNeededAfterRecovery(for: recoveredDraft.incident.id)
+        // H-06: If the user switched back to another draft (archiving `targetID`) while its
+        // recovery probe was still in flight, merge the recovered fields into the archived draft!
+        if let archivedIdx = previousDrafts.firstIndex(where: { $0.id == targetID }) {
+            let archived = previousDrafts[archivedIdx]
+            let nextNotes = recoveredDraft.textEditRevision > archived.notesEditRevision ? recoveredDraft.notes : archived.notes
+            let nextNotesRev = max(archived.notesEditRevision, recoveredDraft.textEditRevision)
+            let adoptDiagToggle = recoveredDraft.diagnosticsEditRevision > archived.diagnosticsEditRevision
+            let nextIncludeDiag = adoptDiagToggle ? recoveredDraft.includeDiagnostics : archived.includeDiagnostics
+            let nextDiagRev = max(archived.diagnosticsEditRevision, recoveredDraft.diagnosticsEditRevision)
+            let nextExplicitChoice = archived.explicitDiagnosticsChoice || (adoptDiagToggle && recoveredDraft.explicitDiagnosticsChoice)
+            var nextDiagnostics = archived.diagnostics
+            var nextDiagContentRev = archived.diagnosticsContentRevision
+            var nextUserEditedDiag = archived.userEditedDiagnostics
+            var nextUserDiagRev = archived.userDiagnosticsEditRevision
+            if recoveredDraft.diagnosticsContentRevision > archived.diagnosticsContentRevision {
+                if let recoveredDiag = recoveredDraft.customDiagnostics {
+                    nextDiagnostics = recoveredDiag
+                    nextUserEditedDiag = recoveredDraft.userEditedDiagnostics
+                    nextDiagContentRev = recoveredDraft.diagnosticsContentRevision
+                    if recoveredDraft.userEditedDiagnostics {
+                        nextUserDiagRev = max(nextUserDiagRev, recoveredDraft.diagnosticsContentRevision)
+                    }
+                } else if !recoveredDraft.userEditedDiagnostics {
+                    nextUserEditedDiag = false
+                    nextDiagContentRev = recoveredDraft.diagnosticsContentRevision
+                }
+            }
+            previousDrafts[archivedIdx] = ArchivedDraft(
+                incident: archived.incident,
+                notes: nextNotes,
+                diagnostics: nextDiagnostics,
+                includeDiagnostics: nextIncludeDiag,
+                notesEditRevision: nextNotesRev,
+                diagnosticsEditRevision: nextDiagRev,
+                diagnosticsContentRevision: nextDiagContentRev,
+                userDiagnosticsEditRevision: nextUserDiagRev,
+                explicitDiagnosticsChoice: nextExplicitChoice,
+                userEditedDiagnostics: nextUserEditedDiag,
+                archivedAtOrder: archived.archivedAtOrder
+            )
         }
     }
 
@@ -3439,25 +3550,36 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         } else if openMaterialsWindow && !FeedbackPanelStyle.isRunningUnderXCTest {
             FeedbackMaterialWindow.show(matDraft)
         }
-        // H34-02: Hydrate persisted parent notes/diagnostics directly from the private recovery
-        // spill when no materials window (or test window hook) is taking over hydration, while
-        // strictly preserving any manual edits made after clicking Restore!
+        // H34-02 & H-06: Hydrate persisted parent notes/diagnostics directly from the private recovery
+        // spill when no materials window (or test window hook) is taking over hydration, merging into
+        // EITHER the active draft OR an archived draft if the user switched reports mid-probe!
         if !openMaterialsWindow || (FeedbackPanelStyle.isRunningUnderXCTest && openMaterialsWindowHandlerForTesting == nil) {
             let restoreBaselineNotesRev = notesEditRevision
             let restoreBaselineDiagToggleRev = diagnosticsEditRevision
             let restoreBaselineUserDiagRev = userDiagnosticsEditRevision
+            let restoreIncident = trackingIncident
             FeedbackMaterialWindow.readRecoveredDraftStateAsync(for: incidentID) { [weak self] recoveredState in
                 Task { @MainActor [weak self] in
-                    guard let self, let recoveredState, self.trackingIncident.id == incidentID else { return }
-                    let recoveredDraft = IncidentDraft(self.trackingIncident)
-                    if self.notesEditRevision == restoreBaselineNotesRev {
+                    guard let self, let recoveredState else { return }
+                    let targetIncident: ErrorIncident?
+                    if self.trackingIncident.id == incidentID {
+                        targetIncident = self.trackingIncident
+                    } else if let archived = self.previousDrafts.first(where: { $0.id == incidentID }) {
+                        targetIncident = archived.incident
+                    } else {
+                        targetIncident = nil
+                    }
+                    guard let targetIncident else { return }
+                    let recoveredDraft = IncidentDraft(targetIncident)
+                    let isStillActive = (self.trackingIncident.id == incidentID)
+                    if !isStillActive || self.notesEditRevision == restoreBaselineNotesRev {
                         recoveredDraft.restoreNotes(recoveredState.notes)
                         recoveredDraft.textEditRevision = recoveredState.textEditRevision
                     } else {
                         recoveredDraft.restoreNotes(self.notes)
                         recoveredDraft.textEditRevision = self.notesEditRevision
                     }
-                    if self.diagnosticsEditRevision == restoreBaselineDiagToggleRev {
+                    if !isStillActive || self.diagnosticsEditRevision == restoreBaselineDiagToggleRev {
                         recoveredDraft.includeDiagnostics = recoveredState.includeDiagnostics
                         recoveredDraft.diagnosticsEditRevision = recoveredState.diagnosticsEditRevision
                         recoveredDraft.explicitDiagnosticsChoice = recoveredState.explicitDiagnosticsChoice
@@ -3466,7 +3588,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         recoveredDraft.diagnosticsEditRevision = self.diagnosticsEditRevision
                         recoveredDraft.explicitDiagnosticsChoice = self.explicitDiagnosticsChoice
                     }
-                    if self.userDiagnosticsEditRevision == restoreBaselineUserDiagRev {
+                    if !isStillActive || self.userDiagnosticsEditRevision == restoreBaselineUserDiagRev {
                         recoveredDraft.diagnosticsContentRevision = recoveredState.diagnosticsContentRevision
                         recoveredDraft.userEditedDiagnostics = recoveredState.userEditedDiagnostics
                         recoveredDraft.customDiagnostics = recoveredState.customDiagnostics
@@ -3475,6 +3597,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         recoveredDraft.userEditedDiagnostics = self.userEditedDiagnostics
                         recoveredDraft.customDiagnostics = self.userEditedDiagnostics ? self.diagnostics : nil
                     }
+                    _ = restoreIncident
                     self.adoptRecoveredMaterialMetadataIfUnedited(from: recoveredDraft)
                 }
             }
@@ -3516,6 +3639,31 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             return
         }
         guard let expectedSummary = recoveredUnsentDrafts.first(where: { $0.incidentID == incidentID }) else {
+            completion?(false)
+            return
+        }
+        // H-02: Refuse destructive Discard if the scan did not capture a valid `lstat` revision
+        // for EVERY listed spill file; require a fresh complete rescan first.
+        guard expectedSummary.hasCompleteFileRevisions else {
+            let priorIncludeDiag = recoveredDraftDiscardFailures[incidentID]?.includeDiagnostics ?? true
+            let incident = ErrorFeedback.capture(
+                .fileRead,
+                reason: .operationFailed,
+                stage: "material-discard",
+                useCachedPreferences: true
+            )
+            let failureDraft = IncidentDraft(incident)
+            failureDraft.includeDocument = false
+            failureDraft.materialContext = nil
+            failureDraft.includeDiagnostics = priorIncludeDiag
+            recoveredDraftDiscardFailures[incidentID] = RecoveredDraftDiscardFailure(
+                incidentID: incidentID,
+                messageKey: "Saved reproduction materials changed on disk. Rescan before discarding.",
+                failureDraft: failureDraft,
+                includeDiagnostics: priorIncludeDiag,
+                requiresRescan: true
+            )
+            setManagedStatusKey("Saved reproduction materials changed on disk. Rescan before discarding.")
             completion?(false)
             return
         }
@@ -3610,7 +3758,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         incidentID: incidentID,
                         messageKey: messageKey,
                         failureDraft: failureDraft,
-                        includeDiagnostics: priorIncludeDiag
+                        includeDiagnostics: priorIncludeDiag,
+                        requiresRescan: inventoryChanged
                     )
                     self.setManagedStatusKey(messageKey)
                 }
@@ -3623,6 +3772,47 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         } else {
             watchdog.cancel()
         }
+    }
+
+    /// H-11: Rescans saved reproduction materials after a stale-revision discard refusal,
+    /// refreshing the row inventory and clearing the stale failure so the user makes a fresh choice.
+    func rescanRecoveredUnsentDraftAfterDiscardFailure(_ incidentID: UUID, completion: (() -> Void)? = nil) {
+        recoveredDraftDiscardFailures.removeValue(forKey: incidentID)
+        reconcileRecoveredUnsentMaterialDraftsOnLaunch(reconcileDiscardTransactions: true) {
+            completion?()
+        }
+    }
+
+    /// H-09: Opens/restores the linked on-disk spill materials for a failed archive report save
+    /// WITHOUT dismissing the failed-save row, so users can inspect and recover both!
+    @discardableResult
+    func restoreLinkedMaterialsForFailedReportSave(
+        _ failedSaveID: UUID,
+        openMaterialsWindow: Bool = true
+    ) -> Bool {
+        guard !isDiscardingDraft,
+              let failedSave = findFailedReportSave(failedSaveID),
+              failedSave.needsMaterialReassembly else {
+            return false
+        }
+        let originID = failedSave.originIncidentID
+        let restoredEnv = DiagnosticEnvironment.current(languagePreference: languagePreferenceProvider())
+        let targetIncident = ErrorIncident.restoredGeneralDraft(id: originID, environment: restoredEnv)
+        let matDraft = IncidentDraft(targetIncident)
+        if let parentNotes = failedSave.parentNotesAtFailure {
+            matDraft.restoreNotes(parentNotes)
+            matDraft.textEditRevision = failedSave.originNotesRevision
+        }
+        if let parentInclude = failedSave.parentIncludeDiagnosticsAtFailure {
+            matDraft.includeDiagnostics = parentInclude
+            matDraft.diagnosticsEditRevision = failedSave.originDiagnosticsRevision
+        }
+        if let hook = openMaterialsWindowHandlerForTesting {
+            hook(matDraft)
+        } else if openMaterialsWindow && !FeedbackPanelStyle.isRunningUnderXCTest {
+            FeedbackMaterialWindow.show(matDraft)
+        }
+        return true
     }
 
     private struct DuplicateSpillVerifyRequest {
@@ -3957,6 +4147,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     latestConsentOverlays: consentOverlays,
                     retainedUnreadableRecords: retainedUnreadable,
                     explicitlyRemovedIDs: removedIDs,
+                    additionalRetiredRecords: retiredRecordsToPersist,
                     spillDir: spillDir,
                     indexURL: indexURL,
                     maxIndexBytes: maxIndexBytes,
@@ -4067,7 +4258,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { completion?(); return }
                 if indexSaved {
-                    self.pendingExplicitlyRemovedFailedSaveIDs.subtract(removedIDs)
+                    // H-07: Only clear `removedIDs` whose retirement tombstone was persisted in
+                    // `retiredRecordsToPersist` or that had no spilled file on disk.
+                    let persistedRetiredIDs = Set(retiredRecordsToPersist.map(\.id))
+                    let stillPendingRetiredIDs = Set(self.pendingRetiredFailedSaveRecords.map(\.id)).subtracting(persistedRetiredIDs)
+                    self.pendingExplicitlyRemovedFailedSaveIDs.subtract(removedIDs.subtracting(stillPendingRetiredIDs))
                     for (committedID, info) in committedPendingByID {
                         self.mutateFailedReportSave(committedID) { item in
                             if item.pendingUnindexedSpillURL != nil {
@@ -6314,9 +6509,15 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         switch materialResult {
                         case .success(let supplement):
                             let combinedBody = baseReportBody + (supplement.markdown ?? "")
+                            // H-10: Trigger verified spill cleanup whenever a verified disk
+                            // inventory exists (even for notes-only recovered drafts whose notes
+                            // were already covered by `baseReportBody`, making `supplement.markdown == nil`),
+                            // while preserving all resource, alternate-diagnostic, and revision guards!
+                            let hasVerifiedSpillInventoryToClean = (supplement.markdown != nil)
+                                || !supplement.exportedInventory.diskEntries.isEmpty
                             writeExportBody(
                                 combinedBody,
-                                supplement.markdown != nil,
+                                hasVerifiedSpillInventoryToClean,
                                 supplement.capturedMaterialEditRevision,
                                 supplement.hasSelectedResources,
                                 supplement.hasDistinctAlternateDiagnostics,
@@ -6652,7 +6853,7 @@ struct FeedbackView: View {
                                             draft.discardRecoveredUnsentDraft(item.incidentID)
                                         }
                                         .controlSize(.small)
-                                        .disabled(draft.isDiscardingDraft || draft.discardingRecoveredDraftIDs.contains(item.incidentID))
+                                        .disabled(draft.isDiscardingDraft || draft.discardingRecoveredDraftIDs.contains(item.incidentID) || !item.hasCompleteFileRevisions)
                                     }
                                     if let discardFailure = draft.recoveredDraftDiscardFailures[item.incidentID] {
                                         VStack(alignment: .leading, spacing: 4) {
@@ -6670,11 +6871,19 @@ struct FeedbackView: View {
                                             )
                                             .font(.caption2)
                                             HStack(spacing: 8) {
-                                                Button(feedbackText("Try Again")) {
-                                                    draft.discardRecoveredUnsentDraft(item.incidentID)
+                                                if discardFailure.requiresRescan {
+                                                    Button(feedbackText("Rescan Saved Materials")) {
+                                                        draft.rescanRecoveredUnsentDraftAfterDiscardFailure(item.incidentID)
+                                                    }
+                                                    .controlSize(.small)
+                                                    .disabled(draft.isDiscardingDraft || draft.discardingRecoveredDraftIDs.contains(item.incidentID))
+                                                } else {
+                                                    Button(feedbackText("Try Again")) {
+                                                        draft.discardRecoveredUnsentDraft(item.incidentID)
+                                                    }
+                                                    .controlSize(.small)
+                                                    .disabled(draft.isDiscardingDraft || draft.discardingRecoveredDraftIDs.contains(item.incidentID))
                                                 }
-                                                .controlSize(.small)
-                                                .disabled(draft.isDiscardingDraft || draft.discardingRecoveredDraftIDs.contains(item.incidentID))
                                                 Button(ErrorFeedback.text("Report This Problem")) {
                                                     draft.reportRecoveredDraftDiscardFailure(item.incidentID, review: false)
                                                 }
@@ -6987,13 +7196,21 @@ struct FeedbackView: View {
                                         )
                                     }
                                     .disabled(draft.inFlightFailedSaveRetryIDs.contains(failedSave.id))
-                                    Button(failedSave.materialsDriftDetected
-                                           ? feedbackText("Copy Current Version")
-                                           : feedbackText("Copy This Snapshot")) {
+                                    Button(isFrozenTextOnlyFallback
+                                           ? feedbackText("Copy Frozen Text Only")
+                                           : (failedSave.materialsDriftDetected
+                                              ? feedbackText("Copy Current Version")
+                                              : feedbackText("Copy This Snapshot"))) {
                                         _ = draft.copyFailedReportSnapshot(
                                             failedSave.id,
                                             allowChangedMaterials: failedSave.materialsDriftDetected
                                         )
+                                    }
+                                    if failedSave.needsMaterialReassembly && !draft.hasLiveParentReportSnapshot(for: failedSave.originIncidentID) {
+                                        Button(feedbackText("Restore Saved Materials")) {
+                                            _ = draft.restoreLinkedMaterialsForFailedReportSave(failedSave.id)
+                                        }
+                                        .disabled(draft.isDiscardingDraft)
                                     }
                                 }
                                 if failedSave.needsMaterialReassembly && failedSave.materialReadFailed {

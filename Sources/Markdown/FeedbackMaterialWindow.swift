@@ -1736,9 +1736,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let enumerator = Self.spillDirectoryEnumeratorForTesting
         let protectedForID = Self.protectedFilenames(for: id)
         let requireExclusive = Self.hasUncertainInventory(for: id)
+        // H-01: Never treat process memory (`preservedStates`) as a surviving duplicate copy
+        // during a termination batch; every saved draft in the batch is a sole durable copy.
         let redundancy = Self.captureQuotaRedundancySnapshot(
             writingIncidentID: id,
-            protectedIncidentFilenames: protectedForID
+            protectedIncidentFilenames: protectedForID,
+            isTerminationBatch: true
         )
         let pendingCleanupDebt = Self.pendingSiblingCleanupFilenames(for: id)
         let arbiter = Self.beginSpillCommitArbiter(for: id)
@@ -1845,7 +1848,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         for: id,
                         mergeWithExisting: !effectiveProtected.isEmpty || !unexpectedSiblings.isEmpty
                     )
-                    if mergeClosedBacking != nil && unexpectedSiblings.isEmpty {
+                    // H-04: Record verified disk backing for EVERY clean standalone quit save
+                    // (including the initial notes-only save when `mergeClosedBacking == nil`) so
+                    // a cancelled quit reuses or conditionally replaces it on the next quit instead
+                    // of spawning duplicate conflict files.
+                    if unexpectedSiblings.isEmpty && failedRetirements.isEmpty {
                         Self.closedVerifiedBackingByIncident[id] = ClosedVerifiedSpillBacking(
                             filename: wroteURL.lastPathComponent,
                             stateVersion: effectiveState.stateVersion,
@@ -3039,25 +3046,24 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     return
                 }
 
-                // H26-03 & H33-01: Verify EVERY existing disk file under `.spill.lock` against
-                // the expected exported inventory OR earlier-session unclaimed inventory so files
-                // written/modified after scan or export are NEVER deleted!
+                // H26-03, H33-01 & H-02: Verify EVERY existing disk file under `.spill.lock`
+                // against the expected exported inventory OR earlier-session unclaimed inventory
+                // requiring complete per-file `lstat` revisions so a missing scan revision can
+                // never fall back to filename-only matching and delete a newer replacement!
                 let verifyExportedInventoryIfNeeded: ([URL]) -> Bool = { existingURLs in
                     if let expectedUnclaimed = expectedUnclaimedDiskInventory {
                         let actualNames = Set(existingURLs.map(\.lastPathComponent))
-                        var metadataMatches = (actualNames == expectedUnclaimed.filenames)
+                        var metadataMatches = expectedUnclaimed.hasCompleteFileRevisions
+                            && (actualNames == expectedUnclaimed.filenames)
                             && (existingURLs.count == expectedUnclaimed.fileCount)
-                        if metadataMatches && !expectedUnclaimed.fileRevisions.isEmpty {
-                            if actualNames != Set(expectedUnclaimed.fileRevisions.keys) {
-                                metadataMatches = false
-                            } else {
-                                for fileURL in existingURLs {
-                                    guard let expectedRev = expectedUnclaimed.fileRevisions[fileURL.lastPathComponent],
-                                          let actualRev = PrivateFileWriter.lstatRevision(at: fileURL),
-                                          actualRev == expectedRev else {
-                                        metadataMatches = false
-                                        break
-                                    }
+                            && (actualNames == Set(expectedUnclaimed.fileRevisions.keys))
+                        if metadataMatches {
+                            for fileURL in existingURLs {
+                                guard let expectedRev = expectedUnclaimed.fileRevisions[fileURL.lastPathComponent],
+                                      let actualRev = PrivateFileWriter.lstatRevision(at: fileURL),
+                                      actualRev == expectedRev else {
+                                    metadataMatches = false
+                                    break
                                 }
                             }
                         }
@@ -3771,6 +3777,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let latestModifiedAt: Date
         let filenames: Set<String>
         let fileRevisions: [String: BoundedFileReader.FileRevisionSnapshot]
+        /// True ONLY when every scanned filename has a captured `FileRevisionSnapshot` (`lstat`) (H-02).
+        var hasCompleteFileRevisions: Bool {
+            !filenames.isEmpty
+                && fileRevisions.count == filenames.count
+                && Set(fileRevisions.keys) == filenames
+        }
 
         init(
             incidentID: UUID,
@@ -3868,6 +3880,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         existing.names.insert(name)
                         if let rev = PrivateFileWriter.lstatRevision(at: item.url) {
                             existing.revisions[name] = rev
+                        } else {
+                            // H-02: Require a valid `lstat` revision for EVERY scanned spill file;
+                            // missing revisions mark the scan incomplete and block destructive Discard.
+                            scanStatus = .partialOrFailed
+                            if scanError == nil {
+                                scanError = NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                            }
                         }
                         grouped[id] = existing
                     }
@@ -3908,6 +3927,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             existing.names.insert(name)
                             if let rev = PrivateFileWriter.lstatRevision(at: url) {
                                 existing.revisions[name] = rev
+                            } else {
+                                // H-02: Missing `lstat` revision marks scan incomplete and blocks Discard.
+                                scanStatus = .partialOrFailed
+                                if scanError == nil {
+                                    scanError = NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                                }
                             }
                             grouped[id] = existing
                         } catch {
@@ -4055,7 +4080,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// `.alreadyPreserved`) and verified RAM-backed duplicate versions (H15-06, H15-16, H16-02, H21-02).
     private static func captureQuotaRedundancySnapshot(
         writingIncidentID: UUID,
-        protectedIncidentFilenames: Set<String>
+        protectedIncidentFilenames: Set<String>,
+        isTerminationBatch: Bool = false
     ) -> QuotaRedundancySnapshot {
         var protectedFilenames: Set<String> = []
         for (_, record) in spillProtectionByIncident {
@@ -4073,15 +4099,23 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
         }
 
+        // H-01: During a termination batch (or whenever any termination spill save is active),
+        // process memory (`preservedStates`) will NOT survive exit — never count it as a
+        // duplicate copy eligible for quota eviction!
+        let hasActiveTerminationSaves = isTerminationBatch
+            || !activeStandaloneTerminationSpillByIncident.isEmpty
+            || !pendingFollowUpTerminationSpillByIncident.isEmpty
         var backedVersionByFilename: [String: UUID] = [:]
         var backedVersionByIncidentPrefix: [String: UUID] = [:]
-        for (incID, state) in preservedStates {
-            guard let version = state.stateVersion else { continue }
-            let primaryName = primarySpillFilename(for: incID)
-            if !protectedFilenames.contains(primaryName) {
-                backedVersionByFilename[primaryName] = version
+        if !hasActiveTerminationSaves {
+            for (incID, state) in preservedStates {
+                guard let version = state.stateVersion else { continue }
+                let primaryName = primarySpillFilename(for: incID)
+                if !protectedFilenames.contains(primaryName) {
+                    backedVersionByFilename[primaryName] = version
+                }
+                backedVersionByIncidentPrefix[incID.uuidString] = version
             }
-            backedVersionByIncidentPrefix[incID.uuidString] = version
         }
         return QuotaRedundancySnapshot(
             protectedFilenames: protectedFilenames,
@@ -4543,6 +4577,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         spillProtectionByIncident.removeAll()
         activeEditorAdoptedSlotVersions.removeAll()
         closedVerifiedBackingByIncident.removeAll()
+        liveSessionDiagnosticsToggleIncidents.removeAll()
         activeStandaloneTerminationSpillByIncident.removeAll()
         pendingFollowUpTerminationSpillByIncident.removeAll()
         incidentsWithSpillFiles.removeAll()
@@ -4660,8 +4695,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// Preserves the missing backing filename after the user chooses Keep Open so subsequent close
     /// re-prompts or quit saves a fresh version until explicit deletion acceptance or durable save (`H26-18`).
     private var pendingMissingBackingFilename: String? = nil
+    /// Tracks incident IDs whose diagnostics inclusion was explicitly toggled in this live session
+    /// (from either the parent report window or the materials window), so even closing/reopening
+    /// the materials window before decoding unreadable disk files preserves the live session choice (`H-03`).
+    private static var liveSessionDiagnosticsToggleIncidents: Set<UUID> = []
+
+    static func recordLiveSessionDiagnosticsToggle(for incidentID: UUID) {
+        liveSessionDiagnosticsToggleIncidents.insert(incidentID)
+    }
+
+    static func clearLiveSessionDiagnosticsToggle(for incidentID: UUID) {
+        liveSessionDiagnosticsToggleIncidents.remove(incidentID)
+    }
+
     /// True once the user explicitly changed diagnostics inclusion in this live session so a
-    /// restored spill with a higher numeric revision from a previous launch cannot reverse it (`H25-09`).
+    /// restored spill with a higher numeric revision from a previous launch cannot reverse it (`H25-09`, `H-03`).
     private var sessionDiagnosticsToggleModified = false
     /// Tracks revisions inherited purely from a provisional or explicit saved-version load (as
     /// opposed to genuine subsequent user or live-parent edits) so choosing another saved version
@@ -4919,6 +4967,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         spillProtectionByIncident.removeAll()
         activeEditorAdoptedSlotVersions.removeAll()
         closedVerifiedBackingByIncident.removeAll()
+        liveSessionDiagnosticsToggleIncidents.removeAll()
         activeStandaloneTerminationSpillByIncident.removeAll()
         pendingFollowUpTerminationSpillByIncident.removeAll()
         incidentsWithSpillFiles.removeAll()
@@ -5433,6 +5482,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         self.draft = draft
         self.handoffRevision = draft.materialRevision
         let id = draft.incident.id
+        self.sessionDiagnosticsToggleModified = Self.liveSessionDiagnosticsToggleIncidents.contains(id)
         let restoredFromMemory = Self.preservedStates[id] ?? Self.spillingEvictedStates[id]
         if let preserved = restoredFromMemory {
             self.activeSnapshotID = preserved.activeSnapshotID ?? preserved.stateVersion ?? UUID()
@@ -6888,6 +6938,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     // 4. Always persist merged result durably on disk when reconciling disk files (`H24-04`).
                     // 5. Commit irrevocably via `SpillCommitArbiter` BEFORE retiring verified predecessors (`H24-01`, `H24-07`, `H25-03`).
                     self.commitCurrentEditorText()
+                    // H-03: Rebase above ALL decoded disk versions first, then promote ANY live
+                    // session diagnostics toggle (from either the parent or materials window)
+                    // strictly above that disk baseline before merging so an explicit opt-out
+                    // during an unreadable first probe is never overridden by an older opt-in!
+                    let maxDecodedDiskRev = restoredItems.map { Self.maxPersistedEditRevision(in: $0.state) }.max() ?? 0
+                    ErrorFeedback.rebaseEditRevision(for: id, atLeast: maxDecodedDiskRev)
                     if self.sessionDiagnosticsToggleModified {
                         self.draft.diagnosticsEditRevision = max(
                             self.draft.diagnosticsEditRevision,
@@ -7098,6 +7154,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         self.updateFiles()
                         self.updateActionAvailability()
                         self.syncSpillRecoveryVisibility()
+                        // H-05: Deliver the final adopted Keep Both fields back to the parent store
+                        // via the revision-checked adoption path (preserving concurrent parent edits)
+                        // for BOTH normal and watchdog-confirmed commits!
+                        GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(from: self.draft)
                         return localEditsChanged
                     }
 
@@ -7856,18 +7916,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         hasUserEditedLocalMaterials = true
         activeSnapshotID = UUID()
         resourceSelectionRevision &+= 1
-        // Detach any obsolete slow-volume resource validation immediately on selection edit (H10-47).
-        validatingResourceSelectionRevision = nil
-        activeResourceValidationWatchdog?.cancel()
-        activeResourceValidationWatchdog = nil
-        // Abandoning an in-flight document load via text edit clears its busy status and re-enables actions (H8-27).
-        if isChoosingDocument {
-            isChoosingDocument = false
-            activeDocumentChooseToken &+= 1
-            activeDocumentChooseWatchdog?.cancel()
-            activeDocumentChooseWatchdog = nil
-            clearBusyDocumentStatus()
-        }
+        // H-13: Reuse full cancellation + queued waiter withdrawal on edit (not just timer/UI cancel)
+        // so superseded document reads and resource validations stop reading and vacate queued waiters.
+        cancelActiveDocumentAndResourceOperations()
         // After a failed document replacement (documentSlot == nil), pasting or typing into the
         // editor must NEVER silently overwrite a non-empty existing sample (H9-37):
         // - If `sampleSlot.text` is empty, route into sample mode so Save/Open immediately work.
@@ -7906,6 +7957,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             cancelPendingCloseLeavingWindowOpen()
         }
         sessionDiagnosticsToggleModified = true
+        Self.liveSessionDiagnosticsToggleIncidents.insert(draft.incident.id)
         provisionalDiagToggleRevision = nil
         draft.includeDiagnostics = include.state == .on
         draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
@@ -7981,10 +8033,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         if shouldAdoptDiagnosticsChoice {
             if draft.includeDiagnostics != incoming.includeDiagnostics ||
                 draft.diagnosticsEditRevision != incoming.diagnosticsEditRevision {
+                let toggledInclusion = (draft.includeDiagnostics != incoming.includeDiagnostics)
+                    || (incoming.explicitDiagnosticsChoice && incoming.diagnosticsEditRevision > draft.diagnosticsEditRevision)
                 draft.includeDiagnostics = incoming.includeDiagnostics
                 draft.diagnosticsEditRevision = max(draft.diagnosticsEditRevision, incoming.diagnosticsEditRevision)
                 draft.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice || incoming.explicitDiagnosticsChoice
                 provisionalDiagToggleRevision = nil
+                // H-03: Track live session diagnostics toggle choices arriving from the parent
+                // report window too so Keep Both promotes them above older disk revisions.
+                if toggledInclusion {
+                    sessionDiagnosticsToggleModified = true
+                    Self.liveSessionDiagnosticsToggleIncidents.insert(draft.incident.id)
+                }
                 stateChanged = true
             }
         }
@@ -8059,6 +8119,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         validatingResourceSelectionRevision = nil
         activeResourceValidationWatchdog?.cancel()
         activeResourceValidationWatchdog = nil
+        // H-13: Cancel active physical workers cooperatively and withdraw queued slot waiters
+        // on edit, mode switch, and draft switch (slots still release only when workers exit).
+        activeResourceValidationCancelFlag?.cancel()
+        activeResourceValidationCancelFlag = nil
+        if let resWaiter = pendingResourceSlotWaiterID {
+            pendingResourceSlotWaiterID = nil
+            Self.cancelQueuedMaterialReadSlotWaiter(resWaiter)
+        }
+        pendingCoalescedResourceValidation = nil
+        activeDocumentChooseCancelFlag?.cancel()
+        activeDocumentChooseCancelFlag = nil
+        if let docWaiter = pendingDocumentSlotWaiterID {
+            pendingDocumentSlotWaiterID = nil
+            Self.cancelQueuedMaterialReadSlotWaiter(docWaiter)
+        }
+        pendingCoalescedDocumentURL = nil
         if isChoosingDocument || activeDocumentChooseWatchdog != nil {
             isChoosingDocument = false
             activeDocumentChooseToken &+= 1
@@ -8121,7 +8197,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         updateFiles()
     }
 
-    private func commitChosenDocumentResult(_ result: Result<FeedbackReproduction.Snapshot, Error>, url: URL) {
+    private func commitChosenDocumentResult(
+        _ result: Result<FeedbackReproduction.Snapshot, Error>,
+        url: URL,
+        preclassifiedReason: IncidentReason? = nil
+    ) {
         switch result {
         case .success(let snapshot):
             let newSlot = MaterialSlot(
@@ -8211,12 +8291,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             mode.selectItem(at: 1)
             source.string = ""
             setStatus(.key("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample."))
-            // Capture safe material-read incident without attaching the failed document (H10-49).
+            // Capture safe material-read incident without performing synchronous filesystem probes on main (H10-49, H-12).
+            let resolvedReason = preclassifiedReason ?? DocumentOpenSupport.failureReason(for: error, url: nil)
             let incident = ErrorFeedback.capture(
                 DocumentOpenSupport.failureKind(for: error),
                 error: error,
-                reason: DocumentOpenSupport.failureReason(for: error, url: url),
-                stage: "material-read"
+                reason: resolvedReason,
+                stage: "material-read",
+                useCachedPreferences: true
             )
             recordOperationFailure(incident)
             syncSpillRecoveryVisibility()
@@ -8232,7 +8314,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         resourceSelectionRevision &+= 1
         validatingResourceSelectionRevision = nil
         invalidatePendingZIP(clearStatusMessage: false)
-        commitChosenDocumentResult(Result { try FeedbackReproduction.document(url) }, url: url)
+        commitChosenDocumentResult(Result<FeedbackReproduction.Snapshot, Error> { try FeedbackReproduction.document(url) }, url: url, preclassifiedReason: nil)
     }
 
     /// Exposed internally for deterministic testing of async document replacement races (H6-05).
@@ -8312,6 +8394,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     }
                     return try FeedbackReproduction.document(targetURL, shouldCancel: { cancelFlag.isCancelled })
                 }
+                // H-12: Classify document read errors OFF-MAIN before hopping to MainActor so a
+                // stalled volume never blocks the UI thread in `DocumentOpenSupport.failureReason`.
+                let offMainReason: IncidentReason?
+                if case .failure(let readErr) = result, !cancelFlag.isCancelled {
+                    offMainReason = DocumentOpenSupport.failureReason(for: readErr, url: targetURL)
+                } else {
+                    offMainReason = nil
+                }
                 DispatchQueue.main.async {
                     guard let self else { return }
                     guard self.activeDocumentChooseToken == chooseToken else { return }
@@ -8331,7 +8421,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     let hadUntouchedPendingClose = self.pendingCloseAfterBusyOperation
                         && (self.pendingCloseFingerprint == nil || self.pendingCloseFingerprint == self.currentPersistedEditFingerprint())
                     self.invalidatePendingZIP(clearStatusMessage: false)
-                    self.commitChosenDocumentResult(result, url: targetURL)
+                    self.commitChosenDocumentResult(result, url: targetURL, preclassifiedReason: offMainReason)
                     if hadUntouchedPendingClose && self.lastFailureIncident == nil {
                         self.pendingCloseFingerprint = self.currentPersistedEditFingerprint()
                         self.resumePendingCloseIfReady()
@@ -9950,7 +10040,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         let redundancy = Self.captureQuotaRedundancySnapshot(
             writingIncidentID: id,
-            protectedIncidentFilenames: protectedForIncident
+            protectedIncidentFilenames: protectedForIncident,
+            isTerminationBatch: true
         )
         let reader = Self.spillFileReaderForTesting
         let writer = Self.spillFileWriterForTesting

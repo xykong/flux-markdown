@@ -1673,6 +1673,13 @@ enum QuickLookRegistration {
                   prior == "disabled" || prior == "default" || prior == "absent" else {
                 return false
             }
+            // H-17: Require a nonempty absolute `expectedExtensionPath` on schema-v2 pending
+            // election rollback so a malformed/non-string path never falls back to pathless legacy matching!
+            guard let extPath = json["expectedExtensionPath"] as? String,
+                  !extPath.isEmpty,
+                  extPath.hasPrefix("/") else {
+                return false
+            }
         }
 
         if !editorsRestored {
@@ -2066,24 +2073,32 @@ enum QuickLookRegistration {
             } else if rollbackState == "pending" || (wroteElection && !terminalSafeStates.contains(rollbackState ?? "")) {
                 if let priorElection = json["priorPluginElection"] as? String,
                    priorElection == "disabled" || priorElection == "default" || priorElection == "absent" {
-                    let resolvedExtURL: URL? = expectedExtensionURL
-                        ?? (json["expectedExtensionPath"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-                    switch reconcilePluginElectionRollback(
-                        priorElection: priorElection,
-                        expectedExtension: resolvedExtURL,
-                        relocatedExtension: relocatedExtensionURL,
-                        acceptDivergentDisabledElection: acceptDivergentDisabledElection,
-                        runner: runner
-                    ) {
-                    case .reconciled:
-                        json["wrotePluginElection"] = false
-                        json["pluginElectionRollbackState"] = "retired"
-                        ledgerMutated = true
-                    case .divergentDisabledElection:
+                    let parsedExpectedExtURL: URL? = (json["expectedExtensionPath"] as? String)
+                        .flatMap { (!$0.isEmpty && $0.hasPrefix("/")) ? URL(fileURLWithPath: $0) : nil }
+                    let resolvedExtURL: URL? = expectedExtensionURL ?? parsedExpectedExtURL
+                    // H-17: For schema v2+, never fall back to pathless legacy election matching
+                    // when `expectedExtensionPath` is missing or malformed; keep pathless compatibility
+                    // strictly isolated to legacy v1 ledgers.
+                    if (schemaVersion ?? 1) >= 2 && resolvedExtURL == nil {
                         allReconciled = false
-                        divergentDisabledElectionOnly = nonElectionReconciled
-                    case .unresolved:
-                        allReconciled = false
+                    } else {
+                        switch reconcilePluginElectionRollback(
+                            priorElection: priorElection,
+                            expectedExtension: resolvedExtURL,
+                            relocatedExtension: relocatedExtensionURL,
+                            acceptDivergentDisabledElection: acceptDivergentDisabledElection,
+                            runner: runner
+                        ) {
+                        case .reconciled:
+                            json["wrotePluginElection"] = false
+                            json["pluginElectionRollbackState"] = "retired"
+                            ledgerMutated = true
+                        case .divergentDisabledElection:
+                            allReconciled = false
+                            divergentDisabledElectionOnly = nonElectionReconciled
+                        case .unresolved:
+                            allReconciled = false
+                        }
                     }
                 } else {
                     // H17-29: Missing or unrecognized `priorPluginElection` on an active pending rollback
@@ -3929,7 +3944,14 @@ final class QuickLookRepairController {
                 self.running = false
                 self.markRepairFinished()
                 if !result.succeeded {
-                    let presentation = Self.failurePresentation(for: result, retry: { self.show() })
+                    // H-18: Route manual "Keep Disabled Setting" directly to startup reconciliation
+                    // with explicit acceptance instead of re-entering `show()` in a failure loop.
+                    let retryAction: () -> Void = (result.failureStage == "repair-startup-recovery-divergent-election")
+                        ? { [weak self] in
+                            self?.runStartupReconciliation(acceptDivergentDisabledElection: true)
+                        }
+                        : { self.show() }
+                    let presentation = Self.failurePresentation(for: result, retry: retryAction)
                     ErrorFeedback.present(
                         presentation.incident,
                         guidance: presentation.guidance,
