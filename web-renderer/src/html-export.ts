@@ -5,7 +5,14 @@ import { originalDisplayForCollapsedQuote } from './blockquote-collapse';
 import { escapeHtml, MAX_EXPORT_FRONTMATTER_YAML_CHARS } from './frontmatter';
 import { FrontMatterTruncatedExportError } from './export-readiness';
 import { createUnambiguousAnchorResolver } from './anchor-navigation';
-import { parseSrcset, preservedSVGFragment, relativeImageSource, splitLocalImageSuffix } from './image-source';
+import {
+    parseSrcset,
+    precedingPictureSources,
+    preservedSVGFragment,
+    relativeImageSource,
+    splitLocalImageSuffix,
+    SUPPORTED_PICTURE_SOURCE_TYPES,
+} from './image-source';
 import { originalDiagramSource } from './diagram-source-store';
 import { cloneWithOriginMap, isRendererOwned } from './renderer-owned';
 import { rendererLabelsForLanguage } from './renderer-strings';
@@ -769,12 +776,6 @@ function buildCleanPreviewCloneDom(
         }
     };
 
-    const SUPPORTED_PICTURE_SOURCE_TYPES = new Set([
-        'image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp',
-        'image/svg+xml', 'image/avif', 'image/apng', 'image/bmp',
-        'image/x-icon', 'image/vnd.microsoft.icon',
-    ]);
-
     const isUsablePictureSource = (source: HTMLSourceElement, selectedURL: string): boolean => {
         const ss = (source.getAttribute('srcset') || '').trim();
         if (!ss) return false;
@@ -816,7 +817,8 @@ function buildCleanPreviewCloneDom(
             if (!img) return;
             const origImg = origins.get(img);
             const selectedURL = origImg instanceof HTMLImageElement ? (origImg.currentSrc || '').trim() : '';
-            const sourceChildren = Array.from(picture.children).filter((c): c is HTMLSourceElement => c.tagName === 'SOURCE');
+            // F-12: Only direct `<source>` siblings before `img` participate in HTML `<picture>` selection.
+            const sourceChildren = precedingPictureSources(picture, img);
             const selectedMatchesAnySource = !!selectedURL && sourceChildren.some(child => {
                 const ss = (child.getAttribute('srcset') || '').trim();
                 return !!ss && parseSrcset(ss).some(c => matchesSelectedURL(c.url, selectedURL));
@@ -989,13 +991,14 @@ function buildCleanPreviewCloneDom(
         const imgsWithOriginalCandidates = new Set<HTMLImageElement>();
         const imgsWithDroppedLocal = new Set<HTMLImageElement>();
         const picturesWithDroppedLocal = new Set<Element>();
-        const pictureSelectedMeta = new WeakMap<Element, { selectedURL: string; browserRejectedAllSources: boolean }>();
+        const pictureSelectedMeta = new WeakMap<Element, { img: HTMLImageElement; selectedURL: string; browserRejectedAllSources: boolean }>();
         clone.querySelectorAll<HTMLPictureElement>('picture').forEach(picture => {
             const img = Array.from(picture.children).find((c): c is HTMLImageElement => c.tagName === 'IMG') ?? picture.querySelector('img');
             if (!img) return;
             const origImg = origins.get(img);
             const selectedURL = origImg instanceof HTMLImageElement ? (origImg.currentSrc || '').trim() : '';
-            const sourceChildren = Array.from(picture.children).filter((c): c is HTMLSourceElement => c.tagName === 'SOURCE');
+            // F-12: Only direct `<source>` siblings before `img` participate in HTML `<picture>` selection.
+            const sourceChildren = precedingPictureSources(picture, img);
             const selectedMatchesAnySource = !!selectedURL && sourceChildren.some(child => {
                 const ss = (child.getAttribute('srcset') || '').trim();
                 return !!ss && parseSrcset(ss).some(c => matchesSelectedURL(c.url, selectedURL));
@@ -1007,17 +1010,17 @@ function buildCleanPreviewCloneDom(
                 (!!imgAttrSrcset && parseSrcset(imgAttrSrcset).some(c => matchesSelectedURL(c.url, selectedURL)))
             );
             pictureSelectedMeta.set(picture, {
+                img,
                 selectedURL,
                 browserRejectedAllSources: selectedMatchesImg && !selectedMatchesAnySource,
             });
         });
         const pictureUsableSources = (pic: Element): HTMLSourceElement[] => {
             const meta = pictureSelectedMeta.get(pic);
-            if (meta?.browserRejectedAllSources) return [];
-            const selectedURL = meta?.selectedURL ?? '';
-            return Array.from(pic.children).filter(
-                (child): child is HTMLSourceElement =>
-                    child.tagName === 'SOURCE' && isUsablePictureSource(child as HTMLSourceElement, selectedURL)
+            if (!meta || meta.browserRejectedAllSources) return [];
+            const selectedURL = meta.selectedURL;
+            return precedingPictureSources(pic, meta.img).filter(
+                child => isUsablePictureSource(child, selectedURL)
             );
         };
 

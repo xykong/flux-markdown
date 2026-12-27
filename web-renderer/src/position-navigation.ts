@@ -5,6 +5,8 @@ export interface SourceLineLookupOptions {
     progressiveDirection?: 'none' | 'append' | 'prepend';
     /** Returns true when an unmounted progressive slice or relocated footnote still covers `line` (W26-05). */
     hasPendingLine?: (line: number) => boolean;
+    /** Require an exact covering block instead of clamping to a neighboring or final row (F-03). */
+    exactOnly?: boolean;
 }
 
 export function findSourceLineTarget(
@@ -33,6 +35,7 @@ export function findSourceLineTarget(
         return range(a) - range(b) || (a.contains(b) ? 1 : b.contains(a) ? -1 : 0);
     });
     if (covering.length) return covering[0];
+    if (options?.exactOnly) return null;
     const progressive = options?.progressiveDirection ?? 'none';
     if (progressive !== 'none' && options?.hasPendingLine?.(line)) {
         // An unmounted slice (e.g. relocated `<section class="footnotes">` at document end) holds

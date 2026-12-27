@@ -18,6 +18,7 @@ import {
     filePathToBaseHref,
     isAbsoluteLocalImageSource,
     isLocalFileURL,
+    isProvablyInactivePictureSource,
     isRemoteImageSource,
     isValidSrcsetWidthDescriptor,
     parseSrcset,
@@ -192,7 +193,11 @@ import {
     renderTypstDiagrams,
     refreshThemeDependentDiagrams,
     copySourceRange,
+    extractCodeElementText,
+    isExplicitlyHiddenDiagramSource,
+    transferAuthoredDiagramAttributes,
 } from './diagram-engines';
+import { readingRect } from './reading-geometry';
 import type { RenderLifecycleStatus, RenderOptions, RenderResult, RenderStatusSnapshot } from './render-types';
 
 export { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './mermaid-preprocess';
@@ -978,7 +983,7 @@ function buildMd(
                 extractHtmlIds(token.content, line);
             } else if (token.type === 'inline' && Array.isArray(token.children)) {
                 for (const child of token.children) {
-                    if (child.type === 'html_inline' && child.content) {
+                    if ((child.type === 'html_inline' || child.type === 'flux_mathml_inline') && child.content) {
                         extractHtmlIds(child.content, line);
                     }
                 }
@@ -3074,7 +3079,7 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
     // Map normalized candidate URLs back to their author-written source strings per <picture>/<img>
     // so failure recovery checks the actual failing `currentSrc` rather than an unused candidate.
     const pictureCandidateOrigins = new WeakMap<Element, Map<string, string>>();
-    const pictureSourcesMeta = new WeakMap<Element, Map<Element, { conditional: boolean; candidates: string[] }>>();
+    const pictureSourcesMeta = new WeakMap<Element, Map<Element, { conditional: boolean; inactive: boolean; candidates: string[] }>>();
 
     const registerCandidateOrigin = (map: Map<string, string>, rawUrl: string, resolvedUrl: string) => {
         map.set(resolvedUrl, rawUrl);
@@ -3096,11 +3101,12 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         if (picture && map) pictureCandidateOrigins.set(picture, map);
         const parsed = parseSrcset(srcset);
         if (picture) {
-            const metaByEl = pictureSourcesMeta.get(picture) ?? new Map<Element, { conditional: boolean; candidates: string[] }>();
+            const metaByEl = pictureSourcesMeta.get(picture) ?? new Map<Element, { conditional: boolean; inactive: boolean; candidates: string[] }>();
             const rawMedia = (sourceEl.getAttribute('media') || '').trim().toLowerCase();
             const rawType = (sourceEl.getAttribute('type') || '').trim();
-            const conditional = Boolean((rawMedia && rawMedia !== 'all') || rawType);
-            metaByEl.set(sourceEl, { conditional, candidates: parsed.map(c => c.url) });
+            const inactive = isProvablyInactivePictureSource(sourceEl);
+            const conditional = Boolean((rawMedia && rawMedia !== 'all' && rawMedia !== 'only all') || rawType);
+            metaByEl.set(sourceEl, { conditional, inactive, candidates: parsed.map(c => c.url) });
             pictureSourcesMeta.set(picture, metaByEl);
         }
         if (parsed.some(c => relativeImageSource(c.url))) {
@@ -3252,7 +3258,7 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
                     if (child === img) break;
                     if (child.tagName !== 'SOURCE') continue;
                     const meta = sourceMap.get(child);
-                    if (!meta || meta.candidates.length === 0) continue;
+                    if (!meta || meta.inactive || meta.candidates.length === 0) continue;
                     reachableCandidates.push(...meta.candidates);
                     if (!meta.conditional) {
                         fallbackReachable = false;
@@ -4536,7 +4542,7 @@ async function renderMarkdownImpl(
         const mermaidBlocks = enableMermaid
             ? Array.from(tempDiv.querySelectorAll('pre > code.language-mermaid')).filter(block => {
                 const pre = block.parentElement;
-                return !!pre && soleCodeChild(pre) === block;
+                return !!pre && soleCodeChild(pre) === block && !isExplicitlyHiddenDiagramSource(pre, block);
             })
             : [];
 
@@ -4545,12 +4551,13 @@ async function renderMarkdownImpl(
             if (pre) {
                 const div = document.createElement('div');
                 div.classList.add('mermaid');
-                div.textContent = block.textContent || '';
-                rememberDiagramSource(div, 'mermaid', div.textContent);
+                const rawMermaid = extractCodeElementText(block);
+                div.textContent = rawMermaid;
+                rememberDiagramSource(div, 'mermaid', rawMermaid);
                 // Keep internal Mermaid render identifiers out of the public `id` fragment namespace
                 // so a Mermaid chart never steals a Markdown heading anchor like `#mermaid-1-0` (W20-13).
                 div.dataset.mermaidRenderId = `flux-mermaid-${callId}-${index}`;
-                copySourceRange(pre, div);
+                transferAuthoredDiagramAttributes(pre, block, div);
                 pre.replaceWith(div);
             }
         });
@@ -6028,15 +6035,20 @@ window.navigateDocumentPosition = function (position: DocumentPosition): boolean
         ? resolveAnchorForCurrentGeneration(position.anchor)
         : null;
     if (anchorResolution?.deferred) return false;
+    const isTsvPreview = document.documentElement.getAttribute('data-document-format') === 'tsv'
+        && !root.classList.contains('source-mode')
+        && !root.querySelector('pre[data-tsv-source="true"]');
     const target = position.line !== undefined
         ? findSourceLineTarget(root, position.line, {
             progressiveDirection: pendingProgressiveDirection,
             hasPendingLine: progressiveActive ? hasPendingProgressiveLine : undefined,
+            exactOnly: isTsvPreview,
         })
         : anchorResolution?.element ?? null;
     if (!target || !root.contains(target)) {
-        // F-12: Support exact line jumps inside TSV Source view (`<pre data-tsv-source="true">`)
-        // via bounded UTF-16 line-to-offset resolution without altering tabs, newlines, or copy/export text.
+        // F-12 & R42 F-04: Support exact line jumps inside TSV Source view (`<pre data-tsv-source="true">`)
+        // using zoom-normalized `readingRect` coordinates and the live `--reading-scroll-top` inset
+        // without altering tabs, newlines, or copy/export text.
         if (position.line !== undefined) {
             const tsvPre = root.querySelector<HTMLPreElement>('pre[data-tsv-source="true"]');
             if (tsvPre && root.contains(tsvPre)) {
@@ -6053,20 +6065,29 @@ window.navigateDocumentPosition = function (position: DocumentPosition): boolean
                 if (!textRange) return false;
                 pendingProgressiveAnchorClick = null;
                 revealCollapsedAncestors(tsvPre, { focus: false });
-                const hasLayout = root.getBoundingClientRect().height > 0;
-                const preRect = tsvPre.getBoundingClientRect();
+                const hasLayout = readingRect(root).height > 0;
+                const preRect = readingRect(tsvPre);
                 const rangeRect = typeof textRange.getBoundingClientRect === 'function'
-                    ? textRange.getBoundingClientRect()
+                    ? readingRect(textRange)
                     : preRect;
-                let targetTop: number;
+                const rawScrollInset = parseFloat(
+                    document.documentElement.style.getPropertyValue('--reading-scroll-top')
+                    || (typeof getComputedStyle === 'function'
+                        ? getComputedStyle(document.documentElement).getPropertyValue('--reading-scroll-top')
+                        : '')
+                    || ''
+                );
+                const scrollTopInset = Number.isFinite(rawScrollInset) && rawScrollInset > 0 ? rawScrollInset : 0;
+                let rawTop: number;
                 if (hasLayout && (rangeRect.height > 0 || rangeRect.width > 0)) {
-                    targetTop = Math.max(0, Math.round(rangeRect.top + window.scrollY));
+                    rawTop = rangeRect.top + window.scrollY;
                 } else if (hasLayout && preRect.height > 0 && span.totalLines > 0) {
                     const lineStep = preRect.height / span.totalLines;
-                    targetTop = Math.max(0, Math.round(preRect.top + window.scrollY + span.localIndex * lineStep));
+                    rawTop = preRect.top + window.scrollY + span.localIndex * lineStep;
                 } else {
-                    targetTop = Math.max(0, Math.round(preRect.top + window.scrollY));
+                    rawTop = preRect.top + window.scrollY;
                 }
+                const targetTop = Math.max(0, Math.round(rawTop - scrollTopInset));
                 const requestedLeft = window.scrollX;
                 if (typeof window.scrollTo === 'function') {
                     try { window.scrollTo({ top: targetTop, left: requestedLeft, behavior: 'auto' }); }

@@ -655,6 +655,83 @@ export function copySourceRange(from: Element, to: Element): void {
 }
 
 /**
+ * Extracts literal diagram source text from a `<code>` subtree while preserving real `<br>`
+ * elements as line feeds (`\n`) and keeping escaped `&lt;br&gt;` text nodes verbatim (F-01).
+ */
+export function extractCodeElementText(node: Node): string {
+    if (node.nodeType === Node.TEXT_NODE) {
+        return node.nodeValue || '';
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+        return '';
+    }
+    const el = node as Element;
+    if (el.tagName === 'BR') {
+        return '\n';
+    }
+    let text = '';
+    for (const child of Array.from(el.childNodes)) {
+        text += extractCodeElementText(child);
+    }
+    return text;
+}
+
+/**
+ * Returns true when an author explicitly hid a raw HTML diagram source block (`hidden` or
+ * `aria-hidden="true"` on `<pre>` or `<code>`), so diagram conversion never reveals hidden
+ * content in Preview or HTML export (F-02).
+ */
+export function isExplicitlyHiddenDiagramSource(pre: Element, block: Element): boolean {
+    return pre.hasAttribute('hidden')
+        || pre.getAttribute('aria-hidden') === 'true'
+        || block.hasAttribute('hidden')
+        || block.getAttribute('aria-hidden') === 'true';
+}
+
+/**
+ * Ensures any secondary authored anchor (`<code id="...">` distinct from `<pre id="...">`) stays
+ * mounted inside `wrapper` across initial render and theme refreshes without duplicating IDs (F-02).
+ */
+export function syncAuthoredSecondaryAnchor(wrapper: Element): void {
+    const secondaryId = (wrapper.getAttribute('data-authored-secondary-id') || '').trim();
+    if (!secondaryId || wrapper.getAttribute('id') === secondaryId) return;
+    const existing = Array.from(wrapper.children).find(
+        c => c.getAttribute('data-flux-authored-anchor') === 'true' && c.getAttribute('id') === secondaryId
+    );
+    if (existing) return;
+    const anchor = document.createElement('span');
+    anchor.setAttribute('id', secondaryId);
+    anchor.setAttribute('data-flux-authored-anchor', 'true');
+    anchor.setAttribute('style', 'display:block;height:0;margin:0;padding:0;overflow:hidden;pointer-events:none;');
+    wrapper.prepend(anchor);
+}
+
+/**
+ * Copies source-line mappings, safe sanitized semantic attributes (`dir`, `lang`, `title`), and
+ * authored anchor IDs from a replaced `<pre><code>` diagram source onto its rendered wrapper (F-02).
+ */
+export function transferAuthoredDiagramAttributes(pre: Element, block: Element, wrapper: Element): void {
+    copySourceRange(pre, wrapper);
+    for (const attr of ['dir', 'lang', 'title'] as const) {
+        const val = pre.getAttribute(attr);
+        if (val !== null && !wrapper.hasAttribute(attr)) {
+            wrapper.setAttribute(attr, val);
+        }
+    }
+    const preId = (pre.getAttribute('id') || '').trim();
+    const codeId = (block.getAttribute('id') || '').trim();
+    if (preId) {
+        wrapper.setAttribute('id', preId);
+        if (codeId && codeId !== preId) {
+            wrapper.setAttribute('data-authored-secondary-id', codeId);
+            syncAuthoredSecondaryAnchor(wrapper);
+        }
+    } else if (codeId) {
+        wrapper.setAttribute('id', codeId);
+    }
+}
+
+/**
  * Detects Mermaid's synthetic maxTextSize fallback SVG (`graph TB;a[Maximum text size in diagram exceeded];style a fill:#faa`)
  * without falsely flagging user-authored diagrams that intentionally contain that text (W14-01).
  */
@@ -936,6 +1013,7 @@ export async function renderMermaidDiagrams(
                         <details class="mermaid-error-details"><summary>${lbl.showSourceCode}</summary>
                         <pre class="mermaid-error-source">${escapeHtml(code)}</pre></details>
                     </div>`;
+                    syncAuthoredSecondaryAnchor(div);
                     const errNode = div.querySelector('.mermaid-error');
                     if (errNode) {
                         copySourceRange(div, errNode);
@@ -948,6 +1026,7 @@ export async function renderMermaidDiagrams(
                 if (!isCurrent() || !div.isConnected) continue;
                 ensureUniqueSvgIds(verifyTemplate.content, usedIds, svgRenderId);
                 div.innerHTML = verifyTemplate.innerHTML;
+                syncAuthoredSecondaryAnchor(div);
                 markOwnedMermaidKatexErrors(div, code);
                 onDiagramMounted?.(div);
             } catch (renderErr: unknown) {
@@ -1123,7 +1202,7 @@ export async function renderVegaDiagrams(
 ): Promise<void> {
     const vegaBlocks = queryRoots(roots, 'pre.hljs > code.language-vega, pre.hljs > code.language-vega-lite').filter(block => {
         const pre = block.parentElement;
-        return !!pre && soleCodeChild(pre) === block;
+        return !!pre && soleCodeChild(pre) === block && !isExplicitlyHiddenDiagramSource(pre, block);
     });
     if (vegaBlocks.length === 0) return;
     const signal = options?.signal;
@@ -1174,7 +1253,7 @@ export async function renderVegaDiagrams(
         if (!pre || !pre.isConnected) continue;
         const isVegaLite = block.classList.contains('language-vega-lite');
         if (isVegaLite && !vegaLiteModule) continue;
-        const src = block.textContent || '';
+        const src = extractCodeElementText(block);
         try {
             const rawSpec = JSON.parse(src);
             const isDark = theme === 'dark';
@@ -1204,7 +1283,7 @@ export async function renderVegaDiagrams(
             }
             ensureUniqueSvgIds(vegaTemplate.content, reservedVegaIds, `flux-vega-${++vegaRenderCounter}`);
             wrapper.appendChild(vegaTemplate.content);
-            copySourceRange(pre, wrapper);
+            transferAuthoredDiagramAttributes(pre, block, wrapper);
             pre.replaceWith(wrapper);
             onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
@@ -1491,11 +1570,13 @@ export async function refreshThemeDependentDiagrams(
         const viewport = div.querySelector<HTMLElement>('.mermaid-viewport');
         if (viewport) {
             viewport.innerHTML = sanitized;
+            syncAuthoredSecondaryAnchor(div);
             markOwnedMermaidKatexErrors(viewport, code);
             const newSvg = viewport.querySelector('svg');
             if (newSvg) rebindMermaidSVG(div, newSvg, { deferLayout: true });
         } else {
             div.innerHTML = sanitized;
+            syncAuthoredSecondaryAnchor(div);
             markOwnedMermaidKatexErrors(div, code);
             ensureMermaidLayoutHost(outputDiv, div, { deferLayout: true });
         }
@@ -1512,6 +1593,7 @@ export async function refreshThemeDependentDiagrams(
         if (needsDarkPrintBackdrop) div.setAttribute('data-vega-dark-backdrop', 'true');
         else div.removeAttribute('data-vega-dark-backdrop');
         div.innerHTML = sanitized;
+        syncAuthoredSecondaryAnchor(div);
         onDiagramMounted?.(div);
     }
     restoreIntersectingSelection?.();
@@ -1528,7 +1610,7 @@ export async function renderGraphvizDiagrams(
 ): Promise<void> {
     const dotBlocks = queryRoots(roots, 'pre.hljs > code.language-dot, pre.hljs > code.language-graphviz').filter(block => {
         const pre = block.parentElement;
-        return !!pre && soleCodeChild(pre) === block;
+        return !!pre && soleCodeChild(pre) === block && !isExplicitlyHiddenDiagramSource(pre, block);
     });
     if (dotBlocks.length === 0) return;
 
@@ -1557,7 +1639,7 @@ export async function renderGraphvizDiagrams(
         if (!isCurrent()) return;
         const pre = block.parentElement;
         if (!pre || !pre.isConnected) continue;
-        const rawSrc = block.textContent || '';
+        const rawSrc = extractCodeElementText(block);
         const src = rawSrc.trim();
         const lang = block.classList.contains('language-graphviz') ? 'graphviz' : 'dot';
         if (!src) {
@@ -1602,7 +1684,7 @@ export async function renderGraphvizDiagrams(
                 continue;
             }
             namespaceGraphvizSVGIds(gvSvg, reservedGraphvizIds);
-            copySourceRange(pre, wrapper);
+            transferAuthoredDiagramAttributes(pre, block, wrapper);
             pre.replaceWith(wrapper);
             onDiagramMounted?.(wrapper);
         } catch (err: unknown) {

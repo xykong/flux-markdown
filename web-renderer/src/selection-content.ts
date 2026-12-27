@@ -19,12 +19,12 @@ const FLUX_MARKDOWN_ESCAPES: ReadonlyArray<readonly [RegExp, string]> = [
     [/\\/g, '\\\\'],
     [/\*/g, '\\*'],
     [/^-/gm, '\\-'],
-    [/^(#{1,6}) /gm, '\\$1 '],
+    [/^(#{1,6})(?=[ \t]|$)/gm, '\\$1'],
     [/`/g, '\\`'],
     [/\[/g, '\\['],
     [/\]/g, '\\]'],
     [/_/g, '\\_'],
-    [/^(\d+)\. /gm, '$1\\. '],
+    [/^(\d{1,9})([.)])(?=[ \t]|$)/gm, '$1\\$2'],
     [/</g, '\\<'],
     [/>/g, '\\>'],
     [/&(?=[A-Za-z#]|$)/g, '\\&'],
@@ -37,6 +37,9 @@ converter.escape = (text: string): string => {
     for (const [pattern, replacement] of FLUX_MARKDOWN_ESCAPES) {
         out = out.replace(pattern, replacement);
     }
+    // F-10: A line-leading `\[` is parsed by our display-math block rule (`\[...\]`).
+    // Encode it as `&#91;` so pasted literal bracket text (`[check item]`) stays prose.
+    out = out.replace(/^([ \t]*)\\\[/gm, '$1&#91;');
     out = out.replace(/=/g, (ch, offset: number, str: string) => {
         const prev = offset > 0 ? str[offset - 1] : '';
         const next = offset + 1 < str.length ? str[offset + 1] : '';
@@ -964,6 +967,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 if (pieceText === null) {
                     const wrapper = document.createDocumentFragment();
                     wrapper.append(element.cloneNode(true));
+                    coalesceAdjacentEmphasis(wrapper);
                     pieceText = converter.turndown(wrapper).trimEnd();
                 }
                 if (pieceText) {
@@ -999,7 +1003,51 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             }
         }
     }
+    coalesceAdjacentEmphasis(fragment);
     return converter.turndown(fragment);
+}
+
+/**
+ * F-11: Coalesces adjacent equivalent emphasis siblings (`<strong>foo</strong><strong>bar</strong>`
+ * or `<em>one</em><em>two</em>`) on a temporary selection fragment before Turndown runs so
+ * normalized Markdown delimiters (`**foo****bar**` / `*one**two*`) never introduce visible asterisks.
+ */
+function coalesceAdjacentEmphasis(container: ParentNode): void {
+    const emphasisGroup = (node: Node): 'STRONG' | 'EM' | null => {
+        if (node.nodeType !== Node.ELEMENT_NODE) return null;
+        const el = node as Element;
+        if (
+            el.hasAttribute('data-selection-source')
+            || el.hasAttribute('data-selection-math')
+            || el.hasAttribute('data-selection-raw')
+            || el.hasAttribute('id')
+        ) {
+            return null;
+        }
+        const tag = el.tagName;
+        if (tag === 'STRONG' || tag === 'B') return 'STRONG';
+        if (tag === 'EM' || tag === 'I') return 'EM';
+        return null;
+    };
+    let child = container.firstChild;
+    while (child) {
+        const group = emphasisGroup(child);
+        if (group) {
+            let next = child.nextSibling;
+            while (next && emphasisGroup(next) === group) {
+                const following = next.nextSibling;
+                while (next.firstChild) {
+                    child.appendChild(next.firstChild);
+                }
+                next.parentNode?.removeChild(next);
+                next = following;
+            }
+        }
+        if (child.nodeType === Node.ELEMENT_NODE) {
+            coalesceAdjacentEmphasis(child as Element);
+        }
+        child = child.nextSibling;
+    }
 }
 converter.addRule('selection-source', {
     filter: node => node.hasAttribute('data-selection-source'),

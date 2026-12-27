@@ -56,6 +56,58 @@ export function isRemoteImageSource(source: string): boolean {
     return /^https?:/i.test(source) || source.startsWith('//');
 }
 
+/** MIME types supported by `<picture><source type="...">` in WebKit / standalone HTML export. */
+export const SUPPORTED_PICTURE_SOURCE_TYPES: ReadonlySet<string> = new Set([
+    'image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp',
+    'image/svg+xml', 'image/avif', 'image/apng', 'image/bmp',
+    'image/x-icon', 'image/vnd.microsoft.icon',
+]);
+
+/**
+ * Returns direct `<source>` children of `picture` that precede `img` in document order.
+ * Per HTML `<picture>` source selection, `<source>` elements after `<img>` are ignored (F-12).
+ */
+export function precedingPictureSources(picture: Element, img: HTMLImageElement): HTMLSourceElement[] {
+    const sources: HTMLSourceElement[] = [];
+    for (const child of Array.from(picture.children)) {
+        if (child === img) break;
+        if (child.tagName === 'SOURCE') {
+            sources.push(child as HTMLSourceElement);
+        }
+    }
+    return sources;
+}
+
+/**
+ * Returns true when a `<source media="...">` attribute is statically impossible to match on any
+ * viewport (e.g. `not all`, `only not all`, or a comma-separated list where every clause is `not all`) (F-05).
+ */
+export function isProvablyInactivePictureMedia(rawMedia: string): boolean {
+    const trimmed = rawMedia.trim().toLowerCase();
+    if (!trimmed) return false;
+    const clauses = trimmed.split(',').map(part => part.trim().replace(/\s+/g, ' '));
+    return clauses.length > 0 && clauses.every(clause =>
+        clause === 'not all' || clause === 'only not all' || clause === 'not (all)'
+    );
+}
+
+/**
+ * Returns true when a `<picture><source>` element cannot be selected by the browser regardless of
+ * viewport state (statically impossible `media` or unsupported `type`), so empty-`currentSrc`
+ * failure classification does not treat it as an active competing candidate (F-05).
+ */
+export function isProvablyInactivePictureSource(source: Element): boolean {
+    const rawType = (source.getAttribute('type') || '').trim().split(';')[0].trim().toLowerCase();
+    if (rawType && !SUPPORTED_PICTURE_SOURCE_TYPES.has(rawType)) {
+        return true;
+    }
+    const rawMedia = (source.getAttribute('media') || '').trim();
+    if (rawMedia && isProvablyInactivePictureMedia(rawMedia)) {
+        return true;
+    }
+    return false;
+}
+
 /**
  * Converts a raw POSIX directory path into a properly percent-encoded `file://.../` base URL.
  * Encodes `#`, `?`, `%`, spaces, and non-ASCII characters per segment so `new URL(rel, base)`

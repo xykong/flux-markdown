@@ -908,17 +908,53 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             // Recognize Unicode math letters and symbols (e.g. Greek `θ`, `π`, `∑`) as valid inner
             // formula payloads alongside ASCII letters/digits/backslashes (W25-08).
             if (currencyAmount && /[\p{L}\p{N}\p{Sm}\\]/u.test(innerBody)) {
-                const rawRest = between.slice(currencyAmount[0].length);
+                let rawRest = between.slice(currencyAmount[0].length);
+                // F-07: Recognize a closing delimiter paired with an opener immediately before
+                // the price (e.g. `Regular ($5), total=$x$.` or `单价($5)，体积为$x$。` or `($5/mo), total=$x$`)
+                // so a parenthesized/quoted price does not steal a later balanced inline formula.
+                const enclosingPairs: Record<string, string> = {
+                    '(': ')',
+                    '（': '）',
+                    '[': ']',
+                    '【': '】',
+                    '「': '」',
+                    '『': '』',
+                    '"': '"',
+                    '“': '”',
+                    "'": "'",
+                    '‘': '’',
+                };
+                const beforeStartCh = start > 0 ? state.src[start - 1] : '';
+                const pairedPriceCloser = beforeStartCh ? enclosingPairs[beforeStartCh] : undefined;
+                const afterUnitBoundaryOk = (tail: string): boolean =>
+                    (pairedPriceCloser !== undefined && tail.startsWith(pairedPriceCloser))
+                    || /^[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘«「『（]/u.test(tail);
                 // WR-01 & R41 F-05: Recognize a currency unit (`/month`, `/月`) or compact surcharge
                 // (`+VAT`, `+tax`, `+税`) suffix ONLY when followed by a prose/punctuation/parenthesis
                 // boundary before a complete inner formula, keeping `$5/x$` and `$5+x$` valid math.
-                const unitMatch = /^\/([\p{L}][\p{L}\p{N}_.-]*)(?=[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘«「『（])/u.exec(rawRest);
-                const surchargeMatch = unitMatch
+                const unitMatch = /^\/([\p{L}][\p{L}\p{N}_.-]*)/u.exec(rawRest);
+                const validUnitMatch = unitMatch && afterUnitBoundaryOk(rawRest.slice(unitMatch[0].length)) ? unitMatch : null;
+                const surchargeMatch = validUnitMatch
                     ? null
-                    : /^\+((?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]+|\p{L}\p{M}*\p{L}[\p{L}\p{M}\p{N}_-]*))(?=[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘«「『（])/u.exec(rawRest);
-                const suffixMatch = unitMatch ?? surchargeMatch;
-                const rest = suffixMatch ? `${suffixMatch[1]} ${rawRest.slice(suffixMatch[0].length)}` : rawRest;
+                    : /^\+((?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]+|\p{L}\p{M}*\p{L}[\p{L}\p{M}\p{N}_-]*))/u.exec(rawRest);
+                const validSurchargeMatch = surchargeMatch && afterUnitBoundaryOk(rawRest.slice(surchargeMatch[0].length)) ? surchargeMatch : null;
+                const suffixMatch = validUnitMatch ?? validSurchargeMatch;
+                let afterSuffix = suffixMatch ? rawRest.slice(suffixMatch[0].length) : rawRest;
+                let closedEnclosingPrice = false;
+                if (pairedPriceCloser && afterSuffix.startsWith(pairedPriceCloser)) {
+                    const afterCloser = afterSuffix.slice(pairedPriceCloser.length);
+                    if (
+                        afterCloser.length > 0
+                        && /^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(afterCloser)
+                    ) {
+                        closedEnclosingPrice = true;
+                        afterSuffix = afterCloser;
+                        rawRest = afterCloser;
+                    }
+                }
+                const rest = suffixMatch ? `${suffixMatch[1]} ${afterSuffix}` : afterSuffix;
                 const startsWithBoundary = suffixMatch !== null
+                    || closedEnclosingPrice
                     || (rawRest.length > 0 && /^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(rawRest));
                 if (startsWithBoundary) {
                     const hasMarkdownLink = /\]\([^)]*\)/.test(rest);
@@ -1583,6 +1619,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             let crossedMarkdownHeading = false;
             let crossedMarkdownTable = false;
             let crossedMarkdownQuoteOrList = false;
+            let crossedMarkdownCodeOrHtml = false;
             for (last = start + 1; last < end; last++) {
                 const candidate = state.src.slice(state.bMarks[last] + state.tShift[last], state.eMarks[last]).trim();
                 if (!candidate) {
@@ -1597,6 +1634,18 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 // an unclosed `\[unclosed` / `$$unclosed` cannot swallow headings and a later `\[x\]` / `$$x$$` (W9-03).
                 if (startsNewIndependentOpener(candidate)) return false;
                 const atBlockIndent = state.sCount[last] - state.blkIndent < 4;
+                // F-08: Track blank-separated 4-space indented code blocks and standalone HTML
+                // blocks so a stray `$$` opener rejects swallowing them into a later paired `$$...$$`,
+                // while keeping a single valid indented `$$\n\n    x\n\n$$` equation intact.
+                if (sawBlankLine && !atBlockIndent) {
+                    crossedMarkdownCodeOrHtml = true;
+                } else if (
+                    sawBlankLine
+                    && atBlockIndent
+                    && /^<(?:!--|!DOCTYPE|\?|\/?[A-Za-z][A-Za-z0-9-]*(?:[\s/>]|$))/.test(candidate)
+                ) {
+                    crossedMarkdownCodeOrHtml = true;
+                }
                 // Recognize an ATX heading at block indentation whether or not a blank line preceded it
                 // (CommonMark §4.2 allows ATX headings to interrupt paragraphs — W27-06, W28-01).
                 if (atBlockIndent && /^#{1,6}(?:[ \t]|$)/.test(candidate)) {
@@ -1621,12 +1670,12 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     // Reject lines with an earlier internal closer before the end of the line.
                     if (closerIdx !== candidate.length - close.length) return false;
                     // Reject an unclosed display opener swallowing a blank-line-separated Markdown
-                    // heading (ATX or Setext), GFM table, or blockquote/list into a later independently
-                    // paired multiline `$$` block, while keeping valid multiline TeX inequalities intact (W17-07, W20-09, W22-15, W24-07).
+                    // heading (ATX or Setext), GFM table, blockquote/list, indented code, or HTML block
+                    // into a later independently paired multiline `$$` block (W17-07, W20-09, W22-15, W24-07, F-08).
                     if (
                         open === '$$'
                         && candidate === '$$'
-                        && (crossedMarkdownHeading || crossedMarkdownTable || crossedMarkdownQuoteOrList)
+                        && (crossedMarkdownHeading || crossedMarkdownTable || crossedMarkdownQuoteOrList || crossedMarkdownCodeOrHtml)
                         && hasPairedDisplayBlockFrom(last)
                     ) {
                         return false;

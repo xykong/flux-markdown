@@ -536,7 +536,9 @@ export function saveReadingState(): void {
     const focusDialogOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');
     if(!restoring && !rendering && !focusDialogOpen && shellElementById('markdown-preview')?.childElementCount)post('save',{state:captureReadingState()});
 }
-window.addEventListener('scroll',()=>{
+const READING_STATE_DISPOSE_KEY = Symbol.for('flux.readingState.dispose');
+
+const onReadingWindowScroll = () => {
     if (!restoring && !resyncing) {
         const expected = expectedProgrammaticScroll;
         const matchesProgrammatic = expected !== null
@@ -571,9 +573,40 @@ window.addEventListener('scroll',()=>{
     }
     clearTimeout(saveTimer);
     saveTimer=setTimeout(saveReadingState,200);
-},{passive:true});
-window.addEventListener('pagehide',saveReadingState);
-window.addEventListener('readingZoomChanged',()=>{clearTimeout(saveTimer);saveTimer=setTimeout(saveReadingState,200);});
+};
+const onReadingPageHide = () => { saveReadingState(); };
+const onReadingZoomChanged = () => { clearTimeout(saveTimer); saveTimer=setTimeout(saveReadingState,200); };
+const onReadingDocumentKeyDown = (event: KeyboardEvent) => {
+    if(document.documentElement.dataset.context==='app' && isCommandOnly(event) && ['[',']'].includes(event.key)){
+        // Do not navigate the hidden background document while Help or Diagram Focus owns keyboard focus (W13-18).
+        if (window.isSearchBlockedByOverlay?.()) {
+            event.preventDefault();
+            return;
+        }
+        event.preventDefault();navigateReadingHistory(event.key==='['?-1:1);
+    }
+};
+
+// F-14: Dispose any previous module instance's global listeners and timers on same-document reload.
+const docStore = document as unknown as Record<symbol, (() => void) | undefined>;
+docStore[READING_STATE_DISPOSE_KEY]?.();
+window.addEventListener('scroll', onReadingWindowScroll, { passive: true });
+window.addEventListener('pagehide', onReadingPageHide);
+window.addEventListener('readingZoomChanged', onReadingZoomChanged);
+document.addEventListener('keydown', onReadingDocumentKeyDown);
+const disposeReadingStateListeners = () => {
+    window.removeEventListener('scroll', onReadingWindowScroll);
+    window.removeEventListener('pagehide', onReadingPageHide);
+    window.removeEventListener('readingZoomChanged', onReadingZoomChanged);
+    document.removeEventListener('keydown', onReadingDocumentKeyDown);
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    clearScheduledScrollFrames();
+    if (docStore[READING_STATE_DISPOSE_KEY] === disposeReadingStateListeners) {
+        delete docStore[READING_STATE_DISPOSE_KEY];
+    }
+};
+docStore[READING_STATE_DISPOSE_KEY] = disposeReadingStateListeners;
 export function beginReadingRender(
     nextId?: string,
     options?: { preserveScroll?: boolean; localIdentity?: string }
@@ -924,13 +957,3 @@ function installNavigation(): void {
     }
     updateNavigation();post('availability');
 }
-document.addEventListener('keydown',event=>{
-    if(document.documentElement.dataset.context==='app' && isCommandOnly(event) && ['[',']'].includes(event.key)){
-        // Do not navigate the hidden background document while Help or Diagram Focus owns keyboard focus (W13-18).
-        if (window.isSearchBlockedByOverlay?.()) {
-            event.preventDefault();
-            return;
-        }
-        event.preventDefault();navigateReadingHistory(event.key==='['?-1:1);
-    }
-});

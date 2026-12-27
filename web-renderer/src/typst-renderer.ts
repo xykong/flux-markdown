@@ -206,16 +206,35 @@ function prepareTypstMathForTranspile(typstCode: string): { cleaned: string; lit
             }
             continue;
         }
-        if (ch === '~') {
-            // Preserve squiggly arrow shorthands (`~>`, `<~`), while translating bare Typst
-            // similarity relation `~` to U+223C (`∼`) so LaTeX does not emit a nonbreaking space (W15-03).
-            const prevCh = i > 0 ? typstCode[i - 1] : '';
-            const nextCh = i + 1 < len ? typstCode[i + 1] : '';
-            if (prevCh !== '<' && nextCh !== '>') {
-                out.push('∼');
-                i++;
+        // F-06: Match complete Typst squiggly arrow shorthands longest-first outside strings,
+        // comments, and escapes, mapping directly to verified MathJax-supported Unicode operators
+        // (`⟿`, `⬳`, `⇜`, `⇝`) before translating bare Typst similarity `~` to `∼` (U+223C).
+        if (ch === '<') {
+            if (typstCode.startsWith('<~~', i)) {
+                out.push('⬳');
+                i += 3;
                 continue;
             }
+            if (typstCode.startsWith('<~', i)) {
+                out.push('⇜');
+                i += 2;
+                continue;
+            }
+        }
+        if (ch === '~') {
+            if (typstCode.startsWith('~~>', i)) {
+                out.push('⟿');
+                i += 3;
+                continue;
+            }
+            if (typstCode.startsWith('~>', i)) {
+                out.push('⇝');
+                i += 2;
+                continue;
+            }
+            out.push('∼');
+            i++;
+            continue;
         }
         out.push(ch);
         i++;

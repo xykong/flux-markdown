@@ -165,9 +165,13 @@ describe('Codex Round 15 Web Renderer Regressions (W15-01..W15-24)', () => {
         tpl.innerHTML = htmlBare;
         expect(tpl.content.querySelector('mjx-assistive-mml')?.textContent).toContain('∼');
 
-        // Squiggly arrows still transpile properly.
-        expect(transpileTypstToLatex('x ~> y')).toContain('\\leadsto');
-        expect(transpileTypstToLatex('x <~ y')).toContain('\\leftsquigarrow');
+        // Squiggly arrows transpile to verified MathJax-supported glyphs with zero error nodes (R42 F-06).
+        const htmlRight = await renderTypstViaTranspilation('x ~> y');
+        const htmlLeft = await renderTypstViaTranspilation('x <~ y');
+        expect(htmlRight).toContain('⇝');
+        expect(htmlLeft).toContain('⇜');
+        expect(htmlRight).not.toContain('merror');
+        expect(htmlLeft).not.toContain('merror');
     });
 
     test('W15-04: Quoted Typst string literals preserve %, _, &, escaped quotes alongside real subscripts', async () => {

@@ -122,8 +122,17 @@ function yamlObjectToTable(obj: Record<string, unknown>, depth: number, budget: 
 
 function boundedYamlFallback(yamlStr: string): FrontMatterRenderResult {
     const truncated = yamlStr.length > MAX_FALLBACK_YAML_CHARS;
+    let cut = MAX_FALLBACK_YAML_CHARS;
+    // F-13: Never split a UTF-16 surrogate pair at the preview truncation boundary.
+    if (truncated && cut > 0 && cut < yamlStr.length) {
+        const hi = yamlStr.charCodeAt(cut - 1);
+        const lo = yamlStr.charCodeAt(cut);
+        if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) {
+            cut -= 1;
+        }
+    }
     const previewYaml = truncated
-        ? yamlStr.slice(0, MAX_FALLBACK_YAML_CHARS) + '\n…'
+        ? yamlStr.slice(0, cut) + '\n…'
         : yamlStr;
     const preAttrs = truncated ? 'class="hljs" data-frontmatter-truncated="true"' : 'class="hljs"';
     return {
