@@ -8,11 +8,40 @@ import { currentRendererLanguage } from './renderer-strings';
 // class names like `.mermaid-tools` stay visible in the reading breadcrumb.
 const HEADING_EXCLUDED_SELECTOR = 'mjx-assistive-mml, style, script';
 
-function cleanHeadingText(heading: HTMLElement): string {
+function isNodeHiddenByStyleOrAttr(el: Element, inheritedVisibilityHidden: boolean): { skipSubtree: boolean; visibilityHidden: boolean } {
+    if (el.hasAttribute('hidden')) {
+        return { skipSubtree: true, visibilityHidden: true };
+    }
+    if (el.getAttribute('aria-hidden') === 'true' && !el.closest('mjx-container')) {
+        return { skipSubtree: true, visibilityHidden: true };
+    }
+    const inlineStyle = el instanceof HTMLElement ? el.style : null;
+    const computed = el.isConnected && typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+    const display = (inlineStyle?.display || computed?.display || '').trim().toLowerCase();
+    if (display === 'none') {
+        return { skipSubtree: true, visibilityHidden: true };
+    }
+    const rawVis = (inlineStyle?.visibility || computed?.visibility || '').trim().toLowerCase();
+    if (rawVis === 'hidden' || rawVis === 'collapse') {
+        return { skipSubtree: false, visibilityHidden: true };
+    }
+    if (rawVis === 'visible') {
+        return { skipSubtree: false, visibilityHidden: false };
+    }
+    return { skipSubtree: false, visibilityHidden: inheritedVisibilityHidden };
+}
+
+/**
+ * Shared visibility-aware heading label extractor for both Table of Contents and ReadingStatus
+ * breadcrumbs (W33-11, WR-15): excludes `[hidden]`, `aria-hidden="true"`, `display:none`,
+ * `visibility:hidden`, closed `<details>` non-summary children, and renderer-owned chrome while
+ * preserving math source, image `alt` text, and authored inline formatting.
+ */
+export function extractVisibleHeadingText(heading: Element): string {
     const parts: string[] = [];
-    const visit = (node: Node): void => {
+    const visit = (node: Node, visibilityHidden: boolean): void => {
         if (node.nodeType === Node.TEXT_NODE) {
-            if (node.textContent) parts.push(node.textContent);
+            if (!visibilityHidden && node.textContent) parts.push(node.textContent);
             return;
         }
         if (!(node instanceof Element)) return;
@@ -24,13 +53,17 @@ function cleanHeadingText(heading: HTMLElement): string {
         ) {
             return;
         }
+        const vis = node === heading
+            ? { skipSubtree: false, visibilityHidden: false }
+            : isNodeHiddenByStyleOrAttr(node, visibilityHidden);
+        if (vis.skipSubtree) return;
         const math = originalMathSource(node);
         if (math !== undefined) {
-            parts.push(math);
+            if (!vis.visibilityHidden) parts.push(math);
             return;
         }
-        if (node.getAttribute('aria-hidden') === 'true' && !node.closest('mjx-container')) return;
         if (node.tagName === 'IMG') {
+            if (vis.visibilityHidden) return;
             const alt = (node.getAttribute('alt') || '').trim();
             if (alt) {
                 if (parts.length > 0 && !/\s$/.test(parts[parts.length - 1])) parts.push(' ');
@@ -38,12 +71,23 @@ function cleanHeadingText(heading: HTMLElement): string {
             }
             return;
         }
+        if (node.tagName === 'DETAILS' && !(node as HTMLDetailsElement).open) {
+            const firstSummary = node.querySelector(':scope > summary');
+            if (firstSummary) {
+                visit(firstSummary, vis.visibilityHidden);
+            }
+            return;
+        }
         for (const child of Array.from(node.childNodes)) {
-            visit(child);
+            visit(child, vis.visibilityHidden);
         }
     };
-    visit(heading);
+    visit(heading, false);
     return parts.join('').replace(/\s+/g, ' ').trim();
+}
+
+function cleanHeadingText(heading: HTMLElement): string {
+    return extractVisibleHeadingText(heading);
 }
 
 export function headingPath(headings: HTMLElement[], active: HTMLElement): string[] {

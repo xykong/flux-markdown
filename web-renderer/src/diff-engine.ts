@@ -103,6 +103,10 @@ export function computeLineDiff(oldText: string, newText: string, { sourceView =
   } else if (midOld.length === 0) {
     changes = [{ added: true, removed: false, count: midNew.length, value: midNew.join('\n') + '\n' }];
   } else if (midNew.length === 0) {
+    // Bound pure deletions to the same MAX_LINE_DIFF_EDIT_LENGTH budget as mixed diffs (WR-13).
+    if (midOld.length > MAX_LINE_DIFF_EDIT_LENGTH) {
+      return allEqualDiffs(newText);
+    }
     changes = [{ added: false, removed: true, count: midOld.length, value: midOld.join('\n') + '\n' }];
   } else {
     // Reject high-churn rewrites in O(N) before invoking Myers whenever the multiset lower bound

@@ -132,8 +132,28 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
             const text = heading.textContent?.trim() || '';
             if (text.length > 200 || !/[:：]$/.test(text) || heading.querySelector('mjx-container')) return;
         }
-        const next = heading.nextElementSibling;
-        if (!next) return;
+        // Inspect intervening DOM siblings (not just nextElementSibling) so visible text nodes
+        // between a heading and a formula are never reordered past the formula during or after print (WR-10).
+        const betweenNodes: Node[] = [];
+        let cursor: ChildNode | null = heading.nextSibling;
+        while (cursor) {
+            if (cursor.nodeType === Node.COMMENT_NODE) {
+                betweenNodes.push(cursor);
+                cursor = cursor.nextSibling;
+                continue;
+            }
+            if (cursor.nodeType === Node.TEXT_NODE) {
+                if (!(cursor.textContent || '').trim()) {
+                    betweenNodes.push(cursor);
+                    cursor = cursor.nextSibling;
+                    continue;
+                }
+                return;
+            }
+            break;
+        }
+        if (!(cursor instanceof Element)) return;
+        const next = cursor;
         const isTypstWrapper = next.tagName === 'DIV' && !!next.querySelector(':scope > div.typst-math-block');
         const isMathSibling = next.matches('div.flux-math-source, div.typst-math-block')
             || (next.classList.contains('block-copy-host') && !!next.querySelector('div.flux-math-source'))
@@ -141,7 +161,9 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
         if (!isMathSibling) return;
         const group = document.createElement('div');
         group.className = 'math-print-group';
-        heading.before(group); group.append(heading, next); groups.push(group);
+        heading.before(group);
+        group.append(heading, ...betweenNodes, next);
+        groups.push(group);
     });
     return () => {
         for (const fallback of temporaryFallbacks) fallback.remove();

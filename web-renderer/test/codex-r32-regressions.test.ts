@@ -373,7 +373,7 @@ describe('Round 32 Codex audit regressions (W32-01..W32-16)', () => {
         expect(preview.getAttribute('dir')).toBe('rtl');
     });
 
-    test('W32-10: synchronous exportHTML retains safe relative srcset candidates without leaking machine paths and rejects sole absolute local srcset', async () => {
+    test('W32-10 & WR-16: synchronous exportHTML retains CSP-allowed remote srcset candidates without leaking machine paths and rejects sole local/relative srcset', async () => {
         await window.renderMarkdown('<img alt="Cover" srcset="cover.png 1x, https://example.com/hi.png 2x">', {
             context: 'app',
             baseUrl: '/Users/secret/docs',
@@ -382,16 +382,20 @@ describe('Round 32 Codex audit regressions (W32-01..W32-16)', () => {
         const mixedHtml = window.exportHTML();
         expect(mixedHtml).not.toContain('local-md://');
         expect(mixedHtml).not.toContain('/Users/secret/docs');
-        expect(mixedHtml).toContain('srcset="cover.png 1x, https://example.com/hi.png 2x"');
+        expect(mixedHtml).not.toContain('cover.png');
+        expect(mixedHtml).toContain('srcset="https://example.com/hi.png 2x"');
 
+        // WR-16: Sole relative local srcset would resolve to `file:` under standalone CSP;
+        // sync exportHTML rejects it and exportHTMLPackage tokenizes it for embedding.
         await window.renderMarkdown('<img alt="Cover" srcset="cover.png 1x">', {
             context: 'app',
             baseUrl: '/Users/secret/docs',
             documentId: 'doc-w32-10-sole-rel',
         });
-        const soleRelHtml = window.exportHTML();
-        expect(soleRelHtml).not.toContain('local-md://');
-        expect(soleRelHtml).toContain('srcset="cover.png 1x"');
+        expect(() => window.exportHTML()).toThrow(/exportHTMLPackage/);
+        const relPkg = await window.exportHTMLPackage();
+        expect(relPkg.status).toBe('ok');
+        expect(relPkg.slots).toHaveLength(1);
 
         // Sole absolute local machine path cannot be exported safely via sync exportHTML(): reject with guidance!
         await window.renderMarkdown('<img alt="Secret" srcset="/Users/secret/docs/cover.png 1x">', {

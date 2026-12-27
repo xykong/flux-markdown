@@ -542,12 +542,10 @@ describe('Round 11 web-renderer regressions (W11-01..W11-21)', () => {
         expect(liveImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBeNull();
         expect(liveImg.getAttribute('xlink:href')).toBeNull();
 
-        const syncHtml = window.exportHTML();
-        expect(syncHtml).not.toContain('file:///Users/alice');
-        const syncDoc = new DOMParser().parseFromString(syncHtml, 'text/html');
-        const syncImg = syncDoc.querySelector('svg image')!;
-        expect(syncImg.getAttribute('href')).toBe('./art.png');
-        expect(syncImg.getAttribute('xlink:href')).toBeNull();
+        // WR-16: Synchronous exportHTML rejects unembedded relative/local SVG `<image>` URLs that
+        // its standalone CSP (`img-src data: https: http:;`) would block from disk; exportHTMLPackage
+        // tokenizes the normalized `href` cleanly without leaking `file://`.
+        expect(() => window.exportHTML()).toThrow(/exportHTMLPackage/);
 
         const pkg = await window.exportHTMLPackage();
         expect(pkg.status).toBe('ok');

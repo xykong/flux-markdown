@@ -161,16 +161,29 @@ describe('Round 35 Web Renderer regressions (W-01..W-15)', () => {
         });
         expect(() => window.exportHTML()).toThrow(/exportHTMLPackage/);
 
-        // Relative original SVG image succeeds without leaking local-md:// paths.
+        // Relative original SVG image is also rejected by sync exportHTML (standalone CSP blocks
+        // file:// relative URLs — WR-16), while exportHTMLPackage captures its slot and data:/https:
+        // SVG images succeed directly.
         await window.renderMarkdown('<svg width="80" height="60"><image href="plot.png" width="80" height="60"/></svg>', {
             context: 'app',
             baseUrl: '/docs',
             documentId: 'doc-w35-03-rel',
             documentGeneration: 'gen-w35-03-rel',
         });
+        expect(() => window.exportHTML()).toThrow(/exportHTMLPackage/);
+        const svgPkg = await window.exportHTMLPackage();
+        expect(svgPkg.status).toBe('ok');
+        expect(svgPkg.slots).toHaveLength(1);
+
+        await window.renderMarkdown('<svg width="80" height="60"><image href="data:image/png;base64,iVBORw0KGgo=" width="80" height="60"/></svg>', {
+            context: 'app',
+            baseUrl: '/docs',
+            documentId: 'doc-w35-03-data',
+            documentGeneration: 'gen-w35-03-data',
+        });
         const exported = window.exportHTML();
         expect(exported).not.toContain('local-md://');
-        expect(exported).toContain('href="plot.png"');
+        expect(exported).toContain('href="data:image/png;base64,iVBORw0KGgo="');
     });
 
     test('W35-04: synchronous exportHTML rejects picture when only an inactive media or unsupported type source remains', async () => {
@@ -190,8 +203,20 @@ describe('Round 35 Web Renderer regressions (W-01..W-15)', () => {
         });
         expect(() => window.exportHTML()).toThrow(/exportHTMLPackage/);
 
-        // Unconditional surviving relative source succeeds.
+        // Unconditional surviving relative source requires exportHTMLPackage under standalone CSP (WR-16);
+        // unconditional CSP-allowed remote source succeeds in sync exportHTML.
         await window.renderMarkdown('<picture><source srcset="small.png 1x"><img src="/docs/base.png" alt="Cover"></picture>', {
+            context: 'app',
+            baseUrl: '/docs',
+            documentId: 'doc-w35-04-rel',
+            documentGeneration: 'gen-w35-04-rel',
+        });
+        expect(() => window.exportHTML()).toThrow(/exportHTMLPackage/);
+        const picPkg = await window.exportHTMLPackage();
+        expect(picPkg.status).toBe('ok');
+        expect(picPkg.slots.length).toBeGreaterThanOrEqual(1);
+
+        await window.renderMarkdown('<picture><source srcset="https://example.com/small.png 1x"><img src="/docs/base.png" alt="Cover"></picture>', {
             context: 'app',
             baseUrl: '/docs',
             documentId: 'doc-w35-04-ok',
@@ -199,7 +224,7 @@ describe('Round 35 Web Renderer regressions (W-01..W-15)', () => {
         });
         const exported = window.exportHTML();
         expect(exported).not.toContain('local-md://');
-        expect(exported).toContain('srcset="small.png 1x"');
+        expect(exported).toContain('srcset="https://example.com/small.png 1x"');
     });
 
     test('W35-05: oversized ordinary code fence copy skips native bridge, shows explicit limit message, sets data-copy-oversized, and keeps Select Text', async () => {

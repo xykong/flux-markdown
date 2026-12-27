@@ -122,16 +122,28 @@ describe('Round 34 Web Renderer regressions (W-01..W-17)', () => {
         });
         expect(() => window.exportHTML()).toThrow(/exportHTMLPackage/);
 
-        // Surviving relative fallback succeeds without leaking machine paths.
+        // Surviving CSP-allowed remote/data fallback succeeds without leaking machine paths,
+        // while a sole unembedded relative fallback directs callers to exportHTMLPackage (WR-16).
         await window.renderMarkdown('<picture><source srcset="/docs/cover.png 1x"><img alt="Cover" src="fallback.png"></picture>', {
             context: 'app',
             baseUrl: '/docs',
             documentId: 'doc-w34-01-rel',
             documentGeneration: 'gen-w34-01-rel',
         });
+        expect(() => window.exportHTML()).toThrow(/exportHTMLPackage/);
+        const relPkg = await window.exportHTMLPackage();
+        expect(relPkg.status).toBe('ok');
+        expect(relPkg.slots.length).toBeGreaterThanOrEqual(1);
+
+        await window.renderMarkdown('<picture><source srcset="/docs/cover.png 1x"><img alt="Cover" src="https://example.com/fallback.png"></picture>', {
+            context: 'app',
+            baseUrl: '/docs',
+            documentId: 'doc-w34-01-remote',
+            documentGeneration: 'gen-w34-01-remote',
+        });
         const exported = window.exportHTML();
         expect(exported).not.toContain('local-md://');
-        expect(exported).toContain('src="fallback.png"');
+        expect(exported).toContain('src="https://example.com/fallback.png"');
     });
 
     test('W34-02: failed in-budget truncated YAML copy exposes complete stored YAML via Select Text with line numbers on and off', async () => {

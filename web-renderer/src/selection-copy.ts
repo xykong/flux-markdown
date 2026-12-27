@@ -126,16 +126,24 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
         const previous = snapshot;
         snapshot = capture();
         if (previous && (!snapshot || !sameRange(snapshot, previous))) ++revision;
-        syncFormatAvailability();
         // Keep active success OR failure feedback controls visible through same-range updates
         // until retry, dismissal, or an actual selection change (W14-09).
-        if (activeFeedback && snapshot && activeFeedback.revision === revision && sameRange(snapshot, activeFeedback.range)) {
+        const keepingFeedback = Boolean(
+            activeFeedback && snapshot && activeFeedback.revision === revision && sameRange(snapshot, activeFeedback.range)
+        );
+        const shouldShowToolbar = Boolean(snapshot && (keepingFeedback || options.showCopyButtons === true));
+        // WR-09: Only compute plain/markdown availability eagerly when the floating copy toolbar
+        // is actually shown (or retaining active feedback), avoiding quadratic selection work when hidden.
+        if (shouldShowToolbar) {
+            syncFormatAvailability();
+        }
+        if (keepingFeedback) {
             tools.hidden = false;
             position();
             return;
         }
         clearFeedback();
-        tools.hidden = !snapshot || options.showCopyButtons !== true;
+        tools.hidden = !shouldShowToolbar;
         position();
     }
     function sameRange(a: Range, b: Range): boolean {

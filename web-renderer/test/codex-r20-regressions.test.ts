@@ -497,7 +497,9 @@ describe('Round 20 Codex audit regressions (W20-01..W20-18)', () => {
         // Retained img node stayed mounted and dir stayed ltr (matching fresh full render).
         expect(root.querySelector('img')).toBe(img);
         expect(root.getAttribute('dir')).toBe('ltr');
-        expect(exportDocumentHTML()).toContain('dir="ltr"');
+        const pkg = await exportDocumentHTMLPackage();
+        expect(pkg.status).toBe('ok');
+        expect(pkg.html).toContain('dir="ltr"');
     });
 
     test('W20-12: Queued pinch frame in Diagram Focus is cancelled by resetZoomAt(point) before animation frame runs', async () => {

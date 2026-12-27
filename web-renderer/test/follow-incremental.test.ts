@@ -56,6 +56,7 @@ test.each([
     ['footnotes', 'Text[^1]\n\n[^1]: Note\n\n', 'More text[^2]\n\n[^2]: Second\n'],
     ['crlf line endings', 'One\r\n\r\nTwo\r', '\nThree\r\n'],
     ['mermaid diagram stays rendered', '```mermaid\ngraph TD; A-->B\n```\n\n', 'After diagram\n'],
+    ['WR-06 partial table delimiter invalidates into preceding paragraph and setext heading', 'Intro\nA|B\n---|---', 'x\n===\n'],
 ])('incremental result equals a fresh full render: %s', async (_name, before, append) => {
     await follow(before);
     await window.renderMarkdown(before + append, options);

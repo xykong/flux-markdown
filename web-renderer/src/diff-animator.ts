@@ -273,12 +273,18 @@ export class DiffAnimator {
     const MAX_DIFF_STAGGER_MS = 300;
     const LARGE_DIFF_STATIC_THRESHOLD = 40;
     let enteringRowCount = 0;
+    let removedRowCount = 0;
     for (const diff of diffs) {
       if (diff.type === 'added' || diff.type === 'modified') enteringRowCount++;
+      else if (diff.type === 'removed') removedRowCount++;
     }
     const useStaticTint = enteringRowCount > LARGE_DIFF_STATIC_THRESHOLD;
+    // WR-13: Omit exiting removed rows completely when a large deletion exceeds the animation
+    // budget so Source View never creates thousands of transient exiting DOM nodes, listeners, and timers.
+    const omitRemovedRows = removedRowCount > LARGE_DIFF_STATIC_THRESHOLD;
 
     for (const diff of diffs) {
+      if (diff.type === 'removed' && omitRemovedRows) continue;
       const rawLineNum = diff.newLineNumber ?? diff.oldLineNumber;
       const lineNum = rawLineNum != null ? `${linePrefix}${rawLineNum}` : '';
       let gutterClass = 'source-diff-line-num';

@@ -907,10 +907,31 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             return false;
         };
 
-        // W31-04 & W34-05: When a `$` opens a currency-like amount followed by prose or unit suffix
-        // (e.g. `Price $5/month. See [docs](rates/$USD.md).` or `Cost $5, see <https://example.org/rates/$USD>.`),
-        // do not let a `$` inside a complete Markdown link/image destination, title, or autolink
-        // close the price and destroy the link.
+        // W31-04, W34-05 & WR-11: When a `$` opens a currency-like amount followed by prose or unit suffix
+        // (e.g. `Price $5/month. See [docs](rates/$USD.md).`, `Cost $5. See https://example.com/rates/$USD.`,
+        // or `Cost $5. Read [docs][foo$bar].`), do not let a `$` inside a link/image destination,
+        // title, autolink, linkified bare URL, or resolved reference label close the price and destroy the link.
+        const linkifyMatchesForLine = (() => {
+            let computed = false;
+            let spans: Array<{ index: number; lastIndex: number }> = [];
+            return (): Array<{ index: number; lastIndex: number }> => {
+                if (computed) return spans;
+                computed = true;
+                if (state.md.options.linkify && state.md.linkify) {
+                    const matched = state.md.linkify.match(state.src.slice(0, limit));
+                    if (matched && matched.length > 0) {
+                        spans = matched.map(m => ({ index: m.index, lastIndex: m.lastIndex }));
+                    }
+                }
+                return spans;
+            };
+        })();
+        const hasResolvedReference = (rawLabel: string): boolean => {
+            const refs = (state.env as { references?: Record<string, unknown> } | undefined)?.references;
+            if (!refs) return false;
+            const normalized = state.md.utils.normalizeReference(rawLabel);
+            return Object.prototype.hasOwnProperty.call(refs, normalized);
+        };
         const currencyLinkDestContains = (candidateClose: number): boolean => {
             const between = state.src.slice(start + 1, candidateClose);
             const currencyAmount = /^\d[\d,]*(?:\.\d+)?/.exec(between);
@@ -920,6 +941,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 return false;
             }
             const scanStart = start + 1 + currencyAmount[0].length;
+            // WR-11: Check bare linkified URL spans (when markdown-it linkify is enabled) so a `$`
+            // inside `https://example.com/rates/$USD` never closes a preceding currency amount.
+            for (const span of linkifyMatchesForLine()) {
+                if (span.index >= scanStart && candidateClose >= span.index && candidateClose < span.lastIndex) {
+                    return true;
+                }
+            }
             let p = scanStart;
             while (p < candidateClose) {
                 const ch = state.src[p];
@@ -999,6 +1027,41 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                             if (/[\\^_=+*]/.test(prefixBeforeLink)) return false;
                             p = r;
                             continue;
+                        }
+                    } else if (bDepth === 0 && q < limit && state.src[q] === '[') {
+                        // WR-11: Full or collapsed reference link/image (`[docs][foo$bar]` or `[foo$bar][]`).
+                        const refOpen = q;
+                        let r = refOpen + 1;
+                        let refClosed = false;
+                        while (r < limit) {
+                            const rc = state.src[r];
+                            if (rc === '\\') { r += 2; continue; }
+                            if (rc === '\n' && r + 1 < limit && state.src[r + 1] === '\n') break;
+                            if (rc === '[') break;
+                            if (rc === ']') { refClosed = true; break; }
+                            r++;
+                        }
+                        if (refClosed) {
+                            const refClose = r;
+                            const firstLabel = state.src.slice(labelOpen + 1, q - 1);
+                            const secondLabel = state.src.slice(refOpen + 1, refClose);
+                            const lookupLabel = secondLabel.length > 0 ? secondLabel : firstLabel;
+                            if (hasResolvedReference(lookupLabel)) {
+                                if ((candidateClose > refOpen && candidateClose < refClose)
+                                    || (secondLabel.length === 0 && candidateClose > labelOpen && candidateClose < q - 1)) {
+                                    return true;
+                                }
+                                const prefixBeforeLink = stripFormattingFromCurrencyPrefix(state.src.slice(scanStart, p));
+                                if (/[\\^_=+*]/.test(prefixBeforeLink)) return false;
+                                p = refClose + 1;
+                                continue;
+                            }
+                        }
+                    } else if (bDepth === 0) {
+                        // WR-11: Shortcut reference link/image (`[foo$bar]`).
+                        const firstLabel = state.src.slice(labelOpen + 1, q - 1);
+                        if (candidateClose > labelOpen && candidateClose < q - 1 && hasResolvedReference(firstLabel)) {
+                            return true;
                         }
                     }
                 }

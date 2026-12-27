@@ -144,6 +144,7 @@ interface Window {
     waitForSearchAvailable: (timeoutMs?: number) => Promise<boolean>;
     hideSearch: () => void;
     toggleSearch: () => boolean;
+    toggleSearchWithStatus?: () => 'opened' | 'closed' | 'blocked' | 'unavailable';
     getReadingZoom?: () => number;
     showHelp: () => boolean;
     hideHelp: () => void;

@@ -14,6 +14,7 @@ let mermaidInstance: typeof import('mermaid')['default'] | null = null;
 let mermaidCurrentTheme: string | null = null;
 let mermaidRenderCounter = 0;
 let graphvizRenderCounter = 0;
+let typstSvgIdCounter = 0;
 let vegaRenderCounter = 0;
 let graphvizInstance: { dot: (src: string) => string } | null = null;
 let defaultVegaTimeoutMs = 15000;
@@ -1690,7 +1691,16 @@ export async function renderTypstDiagrams(
                 const block = document.createElement('div');
                 if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isCurrent)) return;
                 if (!isCurrent() || !placeholder.isConnected) continue;
-                block.innerHTML = rendered;
+                // WR-17: Reserve document and previously mounted IDs before inserting native Typst
+                // SVGs so shared glyph definitions (e.g. `g6TFdZA4L`) never collide across multiple
+                // Typst blocks or authored document anchors.
+                const typstTemplate = document.createElement('template');
+                typstTemplate.innerHTML = rendered;
+                if (typstTemplate.content.querySelector('svg')) {
+                    const usedIds = collectReservedDocumentIds([outputDiv]);
+                    ensureUniqueSvgIds(typstTemplate.content, usedIds, `flux-typst-${++typstSvgIdCounter}`);
+                }
+                block.appendChild(typstTemplate.content);
                 block.querySelectorAll('.typst-error').forEach(el => {
                     markRendererOwned(el, 'error-node');
                     markDiagramErrorChromeAsDiagnostic(el);

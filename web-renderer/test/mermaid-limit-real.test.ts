@@ -58,6 +58,7 @@ function assertMermaidFixtureDeliveries(
 function renderWithRealMermaid11(cases: Array<{ id: string; code: string; theme: 'default' | 'dark' }>): string[] {
     const rootDir = path.resolve(__dirname, '..');
     const script = `
+        import fs from 'node:fs';
         import { JSDOM } from 'jsdom';
         const dom = new JSDOM('<!doctype html><html><body><div id="markdown-preview"></div></body></html>', { url: 'http://localhost/' });
         globalThis.window = dom.window;
@@ -71,7 +72,7 @@ function renderWithRealMermaid11(cases: Array<{ id: string; code: string; theme:
         dom.window.SVGElement.prototype.getBBox = () => ({ x: 0, y: 0, width: 120, height: 24 });
         dom.window.SVGElement.prototype.getComputedTextLength = () => 80;
         const mermaid = (await import('./node_modules/mermaid/dist/mermaid.core.mjs')).default;
-        const inputs = JSON.parse(process.argv[1]);
+        const inputs = JSON.parse(fs.readFileSync(0, 'utf8'));
         const outputs = [];
         for (const item of inputs) {
             mermaid.initialize({ startOnLoad: false, theme: item.theme, suppressErrorRendering: true, maxTextSize: 50000 });
@@ -80,9 +81,10 @@ function renderWithRealMermaid11(cases: Array<{ id: string; code: string; theme:
         }
         process.stdout.write(JSON.stringify(outputs));
     `;
-    const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script, JSON.stringify(cases)], {
+    const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
         cwd: rootDir,
         encoding: 'utf8',
+        input: JSON.stringify(cases),
         timeout: 30_000,
     });
     return JSON.parse(stdout) as string[];

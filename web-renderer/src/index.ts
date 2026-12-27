@@ -146,7 +146,7 @@ import insertions from 'markdown-it-ins';
 import { findSourceLineTarget, type DocumentPosition } from './position-navigation';
 import { extractHeadings, buildHeadingTree, headingSlug, isShellReservedId, safeHeadingDomId, type HeadingNode } from './outline';
 import { TableOfContents } from './table-of-contents';
-import { ReadingStatus } from './reading-status';
+import { ReadingStatus, extractVisibleHeadingText } from './reading-status';
 import {
     ReadingControls,
     setNativeToolbarWidth,
@@ -680,7 +680,8 @@ function buildMd(
     typstSources?: Map<string, string>,
     typstTokenPrefix = 't-',
     alertTitleIds?: Set<string>,
-    alertTokenPrefix = 'a-'
+    alertTokenPrefix = 'a-',
+    footnoteToken?: string
 ): MarkdownIt {
     const instance = new MarkdownIt({
         html: true,
@@ -1015,20 +1016,48 @@ function buildMd(
         }
     });
 
+    const fnTokenAttr = footnoteToken ? ` data-flux-fn-token="${escapeHtml(footnoteToken)}"` : '';
+    const originalFootnoteBlockOpen = instance.renderer.rules.footnote_block_open;
+    if (originalFootnoteBlockOpen && fnTokenAttr) {
+        instance.renderer.rules.footnote_block_open = (tokens, idx, options, env, self) => {
+            const html = originalFootnoteBlockOpen(tokens, idx, options, env, self);
+            return html
+                .replace(/<hr(?=[\s>])/, `<hr${fnTokenAttr}`)
+                .replace(/<section(?=[\s>])/, `<section${fnTokenAttr}`);
+        };
+    }
+    const originalFootnoteRef = instance.renderer.rules.footnote_ref;
+    if (originalFootnoteRef && fnTokenAttr) {
+        instance.renderer.rules.footnote_ref = (tokens, idx, options, env, self) => {
+            const html = originalFootnoteRef(tokens, idx, options, env, self);
+            return html.replace(/^<sup(?=[\s>])/, `<sup${fnTokenAttr}`);
+        };
+    }
+    const originalFootnoteAnchor = instance.renderer.rules.footnote_anchor;
+    if (originalFootnoteAnchor && fnTokenAttr) {
+        instance.renderer.rules.footnote_anchor = (tokens, idx, options, env, self) => {
+            const html = originalFootnoteAnchor(tokens, idx, options, env, self);
+            return html.replace(/<a(?=[\s>])/, `<a${fnTokenAttr}`);
+        };
+    }
     const originalFootnoteOpen = instance.renderer.rules.footnote_open;
     if (originalFootnoteOpen) {
         instance.renderer.rules.footnote_open = (tokens, idx, options, env, self) => {
             const html = originalFootnoteOpen(tokens, idx, options, env, self);
             const tok = tokens[idx];
-            if (tok.meta && tok.meta.label === undefined) {
-                return html.replace(/^<li(?=[\s>])/, '<li data-footnote-inline="true"');
-            }
             const extraAttrs: string[] = [];
-            if (tok.meta && tok.meta.label !== undefined) {
-                extraAttrs.push(`data-footnote-label="${escapeHtml(String(tok.meta.label))}"`);
+            if (fnTokenAttr) {
+                extraAttrs.push(`data-flux-fn-token="${escapeHtml(footnoteToken!)}"`);
             }
-            if (tok.map && tok.map.length >= 2) {
-                extraAttrs.push(`data-source-line="${tok.map[0] + 1}"`, `data-source-line-end="${tok.map[1]}"`);
+            if (tok.meta && tok.meta.label === undefined) {
+                extraAttrs.push('data-footnote-inline="true"');
+            } else {
+                if (tok.meta && tok.meta.label !== undefined) {
+                    extraAttrs.push(`data-footnote-label="${escapeHtml(String(tok.meta.label))}"`);
+                }
+                if (tok.map && tok.map.length >= 2) {
+                    extraAttrs.push(`data-source-line="${tok.map[0] + 1}"`, `data-source-line-end="${tok.map[1]}"`);
+                }
             }
             if (extraAttrs.length > 0) {
                 return html.replace(/^<li(?=[\s>])/, `<li ${extraAttrs.join(' ')}`);
@@ -3580,7 +3609,8 @@ async function renderMarkdownImpl(
         const typstTokenPrefix = `t-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}-`;
         const alertTitleIds = new Set<string>();
         const alertTokenPrefix = `a-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}-`;
-        const parser = buildMd(options.enableTypst !== false, typstSources, typstTokenPrefix, alertTitleIds, alertTokenPrefix);
+        const footnoteToken = `fn-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}`;
+        const parser = buildMd(options.enableTypst !== false, typstSources, typstTokenPrefix, alertTitleIds, alertTokenPrefix, footnoteToken);
         const largePreview = effectiveContext === 'quicklook' && body.length > LARGE_DOCUMENT_CHARS;
         if (options.enableEmoji !== false) parser.use(largePreview ? largePreviewEmoji : emoji);
         const enableTypst = options.enableTypst !== false;
@@ -3741,12 +3771,27 @@ async function renderMarkdownImpl(
                 }
             });
         };
+        const markOwnedFootnotes = (container: ParentNode): void => {
+            // WR-08: Register markdown-it-footnote's generated DOM nodes by render-local token
+            // immediately after sanitization and remove the temporary marker attribute so authored
+            // `<section class="footnotes">` / `.footnotes-sep` / `.footnote-backref` elements are
+            // never misidentified during ID remapping or Markdown copy.
+            container.querySelectorAll<Element>(`[data-flux-fn-token="${footnoteToken}"]`).forEach(el => {
+                el.removeAttribute('data-flux-fn-token');
+                if (el.matches('section.footnotes')) markRendererOwned(el, 'footnote-section');
+                else if (el.matches('li.footnote-item')) markRendererOwned(el, 'footnote-item');
+                else if (el.matches('sup.footnote-ref')) markRendererOwned(el, 'footnote-ref');
+                else if (el.matches('hr.footnotes-sep')) markRendererOwned(el, 'footnote-sep');
+                else if (el.matches('a.footnote-backref')) markRendererOwned(el, 'footnote-backref');
+            });
+        };
         const renderBatch = (index: number) => {
             const { start, end } = batches[index];
             const html = parser.renderer.render(tokens.slice(start, end), parser.options, environment);
             const frag = sanitizeDocumentFragment((start === 0 ? frontMatterHtml : '') + html);
             markOwnedTypstPlaceholders(frag);
             markOwnedAlertTitles(frag);
+            markOwnedFootnotes(frag);
             // Register truncated frontmatter ownership in whichever batch actually mounts token 0
             // (including the final batch under tail-first Follow batching — W26-03).
             if (start === 0) markOwnedFrontMatterFallback(frag);
@@ -3760,6 +3805,7 @@ async function renderMarkdownImpl(
             const frag = sanitizeDocumentFragment((previous ? '' : frontMatterHtml) + parser.renderer.render(tokens, parser.options, environment));
             markOwnedTypstPlaceholders(frag);
             markOwnedAlertTitles(frag);
+            markOwnedFootnotes(frag);
             if (!previous) markOwnedFrontMatterFallback(frag);
             return frag;
         })();
@@ -3813,11 +3859,18 @@ async function renderMarkdownImpl(
         }
 
         // Allocate collision-free footnote item/ref IDs whenever a heading or authored element
-        // already uses `fn1` / `fnref1`, updating both link directions atomically (W9-13).
-        const footnoteSection = documentFragment.querySelector('section.footnotes');
+        // already uses `fn1` / `fnref1`, updating both link directions atomically (W9-13, WR-08).
+        // Scope strictly to renderer-owned footnote nodes so an authored `<section class="footnotes">`
+        // neither blocks real footnote ID remapping nor has its links altered.
+        const footnoteSection = Array.from(documentFragment.querySelectorAll('section.footnotes'))
+            .find(sec => isRendererOwned(sec, 'footnote-section')) ?? null;
         if (footnoteSection) {
-            const fnItems = Array.from(footnoteSection.querySelectorAll<HTMLElement>('li.footnote-item[id]'));
-            const fnRefAnchors = Array.from(documentFragment.querySelectorAll<HTMLAnchorElement>('sup.footnote-ref > a[id]'));
+            const fnItems = Array.from(footnoteSection.querySelectorAll<HTMLElement>('li.footnote-item[id]'))
+                .filter(item => isRendererOwned(item, 'footnote-item'));
+            const fnRefAnchors = Array.from(documentFragment.querySelectorAll<HTMLElement>('sup.footnote-ref'))
+                .filter(sup => isRendererOwned(sup, 'footnote-ref'))
+                .map(sup => sup.querySelector<HTMLAnchorElement>(':scope > a[id]'))
+                .filter((a): a is HTMLAnchorElement => a !== null);
             const fnOwnedSet = new Set<Element>([...fnItems, ...fnRefAnchors]);
             const usedIds = new Set<string>();
             documentFragment.querySelectorAll<HTMLElement>('[id], [data-heading-slug]').forEach(el => {
@@ -3851,7 +3904,10 @@ async function renderMarkdownImpl(
                 }
             }
             if (fnItemRemap.size > 0) {
-                for (const refLink of Array.from(documentFragment.querySelectorAll<HTMLAnchorElement>('sup.footnote-ref > a[href^="#"]'))) {
+                for (const sup of Array.from(documentFragment.querySelectorAll<HTMLElement>('sup.footnote-ref'))) {
+                    if (!isRendererOwned(sup, 'footnote-ref')) continue;
+                    const refLink = sup.querySelector<HTMLAnchorElement>(':scope > a[href^="#"]');
+                    if (!refLink) continue;
                     const dest = (refLink.getAttribute('href') || '').slice(1);
                     const mapped = fnItemRemap.get(dest);
                     if (mapped) refLink.setAttribute('href', `#${mapped}`);
@@ -3868,6 +3924,7 @@ async function renderMarkdownImpl(
             }
             if (fnRefRemap.size > 0) {
                 for (const backref of Array.from(footnoteSection.querySelectorAll<HTMLAnchorElement>('a.footnote-backref[href^="#"]'))) {
+                    if (!isRendererOwned(backref, 'footnote-backref')) continue;
                     const dest = (backref.getAttribute('href') || '').slice(1);
                     const mapped = fnRefRemap.get(dest);
                     if (mapped) backref.setAttribute('href', `#${mapped}`);
@@ -4414,6 +4471,20 @@ async function renderMarkdownImpl(
             ]
             : [];
         pendingProgressiveAnchorClick = null;
+        // WR-15: Derive displayed Contents heading labels from the sanitized DOM using the shared
+        // visibility-aware extractor (excluding `<span hidden>`, `aria-hidden="true"`, `display:none`,
+        // `visibility:hidden`, and closed `<details>` bodies) while keeping heading anchor IDs intact.
+        markRendererOwned(outputDiv, 'rendered-root');
+        const domHeadingById = new Map<string, HTMLElement>();
+        outputDiv.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]').forEach(el => {
+            if (el.id && !domHeadingById.has(el.id)) domHeadingById.set(el.id, el);
+        });
+        for (const h of headings) {
+            const domEl = domHeadingById.get(h.id);
+            if (domEl) {
+                h.text = extractVisibleHeadingText(domEl);
+            }
+        }
         if (toc && batchCount > 1) {
             const committed = new Set((slices[0] ?? []).flatMap(node => node instanceof Element
                 ? [...(node.matches('h1, h2, h3, h4, h5, h6') ? [node] : []), ...Array.from(node.querySelectorAll('h1, h2, h3, h4, h5, h6'))].map(heading => heading.id) : []));
@@ -5403,6 +5474,20 @@ window.toggleSearch = function (): boolean {
         return false;
     }
     return window.showSearch();
+};
+window.toggleSearchWithStatus = function (): 'opened' | 'closed' | 'blocked' | 'unavailable' {
+    if (searchUI?.isSearchVisible()) {
+        searchUI.hide();
+        return 'closed';
+    }
+    if (currentContext === 'finder' || document.documentElement.getAttribute('data-context') === 'finder') {
+        searchUI?.hide({ restoreFocus: false });
+        return 'unavailable';
+    }
+    if (window.isSearchBlockedByOverlay()) {
+        return 'blocked';
+    }
+    return window.showSearch() ? 'opened' : 'unavailable';
 };
 window.getReadingZoom = function (): number {
     return getCurrentReadingZoom();

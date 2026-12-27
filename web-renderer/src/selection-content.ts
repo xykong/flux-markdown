@@ -249,12 +249,55 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         return counts.get(key) ?? 0;
     }
 
+    // WR-08: Scope footnote copy special cases to renderer-owned plugin nodes whenever `root`
+    // came from `renderMarkdownImpl`, so authored `<section class="footnotes">` / `.footnotes-sep` /
+    // `.footnote-backref` markup is preserved verbatim.
+    const useOwnedFootnotes = isRendererOwned(root, 'rendered-root');
+    const isGeneratedFootnoteSection = (el: Element): boolean =>
+        useOwnedFootnotes ? isRendererOwned(el, 'footnote-section') : el.matches('section.footnotes');
+    const isGeneratedFootnoteItem = (el: Element): boolean =>
+        useOwnedFootnotes ? isRendererOwned(el, 'footnote-item') : el.matches('li.footnote-item');
+    const isGeneratedFootnoteRef = (el: Element): boolean =>
+        useOwnedFootnotes ? isRendererOwned(el, 'footnote-ref') : el.matches('sup.footnote-ref');
+    const isGeneratedFootnoteSep = (el: Element): boolean =>
+        useOwnedFootnotes ? isRendererOwned(el, 'footnote-sep') : el.matches('hr.footnotes-sep');
+    const isGeneratedFootnoteBackref = (el: Element): boolean =>
+        useOwnedFootnotes ? isRendererOwned(el, 'footnote-backref') : el.matches('a.footnote-backref');
+
+    // WR-09: Build per-selection lookup maps for footnote items and references in ONE lazy pass
+    // instead of scanning `root.querySelectorAll(...)` for every inline footnote (O(N) vs O(N^2)).
+    let footnoteIndexBuilt = false;
+    const footnoteItemById = new Map<string, Element>();
+    const footnoteRefsByTargetId = new Map<string, Element[]>();
+    const ensureFootnoteIndex = (): void => {
+        if (footnoteIndexBuilt) return;
+        footnoteIndexBuilt = true;
+        for (const section of Array.from(root.querySelectorAll('section.footnotes'))) {
+            if (!isGeneratedFootnoteSection(section)) continue;
+            for (const li of Array.from(section.querySelectorAll('li.footnote-item'))) {
+                if (!isGeneratedFootnoteItem(li) || !li.id) continue;
+                if (!footnoteItemById.has(li.id)) footnoteItemById.set(li.id, li);
+            }
+        }
+        if (footnoteItemById.size === 0) return;
+        for (const refSup of Array.from(root.querySelectorAll('sup.footnote-ref'))) {
+            if (!isGeneratedFootnoteRef(refSup)) continue;
+            const link = refSup.querySelector('a[href^="#"]');
+            if (!link) continue;
+            const targetId = (link.getAttribute('href') || '').slice(1);
+            if (!targetId || !footnoteItemById.has(targetId)) continue;
+            let list = footnoteRefsByTargetId.get(targetId);
+            if (!list) {
+                list = [];
+                footnoteRefsByTargetId.set(targetId, list);
+            }
+            list.push(link);
+        }
+    };
     const findFootnoteItemById = (id: string): Element | null => {
         if (!id) return null;
-        for (const li of Array.from(root.querySelectorAll('section.footnotes li.footnote-item'))) {
-            if (li.id === id) return li;
-        }
-        return null;
+        ensureFootnoteIndex();
+        return footnoteItemById.get(id) ?? null;
     };
 
     function hasExternalReferenceDependency(node: Element, rawText: string): boolean {
@@ -262,14 +305,16 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         const hasRefLinkOrImg = (container: Element): boolean =>
             Array.from(container.querySelectorAll('a[href], img')).some(el => {
                 if (el.tagName !== 'A') return true;
-                return !el.closest('sup.footnote-ref') && !el.classList.contains('footnote-backref');
+                const refSup = el.closest('sup.footnote-ref');
+                return !(refSup && isGeneratedFootnoteRef(refSup)) && !isGeneratedFootnoteBackref(el);
             });
         if (hasRefLinkOrImg(node)) return true;
         // Include relocated inline-footnote bodies (`^[...]`) referenced from `node` so a
         // reference-style link inside an inline footnote does not take the raw-source shortcut
         // and lose its resolved destination (W26-06).
-        for (const refLink of Array.from(node.querySelectorAll('sup.footnote-ref a[href^="#"]'))) {
-            const href = refLink.getAttribute('href') || '';
+        for (const refSup of Array.from(node.querySelectorAll('sup.footnote-ref'))) {
+            if (!isGeneratedFootnoteRef(refSup)) continue;
+            const href = refSup.querySelector('a[href^="#"]')?.getAttribute('href') || '';
             const item = findFootnoteItemById(href.slice(1));
             if (item && item.getAttribute('data-footnote-inline') === 'true' && hasRefLinkOrImg(item)) {
                 return true;
@@ -318,21 +363,42 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         }
         return false;
     };
-    const hasAuthoredHiddenDescendant = (node: Element): boolean => {
-        if (isVisibilityHidden(node)) return true;
-        if (hasConcealedClosedDetailsBody(node)) return true;
-        for (const el of Array.from(node.querySelectorAll('*'))) {
-            if (hasOwnedOpaqueAncestor(el, node)) continue;
-            if (
-                el.matches('[hidden],[aria-hidden="true"],script,style') ||
-                getCachedStyle(el).display === 'none' ||
-                isVisibilityHidden(el) ||
-                hasConcealedClosedDetailsBody(el)
-            ) {
-                return true;
+    const hiddenDescendantCache = new WeakMap<Element, boolean>();
+    const hasAuthoredHiddenDescendant = (node: Element, visited?: Set<Element>): boolean => {
+        const cached = hiddenDescendantCache.get(node);
+        if (cached !== undefined) return cached;
+        const check = (): boolean => {
+            if (isVisibilityHidden(node)) return true;
+            if (hasConcealedClosedDetailsBody(node)) return true;
+            for (const el of Array.from(node.querySelectorAll('*'))) {
+                if (hasOwnedOpaqueAncestor(el, node)) continue;
+                if (
+                    el.matches('[hidden],[aria-hidden="true"],script,style') ||
+                    getCachedStyle(el).display === 'none' ||
+                    isVisibilityHidden(el) ||
+                    hasConcealedClosedDetailsBody(el)
+                ) {
+                    return true;
+                }
+                // WR-04: Also check relocated inline footnote bodies referenced by this block so
+                // raw-source restoration never leaks hidden inline-footnote markup (`^[visible <span hidden>x</span>]`).
+                if (el.matches('sup.footnote-ref') && isGeneratedFootnoteRef(el)) {
+                    const href = el.querySelector('a[href^="#"]')?.getAttribute('href') || '';
+                    const item = findFootnoteItemById(href.slice(1));
+                    if (item && item.getAttribute('data-footnote-inline') === 'true') {
+                        const seen = visited ?? new Set<Element>([node]);
+                        if (!seen.has(item)) {
+                            seen.add(item);
+                            if (hasAuthoredHiddenDescendant(item, seen)) return true;
+                        }
+                    }
+                }
             }
-        }
-        return false;
+            return false;
+        };
+        const result = check();
+        hiddenDescendantCache.set(node, result);
+        return result;
     };
 
     /** Removes trailing blank separator lines without stripping significant trailing spaces/tabs from the last content line (W24-18). */
@@ -345,41 +411,49 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         return blockLines.slice(0, lastNonBlank).join('\n');
     }
 
-    /** The source lines of a whole top-level block, which keep its exact Markdown. */
+    /** The source lines of a whole top-level block, which keep its exact Markdown. Memoized per call (WR-09). */
+    const blockSourceCache = new WeakMap<Element, string | null>();
     function blockSource(node: Element): string | undefined {
-        if (!lines || !rendered || node.matches('tr,thead,tbody,tfoot,th,td')) return undefined;
-        const start = Number(node.getAttribute('data-source-line')), end = Number(node.getAttribute('data-source-line-end'));
-        if (!Number.isInteger(start) || !Number.isInteger(end) || start <= rendered.firstLine || end < start || end - rendered.firstLine > lines.length) return undefined;
-        // If multiple sibling top-level elements share the same source range (e.g. a multi-root HTML block),
-        // do not attribute the entire multi-element source range to a single element.
-        const parent = node.parentElement;
-        if (parent && sourceRangeCountForParent(parent, `${start}:${end}`) > 1) {
-            return undefined;
-        }
-        // Reject a block-level source shortcut whenever a descendant carries a source range outside
-        // `[start, end]` (for example an unclosed opening HTML tag wrapping later Markdown blocks) (W7-06).
-        for (const desc of Array.from(node.querySelectorAll('[data-source-line]'))) {
-            const ds = Number(desc.getAttribute('data-source-line'));
-            const de = Number(desc.getAttribute('data-source-line-end') || ds);
-            if (Number.isInteger(ds) && (ds < start || (Number.isInteger(de) && de > end))) {
+        const cached = blockSourceCache.get(node);
+        if (cached !== undefined) return cached === null ? undefined : cached;
+        const compute = (): string | undefined => {
+            if (!lines || !rendered || node.matches('tr,thead,tbody,tfoot,th,td')) return undefined;
+            const start = Number(node.getAttribute('data-source-line')), end = Number(node.getAttribute('data-source-line-end'));
+            if (!Number.isInteger(start) || !Number.isInteger(end) || start <= rendered.firstLine || end < start || end - rendered.firstLine > lines.length) return undefined;
+            // If multiple sibling top-level elements share the same source range (e.g. a multi-root HTML block),
+            // do not attribute the entire multi-element source range to a single element.
+            const parent = node.parentElement;
+            if (parent && sourceRangeCountForParent(parent, `${start}:${end}`) > 1) {
                 return undefined;
             }
-        }
-        // Bypass raw source restoration when the block contains authored hidden/ignored descendants
-        // so selecting only visible text never leaks unselected hidden markup (W18-03).
-        if (hasAuthoredHiddenDescendant(node)) return undefined;
-        const text = stripTrailingBlankLines(lines.slice(start - 1 - rendered.firstLine, end - rendered.firstLine));
-        // Reference links and images can depend on definitions outside this block.
-        // Convert the rendered selection so its destinations survive a standalone paste,
-        // ignoring generated footnote reference/backref anchors which do not use link definitions (W8-03).
-        if (hasExternalReferenceDependency(node, text)) return undefined;
-        // For preformatted `<pre>` blocks (or blocks containing a `<pre>`), require exact
-        // whitespace-aware `whollyPre` coverage so a partial indented selection never restores
-        // unselected leading spaces or blank lines in Copy as Markdown (W20-15).
-        const fullySelected = node.tagName === 'PRE'
-            ? whollyPre(node)
-            : (wholly(node) && Array.from(node.querySelectorAll('pre')).every(pre => whollyPre(pre)));
-        return text && fullySelected ? text : undefined;
+            // Reject a block-level source shortcut whenever a descendant carries a source range outside
+            // `[start, end]` (for example an unclosed opening HTML tag wrapping later Markdown blocks) (W7-06).
+            for (const desc of Array.from(node.querySelectorAll('[data-source-line]'))) {
+                const ds = Number(desc.getAttribute('data-source-line'));
+                const de = Number(desc.getAttribute('data-source-line-end') || ds);
+                if (Number.isInteger(ds) && (ds < start || (Number.isInteger(de) && de > end))) {
+                    return undefined;
+                }
+            }
+            // Bypass raw source restoration when the block contains authored hidden/ignored descendants
+            // so selecting only visible text never leaks unselected hidden markup (W18-03, WR-04).
+            if (hasAuthoredHiddenDescendant(node)) return undefined;
+            const text = stripTrailingBlankLines(lines.slice(start - 1 - rendered.firstLine, end - rendered.firstLine));
+            // Reference links and images can depend on definitions outside this block.
+            // Convert the rendered selection so its destinations survive a standalone paste,
+            // ignoring generated footnote reference/backref anchors which do not use link definitions (W8-03).
+            if (hasExternalReferenceDependency(node, text)) return undefined;
+            // For preformatted `<pre>` blocks (or blocks containing a `<pre>`), require exact
+            // whitespace-aware `whollyPre` coverage so a partial indented selection never restores
+            // unselected leading spaces or blank lines in Copy as Markdown (W20-15).
+            const fullySelected = node.tagName === 'PRE'
+                ? whollyPre(node)
+                : (wholly(node) && Array.from(node.querySelectorAll('pre')).every(pre => whollyPre(pre)));
+            return text && fullySelected ? text : undefined;
+        };
+        const value = compute();
+        blockSourceCache.set(node, value ?? null);
+        return value;
     }
     const emittedInlineFootnoteIds = new Set<string>();
     /**
@@ -393,7 +467,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 if (isVisibilityHidden(node.parentElement)) return null;
                 return document.createTextNode(node.textContent || '');
             }
-            if (!(node instanceof Element) || isIgnoredElement(node) || node.matches('a.footnote-backref')) {
+            if (!(node instanceof Element) || isIgnoredElement(node) || isGeneratedFootnoteBackref(node)) {
                 return null;
             }
             if (getCachedStyle(node).display === 'none') return null;
@@ -438,7 +512,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                     return image;
                 }
             }
-            if (node.matches('sup.footnote-ref')) {
+            if (node.matches('sup.footnote-ref') && isGeneratedFootnoteRef(node)) {
                 if (isVisibilityHidden(node)) return null;
                 const href = node.querySelector('a[href^="#"]')?.getAttribute('href') || '';
                 const targetItem = findFootnoteItemById(href.slice(1));
@@ -507,24 +581,26 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         }
         // In Markdown copy, skip markdown-it-footnote's synthetic separator/backref, avoid duplicating
         // inline footnotes (`^[...]`) already restored in the body, and capture the full multi-block
-        // source range of each definition footnote (`[^id]: ...`) (W5-20, W6-19).
+        // source range of each definition footnote (`[^id]: ...`) (W5-20, W6-19, WR-08, WR-09).
         if (!source && format === 'markdown') {
-            if (node.matches('hr.footnotes-sep, a.footnote-backref')) return null;
-            if (node.matches('section.footnotes')) {
+            if (isGeneratedFootnoteSep(node) || isGeneratedFootnoteBackref(node)) return null;
+            if (isGeneratedFootnoteSection(node)) {
                 if (lines && rendered) {
-                    const items = Array.from(node.querySelectorAll('li.footnote-item')).filter(item => range.intersectsNode(item));
+                    const items = Array.from(node.querySelectorAll('li.footnote-item'))
+                        .filter(item => isGeneratedFootnoteItem(item) && range.intersectsNode(item));
                     if (items.length === 0) return null;
 
                     const isInlineAlreadyRestoredInBody = (item: Element): boolean => {
                         if (item.getAttribute('data-footnote-inline') !== 'true') return false;
                         if (!item.id) return false;
                         if (emittedInlineFootnoteIds.has(item.id)) return true;
-                        const refLinks = Array.from(root.querySelectorAll('a[href]'))
-                            .filter(a => a.getAttribute('href') === `#${item.id}` && !node.contains(a));
+                        ensureFootnoteIndex();
+                        const refLinks = footnoteRefsByTargetId.get(item.id) ?? [];
                         return refLinks.some(link => {
+                            if (node.contains(link)) return false;
                             const hostBlock = link.closest('[data-source-line]');
                             // Only treat the inline footnote as restored in body when the host block
-                            // actually took exact source restoration via `blockSource` (W8-03).
+                            // actually took exact source restoration via `blockSource` (W8-03, WR-09).
                             return !!hostBlock && range.intersectsNode(hostBlock) && blockSource(hostBlock) !== undefined;
                         });
                     };
@@ -666,8 +742,8 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             }
         }
         // When converting a block containing footnote references (e.g. mixed with a reference link),
-        // preserve inline footnotes as `^[...]` and named references as `[^label]` instead of `[\[1\]](#fn1)` (W8-03).
-        if (!source && format === 'markdown' && node.matches('sup.footnote-ref')) {
+        // preserve inline footnotes as `^[...]` and named references as `[^label]` instead of `[\[1\]](#fn1)` (W8-03, WR-08).
+        if (!source && format === 'markdown' && node.matches('sup.footnote-ref') && isGeneratedFootnoteRef(node)) {
             if (isVisibilityHidden(node)) return null;
             const href = node.querySelector('a[href^="#"]')?.getAttribute('href') || '';
             const targetId = href.slice(1);
@@ -776,6 +852,13 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             child => child.nodeType === Node.TEXT_NODE && /\S/.test(child.textContent || ''),
         );
         const topElements = Array.from(fragment.children);
+        // WR-07: Return exact stored Markdown directly for a single fully-mapped block (e.g. a
+        // standalone indented code block with a significant trailing tab) rather than falling
+        // through to Turndown's trailing whitespace trim.
+        if (!hasDirectText && topElements.length === 1) {
+            const exactSingle = topElements[0].getAttribute('data-selection-source');
+            if (exactSingle !== null) return exactSingle;
+        }
         if (!hasDirectText && topElements.length > 1) {
             const pieces: Array<{ text: string; start: number; end: number; isFootnote: boolean }> = [];
             let allMapped = true;

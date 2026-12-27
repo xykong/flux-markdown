@@ -4,6 +4,7 @@ import Foundation
 /// Wire format shared with the restricted launcher. No document identifiers or raw error text.
 enum IncidentSource: String, Codable { case app, quicklook, cli }
 enum IncidentReason: String, Codable { case operationFailed, invalidInput, moduleUnavailable, resourceUnavailable, mathSyntax, mathOutput, mathReference, mathLimit, exportLimit }
+enum RendererRecoveryAction: String, Codable { case retry, chooseImageFolder, openDocument, exportHTML }
 enum IncidentPhase: String, Codable { case started, failed, completed, timeout }
 enum FailureKind: String, Codable, CaseIterable {
     case general
@@ -134,6 +135,7 @@ struct ErrorIncident: Codable {
     var previewTest: String?
     var historyUnavailable: Bool?
     var reason: IncidentReason?
+    var recoveryAction: RendererRecoveryAction?
     var renderingBlocker: FailureKind?
     var stage: String?
     var quickLookCheck: IncidentQuickLookCheck?
@@ -220,6 +222,7 @@ struct ErrorIncident: Codable {
         self.previewTest = other.previewTest
         self.historyUnavailable = other.historyUnavailable
         self.reason = other.reason
+        self.recoveryAction = other.recoveryAction
         self.renderingBlocker = other.renderingBlocker
         self.stage = other.stage
         self.quickLookCheck = other.quickLookCheck

@@ -427,17 +427,24 @@ export function diagramSVG(host: Element): string {
         // Mermaid `<foreignObject>` XHTML labels) BEFORE stripping classes so clones unwrap cleanly (W30-15).
         const temporarilyCleared: Array<{ el: Element; removed: string[] }> = [];
         const ownedHighlightWrapperIndices: number[] = [];
+        const ownedFeedbackControlIndices: number[] = [];
+        const ownedFeedbackRegionIndices: number[] = [];
         const allOriginals = [entry.drawing, ...Array.from(entry.drawing.querySelectorAll('*'))];
         for (let idx = 0; idx < allOriginals.length; idx++) {
             const node = allOriginals[idx];
-            if (
-                node !== entry.drawing
-                && (
+            if (node !== entry.drawing) {
+                if (
                     isRendererOwned(node, 'search-highlight')
                     || node.matches('mark.search-highlight, mark.search-highlight-active')
-                )
-            ) {
-                ownedHighlightWrapperIndices.push(idx);
+                ) {
+                    ownedHighlightWrapperIndices.push(idx);
+                }
+                if (isRendererOwned(node, 'ui-control') && node.classList.contains('error-feedback-controls')) {
+                    ownedFeedbackControlIndices.push(idx);
+                }
+                if (isRendererOwned(node, 'ui-wrapper') && node.classList.contains('error-feedback-region')) {
+                    ownedFeedbackRegionIndices.push(idx);
+                }
             }
             const removed = SEARCH_HIGHLIGHT_CLASSES.filter(cls => node.classList.contains(cls));
             if (removed.length > 0) {
@@ -473,6 +480,19 @@ export function diagramSVG(host: Element): string {
                     cloneNode.replaceWith(...Array.from(cloneNode.childNodes));
                 }
             }
+            // Strip ONLY renderer-owned feedback chrome (never authored Mermaid nodes using
+            // `classDef error-feedback-controls` / `.error-feedback-region` — WR-03).
+            const ownedControlClones = ownedFeedbackControlIndices.map(idx => clones[idx]);
+            const ownedRegionClones = ownedFeedbackRegionIndices.map(idx => clones[idx]);
+            for (let k = ownedControlClones.length - 1; k >= 0; k--) {
+                ownedControlClones[k]?.remove();
+            }
+            for (let k = ownedRegionClones.length - 1; k >= 0; k--) {
+                const region = ownedRegionClones[k];
+                if (region?.parentNode) {
+                    region.replaceWith(...Array.from(region.childNodes));
+                }
+            }
             // Embed scoped KaTeX / foreignObject stylesheet layout rules and cached @font-face
             // resources so standalone Mermaid exports preserve stacked math labels (W22-19),
             // failing explicitly when any bundled font required by this SVG is not embedded (W23-03).
@@ -493,11 +513,6 @@ export function diagramSVG(host: Element): string {
                 el.classList.add(...removed);
             }
         }
-        // Strip any renderer-owned feedback chrome as defense-in-depth (W19-07).
-        svg.querySelectorAll('.error-feedback-controls').forEach(ctrl => ctrl.remove());
-        svg.querySelectorAll('.error-feedback-region').forEach(region => {
-            region.replaceWith(...Array.from(region.childNodes));
-        });
     } else {
         const rawSource = (entry.drawing as HTMLImageElement).currentSrc || (entry.drawing as HTMLImageElement).src || (entry.drawing as HTMLImageElement).getAttribute('src') || '';
         const { base, fragment } = splitSVGDataSource(rawSource);

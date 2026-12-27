@@ -1,6 +1,39 @@
 import { rendererLabels } from './renderer-strings';
-import { typst2tex } from 'tex2typst';
+import { symbolMap, typst2tex } from 'tex2typst';
 import { ensureMathStylesheet } from './math-styles';
+
+const SUPPORTED_TYPST_SYMBOL_NAMES: ReadonlySet<string> = (() => {
+    const names = new Set<string>();
+    if (symbolMap && typeof symbolMap.values === 'function') {
+        for (const val of symbolMap.values()) {
+            if (typeof val === 'string' && /^[A-Za-z][A-Za-z0-9.]*$/.test(val)) {
+                names.add(val);
+            }
+        }
+    }
+    // Common Typst dotted symbol forms supported directly by tex2typst's typst2tex translator (WR-12).
+    for (const extra of [
+        'arrow.r', 'arrow.l', 'arrow.t', 'arrow.b', 'arrow.l.r', 'arrow.r.double', 'arrow.l.double', 'arrow.l.r.double',
+        'eq.not', 'in.not', 'lt.eq', 'gt.eq', 'plus.minus', 'minus.plus', 'dot.op', 'subset.eq', 'supset.eq',
+        'dots.h', 'dots.c', 'dots.v', 'dots.down', 'infinity', 'emptyset',
+    ]) {
+        names.add(extra);
+    }
+    return names;
+})();
+
+function isSupportedQualifiedTypstSymbol(symName: string): boolean {
+    if (!SUPPORTED_TYPST_SYMBOL_NAMES.has(symName)) return false;
+    try {
+        const probe = typst2tex(symName, { blockMathMode: true }).trim();
+        if (!probe || probe.includes('\\#')) return false;
+        // Reject pass-through unresolved dotted commands like `\planck.reduce`.
+        if (/\\[A-Za-z]+\.[A-Za-z]/.test(probe)) return false;
+        return true;
+    } catch {
+        return false;
+    }
+}
 
 /**
  * Typst math rendering module.
@@ -270,10 +303,47 @@ function transpilePreparedTypst(cleaned: string): string {
             i += 2;
             continue;
         }
+        if (ch === '#') {
+            // WR-12: Handle qualified Typst symbol expressions (`#sym.alpha`, `#sym.arrow.r`, etc.)
+            // outside strings and comments, and fail explicitly on unsupported `#...` evaluation
+            // syntax instead of letting `typst2tex` emit literal `\#...` program text.
+            if (cleaned.startsWith('#sym.', i)) {
+                let symEnd = i + 5;
+                while (symEnd < len && /[A-Za-z0-9.]/.test(cleaned[symEnd])) symEnd++;
+                const symName = cleaned.slice(i + 5, symEnd);
+                if (symName && !symName.endsWith('.') && !symName.includes('..') && isSupportedQualifiedTypstSymbol(symName)) {
+                    const prevOut = out.length > 0 ? out[out.length - 1] : '';
+                    const needLeadSpace = prevOut.length > 0 && /[A-Za-z0-9]$/.test(prevOut);
+                    const nextCh = symEnd < len ? cleaned[symEnd] : '';
+                    const needTrailSpace = nextCh !== '' && /[A-Za-z0-9]/.test(nextCh);
+                    out.push(`${needLeadSpace ? ' ' : ''}${symName}${needTrailSpace ? ' ' : ''}`);
+                    i = symEnd;
+                    continue;
+                }
+                throw new Error(`Typst transpilation does not support symbol expression #sym.${symName}`);
+            }
+            throw new Error('Typst transpilation does not support scripting or evaluation syntax starting with #');
+        }
         if (/[A-Za-z]/.test(ch)) {
             const prevCh = i > 0 ? cleaned[i - 1] : '';
-            const identBoundaryOk = !prevCh || !/[A-Za-z0-9_.\\]/.test(prevCh);
+            // WR-05: In Typst math, `_` is the subscript attachment operator (not an identifier char),
+            // so `x_norm(y)` must recognize `norm(y)` as the subscript operand while `xnorm(y)` stays an identifier.
+            const identBoundaryOk = !prevCh || !/[A-Za-z0-9.\\]/.test(prevCh);
             if (identBoundaryOk) {
+                if (cleaned.startsWith('sym.', i)) {
+                    let symEnd = i + 4;
+                    while (symEnd < len && /[A-Za-z0-9.]/.test(cleaned[symEnd])) symEnd++;
+                    const symName = cleaned.slice(i + 4, symEnd);
+                    if (symName && !symName.endsWith('.') && !symName.includes('..') && isSupportedQualifiedTypstSymbol(symName)) {
+                        const prevOut = out.length > 0 ? out[out.length - 1] : '';
+                        const needLeadSpace = prevOut.length > 0 && /[A-Za-z0-9]$/.test(prevOut);
+                        const nextCh = symEnd < len ? cleaned[symEnd] : '';
+                        const needTrailSpace = nextCh !== '' && /[A-Za-z0-9]/.test(nextCh);
+                        out.push(`${needLeadSpace ? ' ' : ''}${symName}${needTrailSpace ? ' ' : ''}`);
+                        i = symEnd;
+                        continue;
+                    }
+                }
                 let nameStart = i;
                 let qualified = false;
                 if (cleaned.startsWith('math.', i)) {
@@ -281,7 +351,7 @@ function transpilePreparedTypst(cleaned: string): string {
                     qualified = true;
                 }
                 let nameEnd = nameStart;
-                while (nameEnd < len && /[A-Za-z0-9_]/.test(cleaned[nameEnd])) nameEnd++;
+                while (nameEnd < len && /[A-Za-z0-9]/.test(cleaned[nameEnd])) nameEnd++;
                 const fnName = cleaned.slice(nameStart, nameEnd);
                 const delims = Object.prototype.hasOwnProperty.call(TYPST_DELIMITER_CALLS, fnName)
                     ? TYPST_DELIMITER_CALLS[fnName]
@@ -337,9 +407,10 @@ function transpilePreparedTypst(cleaned: string): string {
                     continue;
                 }
             }
-            // Advance past the rest of this identifier so substrings inside identifiers (e.g. `xnorm(x)`) never match.
+            // Advance past the rest of this identifier (excluding `_` which starts a subscript)
+            // so substrings inside identifiers (e.g. `xnorm(x)`) never match.
             let idEnd = i + 1;
-            while (idEnd < len && /[A-Za-z0-9_]/.test(cleaned[idEnd])) idEnd++;
+            while (idEnd < len && /[A-Za-z0-9]/.test(cleaned[idEnd])) idEnd++;
             out.push(cleaned.slice(i, idEnd));
             i = idEnd;
             continue;

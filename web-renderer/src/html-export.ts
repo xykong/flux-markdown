@@ -1023,30 +1023,33 @@ function buildCleanPreviewCloneDom(
             }
         });
 
+        // WR-16: Standalone HTML enforces `img-src data: https: http:;` so any unembedded relative
+        // or local image URL resolves to `file:` when opened from disk and is blocked by CSP.
+        // Drop all local/relative candidates in synchronous export and direct callers to
+        // `exportHTMLPackage()` whenever no CSP-allowed (`data:`/`https:`/`http:`) candidate remains.
+        const isAllowedStandaloneImageURL = (rawUrl: string): boolean => {
+            const trimmed = rawUrl.trim();
+            if (!trimmed) return false;
+            // Defer `blob:` URLs to the dedicated `hasBlobImages` check so callers receive the
+            // specific transient-blob error message (W22-21).
+            if (/^blob:/i.test(trimmed)) return true;
+            return /^(?:data:|https?:)/i.test(trimmed) && !isLocalExportURL(trimmed);
+        };
+
         clone.querySelectorAll<HTMLSourceElement | HTMLImageElement>('source[srcset], img[srcset]').forEach(el => {
             const rawSrcset = el.getAttribute('srcset');
             if (!rawSrcset) return;
-            const origCandidates = relativeSrcsetOriginals.get(el);
             const currentCandidates = parseSrcset(rawSrcset);
             const kept: string[] = [];
-            let droppedLocalWithoutSafeRelative = false;
-            currentCandidates.forEach(({ url, descriptor }, idx) => {
-                if (!isLocalExportURL(url)) {
+            let droppedLocalCandidate = false;
+            currentCandidates.forEach(({ url, descriptor }) => {
+                if (isAllowedStandaloneImageURL(url)) {
                     kept.push(descriptor ? `${url} ${descriptor}` : url);
-                    return;
-                }
-                const orig = origCandidates && origCandidates.length === currentCandidates.length
-                    ? origCandidates[idx]
-                    : undefined;
-                const safeRel = orig ? relativeImageSource(orig.url) : undefined;
-                if (safeRel) {
-                    const effectiveDesc = orig?.descriptor || descriptor;
-                    kept.push(effectiveDesc ? `${safeRel} ${effectiveDesc}` : safeRel);
                 } else {
-                    droppedLocalWithoutSafeRelative = true;
+                    droppedLocalCandidate = true;
                 }
             });
-            if (droppedLocalWithoutSafeRelative) {
+            if (droppedLocalCandidate) {
                 if (el.tagName === 'IMG') {
                     imgsWithDroppedLocal.add(el as HTMLImageElement);
                 } else {
@@ -1065,13 +1068,9 @@ function buildCleanPreviewCloneDom(
         clone.querySelectorAll<HTMLImageElement>('img').forEach(img => {
             const attr = img.getAttribute('src');
             if (!attr || attr.startsWith('data:')) return;
-            if (isLocalExportURL(attr)) {
-                const rel = relativeOriginals.get(img);
-                if (rel) img.setAttribute('src', rel);
-                else {
-                    img.removeAttribute('src');
-                    imgsWithDroppedLocal.add(img);
-                }
+            if (!isAllowedStandaloneImageURL(attr)) {
+                img.removeAttribute('src');
+                imgsWithDroppedLocal.add(img);
             } else {
                 img.setAttribute('src', img.src || attr);
             }
@@ -1100,18 +1099,10 @@ function buildCleanPreviewCloneDom(
                     return;
                 }
             }
-            if (rawHref && isLocalExportURL(rawHref)) {
-                const rel = relativeOriginals.get(svgImg);
-                // W35-03: Never silently strip a required SVG `<image>`'s sole local source during
-                // synchronous `exportHTML()`; direct callers to `exportHTMLPackage()` instead.
-                if (!rel) {
-                    throw new Error('Cannot export local image with synchronous exportHTML(); use exportHTMLPackage() instead.');
-                }
-                if (hasStandardHrefAttr) {
-                    svgImg.setAttribute('href', rel);
-                } else {
-                    svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', rel);
-                }
+            if (rawHref && !isAllowedStandaloneImageURL(rawHref)) {
+                // W35-03 & WR-16: Never emit CSP-blocked relative/local SVG `<image>` URLs or
+                // silently strip an essential local source during synchronous `exportHTML()`.
+                throw new Error('Cannot export local image with synchronous exportHTML(); use exportHTMLPackage() instead.');
             }
         });
     }

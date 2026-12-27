@@ -61,12 +61,16 @@ export function lastBlockLine(tokens: Array<{ type?: string; level: number; nest
     if (idx > 0 && topLevel[idx].type === 'paragraph_open' && topLevel[idx - 1].type === 'dl_open') {
         return topLevel[idx - 1].map[0];
     }
-    // Walk back across directly adjacent single-line blocks into an immediately preceding paragraph
-    // that has no blank line separating it from the trailing block (W8-02).
+    // Walk back across directly adjacent single-line blocks — and 2-line tables/Setext headings
+    // whose mutable final delimiter/underline row can be invalidated by an append and merge back
+    // into a touching preceding paragraph (W8-02, WR-06).
     while (idx > 0) {
         const cur = topLevel[idx];
         const prev = topLevel[idx - 1];
-        if (cur.map[1] - cur.map[0] <= 1 && prev.map[1] === cur.map[0]) {
+        const span = cur.map[1] - cur.map[0];
+        const canMergeIntoPrevOnAppend = span <= 1
+            || ((cur.type === 'table_open' || cur.type === 'heading_open') && span <= 2);
+        if (canMergeIntoPrevOnAppend && prev.map[1] === cur.map[0]) {
             idx--;
             if (prev.type === 'paragraph_open') break;
             continue;

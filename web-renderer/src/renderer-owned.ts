@@ -14,7 +14,13 @@ export type OwnedNodeCategory =
     | 'frontmatter-truncated'
     | 'frontmatter-card'
     | 'typst-placeholder'
-    | 'alert-title';
+    | 'alert-title'
+    | 'rendered-root'
+    | 'footnote-section'
+    | 'footnote-item'
+    | 'footnote-ref'
+    | 'footnote-sep'
+    | 'footnote-backref';
 
 const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'search-highlight': new WeakSet(),
@@ -33,6 +39,12 @@ const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'frontmatter-card': new WeakSet(),
     'typst-placeholder': new WeakSet(),
     'alert-title': new WeakSet(),
+    'rendered-root': new WeakSet(),
+    'footnote-section': new WeakSet(),
+    'footnote-item': new WeakSet(),
+    'footnote-ref': new WeakSet(),
+    'footnote-sep': new WeakSet(),
+    'footnote-backref': new WeakSet(),
 };
 
 export function markRendererOwned(element: Element, category: OwnedNodeCategory): void {

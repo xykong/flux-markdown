@@ -442,9 +442,18 @@ function closestForeignObjectInRoot(el: Element, root: HTMLElement): Element | n
     return null;
 }
 
+function isZeroSVGLengthList(raw: string): boolean {
+    const trimmed = raw.trim();
+    if (!trimmed) return true;
+    const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
+    if (tokens.length === 0) return true;
+    return tokens.every(tok => /^[+-]?(?:0+(?:\.0*)?|\.0+)(?:[a-z%]+)?$/i.test(tok));
+}
+
 function hasSVGPositioningBreakBetween(prevNode: Text, nextNode: Text, owner: Element): boolean {
     // Two text nodes inside the same SVG <text> belong to different visual words/lines when
     // `nextNode` enters a <tspan> carrying explicit `x`, `y`, or non-zero `dx`/`dy` positioning.
+    // Zero-valued SVG length lists (e.g. `dx="0 0"`, `dx="-0"`, `dx="0, +0px"`) cause no displacement (WR-18).
     let cur: Element | null = nextNode.parentElement;
     while (cur && cur !== owner) {
         if (cur.localName.toLowerCase() === 'tspan' && !cur.contains(prevNode)) {
@@ -453,8 +462,8 @@ function hasSVGPositioningBreakBetween(prevNode: Text, nextNode: Text, owner: El
             const dx = cur.getAttribute('dx');
             const dy = cur.getAttribute('dy');
             if ((x !== null && x.trim() !== '') || (y !== null && y.trim() !== '')) return true;
-            if (dx !== null && dx.trim() !== '' && !/^0+(?:\.0+)?[a-z%]*$/i.test(dx.trim())) return true;
-            if (dy !== null && dy.trim() !== '' && !/^0+(?:\.0+)?[a-z%]*$/i.test(dy.trim())) return true;
+            if (dx !== null && !isZeroSVGLengthList(dx)) return true;
+            if (dy !== null && !isZeroSVGLengthList(dy)) return true;
         }
         cur = cur.parentElement;
     }

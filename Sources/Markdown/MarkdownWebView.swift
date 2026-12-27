@@ -89,9 +89,32 @@ struct MarkdownWebView: NSViewRepresentable {
         coordinator.onReadingToolsTrailingInsetChanged = onReadingToolsTrailingInsetChanged
         coordinator.errorRegistry.onRecover = { [weak coordinator] incident in
             guard let coordinator else { return }
+            // WR-02: Dispatch strictly from the immutable recovery action decided alongside the button
+            // label, and always require a file-backed document before opening a folder picker.
+            if let recoveryAction = incident.recoveryAction {
+                switch recoveryAction {
+                case .retry:
+                    coordinator.retryPreview()
+                case .exportHTML:
+                    coordinator.handleExportHTML()
+                case .chooseImageFolder:
+                    if coordinator.currentFileURL != nil {
+                        coordinator.chooseImageFolder()
+                    } else {
+                        coordinator.saveUntitledDocument()
+                    }
+                case .openDocument:
+                    if coordinator.currentFileURL != nil {
+                        coordinator.handleOpenInExternalEditor()
+                    } else {
+                        coordinator.saveUntitledDocument()
+                    }
+                }
+                return
+            }
             if incident.reason == .moduleUnavailable || [.renderer, .source].contains(incident.kind) { coordinator.retryPreview() }
             else if incident.reason == .exportLimit { coordinator.handleExportHTML() }
-            else if incident.kind == .images && incident.reason != .invalidInput { coordinator.chooseImageFolder() }
+            else if incident.kind == .images && incident.reason != .invalidInput && coordinator.currentFileURL != nil { coordinator.chooseImageFolder() }
             else if coordinator.currentFileURL != nil { coordinator.handleOpenInExternalEditor() }
             else { coordinator.saveUntitledDocument() }
         }

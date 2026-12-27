@@ -979,7 +979,7 @@ enum ErrorFeedback {
     }
 
     @discardableResult static func capture(_ kind: FailureKind, error: Error? = nil,
-                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:], useCachedPreferences: Bool = false) -> ErrorIncident {
+                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, recoveryAction: RendererRecoveryAction? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:], useCachedPreferences: Bool = false) -> ErrorIncident {
         let source: IncidentSource = Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" ? .quicklook : .app
         // Resolve injected preferences BEFORE capturing environment so isolated tests never read AppearancePreference.shared (B5-35).
         // When `useCachedPreferences` is set (e.g. main-actor render transitions), read the validated
@@ -1001,6 +1001,7 @@ enum ErrorFeedback {
             incident.updateSession = updateDiagnosticsProvider().freeze(error: error)
         }
         incident.reason = reason
+        incident.recoveryAction = recoveryAction
         incident.renderingBlocker = renderingBlocker
         incident.historyUnavailable = store.unavailable
         let contextKeys = Set(incident.settings.keys)
@@ -2313,7 +2314,7 @@ final class RendererErrorRegistry {
         }
         return incident
     }
-    private func recordRendererIncident(id: String, kind: FailureKind, reason: IncidentReason?, lineStart: Int?, lineEnd: Int?) -> ErrorIncident {
+    private func recordRendererIncident(id: String, kind: FailureKind, reason: IncidentReason?, recoveryAction: RendererRecoveryAction?, lineStart: Int?, lineEnd: Int?) -> ErrorIncident {
         while rendererOrder.count >= 100 {
             let oldest = rendererOrder.removeFirst()
             let hadContext = (contexts.removeValue(forKey: oldest) != nil)
@@ -2333,6 +2334,7 @@ final class RendererErrorRegistry {
             kind,
             scope: scope,
             reason: reason,
+            recoveryAction: recoveryAction,
             settingsOverrides: mergedCurrentSettingsOverrides(),
             useCachedPreferences: Thread.isMainThread
         )
@@ -2358,7 +2360,7 @@ final class RendererErrorRegistry {
         return incident
     }
     func receive(_ body: [String: Any]) -> (incident: ErrorIncident, action: String)? {
-        guard Set(body.keys).isSubset(of: Set(["action", "kind", "generation", "id", "reason", "lineStart", "lineEnd"])),
+        guard Set(body.keys).isSubset(of: Set(["action", "kind", "generation", "id", "reason", "recoveryAction", "lineStart", "lineEnd"])),
               let action = body["action"] as? String, ["record", "report", "inspect", "recover", "materials", "followUp"].contains(action),
               let generation = body["generation"] as? String, generation == scope.uuidString,
               let id = body["id"] as? String, id.utf8.count <= 32, !id.isEmpty, id.allSatisfy(\.isNumber),
@@ -2380,9 +2382,14 @@ final class RendererErrorRegistry {
             guard let value = raw as? String, let parsed = IncidentReason(rawValue: value) else { return nil }
             reason = parsed
         } else { reason = nil }
+        let recoveryAction: RendererRecoveryAction?
+        if let raw = body["recoveryAction"] {
+            guard let value = raw as? String, let parsed = RendererRecoveryAction(rawValue: value) else { return nil }
+            recoveryAction = parsed
+        } else { recoveryAction = nil }
         if action == "record" {
             if incidents[id] == nil {
-                _ = recordRendererIncident(id: id, kind: kind, reason: reason, lineStart: lineStart, lineEnd: lineEnd)
+                _ = recordRendererIncident(id: id, kind: kind, reason: reason, recoveryAction: recoveryAction, lineStart: lineStart, lineEnd: lineEnd)
             }
         }
         if let incident = incidents[id], incident.kind == kind {

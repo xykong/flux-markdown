@@ -106,9 +106,18 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
         // Literal code text stays intact.
         expect(pkg.html).toContain('__FLUX_EXPORT_IMG_SLOT_0__');
 
-        // W07: synchronous exportHTML never leaks absolute local-md:// machine paths.
+        // W07 & WR-16: synchronous exportHTML refuses unembedded local images (which its CSP blocks
+        // when opened from disk), while preserving CSP-allowed remote candidates when no essential
+        // local image remains.
+        expect(() => window.exportHTML()).toThrow(/exportHTMLPackage/);
+
+        await window.renderMarkdown(
+            '<img srcset="a.png 1x, https://example.com/b.png 2x" src="a.png">',
+            { baseUrl: '/Users/alice/secret-docs', renderVersion: 5 }
+        );
         const syncHtml = window.exportHTML();
         expect(syncHtml).not.toContain('local-md:///Users/alice/secret-docs');
+        expect(syncHtml).not.toContain('a.png');
         expect(syncHtml).toContain('https://example.com/b.png 2x');
     });
 

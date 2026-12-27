@@ -178,6 +178,98 @@ export async function verifyPackagedTypstArtifacts(
         }
     );
 
+    // WR-14: Resolve dynamic import specifiers against the real emitted assets directory, verify
+    // the target file exists and exports `TypstSnippet` (directly or via a Rollup Module namespace),
+    // and reject unexpected/missing/mismatched specifiers instead of fabricating a stub unconditionally.
+    const resolveDynamicImport = async (specifier: unknown): Promise<Record<string, unknown>> => {
+        if (typeof specifier !== 'string' || !specifier.trim()) {
+            throw new Error(`Invalid dynamic import specifier: ${String(specifier)}`);
+        }
+        let resolvedPathname: string;
+        try {
+            const parsed = new URL(specifier, chunkBaseUrl);
+            if (parsed.origin !== 'https://bundle.test' || !parsed.pathname.startsWith('/assets/')) {
+                throw new Error(`Dynamic import escaped assets directory: ${specifier}`);
+            }
+            resolvedPathname = parsed.pathname;
+        } catch (err) {
+            throw new Error(`Failed to resolve dynamic import ${specifier}: ${String(err)}`);
+        }
+        const relName = resolvedPathname.slice('/assets/'.length);
+        if (!relName || relName.includes('/') || relName.includes('\\') || relName === '.' || relName === '..') {
+            throw new Error(`Unexpected dynamic import target: ${specifier}`);
+        }
+        const targetPath = path.join(assetsDir, relName);
+        if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+            throw new Error(`Dynamic import target does not exist in emitted assets: ${relName}`);
+        }
+        const targetSource = fs.readFileSync(targetPath, 'utf8');
+        const exportedBindings = new Map<string, string>();
+        const exportBlockRe = /\bexport\s*\{([^}]*)\}/g;
+        let match: RegExpExecArray | null;
+        while ((match = exportBlockRe.exec(targetSource)) !== null) {
+            for (const rawSpec of match[1].split(',')) {
+                const spec = rawSpec.trim();
+                if (!spec) continue;
+                const parts = spec.split(/\s+as\s+/);
+                const localName = parts[0].trim();
+                const exportedName = (parts[1] ?? parts[0]).trim();
+                exportedBindings.set(exportedName, localName);
+            }
+        }
+        const mod: Record<string, unknown> = {};
+        if (
+            exportedBindings.has('TypstSnippet')
+            || /\bexport\s+(?:class|function|const|let|var)\s+TypstSnippet\b/.test(targetSource)
+        ) {
+            mod.TypstSnippet = StubTypstSnippet;
+        }
+        // Rollup emits `const ee = Object.freeze(Object.defineProperty({__proto__:null,...,TypstSnippet:...},Symbol.toStringTag,{value:"Module"})); export{..., ee as s};`.
+        const nsVarMatch = /\b([A-Za-z_$][\w$]*)\s*=\s*Object\.freeze\(\s*Object\.defineProperty\(\s*\{[^}]*\bTypstSnippet\s*:/.exec(targetSource);
+        if (nsVarMatch) {
+            const nsLocal = nsVarMatch[1];
+            for (const [exportedName, localName] of exportedBindings.entries()) {
+                if (localName === nsLocal) {
+                    mod[exportedName] = { TypstSnippet: StubTypstSnippet };
+                }
+            }
+        }
+        if (Object.keys(mod).length === 0) {
+            throw new Error(`Dynamic import target ${relName} does not export TypstSnippet`);
+        }
+        return mod;
+    };
+
+    const createMinimalSvgDocument = () => ({
+        createElement(tag: string) {
+            if (tag.toLowerCase() !== 'template') {
+                throw new Error(`Unexpected document.createElement(${tag}) in typst-native chunk`);
+            }
+            let rawHtml = '';
+            return {
+                get innerHTML() { return rawHtml; },
+                set innerHTML(val: string) { rawHtml = String(val ?? ''); },
+                content: {
+                    querySelector(selector: string) {
+                        if (selector !== 'svg') return null;
+                        if (!/<svg\b/i.test(rawHtml)) return null;
+                        const styleObj: Record<string, string> = {};
+                        const widthMatch = /\b(?:data-width|width)="([^"]+)"/i.exec(rawHtml);
+                        return {
+                            style: styleObj,
+                            querySelectorAll() { return []; },
+                            getAttribute(attr: string) {
+                                if (attr === 'data-width' || attr === 'width') return widthMatch?.[1] ?? '11';
+                                return null;
+                            },
+                            get outerHTML() { return rawHtml; },
+                        };
+                    },
+                },
+            };
+        },
+    });
+
     const fluxExports: Record<string, unknown> = {};
     const sandbox: Record<string, unknown> = {
         URL,
@@ -193,36 +285,24 @@ export async function verifyPackagedTypstArtifacts(
         AbortController,
         setTimeout,
         clearTimeout,
-        DOMParser: class {
-            parseFromString(): { documentElement: { querySelectorAll: () => unknown[]; getAttribute: () => string; style: Record<string, string>; outerHTML: string } } {
-                return {
-                    documentElement: {
-                        querySelectorAll: () => [],
-                        getAttribute: () => '11',
-                        style: {},
-                        outerHTML: '<svg></svg>',
-                    },
-                };
-            }
-        },
+        document: createMinimalSvgDocument(),
         __fluxExports: fluxExports,
-        __fluxDynImport: async () => ({ s: { TypstSnippet: StubTypstSnippet }, TypstSnippet: StubTypstSnippet }),
+        __fluxDynImport: resolveDynamicImport,
         // Provide direct snippet globals (`e`, `n`) for compact unit test fixtures.
         e: new StubTypstSnippet(),
         n: StubTypstSnippet,
     };
     vm.runInNewContext(runnable, sandbox, { timeout: 2000 });
 
-    // W28-17: Always invoke the exported `renderTypstViaNative` entry point and verify the exact
-    // snippet receiver(s) used by `svg()` so a chunk that configures one instance (`e`) while
-    // rendering through an unconfigured second instance (`other`) cannot pass the bundle gate.
+    // W28-17 & WR-14: Always invoke the exported `renderTypstViaNative` entry point, propagate
+    // any runtime exception (never swallow post-svg crashes), verify usable `<svg` output, and
+    // verify the exact snippet receiver(s) used by `svg()`.
     if (typeof fluxExports.renderTypstViaNative !== 'function') {
         throw new Error('typst-native chunk does not export renderTypstViaNative');
     }
-    try {
-        await (fluxExports.renderTypstViaNative as (src: string, isCurrent?: () => boolean) => Promise<unknown>)('x', () => true);
-    } catch {
-        // Post-svg DOM/render helpers may throw in the minimal VM; assert svg() receiver bindings below.
+    const renderedResult = await (fluxExports.renderTypstViaNative as (src: string, isCurrent?: () => boolean) => Promise<unknown>)('x', () => true);
+    if (typeof renderedResult !== 'string' || !/<svg\b/i.test(renderedResult)) {
+        throw new Error(`typst-native renderTypstViaNative did not produce usable SVG output: ${String(renderedResult)}`);
     }
     if (svgSnapshots.length === 0) {
         throw new Error('typst-native renderTypstViaNative did not invoke svg() on any TypstSnippet instance');
@@ -536,6 +616,59 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 ].join(''),
             });
             await expect(verifyPackagedTypstArtifacts(postRenderConfigDir, expectedSources)).rejects.toThrow(/Active TypstSnippet svg\(\) receiver/i);
+
+            // WR-14 negative control 1: dynamic import pointing to an emitted module exporting only `q`
+            // (not `TypstSnippet`) MUST fail verification.
+            const wrongImportDir = path.join(tmpDir, 'wrong-import-export');
+            writeCase(wrongImportDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'wrong-dep.js': 'const q = 1; export { q };',
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                    'async function renderTypstViaNative(){',
+                    'const {TypstSnippet}=await import("./wrong-dep.js");',
+                    'const inst=new TypstSnippet();',
+                    'inst.use(TypstSnippet.disableDefaultFontAssets(),TypstSnippet.preloadFonts([A,D]));',
+                    'inst.setCompilerInitOptions({getModule:()=>U});',
+                    'inst.setRendererInitOptions({getModule:()=>$});',
+                    'return await inst.svg();',
+                    '}',
+                    'export {renderTypstViaNative};',
+                ].join(''),
+            });
+            await expect(verifyPackagedTypstArtifacts(wrongImportDir, expectedSources)).rejects.toThrow(/does not export TypstSnippet/i);
+
+            // WR-14 negative control 2: throwing after `await svg()` MUST fail verification rather
+            // than being silently swallowed.
+            const postSvgThrowDir = path.join(tmpDir, 'post-svg-throw');
+            writeCase(postSvgThrowDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                    'async function renderTypstViaNative(){',
+                    'const inst=new n();',
+                    'inst.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
+                    'inst.setCompilerInitOptions({getModule:()=>U});',
+                    'inst.setRendererInitOptions({getModule:()=>$});',
+                    'await inst.svg();',
+                    'throw new Error("post-svg formatting failure");',
+                    '}',
+                    'export {renderTypstViaNative};',
+                ].join(''),
+            });
+            await expect(verifyPackagedTypstArtifacts(postSvgThrowDir, expectedSources)).rejects.toThrow(/post-svg formatting failure/i);
 
             // Positive control (W24-23): restoring the binding pair passes verification.
             const validBindingsDir = path.join(tmpDir, 'valid-bindings');

@@ -4,6 +4,7 @@ import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage, rendererLabels, rendererLabelsForLanguage } from './renderer-strings';
 
 export type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy' | 'link';
+export type NativeRecoveryAction = 'retry' | 'chooseImageFolder' | 'openDocument' | 'exportHTML';
 
 const MAX_DISTINCT_INCIDENTS = 90;
 
@@ -392,8 +393,8 @@ function createFeedbackBridgeFallback(
     };
 }
 
-function allocateIncidentID(kind: ErrorKind, reason: string, allowDistinct: boolean): { id: string; isFirstAllocationForID: boolean; shareIncident: boolean } {
-    const group = kind + ':' + reason;
+function allocateIncidentID(kind: ErrorKind, reason: string, allowDistinct: boolean, recoveryAction?: NativeRecoveryAction): { id: string; isFirstAllocationForID: boolean; shareIncident: boolean } {
+    const group = `${kind}:${reason}:${recoveryAction ?? 'none'}`;
     const isOverflow = allocatedIDsInGeneration.size >= MAX_DISTINCT_INCIDENTS;
     const shareIncident = isOverflow || !allowDistinct;
     const groupKey = isOverflow ? `overflow:${group}` : group;
@@ -717,6 +718,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         inspectBtn: HTMLButtonElement;
         kind: ErrorKind;
         reason: string;
+        recoveryAction?: NativeRecoveryAction;
         eventGeneration: string;
         language: string;
         fallback: FeedbackBridgeFallback;
@@ -808,9 +810,27 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         return openEditorTitles[language] || openEditorTitles.en;
     }
 
-    function recoveryTitleFor(element: Element, kind: ErrorKind, reason: string, language: string): string | null {
+    interface RecoveryDecision {
+        title: string | null;
+        mode: 'retry-remote' | 'search-literal' | 'native';
+        recoveryAction?: NativeRecoveryAction;
+    }
+
+    /**
+     * WR-02: Derive the user-visible button label AND the validated native recovery action from
+     * one single decision so document actions ("Open in Editor" / "Save As…") never route to
+     * `chooseImageFolder` on ambiguous responsive candidates or untitled documents.
+     */
+    function resolveRecoveryDecision(element: Element, kind: ErrorKind, reason: string, language: string): RecoveryDecision {
         if (kind === 'images') {
-            if (element.getAttribute('data-choose-image-folder') === 'true') {
+            const isFileBacked = document.documentElement.getAttribute('data-file-backed') !== 'false';
+            const ctx = document.documentElement.getAttribute('data-context');
+            if (
+                element.getAttribute('data-choose-image-folder') === 'true'
+                && isFileBacked
+                && ctx !== 'quicklook'
+                && ctx !== 'finder'
+            ) {
                 const titles: Record<string, string> = {
                     en: 'Choose Image Folder…',
                     zh: '选择图片文件夹…',
@@ -819,42 +839,41 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                     es: 'Elegir carpeta de imágenes…',
                     ar: 'اختيار مجلد الصور…',
                 };
-                return titles[language] || titles.en;
+                return { title: titles[language] || titles.en, mode: 'native', recoveryAction: 'chooseImageFolder' };
             }
             const provenance = element.getAttribute('data-image-provenance');
             if (provenance === 'local' || provenance === 'embedded' || provenance === 'unknown' || element.getAttribute('data-invalid-image-source') === 'true') {
-                const ctx = document.documentElement.getAttribute('data-context');
-                if (ctx === 'quicklook' || ctx === 'finder') {
-                    return quickLookRecoveryTitle(language);
-                }
-                return appDocumentRecoveryTitle(language);
+                const title = (ctx === 'quicklook' || ctx === 'finder')
+                    ? quickLookRecoveryTitle(language)
+                    : appDocumentRecoveryTitle(language);
+                return { title, mode: 'native', recoveryAction: 'openDocument' };
             }
             if (isRemoteImageLocalRetry(element, kind)) {
-                return RETRY_TITLES[language] || RETRY_TITLES.en;
+                return { title: RETRY_TITLES[language] || RETRY_TITLES.en, mode: 'retry-remote' };
             }
-            return null;
+            return { title: null, mode: 'native' };
         }
         if (reason === 'moduleUnavailable' || kind === 'renderer' || kind === 'source') {
-            return RETRY_TITLES[language] || RETRY_TITLES.en;
+            return { title: RETRY_TITLES[language] || RETRY_TITLES.en, mode: 'native', recoveryAction: 'retry' };
         }
         if (kind === 'copy' && element.getAttribute('data-copy-oversized') === 'true') {
             const ctx = document.documentElement.getAttribute('data-context');
-            if (ctx === 'quicklook' || ctx === 'finder') {
-                return quickLookRecoveryTitle(language);
-            }
-            return appDocumentRecoveryTitle(language);
+            const title = (ctx === 'quicklook' || ctx === 'finder')
+                ? quickLookRecoveryTitle(language)
+                : appDocumentRecoveryTitle(language);
+            return { title, mode: 'native', recoveryAction: 'openDocument' };
         }
         if (kind === 'mermaid' || kind === 'typst' || kind === 'graphviz' || kind === 'vega' || kind === 'math') {
             const ctx = document.documentElement.getAttribute('data-context');
-            if (ctx === 'quicklook' || ctx === 'finder') {
-                return quickLookRecoveryTitle(language);
-            }
-            return appDocumentRecoveryTitle(language);
+            const title = (ctx === 'quicklook' || ctx === 'finder')
+                ? quickLookRecoveryTitle(language)
+                : appDocumentRecoveryTitle(language);
+            return { title, mode: 'native', recoveryAction: 'openDocument' };
         }
         if (isSearchLiteralRecovery(element, kind, reason)) {
-            return rendererLabelsForLanguage(language).searchFindAsLiteral;
+            return { title: rendererLabelsForLanguage(language).searchFindAsLiteral, mode: 'search-literal' };
         }
-        return null;
+        return { title: null, mode: 'native' };
     }
 
     function syncMathHint(element: Element, entry: ControlEntry): void {
@@ -919,12 +938,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
     }
 
     function syncRecoverButton(element: Element, entry: ControlEntry): void {
-        const title = recoveryTitleFor(element, entry.kind, entry.reason, entry.language);
-        const mode = isRemoteImageLocalRetry(element, entry.kind)
-            ? 'retry-remote'
-            : isSearchLiteralRecovery(element, entry.kind, entry.reason)
-                ? 'search-literal'
-                : 'native';
+        const { title, mode } = resolveRecoveryDecision(element, entry.kind, entry.reason, entry.language);
         const existingRecover = entry.controls.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
         if (title && !existingRecover) {
             const recover = document.createElement('button');
@@ -1030,10 +1044,24 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         if (requireOwned && !isRendererOwned(element, 'error-node')) return;
         if (hasActiveErrorAncestor(element)) return;
         const reason = classifyElementReason(element, kind);
+        const language = currentRendererLanguage();
+        const { recoveryAction } = resolveRecoveryDecision(element, kind, reason, language);
         const existing = externalControls.get(element);
-        // Re-evaluate failure classification before reusing controls so a <picture> candidate switch
-        // (e.g. local resourceUnavailable -> embedded invalidInput) allocates and records a fresh incident (W13-05).
-        if (attached.get(element) === generation && existing && existing.controls.isConnected && existing.kind === kind && existing.reason === reason) {
+        // Re-evaluate failure classification AND recovery decision before reusing controls so a
+        // <picture> candidate switch or folder-recovery eligibility change allocates a fresh incident (W13-05, WR-02).
+        // Preserve in-place promotion/reversion between local remote-retry (`undefined`) and
+        // `chooseImageFolder` on a shared multi-image `<svg>` without duplicate `record` posts (W22).
+        const recoveryActionCompatible = existing?.recoveryAction === recoveryAction
+            || (existing?.recoveryAction === undefined && recoveryAction === 'chooseImageFolder')
+            || (existing?.recoveryAction === 'chooseImageFolder' && recoveryAction === undefined);
+        if (
+            attached.get(element) === generation
+            && existing
+            && existing.controls.isConnected
+            && existing.kind === kind
+            && existing.reason === reason
+            && recoveryActionCompatible
+        ) {
             syncControlLanguage(element, existing);
             return;
         }
@@ -1068,12 +1096,13 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         const { id, isFirstAllocationForID, shareIncident } = allocateIncidentID(
             kind,
             reason,
-            kind === 'math' || sourceRange.lineStart !== undefined
+            kind === 'math' || sourceRange.lineStart !== undefined,
+            recoveryAction
         );
 
         // Shared incidents never attach a single block's line range so they cannot misattribute source.
         const effectiveRange = shareIncident ? {} : sourceRange;
-        const language = currentRendererLanguage();
+        const recoveryPayload = recoveryAction ? { recoveryAction } : {};
 
         const controls = document.createElement('span');
         controls.className = 'error-feedback-controls';
@@ -1116,7 +1145,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             // Retry initial 'record' registration on click if the earlier record post failed (W5-14).
             if (action !== 'record' && !deliveredRecordIDsInGeneration.has(id)) {
                 try {
-                    bridge.postMessage({ action: 'record', kind, generation: eventGeneration, id, reason, ...effectiveRange });
+                    bridge.postMessage({ action: 'record', kind, generation: eventGeneration, id, reason, ...recoveryPayload, ...effectiveRange });
                     deliveredRecordIDsInGeneration.add(id);
                 } catch {
                     fallback.show(action);
@@ -1124,7 +1153,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 }
             }
             try {
-                bridge.postMessage({ action, kind, generation: eventGeneration, id, reason, ...effectiveRange });
+                bridge.postMessage({ action, kind, generation: eventGeneration, id, reason, ...recoveryPayload, ...effectiveRange });
                 if (action === 'record') {
                     deliveredRecordIDsInGeneration.add(id);
                 } else if (fallback.isShown()) {
@@ -1178,6 +1207,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             inspectBtn,
             kind,
             reason,
+            recoveryAction,
             eventGeneration,
             language,
             fallback,
