@@ -755,6 +755,8 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         post: (action: 'record' | 'report' | 'inspect' | 'recover') => void;
     }
     const externalControls = new Map<Element, ControlEntry>();
+    const ownerByControls = new Map<HTMLElement, Element>();
+    let dirtyRegionsBatch: Set<HTMLElement> | null = null;
 
     function syncRegionLayout(region: HTMLElement): void {
         const groups = Array.from(region.children).filter(
@@ -764,13 +766,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         region.classList.toggle('error-feedback-region-multi', multi);
         groups.forEach((group, idx) => {
             if (multi) {
-                let owner: Element | undefined;
-                for (const [el, entry] of externalControls.entries()) {
-                    if (entry.controls === group) {
-                        owner = el;
-                        break;
-                    }
-                }
+                const owner = ownerByControls.get(group);
                 const alt = owner?.tagName === 'IMG' ? (owner.getAttribute('alt') || '').trim() : '';
                 group.setAttribute('role', 'group');
                 group.setAttribute('aria-label', alt || String(idx + 1));
@@ -779,6 +775,33 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 group.removeAttribute('aria-label');
             }
         });
+    }
+
+    function scheduleRegionLayout(region: HTMLElement): void {
+        if (dirtyRegionsBatch) {
+            dirtyRegionsBatch.add(region);
+        } else if (region.isConnected) {
+            syncRegionLayout(region);
+        }
+    }
+
+    function withRegionBatch(fn: () => void): void {
+        if (dirtyRegionsBatch) {
+            fn();
+            return;
+        }
+        const batch = new Set<HTMLElement>();
+        dirtyRegionsBatch = batch;
+        try {
+            fn();
+        } finally {
+            dirtyRegionsBatch = null;
+            for (const region of batch) {
+                if (region.isConnected) {
+                    syncRegionLayout(region);
+                }
+            }
+        }
     }
 
     function isRemoteImageLocalRetry(element: Element, kind: ErrorKind): boolean {
@@ -1023,23 +1046,27 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         const { controls, region } = entry;
         controls.remove();
         externalControls.delete(element);
+        ownerByControls.delete(controls);
         attached.delete(element);
         claimedErrorElements.delete(element);
         if (region.isConnected && region.classList.contains('error-feedback-region') && isRendererOwned(region, 'ui-wrapper')) {
             if (!region.querySelector('.error-feedback-controls')) {
+                dirtyRegionsBatch?.delete(region);
                 region.replaceWith(...Array.from(region.childNodes));
             } else {
-                syncRegionLayout(region);
+                scheduleRegionLayout(region);
             }
         }
     }
 
     function invalidateStaleControls(): void {
-        for (const [element, entry] of Array.from(externalControls.entries())) {
-            if (!generation || entry.eventGeneration !== generation) {
-                removeEntry(element);
+        withRegionBatch(() => {
+            for (const [element, entry] of Array.from(externalControls.entries())) {
+                if (!generation || entry.eventGeneration !== generation) {
+                    removeEntry(element);
+                }
             }
-        }
+        });
     }
 
     function classifyElementReason(element: Element, kind: ErrorKind): string {
@@ -1273,7 +1300,8 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         syncMathHint(element, entry);
         syncRecoverButton(element, entry);
         externalControls.set(element, entry);
-        syncRegionLayout(region);
+        ownerByControls.set(controls, element);
+        scheduleRegionLayout(region);
         if (isFirstAllocationForID || !deliveredRecordIDsInGeneration.has(id)) {
             post('record');
         }
@@ -1298,8 +1326,10 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
     }
 
     function fullScan(): void {
-        pruneResolved();
-        scanSubtree(root);
+        withRegionBatch(() => {
+            pruneResolved();
+            scanSubtree(root);
+        });
     }
 
     function isOwnedSearchHighlightLeaf(node: Node): boolean {
@@ -1346,25 +1376,27 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             }
         }
 
-        if (needsPrune) pruneResolved();
-        if (!dirtyScopes.size || !generation || renderCommitPending) return;
+        withRegionBatch(() => {
+            if (needsPrune) pruneResolved();
+            if (!dirtyScopes.size || !generation || renderCommitPending) return;
 
-        // Coalesce overlapping dirty scopes: skip any scope whose ancestor is already queued (W14-14).
-        for (const scope of dirtyScopes) {
-            if (!scope.isConnected || !root.contains(scope)) continue;
-            let coveredByAncestor = false;
-            let parent = scope.parentElement;
-            while (parent && parent !== root.parentElement) {
-                if (dirtyScopes.has(parent)) {
-                    coveredByAncestor = true;
-                    break;
+            // Coalesce overlapping dirty scopes: skip any scope whose ancestor is already queued (W14-14).
+            for (const scope of dirtyScopes) {
+                if (!scope.isConnected || !root.contains(scope)) continue;
+                let coveredByAncestor = false;
+                let parent = scope.parentElement;
+                while (parent && parent !== root.parentElement) {
+                    if (dirtyScopes.has(parent)) {
+                        coveredByAncestor = true;
+                        break;
+                    }
+                    parent = parent.parentElement;
                 }
-                parent = parent.parentElement;
+                if (!coveredByAncestor) {
+                    scanSubtree(scope);
+                }
             }
-            if (!coveredByAncestor) {
-                scanSubtree(scope);
-            }
-        }
+        });
     }
 
     const observer = new MutationObserver(handleMutations);
@@ -1381,5 +1413,6 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             claimedErrorElements.delete(el);
         }
         externalControls.clear();
+        ownerByControls.clear();
     };
 }

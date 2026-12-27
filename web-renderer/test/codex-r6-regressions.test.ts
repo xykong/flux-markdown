@@ -63,6 +63,7 @@ describe('Codex Round 6 Web Renderer Regressions (W6-01..W6-28)', () => {
 
     afterEach(() => {
         jest.dontMock('../src/typst-native');
+        jest.dontMock('tex2typst');
         jest.dontMock('@hpcc-js/wasm-graphviz');
         jest.dontMock('mermaid');
         jest.dontMock('../src/math-engine');

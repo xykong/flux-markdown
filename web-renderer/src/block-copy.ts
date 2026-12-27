@@ -162,7 +162,12 @@ export function preOriginalSnapshot(pre: Element): string | undefined {
     if (pre.querySelector('details')) return undefined;
     return snapshots.get(pre);
 }
-const blocks = new Set(['P', 'DIV', 'BLOCKQUOTE', 'PRE', 'UL', 'OL', 'DL', 'TABLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+const blocks = new Set([
+    'P', 'DIV', 'BLOCKQUOTE', 'PRE', 'UL', 'OL', 'DL', 'TABLE',
+    'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+    'SECTION', 'ARTICLE', 'ASIDE', 'HEADER', 'FOOTER', 'MAIN', 'NAV',
+    'FIGURE', 'FIGCAPTION', 'DETAILS', 'SUMMARY', 'ADDRESS', 'HGROUP', 'SEARCH',
+]);
 const labels: Record<string, [string, string, string, string, string]> = {
     en: ['Copy', 'Copied', 'Copy failed. Select the text to copy it manually, or retry.', 'Select Text', 'Copying…'],
     zh: ['复制', '已复制', '复制失败。可选择文本手动复制，或重试。', '选择文本', '正在复制…'],
@@ -464,6 +469,7 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
         const inlineMath = math !== undefined && block.tagName === 'SPAN';
         const displayInlineMath = inlineMath && block.classList.contains('flux-math-display-inline');
         const tools = document.createElement(inlineMath ? 'span' : 'div'); tools.className = 'block-copy-tools';
+        tools.setAttribute('data-flux-ui-control', 'true');
         markRendererOwned(tools, 'ui-control');
         const button = document.createElement('button'); button.type = 'button'; button.textContent = '⧉';
         button.title = strings[0]; button.setAttribute('aria-label', strings[0]);

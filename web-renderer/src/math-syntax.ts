@@ -256,6 +256,41 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
     const committedLinkDepthByInline = new WeakMap<object, LinkDepthTracker>();
     const silentLinkDepthByInline = new WeakMap<object, SilentLinkDepthTracker>();
     const silentOpaqueSpansByInline = new WeakMap<object, SilentOpaqueSpanStore>();
+    // Cache sorted linkify URL spans once per inline state and input bound so dense currency/URL
+    // paragraphs never re-run linkify.match quadratically across every `$` (R41 F-01).
+    const linkifySpansByInline = new WeakMap<object, {
+        src: string;
+        limit: number;
+        spans: Array<{ index: number; lastIndex: number }>;
+    }>();
+
+    function getLinkifySpans(state: {
+        src: string;
+        posMax: number;
+        md: MarkdownIt;
+    }): Array<{ index: number; lastIndex: number }> {
+        const limit = state.posMax;
+        let cached = linkifySpansByInline.get(state);
+        if (!cached || cached.src !== state.src || cached.limit !== limit) {
+            let spans: Array<{ index: number; lastIndex: number }> = [];
+            if (state.md.options.linkify && state.md.linkify) {
+                const input = limit === state.src.length ? state.src : state.src.slice(0, limit);
+                const matched = state.md.linkify.match(input);
+                if (matched && matched.length > 0) {
+                    spans = matched.map(m => ({ index: m.index, lastIndex: m.lastIndex }));
+                    for (let i = 1; i < spans.length; i++) {
+                        if (spans[i].index < spans[i - 1].index) {
+                            spans.sort((a, b) => a.index - b.index || a.lastIndex - b.lastIndex);
+                            break;
+                        }
+                    }
+                }
+            }
+            cached = { src: state.src, limit, spans };
+            linkifySpansByInline.set(state, cached);
+        }
+        return cached.spans;
+    }
 
     function getCommittedTracker(state: { src: string; posMax: number }): LinkDepthTracker {
         let tracker = committedLinkDepthByInline.get(state);
@@ -778,13 +813,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             if (expectedCloser && candidateClose - 1 > start) {
                 const between = state.src.slice(start + 1, candidateClose - 1);
                 const beforeDelim = state.src[candidateClose - 2] || '';
-                // WR-01: Recognize unit-price prefixes (e.g. `$5/month ($x$ per year).`,
-                // `费用为$5/月（$x$）`) before a parenthesized/quoted complete inner formula while
-                // keeping division math like `$5/x$` intact.
-                const hasUnitPriceAtParen = (prev === '(' || prev === '（')
-                    && /^\d[\d,.]*\/(?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]+|[A-Za-z]{2,})(?:[\s,;:\-–—]|$)/u.test(between);
-                const looksLikeCurrencyPrefix = hasUnitPriceAtParen
-                    || (/^\d[\d,.]*(?:\/[\p{L}\p{N}_-]+)?(?:[\s,;:\-–—]|$)/u.test(between)
+                // WR-01 & R41 F-05: Recognize unit-price (`/month`, `/月`) and compact surcharge
+                // (`+VAT`, `+tax`, `+税`) prefixes before a parenthesized/quoted complete inner
+                // formula while keeping single arithmetic equations like `$5+x$` and `$5/x$` intact.
+                const hasUnitOrSurchargeAtParen = (prev === '(' || prev === '（')
+                    && /^\d[\d,.]*(?:\/|\+)(?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]+|\p{L}\p{M}*\p{L}[\p{L}\p{M}\p{N}_-]*)(?:[\s,;:\-–—]|$)/u.test(between);
+                const looksLikeCurrencyPrefix = hasUnitOrSurchargeAtParen
+                    || (/^\d[\d,.]*(?:(?:\/|\+)(?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]+|\p{L}\p{M}*\p{L}[\p{L}\p{M}\p{N}_-]*)|\/[\p{L}\p{N}_-]+)?(?:[\s,;:\-–—]|$)/u.test(between)
                         && /[\s([{"'“‘«「『（\-–—:;,.!?/，。；：、]/u.test(beforeDelim));
                 if (looksLikeCurrencyPrefix) {
                     if (prev === '(' || prev === '（') {
@@ -874,12 +909,16 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             // formula payloads alongside ASCII letters/digits/backslashes (W25-08).
             if (currencyAmount && /[\p{L}\p{N}\p{Sm}\\]/u.test(innerBody)) {
                 const rawRest = between.slice(currencyAmount[0].length);
-                // WR-01: Recognize a currency unit suffix (`/month`, `/月`, `/yr`, etc.) ONLY when
-                // followed by a prose/punctuation/parenthesis boundary before the complete inner
-                // formula, keeping pure division expressions like `$5/x$` valid math.
+                // WR-01 & R41 F-05: Recognize a currency unit (`/month`, `/月`) or compact surcharge
+                // (`+VAT`, `+tax`, `+税`) suffix ONLY when followed by a prose/punctuation/parenthesis
+                // boundary before a complete inner formula, keeping `$5/x$` and `$5+x$` valid math.
                 const unitMatch = /^\/([\p{L}][\p{L}\p{N}_.-]*)(?=[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘«「『（])/u.exec(rawRest);
-                const rest = unitMatch ? `${unitMatch[1]} ${rawRest.slice(unitMatch[0].length)}` : rawRest;
-                const startsWithBoundary = unitMatch !== null
+                const surchargeMatch = unitMatch
+                    ? null
+                    : /^\+((?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]+|\p{L}\p{M}*\p{L}[\p{L}\p{M}\p{N}_-]*))(?=[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘«「『（])/u.exec(rawRest);
+                const suffixMatch = unitMatch ?? surchargeMatch;
+                const rest = suffixMatch ? `${suffixMatch[1]} ${rawRest.slice(suffixMatch[0].length)}` : rawRest;
+                const startsWithBoundary = suffixMatch !== null
                     || (rawRest.length > 0 && /^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(rawRest));
                 if (startsWithBoundary) {
                     const hasMarkdownLink = /\]\([^)]*\)/.test(rest);
@@ -952,25 +991,10 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             return false;
         };
 
-        // W31-04, W34-05 & WR-11: When a `$` opens a currency-like amount followed by prose or unit suffix
+        // W31-04, W34-05, WR-11 & R41 F-01: When a `$` opens a currency-like amount followed by prose or unit suffix
         // (e.g. `Price $5/month. See [docs](rates/$USD.md).`, `Cost $5. See https://example.com/rates/$USD.`,
         // or `Cost $5. Read [docs][foo$bar].`), do not let a `$` inside a link/image destination,
         // title, autolink, linkified bare URL, or resolved reference label close the price and destroy the link.
-        const linkifyMatchesForLine = (() => {
-            let computed = false;
-            let spans: Array<{ index: number; lastIndex: number }> = [];
-            return (): Array<{ index: number; lastIndex: number }> => {
-                if (computed) return spans;
-                computed = true;
-                if (state.md.options.linkify && state.md.linkify) {
-                    const matched = state.md.linkify.match(state.src.slice(0, limit));
-                    if (matched && matched.length > 0) {
-                        spans = matched.map(m => ({ index: m.index, lastIndex: m.lastIndex }));
-                    }
-                }
-                return spans;
-            };
-        })();
         const hasResolvedReference = (rawLabel: string): boolean => {
             const refs = (state.env as { references?: Record<string, unknown> } | undefined)?.references;
             if (!refs) return false;
@@ -986,11 +1010,27 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 return false;
             }
             const scanStart = start + 1 + currencyAmount[0].length;
-            // WR-11: Check bare linkified URL spans (when markdown-it linkify is enabled) so a `$`
-            // inside `https://example.com/rates/$USD` never closes a preceding currency amount.
-            for (const span of linkifyMatchesForLine()) {
-                if (span.index >= scanStart && candidateClose >= span.index && candidateClose < span.lastIndex) {
-                    return true;
+            // WR-11 & R41 F-01: Binary-search cached sorted linkified URL spans for this inline
+            // state so bare URLs containing `$` are protected in O(log k) without re-matching.
+            const linkifySpans = getLinkifySpans(state);
+            if (linkifySpans.length > 0) {
+                let lo = 0;
+                let hi = linkifySpans.length - 1;
+                let foundIdx = -1;
+                while (lo <= hi) {
+                    const mid = (lo + hi) >>> 1;
+                    if (linkifySpans[mid].index <= candidateClose) {
+                        foundIdx = mid;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if (foundIdx >= 0) {
+                    const span = linkifySpans[foundIdx];
+                    if (span.index >= scanStart && candidateClose >= span.index && candidateClose < span.lastIndex) {
+                        return true;
+                    }
                 }
             }
             let p = scanStart;

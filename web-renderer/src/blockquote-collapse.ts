@@ -94,9 +94,10 @@ export function isAuthorHiddenQuoteElement(el: Element, boundary?: Element | nul
  * without overriding author-hidden elements (`hidden` or author `display:none`).
  */
 export function revealCollapsedAncestors(target: Element, options: { focus?: boolean } = {}): void {
+    const root = shellElementById('markdown-preview');
     let cur: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement;
     let changed = false;
-    while (cur && cur.id !== 'markdown-preview') {
+    while (cur && cur !== root) {
         // A closed `<details>` element itself (and its first direct `<summary>`) is already visible;
         // open it ONLY when the requested target lies inside its concealed body (W29-16).
         if (cur !== target && cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {

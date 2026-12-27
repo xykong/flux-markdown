@@ -103,8 +103,8 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
             const sourceText = originalMathSource(node)
                 ?? originalDiagramSource(node)?.source
                 ?? (node.parentElement ? originalDiagramSource(node.parentElement)?.source : undefined);
-            if (sourceText && !isPhrasing) {
-                const fallback = document.createElement('pre');
+            if (sourceText && !isInline) {
+                const fallback = document.createElement(isPhrasing ? 'span' : 'pre');
                 fallback.className = 'math-print-overflow-source';
                 fallback.textContent = sourceText;
                 markRendererOwned(fallback, 'ui-control');

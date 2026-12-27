@@ -223,6 +223,23 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
             // Move atomic media/embedded elements intact rather than cloning them so attached
             // load/error listeners and WeakMap recovery registrations survive line numbering (W14-07).
             const tag = node.tagName.toUpperCase();
+            if (tag === 'BR') {
+                const isHiddenBreak = node.hasAttribute('hidden')
+                    || (node as HTMLElement).style?.display?.trim().toLowerCase() === 'none';
+                if (isHiddenBreak) {
+                    appendToCurrentLine(node.cloneNode(false));
+                    return;
+                }
+                if (node.hasAttribute('id')) {
+                    const anchor = document.createElement('span');
+                    anchor.id = node.id;
+                    appendToCurrentLine(anchor);
+                } else {
+                    materializeOpenAncestors(true);
+                }
+                lines.push(newLine());
+                return;
+            }
             if (tag === 'IMG' || tag === 'PICTURE' || tag === 'SVG' || tag === 'VIDEO' || tag === 'AUDIO' || tag === 'CANVAS') {
                 appendToCurrentLine(node);
                 return;

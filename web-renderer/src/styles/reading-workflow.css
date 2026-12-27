@@ -6,7 +6,7 @@ body > section#diagram-focus[role="dialog"] .focus-toolbar > button,#reading-too
 body > section#diagram-focus[role="dialog"] button:focus-visible,#reading-toolbar > #reading-navigation button:focus-visible {outline:2px solid Highlight;outline-offset:2px;}
 body > section#diagram-focus[role="dialog"] .focus-stage {overflow:auto;flex:1;min-height:0;overscroll-behavior:contain;}
 body > section#diagram-focus[role="dialog"] .focus-stage > * {margin:0;min-width:100%;}
-body > section#diagram-focus[role="dialog"] .diagram-tools {opacity:1;pointer-events:auto;}
+body > section#diagram-focus[role="dialog"] .diagram-tools[data-flux-ui-control="true"] {opacity:1;pointer-events:auto;}
 body > section#diagram-focus[role="dialog"] .mermaid-viewport,body > section#diagram-focus[role="dialog"] .svg-image-viewport {overflow:visible;max-width:none;}
 #reading-toolbar > #reading-navigation {display:inline-flex;gap:4px;margin-inline:8px;}
 #reading-toolbar > #reading-navigation button:disabled {opacity:.4;cursor:default;}
@@ -17,6 +17,6 @@ body > section#diagram-focus[role="dialog"] .mermaid-viewport,body > section#dia
 .diagram-export-menu[open] button {display:block;min-width:130px;white-space:nowrap;}
 .diagram-export-menu[open] {background:var(--reading-bg,Canvas);box-shadow:0 2px 8px #0003;border-radius:6px;}
 
-.diagram-tools {flex-wrap:wrap;}
+.diagram-tools[data-flux-ui-control="true"] {flex-wrap:wrap;}
 .diagram-export-menu[open] {height:28px;background:transparent;box-shadow:none;}
 .diagram-export-menu .diagram-export-options {position:absolute;top:100%;right:0;bottom:auto;left:auto;inset:100% 0 auto auto;min-width:max-content;background:var(--reading-bg,Canvas);box-shadow:0 2px 8px #0003;border-radius:6px;}

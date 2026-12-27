@@ -1,10 +1,10 @@
-.block-copy-tools { -webkit-user-select: none; user-select: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; font: 12px system-ui; margin-block: 4px; white-space: normal; }
-.block-copy-tools button { font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 5px; padding: 4px 8px; cursor: pointer; }
-.block-copy-tools button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
-.block-copy-tools button:disabled { opacity: .6; cursor: progress; }
-.block-copy-tools [role=status] { order: -1; }
-.block-copy-tools [role=status]:empty { display: none; }
-.block-copy-tools[data-copy-state="error"] > [role=status] {
+.block-copy-tools[data-flux-ui-control="true"] { -webkit-user-select: none; user-select: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; font: 12px system-ui; margin-block: 4px; white-space: normal; }
+.block-copy-tools[data-flux-ui-control="true"] button { font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 5px; padding: 4px 8px; cursor: pointer; }
+.block-copy-tools[data-flux-ui-control="true"] button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+.block-copy-tools[data-flux-ui-control="true"] button:disabled { opacity: .6; cursor: progress; }
+.block-copy-tools[data-flux-ui-control="true"] [role=status] { order: -1; }
+.block-copy-tools[data-flux-ui-control="true"] [role=status]:empty { display: none; }
+.block-copy-tools[data-flux-ui-control="true"][data-copy-state="error"] > [role=status] {
   flex-basis: 100%; min-width: 0; max-width: 100%;
   overflow-wrap: break-word; word-break: break-word;
 }
@@ -12,24 +12,24 @@
 .block-copy-error { flex-basis: 100%; }
 /* The reserved button hit area stays active during reveal. Otherwise a fast
    first click only reveals the toolbar and never reaches the copy button. */
-.block-copy-tools {
+.block-copy-tools[data-flux-ui-control="true"] {
   opacity: 0;
   pointer-events: none;
   transition: opacity 250ms ease 600ms;
 }
-.block-copy-tools > button { pointer-events: auto; }
-.block-copy-host:hover > .block-copy-tools,
-blockquote:hover > .block-copy-tools,
-.markdown-alert:hover > .block-copy-tools,
-.block-copy-tools:focus-within,
-.block-copy-tools[data-copy-state] {
+.block-copy-tools[data-flux-ui-control="true"] > button { pointer-events: auto; }
+.block-copy-host:hover > .block-copy-tools[data-flux-ui-control="true"],
+blockquote:hover > .block-copy-tools[data-flux-ui-control="true"],
+.markdown-alert:hover > .block-copy-tools[data-flux-ui-control="true"],
+.block-copy-tools[data-flux-ui-control="true"]:focus-within,
+.block-copy-tools[data-flux-ui-control="true"][data-copy-state] {
   opacity: 1;
   pointer-events: auto;
   transition: none;
 }
 @media (hover: none) {
-  .block-copy-tools { opacity: 1; pointer-events: auto; transition: none; }
+  .block-copy-tools[data-flux-ui-control="true"] { opacity: 1; pointer-events: auto; transition: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .block-copy-tools { transition: none; }
+  .block-copy-tools[data-flux-ui-control="true"] { transition: none; }
 }

@@ -512,13 +512,27 @@ describe('Round 40 Web Renderer Regressions (F-01..F-18)', () => {
         expect(root.querySelector('sub')?.textContent).toBe('2');
         expect(root.querySelector<HTMLAnchorElement>('a')?.getAttribute('href')).toBe('https://example.org');
 
-        // Delimiter collision falls back to safe inline HTML instead of producing broken syntax.
+        // Delimiter collisions escape literal tildes or fall back to safe inline HTML so
+        // round-tripping never produces broken syntax or unintended subscripts.
         await window.renderMarkdown('<del>~tilde</del> [source][ref]\n\n[ref]: https://example.org', { context: 'app' });
         const p2 = root.querySelector('p')!;
         const r2 = document.createRange();
         r2.selectNodeContents(p2);
         const copiedCollision = selectedContent(root, r2, 'markdown')!;
-        expect(copiedCollision).toContain('<del>~tilde</del>');
+        expect(copiedCollision).not.toContain('~~~tilde~~');
+        await window.renderMarkdown(copiedCollision, { context: 'app' });
+        expect(root.querySelector('s, del')?.textContent).toBe('~tilde');
+        expect(root.querySelector('sub')).toBeNull();
+
+        await window.renderMarkdown('<del>x</del>~y [source][ref]\n\n[ref]: https://example.org', { context: 'app' });
+        const p3 = root.querySelector('p')!;
+        const r3 = document.createRange();
+        r3.selectNodeContents(p3);
+        const copiedTouching = selectedContent(root, r3, 'markdown')!;
+        expect(copiedTouching).toContain('<del>x</del>');
+        await window.renderMarkdown(copiedTouching, { context: 'app' });
+        expect(root.querySelector('del')?.textContent).toBe('x');
+        expect(root.querySelector('p')?.textContent).toContain('x~y');
     });
 
     test('F-12: Missing section notice offers Open in FluxMarkdown in Finder and closes Help before opening visible Find in App', async () => {
@@ -703,24 +717,6 @@ describe('Round 40 Web Renderer Regressions (F-01..F-18)', () => {
         }
     });
 
-    test('F-15: Re-importing renderer entry across module resets never accumulates duplicate document click handlers', async () => {
-        const linkSpy = jest.fn();
-        for (let i = 0; i < 3; i++) {
-            jest.resetModules();
-            buildFullShellDOM();
-            window.webkit = {
-                messageHandlers: {
-                    logger: { postMessage: jest.fn() },
-                    linkClicked: { postMessage: linkSpy },
-                },
-            };
-            await import('../src/index');
-        }
-        await window.renderMarkdown('[Example](https://example.org)', { context: 'app' });
-        const link = document.querySelector<HTMLAnchorElement>('#markdown-preview a')!;
-        linkSpy.mockClear();
-        link.click();
-        expect(linkSpy).toHaveBeenCalledTimes(1);
-        expect(linkSpy).toHaveBeenCalledWith('https://example.org');
-    });
+    // F-15 (module-reset listener replacement) lives in codex-r40-reimport-listeners.test.ts
+    // so resetModules() never disconnects top-level helper WeakMaps in this suite (R41 F-13).
 });

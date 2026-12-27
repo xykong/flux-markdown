@@ -15,21 +15,95 @@ function parseViewBox(svg: SVGSVGElement): [number, number, number, number] | nu
     return null;
 }
 
+function stripCSSComments(raw: string): string {
+    let out = '';
+    let i = 0;
+    let quote: '"' | "'" | null = null;
+    while (i < raw.length) {
+        const ch = raw[i];
+        if (quote) {
+            if (ch === '\\' && i + 1 < raw.length) {
+                out += raw.slice(i, i + 2);
+                i += 2;
+                continue;
+            }
+            if (ch === quote) quote = null;
+            out += ch;
+            i++;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            out += ch;
+            i++;
+            continue;
+        }
+        if (ch === '/' && raw[i + 1] === '*') {
+            const end = raw.indexOf('*/', i + 2);
+            out += ' ';
+            if (end < 0) break;
+            i = end + 2;
+            continue;
+        }
+        out += ch;
+        i++;
+    }
+    return out;
+}
+
+function splitCSSDeclarations(raw: string): string[] {
+    const stripped = stripCSSComments(raw);
+    const parts: string[] = [];
+    let start = 0;
+    let quote: '"' | "'" | null = null;
+    let parenDepth = 0;
+    for (let i = 0; i < stripped.length; i++) {
+        const ch = stripped[i];
+        if (quote) {
+            if (ch === '\\' && i + 1 < stripped.length) { i++; continue; }
+            if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'") { quote = ch; continue; }
+        if (ch === '(') { parenDepth++; continue; }
+        if (ch === ')' && parenDepth > 0) { parenDepth--; continue; }
+        if (ch === ';' && parenDepth === 0) {
+            parts.push(stripped.slice(start, i));
+            start = i + 1;
+        }
+    }
+    if (start < stripped.length) parts.push(stripped.slice(start));
+    return parts;
+}
+
+function isValidCSSLengthPropValue(prop: string, value: string): boolean {
+    const lower = value.trim().toLowerCase();
+    if (!lower) return false;
+    if (lower === 'initial' || lower === 'inherit' || lower === 'unset' || lower === 'revert') return true;
+    if ((prop === 'width' || prop === 'height') && lower === 'auto') return true;
+    if (prop === 'max-width' && lower === 'none') return true;
+    if (/^(?:calc|min|max|clamp)\([\s\S]+\)$/.test(lower)) return true;
+    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:px|pt|pc|in|cm|mm|q|em|rem|ex|ch|vw|vh|vmin|vmax|%)$/i.test(lower)) {
+        return true;
+    }
+    return parseSVGLengthPx(lower) !== undefined || /^[+-]?(?:0+(?:\.0*)?|\.0+)$/.test(lower);
+}
+
 function parseInlineStyleProp(svg: SVGSVGElement, prop: string): string | null {
     const raw = svg.getAttribute('style');
     if (!raw) return null;
     const target = prop.toLowerCase();
     let normalVal: string | null = null;
     let importantVal: string | null = null;
-    for (const part of raw.split(';')) {
+    for (const part of splitCSSDeclarations(raw)) {
         const colon = part.indexOf(':');
         if (colon < 0) continue;
         const name = part.slice(0, colon).trim().toLowerCase();
         if (name !== target) continue;
         const rawVal = part.slice(colon + 1).trim();
-        const imp = /\s*!important\s*$/i.test(rawVal);
-        const cleaned = rawVal.replace(/\s*!important\s*$/i, '').trim();
-        if (!cleaned) continue;
+        const imp = /\s*!\s*important\s*$/i.test(rawVal);
+        const cleaned = rawVal.replace(/\s*!\s*important\s*$/i, '').trim();
+        if (!cleaned || !isValidCSSLengthPropValue(target, cleaned)) continue;
         if (imp) importantVal = cleaned;
         else normalVal = cleaned;
     }
@@ -153,8 +227,10 @@ function metricsForSVG(svg: SVGSVGElement): SVGMetrics | undefined {
     }
     // A conservative cap from declared font sizes, including embedded CSS.
     // This is metadata, not computed CSS: no external styles/fonts are fetched.
-    const declarations = Array.from(svg.querySelectorAll('style, [style], [font-size]'))
-        .flatMap(node => [node.localName === 'style' ? node.textContent || '' : node.getAttribute('style') || '', `font-size:${node.getAttribute('font-size') || ''}`]).join(';');
+    const declarations = stripCSSComments(
+        Array.from(svg.querySelectorAll('style, [style], [font-size]'))
+            .flatMap(node => [node.localName === 'style' ? node.textContent || '' : node.getAttribute('style') || '', `font-size:${node.getAttribute('font-size') || ''}`]).join(';')
+    );
     const values = Array.from(declarations.matchAll(/font-size\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*(px|pt|pc|em|rem|%)?(?=\s*[;}!]|\s*$)/gi));
     let font = 16;
     for (const match of values) {

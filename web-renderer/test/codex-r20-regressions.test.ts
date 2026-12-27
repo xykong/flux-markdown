@@ -53,6 +53,7 @@ describe('Round 20 Codex audit regressions (W20-01..W20-18)', () => {
         window.scrollBy = jest.fn();
         setReadingZoom(1, undefined, { silent: true, skipScrollAnchor: true });
         delete (window as { webkit?: unknown }).webkit;
+        window.__fluxLang = 'en';
         document.documentElement.dataset.uiLanguage = 'en';
     });
 
@@ -155,8 +156,7 @@ describe('Round 20 Codex audit regressions (W20-01..W20-18)', () => {
         const input = document.querySelector<HTMLInputElement>('#search-container input[type="text"], #search-container .search-input')!;
         input.value = 'hit';
         input.dispatchEvent(new Event('input', { bubbles: true }));
-        const nextBtn = document.querySelector<HTMLButtonElement>('#search-container .search-next-btn, #search-container button[data-action="next"], #search-container .search-nav-btn:nth-of-type(2)')
-            ?? Array.from(document.querySelectorAll<HTMLButtonElement>('#search-container button')).find(b => /next/i.test(b.getAttribute('aria-label') || b.title || ''));
+        const nextBtn = document.querySelector<HTMLButtonElement>('#search-container .search-button-next');
         expect(nextBtn).toBeTruthy();
         nextBtn!.click();
         nextBtn!.click();
@@ -183,10 +183,13 @@ describe('Round 20 Codex audit regressions (W20-01..W20-18)', () => {
 
     test('W20-04: Deliberate scrolling during a held paused Follow commit is not undone on commit completion', async () => {
         let releaseMermaid!: () => void;
+        let markMermaidStarted!: () => void;
+        const mermaidStarted = new Promise<void>(resolve => { markMermaidStarted = resolve; });
         mermaidRenderMock.mockImplementationOnce(async (id: string) => new Promise(resolve => {
             releaseMermaid = () => resolve({
                 svg: `<svg id="${id}" viewBox="0 0 120 60" width="120" height="60"><rect width="120" height="60"/></svg>`,
             });
+            markMermaidStarted();
         }));
 
         const opts = {
@@ -231,7 +234,7 @@ describe('Round 20 Codex audit regressions (W20-01..W20-18)', () => {
         // Append delayed diagram below retained prefix.
         const append = '\n```mermaid\ngraph LR\nA-->B\n```\n';
         const appendPromise = window.renderMarkdown(append, { ...opts, followAppendBase: base.length });
-        await new Promise(r => setTimeout(r, 20));
+        await mermaidStarted;
 
         // Reader explicitly scrolls down by 120 during the held async diagram render.
         window.scrollReadingSurface(0, 120);

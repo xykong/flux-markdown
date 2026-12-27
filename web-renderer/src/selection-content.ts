@@ -12,6 +12,43 @@ const ignored = 'script,style,[hidden],[aria-hidden="true"]';
 const editableInput = 'input,textarea,select,[contenteditable="true"]';
 const converter = new TurndownService({ codeBlockStyle: 'fenced', emDelimiter: '*', bulletListMarker: '-' });
 converter.use(gfm);
+// R41 F-02: Escape literal text for enabled HTML (`<`, `>`), character references (`&`),
+// math delimiters (`$`), and Markdown extensions (`~`, `^`, `==`, `++`) before Turndown
+// concatenates generated syntax, while leaving real markup and code spans on their own paths.
+const FLUX_MARKDOWN_ESCAPES: ReadonlyArray<readonly [RegExp, string]> = [
+    [/\\/g, '\\\\'],
+    [/\*/g, '\\*'],
+    [/^-/gm, '\\-'],
+    [/^(#{1,6}) /gm, '\\$1 '],
+    [/`/g, '\\`'],
+    [/\[/g, '\\['],
+    [/\]/g, '\\]'],
+    [/_/g, '\\_'],
+    [/^(\d+)\. /gm, '$1\\. '],
+    [/</g, '\\<'],
+    [/>/g, '\\>'],
+    [/&(?=[A-Za-z#]|$)/g, '\\&'],
+    [/\$/g, '\\$'],
+    [/~/g, '\\~'],
+    [/\^/g, '\\^'],
+];
+converter.escape = (text: string): string => {
+    let out = text;
+    for (const [pattern, replacement] of FLUX_MARKDOWN_ESCAPES) {
+        out = out.replace(pattern, replacement);
+    }
+    out = out.replace(/=/g, (ch, offset: number, str: string) => {
+        const prev = offset > 0 ? str[offset - 1] : '';
+        const next = offset + 1 < str.length ? str[offset + 1] : '';
+        return (!prev || !next || prev === '\n' || prev === '=' || next === '=') ? '\\=' : ch;
+    });
+    out = out.replace(/\+/g, (ch, offset: number, str: string) => {
+        const prev = offset > 0 ? str[offset - 1] : '';
+        const next = offset + 1 < str.length ? str[offset + 1] : '';
+        return (!prev || !next || (prev === '\n' && next === ' ') || prev === '+' || next === '+') ? '\\+' : ch;
+    });
+    return out;
+};
 
 /** The text each root shows, and the file line just before its first line (non-zero for a tail window). */
 const renderedSource = new WeakMap<Element, { text: string; firstLine: number; hasReferences: boolean }>();
@@ -976,16 +1013,18 @@ converter.addRule('selection-raw', {
     filter: node => node.hasAttribute('data-selection-raw'),
     replacement: (_content, node) => (node as HTMLElement).dataset.selectionRaw || '',
 });
-// F-03: Preserve ordinary superscript/subscript semantics (e.g. `10^3^`, `H~2~O`) during DOM-to-Markdown
-// conversion (triggered by reference links or partial selections), keeping generated footnote refs on
-// their own path and falling back to safe inline `<sup>`/`<sub>` when delimiter syntax is ambiguous.
+// F-03 & R41 F-03: Preserve ordinary superscript/subscript semantics (e.g. `10^3^`, `H~2~O`)
+// during DOM-to-Markdown conversion when children are plain text only, falling back to safe
+// inline `<sup>`/`<sub>` for structured children (`<em>`, `<code>`, `<a>`) or ambiguous syntax.
 function serializeInlineScript(tag: 'sup' | 'sub', delimiter: '^' | '~', content: string, node: Node): string {
     if (!content) return '';
     const el = node as Element;
+    const plainTextOnly = Array.from(el.childNodes).every(child => child.nodeType === Node.TEXT_NODE);
     const prevText = el.previousSibling?.textContent ?? '';
     const nextText = el.nextSibling?.textContent ?? '';
     const touchesSameDelimiter = prevText.endsWith(delimiter) || nextText.startsWith(delimiter);
-    const simpleSafe = !touchesSameDelimiter
+    const simpleSafe = plainTextOnly
+        && !touchesSameDelimiter
         && !content.includes(delimiter)
         && !/[\s\\<>]/.test(content);
     if (simpleSafe) {

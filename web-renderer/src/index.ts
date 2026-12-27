@@ -249,7 +249,7 @@ function sameSelectionFingerprint(a: PrintSelectionFingerprint | null, b: PrintS
         && a.rangeCount === b.rangeCount;
 }
 
-document.addEventListener('selectionchange', () => {
+const onPrintSelectionChange = () => {
     if (isPrintingActive && !isMutatingForPrint) {
         const current = captureSelectionFingerprint();
         // Ignore asynchronous `selectionchange` events emitted by `beforeprint`'s own DOM mutations
@@ -258,7 +258,7 @@ document.addEventListener('selectionchange', () => {
             userChangedSelectionDuringPrint = true;
         }
     }
-});
+};
 
 function discardStalePrintRestores(): void {
     restoreMathPrint = undefined;
@@ -311,7 +311,7 @@ function restoreActivePrintMutations(): void {
     postBeforePrintSelection = null;
 }
 
-window.addEventListener('beforeprint', () => {
+const onBeforePrint = () => {
     isMutatingForPrint = true;
     try {
     restoreActivePrintMutations();
@@ -530,15 +530,15 @@ window.addEventListener('beforeprint', () => {
         postBeforePrintSelection = isPrintingActive ? captureSelectionFingerprint() : null;
         isMutatingForPrint = false;
     }
-});
-window.addEventListener('afterprint', () => {
+};
+const onAfterPrintRestore = () => {
     isMutatingForPrint = true;
     try {
         restoreActivePrintMutations();
     } finally {
         isMutatingForPrint = false;
     }
-});
+};
 
 function logToSwift(message: string): void {
     try {
@@ -3074,7 +3074,7 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
     // Map normalized candidate URLs back to their author-written source strings per <picture>/<img>
     // so failure recovery checks the actual failing `currentSrc` rather than an unused candidate.
     const pictureCandidateOrigins = new WeakMap<Element, Map<string, string>>();
-    const pictureSourcesMeta = new WeakMap<Element, Array<{ conditional: boolean; candidates: string[] }>>();
+    const pictureSourcesMeta = new WeakMap<Element, Map<Element, { conditional: boolean; candidates: string[] }>>();
 
     const registerCandidateOrigin = (map: Map<string, string>, rawUrl: string, resolvedUrl: string) => {
         map.set(resolvedUrl, rawUrl);
@@ -3096,10 +3096,12 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         if (picture && map) pictureCandidateOrigins.set(picture, map);
         const parsed = parseSrcset(srcset);
         if (picture) {
-            const list = pictureSourcesMeta.get(picture) ?? [];
-            const conditional = Boolean(sourceEl.getAttribute('media')?.trim() || sourceEl.getAttribute('type')?.trim());
-            list.push({ conditional, candidates: parsed.map(c => c.url) });
-            pictureSourcesMeta.set(picture, list);
+            const metaByEl = pictureSourcesMeta.get(picture) ?? new Map<Element, { conditional: boolean; candidates: string[] }>();
+            const rawMedia = (sourceEl.getAttribute('media') || '').trim().toLowerCase();
+            const rawType = (sourceEl.getAttribute('type') || '').trim();
+            const conditional = Boolean((rawMedia && rawMedia !== 'all') || rawType);
+            metaByEl.set(sourceEl, { conditional, candidates: parsed.map(c => c.url) });
+            pictureSourcesMeta.set(picture, metaByEl);
         }
         if (parsed.some(c => relativeImageSource(c.url))) {
             sourceEl.setAttribute(
@@ -3238,18 +3240,30 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
             : undefined;
         const imgOwnHasLocal = presetAbsoluteLocal || presetLocalProvenance || effectiveImgCandidates.some(c => isLocalImageOrigin(c));
         let pictureEmptyCurrentSrcState: { kind: 'resolved'; origin: string } | { kind: 'ambiguous' } | undefined;
-        if (picture) {
-            const sources = (pictureSourcesMeta.get(picture) ?? []).filter(s => s.candidates.length > 0);
-            if (sources.length > 0) {
-                if (!sources[0].conditional) {
-                    // W33-07: An unconditional leading `<source>` is selected before `<img>`'s
-                    // fallback `src`/`srcset`, so classify its candidate group first.
-                    pictureEmptyCurrentSrcState = classifyCandidateGroup(sources[0].candidates);
-                } else {
-                    // Conditional leading `<source>`: only unambiguous when every `<source>`
-                    // candidate and any effective `<img>` fallback agree on a single provenance class.
-                    const allCandidates = [...sources.flatMap(s => s.candidates), ...effectiveImgCandidates];
-                    pictureEmptyCurrentSrcState = classifyCandidateGroup(allCandidates);
+        if (picture && img.parentElement === picture) {
+            const sourceMap = pictureSourcesMeta.get(picture);
+            if (sourceMap) {
+                // W33-07 & R41 F-06: Accumulate reachable `<source>` candidates in document order
+                // before `img` through the first unconditional usable source; include `img`'s
+                // fallback candidates ONLY when no preceding unconditional source makes `img` unreachable.
+                const reachableCandidates: string[] = [];
+                let fallbackReachable = true;
+                for (const child of Array.from(picture.children)) {
+                    if (child === img) break;
+                    if (child.tagName !== 'SOURCE') continue;
+                    const meta = sourceMap.get(child);
+                    if (!meta || meta.candidates.length === 0) continue;
+                    reachableCandidates.push(...meta.candidates);
+                    if (!meta.conditional) {
+                        fallbackReachable = false;
+                        break;
+                    }
+                }
+                if (fallbackReachable) {
+                    reachableCandidates.push(...effectiveImgCandidates);
+                }
+                if (reachableCandidates.length > 0) {
+                    pictureEmptyCurrentSrcState = classifyCandidateGroup(reachableCandidates);
                 }
             }
         }
@@ -6238,11 +6252,14 @@ const RENDERER_DOCUMENT_LISTENERS_KEY = Symbol.for('flux.markdown.rendererDocume
 const listenerHost = document as Document & { [RENDERER_DOCUMENT_LISTENERS_KEY]?: () => void };
 listenerHost[RENDERER_DOCUMENT_LISTENERS_KEY]?.();
 
+document.addEventListener('selectionchange', onPrintSelectionChange);
 document.addEventListener('flux-overlay-changed', onFluxOverlayChanged);
 document.addEventListener('click', handleAnchorClick, { capture: true, passive: false });
 document.addEventListener('toggle', onDetailsToggle, true);
 document.addEventListener('keydown', onDocumentKeydown);
 document.addEventListener('copy', onDocumentCopy);
+window.addEventListener('beforeprint', onBeforePrint);
+window.addEventListener('afterprint', onAfterPrintRestore);
 window.addEventListener('afterprint', onAfterPrint);
 const disposeLinkStatusBar = installLinkStatusBar();
 let disposeErrorFeedback: (() => void) | undefined;
@@ -6253,11 +6270,25 @@ if (document.body) disposeErrorFeedback = installErrorFeedback(document.body, { 
 else document.addEventListener('DOMContentLoaded', onDomContentLoadedErrorFeedback, { once: true });
 
 listenerHost[RENDERER_DOCUMENT_LISTENERS_KEY] = () => {
+    // R41 F-12: Undo any active print mutations before relinquishing ownership so a
+    // re-imported renderer never leaves print DOM wrappers behind or restores an earlier document.
+    if (isPrintingActive) {
+        isMutatingForPrint = true;
+        try {
+            restoreActivePrintMutations();
+        } finally {
+            isMutatingForPrint = false;
+        }
+    }
+    discardStalePrintRestores();
+    document.removeEventListener('selectionchange', onPrintSelectionChange);
     document.removeEventListener('flux-overlay-changed', onFluxOverlayChanged);
     document.removeEventListener('click', handleAnchorClick, { capture: true });
     document.removeEventListener('toggle', onDetailsToggle, true);
     document.removeEventListener('keydown', onDocumentKeydown);
     document.removeEventListener('copy', onDocumentCopy);
+    window.removeEventListener('beforeprint', onBeforePrint);
+    window.removeEventListener('afterprint', onAfterPrintRestore);
     window.removeEventListener('afterprint', onAfterPrint);
     document.removeEventListener('DOMContentLoaded', onDomContentLoadedErrorFeedback);
     disposeLinkStatusBar();

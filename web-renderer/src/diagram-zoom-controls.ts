@@ -23,6 +23,7 @@ export function setExplicitDiagramZoomListener(listener: (() => void) | undefine
 export function createDiagramZoomControls(className: string, changed: () => void) {
     const strings = labels[currentRendererLanguage()] || labels.en;
     const element = document.createElement('span'); element.className = `diagram-tools ${className}`;
+    element.setAttribute('data-flux-ui-control', 'true');
     markRendererOwned(element, 'ui-control');
     let factor = 1, ready = true, exportAvailable = true, unavailableReason: DiagramExportUnavailableReason = 'external-svg', disposed = false;
     const minimum = Math.pow(1.25, -8), maximum = Math.pow(1.25, 8);

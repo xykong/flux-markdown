@@ -11,7 +11,7 @@ export function sanitizeMathOutput(html: string): { html: string; ids: string[];
         ADD_TAGS: ['mjx-container', 'mjx-assistive-mml', 'use'],
         ADD_ATTR: ['jax', 'display', 'overflow'],
         FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject', 'img', 'image', 'mglyph', 'audio', 'video', 'source'],
-        FORBID_ATTR: ['srcdoc', 'name', 'autofocus'],
+        FORBID_ATTR: ['srcdoc', 'name', 'autofocus', 'data-flux-ui-control'],
         RETURN_DOM_FRAGMENT: true,
     }) ?? document.createDocumentFragment();
     // FORBID_TAGS enforces the boundary. Removal metadata only tells callers
@@ -170,7 +170,7 @@ const documentPolicy = {
     USE_PROFILES: { html: true, svg: true, mathMl: true },
     ADD_TAGS: ['use'],
     FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject'],
-    FORBID_ATTR: ['srcdoc', 'name', 'autofocus'],
+    FORBID_ATTR: ['srcdoc', 'name', 'autofocus', 'data-flux-ui-control'],
     ADD_ATTR: ['data-heading-slug'],
     ADD_URI_SAFE_ATTR: ['data-source-line', 'data-source-line-end', 'data-heading-slug'],
     // `notes.md:12` is an editor-style line reference, not a scheme. Keep relative
@@ -269,7 +269,7 @@ export function sanitizeDiagramFragment(html: string): DocumentFragment {
         ADD_TAGS: ['foreignobject', 'use'],
         HTML_INTEGRATION_POINTS: { foreignobject: true, 'annotation-xml': true },
         FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'base', 'link', 'meta'],
-        FORBID_ATTR: ['srcdoc', 'autofocus'],
+        FORBID_ATTR: ['srcdoc', 'autofocus', 'data-flux-ui-control'],
         RETURN_DOM_FRAGMENT: true,
     }) ?? document.createDocumentFragment();
     // Typst represents glyphs with local SVG use references. Never permit use

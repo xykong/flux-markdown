@@ -745,7 +745,7 @@ function buildCleanPreviewCloneDom(
 
     // Strip internal preview metadata and any raw diagram source attributes so machine paths
     // or unpublished Vega data / Mermaid comments never leak into exported HTML.
-    clone.querySelectorAll('[data-original-image-source], [data-original-image-srcset], [data-choose-image-folder], [data-vega-source], [data-mermaid-source], [data-typst-source], [data-typst-lang], [data-flux-collapsed], [data-footnote-label], [data-footnote-inline]').forEach(el => {
+    clone.querySelectorAll('[data-original-image-source], [data-original-image-srcset], [data-choose-image-folder], [data-vega-source], [data-mermaid-source], [data-typst-source], [data-typst-lang], [data-flux-collapsed], [data-flux-ui-control], [data-footnote-label], [data-footnote-inline]').forEach(el => {
         el.removeAttribute('data-original-image-source');
         el.removeAttribute('data-original-image-srcset');
         el.removeAttribute('data-choose-image-folder');
@@ -754,6 +754,7 @@ function buildCleanPreviewCloneDom(
         el.removeAttribute('data-typst-source');
         el.removeAttribute('data-typst-lang');
         el.removeAttribute('data-flux-collapsed');
+        el.removeAttribute('data-flux-ui-control');
         el.removeAttribute('data-footnote-label');
         el.removeAttribute('data-footnote-inline');
     });

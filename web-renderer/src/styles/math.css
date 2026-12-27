@@ -53,7 +53,7 @@ span.math-inline-overflow {
 .math-copy-host {
     position: relative;
 }
-.math-copy-host > .block-copy-tools {
+.math-copy-host > .block-copy-tools[data-flux-ui-control="true"] {
     position: absolute;
     inset-inline-end: 0;
     top: 0;
@@ -66,29 +66,29 @@ span.math-inline-overflow {
     background: var(--bgColor-default, Canvas);
 }
 /* Inline tools sit below the baseline instead of covering the formula. */
-.math-copy-inline > .block-copy-tools {
+.math-copy-inline > .block-copy-tools[data-flux-ui-control="true"] {
     top: 100%;
 }
 span.math-copy-host.math-copy-display-inline {
     display: block;
 }
 /* Recovery instructions remain in flow, including at narrow window widths. */
-.math-copy-host > .block-copy-tools[data-copy-state="error"] {
+.math-copy-host > .block-copy-tools[data-flux-ui-control="true"][data-copy-state="error"] {
     position: static;
 }
-.math-copy-host > .block-copy-tools[data-copy-state="error"] {
+.math-copy-host > .block-copy-tools[data-flux-ui-control="true"][data-copy-state="error"] {
     display: flex;
     width: 100%;
     max-width: 100%;
     margin-inline-start: 0;
 }
-.math-copy-host > .block-copy-tools[data-copy-state="error"] > .error-feedback-region {
+.math-copy-host > .block-copy-tools[data-flux-ui-control="true"][data-copy-state="error"] > .error-feedback-region {
     flex: 1 1 100%;
     min-width: 0;
     max-width: 100%;
     padding-top: 0;
 }
-.math-copy-host > .block-copy-tools[data-copy-state="error"] > .error-feedback-region > .error-feedback-controls {
+.math-copy-host > .block-copy-tools[data-flux-ui-control="true"][data-copy-state="error"] > .error-feedback-region > .error-feedback-controls {
     position: static;
     width: 100%;
     max-width: 100%;
@@ -126,6 +126,13 @@ span.math-copy-host.math-copy-display-inline {
         display: inline-block;
         max-width: 100%;
         vertical-align: middle;
+        overflow: visible !important;
+    }
+    span.flux-math-source.flux-math-display-inline[data-math-print-scale],
+    span.flux-math-source.flux-math-display-inline {
+        display: block;
+        break-inside: avoid;
+        page-break-inside: avoid;
         overflow: visible !important;
     }
     div.flux-math-source {

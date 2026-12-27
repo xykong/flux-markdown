@@ -782,30 +782,8 @@ describe('Round 9 Web Renderer Regressions (W9-01..W9-32, Q9-09, Q9-10)', () => 
         }
     });
 
-    test('W9-28: idle and invalidated renderer reject prepareExport, while rendered blank document succeeds', async () => {
-        // Freshly loaded idle renderer (generation 0, status 'idle').
-        await jest.isolateModulesAsync(async () => {
-            setupShell();
-            await import('../src/index');
-            expect(window.lastRenderStatus().status).toBe('idle');
-            expect(window.lastRenderStatus().generation).toBe(0);
-            await expect(window.prepareExport()).rejects.toThrow('did not complete');
-            const pkgIdle = await window.exportHTMLPackage();
-            expect(pkgIdle.status).toBe('failed');
-            expect(pkgIdle.error).toBe('render-not-completed');
-        });
-
-        // Invalidated renderer also rejects prepareExport.
-        setupShell();
-        window.resetDocumentSurface();
-        await expect(window.prepareExport()).rejects.toThrow();
-
-        // Successfully rendered blank document passes BOTH prepareExport and exportHTMLPackage.
-        await window.renderMarkdown('');
-        expect(await window.prepareExport()).toEqual({ status: 'ready' });
-        const pkgAfter = await window.exportHTMLPackage();
-        expect(pkgAfter.status).toBe('ok');
-    });
+    // W9-28 (isolated idle-module import check) lives in codex-r9-idle-import.test.ts so
+    // module isolation never swaps window.renderMarkdown away from this suite's helper imports (R41 F-13).
 
     test('W9-29: late SVG load preserves standalone intrinsic max-width cap across resize, zoom, and reset', async () => {
         const preview = document.getElementById('markdown-preview')!;
