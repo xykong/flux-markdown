@@ -76,6 +76,7 @@ final class UsageTelemetrySession {
         self.source = source
         self.telemetry = telemetry
         self.clock = clock
+        self.pendingDate = clock()
         self.noticeObserver = NotificationCenter.default.addObserver(
             forName: IncidentNotice.didChangeVisibilityNotification,
             object: nil,
@@ -101,13 +102,13 @@ final class UsageTelemetrySession {
         }
     }
     func setHostVisible(_ visible: Bool) { hostVisible = visible; if visible { sample(seconds: 0) } else { flush() } }
-    func rendered(now: Date = Date()) {
+    func rendered(now: Date? = nil) {
         ready = true
         if document != nil && timer == nil {
             lastTick = ProcessInfo.processInfo.systemUptime
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         }
-        sample(seconds: 0, now: now)
+        sample(seconds: 0, now: now ?? clock())
     }
     func rendering() { flush(); ready = false; sessionEpoch &+= 1 }
     /// Pauses reading counters during renderer termination while preserving session identity,
@@ -312,7 +313,7 @@ final class UsageTelemetrySession {
         // Revalidate readiness, active document, visibility, and current installation without main-thread I/O
         // before marking first-use disclosure as shown (Q9-15, Q12-13).
         guard isCurrentlyVisibleForDisclosure(in: view) else { return }
-        let now = Date()
+        let now = clock()
         if let cached = telemetry.peekCachedSnapshot() {
             applySnapshot(cached, in: view, seconds: 0, now: now)
         }

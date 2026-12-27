@@ -762,12 +762,12 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
         config.protocolClasses = [StubTelemetryURLProtocol.self]
         let telemetry = UsageTelemetry(directory: dir, configuration: config)
         XCTAssertTrue(telemetry.setEnabled(true))
-        let session = UsageTelemetrySession(source: "quicklook", telemetry: telemetry)
+        // Fixed mid-day UTC timestamp away from UTC midnight so 2 seconds stay in one UTC day bucket (S2-17).
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+        let session = UsageTelemetrySession(source: "quicklook", telemetry: telemetry, clock: { t0.addingTimeInterval(4) })
 
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
         let doc = dir.appendingPathComponent("doc.md")
-        // Fixed mid-day UTC timestamp away from UTC midnight so 2 seconds stay in one UTC day bucket (S2-17).
-        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
         session.attach(view, document: doc)
         session.setHostVisible(true)
         session.rendered(now: t0)

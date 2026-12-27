@@ -8963,9 +8963,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         updateTruncationNotice(truncated, presentIncident: truncated)
     }
 
-    internal func injectUsageTelemetryForTesting(_ telemetry: UsageTelemetry) {
+    internal func injectUsageTelemetryForTesting(
+        _ telemetry: UsageTelemetry,
+        clock: @escaping () -> Date = Date.init
+    ) {
         usage.stop()
-        usage = UsageTelemetrySession(source: "quicklook", telemetry: telemetry)
+        usage = UsageTelemetrySession(source: "quicklook", telemetry: telemetry, clock: clock)
         if isViewLoaded {
             usage.attach(view, document: currentURL)
         }

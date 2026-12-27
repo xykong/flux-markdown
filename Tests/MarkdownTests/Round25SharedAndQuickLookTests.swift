@@ -797,10 +797,21 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q25-09 (P3): Paused Follow render restores visible reading-time tracking without double-counting views
 
+    private final class OfflineTelemetryURLProtocol: URLProtocol {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+        }
+        override func stopLoading() {}
+    }
+
     @MainActor
     func testQ25_09_PausedFollowRenderRestoresUsageTelemetryReadingTime() throws {
         let telemetryDir = isolation.rootDirectory.appendingPathComponent("q25-09-telemetry")
-        let telemetry = UsageTelemetry(directory: telemetryDir)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OfflineTelemetryURLProtocol.self]
+        let telemetry = UsageTelemetry(directory: telemetryDir, configuration: config)
         let enabledExp = expectation(description: "enable telemetry")
         telemetry.setEnabledAsync(true) { ok in
             XCTAssertTrue(ok)
@@ -810,12 +821,12 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
 
         let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
         let doc = isolation.rootDirectory.appendingPathComponent("q25-09.md")
-        let session = UsageTelemetrySession(source: "quicklook", telemetry: telemetry)
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+        let session = UsageTelemetrySession(source: "quicklook", telemetry: telemetry, clock: { t0.addingTimeInterval(5) })
         defer { session.stop() }
         session.attach(hostView, document: doc)
         session.setHostVisible(true)
 
-        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
         session.rendered(now: t0)
         XCTAssertTrue(waitUntil { telemetry.peekCachedSnapshot()?.disclosed == true })
 

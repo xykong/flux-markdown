@@ -1202,9 +1202,20 @@ final class Round26SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q26-15: Reading time resumes after a selection-deferred update is cancelled
 
+    private final class OfflineTelemetryURLProtocol: URLProtocol {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+        }
+        override func stopLoading() {}
+    }
+
     func testQ26_15_ReadingTimeResumesAfterSelectionDeferredCancellationWithoutRecountingView() throws {
         let telemetryDir = isolation.rootDirectory.appendingPathComponent("q26-15-telemetry", isDirectory: true)
-        let telemetry = UsageTelemetry(directory: telemetryDir)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OfflineTelemetryURLProtocol.self]
+        let telemetry = UsageTelemetry(directory: telemetryDir, configuration: config)
         let enabledExp = expectation(description: "enable telemetry")
         telemetry.setEnabledAsync(true) { ok in
             XCTAssertTrue(ok)
@@ -1229,7 +1240,7 @@ final class Round26SharedAndQuickLookTests: XCTestCase {
         let vc = makeIsolatedPreviewController()
         _ = vc.view
         vc.view.frame = NSRect(x: 0, y: 0, width: 900, height: 700)
-        vc.injectUsageTelemetryForTesting(telemetry)
+        vc.injectUsageTelemetryForTesting(telemetry, clock: { baseNow })
         vc.setUsageHostVisibleForTesting(true)
         vc.setWebViewLoadedForTesting(true)
         vc.renderTimeoutIntervalForTesting = 0.06
