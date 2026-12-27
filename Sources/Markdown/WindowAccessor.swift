@@ -86,8 +86,11 @@ struct WindowAccessor: NSViewRepresentable {
         stores: [DocumentWindowPlacementStore] = [.shared]
     ) {
         invalidatePendingFrameApplications(for: window)
-        let nextGen = (pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value ?? 0) &+ 1
-        pendingCanonicalResolveGenByWindow.setObject(NSNumber(value: nextGen), forKey: window)
+        // H29-19 & H-11: Advance `interactionGeneration` and `retiredSequenceByStore` without
+        // invalidating `pendingCanonicalResolveGenByWindow`, so an in-flight canonical lookup for
+        // the SAME alias still completes its cache update and discards pre-interaction stale
+        // placements, while a newer authoritative direct `canonicalPath` (which DOES bump
+        // `pendingCanonicalResolveGenByWindow`) prevents an older lookup from touching the cache.
         let box = userInteractionState(for: window)
         box.interactionGeneration &+= 1
         // Allocate on the shared arrival clock so an in-flight URL request received BEFORE this

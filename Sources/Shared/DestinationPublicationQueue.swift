@@ -209,6 +209,10 @@ final class DestinationPublicationQueue {
     private var queuesByKey: [String: DispatchQueue] = [:]
     private var pendingCountByKey: [String: Int] = [:]
     private var highWaterByKey: [String: UInt64] = [:]
+    /// Synchronous raw-path enqueue high-water mark so an older ticket enqueued AFTER a newer
+    /// ticket for the same destination URL is deterministically superseded even if concurrent
+    /// resolution blocks race under heavy CPU load (`Q24-10`, `QS-03`).
+    private var enqueuedHighWaterByRawPath: [String: UInt64] = [:]
     private struct PublishedRevisionEntry {
         let revision: BoundedFileReader.FileRevisionSnapshot
         let validThroughSequence: UInt64
@@ -557,6 +561,12 @@ final class DestinationPublicationQueue {
     ) -> Ticket {
         let ticket = existingTicket ?? reserveTicket()
         let mySeq = ticket.sequence
+        let rawPathKey = url.standardizedFileURL.path
+        lock.lock()
+        if mySeq > (enqueuedHighWaterByRawPath[rawPathKey] ?? 0) {
+            enqueuedHighWaterByRawPath[rawPathKey] = mySeq
+        }
+        lock.unlock()
         let expectationBox = ticket.expectationBox
         let effectiveBudget = max(0.05, ticket.captureTimeout > 0 ? ticket.captureTimeout : (expectationCaptureTimeoutForTesting ?? defaultExpectationCaptureTimeout))
         let deadlineUptime = ProcessInfo.processInfo.systemUptime + effectiveBudget
@@ -643,7 +653,10 @@ final class DestinationPublicationQueue {
             }
 
             self.lock.lock()
-            let existingHigh = self.highWaterByKey[destKey] ?? 0
+            let existingHigh = max(
+                self.highWaterByKey[destKey] ?? 0,
+                self.enqueuedHighWaterByRawPath[rawPathKey] ?? 0
+            )
             if mySeq < existingHigh {
                 self.lock.unlock()
                 // Q30-13: Keep superseded ticket registered in `inFlightTickets` until its caller
@@ -682,7 +695,10 @@ final class DestinationPublicationQueue {
             let isSuperseded: () -> Bool = { [weak self] in
                 guard let self else { return true }
                 self.lock.lock()
-                let latest = self.highWaterByKey[destKey] ?? mySeq
+                let latest = max(
+                    self.highWaterByKey[destKey] ?? mySeq,
+                    self.enqueuedHighWaterByRawPath[rawPathKey] ?? mySeq
+                )
                 self.lock.unlock()
                 return mySeq < latest
             }
@@ -779,6 +795,7 @@ final class DestinationPublicationQueue {
     private func pruneHighWaterLocked() {
         if inFlightTickets.isEmpty {
             highWaterByKey.removeAll()
+            enqueuedHighWaterByRawPath.removeAll()
             lastPublishedRevisionByKey.removeAll()
             return
         }
@@ -787,6 +804,9 @@ final class DestinationPublicationQueue {
         // AND keep any key with currently pending writes.
         highWaterByKey = highWaterByKey.filter { key, highSeq in
             pendingCountByKey[key] != nil || highSeq >= oldestInFlight
+        }
+        enqueuedHighWaterByRawPath = enqueuedHighWaterByRawPath.filter { _, highSeq in
+            highSeq >= oldestInFlight
         }
         // Retain self-published revisions independently of highWaterByKey until every overlapping
         // reservation that was allocated before the write completed has resolved (Q23-03).

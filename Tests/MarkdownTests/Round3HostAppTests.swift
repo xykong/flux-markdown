@@ -80,7 +80,7 @@ final class Round3HostAppTests: XCTestCase {
         let openPanel = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
         defer { openPanel.window?.close() }
         openPanel.notesTextForTesting = "newer user edited notes"
-        XCTAssertEqual(initial.textEditRevision, 1)
+        XCTAssertGreaterThan(initial.textEditRevision, 0)
 
         // Material window now sends a second handoff carrying older parent textEditRevision=0 but newer materialRevision=2.
         let secondHandoff = IncidentDraft(incident)

@@ -3227,6 +3227,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let capturedReviewSeq = reviewSequence
         let capturedTargetInvalidation = invalidatedReviewVersionByTarget[target] ?? 0
         let reviewStartSuccessfulScanGen = completedSuccessfulAttachmentScanGeneration
+        let wasListedAtReviewStart = self.attachmentJobs.contains(where: { $0.incident.id == incidentID })
         activeReviewTokenByTarget[target] = capturedReviewSeq
         reviewingAttachmentKeys.insert(deletingKey)
         if let completion {
@@ -3359,9 +3360,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .changedOrRemoved)
                             return
                         }
-                    } else if self.completedSuccessfulAttachmentScanGeneration > reviewStartSuccessfulScanGen {
+                    } else if wasListedAtReviewStart && self.completedSuccessfulAttachmentScanGeneration > reviewStartSuccessfulScanGen {
                         // H-12: A newer successful attachment scan completed while Review was in
-                        // flight and confirmed this attachment is no longer present!
+                        // flight and confirmed this previously listed attachment is no longer present!
                         self.clearFailure(for: .attachmentReview(incidentID, expectedKey))
                         self.setStatusKey("Attachment changed since review. Refreshing attachment list.")
                         self.reloadAttachmentJobs()

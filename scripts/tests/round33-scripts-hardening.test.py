@@ -1092,7 +1092,7 @@ const mockDiv = {
   innerHTML: '<div class="mermaid"><svg></svg></div>',
   textContent: 'hi',
   querySelector(sel) { return sel.includes('svg') ? {} : null; },
-  querySelectorAll(sel) { return sel === '.mermaid svg' ? [{}, {}] : []; },
+  querySelectorAll(sel) { return sel === '.mermaid svg' ? Array.from({ length: 8 }, () => ({})) : []; },
 };
 let mockStatus = { status: 'idle', generation: 0 };
 globalThis.window = {
@@ -1104,7 +1104,7 @@ globalThis.window = {
     post('[renderMarkdown:1] UPDATING DOM innerHTML');
     await new Promise(r => setTimeout(r, 2));
     post('[renderMarkdown:1] DOM UPDATED successfully');
-    post('[renderMarkdown:1] MERMAID START count=2');
+    post('[renderMarkdown:1] MERMAID START count=8');
     await new Promise(r => setTimeout(r, 5));
     post('[renderMarkdown:1] MERMAID COMPLETE');
     mockStatus = { status: 'completed', generation: 1 };
@@ -1115,7 +1115,7 @@ globalThis.document = { getElementById: (id) => (id === 'markdown-preview' ? moc
 eval(INSTRUMENT_SCRIPT);
 const out = await globalThis.window.renderMarkdownBench('# hi\n```mermaid\ngraph TD;A-->B;\n```', { context: 'quicklook' });
 validatePhaseTimings(out, '05-mermaid.md');
-assert.strictEqual(out.mermaid_count, 2);
+assert.strictEqual(out.mermaid_count, 8);
 assert(out.t_md_render_ms > 0, `Expected positive t_md_render_ms, got ${out.t_md_render_ms}`);
 assert(out.t_dom_ms > 0, `Expected positive t_dom_ms, got ${out.t_dom_ms}`);
 assert(out.t_mermaid_ms > 0, `Expected positive t_mermaid_ms, got ${out.t_mermaid_ms}`);

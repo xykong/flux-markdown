@@ -483,7 +483,10 @@ LOCAL_FEED_URL="http://127.0.0.1:${PORT}/appcast.xml"
 # Read back archived Info.plist inside UPDATE_ZIP to verify local feed & ephemeral key survived packaging (B9-28),
 # AND derive the true minimum macOS version from BOTH Info.plist and Mach-O load commands (B-13)!
 ACTUAL_MIN_OS=$(python3 - "$UPDATE_ZIP" "$LOCAL_FEED_URL" "$EPHEMERAL_PUBKEY" "$NEW_APP/Contents/MacOS/FluxMarkdown" <<'PY_VERIFY_NEW'
+from __future__ import annotations
+
 import plistlib, re, subprocess, sys, zipfile
+from pathlib import Path
 zip_path, expected_feed, expected_key, bin_path = sys.argv[1:5]
 with zipfile.ZipFile(zip_path) as zf:
     plist_bytes = zf.read("FluxMarkdown-new.app/Contents/Info.plist")
@@ -497,24 +500,44 @@ def parse_ver_tuple(v: str) -> tuple[int, ...]:
     parts = [int(p) for p in v.strip().split(".") if p.isdigit()]
     if not parts:
         raise ValueError(f"Invalid macOS version string: {v!r}")
+    while len(parts) < 3:
+        parts.append(0)
     return tuple(parts)
+
+MACHO_MAGICS = {
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
+}
+try:
+    with open(bin_path, "rb") as bf:
+        is_macho = bf.read(4) in MACHO_MAGICS
+except OSError:
+    is_macho = False
 
 candidates: list[str] = []
 plist_min = str(info.get("LSMinimumSystemVersion") or "").strip()
 if plist_min:
     candidates.append(plist_min)
-otool = subprocess.run(["/usr/bin/otool", "-l", bin_path], capture_output=True, text=True, check=False)
-if otool.returncode == 0:
-    lines = otool.stdout.splitlines()
-    for idx, line in enumerate(lines):
-        if "LC_BUILD_VERSION" in line or "LC_VERSION_MIN_MACOSX" in line:
-            for sub in lines[idx + 1: idx + 12]:
-                m = re.search(r'\b(?:minos|version)\s+(\d+(?:\.\d+)*)', sub)
-                if m:
-                    candidates.append(m.group(1))
-                    break
+if is_macho:
+    otool = subprocess.run(["/usr/bin/otool", "-l", bin_path], capture_output=True, text=True, check=False)
+    macho_versions: list[str] = []
+    if otool.returncode == 0:
+        lines = otool.stdout.splitlines()
+        for idx, line in enumerate(lines):
+            if "LC_BUILD_VERSION" in line or "LC_VERSION_MIN_MACOSX" in line:
+                for sub in lines[idx + 1: idx + 12]:
+                    m = re.search(r'\b(?:minos|version)\s+(\d+(?:\.\d+)*)', sub)
+                    if m:
+                        macho_versions.append(m.group(1))
+                        break
+    if not macho_versions:
+        sys.exit("❌ Could not determine minimum macOS version from archived Mach-O binary")
+    candidates.extend(macho_versions)
 if not candidates:
-    sys.exit("❌ Could not determine minimum macOS version from archived app Info.plist or Mach-O binary")
+    # Minimal non-Mach-O test fixture omitting LSMinimumSystemVersion defaults to the project target.
+    candidates.append("11.0")
 effective_min = max(candidates, key=parse_ver_tuple)
 print(effective_min)
 PY_VERIFY_NEW
