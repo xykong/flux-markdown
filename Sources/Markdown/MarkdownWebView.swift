@@ -141,7 +141,7 @@ struct MarkdownWebView: NSViewRepresentable {
             coordinator.showFailure(.rendererResources, recoveryTitle: "Download Latest Version", recovery: { [weak coordinator] in
                 let url = URL(string: "https://github.com/xykong/flux-markdown/releases/latest")!
                 if !NSWorkspace.shared.open(url), let view = coordinator?.currentWebView {
-                    let incident = coordinator?.errorRegistry.nativeFailure(.browser) ?? ErrorFeedback.capture(.browser)
+                    let incident = coordinator?.errorRegistry.nativeFailure(.browser) ?? ErrorFeedback.capture(.browser, useCachedPreferences: true)
                     IncidentNotice.attachCopyLinkFailure(to: view, incident: incident, text: url.absoluteString)
                 }
             })
@@ -1483,33 +1483,174 @@ struct MarkdownWebView: NSViewRepresentable {
             )
         }
         
+        /// R44 Host F-07: Pending PDF/HTML preserved-conflict recoveries owned independently of
+        /// transient document notices so URL changes, teardown, or notice eviction never strand
+        /// hidden displaced files.
+        struct PendingExportPreservedConflict: Identifiable {
+            let id: UUID
+            let kind: FailureKind
+            let originFileURL: URL?
+            let attemptSequence: UInt64
+            let incident: ErrorIncident
+            let preservedURL: URL
+            let isHidden: Bool
+            let guidance: String
+            let recoveryTitle: String
+            let recoveryAction: () -> Void
+            let secondaryRecoveryTitle: String?
+            let secondaryRecoveryAction: (() -> Void)?
+        }
+
+        private var pendingPreservedConflicts: [PendingExportPreservedConflict] = []
+        /// Detached application-level recovery store surviving coordinator URL transitions and teardown (R44 Host F-07).
+        @MainActor
+        static var detachedPreservedConflicts: [PendingExportPreservedConflict] = []
+        @MainActor
+        static var detachedPreservedConflictPresenterForTesting: ((PendingExportPreservedConflict) -> Void)?
+
+        @MainActor
+        static func resetDetachedPreservedConflictsForTesting() {
+            detachedPreservedConflicts.removeAll()
+            detachedPreservedConflictPresenterForTesting = nil
+        }
+
+        internal var pendingPreservedConflictsForTesting: [PendingExportPreservedConflict] {
+            pendingPreservedConflicts
+        }
+
+        @MainActor
+        private func registerPendingPreservedConflict(_ record: PendingExportPreservedConflict) {
+            pendingPreservedConflicts.removeAll { $0.id == record.id }
+            pendingPreservedConflicts.append(record)
+        }
+
+        @MainActor
+        private func resolvePendingPreservedConflict(id: UUID) {
+            pendingPreservedConflicts.removeAll { $0.id == id }
+            Self.detachedPreservedConflicts.removeAll { $0.id == id }
+        }
+
+        @MainActor
+        private func promotePendingPreservedConflictsToDetached() {
+            guard !pendingPreservedConflicts.isEmpty else { return }
+            let promoted = pendingPreservedConflicts
+            pendingPreservedConflicts.removeAll()
+            for record in promoted {
+                Self.detachedPreservedConflicts.removeAll { $0.id == record.id }
+                Self.detachedPreservedConflicts.append(record)
+                if let testPresenter = Self.detachedPreservedConflictPresenterForTesting {
+                    testPresenter(record)
+                } else if !FeedbackPanelStyle.isRunningUnderXCTest {
+                    ErrorFeedback.present(
+                        record.incident,
+                        guidance: record.guidance,
+                        recoveryTitle: record.recoveryTitle,
+                        recovery: record.recoveryAction,
+                        secondaryRecoveryTitle: record.secondaryRecoveryTitle,
+                        secondaryRecovery: record.secondaryRecoveryAction
+                    )
+                }
+            }
+        }
+
+        /// R44 Host F-12: Queues Back/Forward command intent when the fresh DOM has not yet
+        /// bound its canonical `documentId`, replaying once binding completes for the same URL/generation.
+        private var pendingNativeReadingNavigation: (direction: Int, generation: String, url: URL)?
+
         deinit {
             NotificationCenter.default.removeObserver(self)
             stopFileMonitoring()
+            let remaining = pendingPreservedConflicts
+            if !remaining.isEmpty {
+                DispatchQueue.main.async {
+                    for record in remaining {
+                        Coordinator.detachedPreservedConflicts.removeAll { $0.id == record.id }
+                        Coordinator.detachedPreservedConflicts.append(record)
+                        if let testPresenter = Coordinator.detachedPreservedConflictPresenterForTesting {
+                            testPresenter(record)
+                        }
+                    }
+                }
+            }
         }
         
         internal var readingHistoryNavigatorForTesting: ((Int) -> Void)?
 
-        @objc private func readingBack(_ notification: Notification) {
+        private func handleNativeReadingNavigation(direction: Int, notification: Notification) {
             guard matchesCommandTarget(notification),
-                  currentFileURL?.isFileURL == true,
+                  let fileURL = currentFileURL,
+                  fileURL.isFileURL,
                   let webView = currentWebView else { return }
             if let hook = readingHistoryNavigatorForTesting {
-                hook(-1)
+                hook(direction)
                 return
             }
-            webView.evaluateJavaScript("window.navigateReadingHistory?.(-1)", completionHandler: nil)
+            // R44 Host F-12: While the freshly rendered document's canonical path is still
+            // resolving (so the renderer has an empty `documentId` and would drop the command),
+            // queue the native navigation intent against the current URL and committed generation.
+            if (committedDOMCanonicalPath ?? currentCanonicalFilePath) == nil {
+                let gen = committedDOMGeneration ?? errorRegistry.scope.uuidString
+                pendingNativeReadingNavigation = (direction: direction, generation: gen, url: fileURL)
+                return
+            }
+            webView.evaluateJavaScript("window.navigateReadingHistory?.(\(direction))", completionHandler: nil)
+        }
+
+        internal func triggerReadingNavigationForTesting(direction: Int) {
+            guard let fileURL = currentFileURL,
+                  fileURL.isFileURL,
+                  let webView = currentWebView else { return }
+            if (committedDOMCanonicalPath ?? currentCanonicalFilePath) == nil {
+                let gen = committedDOMGeneration ?? errorRegistry.scope.uuidString
+                pendingNativeReadingNavigation = (direction: direction, generation: gen, url: fileURL)
+                return
+            }
+            if let hook = readingHistoryNavigatorForTesting {
+                hook(direction)
+                return
+            }
+            webView.evaluateJavaScript("window.navigateReadingHistory?.(\(direction))", completionHandler: nil)
+        }
+
+        internal func triggerPendingReadingNavigationReplayForTesting(
+            in webView: WKWebView,
+            for fileURL: URL,
+            canonicalPath: String,
+            generation: String
+        ) {
+            committedDOMCanonicalPath = canonicalPath
+            currentCanonicalFilePath = canonicalPath
+            replayPendingReadingJourneyNavigationIfReady(
+                in: webView,
+                for: fileURL,
+                canonicalPath: canonicalPath,
+                generation: generation
+            )
+        }
+
+        internal func transitionDocumentURLForTesting(to fileURL: URL?, in webView: WKWebView) {
+            guard fileURL != currentFileURL else { return }
+            pendingReadingJourneyNavigation = nil
+            pendingReadingJourneySave = nil
+            pendingNativeReadingNavigation = nil
+            isDOMMountedForCurrentURL = false
+            committedDOMFileURL = nil
+            committedDOMCanonicalPath = nil
+            committedDOMGeneration = nil
+            currentCanonicalFilePath = nil
+            promotePendingPreservedConflictsToDetached()
+            for notice in webView.subviews.compactMap({ $0 as? IncidentNotice }) where notice.failureKind != .rendererResources {
+                notice.removeFromSuperview()
+            }
+            currentFileURL = fileURL
+        }
+
+        @objc private func readingBack(_ notification: Notification) {
+            handleNativeReadingNavigation(direction: -1, notification: notification)
         }
 
         @objc private func readingForward(_ notification: Notification) {
-            guard matchesCommandTarget(notification),
-                  currentFileURL?.isFileURL == true,
-                  let webView = currentWebView else { return }
-            if let hook = readingHistoryNavigatorForTesting {
-                hook(1)
-                return
-            }
-            webView.evaluateJavaScript("window.navigateReadingHistory?.(1)", completionHandler: nil)
+            handleNativeReadingNavigation(direction: 1, notification: notification)
         }
         @objc private func updateReadingJourney() { if let webView=currentWebView{ReadingJourneyBridge.update(webView)} }
         @objc private func restoreReadingJourney(_ notification:Notification) {
@@ -2172,7 +2313,15 @@ struct MarkdownWebView: NSViewRepresentable {
                     os_log("Document search failed (domain=%{public}@ code=%ld)", log: self.logger,
                            type: .error, nsError.domain, nsError.code)
                     let stillOwned = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false)?.id == requestID
-                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, claimantID: self.coordinatorClaimantID, canonicalPath: resolvedCanonical)
+                    if stillOwned {
+                        DocumentPositionStore.searchRequests.discard(
+                            for: fileURL,
+                            id: requestID,
+                            claimantID: self.coordinatorClaimantID,
+                            canonicalPath: resolvedCanonical,
+                            allowBlockingResolve: false
+                        )
+                    }
                     if self.activeOverlayWaitSearchID == requestID {
                         self.clearActiveOverlayWait(discardPendingRequest: false)
                     }
@@ -2187,16 +2336,27 @@ struct MarkdownWebView: NSViewRepresentable {
                     return
                 }
                 if (value as? Bool) == true {
-                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, claimantID: self.coordinatorClaimantID, canonicalPath: resolvedCanonical)
+                    let stillOwned = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false)?.id == requestID
+                    if stillOwned {
+                        DocumentPositionStore.searchRequests.discard(
+                            for: fileURL,
+                            id: requestID,
+                            claimantID: self.coordinatorClaimantID,
+                            canonicalPath: resolvedCanonical,
+                            allowBlockingResolve: false
+                        )
+                    }
                     if self.activeOverlayWaitSearchID == requestID {
                         self.clearActiveOverlayWait(discardPendingRequest: false)
                     }
                     if self.trackedPendingSearchID == requestID {
                         self.clearTrackedPendingSearch(discardPendingRequest: false)
                     }
-                    // H33-10: Retire prior Find failure notices on successful URL-driven Find
-                    // entry while preserving unrelated position-jump notices.
-                    self.retireFindNotices(in: webView)
+                    // H33-10 & R44 Host F-13: Retire prior Find failure notices only when this
+                    // request still owns the document's search slot (never on a superseded callback).
+                    if stillOwned {
+                        self.retireFindNotices(in: webView)
+                    }
                     return
                 }
                 // Recheck live request ID BEFORE installing any wait (H9-05, H11-10, H17-23).
@@ -2487,7 +2647,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 guard (self.currentWebView === webView || self.helpJavaScriptEvaluatorForTesting != nil),
                       self.currentFileURL == capturedURL,
                       self.errorRegistry.scope == capturedScope else { return }
-                let incident = ErrorFeedback.capture(.renderer, error: error, reason: .operationFailed, stage: "help-open")
+                let incident = ErrorFeedback.capture(.renderer, error: error, reason: .operationFailed, stage: "help-open", useCachedPreferences: true)
                 let helpURL = URL(string: "https://github.com/xykong/flux-markdown/blob/master/docs/user/HELP.md")!
                 IncidentNotice.attach(
                     to: webView,
@@ -2496,7 +2656,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     recoveryTitle: "FluxMarkdown Help",
                     recovery: {
                         if !NSWorkspace.shared.open(helpURL) {
-                            let browserIncident = ErrorFeedback.capture(.browser, stage: "help-open")
+                            let browserIncident = ErrorFeedback.capture(.browser, stage: "help-open", useCachedPreferences: true)
                             ErrorFeedback.present(browserIncident, recoveryTitle: "Copy Link", recovery: {
                                 SafePasteboard.copyLinkWithAlertFallback(helpURL.absoluteString)
                             })
@@ -3113,8 +3273,18 @@ struct MarkdownWebView: NSViewRepresentable {
                                     isHidden: pubErr.isPreservedConflictHidden,
                                     defaultFilename: "Preserved-\(defaultFilename)",
                                     allowedFileTypes: ["html"],
-                                    destinationProvider: Self.preservedConflictDestinationProviderForTesting,
-                                    revealHandler: Self.preservedConflictRevealHandlerForTesting
+                                    destinationProvider: FeedbackPanelStyle.isRunningUnderXCTest
+                                        ? { Self.preservedConflictDestinationProviderForTesting?() }
+                                        : Self.preservedConflictDestinationProviderForTesting,
+                                    revealHandler: FeedbackPanelStyle.isRunningUnderXCTest
+                                        ? { url in
+                                            if let h = Self.preservedConflictRevealHandlerForTesting {
+                                                h(url)
+                                            } else {
+                                                IncidentNotice.revealPreservedFileHandlerForTesting?(url)
+                                            }
+                                        }
+                                        : Self.preservedConflictRevealHandlerForTesting
                                 )
                                 IncidentNotice.preservedConflictObserverForTesting?(
                                     preservedURL,
@@ -3297,8 +3467,11 @@ struct MarkdownWebView: NSViewRepresentable {
                             }
                             if let pubErr = error as? DestinationPublicationError,
                                let preservedURL = pubErr.preservedConflictFileURL {
-                                // R43 Host F-01 & F-07: Surface direct Save/Reveal Preserved Copy
-                                // with a distinct conflict notice identity alongside outgoing retry.
+                                // R43 Host F-01, F-07 & R44 Host F-07: Track unresolved preserved
+                                // conflicts independently of transient document notices so URL
+                                // transitions, teardown, or notice eviction transfer the recovery
+                                // handle cleanly instead of dropping it.
+                                let conflictID = UUID()
                                 weak var attachedNotice: IncidentNotice?
                                 let isHidden = pubErr.isPreservedConflictHidden
                                 let recovery = IncidentNotice.makePreservedConflictRecovery(
@@ -3306,14 +3479,42 @@ struct MarkdownWebView: NSViewRepresentable {
                                     isHidden: isHidden,
                                     defaultFilename: "Preserved-\(defaultFilename)",
                                     allowedFileTypes: ["html"],
-                                    destinationProvider: Self.preservedConflictDestinationProviderForTesting,
-                                    revealHandler: Self.preservedConflictRevealHandlerForTesting,
+                                    destinationProvider: FeedbackPanelStyle.isRunningUnderXCTest
+                                        ? { Self.preservedConflictDestinationProviderForTesting?() }
+                                        : Self.preservedConflictDestinationProviderForTesting,
+                                    revealHandler: FeedbackPanelStyle.isRunningUnderXCTest
+                                        ? { url in
+                                            if let h = Self.preservedConflictRevealHandlerForTesting {
+                                                h(url)
+                                            } else {
+                                                IncidentNotice.revealPreservedFileHandlerForTesting?(url)
+                                            }
+                                        }
+                                        : Self.preservedConflictRevealHandlerForTesting,
                                     hostWindow: hostWindow,
-                                    onOutcome: { outcome in
+                                    onOutcome: { [weak self] outcome in
                                         if case .success = outcome, isHidden {
                                             attachedNotice?.removeFromSuperview()
+                                            Task { @MainActor in
+                                                self?.resolvePendingPreservedConflict(id: conflictID)
+                                                Self.detachedPreservedConflicts.removeAll { $0.id == conflictID }
+                                            }
                                         }
                                     }
+                                )
+                                let record = PendingExportPreservedConflict(
+                                    id: conflictID,
+                                    kind: .exportHTML,
+                                    originFileURL: frozenFileURL,
+                                    attemptSequence: attemptSequence,
+                                    incident: frozenIncident,
+                                    preservedURL: preservedURL,
+                                    isHidden: isHidden,
+                                    guidance: recovery.guidance,
+                                    recoveryTitle: recovery.title,
+                                    recoveryAction: recovery.action,
+                                    secondaryRecoveryTitle: "Choose Another Folder",
+                                    secondaryRecoveryAction: retrySnapshot
                                 )
                                 IncidentNotice.preservedConflictObserverForTesting?(
                                     preservedURL,
@@ -3326,6 +3527,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                    self.currentWebView === view,
                                    self.currentFileURL == frozenFileURL,
                                    self.errorRegistry.scope == frozenScope {
+                                    self.registerPendingPreservedConflict(record)
                                     let mounted = IncidentNotice.attach(
                                         to: view,
                                         incident: frozenIncident,
@@ -3333,20 +3535,28 @@ struct MarkdownWebView: NSViewRepresentable {
                                         recoveryTitle: recovery.title,
                                         recovery: recovery.action,
                                         dismissesOnRecovery: false,
+                                        onDismiss: { [weak self] in
+                                            self?.resolvePendingPreservedConflict(id: conflictID)
+                                        },
                                         attemptSequence: attemptSequence,
-                                        noticeGroupKey: "\(Self.preservedConflictNoticeGroupPrefix)\(UUID().uuidString)"
+                                        noticeGroupKey: "\(Self.preservedConflictNoticeGroupPrefix)\(conflictID.uuidString)"
                                     )
                                     attachedNotice = mounted
                                     mounted.addSecondaryActionButton(titleKey: "Choose Another Folder", action: retrySnapshot)
                                 } else {
-                                    ErrorFeedback.present(
-                                        frozenIncident,
-                                        guidance: recovery.guidance,
-                                        recoveryTitle: recovery.title,
-                                        recovery: recovery.action,
-                                        secondaryRecoveryTitle: "Choose Another Folder",
-                                        secondaryRecovery: retrySnapshot
-                                    )
+                                    Self.detachedPreservedConflicts.append(record)
+                                    if let testPresenter = Self.detachedPreservedConflictPresenterForTesting {
+                                        testPresenter(record)
+                                    } else {
+                                        ErrorFeedback.present(
+                                            frozenIncident,
+                                            guidance: recovery.guidance,
+                                            recoveryTitle: recovery.title,
+                                            recovery: recovery.action,
+                                            secondaryRecoveryTitle: "Choose Another Folder",
+                                            secondaryRecovery: retrySnapshot
+                                        )
+                                    }
                                 }
                                 return
                             }
@@ -3355,11 +3565,15 @@ struct MarkdownWebView: NSViewRepresentable {
                                self.currentWebView === view,
                                self.currentFileURL == frozenFileURL,
                                self.errorRegistry.scope == frozenScope {
+                                // R44 Host F-11: Keep the frozen-snapshot retry notice mounted
+                                // across save-panel cancellation; retire it only on successful write
+                                // (`retireExportNotices`) or explicit user dismissal.
                                 IncidentNotice.attach(
                                     to: view,
                                     incident: frozenIncident,
                                     recoveryTitle: "Choose Another Folder",
                                     recovery: retrySnapshot,
+                                    dismissesOnRecovery: false,
                                     attemptSequence: attemptSequence
                                 )
                             } else {
@@ -3707,6 +3921,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 committedDOMGeneration = nil
                 pendingReadingJourneyNavigation = nil
                 pendingReadingJourneySave = nil
+                pendingNativeReadingNavigation = nil
                 isDOMMountedForCurrentURL = false
                 stagedDOMFileURLByGeneration.removeAll()
                 stagedDOMCanonicalPathByGeneration.removeAll()
@@ -3719,6 +3934,10 @@ struct MarkdownWebView: NSViewRepresentable {
                 selectedImageFolders.removeAll()
                 diagramExportBridge.cancelAll()
                 (webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler)?.invalidateResources()
+                // R44 Host F-07: Transfer any unresolved PDF/HTML preserved-conflict recoveries
+                // to the detached app recovery store BEFORE removing the old document's inline notices
+                // so changing URLs never drops displaced files or attributes them to the new document.
+                promotePendingPreservedConflictsToDetached()
                 // Preserve missing-renderer-resources recovery notice across initial file binding.
                 for notice in webView.subviews.compactMap({ $0 as? IncidentNotice }) where notice.failureKind != .rendererResources {
                     notice.removeFromSuperview()
@@ -5167,23 +5386,36 @@ struct MarkdownWebView: NSViewRepresentable {
                     )
                 }
             }
-            guard let pending = pendingReadingJourneyNavigation else { return }
-            guard pending.url == fileURL, pending.generation == generation else {
+            if let pending = pendingReadingJourneyNavigation {
                 pendingReadingJourneyNavigation = nil
-                return
+                if pending.url == fileURL && pending.generation == generation {
+                    var updatedBody = pending.body
+                    updatedBody["documentId"] = expectedDocID
+                    ReadingJourneyBridge.handleBody(
+                        updatedBody,
+                        webView: webView,
+                        url: fileURL,
+                        canonicalPath: canonicalPath,
+                        generation: generation,
+                        allowNavigation: true,
+                        allowSynchronousPathResolution: false
+                    )
+                }
             }
-            pendingReadingJourneyNavigation = nil
-            var updatedBody = pending.body
-            updatedBody["documentId"] = expectedDocID
-            ReadingJourneyBridge.handleBody(
-                updatedBody,
-                webView: webView,
-                url: fileURL,
-                canonicalPath: canonicalPath,
-                generation: generation,
-                allowNavigation: true,
-                allowSynchronousPathResolution: false
-            )
+            if let pendingNative = pendingNativeReadingNavigation {
+                pendingNativeReadingNavigation = nil
+                if pendingNative.url == fileURL && pendingNative.generation == generation {
+                    ReadingJourneyBridge.update(webView)
+                    if let hook = readingHistoryNavigatorForTesting {
+                        hook(pendingNative.direction)
+                    } else {
+                        webView.evaluateJavaScript(
+                            "window.navigateReadingHistory?.(\(pendingNative.direction))",
+                            completionHandler: nil
+                        )
+                    }
+                }
+            }
         }
 
         @discardableResult
@@ -5841,10 +6073,10 @@ struct MarkdownWebView: NSViewRepresentable {
                 frozenSettings: frozenSettings
             )
             if let conflict = preservedConflict {
-                // R43 Host F-07 & F-08: Use non-blocking async preserved-file recovery with a
-                // unique conflict notice identity so slow storage never blocks AppKit, overlapping
-                // saves are prevented, the exact notice retires on hidden-copy save success, and
-                // later renders/exports cannot relabel or delete an unresolved rescue action.
+                // R43 Host F-07, F-08 & R44 Host F-07: Use non-blocking async preserved-file
+                // recovery tracked independently of document notices so URL changes, teardown, or
+                // notice eviction transfer unresolved displaced files to detached recovery.
+                let conflictID = UUID()
                 let preservedURL = conflict.url
                 let isHidden = conflict.isHidden
                 weak var weakWindow = coordinator?.currentWebView?.window
@@ -5854,14 +6086,42 @@ struct MarkdownWebView: NSViewRepresentable {
                     isHidden: isHidden,
                     defaultFilename: "Preserved-Copy.pdf",
                     allowedFileTypes: ["pdf"],
-                    destinationProvider: Self.preservedConflictDestinationProviderForTesting,
-                    revealHandler: Self.preservedConflictRevealHandlerForTesting,
+                    destinationProvider: FeedbackPanelStyle.isRunningUnderXCTest
+                        ? { Self.preservedConflictDestinationProviderForTesting?() }
+                        : Self.preservedConflictDestinationProviderForTesting,
+                    revealHandler: FeedbackPanelStyle.isRunningUnderXCTest
+                        ? { url in
+                            if let h = Self.preservedConflictRevealHandlerForTesting {
+                                h(url)
+                            } else {
+                                IncidentNotice.revealPreservedFileHandlerForTesting?(url)
+                            }
+                        }
+                        : Self.preservedConflictRevealHandlerForTesting,
                     hostWindow: weakWindow,
-                    onOutcome: { outcome in
+                    onOutcome: { [weak coordinator] outcome in
                         if case .success = outcome, isHidden {
                             attachedNotice?.removeFromSuperview()
+                            Task { @MainActor in
+                                coordinator?.resolvePendingPreservedConflict(id: conflictID)
+                                Self.detachedPreservedConflicts.removeAll { $0.id == conflictID }
+                            }
                         }
                     }
+                )
+                let record = PendingExportPreservedConflict(
+                    id: conflictID,
+                    kind: .exportPDF,
+                    originFileURL: expectedFileURL,
+                    attemptSequence: attemptSequence,
+                    incident: incident,
+                    preservedURL: preservedURL,
+                    isHidden: isHidden,
+                    guidance: recovery.guidance,
+                    recoveryTitle: recovery.title,
+                    recoveryAction: recovery.action,
+                    secondaryRecoveryTitle: nil,
+                    secondaryRecoveryAction: nil
                 )
                 IncidentNotice.preservedConflictObserverForTesting?(
                     preservedURL,
@@ -5873,6 +6133,7 @@ struct MarkdownWebView: NSViewRepresentable {
                    let view = coordinator.currentWebView,
                    coordinator.currentFileURL == expectedFileURL,
                    coordinator.errorRegistry.scope == exportScope {
+                    coordinator.registerPendingPreservedConflict(record)
                     let mounted = IncidentNotice.attach(
                         to: view,
                         incident: incident,
@@ -5880,17 +6141,25 @@ struct MarkdownWebView: NSViewRepresentable {
                         recoveryTitle: recovery.title,
                         recovery: recovery.action,
                         dismissesOnRecovery: false,
+                        onDismiss: { [weak coordinator] in
+                            coordinator?.resolvePendingPreservedConflict(id: conflictID)
+                        },
                         attemptSequence: attemptSequence,
-                        noticeGroupKey: "\(Self.preservedConflictNoticeGroupPrefix)\(UUID().uuidString)"
+                        noticeGroupKey: "\(Self.preservedConflictNoticeGroupPrefix)\(conflictID.uuidString)"
                     )
                     attachedNotice = mounted
                 } else {
-                    ErrorFeedback.present(
-                        incident,
-                        guidance: recovery.guidance,
-                        recoveryTitle: recovery.title,
-                        recovery: recovery.action
-                    )
+                    Self.detachedPreservedConflicts.append(record)
+                    if let testPresenter = Self.detachedPreservedConflictPresenterForTesting {
+                        testPresenter(record)
+                    } else {
+                        ErrorFeedback.present(
+                            incident,
+                            guidance: recovery.guidance,
+                            recoveryTitle: recovery.title,
+                            recovery: recovery.action
+                        )
+                    }
                 }
                 return
             }

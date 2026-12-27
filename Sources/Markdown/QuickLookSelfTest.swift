@@ -25,19 +25,42 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     private let pollStateLock = NSLock()
     private var activeGeneration = UUID()
     private var pendingPollWorkItem: DispatchWorkItem?
-    /// R43 Host F-13: Immutable terminal snapshot freezing outcome and query failure status
-    /// together at completion so a subsequent run starting during async cleanup cannot overwrite
-    /// the prior run's error code.
+    /// R43 Host F-13 & R44 Host F-14: Immutable terminal snapshot freezing run order, outcome,
+    /// query failure status, and incident details at the exact moment a run finalizes so a later
+    /// run or settings change during async cleanup cannot corrupt its environment/settings or
+    /// invert presentation order.
     struct RunResult: Equatable {
+        let runSequence: UInt64
         let outcome: Outcome
         let queryFailureStatus: Int32?
+        let capturedIncident: ErrorIncident?
+
+        init(
+            runSequence: UInt64 = 0,
+            outcome: Outcome,
+            queryFailureStatus: Int32?,
+            capturedIncident: ErrorIncident? = nil
+        ) {
+            self.runSequence = runSequence
+            self.outcome = outcome
+            self.queryFailureStatus = queryFailureStatus
+            self.capturedIncident = capturedIncident
+        }
+
+        static func == (lhs: RunResult, rhs: RunResult) -> Bool {
+            lhs.runSequence == rhs.runSequence
+                && lhs.outcome == rhs.outcome
+                && lhs.queryFailureStatus == rhs.queryFailureStatus
+                && lhs.capturedIncident?.id == rhs.capturedIncident?.id
+        }
     }
 
+    private var runSequenceCounter: UInt64 = 0
+    private var activeRunSequence: UInt64 = 0
     private var completion: ((RunResult) -> Void)?
-    /// R43 Host F-13: Serialized deferred presentations for completed runs whose cleanup finished
-    /// while a subsequent run is already active, preventing an earlier run's alert from interrupting
-    /// the active run while still guaranteeing delivery once idle.
-    private var deferredPresentations: [() -> Void] = []
+    /// R43 Host F-13 & R44 Host F-14: Deferred presentations ordered by run sequence so completed
+    /// runs present chronologically without interrupting an active run.
+    private var deferredPresentations: [(runSequence: UInt64, deliver: () -> Void)] = []
     private var attempts = 0
     private var completedQueryCount = 0
     private var lastQueryCompleted = false
@@ -97,6 +120,8 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             return
         }
         isRunning = true
+        runSequenceCounter &+= 1
+        activeRunSequence = runSequenceCounter
         self.completion = completion
         let newGen = UUID()
         generation = newGen
@@ -265,9 +290,11 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func flushDeferredPresentationsIfIdle() {
+        guard !isRunning, !deferredPresentations.isEmpty else { return }
+        deferredPresentations.sort { $0.runSequence < $1.runSequence }
         while !isRunning, !deferredPresentations.isEmpty {
             let next = deferredPresentations.removeFirst()
-            next()
+            next.deliver()
         }
     }
 
@@ -276,9 +303,15 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         completion: ((RunResult) -> Void)?,
         result: RunResult
     ) {
-        guard let dirToRemove else {
+        let deliverInOrder: () -> Void = { [weak self] in
+            // R44 Host F-14: Drain any deferred presentations from earlier runs BEFORE delivering
+            // this newer run's presentation so results appear in exact chronological run order.
+            self?.flushDeferredPresentationsIfIdle()
             completion?(result)
-            flushDeferredPresentationsIfIdle()
+            self?.flushDeferredPresentationsIfIdle()
+        }
+        guard let dirToRemove else {
+            deliverInOrder()
             return
         }
         let removeDir = removeDirectoryForTesting ?? { url in
@@ -297,19 +330,17 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             }
         }
         let once = CleanupOnceBox()
-        let deadlineItem = DispatchWorkItem { [weak self] in
+        let deadlineItem = DispatchWorkItem {
             guard once.claim() else { return }
-            completion?(result)
-            self?.flushDeferredPresentationsIfIdle()
+            deliverInOrder()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + cleanupTimeout, execute: deadlineItem)
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        DispatchQueue.global(qos: .utility).async {
             try? removeDir(dirToRemove)
             guard once.claim() else { return }
             deadlineItem.cancel()
             DispatchQueue.main.async {
-                completion?(result)
-                self?.flushDeferredPresentationsIfIdle()
+                deliverInOrder()
             }
         }
     }
@@ -420,24 +451,28 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
+    private func captureTerminalIncident(for outcome: Outcome, queryFailureStatus: Int32?) -> ErrorIncident? {
+        switch outcome {
+        case .setupFailed:
+            return ErrorFeedback.capture(.quickLook, reason: .resourceUnavailable, stage: "self-test-setup", useCachedPreferences: true)
+        case .evidenceUnavailable:
+            let queryError: Error? = queryFailureStatus.map { code in
+                if code == -15 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
+                if code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
+                return NSError(domain: "other", code: Int(code))
+            }
+            return ErrorFeedback.capture(.quickLook, error: queryError, reason: .operationFailed, stage: "self-test-log-unavailable", useCachedPreferences: true)
+        case .unconfirmed:
+            return ErrorFeedback.capture(.quickLook, stage: "self-test-unconfirmed", useCachedPreferences: true)
+        case .passed, .alreadyRunning, .cancelled:
+            return nil
+        }
+    }
+
     private func finish(_ outcome: Outcome) {
         let completion = self.completion; self.completion = nil
-        // R43 Host F-13: Freeze the query failure status alongside outcome BEFORE resetting
-        // `isRunning` so a second run starting during async cleanup cannot mutate Run A's result.
-        let frozenResult = RunResult(outcome: outcome, queryFailureStatus: self.lastQueryFailureStatus)
-        isRunning = false
-        invalidateActiveGenerationAndCancelScheduledPoll()
-        preview?.close(); preview = nil
-        if let activeWindow = window {
-            activeWindow.delegate = nil
-            isProgrammaticClose = true
-            activeWindow.close()
-            isProgrammaticClose = false
-        }
-        window = nil
-        let dirToRemove = directory
-        directory = nil
-        preparedExtensionInfo = nil
+        let capturedRunSeq = activeRunSequence
+        let capturedQueryFailureStatus = self.lastQueryFailureStatus
         let now = Date()
         let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
         switch outcome {
@@ -470,6 +505,29 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         case .alreadyRunning, .cancelled:
             break
         }
+        // R43 Host F-13 & R44 Host F-14: Capture the incident right here while `defaultsStore`
+        // and cached settings reflect THIS exact finalized run, BEFORE clearing `isRunning` so a
+        // subsequent run starting during async cleanup can never alter this run's incident data.
+        let frozenIncident = captureTerminalIncident(for: outcome, queryFailureStatus: capturedQueryFailureStatus)
+        let frozenResult = RunResult(
+            runSequence: capturedRunSeq,
+            outcome: outcome,
+            queryFailureStatus: capturedQueryFailureStatus,
+            capturedIncident: frozenIncident
+        )
+        isRunning = false
+        invalidateActiveGenerationAndCancelScheduledPoll()
+        preview?.close(); preview = nil
+        if let activeWindow = window {
+            activeWindow.delegate = nil
+            isProgrammaticClose = true
+            activeWindow.close()
+            isProgrammaticClose = false
+        }
+        window = nil
+        let dirToRemove = directory
+        directory = nil
+        preparedExtensionInfo = nil
         cleanupDirectoryOffMainAndComplete(dirToRemove, completion: completion, result: frozenResult)
     }
 
@@ -479,7 +537,10 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         completion = active ? { _ in } : nil
     }
 
-    func show(presentFailure: ((ErrorIncident) -> Void)? = nil) {
+    func show(
+        presentFailure: ((ErrorIncident) -> Void)? = nil,
+        presentSuccess: (() -> Void)? = nil
+    ) {
         if bringToFrontIfRunning() { return }
         startWithResult { [weak self] result in
             guard let self else { return }
@@ -495,7 +556,8 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                 case .alreadyRunning, .cancelled:
                     return
                 case .setupFailed:
-                    let incident = ErrorFeedback.capture(.quickLook, reason: .resourceUnavailable, stage: "self-test-setup", useCachedPreferences: true)
+                    let incident = result.capturedIncident
+                        ?? self.captureTerminalIncident(for: .setupFailed, queryFailureStatus: result.queryFailureStatus)!
                     let guidance = NSLocalizedString(
                         "The Quick Look self-test could not create its fixture or preview window. Verify FluxMarkdown is installed in Applications and try again.",
                         comment: "QuickLook self-test setup failure guidance"
@@ -506,12 +568,8 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                         ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: "Try Again", recovery: { self.show() })
                     }
                 case .evidenceUnavailable:
-                    let queryError: Error? = result.queryFailureStatus.map { code in
-                        if code == -15 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
-                        if code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
-                        return NSError(domain: "other", code: Int(code))
-                    }
-                    let incident = ErrorFeedback.capture(.quickLook, error: queryError, reason: .operationFailed, stage: "self-test-log-unavailable", useCachedPreferences: true)
+                    let incident = result.capturedIncident
+                        ?? self.captureTerminalIncident(for: .evidenceUnavailable, queryFailureStatus: result.queryFailureStatus)!
                     let guidance = NSLocalizedString(
                         "FluxMarkdown could not query macOS Quick Look logs to verify rendering. Test Quick Look manually by selecting a Markdown file in Finder and pressing Space.",
                         comment: "QuickLook self-test evidence unavailable guidance"
@@ -522,21 +580,26 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                         ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: "Try Again", recovery: { self.show() })
                     }
                 case .unconfirmed:
-                    let incident = ErrorFeedback.capture(.quickLook, stage: "self-test-unconfirmed", useCachedPreferences: true)
+                    let incident = result.capturedIncident
+                        ?? self.captureTerminalIncident(for: .unconfirmed, queryFailureStatus: result.queryFailureStatus)!
                     if let presentFailure {
                         presentFailure(incident)
                     } else {
                         ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: { self.show() })
                     }
                 case .passed:
-                    let alert = NSAlert()
-                    alert.messageText = NSLocalizedString("Quick Look preview verified", comment: "QuickLook probe result")
-                    alert.informativeText = NSLocalizedString("The installed extension rendered the test document.", comment: "QuickLook probe guidance")
-                    alert.runModal()
+                    if let presentSuccess {
+                        presentSuccess()
+                    } else {
+                        let alert = NSAlert()
+                        alert.messageText = NSLocalizedString("Quick Look preview verified", comment: "QuickLook probe result")
+                        alert.informativeText = NSLocalizedString("The installed extension rendered the test document.", comment: "QuickLook probe guidance")
+                        alert.runModal()
+                    }
                 }
             }
             if self.isRunning {
-                self.deferredPresentations.append(deliverPresentation)
+                self.deferredPresentations.append((runSequence: result.runSequence, deliver: deliverPresentation))
             } else {
                 deliverPresentation()
             }

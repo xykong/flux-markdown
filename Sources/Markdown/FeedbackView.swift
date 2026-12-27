@@ -194,10 +194,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             if let failureDraft {
                 self.failureDraft = failureDraft
             } else {
-                // H30-12: Use `.fileSave` and allowlisted stage constants so report/archive save
-                // failures retain their exact operation and stage across diagnostics and round-trips.
+                // H30-12 & R44 Host F-09: Use `.fileSave`, allowlisted stage constants, and cached
+                // preferences so UI failure retention never stalls on slow preference storage.
                 let stage = isArchivedOldestDraft ? ErrorIncident.Stage.archiveSave : ErrorIncident.Stage.reportSave
-                let captured = ErrorFeedback.capture(.fileSave, error: error, reason: .operationFailed, stage: stage)
+                let captured = ErrorFeedback.capture(.fileSave, error: error, reason: .operationFailed, stage: stage, useCachedPreferences: true)
                 let d = IncidentDraft(captured)
                 d.includeDocument = false
                 d.materialContext = nil
@@ -1689,7 +1689,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         // changed after assembly so the draft stays recoverable for review!
                         self.previousDrafts.append(evictedDraft)
                     }
-                    let incident = ErrorFeedback.capture(.fileRead, error: error, reason: .operationFailed, stage: "material-evict-cleanup")
+                    let incident = ErrorFeedback.capture(.fileRead, error: error, reason: .operationFailed, stage: "material-evict-cleanup", useCachedPreferences: true)
                     let failureDraft = IncidentDraft(incident)
                     failureDraft.includeDocument = false
                     failureDraft.materialContext = nil
@@ -1801,7 +1801,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     }
                     // H22-47: Read the row's CURRENT diagnostics opt-out choice when applying failure!
                     let liveIncludeDiagnostics = self.archivedMaterialCleanupFailures[idx].includeDiagnostics
-                    let incident = ErrorFeedback.capture(.fileRead, error: error, reason: .operationFailed, stage: "material-evict-cleanup")
+                    let incident = ErrorFeedback.capture(.fileRead, error: error, reason: .operationFailed, stage: "material-evict-cleanup", useCachedPreferences: true)
                     let failureDraft = IncidentDraft(incident)
                     failureDraft.includeDocument = false
                     failureDraft.materialContext = nil
@@ -2091,8 +2091,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let savedRev: BoundedFileReader.FileRevisionSnapshot?
             switch writeResult {
             case .success(let rev):
-                writeError = nil
-                savedRev = rev
+                if writer == nil && !Self.verifyPublishedReportBytes(at: url, expectedBytes: expectedBytes, returnedRevision: rev) {
+                    writeError = DestinationPublicationError.destinationChanged
+                    savedRev = nil
+                } else {
+                    writeError = nil
+                    savedRev = rev
+                }
             case .failure(let err):
                 writeError = err
                 savedRev = nil
@@ -4279,25 +4284,68 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         )
     }
 
-    /// R43 Host F-04: Rescans saved drafts while explicitly re-probing the active missing
-    /// recovered draft ID (inside its retained materials editor if open, or via bounded targeted
-    /// read with local-edit guards) while keeping the general inventory exclusion rule intact.
+    /// R44 Host F-02: Verifies that a real atomic publication actually left the intended bytes at
+    /// `url` when `writeAtomicWithExpectation` returned `nil` revision (e.g. another writer replaced
+    /// or removed the file before verification) before retiring the only recoverable copy or reporting success.
+    private static func verifyPublishedReportBytes(
+        at url: URL,
+        expectedBytes: Data,
+        returnedRevision: BoundedFileReader.FileRevisionSnapshot?
+    ) -> Bool {
+        if returnedRevision != nil { return true }
+        guard let actual = try? BoundedFileReader.read(url, maxBytes: expectedBytes.count, rejectSymlink: true),
+              actual == expectedBytes else {
+            return false
+        }
+        return true
+    }
+
+    /// R43 Host F-04 & R44 Host F-05: Rescans saved drafts while explicitly re-probing the active
+    /// missing recovered draft ID. Enters the parent's loading state ONLY when a real bounded
+    /// restore probe actually started (with a parent watchdog attached); if the materials window is
+    /// currently busy saving, retains the retryable failure instead of stranding the editor.
     func rescanMissingRecoveredDraft(for incidentID: UUID? = nil, completion: ((Bool) -> Void)? = nil) {
         let targetID = incidentID ?? trackingIncident.id
         reconcileRecoveredUnsentMaterialDraftsOnLaunch()
-        if FeedbackMaterialWindow.retrySpillRestoreIfOpen(for: targetID) {
+        switch FeedbackMaterialWindow.retrySpillRestoreIfOpenDetailed(for: targetID) {
+        case .started:
             if recoveredDraftLoadFailures[targetID] != nil {
                 recoveredDraftFailureIncludeDiagnosticsByID[targetID] = recoveredDraftLoadFailures[targetID]?.includeDiagnostics
                 recoveredDraftLoadFailures.removeValue(forKey: targetID)
-                loadingRecoveredDraftIDs.insert(targetID)
-                if trackingIncident.id == targetID {
-                    setManagedStatusKey("Restoring saved draft…")
+            }
+            loadingRecoveredDraftIDs.insert(targetID)
+            recoveredDraftLoadGenerationByID[targetID, default: 0] &+= 1
+            let capturedLoadGen = recoveredDraftLoadGenerationByID[targetID] ?? 1
+            if trackingIncident.id == targetID {
+                setManagedStatusKey("Restoring saved draft…")
+            }
+            activeRecoveredDraftLoadWatchdogsByID.removeValue(forKey: targetID)?.cancel()
+            let timeoutSeconds = max(0.05, Self.recoveredDraftReadTimeoutForTesting ?? FeedbackMaterialWindow.busyOperationTimeout)
+            let watchdog = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.recoveredDraftLoadGenerationByID[targetID] == capturedLoadGen,
+                          self.loadingRecoveredDraftIDs.contains(targetID) else { return }
+                    self.activeRecoveredDraftLoadWatchdogsByID.removeValue(forKey: targetID)
+                    let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                    self.recordRecoveredDraftLoadFailure(for: targetID, error: timeoutErr)
                 }
             }
+            activeRecoveredDraftLoadWatchdogsByID[targetID] = watchdog
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: watchdog)
             completion?(true)
             return
+        case .alreadyInFlight:
+            completion?(true)
+            return
+        case .deferredBehindSave:
+            // Materials window is currently flushing a close/spill write: do NOT enter loading
+            // state with no probe attached; keep the failure retryable and report actions enabled.
+            completion?(false)
+            return
+        case .noOpenWindow:
+            retryLoadingRecoveredDraft(for: targetID, completion: completion)
         }
-        retryLoadingRecoveredDraft(for: targetID, completion: completion)
     }
 
     /// Adopts recovered notes/diagnostics metadata loaded from a spilled `FeedbackMaterialWindow`
@@ -6388,9 +6436,15 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 let savedRev: BoundedFileReader.FileRevisionSnapshot?
                 switch writeResult {
                 case .success(let rev):
-                    ok = true
-                    writeError = nil
-                    savedRev = rev
+                    if writer == nil && !Self.verifyPublishedReportBytes(at: url, expectedBytes: finalBytes, returnedRevision: rev) {
+                        ok = false
+                        writeError = DestinationPublicationError.destinationChanged
+                        savedRev = nil
+                    } else {
+                        ok = true
+                        writeError = nil
+                        savedRev = rev
+                    }
                 case .failure(let err):
                     ok = false
                     writeError = err
@@ -7385,8 +7439,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let savedRev: BoundedFileReader.FileRevisionSnapshot?
             switch writeResult {
             case .success(let rev):
-                writeError = nil
-                savedRev = rev
+                if writer == nil && !Self.verifyPublishedReportBytes(at: url, expectedBytes: expectedBytes, returnedRevision: rev) {
+                    writeError = DestinationPublicationError.destinationChanged
+                    savedRev = nil
+                } else {
+                    writeError = nil
+                    savedRev = rev
+                }
             case .failure(let err):
                 writeError = err
                 savedRev = nil
@@ -7479,12 +7538,20 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         lastGeneratedDiagnostics = ""
         setManagedStatusKey(nil)
         discardFailuresByIncidentID.removeValue(forKey: oldID)
-        activeRecoveredDraftLoadWatchdogsByID.removeValue(forKey: oldID)?.cancel()
-        loadingRecoveredDraftIDs.remove(oldID)
-        expectedPersistedRecoveryDraftIDs.remove(oldID)
-        localEditsDuringRecoveryByID.removeValue(forKey: oldID)
-        recoveredDraftLoadFailures.removeValue(forKey: oldID)
-        recoveredDraftFailureIncludeDiagnosticsByID.removeValue(forKey: oldID)
+        // R44 Host F-04: When `oldID` was just archived into `previousDrafts` (e.g. via New Report),
+        // retain its active recovery tracking, watchdog, local-edit flags, and load-failure state so
+        // an in-flight recovery retry rebases newly typed notes instead of reverting them to older
+        // disk text, and switching back still exposes any unresolved incomplete-draft warning!
+        let oldDraftStillArchived = previousDrafts.contains(where: { $0.id == oldID })
+        if !oldDraftStillArchived {
+            activeRecoveredDraftLoadWatchdogsByID.removeValue(forKey: oldID)?.cancel()
+            loadingRecoveredDraftIDs.remove(oldID)
+            expectedPersistedRecoveryDraftIDs.remove(oldID)
+            localEditsDuringRecoveryByID.removeValue(forKey: oldID)
+            recoveredDraftLoadFailures.removeValue(forKey: oldID)
+            recoveredDraftFailureIncludeDiagnosticsByID.removeValue(forKey: oldID)
+            recoveredDraftLoadGenerationByID[oldID, default: 0] &+= 1
+        }
         // H23-17: Clear scoped copy/browser recovery banner on reset/discard/new report so a
         // discarded report's prefilled GitHub URL or snapshot never survives onto another report!
         operationActionFailure = nil
@@ -7777,8 +7844,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     let savedRev: BoundedFileReader.FileRevisionSnapshot?
                     switch writeResult {
                     case .success(let rev):
-                        writeError = nil
-                        savedRev = rev
+                        if customArchivedWriter == nil && !Self.verifyPublishedReportBytes(at: url, expectedBytes: reportBytes, returnedRevision: rev) {
+                            writeError = DestinationPublicationError.destinationChanged
+                            savedRev = nil
+                        } else {
+                            writeError = nil
+                            savedRev = rev
+                        }
                     case .failure(let err):
                         writeError = err
                         savedRev = nil
@@ -8141,7 +8213,7 @@ final class FeedbackWindowController {
         presentAlert: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
         reportIncident: (IncidentDraft) -> Void = { ErrorFeedback.report($0) }
     ) {
-        let incident = ErrorFeedback.capture(.browser)
+        let incident = ErrorFeedback.capture(.browser, useCachedPreferences: true)
         let draft = IncidentDraft(incident)
         let alert = NSAlert()
         alert.messageText = ErrorFeedback.text(incident.displayTitle)

@@ -1401,8 +1401,14 @@ final class IncidentNotice: NSView {
             }
             var remaining = view.subviews.compactMap { $0 as? IncidentNotice }
             while remaining.count >= 4 {
-                let oldest = remaining.removeFirst()
-                oldest.removeFromSuperview()
+                // R44 Host F-07: Never silently evict an unresolved preserved-conflict recovery
+                // notice when capping ordinary inline notices at 4.
+                if let evictIdx = remaining.firstIndex(where: { !($0.noticeGroupKey?.hasPrefix("preserved-conflict-") ?? false) }) {
+                    let oldest = remaining.remove(at: evictIdx)
+                    oldest.removeFromSuperview()
+                } else {
+                    break
+                }
             }
             if !keepNewerOnTop {
                 for prior in remaining {

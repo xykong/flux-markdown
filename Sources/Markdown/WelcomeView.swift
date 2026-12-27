@@ -150,7 +150,7 @@ struct WelcomeView: View {
                 Button(NSLocalizedString("Troubleshooting", comment: "Troubleshooting button")) {
                     if let url = URL(string: "https://github.com/xykong/flux-markdown/blob/master/docs/user/HELP.md"),
                        !NSWorkspace.shared.open(url) {
-                        let incident = ErrorFeedback.capture(.browser)
+                        let incident = ErrorFeedback.capture(.browser, useCachedPreferences: true)
                         ErrorFeedback.present(incident, recoveryTitle: "Copy Link", recovery: {
                             SafePasteboard.copyLinkWithAlertFallback(url.absoluteString)
                         })

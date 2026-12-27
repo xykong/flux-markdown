@@ -121,7 +121,7 @@ final class PromotionAttributionController {
                     hook(request, retry)
                     return
                 }
-                let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+                let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read", useCachedPreferences: true)
                 ErrorFeedback.present(
                     incident,
                     guidance: ErrorFeedback.text("Usage statistics status could not be read. Try again or turn statistics off explicitly."),
@@ -196,7 +196,8 @@ final class PromotionAttributionController {
             .attribution,
             error: error,
             reason: error == .invalidLink ? .invalidInput : .operationFailed,
-            stage: stage
+            stage: stage,
+            useCachedPreferences: true
         )
         let guidance: String? = (error == .unavailable)
             ? ErrorFeedback.text("Usage statistics status could not be read. Try again or turn statistics off explicitly.")
@@ -207,7 +208,7 @@ final class PromotionAttributionController {
             recoveryTitle: retry == nil ? "Open Promotion Page" : "Try Again",
             recovery: retry ?? {
                 if !NSWorkspace.shared.open(PromotionClaimClient.promotionPage) {
-                    let failed = ErrorFeedback.capture(.browser)
+                    let failed = ErrorFeedback.capture(.browser, useCachedPreferences: true)
                     ErrorFeedback.present(failed, recoveryTitle: "Copy Link", recovery: {
                         SafePasteboard.copyLinkWithAlertFallback(PromotionClaimClient.promotionPage.absoluteString)
                     })

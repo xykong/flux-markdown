@@ -438,6 +438,77 @@ public class SharedPreferenceStore {
         }
     }
 
+    /// R44 Host F-08: Performs initial directory preparation, writability probing, disk snapshot
+    /// loading, and optional App Group migration completely off the main thread without overwriting
+    /// intervening in-memory edits, then delivers the versioned snapshot on the main queue.
+    public func bootstrapFromDiskAsync(
+        migrateFromAppGroup: Bool,
+        legacyDefaults: UserDefaults? = nil,
+        lockTimeout: TimeInterval? = 0.25,
+        onMigration: ((String, Any) -> Void)? = nil,
+        completion: @escaping (_ snapshot: [String: Any], _ revision: UInt64) -> Void
+    ) {
+        let url = self.fileURL
+        let reader = self.diskDataReaderForTesting
+        let writabilityProbe = self.directoryWritabilityProbeForTesting
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.ioQueue.sync {
+                let dir = url.deletingLastPathComponent()
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let writable = writabilityProbe?(dir) ?? FileManager.default.isWritableFile(atPath: dir.path)
+                let outcome = Self.loadValidatedSnapshot(from: url, diskReader: reader)
+                self.queue.sync {
+                    self.canWrite = writable
+                    let prevCache = self.cache
+                    switch outcome {
+                    case .valid(let dict, let fp):
+                        var merged = dict
+                        for key in self.dirtyRemovals { merged.removeValue(forKey: key) }
+                        for (key, value) in self.dirtyValues { merged[key] = value }
+                        self.cache = merged
+                        if !NSDictionary(dictionary: prevCache).isEqual(to: merged) {
+                            self.cacheRevision &+= 1
+                        }
+                        self.authoritativeDiskLoadEpoch &+= 1
+                        self.snapshotState = fp.map { .valid($0) } ?? .uninitialized
+                    case .invalidFormat(let fp):
+                        var merged: [String: Any] = [:]
+                        for (key, value) in self.dirtyValues { merged[key] = value }
+                        self.cache = merged
+                        self.authoritativeDiskLoadEpoch &+= 1
+                        self.snapshotState = .invalidOnDisk(fp)
+                    case .oversized(let fp):
+                        var merged: [String: Any] = [:]
+                        for (key, value) in self.dirtyValues { merged[key] = value }
+                        self.cache = merged
+                        self.authoritativeDiskLoadEpoch &+= 1
+                        self.snapshotState = .oversizedOnDisk(fp)
+                    case .absent:
+                        var merged: [String: Any] = [:]
+                        for (key, value) in self.dirtyValues { merged[key] = value }
+                        self.cache = merged
+                        self.authoritativeDiskLoadEpoch &+= 1
+                        self.snapshotState = .absent
+                    case .unstable, .transientIOError:
+                        self.snapshotState = .uninitialized
+                    }
+                }
+            }
+            if migrateFromAppGroup {
+                self.migrateFromAppGroupIfNeeded(
+                    legacyDefaults: legacyDefaults,
+                    lockTimeout: lockTimeout,
+                    onMigration: onMigration
+                )
+            }
+            let (snap, rev) = self.cachedSnapshotWithRevision()
+            DispatchQueue.main.async {
+                completion(snap, rev)
+            }
+        }
+    }
+
     // MARK: - One-time migration from App Group UserDefaults
 
     /// Migrates preferences from the legacy App Group UserDefaults to this file-based store.

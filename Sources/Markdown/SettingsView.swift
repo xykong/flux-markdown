@@ -1021,7 +1021,7 @@ final class UsageTelemetrySettingController: ObservableObject {
         }
         self.onRenderedStateChanged = onRenderedStateChanged
         if case .resolved(.unavailable) = initialLoadState {
-            let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+            let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read", useCachedPreferences: true)
             self.unavailableDraft = IncidentDraft(incident)
         }
         // Subscribe to shared coordinator completion events so reopening Appearance mid-write

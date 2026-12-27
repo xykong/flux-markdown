@@ -355,6 +355,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let diagnosticsEditRevision: UInt64
         let diagnosticsContentRevision: UInt64
         let textEditRevision: UInt64
+        /// R44 Host F-03: Digest covering `liveParentOwnerSnapshotID` and ALL retained alternates
+        /// (notes, diagnostics, flags, and revisions) so parent edits targeting an inactive draft
+        /// always invalidate an in-flight close spill save before quit can approve it.
+        let alternatesAndOwnerSignature: String
     }
 
     struct PendingSiblingCleanupItem: Equatable {
@@ -5093,6 +5097,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeSpillSaveTokens.removeAll()
         activeSpillSaveBatchID = nil
         unresolvedFailedSpillByIncident.removeAll()
+        unresolvedPreservedConflictsByIncident.removeAll()
+        detachedPreservedConflictPresenterForTesting = nil
         unresolvedCleanupFailuresByIncident.removeAll()
         unresolvedUnclaimedDiscardByIncident.removeAll()
         durableClosedStateVersionByIncident.removeAll()
@@ -5305,30 +5311,81 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private let includeFailureDiagnosticsCheckbox = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
     private let reportFailureButton = NSButton(title: ErrorFeedback.text("Report This Problem"), target: nil, action: nil)
     private let reviewFailureButton = NSButton(title: ErrorFeedback.text("Review Feedback…"), target: nil, action: nil)
-    /// R43 Host F-01: Inline local-only recovery control for a displaced competing file preserved
-    /// on disk during ZIP, plain-text, or report-copy replacement.
+    /// R43 Host F-01 & R44 Host F-06: Incident-scoped collection of unresolved displaced competing
+    /// files preserved during ZIP, plain-text, or report-copy replacement. Independent of transient
+    /// operation status so editing resources/documents, saving another ZIP, or completing an older
+    /// rescue never drops another pending displaced file.
+    struct PreservedConflictRecord: Identifiable {
+        let id: UUID
+        let incidentID: UUID
+        let url: URL
+        let isHidden: Bool
+        let defaultFilename: String
+        let allowedFileTypes: [String]?
+        let guidance: String
+        let recoveryTitle: String
+        let recoveryAction: () -> Void
+    }
+    private static var unresolvedPreservedConflictsByIncident: [UUID: [PreservedConflictRecord]] = [:]
+    static var detachedPreservedConflictPresenterForTesting: ((PreservedConflictRecord) -> Void)?
+
     private let preservedConflictButton = NSButton(title: "", target: nil, action: nil)
-    private var activePreservedConflict: (url: URL, isHidden: Bool, defaultFilename: String, allowedFileTypes: [String]?, recoveryAction: () -> Void)? = nil
+    private let dismissPreservedConflictButton = NSButton(title: ErrorFeedback.text("Dismiss"), target: nil, action: nil)
+    private let preservedConflictStack = NSStackView()
     static var preservedConflictDestinationProviderForTesting: (() -> URL?)?
     static var preservedConflictRevealHandlerForTesting: ((URL) -> Void)?
     static var preservedConflictObserverForTesting: ((URL, Bool, String, @escaping () -> Void) -> Void)?
 
     internal var activePreservedConflictForTesting: (url: URL, isHidden: Bool, buttonTitle: String, isButtonHidden: Bool)? {
-        guard let active = activePreservedConflict else { return nil }
+        guard let active = Self.unresolvedPreservedConflictsByIncident[draft.incident.id]?.last else { return nil }
         return (active.url, active.isHidden, preservedConflictButton.title, preservedConflictButton.isHidden)
     }
 
-    internal func triggerPreservedConflictRecoveryForTesting() {
+    internal static func unresolvedPreservedConflictsForTesting(for incidentID: UUID) -> [PreservedConflictRecord] {
+        unresolvedPreservedConflictsByIncident[incidentID] ?? []
+    }
+
+    internal func triggerPreservedConflictRecoveryForTesting(id: UUID? = nil) {
+        if let id,
+           let match = Self.unresolvedPreservedConflictsByIncident[draft.incident.id]?.first(where: { $0.id == id }) {
+            match.recoveryAction()
+            return
+        }
         activatePreservedConflictRecovery()
     }
 
-    /// R43 Host F-04: Triggers a targeted spill re-probe inside the retained open editor for
-    /// `incidentID` when the user clicks Rescan Saved Drafts on a missing-draft recovery banner.
+    internal func dismissPreservedConflictForTesting(id: UUID? = nil) {
+        if let id {
+            Self.retirePreservedConflict(incidentID: draft.incident.id, recordID: id)
+            syncPreservedConflictVisibility()
+        } else {
+            dismissActivePreservedConflict()
+        }
+    }
+
+    enum SpillRestoreRetryStartResult: Equatable {
+        case noOpenWindow
+        case started
+        case alreadyInFlight
+        case deferredBehindSave
+    }
+
+    /// R43 Host F-04 & R44 Host F-05: Explicitly reports whether a targeted spill re-probe
+    /// actually started inside the retained open editor for `incidentID`, or was deferred behind
+    /// an active close/spill save so the parent never enters a permanent loading state.
+    static func retrySpillRestoreIfOpenDetailed(for incidentID: UUID) -> SpillRestoreRetryStartResult {
+        guard let controller = retained[incidentID], !controller.isClosed else { return .noOpenWindow }
+        return controller.startSpillRestoreRetry()
+    }
+
     @discardableResult
     static func retrySpillRestoreIfOpen(for incidentID: UUID) -> Bool {
-        guard let controller = retained[incidentID], !controller.isClosed else { return false }
-        controller.retrySpillRestore()
-        return true
+        switch retrySpillRestoreIfOpenDetailed(for: incidentID) {
+        case .started, .alreadyInFlight:
+            return true
+        case .noOpenWindow, .deferredBehindSave:
+            return false
+        }
     }
     private let status = ObservedStatusLabel(wrappingLabelWithString: "")
     private var statusBanner: FeedbackStatusBanner?
@@ -5350,6 +5407,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var pendingCloseDisposition: PendingCloseDisposition = .none
     private var operationFailureRevision: UInt64 = 0
     private var plainTextSaveAttemptID: UInt64 = 0
+    private var zipVerificationOperationID: UInt64 = 0
+    private var closeReSpillRetryCount = 0
     private(set) var packageURL: URL?
     private var packageDigestSHA256: String?
     private var packageSelectionRevision: UInt64 = 0
@@ -5562,6 +5621,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeSpillSaveTokens.removeAll()
         activeSpillSaveBatchID = nil
         unresolvedFailedSpillByIncident.removeAll()
+        unresolvedPreservedConflictsByIncident.removeAll()
+        detachedPreservedConflictPresenterForTesting = nil
         unresolvedCleanupFailuresByIncident.removeAll()
         unresolvedUnclaimedDiscardByIncident.removeAll()
         durableClosedStateVersionByIncident.removeAll()
@@ -5675,10 +5736,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             retryTitleKey = "Try Again"
         }
         retrySpillRestoreButton.title = ErrorFeedback.text(retryTitleKey)
-        if let conflict = activePreservedConflict {
+        if let conflict = Self.unresolvedPreservedConflictsByIncident[draft.incident.id]?.last {
             let conflictTitle = conflict.isHidden ? "Save Preserved Copy…" : "Reveal Preserved Copy"
             preservedConflictButton.title = ErrorFeedback.text(conflictTitle)
         }
+        dismissPreservedConflictButton.title = ErrorFeedback.text("Dismiss")
         updateSpillFailureDisclosure()
         refreshSpillRecoveryBannerText()
         includeSpillFailureDiagnosticsCheckbox.title = ErrorFeedback.text("Include diagnostics")
@@ -5708,12 +5770,28 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     private func currentPersistedEditFingerprint() -> PersistedEditFingerprint {
-        PersistedEditFingerprint(
+        let altParts = retainedAlternates.map { alt -> String in
+            [
+                alt.id.uuidString,
+                String(alt.textEditRevision),
+                String(alt.diagnosticsEditRevision),
+                String(alt.diagnosticsContentRevision),
+                alt.includeDiagnostics ? "1" : "0",
+                alt.explicitDiagnosticsChoice ? "1" : "0",
+                alt.userEditedDiagnostics ? "1" : "0",
+                alt.notesCopiedFromParent ? "1" : "0",
+                Self.textCoverageSignature(alt.notes),
+                alt.customDiagnostics.map { Self.textCoverageSignature($0) } ?? "<nil>",
+            ].joined(separator: "|")
+        }.joined(separator: "\n")
+        let ownerSig = (liveParentOwnerSnapshotID?.uuidString ?? "<nil>") + "\n" + altParts
+        return PersistedEditFingerprint(
             resourceSelectionRevision: resourceSelectionRevision,
             includeDiagnostics: draft.includeDiagnostics,
             diagnosticsEditRevision: draft.diagnosticsEditRevision,
             diagnosticsContentRevision: draft.diagnosticsContentRevision,
-            textEditRevision: draft.textEditRevision
+            textEditRevision: draft.textEditRevision,
+            alternatesAndOwnerSignature: Self.textCoverageSignature(ownerSig)
         )
     }
 
@@ -6398,7 +6476,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         preservedConflictButton.target = self
         preservedConflictButton.action = #selector(activatePreservedConflictRecovery)
         preservedConflictButton.isHidden = true
-        let failureButtonsRow = NSStackView(views: [preservedConflictButton, reportFailureButton, reviewFailureButton])
+        FeedbackPanelStyle.styleSecondaryButton(dismissPreservedConflictButton)
+        dismissPreservedConflictButton.target = self
+        dismissPreservedConflictButton.action = #selector(dismissActivePreservedConflict)
+        preservedConflictStack.orientation = .horizontal
+        preservedConflictStack.spacing = 8
+        preservedConflictStack.addArrangedSubview(preservedConflictButton)
+        preservedConflictStack.addArrangedSubview(dismissPreservedConflictButton)
+        preservedConflictStack.isHidden = true
+
+        let failureButtonsRow = NSStackView(views: [reportFailureButton, reviewFailureButton])
         failureButtonsRow.spacing = 8
         failureControlsStack.addArrangedSubview(failureDisclosureLabel)
         failureControlsStack.addArrangedSubview(includeFailureDiagnosticsCheckbox)
@@ -6409,6 +6496,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         banner.isHidden = true
         statusBanner = banner
         stack.addArrangedSubview(banner)
+        stack.addArrangedSubview(preservedConflictStack)
+        syncPreservedConflictVisibility()
 
         // Independent persistent Spill Recovery Banner so clearing transient resource/ZIP failures
         // NEVER hides the unreadable-draft retry button or its original incident controls (H15-15).
@@ -6582,7 +6671,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             retryTitleKey = "Try Again"
         }
         retrySpillRestoreButton.title = ErrorFeedback.text(retryTitleKey)
-        if let conflict = activePreservedConflict {
+        if let conflict = Self.unresolvedPreservedConflictsByIncident[draft.incident.id]?.last {
             let conflictTitle = conflict.isHidden ? "Save Preserved Copy…" : "Reveal Preserved Copy"
             preservedConflictButton.title = ErrorFeedback.text(conflictTitle)
         }
@@ -6603,7 +6692,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let items = Self.pendingSiblingCleanupItems(for: draft.incident.id)
         guard !items.isEmpty else { return }
         if !hasProtectedUnreadableSpill && !hasSpillConflict {
-            let incident = ErrorFeedback.capture(.fileRead, reason: .operationFailed, stage: "material-spill-cleanup")
+            let incident = ErrorFeedback.capture(.fileRead, reason: .operationFailed, stage: "material-spill-cleanup", useCachedPreferences: true)
             spillRecoveryIncident = incident
             let d = IncidentDraft(incident)
             d.includeDocument = false
@@ -6644,7 +6733,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         if hasUserEditedLocalMaterials {
             hasLocalEditsDuringUnreadableOrConflict = true
         }
-        let incident = ErrorFeedback.capture(.fileRead, error: error, stage: isScanFailure ? "material-spill-scan" : "material-spill-restore")
+        let incident = ErrorFeedback.capture(.fileRead, error: error, stage: isScanFailure ? "material-spill-scan" : "material-spill-restore", useCachedPreferences: true)
         spillRecoveryIncident = incident
         let d = IncidentDraft(incident)
         d.includeDocument = false
@@ -7471,12 +7560,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     @objc private func retrySpillRestore() {
-        guard !isSpillRestoreInFlight, !isSpillSaveInFlight else { return }
+        _ = startSpillRestoreRetry()
+    }
+
+    @discardableResult
+    private func startSpillRestoreRetry() -> SpillRestoreRetryStartResult {
+        if isSpillRestoreInFlight { return .alreadyInFlight }
+        if isSpillSaveInFlight { return .deferredBehindSave }
         // H24-12: When ONLY pending sibling cleanup debt remains (no unreadable/conflict state),
         // retry removing ONLY those obsolete retired files without republishing!
         if !hasProtectedUnreadableSpill && !hasSpillConflict && !Self.pendingSiblingCleanupItems(for: draft.incident.id).isEmpty {
             Self.retryPendingSiblingCleanup(for: draft.incident.id)
-            return
+            return .started
         }
         commitCurrentEditorText()
         let id = draft.incident.id
@@ -8617,6 +8712,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
         }
         activeSpillProbeWorkerID = workerID
+        return .started
     }
 
     private func updateSpillFailureDisclosure() {
@@ -8660,6 +8756,103 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         })
     }
 
+    private static func retirePreservedConflict(incidentID: UUID, recordID: UUID) {
+        guard var list = unresolvedPreservedConflictsByIncident[incidentID] else { return }
+        list.removeAll { $0.id == recordID }
+        if list.isEmpty {
+            unresolvedPreservedConflictsByIncident.removeValue(forKey: incidentID)
+        } else {
+            unresolvedPreservedConflictsByIncident[incidentID] = list
+        }
+    }
+
+    @discardableResult
+    private static func recordPreservedConflict(
+        for incidentID: UUID,
+        error: Error,
+        defaultPreservedFilename: String,
+        allowedFileTypes: [String]?,
+        hostWindow: NSWindow?,
+        presentDetached: Bool,
+        stage: String = "material-plain-save"
+    ) -> PreservedConflictRecord? {
+        guard let pubErr = error as? DestinationPublicationError,
+              let preservedURL = pubErr.preservedConflictFileURL else {
+            return nil
+        }
+        let recordID = UUID()
+        let isHidden = pubErr.isPreservedConflictHidden
+        let recovery = IncidentNotice.makePreservedConflictRecovery(
+            preservedURL: preservedURL,
+            isHidden: isHidden,
+            defaultFilename: defaultPreservedFilename,
+            allowedFileTypes: allowedFileTypes,
+            destinationProvider: FeedbackPanelStyle.isRunningUnderXCTest
+                ? { Self.preservedConflictDestinationProviderForTesting?() }
+                : Self.preservedConflictDestinationProviderForTesting,
+            revealHandler: FeedbackPanelStyle.isRunningUnderXCTest
+                ? { url in
+                    if let h = Self.preservedConflictRevealHandlerForTesting {
+                        h(url)
+                    } else {
+                        IncidentNotice.revealPreservedFileHandlerForTesting?(url)
+                    }
+                }
+                : Self.preservedConflictRevealHandlerForTesting,
+            hostWindow: hostWindow,
+            onOutcome: { outcome in
+                if case .success = outcome, isHidden {
+                    DispatchQueue.main.async {
+                        Self.retirePreservedConflict(incidentID: incidentID, recordID: recordID)
+                        Self.retained[incidentID]?.syncPreservedConflictVisibility()
+                    }
+                }
+            }
+        )
+        let record = PreservedConflictRecord(
+            id: recordID,
+            incidentID: incidentID,
+            url: preservedURL,
+            isHidden: isHidden,
+            defaultFilename: defaultPreservedFilename,
+            allowedFileTypes: allowedFileTypes,
+            guidance: recovery.guidance,
+            recoveryTitle: recovery.title,
+            recoveryAction: recovery.action
+        )
+        var list = unresolvedPreservedConflictsByIncident[incidentID] ?? []
+        list.removeAll { $0.url.standardizedFileURL.path == preservedURL.standardizedFileURL.path }
+        list.append(record)
+        unresolvedPreservedConflictsByIncident[incidentID] = list
+        Self.preservedConflictObserverForTesting?(preservedURL, isHidden, recovery.title, recovery.action)
+        Self.retained[incidentID]?.syncPreservedConflictVisibility()
+        if presentDetached {
+            if let presenter = Self.detachedPreservedConflictPresenterForTesting {
+                presenter(record)
+            } else if !FeedbackPanelStyle.isRunningUnderXCTest {
+                let incident = ErrorFeedback.capture(.fileSave, error: error, stage: stage, useCachedPreferences: true)
+                ErrorFeedback.present(
+                    incident,
+                    guidance: recovery.guidance,
+                    recoveryTitle: recovery.title,
+                    recovery: recovery.action
+                )
+            }
+        }
+        return record
+    }
+
+    private func syncPreservedConflictVisibility() {
+        if let active = Self.unresolvedPreservedConflictsByIncident[draft.incident.id]?.last {
+            preservedConflictButton.title = ErrorFeedback.text(active.recoveryTitle)
+            preservedConflictButton.isHidden = false
+            preservedConflictStack.isHidden = false
+        } else {
+            preservedConflictButton.isHidden = true
+            preservedConflictStack.isHidden = true
+        }
+    }
+
     private func recordOperationFailure(_ incident: ErrorIncident, error: Error? = nil, defaultPreservedFilename: String = "Preserved-Copy.md", allowedFileTypes: [String]? = nil) {
         operationFailureRevision &+= 1
         lastFailureIncident = incident
@@ -8669,34 +8862,19 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         failureDraft.materialContext = nil
         failureDraft.includeDiagnostics = (includeFailureDiagnosticsCheckbox.state == .on)
         lastFailureDraft = failureDraft
-        if let pubErr = error as? DestinationPublicationError,
-           let preservedURL = pubErr.preservedConflictFileURL {
-            let isHidden = pubErr.isPreservedConflictHidden
-            let recovery = IncidentNotice.makePreservedConflictRecovery(
-                preservedURL: preservedURL,
-                isHidden: isHidden,
-                defaultFilename: defaultPreservedFilename,
-                allowedFileTypes: allowedFileTypes,
-                destinationProvider: Self.preservedConflictDestinationProviderForTesting,
-                revealHandler: Self.preservedConflictRevealHandlerForTesting,
-                hostWindow: self.window,
-                onOutcome: { [weak self] outcome in
-                    guard let self else { return }
-                    if case .success = outcome, isHidden {
-                        self.activePreservedConflict = nil
-                        self.preservedConflictButton.isHidden = true
-                    }
-                }
-            )
-            activePreservedConflict = (preservedURL, isHidden, defaultPreservedFilename, allowedFileTypes, recovery.action)
-            preservedConflictButton.title = ErrorFeedback.text(recovery.title)
-            preservedConflictButton.isHidden = false
-            setStatus(.key(recovery.guidance, tone: .error))
-            Self.preservedConflictObserverForTesting?(preservedURL, isHidden, recovery.title, recovery.action)
-        } else {
-            activePreservedConflict = nil
-            preservedConflictButton.isHidden = true
+        if let error,
+           let record = Self.recordPreservedConflict(
+               for: draft.incident.id,
+               error: error,
+               defaultPreservedFilename: defaultPreservedFilename,
+               allowedFileTypes: allowedFileTypes,
+               hostWindow: self.window,
+               presentDetached: false,
+               stage: incident.stage ?? "material-plain-save"
+           ) {
+            setStatus(.key(record.guidance, tone: .error))
         }
+        syncPreservedConflictVisibility()
         updateOperationFailureDisclosure()
         failureControlsStack.isHidden = false
         statusBanner?.isHidden = false
@@ -8704,16 +8882,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     @objc private func activatePreservedConflictRecovery() {
-        activePreservedConflict?.recoveryAction()
+        Self.unresolvedPreservedConflictsByIncident[draft.incident.id]?.last?.recoveryAction()
+    }
+
+    @objc private func dismissActivePreservedConflict() {
+        guard let active = Self.unresolvedPreservedConflictsByIncident[draft.incident.id]?.last else { return }
+        Self.retirePreservedConflict(incidentID: draft.incident.id, recordID: active.id)
+        syncPreservedConflictVisibility()
     }
 
     private func clearOperationFailure() {
         lastFailureIncident = nil
         lastFailureDraft = nil
-        activePreservedConflict = nil
-        preservedConflictButton.isHidden = true
         failureControlsStack.isHidden = true
-        // Never hide the independent `spillRecoveryBanner` when clearing transient failures (H15-15).
+        // R44 Host F-06: Preserve any unresolved displaced-file rescue actions independently of
+        // transient operation status; never hide `spillRecoveryBanner` or `preservedConflictStack`.
+        syncPreservedConflictVisibility()
         syncStatusBannerTone()
         syncSpillRecoveryVisibility()
     }
@@ -8751,6 +8935,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private func invalidatePendingZIP(clearStatusMessage: Bool = true, cancelConfirmedWrite: Bool = true) {
         let hadActiveOrPreparedZIP = (prepareZIPArbiter != nil) || (zipCommitArbiter != nil) || (packageURL != nil)
         zipOperationRevision &+= 1
+        zipVerificationOperationID &+= 1
         activePrepareZIPWatchdog?.cancel()
         activePrepareZIPWatchdog = nil
         if let prep = prepareZIPArbiter {
@@ -9896,14 +10081,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         return
                     }
                     let retryResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error> = Result {
-                        _ = try package.writeZIP(
+                        // R44 Host F-01: Pass ONLY the writer's verified post-publication revision
+                        // (nil when another writer replaced the file before verification) so queued
+                        // saves never credit an unrelated replacement file to this write.
+                        try package.writeZIPWithRevision(
                             to: retryURL,
                             shouldCancel: isSuperseded,
                             compressorURL: compressor,
                             destinationExpectation: resolvedExp,
                             selfPublishedRevision: selfPubRev
-                        )
-                        return PrivateFileWriter.lstatRevision(at: retryURL)
+                        ).publishedRevision
                     }
                     switch retryResult {
                     case .success(let publishedRev):
@@ -9926,8 +10113,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     isHidden: isHidden,
                     defaultFilename: "Preserved-Copy.zip",
                     allowedFileTypes: ["zip"],
-                    destinationProvider: Self.preservedConflictDestinationProviderForTesting,
-                    revealHandler: Self.preservedConflictRevealHandlerForTesting
+                    destinationProvider: FeedbackPanelStyle.isRunningUnderXCTest
+                        ? { Self.preservedConflictDestinationProviderForTesting?() }
+                        : Self.preservedConflictDestinationProviderForTesting,
+                    revealHandler: FeedbackPanelStyle.isRunningUnderXCTest
+                        ? { url in
+                            if let h = Self.preservedConflictRevealHandlerForTesting {
+                                h(url)
+                            } else {
+                                IncidentNotice.revealPreservedFileHandlerForTesting?(url)
+                            }
+                        }
+                        : Self.preservedConflictRevealHandlerForTesting
                 )
                 Self.preservedConflictObserverForTesting?(preservedURL, isHidden, recovery.title, recovery.action)
                 if let detachedPresenter {
@@ -9999,17 +10196,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     !isSuperseded() && arbiter.tryBeginCommit()
                 }
                 // Bind Show ZIP verification strictly to the exact staged archive digest returned by
-                // `writeZIP` BEFORE/AT atomic publication — never trust a post-publish destination readback
-                // that another process could have replaced in between (H12-14, H26-02, H28-04).
+                // `writeZIPWithRevision` BEFORE/AT atomic publication, and pass ONLY the writer's
+                // verified post-publication revision (`nil` on mismatch) so queued saves never credit
+                // another application's replacement file (H12-14, H26-02, H28-04, R44 Host F-01).
                 let stagedDigest: String
+                let publishedRevision: BoundedFileReader.FileRevisionSnapshot?
                 if let customWriterWithDigest {
                     stagedDigest = try customWriterWithDigest(package, url, { arbiter.isCancelled || isSuperseded() }, beforeCommit)
+                    publishedRevision = PrivateFileWriter.lstatRevision(at: url)
                 } else if let customWriter {
                     try customWriter(package, url, { arbiter.isCancelled || isSuperseded() }, beforeCommit)
                     let writtenBytes = try BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true)
                     stagedDigest = FeedbackAttachmentClient.digest(writtenBytes)
+                    publishedRevision = PrivateFileWriter.lstatRevision(at: url)
                 } else {
-                    stagedDigest = try package.writeZIP(
+                    let writeOutput = try package.writeZIPWithRevision(
                         to: url,
                         shouldCancel: { arbiter.isCancelled || isSuperseded() },
                         beforeCommit: beforeCommit,
@@ -10017,11 +10218,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         destinationExpectation: resolvedExp,
                         selfPublishedRevision: selfPubRev
                     )
+                    stagedDigest = writeOutput.digest
+                    publishedRevision = writeOutput.publishedRevision
                 }
                 arbiter.markCommitted()
-                // H23-04: Capture file revision INSIDE the publication operation BEFORE releasing
-                // the destination queue so a post-release replacement file cannot inherit credit.
-                let publishedRevision = PrivateFileWriter.lstatRevision(at: url)
                 return (url, stagedDigest, publishedRevision)
             }
             switch result {
@@ -10082,57 +10282,95 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
                 switch result {
                 case .success(let saved):
-                    self.packageURL = saved.url
-                    self.packageDigestSHA256 = saved.digest
-                    self.packageSelectionRevision = targetSelectionRev
-                    self.clearOperationFailure()
-                    self.setStatus(.key("ZIP prepared locally. Attach it on GitHub; it has not been uploaded.", tone: .success))
+                    // H23-04 & R44 Host F-10: Keep this attempt in a verifying state (with
+                    // `packageURL` cleared and Show ZIP disabled) until off-main readback confirms
+                    // both file revision and exact staged archive SHA-256. On a mismatch, clear
+                    // metadata, show changed-file guidance, and fail completion instead of claiming success!
+                    self.zipVerificationOperationID &+= 1
+                    let capturedVerifyID = self.zipVerificationOperationID
+                    let savedSlotText = self.activeSlot?.text ?? ""
+                    let expectedRev = saved.publishedRevision
+                    let expectedDigest = saved.digest
+                    let savedURL = saved.url
+                    let needsCheck = (customWriter == nil && customWriterWithDigest == nil) || expectedRev != nil
+                    if !needsCheck {
+                        self.packageURL = savedURL
+                        self.packageDigestSHA256 = expectedDigest
+                        self.packageSelectionRevision = targetSelectionRev
+                        self.clearOperationFailure()
+                        self.setStatus(.key("ZIP prepared locally. Attach it on GitHub; it has not been uploaded.", tone: .success))
+                        if !savedSlotText.isEmpty {
+                            self.recordDurableCoverage(
+                                forText: savedSlotText,
+                                at: savedURL,
+                                fileRevision: expectedRev,
+                                archiveDigestSHA256: expectedDigest,
+                                expectedPlainTextByteCount: nil,
+                                requiresDiskSurvivalCheck: false
+                            )
+                        }
+                        self.updateActionAvailability()
+                        completion?(.success(savedURL))
+                        return
+                    }
+                    self.packageURL = nil
+                    self.packageDigestSHA256 = nil
+                    self.packageSelectionRevision = 0
+                    self.setStatus(.key("Preparing ZIP…"))
                     self.updateActionAvailability()
-                    // H23-04: Verify the destination's live revision AND staged archive SHA-256
-                    // off the main thread BEFORE granting durable rescue coverage so a file replaced
-                    // between queue release and main delivery can never count as a saved copy!
-                    if let savedSlot = self.activeSlot, !savedSlot.text.isEmpty {
-                        let slotText = savedSlot.text
-                        let expectedRev = saved.publishedRevision
-                        let expectedDigest = saved.digest
-                        let savedURL = saved.url
-                        let needsCheck = (customWriter == nil && customWriterWithDigest == nil) || expectedRev != nil
-                        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                            let verified: Bool
-                            if !needsCheck {
-                                verified = true
-                            } else if let expectedRev,
-                                      let liveRev = PrivateFileWriter.lstatRevision(at: savedURL),
-                                      liveRev == expectedRev,
-                                      let bytes = try? BoundedFileReader.read(savedURL, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true),
-                                      FeedbackAttachmentClient.digest(bytes) == expectedDigest {
-                                verified = true
-                            } else {
-                                verified = false
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        let verified: Bool
+                        if let expectedRev,
+                           let liveRev = PrivateFileWriter.lstatRevision(at: savedURL),
+                           liveRev == expectedRev,
+                           let bytes = try? BoundedFileReader.read(savedURL, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true),
+                           FeedbackAttachmentClient.digest(bytes) == expectedDigest {
+                            verified = true
+                        } else {
+                            verified = false
+                        }
+                        DispatchQueue.main.async {
+                            guard let self else {
+                                completion?(verified ? .success(savedURL) : .failure(CocoaError(.fileReadCorruptFile)))
+                                return
                             }
-                            DispatchQueue.main.async {
-                                if let self, !self.isClosed,
-                                   self.resourceSelectionRevision == targetSelectionRev,
-                                   self.packageURL == savedURL,
-                                   self.packageDigestSHA256 == expectedDigest {
-                                    if verified {
-                                        self.recordDurableCoverage(
-                                            forText: slotText,
-                                            at: savedURL,
-                                            fileRevision: expectedRev,
-                                            archiveDigestSHA256: expectedDigest,
-                                            expectedPlainTextByteCount: nil,
-                                            requiresDiskSurvivalCheck: needsCheck
-                                        )
-                                    } else {
-                                        self.revokeDurableCoverage(forDestination: savedURL)
-                                    }
+                            guard !self.isClosed,
+                                  self.zipVerificationOperationID == capturedVerifyID,
+                                  self.resourceSelectionRevision == targetSelectionRev else {
+                                completion?(verified ? .success(savedURL) : .failure(CocoaError(.fileReadCorruptFile)))
+                                return
+                            }
+                            if verified {
+                                self.packageURL = savedURL
+                                self.packageDigestSHA256 = expectedDigest
+                                self.packageSelectionRevision = targetSelectionRev
+                                self.clearOperationFailure()
+                                self.setStatus(.key("ZIP prepared locally. Attach it on GitHub; it has not been uploaded.", tone: .success))
+                                if !savedSlotText.isEmpty {
+                                    self.recordDurableCoverage(
+                                        forText: savedSlotText,
+                                        at: savedURL,
+                                        fileRevision: expectedRev,
+                                        archiveDigestSHA256: expectedDigest,
+                                        expectedPlainTextByteCount: nil,
+                                        requiresDiskSurvivalCheck: true
+                                    )
                                 }
+                                self.updateActionAvailability()
                                 completion?(.success(savedURL))
+                            } else {
+                                self.packageURL = nil
+                                self.packageDigestSHA256 = nil
+                                self.packageSelectionRevision = 0
+                                self.revokeDurableCoverage(forDestination: savedURL)
+                                self.setStatus(.key("The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it.", tone: .error))
+                                self.recordOperationFailure(
+                                    ErrorFeedback.capture(.fileRead, reason: .invalidInput, stage: "material-zip-verify", useCachedPreferences: true)
+                                )
+                                self.updateActionAvailability()
+                                completion?(.failure(CocoaError(.fileReadCorruptFile)))
                             }
                         }
-                    } else {
-                        completion?(.success(saved.url))
                     }
                 case .failure(is DestinationSupersededError):
                     // Another window took ownership of the destination while this window's operation stayed
@@ -10617,6 +10855,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let expectedByteCount = expectedData.count
         let customWriter = plainTextFileWriterForTesting
         let beforeWriteHook = beforePlainTextWriteHookForTesting
+        let capturedIncidentIDForPlain = draft.incident.id
         let plainTextReplaceConfirm = plainTextReplaceConfirmationProviderForTesting
         weak let hostWindow = self.window
         // H25-04, Q27-01 & H28-04: Capture destination expectation immediately at confirmation so
@@ -10691,6 +10930,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
             DispatchQueue.main.async {
                 guard let self else {
+                    if case .failure(let error) = writeResult {
+                        _ = Self.recordPreservedConflict(
+                            for: capturedIncidentIDForPlain,
+                            error: error,
+                            defaultPreservedFilename: "Preserved-Copy.md",
+                            allowedFileTypes: ["md"],
+                            hostWindow: nil,
+                            presentDetached: true,
+                            stage: "material-plain-save"
+                        )
+                    }
                     completion?(false)
                     return
                 }
@@ -10724,6 +10974,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             error: error,
                             defaultPreservedFilename: "Preserved-Copy.md",
                             allowedFileTypes: ["md"]
+                        )
+                    } else {
+                        // R44 Host F-06: Even when a late plain-text rescue fails after close or a
+                        // newer attempt, retain and surface any hidden displaced file for recovery.
+                        _ = Self.recordPreservedConflict(
+                            for: capturedIncidentIDForPlain,
+                            error: error,
+                            defaultPreservedFilename: "Preserved-Copy.md",
+                            allowedFileTypes: ["md"],
+                            hostWindow: self.isClosed ? nil : self.window,
+                            presentDetached: self.isClosed,
+                            stage: "material-plain-save"
                         )
                     }
                     completion?(false)
@@ -10849,6 +11111,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         plainTextSaveAttemptID &+= 1
         let capturedSaveAttempt = plainTextSaveAttemptID
+        let capturedIncidentIDForReport = draft.incident.id
         let capturedEditFingerprint = currentPersistedEditFingerprint()
         let capturedErrorRev = operationFailureRevision
         let expectedData = Data(reportText.utf8)
@@ -10920,6 +11183,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
             DispatchQueue.main.async {
                 guard let self else {
+                    if case .failure(let error) = writeResult {
+                        _ = Self.recordPreservedConflict(
+                            for: capturedIncidentIDForReport,
+                            error: error,
+                            defaultPreservedFilename: "Preserved-Report.md",
+                            allowedFileTypes: ["md"],
+                            hostWindow: nil,
+                            presentDetached: true,
+                            stage: "material-plain-save"
+                        )
+                    }
                     completion?(false)
                     return
                 }
@@ -10946,6 +11220,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             error: error,
                             defaultPreservedFilename: "Preserved-Report.md",
                             allowedFileTypes: ["md"]
+                        )
+                    } else {
+                        // R44 Host F-06: Preserve displaced files from late report-copy failures too.
+                        _ = Self.recordPreservedConflict(
+                            for: capturedIncidentIDForReport,
+                            error: error,
+                            defaultPreservedFilename: "Preserved-Report.md",
+                            allowedFileTypes: ["md"],
+                            hostWindow: self.isClosed ? nil : self.window,
+                            presentDetached: self.isClosed,
+                            stage: "material-plain-save"
                         )
                     }
                     completion?(false)
@@ -10982,7 +11267,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             if case .indeterminate(let err) = budgetOutcome { return err }
             return nil
         }()
-        let incident = ErrorFeedback.capture(.fileSave, error: capturedError, stage: "material-spill-save")
+        let incident = ErrorFeedback.capture(.fileSave, error: capturedError, stage: "material-spill-save", useCachedPreferences: true)
         let incidentDraft = IncidentDraft(incident)
         incidentDraft.includeDocument = false
         incidentDraft.materialContext = nil
@@ -11872,25 +12157,40 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     return
                 }
                 let matchesLatestEdits = (self.currentPersistedEditFingerprint() == capturedFingerprint)
-                Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: (wroteURL != nil) && matchesLatestEdits)
                 if wroteURL != nil {
                     Self.preservedStates.removeValue(forKey: id)
                     Self.spillingEvictedStates.removeValue(forKey: id)
                     Self.preservedOrder.removeAll { $0 == id }
-                    // H24-03 & H24-12: If unexpected concurrent siblings were discovered OR predecessor
-                    // cleanup failed, keep the window open so reconciliation/cleanup retry is immediately visible!
+                    // H24-03, H24-12 & R44 Host F-03: If the persisted state changed while closing
+                    // (including parent edits targeting an inactive alternate owner), schedule a
+                    // fresh spill write INSIDE the same active quit batch before finishing the old
+                    // token (up to 2 retries), or mark non-durable and hold quit cleanly!
+                    if !matchesLatestEdits {
+                        if self.closeReSpillRetryCount < 2 {
+                            self.closeReSpillRetryCount += 1
+                            self.startSpillSaveForClose(sender: sender, forcePersistEvenIfSmall: forcePersistEvenIfSmall)
+                            Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: true)
+                            return
+                        }
+                        self.closeReSpillRetryCount = 0
+                        Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: false)
+                        self.setStatus(.none)
+                        return
+                    }
+                    self.closeReSpillRetryCount = 0
+                    Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: true)
                     if !unexpectedSiblings.isEmpty {
                         self.setStatus(.key("Another saved draft version appeared on disk. Both versions were kept; choose Resolve Drafts… to reconcile them.", tone: .warning))
                     } else if !failedRetirements.isEmpty {
                         self.setStatus(.key("Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready.", tone: .warning))
-                    } else if matchesLatestEdits {
+                    } else {
                         self.pendingCloseDisposition = .alreadyPreserved
                         sender.close()
-                    } else {
-                        self.setStatus(.none)
                     }
                     return
                 }
+                self.closeReSpillRetryCount = 0
+                Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: false)
                 self.setStatus(.none)
                 guard matchesLatestEdits else { return }
                 self.probeCanOfferZIPOffMain { [weak self] budgetOutcome in
@@ -12244,6 +12544,23 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         if Self.retained[draft.incident.id] === self {
             Self.retained.removeValue(forKey: draft.incident.id)
             Self.activeEditorAdoptedSlotVersions.removeValue(forKey: draft.incident.id)
+        }
+        // R44 Host F-06: If unresolved preserved-conflict files remain when the material window
+        // closes, hand them off to the detached recovery presenter so displaced bytes stay reachable.
+        if let unresolvedConflicts = Self.unresolvedPreservedConflictsByIncident[draft.incident.id], !unresolvedConflicts.isEmpty {
+            for record in unresolvedConflicts {
+                if let presenter = Self.detachedPreservedConflictPresenterForTesting {
+                    presenter(record)
+                } else if !FeedbackPanelStyle.isRunningUnderXCTest {
+                    let incident = ErrorFeedback.capture(.fileSave, stage: "material-plain-save", useCachedPreferences: true)
+                    ErrorFeedback.present(
+                        incident,
+                        guidance: record.guidance,
+                        recoveryTitle: record.recoveryTitle,
+                        recovery: record.recoveryAction
+                    )
+                }
+            }
         }
     }
 }

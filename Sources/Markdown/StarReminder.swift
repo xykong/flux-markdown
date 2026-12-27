@@ -231,7 +231,7 @@ struct StarReminderCard: View {
                         } else {
                             copyFailed = false
                             if failureDraft == nil {
-                                let draft = IncidentDraft(ErrorFeedback.capture(.browser))
+                                let draft = IncidentDraft(ErrorFeedback.capture(.browser, useCachedPreferences: true))
                                 draft.includeDiagnostics = includeDiagnostics
                                 failureDraft = draft
                             }

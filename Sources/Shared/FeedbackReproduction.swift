@@ -26,6 +26,27 @@ enum FeedbackReproduction {
             destinationExpectation: DestinationExpectation = .allowOverwrite,
             selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil
         ) throws -> String {
+            try writeZIPWithRevision(
+                to: url,
+                shouldCancel: shouldCancel,
+                beforeCommit: beforeCommit,
+                compressorURL: compressorURL,
+                destinationExpectation: destinationExpectation,
+                selfPublishedRevision: selfPublishedRevision
+            ).digest
+        }
+
+        /// R44 Host F-01: Returns BOTH the staged archive SHA-256 digest AND the writer's verified
+        /// post-publication `FileRevisionSnapshot?` (which is `nil` when another writer replaced or
+        /// removed the destination before verification) so queued saves never credit an unrelated file.
+        func writeZIPWithRevision(
+            to url: URL,
+            shouldCancel: (() -> Bool)? = nil,
+            beforeCommit: (() -> Bool)? = nil,
+            compressorURL: URL = URL(fileURLWithPath: "/usr/bin/ditto"),
+            destinationExpectation: DestinationExpectation = .allowOverwrite,
+            selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil
+        ) throws -> (digest: String, publishedRevision: BoundedFileReader.FileRevisionSnapshot?) {
             if shouldCancel?() == true { throw CancellationError() }
             // Use the system ZIP implementation rather than maintain a custom archive format.
             let work = FileManager.default.temporaryDirectory.appendingPathComponent("FluxMarkdown-reproduction-" + UUID().uuidString)
@@ -106,13 +127,13 @@ enum FeedbackReproduction {
             let stagedDigest = SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
             if shouldCancel?() == true { throw CancellationError() }
             if let beforeCommit, !beforeCommit() { throw CancellationError() }
-            _ = try PrivateFileWriter.writeAtomicWithExpectation(
+            let publishedRevision = try PrivateFileWriter.writeAtomicWithExpectation(
                 archive,
                 to: url,
                 expectation: destinationExpectation,
                 selfPublishedRevision: selfPublishedRevision
             )
-            return stagedDigest
+            return (stagedDigest, publishedRevision)
         }
     }
 

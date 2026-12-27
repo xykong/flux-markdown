@@ -625,7 +625,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     /// so an older reply's late success can never clear a newer attempt's delivery failure, and an
     /// earlier higher reply ID never suppresses a newer failed delivery attempt for an older unread reply (H12-11, H13-17, H14-21).
     private var notificationAttemptSequence: UInt64 = 0
-    private var failedNotificationAttemptByIssue: [Int: (targetID: String, attemptSeq: UInt64)] = [:]
+    private struct FailedNotificationAttempt {
+        let targetID: String
+        let attemptSeq: UInt64
+        let failure: FollowUpFailure
+    }
+    private var failedNotificationAttemptByIssue: [Int: FailedNotificationAttempt] = [:]
     private var latestNotificationAttemptSeqByIssue: [Int: UInt64] = [:]
     private var latestAcceptedAttemptSeqByIssue: [Int: UInt64] = [:]
     /// Fair round-robin cursors retained across rate-limited refresh runs so neither discovery nor
@@ -5399,7 +5404,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     /// Prunes recorded failed notification attempts against currently tracked unread replies so
-    /// unlinking, untracking, or disabling reply checks never leaves an unresolvable Try Again banner (H21-15).
+    /// unlinking, untracking, or disabling reply checks never leaves an unresolvable Try Again banner
+    /// or retains a resolved issue's stale incident on the aggregate banner (H21-15, R44 Host F-15).
     private func pruneFailedNotificationAttempts() {
         guard !failedNotificationAttemptByIssue.isEmpty else { return }
         if !effectiveEnabled {
@@ -5413,6 +5419,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         if failedNotificationAttemptByIssue.isEmpty {
             clearFailure(for: .notificationDelivery)
             clearStatus(for: .notificationDelivery)
+        } else if let currentBanner = scopedFailures[.notificationDelivery] {
+            let currentStillLive = failedNotificationAttemptByIssue.values.contains {
+                $0.failure.incident.id == currentBanner.incident.id
+            }
+            if !currentStillLive,
+               let surviving = failedNotificationAttemptByIssue.values.max(by: { $0.attemptSeq < $1.attemptSeq }) {
+                scopedFailures[.notificationDelivery] = surviving.failure
+                setStatusKey(surviving.failure.messageKey, for: .notificationDelivery)
+            }
+        } else if let surviving = failedNotificationAttemptByIssue.values.max(by: { $0.attemptSeq < $1.attemptSeq }) {
+            scopedFailures[.notificationDelivery] = surviving.failure
+            setStatusKey(surviving.failure.messageKey, for: .notificationDelivery)
         }
     }
 
@@ -5480,7 +5498,6 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         if !alreadyDeliveredThisTarget && !supersededByAcceptedAttempt && !supersededByNewerAttempt,
                            self.effectiveEnabled,
                            self.state.unread.contains(where: { $0.id == targetID }) {
-                            self.failedNotificationAttemptByIssue[issueNumber] = (targetID, attemptSeq)
                             let key = "Could not deliver reply notification. Check notification settings or try again."
                             self.setStatusKey(key, for: .notificationDelivery)
                             self.recordFailure(
@@ -5488,8 +5505,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 stage: "follow-up-notifications-delivery",
                                 error: error,
                                 messageKey: key,
-                                recoveryTitle: "Try Again"
+                                recoveryTitle: "Try Again",
+                                issueNumber: issueNumber
                             )
+                            if let capturedFailure = self.scopedFailures[.notificationDelivery] {
+                                self.failedNotificationAttemptByIssue[issueNumber] = FailedNotificationAttempt(
+                                    targetID: targetID,
+                                    attemptSeq: attemptSeq,
+                                    failure: capturedFailure
+                                )
+                            }
                         }
                     } else {
                         // H22-57 / H23-22: Recheck eligibility before recording in `notifiedLog`;

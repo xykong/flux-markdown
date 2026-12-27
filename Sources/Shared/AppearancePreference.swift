@@ -355,9 +355,15 @@ public class AppearancePreference: ObservableObject {
         }
     }
 
+    private var userEditedAppearanceDuringBootstrap = false
+    private var userEditedLanguageDuringBootstrap = false
+    private var appliedInitialBootstrapSnapshot = false
+    internal var onAsyncHostBootstrapAppliedForTesting: ((_ snapshot: [String: Any], _ revision: UInt64) -> Void)?
+
     public var uiLanguage: String {
         get { Self.validatedUILanguage(sharedStore.object(forKey: uiLanguageKey) as? String) }
         set {
+            userEditedLanguageDuringBootstrap = true
             objectWillChange.send()
             recordSetting(key: uiLanguageKey, newValue: newValue, source: .settings)
             sharedStore.set(newValue, forKey: uiLanguageKey)
@@ -430,30 +436,34 @@ public class AppearancePreference: ObservableObject {
 
     public convenience init() {
         // Detect if running inside the QuickLook extension by checking bundle identifier.
-        // Extension: alwaysReload=true and deferInitialDiskLoad=true (ZERO synchronous disk I/O
-        // during cold startup before preparePreviewOfFile arms its 15s deadline — Q25-06).
-        // Main app: alwaysReload=false (long-lived, owns migration and writes settings itself).
+        // Both Extension and Host GUI start purely in memory (`deferInitialDiskLoad: true`,
+        // `useCachedInitialRead: true`) so cold launch NEVER blocks the main thread on slow
+        // preference storage or migration locks (Q25-06, R44 Host F-08). The host immediately
+        // starts a versioned background bootstrap that applies saved settings once without
+        // overwriting intervening user edits.
         let isExtension = Bundle.main.bundleIdentifier?.hasSuffix(".QuickLook") == true
         self.init(
-            sharedStore: SharedPreferenceStore(alwaysReload: isExtension, deferInitialDiskLoad: isExtension),
+            sharedStore: SharedPreferenceStore(alwaysReload: isExtension, deferInitialDiskLoad: true),
             localStore: UserDefaults.standard,
-            migrateFromAppGroup: !isExtension,
+            migrateFromAppGroup: false,
             history: isExtension ? nil : SettingsHistoryStore.production(),
             reportSaveFailures: !isExtension,
-            useCachedInitialRead: isExtension
+            useCachedInitialRead: true,
+            deferHostBootstrap: !isExtension
         )
     }
 
     init(sharedStore: SharedPreferenceStore, localStore: UserDefaults, migrateFromAppGroup: Bool,
          history: SettingsHistoryStore? = nil, reportSaveFailures: Bool = true,
-         useCachedInitialRead: Bool = false) {
+         useCachedInitialRead: Bool = false, deferHostBootstrap: Bool = false) {
         self.sharedStore = sharedStore
         self.localStore = localStore
         self.history = history
         self.reportSaveFailures = reportSaveFailures
 
-        // Migrate preferences from pre-Tahoe App Group UserDefaults on first launch (host app only).
-        if migrateFromAppGroup {
+        // Migrate preferences from pre-Tahoe App Group UserDefaults on first launch (synchronous
+        // only for explicit non-deferred test/CLI initializers).
+        if migrateFromAppGroup && !deferHostBootstrap {
             sharedStore.migrateFromAppGroupIfNeeded { key, value in
                 history?.record(key: key, oldValue: DiagnosticSettings.defaults[key],
                                 newValue: DiagnosticSettings.effectiveValue(value, key: key),
@@ -461,8 +471,8 @@ public class AppearancePreference: ObservableObject {
             }
         }
 
-        // Sync @Published backing store from memory/disk (purely in-memory for cold extension startup — Q25-06).
-        if useCachedInitialRead {
+        // Sync @Published backing store from memory/disk (purely in-memory for cold startup — Q25-06, R44 Host F-08).
+        if useCachedInitialRead || deferHostBootstrap {
             let cached = sharedStore.cachedSnapshot()
             let raw = (cached[key] as? String) ?? AppearanceMode.system.rawValue
             self._currentMode = AppearanceMode(rawValue: raw) ?? .system
@@ -474,6 +484,59 @@ public class AppearancePreference: ObservableObject {
             self.lastObservedSettings = diagnosticSettings.mapValues { String(describing: $0) }
             self.lastObservedLanguage = Self.validatedUILanguage(sharedStore.string(forKey: uiLanguageKey))
         }
+
+        if deferHostBootstrap {
+            startAsyncHostBootstrap(migrateFromAppGroup: true)
+        }
+    }
+
+    /// R44 Host F-08: Loads persisted preferences and runs optional App Group migration on the
+    /// storage worker, delivering one versioned snapshot on MainActor without clobbering any
+    /// intervening user edits made before bootstrap finished.
+    func startAsyncHostBootstrap(
+        migrateFromAppGroup: Bool,
+        legacyDefaults: UserDefaults? = nil,
+        lockTimeout: TimeInterval? = 0.25,
+        completion: (() -> Void)? = nil
+    ) {
+        let historyStore = self.history
+        sharedStore.bootstrapFromDiskAsync(
+            migrateFromAppGroup: migrateFromAppGroup,
+            legacyDefaults: legacyDefaults,
+            lockTimeout: lockTimeout,
+            onMigration: { key, value in
+                historyStore?.record(
+                    key: key,
+                    oldValue: DiagnosticSettings.defaults[key],
+                    newValue: DiagnosticSettings.effectiveValue(value, key: key),
+                    source: .migration,
+                    oldWasDefault: true
+                )
+            },
+            completion: { [weak self] snapshot, revision in
+                guard let self else {
+                    completion?()
+                    return
+                }
+                if !self.userEditedAppearanceDuringBootstrap {
+                    let raw = (snapshot[self.key] as? String) ?? AppearanceMode.system.rawValue
+                    let resolvedMode = AppearanceMode(rawValue: raw) ?? .system
+                    if self._currentMode != resolvedMode {
+                        self._currentMode = resolvedMode
+                    }
+                }
+                if !self.userEditedLanguageDuringBootstrap && !self.appliedInitialBootstrapSnapshot {
+                    let resolvedLanguage = Self.validatedUILanguage(snapshot[self.uiLanguageKey] as? String)
+                    self.lastObservedLanguage = resolvedLanguage
+                    LocalizationManager.apply(languageCode: resolvedLanguage)
+                }
+                self.appliedInitialBootstrapSnapshot = true
+                self.lastObservedSettings = Self.diagnosticSettings(from: snapshot).mapValues { String(describing: $0) }
+                self.objectWillChange.send()
+                self.onAsyncHostBootstrapAppliedForTesting?(snapshot, revision)
+                completion?()
+            }
+        )
     }
 
     internal func recordSyncFailureForTesting() {
@@ -911,6 +974,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     func setAppearance(_ mode: AppearanceMode, source: SettingChangeSource) {
+        userEditedAppearanceDuringBootstrap = true
         // QS-16: Capture old and new cached values in ONE serialized in-memory mutation with ZERO
         // synchronous filesystem reads on the main thread, then refresh external changes asynchronously.
         let (before, after) = sharedStore.setReturningSnapshots(mode.rawValue, forKey: key)

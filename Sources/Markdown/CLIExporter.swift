@@ -324,6 +324,27 @@ final class CLIExporter: NSObject {
         stateLock.unlock()
     }
 
+    internal func precomputeLocalizationForTesting(languagePreference: String) {
+        let strings = CLIErrorGuidance.precomputeTimeoutStrings(languagePreference: languagePreference)
+        stateLock.lock()
+        precomputedTimeoutStrings = strings
+        loadedRenderingPreferences = WebRendererHost.RenderingPreferences(
+            fromSnapshot: ["uiLanguage": languagePreference],
+            fontSizeOverride: 14
+        )
+        stateLock.unlock()
+    }
+
+    internal func triggerNormalPreservedConflictCompletionForTesting(_ conflict: PDFPublicationArbiter.PreservedConflict) {
+        finishOnce(
+            exitCode: 1,
+            reportKind: .exportPDF,
+            stage: .printPDF,
+            fromPrintCompletion: true,
+            preservedConflict: conflict
+        )
+    }
+
     internal func installActivePrintWithAsyncCleanupForTesting(
         arbiter: PDFPublicationArbiter,
         cancelPrint: @escaping (@escaping () -> Void) -> Void
@@ -334,17 +355,33 @@ final class CLIExporter: NSObject {
         stateLock.unlock()
     }
 
-    /// R43 Host F-01: Formats a local-only stderr recovery line when a competing save changed the
-    /// destination during atomic PDF publication and its displaced bytes were preserved on disk.
-    /// Local file paths are emitted strictly on local stderr and NEVER included in sanitized reports.
+    /// R43 Host F-01 & R44 Host F-16: Formats a localized local-only stderr recovery message when a
+    /// competing save changed the destination during atomic PDF publication and its displaced bytes
+    /// were preserved on disk. Uses precomputed or fast-in-memory localized formats so deadline
+    /// paths stay strictly in memory, while local paths stay exclusively on stderr.
     private static func preservedConflictStderrMessage(
         destinationPath: String,
-        preservedConflict: PDFPublicationArbiter.PreservedConflict
+        preservedConflict: PDFPublicationArbiter.PreservedConflict,
+        languagePreference: String?,
+        precomputedStrings: CLIErrorGuidance.PrecomputedStrings?
     ) -> String {
+        let format: String
         if preservedConflict.isHidden {
-            return "Error: Another save changed '\(destinationPath)' during PDF export and rollback failed. The displaced file was preserved locally in a hidden temporary file at: \(preservedConflict.url.path)\nCopy or move that file to a visible location so you do not lose it.\n"
+            format = precomputedStrings?.preservedConflictHiddenFormat
+                ?? CLIErrorGuidance.localized(
+                    CLIErrorGuidance.preservedConflictHiddenFormatKey,
+                    languagePreference: languagePreference,
+                    fastInMemory: true
+                )
+        } else {
+            format = precomputedStrings?.preservedConflictVisibleFormat
+                ?? CLIErrorGuidance.localized(
+                    CLIErrorGuidance.preservedConflictVisibleFormatKey,
+                    languagePreference: languagePreference,
+                    fastInMemory: true
+                )
         }
-        return "Error: Another save changed '\(destinationPath)' during PDF export. The displaced file was preserved locally at: \(preservedConflict.url.path)\nInspect or move that preserved copy as needed.\n"
+        return String(format: format, destinationPath, preservedConflict.url.path) + "\n"
     }
 
     private func finishOnce(
@@ -494,7 +531,9 @@ final class CLIExporter: NSObject {
         } else if let conflict = effectivePreservedConflict, let outPath = formatPreservedConflictOutPath {
             effectiveMessage = Self.preservedConflictStderrMessage(
                 destinationPath: outPath,
-                preservedConflict: conflict
+                preservedConflict: conflict,
+                languagePreference: cachedLanguage,
+                precomputedStrings: cachedTimeoutStrings
             )
         }
 
@@ -1757,12 +1796,16 @@ enum CLIErrorGuidance {
         let reportLabel: String
         let summaryLabel: String
         let pdfExportedSuccessFormat: String
+        let preservedConflictHiddenFormat: String
+        let preservedConflictVisibleFormat: String
     }
 
     static let pdfExportTimedOutCauseKey = "PDF export timed out."
     static let commitTimeoutCauseKey = "PDF destination publication timed out; the output file state could not be confirmed."
     static let commitPublicationTimeoutGuidanceKey = "The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path."
     static let pdfExportedSuccessFallbackFormat = "✅ PDF exported to: %@"
+    static let preservedConflictHiddenFormatKey = "Error: Another save changed '%1$@' during PDF export and rollback failed. The displaced file was preserved locally in a hidden temporary file at: %2$@\nCopy or move that file to a visible location so you do not lose it."
+    static let preservedConflictVisibleFormatKey = "Error: Another save changed '%1$@' during PDF export. The displaced file was preserved locally at: %2$@\nInspect or move that preserved copy as needed."
 
     static func precomputeTimeoutStrings(languagePreference: String?) -> PrecomputedStrings {
         PrecomputedStrings(
@@ -1773,7 +1816,9 @@ enum CLIErrorGuidance {
             nextLabel: localized("Next step:", languagePreference: languagePreference, fastInMemory: false),
             reportLabel: localized("Report this problem (review before publishing):", languagePreference: languagePreference, fastInMemory: false),
             summaryLabel: localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference, fastInMemory: false),
-            pdfExportedSuccessFormat: localized(pdfExportedSuccessFallbackFormat, languagePreference: languagePreference, fastInMemory: false)
+            pdfExportedSuccessFormat: localized(pdfExportedSuccessFallbackFormat, languagePreference: languagePreference, fastInMemory: false),
+            preservedConflictHiddenFormat: localized(preservedConflictHiddenFormatKey, languagePreference: languagePreference, fastInMemory: false),
+            preservedConflictVisibleFormat: localized(preservedConflictVisibleFormatKey, languagePreference: languagePreference, fastInMemory: false)
         )
     }
 
