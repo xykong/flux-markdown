@@ -1221,9 +1221,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     static var accessibilityNotificationObserverForTesting: ((Any, NSAccessibility.Notification, [NSAccessibility.NotificationUserInfoKey: Any]?) -> Void)?
     static var lastOversizedCloseOfferedPlainTextForTesting = false
     static var lastOversizedCloseOfferedZIPForTesting = false
+    static var lastOversizedCloseOfferedSaveReportForTesting = false
     static var lastOversizedCloseDiagnosedSizeLimitForTesting = false
     static var lastOversizedCloseIncidentForTesting: ErrorIncident?
-    enum OversizedCloseChoice { case keepOpen, saveZIP, savePlainText, reportProblem, discardAndClose }
+    enum OversizedCloseChoice { case keepOpen, saveZIP, savePlainText, saveReport, reportProblem, discardAndClose }
     enum SpillRestoreConflictChoice { case keepBoth, useRestored, keepCurrent }
 
     /// True when ANY materials window has an active asynchronous spill save in flight, an open
@@ -1866,6 +1867,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             customDiagnostics: effectiveState.customDiagnostics,
                             diagnosticsContentRevision: effectiveState.diagnosticsContentRevision
                         )
+                        // H-07: Retire ONLY the matching in-memory preserved revision once its
+                        // verified disk backing is recorded so retrying a cancelled quit reuses
+                        // or conditionally replaces that backing instead of creating duplicates.
+                        if Self.preservedStates[id]?.stateVersion == state.stateVersion {
+                            Self.preservedStates.removeValue(forKey: id)
+                            Self.preservedOrder.removeAll { $0 == id }
+                        }
                     }
                 }
                 let isCurrentActive = Self.activeStandaloneTerminationSpillByIncident[id]?.token == saveToken
@@ -3819,7 +3827,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     static var preservedStateIncidentIDs: Set<UUID> {
-        Set(preservedStates.keys).union(spillingEvictedStates.keys)
+        Set(preservedStates.keys)
+            .union(spillingEvictedStates.keys)
+            .union(closedVerifiedBackingByIncident.keys)
     }
 
     /// Parses the leading incident UUID from a recognized material spill filename
@@ -4613,6 +4623,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         beforeKeepBothMainDeliveryHookForTesting = nil
         spillLockTimeoutForTesting = nil
         discardTxLock.withLock { activeDiscardTransactionIDs.removeAll() }
+        lastOversizedCloseOfferedPlainTextForTesting = false
+        lastOversizedCloseOfferedZIPForTesting = false
+        lastOversizedCloseOfferedSaveReportForTesting = false
         lastOversizedCloseDiagnosedSizeLimitForTesting = false
         lastOversizedCloseIncidentForTesting = nil
         spillQueueLock.lock()
@@ -4906,6 +4919,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     var hasCompletedInitialSpillProbeForTesting: Bool { hasCompletedInitialSpillProbe }
     func switchToAlternateSnapshotForTesting() { switchAlternateSnapshot() }
     var editorTextForTesting: String { source.string }
+    var draftNotesForTesting: String { draft.notes }
+    var draftCustomDiagnosticsForTesting: String? { draft.customDiagnostics }
     var includeDiagnosticsStateForTesting: Bool { include.state == .on }
     var statusTextForTesting: String { status.stringValue }
     var statusBannerToneForTesting: FeedbackStatusBanner.Tone? { statusBanner?.currentTone }
@@ -5004,6 +5019,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeSpillSaveHadFailureOrDirtyEdit = false
         for waiter in spillSaveTerminationWaiters { waiter.timer.cancel() }
         spillSaveTerminationWaiters.removeAll()
+        lastOversizedCloseOfferedPlainTextForTesting = false
+        lastOversizedCloseOfferedZIPForTesting = false
+        lastOversizedCloseOfferedSaveReportForTesting = false
         lastOversizedCloseDiagnosedSizeLimitForTesting = false
         lastOversizedCloseIncidentForTesting = nil
         materialExportSupplementTimeoutForTesting = nil
@@ -8033,6 +8051,77 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let previousNotes = draft.notes
         let previousCustomDiagnostics = draft.customDiagnostics
 
+        // H-01: When retained alternates exist and another retained version matches or holds
+        // newer parent metadata than the currently selected alternate (e.g. after Switch Saved
+        // Draft from parent-matched A to lower-revision B), keep B's independent notes and
+        // user-edited diagnostics intact instead of overwriting them with A's parent values.
+        // Forward newer parent notes/diagnostics updates to the matching alternate snapshot, and
+        // still apply strictly newer explicit diagnostics privacy consent globally.
+        if !retainedAlternates.isEmpty {
+            let matchingAlternateIdx: Int? = retainedAlternates.firstIndex { alt in
+                let notesHigherOrMatch = alt.textEditRevision > draft.textEditRevision
+                    || (Self.utf8Equal(alt.notes, incoming.notes) && !Self.utf8Equal(draft.notes, incoming.notes))
+                let diagHigherOrMatch = alt.diagnosticsContentRevision > draft.diagnosticsContentRevision
+                    || (Self.utf8EqualOptional(alt.customDiagnostics, incoming.customDiagnostics)
+                        && !Self.utf8EqualOptional(draft.customDiagnostics, incoming.customDiagnostics))
+                return notesHigherOrMatch || diagHigherOrMatch
+            }
+            if let altIdx = matchingAlternateIdx {
+                var alt = retainedAlternates[altIdx]
+                if incoming.textEditRevision > alt.textEditRevision {
+                    alt.notes = incoming.notes
+                    alt.textEditRevision = incoming.textEditRevision
+                    alt.notesCopiedFromParent = true
+                    stateChanged = true
+                }
+                if incoming.diagnosticsContentRevision > alt.diagnosticsContentRevision {
+                    alt.customDiagnostics = incoming.customDiagnostics
+                    alt.diagnosticsContentRevision = incoming.diagnosticsContentRevision
+                    alt.userEditedDiagnostics = incoming.userEditedDiagnostics
+                    stateChanged = true
+                } else if incoming.userEditedDiagnostics && incoming.diagnosticsContentRevision >= alt.diagnosticsContentRevision {
+                    alt.userEditedDiagnostics = true
+                }
+                if incoming.diagnosticsEditRevision > alt.diagnosticsEditRevision {
+                    alt.includeDiagnostics = incoming.includeDiagnostics
+                    alt.diagnosticsEditRevision = incoming.diagnosticsEditRevision
+                    alt.explicitDiagnosticsChoice = alt.explicitDiagnosticsChoice || incoming.explicitDiagnosticsChoice
+                    stateChanged = true
+                }
+                retainedAlternates[altIdx] = alt
+
+                // Apply strictly newer explicit diagnostics consent across all versions so
+                // exporting the selected version respects the user's latest privacy choice
+                // without clobbering the selected version's independent notes or edited diagnostics.
+                let maxExistingDiagEditRev = max(
+                    draft.diagnosticsEditRevision,
+                    retainedAlternates.map(\.diagnosticsEditRevision).max() ?? 0
+                )
+                if incoming.explicitDiagnosticsChoice && incoming.diagnosticsEditRevision > maxExistingDiagEditRev {
+                    if draft.includeDiagnostics != incoming.includeDiagnostics ||
+                        draft.diagnosticsEditRevision != incoming.diagnosticsEditRevision {
+                        draft.includeDiagnostics = incoming.includeDiagnostics
+                        draft.diagnosticsEditRevision = incoming.diagnosticsEditRevision
+                        draft.explicitDiagnosticsChoice = true
+                        provisionalDiagToggleRevision = nil
+                        sessionDiagnosticsToggleModified = true
+                        Self.recordLiveSessionDiagnosticsToggle(
+                            for: draft.incident.id,
+                            includeDiagnostics: draft.includeDiagnostics,
+                            revision: draft.diagnosticsEditRevision
+                        )
+                        stateChanged = true
+                        effectiveZIPInputChanged = true
+                    }
+                }
+                include.state = draft.includeDiagnostics ? .on : .off
+                if effectiveZIPInputChanged {
+                    invalidatePendingZIP()
+                }
+                return stateChanged
+            }
+        }
+
         // H22-37: Compare byte-bearing notes and diagnostics via UTF-8 equality so NFC/NFD edits
         // are never collapsed by Swift string equality.
         if incoming.textEditRevision > draft.textEditRevision ||
@@ -9725,6 +9814,129 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
+    /// H-06: Saves a notes-only report directly using the latest notes and current diagnostics
+    /// consent when close-time spill storage fails and no populated sample/document slots exist.
+    private func saveReportDraft(completion: ((Bool) -> Void)? = nil) {
+        _ = syncFromLiveParent()
+        commitCurrentEditorText()
+        let reportText = draft.finalReportText
+        guard !reportText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            setStatus(.key("There is no report content to save.", tone: .warning))
+            completion?(false)
+            return
+        }
+        let defaultName = "FluxMarkdown-report.md"
+        let destination: URL?
+        if let provider = savePlainTextDestinationProviderForTesting {
+            destination = provider()
+        } else {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = defaultName
+            destination = panel.runModal() == .OK ? panel.url : nil
+        }
+        guard let url = destination else {
+            completion?(false)
+            return
+        }
+        plainTextSaveAttemptID &+= 1
+        let capturedSaveAttempt = plainTextSaveAttemptID
+        let capturedSelectionRev = resourceSelectionRevision
+        let capturedErrorRev = operationFailureRevision
+        let expectedData = Data(reportText.utf8)
+        let customWriter = plainTextFileWriterForTesting
+        let beforeWriteHook = beforePlainTextWriteHookForTesting
+        let replaceConfirm = plainTextReplaceConfirmationProviderForTesting
+        weak let hostWindow = self.window
+        let knownOwnRevision = durablySavedByDestination[url.standardizedFileURL.path]?.fileRevision
+        let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url, confirmedExistingRevision: knownOwnRevision)
+        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self, weak hostWindow] isSuperseded, expectation, selfPubRev, done in
+            beforeWriteHook?(url)
+            guard !isSuperseded() else {
+                done(.superseded, nil)
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+            var effectiveExpectation = expectation
+            var resolveErr: Error? = nil
+            if let selfPubRev {
+                effectiveExpectation = .replaceExisting(selfPubRev)
+            } else if customWriter == nil {
+                switch DestinationPublicationQueue.shared.resolveEffectiveExpectationOffMain(
+                    targetURL: url,
+                    expectation: expectation,
+                    selfPublishedRevision: selfPubRev,
+                    hostWindow: hostWindow,
+                    confirmationProvider: replaceConfirm
+                ) {
+                case .success(let exp):
+                    effectiveExpectation = exp
+                case .failure(let err):
+                    if (err as? CocoaError)?.code == .userCancelled {
+                        done(.cancelled, nil)
+                        DispatchQueue.main.async { completion?(false) }
+                        return
+                    }
+                    resolveErr = err
+                }
+                if resolveErr == nil && isSuperseded() {
+                    done(.superseded, nil)
+                    DispatchQueue.main.async { completion?(false) }
+                    return
+                }
+            }
+            let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
+            if let resolveErr {
+                writeResult = .failure(resolveErr)
+            } else if effectiveExpectation == .captureTimedOut {
+                writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+            } else if let customWriter {
+                writeResult = Result {
+                    try customWriter(reportText, url)
+                    return PrivateFileWriter.lstatRevision(at: url)
+                }
+            } else {
+                writeResult = Result {
+                    try PrivateFileWriter.writeAtomicWithExpectation(
+                        expectedData,
+                        to: url,
+                        expectation: effectiveExpectation
+                    )
+                }
+            }
+            switch writeResult {
+            case .success(let rev):
+                done(.succeeded, rev)
+            case .failure:
+                done(.failed, nil)
+            }
+            DispatchQueue.main.async {
+                guard let self else {
+                    completion?(false)
+                    return
+                }
+                let isLatestAttempt = !self.isClosed && self.plainTextSaveAttemptID == capturedSaveAttempt
+                switch writeResult {
+                case .success:
+                    if isLatestAttempt && self.operationFailureRevision == capturedErrorRev {
+                        if self.resourceSelectionRevision == capturedSelectionRev {
+                            self.clearOperationFailure()
+                            self.setStatus(.key("Saved report copy locally.", tone: .success))
+                        } else {
+                            self.setStatus(.key("Saved previous draft snapshot locally. Current edits are not in that file."))
+                        }
+                    }
+                    completion?(true)
+                case .failure(let error):
+                    if isLatestAttempt {
+                        self.setStatus(.key("Could not save the report copy. Choose another save location or keep this window open.", tone: .error))
+                        self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: error, stage: "material-plain-save"))
+                    }
+                    completion?(false)
+                }
+            }
+        }
+    }
+
     private func presentOversizedCloseRecovery(
         spillOutcome: SpillWriteOutcome,
         budgetOutcome: ZIPBudgetProbeOutcome,
@@ -9734,7 +9946,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let offerZIP: Bool = { if case .fits = budgetOutcome { return true }; return false }()
         let confirmedExceedsLimit: Bool = { if case .exceedsLimit = budgetOutcome { return true }; return false }()
         let hasPopulatedText = !populatedPlainTextCandidates().isEmpty
-        let offerPlainText = hasPopulatedText || !offerZIP
+        // H-06: Only offer the slot plain-text exporter when at least one sample/document slot
+        // contains text. For notes-only drafts, offer saving the report with current diagnostics
+        // consent so the offered action preserves the user's latest notes instead of failing.
+        let offerPlainText = hasPopulatedText
+        let hasReportContent = !draft.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.userEditedDiagnostics
+        let offerSaveReport = !offerZIP && !offerPlainText && hasReportContent
 
         // Capture the actual spill/probe failure BEFORE opening the dialog and attach shared
         // contextual feedback controls so disk errors & timeouts are reportable directly (H16-17).
@@ -9755,6 +9972,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
         Self.lastOversizedCloseOfferedZIPForTesting = offerZIP
         Self.lastOversizedCloseOfferedPlainTextForTesting = offerPlainText
+        Self.lastOversizedCloseOfferedSaveReportForTesting = offerSaveReport
         Self.lastOversizedCloseDiagnosedSizeLimitForTesting = confirmedExceedsLimit
         Self.lastOversizedCloseIncidentForTesting = incident
 
@@ -9767,53 +9985,53 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             alert.accessoryView = IncidentFeedbackControls(draft: incidentDraft)
             if case .ioFailed = spillOutcome {
                 alert.messageText = ErrorFeedback.text("Reproduction materials could not be saved automatically")
-                alert.informativeText = ErrorFeedback.text("Automatic local storage failed. Save a manual copy, keep this window open, or discard these edits.")
+                alert.informativeText = offerSaveReport
+                    ? ErrorFeedback.text("Automatic local storage failed. Save a report copy, keep this window open, or discard these edits.")
+                    : ErrorFeedback.text("Automatic local storage failed. Save a manual copy, keep this window open, or discard these edits.")
             } else if confirmedExceedsLimit {
                 alert.messageText = ErrorFeedback.text("Reproduction materials are too large to archive automatically")
                 alert.informativeText = ErrorFeedback.text("This selection exceeds the 20 MB ZIP limit. Save the active draft as plain text, keep this window open, or discard edits.")
             } else if offerZIP {
                 alert.messageText = ErrorFeedback.text("Reproduction materials are too large to archive automatically")
                 alert.informativeText = ErrorFeedback.text("Save a Reproduction ZIP or plain text first, keep this window open, or close and discard these oversized edits.")
+            } else if offerSaveReport {
+                alert.messageText = ErrorFeedback.text("Reproduction materials could not be archived automatically")
+                alert.informativeText = ErrorFeedback.text("Automatic local storage failed. Save a report copy, keep this window open, or discard these edits.")
             } else {
                 // Indeterminate probe (timeout / resource error) or empty active slot: NEVER claim 20 MB size limit (H16-17)!
                 alert.messageText = ErrorFeedback.text("Reproduction materials could not be archived automatically")
                 alert.informativeText = ErrorFeedback.text("Automatic archiving could not be verified. Save your draft as plain text, keep this window open, or discard edits.")
             }
-            // Include a direct "Report This Problem" action in BOTH alert layouts wired to the exact
-            // same configured `incidentDraft` shown in `IncidentFeedbackControls` (H17-34).
+            // Include a direct "Report This Problem" action in ALL alert layouts wired to the exact
+            // same configured `incidentDraft` shown in `IncidentFeedbackControls` (H17-34, H-06).
+            var actionChoices: [OversizedCloseChoice] = [.keepOpen]
+            alert.addButton(withTitle: ErrorFeedback.text("Keep Open"))
             if offerZIP {
-                alert.addButton(withTitle: ErrorFeedback.text("Keep Open"))
                 alert.addButton(withTitle: ErrorFeedback.text("Save Reproduction ZIP…"))
+                actionChoices.append(.saveZIP)
+            }
+            if offerPlainText {
                 alert.addButton(withTitle: ErrorFeedback.text("Save Plain Text…"))
-                alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
-                alert.addButton(withTitle: ErrorFeedback.text("Discard Edits"))
-                let resp = Self.oversizedCloseAlertPresenterForTesting?(alert, incidentDraft) ?? alert.runModal()
-                let base = NSApplication.ModalResponse.alertThirdButtonReturn.rawValue
-                switch resp {
-                case .alertSecondButtonReturn: choice = .saveZIP
-                case .alertThirdButtonReturn: choice = .savePlainText
-                case NSApplication.ModalResponse(rawValue: base + 1): choice = .reportProblem
-                case NSApplication.ModalResponse(rawValue: base + 2): choice = .discardAndClose
-                default: choice = .keepOpen
-                }
+                actionChoices.append(.savePlainText)
+            } else if offerSaveReport {
+                alert.addButton(withTitle: ErrorFeedback.text("Save Report…"))
+                actionChoices.append(.saveReport)
+            }
+            alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+            actionChoices.append(.reportProblem)
+            alert.addButton(withTitle: ErrorFeedback.text("Discard Edits"))
+            actionChoices.append(.discardAndClose)
+            let resp = Self.oversizedCloseAlertPresenterForTesting?(alert, incidentDraft) ?? alert.runModal()
+            let idx = resp.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+            if actionChoices.indices.contains(idx) {
+                choice = actionChoices[idx]
             } else {
-                alert.addButton(withTitle: ErrorFeedback.text("Keep Open"))
-                alert.addButton(withTitle: ErrorFeedback.text("Save Plain Text…"))
-                alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
-                alert.addButton(withTitle: ErrorFeedback.text("Discard Edits"))
-                let resp = Self.oversizedCloseAlertPresenterForTesting?(alert, incidentDraft) ?? alert.runModal()
-                let base = NSApplication.ModalResponse.alertThirdButtonReturn.rawValue
-                switch resp {
-                case .alertSecondButtonReturn: choice = .savePlainText
-                case .alertThirdButtonReturn: choice = .reportProblem
-                case NSApplication.ModalResponse(rawValue: base + 1): choice = .discardAndClose
-                default: choice = .keepOpen
-                }
+                choice = .keepOpen
             }
         }
         // H19-09: Keep `unresolvedFailedSpillByIncident` set across Keep Open, Report Problem,
-        // and cancelled/failed Save ZIP / Save Plain Text attempts; clear it ONLY on explicit
-        // Discard Edits or once a verified save covers the latest dirty revision!
+        // and cancelled/failed Save ZIP / Save Plain Text / Save Report attempts; clear it ONLY
+        // on explicit Discard Edits or once a verified save covers the latest dirty revision!
         switch choice {
         case .keepOpen:
             pendingCloseDisposition = .none
@@ -9823,6 +10041,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         case .savePlainText:
             pendingCloseDisposition = .none
             DispatchQueue.main.async { [weak self] in self?.savePlainTextDraft() }
+        case .saveReport:
+            pendingCloseDisposition = .none
+            DispatchQueue.main.async { [weak self] in self?.saveReportDraft() }
         case .reportProblem:
             pendingCloseDisposition = .none
             if let handler = failureReportHandler {

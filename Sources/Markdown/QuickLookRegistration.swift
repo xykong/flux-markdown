@@ -133,7 +133,7 @@ enum CLIArgumentRouter {
                     case "--repair-quicklook":
                         return .invalid(message: "Usage: FluxMarkdown --repair-quicklook [--editor-state <json>]", mode: "--repair-quicklook")
                     case "--reconcile-editor-state":
-                        return .invalid(message: "Usage: FluxMarkdown --reconcile-editor-state <path>", mode: "--repair-quicklook")
+                        return .invalid(message: "Usage: FluxMarkdown --reconcile-editor-state <path>", mode: "--reconcile-editor-state")
                     case "--quicklook-self-test":
                         return .invalid(message: "Usage: FluxMarkdown --quicklook-self-test [--probe-token <uuid>]", mode: "--quicklook-self-test")
                     case "--default-md-state", "--quicklook-diagnostics", "--register-only":
@@ -158,7 +158,7 @@ enum CLIArgumentRouter {
             return .defaultMDState
         case "--reconcile-editor-state":
             guard rest.count == 1, !rest[0].isEmpty else {
-                return .invalid(message: "Usage: FluxMarkdown --reconcile-editor-state <path>", mode: "--repair-quicklook")
+                return .invalid(message: "Usage: FluxMarkdown --reconcile-editor-state <path>", mode: "--reconcile-editor-state")
             }
             return .reconcileEditorState(baselinePath: rest[0])
         case "--quicklook-diagnostics":
@@ -527,6 +527,16 @@ enum QuickLookRegistration {
 
     static func validEditorState(_ state: [String: String]) -> Bool {
         state.allSatisfy { types.contains($0.key) && isValidBundleIdentifier($0.value) }
+    }
+
+    static func validEditorRoleMap(_ roles: [String: [String: String]]) -> Bool {
+        let validRoleNames: Set<String> = ["all", "viewer", "editor"]
+        return roles.allSatisfy { uti, roleMap in
+            types.contains(uti)
+                && roleMap.allSatisfy { roleName, bundleID in
+                    validRoleNames.contains(roleName) && isValidBundleIdentifier(bundleID)
+                }
+        }
     }
 
     enum EditorStateCaptureResult: Equatable {
@@ -1691,12 +1701,18 @@ enum QuickLookRegistration {
             }
         }
 
+        let hasPreRoles = json["preEditorRoles"] != nil && !(json["preEditorRoles"] is NSNull)
+        let hasPreEditors = json["preEditors"] != nil && !(json["preEditors"] is NSNull)
+        if hasPreRoles {
+            guard let roles = json["preEditorRoles"] as? [String: [String: String]],
+                  validEditorRoleMap(roles) else { return false }
+        }
+        if hasPreEditors {
+            guard let editors = json["preEditors"] as? [String: String],
+                  validEditorState(editors) else { return false }
+        }
         if !editorsRestored {
-            let hasPreRoles = json["preEditorRoles"] != nil && !(json["preEditorRoles"] is NSNull)
-            let hasPreEditors = json["preEditors"] != nil && !(json["preEditors"] is NSNull)
             guard hasPreRoles || hasPreEditors else { return false }
-            if hasPreRoles && !(json["preEditorRoles"] is [String: [String: String]]) { return false }
-            if hasPreEditors && !(json["preEditors"] is [String: String]) { return false }
         }
 
         return true
@@ -3605,19 +3621,24 @@ enum QuickLookRegistration {
         return []
     }
 
-    /// B05: Reconciles interrupted vendor-installer default Markdown editor takeovers from a
-    /// persisted pre-registration baseline JSON (either a unified schema-2 change ledger carrying
-    /// `preEditorRoles`/`preEditors` or a flat `[uti: bundleID]` snapshot captured from
-    /// `--default-md-state`). Under the shared global repair lock, restores ONLY roles currently
-    /// pointing to `com.xykong.Markdown` whose prior handler was a non-Flux app, preserves any
-    /// unrelated user choice untouched, and requires positive LaunchServices readback before success.
-    static func reconcileEditorBaseline(
+    enum EditorBaselineReconcileOutcome: Equatable {
+        case succeeded
+        case failed(stage: String, reason: IncidentReason)
+    }
+
+    /// B05 / H-03 / H-04 / H-14: Reconciles interrupted vendor-installer default Markdown editor
+    /// takeovers from a persisted pre-registration baseline JSON (either a validated schema-1/2
+    /// change ledger or a flat `[uti: bundleID]` snapshot captured from `--default-md-state`).
+    /// Uses the bounded regular-file reader under the shared global repair lock, validates schema,
+    /// restoration flags, UTIs, role names, and bundle IDs before honoring completion or restoring,
+    /// and returns a safe structured failure stage for CLI guidance and feedback reporting.
+    static func reconcileEditorBaselineDetailed(
         from baselineURL: URL,
         currentEditorProvider: ((String) -> String?)? = nil,
         setEditorProvider: ((String, String) -> OSStatus)? = nil,
         roleHandlersProvider: ((String) -> EditorRoleHandlers)? = nil,
         setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil
-    ) -> Bool {
+    ) -> EditorBaselineReconcileOutcome {
         let appIdentifier = "com.xykong.Markdown"
         let effectiveCurrent: (String) -> String? = currentEditorProvider ?? { currentEditor($0) }
         let effectiveSet: (String, String) -> OSStatus = setEditorProvider ?? { setEditor($0, $1) }
@@ -3635,42 +3656,84 @@ enum QuickLookRegistration {
             value?.caseInsensitiveCompare(appIdentifier) == .orderedSame
         }
 
-        let lockOutcome = withCoordinatedLedgerLock(for: baselineURL, createParentDirectory: false) { () -> Bool in
-            var st = stat()
-            guard Darwin.lstat(baselineURL.path, &st) == 0,
-                  (st.st_mode & S_IFMT) == S_IFREG,
-                  st.st_size >= 0,
-                  st.st_size <= Int64(maxLedgerBytes),
-                  let data = try? Data(contentsOf: baselineURL),
-                  let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return false
+        let lockOutcome = withCoordinatedLedgerLock(for: baselineURL, createParentDirectory: false) { () -> EditorBaselineReconcileOutcome in
+            let data: Data
+            switch readBoundedLedgerFile(at: baselineURL) {
+            case .data(let loaded):
+                data = loaded
+            case .missing, .unreadable:
+                return .failed(stage: "reconcile-read-baseline", reason: .operationFailed)
             }
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return .failed(stage: "reconcile-read-baseline", reason: .invalidInput)
+            }
+
+            let ledgerKeys: Set<String> = [
+                "schemaVersion", "transactionID", "transactionState",
+                "editorsRestored", "preEditorRoles", "preEditors"
+            ]
+            let isLedgerObject = !ledgerKeys.isDisjoint(with: rawObj.keys)
 
             let decodedRoles: [String: [String: String]]?
             let decodedLegacy: [String: String]?
-            let hasPreRoles = rawObj.keys.contains("preEditorRoles")
-            let hasPreEditors = rawObj.keys.contains("preEditors")
-            if hasPreRoles || hasPreEditors || rawObj.keys.contains("schemaVersion") {
-                if rawObj["editorsRestored"] as? Bool == true {
-                    return true
+            if isLedgerObject {
+                let classification = classifyRepairLedgerRecord(rawObj)
+                switch classification {
+                case .unsupportedSchema, .invalid:
+                    return .failed(stage: "reconcile-read-baseline", reason: .invalidInput)
+                case .committed, .active:
+                    break
                 }
-                decodedRoles = rawObj["preEditorRoles"] as? [String: [String: String]]
-                decodedLegacy = rawObj["preEditors"] as? [String: String]
-                if (!hasPreRoles && !hasPreEditors)
-                    || (hasPreRoles && decodedRoles == nil)
-                    || (hasPreEditors && decodedLegacy == nil) {
-                    return false
+                let editorsRestoredFlag: Bool?
+                if let rawRestored = rawObj["editorsRestored"] {
+                    guard let parsedBool = strictBool(rawRestored) else {
+                        return .failed(stage: "reconcile-read-baseline", reason: .invalidInput)
+                    }
+                    editorsRestoredFlag = parsedBool
+                } else {
+                    editorsRestoredFlag = nil
+                }
+
+                let hasPreRoles = rawObj["preEditorRoles"] != nil && !(rawObj["preEditorRoles"] is NSNull)
+                let hasPreEditors = rawObj["preEditors"] != nil && !(rawObj["preEditors"] is NSNull)
+                if hasPreRoles {
+                    guard let roles = rawObj["preEditorRoles"] as? [String: [String: String]],
+                          validEditorRoleMap(roles) else {
+                        return .failed(stage: "reconcile-read-baseline", reason: .invalidInput)
+                    }
+                    decodedRoles = roles
+                } else {
+                    decodedRoles = nil
+                }
+                if hasPreEditors {
+                    guard let editors = rawObj["preEditors"] as? [String: String],
+                          validEditorState(editors) else {
+                        return .failed(stage: "reconcile-read-baseline", reason: .invalidInput)
+                    }
+                    decodedLegacy = editors
+                } else {
+                    decodedLegacy = nil
+                }
+
+                if case .committed = classification {
+                    return .succeeded
+                }
+                if editorsRestoredFlag == true {
+                    return .succeeded
+                }
+                guard decodedRoles != nil || decodedLegacy != nil else {
+                    return .failed(stage: "reconcile-read-baseline", reason: .invalidInput)
                 }
             } else {
                 guard let flat = rawObj as? [String: String], validEditorState(flat) else {
-                    return false
+                    return .failed(stage: "reconcile-read-baseline", reason: .invalidInput)
                 }
                 decodedRoles = nil
                 decodedLegacy = flat
             }
 
-            let roleUTIs: Set<String> = decodedRoles.map { Set($0.keys.filter { types.contains($0) }) } ?? []
-            let legacyUTIs: Set<String> = decodedLegacy.map { Set($0.keys.filter { types.contains($0) }) } ?? []
+            let roleUTIs: Set<String> = decodedRoles.map { Set($0.keys) } ?? []
+            let legacyUTIs: Set<String> = decodedLegacy.map { Set($0.keys) } ?? []
             let coveredUTIs = roleUTIs.union(legacyUTIs)
             var allOK = true
 
@@ -3729,15 +3792,31 @@ enum QuickLookRegistration {
                     _ = effectiveSet
                 }
             }
-            return allOK
+            return allOK ? .succeeded : .failed(stage: "reconcile-restore-failed", reason: .operationFailed)
         }
 
         switch lockOutcome {
-        case .acquired(let ok):
-            return ok
+        case .acquired(let result):
+            return result
         case .lockBusy, .lockFailed:
-            return false
+            return .failed(stage: "reconcile-lock-busy", reason: .operationFailed)
         }
+    }
+
+    static func reconcileEditorBaseline(
+        from baselineURL: URL,
+        currentEditorProvider: ((String) -> String?)? = nil,
+        setEditorProvider: ((String, String) -> OSStatus)? = nil,
+        roleHandlersProvider: ((String) -> EditorRoleHandlers)? = nil,
+        setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil
+    ) -> Bool {
+        reconcileEditorBaselineDetailed(
+            from: baselineURL,
+            currentEditorProvider: currentEditorProvider,
+            setEditorProvider: setEditorProvider,
+            roleHandlersProvider: roleHandlersProvider,
+            setRoleHandlerProvider: setRoleHandlerProvider
+        ) == .succeeded
     }
 
     static func repairCurrentApp(editors: [String: String]? = nil) -> QuickLookRepairResult {

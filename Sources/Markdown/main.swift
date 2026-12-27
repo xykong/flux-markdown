@@ -46,8 +46,19 @@ case .defaultMDState:
     }
 
 case .reconcileEditorState(let baselinePath):
-    let ok = QuickLookRegistration.reconcileEditorBaseline(from: URL(fileURLWithPath: baselinePath))
-    exit(ok ? 0 : 1)
+    let lang = AppearancePreference.readOnlyUILanguage()
+    switch QuickLookRegistration.reconcileEditorBaselineDetailed(from: URL(fileURLWithPath: baselinePath)) {
+    case .succeeded:
+        exit(0)
+    case .failed(let stage, let reason):
+        let errText = CLIErrorGuidance.formatReconcileEditorStateFailure(
+            stage: stage,
+            reason: reason,
+            languagePreference: lang
+        )
+        _ = CLITerminalIO.writeBounded(Data(errText.utf8), to: STDERR_FILENO)
+        exit(1)
+    }
 
 case .repairQuickLook(let editorStateJSON):
     let lang = AppearancePreference.readOnlyUILanguage()

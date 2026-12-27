@@ -808,6 +808,14 @@ final class UsageTelemetryWriteCoordinator: ObservableObject {
     struct FailedWriteState: Equatable {
         let requestedEnabled: Bool
         let failureCount: Int
+        let incident: ErrorIncident
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.requestedEnabled == rhs.requestedEnabled
+                && lhs.failureCount == rhs.failureCount
+                && lhs.incident.id == rhs.incident.id
+                && lhs.incident.stage == rhs.incident.stage
+        }
     }
 
     @Published private(set) var inFlightRequestedByKey: [ObjectIdentifier: Bool] = [:]
@@ -877,16 +885,31 @@ final class UsageTelemetryWriteCoordinator: ObservableObject {
         }
     }
 
-    func finishWrite(requestedEnabled: Bool, saved: Bool, for telemetry: UsageTelemetry) {
+    @discardableResult
+    func finishWrite(requestedEnabled: Bool, saved: Bool, for telemetry: UsageTelemetry) -> FailedWriteState? {
         let key = ObjectIdentifier(telemetry)
         inFlightRequestedByKey.removeValue(forKey: key)
+        let resultingFailure: FailedWriteState?
         if saved {
             failedWriteByKey.removeValue(forKey: key)
+            resultingFailure = nil
         } else {
             let prev = failedWriteByKey[key]?.failureCount ?? 0
-            failedWriteByKey[key] = FailedWriteState(requestedEnabled: requestedEnabled, failureCount: prev + 1)
+            // H-15: Capture the safe incident once per failed write attempt and retain it in the
+            // shared coordinator so BOTH the alert and any reopened Settings inline notice share
+            // the original failed attempt without triggering another preference write.
+            let stage = requestedEnabled ? "usage-enable" : "usage-disable"
+            let incident = ErrorFeedback.capture(.usageSettings, stage: stage, useCachedPreferences: true)
+            let state = FailedWriteState(
+                requestedEnabled: requestedEnabled,
+                failureCount: prev + 1,
+                incident: incident
+            )
+            failedWriteByKey[key] = state
+            resultingFailure = state
         }
         notifyObservers(for: telemetry, event: .writeFinished(saved: saved))
+        return resultingFailure
     }
 
     func clearFailedWrite(for telemetry: UsageTelemetry) {
@@ -916,6 +939,8 @@ final class UsageTelemetrySettingController: ObservableObject {
         }
     }
     @Published private(set) var lastFailedWrite: UsageTelemetryWriteCoordinator.FailedWriteState?
+    @Published var includeFailedWriteDiagnostics = true
+    var failedWriteReportHandlerForTesting: ((IncidentDraft, Bool) -> Void)?
 
     private let telemetry: UsageTelemetry
     private let writeCoordinator: UsageTelemetryWriteCoordinator
@@ -962,6 +987,7 @@ final class UsageTelemetrySettingController: ObservableObject {
                 UsageTelemetry.showPreferenceFailure(
                     requestedEnabled: requested,
                     telemetry: telemetry,
+                    incident: MainActor.assumeIsolated { resolvedCoordinator.failedWrite(for: telemetry)?.incident },
                     retryActionOverride: {
                         Task { @MainActor in
                             guard let retryAttempt = resolvedCoordinator.beginWriteWithAttempt(
@@ -970,7 +996,7 @@ final class UsageTelemetrySettingController: ObservableObject {
                             ) else { return }
                             resolvedWriteEnabled(requested) { saved in
                                 Task { @MainActor in
-                                    resolvedCoordinator.finishWrite(
+                                    _ = resolvedCoordinator.finishWrite(
                                         requestedEnabled: requested,
                                         saved: saved,
                                         for: telemetry
@@ -1113,6 +1139,24 @@ final class UsageTelemetrySettingController: ObservableObject {
         draft.includeDiagnostics = includeUnavailableDiagnostics
         unavailableDraft = draft
         return draft
+    }
+
+    func reportFailedWrite(review: Bool) {
+        guard let failedWrite = lastFailedWrite ?? writeCoordinator.failedWrite(for: telemetry) else { return }
+        let draft = IncidentDraft(failedWrite.incident)
+        draft.includeDocument = false
+        draft.materialContext = nil
+        draft.includeDiagnostics = includeFailedWriteDiagnostics
+        if let handler = failedWriteReportHandlerForTesting {
+            handler(draft, review)
+            return
+        }
+        ErrorFeedback.report(draft, review: review, failure: { ErrorFeedback.showDraft($0, failed: true) })
+    }
+
+    func dismissFailedWrite() {
+        writeCoordinator.clearFailedWrite(for: telemetry)
+        lastFailedWrite = nil
     }
 
     func applyEnabled(_ newValue: Bool) {
@@ -1305,17 +1349,41 @@ struct UsageTelemetrySetting: View {
                 .disabled(!isEnabledFlag)
             }
             if let failedWrite = controller.lastFailedWrite {
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text(NSLocalizedString("Your previous usage statistics change could not be saved.", comment: "Unresolved telemetry write failure"))
                         .font(.caption)
                         .foregroundColor(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button(NSLocalizedString("Try Again", comment: "Retry failed telemetry preference change")) {
-                        applyEnabled(failedWrite.requestedEnabled)
+                    Text(ErrorFeedback.disclosure)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Toggle(ErrorFeedback.text("Include diagnostics"), isOn: $controller.includeFailedWriteDiagnostics)
+                        .font(.caption)
+                        .disabled(controller.isUpdating)
+                    HStack(spacing: 8) {
+                        Button(NSLocalizedString("Try Again", comment: "Retry failed telemetry preference change")) {
+                            applyEnabled(failedWrite.requestedEnabled)
+                        }
+                        .disabled(controller.isUpdating)
+                        Button(ErrorFeedback.text("Report This Problem")) {
+                            controller.reportFailedWrite(review: false)
+                        }
+                        .disabled(controller.isUpdating)
+                        Button(ErrorFeedback.text("Review Feedback…")) {
+                            controller.reportFailedWrite(review: true)
+                        }
+                        .disabled(controller.isUpdating)
+                        Button(ErrorFeedback.text("Dismiss")) {
+                            controller.dismissFailedWrite()
+                        }
+                        .disabled(controller.isUpdating)
                     }
                     .controlSize(.small)
-                    .disabled(controller.isUpdating)
                 }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
             }
             Text(NSLocalizedString("Share a random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. Uploads occur at most hourly while in use.", comment: "Telemetry disclosure"))
                 .font(.caption).foregroundColor(.secondary)
@@ -1365,6 +1433,7 @@ final class AppRelaunchCoordinator: ObservableObject {
     private let presentFailure: (ErrorIncident, String, @escaping () -> Void) -> Void
     private let presentHistoryWarning: (ErrorIncident, Bool, @escaping () -> Void) -> Void
     private let deferLaunchUntilTerminationConfirmed: Bool
+    private let synchronizeStandardDefaults: () -> Bool
 
     init(
         flushPreferences: ((@escaping (Bool) -> Void) -> Void)? = nil,
@@ -1386,7 +1455,8 @@ final class AppRelaunchCoordinator: ObservableObject {
                 recovery: proceed
             )
         },
-        deferLaunchUntilTerminationConfirmed: Bool = false
+        deferLaunchUntilTerminationConfirmed: Bool = false,
+        synchronizeStandardDefaults: @escaping () -> Bool = { UserDefaults.standard.synchronize() }
     ) {
         if let flushPreferencesDetailed {
             self.flushPreferencesDetailed = flushPreferencesDetailed
@@ -1410,12 +1480,30 @@ final class AppRelaunchCoordinator: ObservableObject {
         self.presentFailure = presentFailure
         self.presentHistoryWarning = presentHistoryWarning
         self.deferLaunchUntilTerminationConfirmed = deferLaunchUntilTerminationConfirmed
+        self.synchronizeStandardDefaults = synchronizeStandardDefaults
+    }
+
+    private func presentPreferenceSaveFailure() {
+        activeRequestID = nil
+        awaitingHistoryWarningRequestID = nil
+        isRelaunching = false
+        pendingConfirmedBundleURL = nil
+        let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
+        presentFailure(incident, "Try Again") { [weak self] in
+            self?.requestRelaunch()
+        }
     }
 
     private func continueRelaunchAfterPreferencesSaved(requestID: UUID) {
         guard activeRequestID == requestID else { return }
         isRelaunching = true
-        UserDefaults.standard.synchronize()
+        // H-13: Gate both deferred and immediate relaunch branches on standard UserDefaults
+        // synchronization so unconfirmed standard-domain selections route through preference-save
+        // recovery instead of relaunching with unconfirmed settings.
+        guard synchronizeStandardDefaults() else {
+            presentPreferenceSaveFailure()
+            return
+        }
         let bundleURL = Bundle.main.bundleURL
         if deferLaunchUntilTerminationConfirmed {
             // Defer launching the replacement instance until `applicationShouldTerminate`
@@ -1505,6 +1593,13 @@ final class AppRelaunchCoordinator: ObservableObject {
     func launchPendingReplacementAfterConfirmedTermination(completion: @escaping (Bool) -> Void) {
         guard let bundleURL = pendingConfirmedBundleURL else {
             completion(true)
+            return
+        }
+        // H-13: Re-verify standard-domain synchronization right before launching the replacement
+        // after confirmed termination so unconfirmed selections cancel quit and present recovery.
+        guard synchronizeStandardDefaults() else {
+            presentPreferenceSaveFailure()
+            completion(false)
             return
         }
         pendingConfirmedBundleURL = nil

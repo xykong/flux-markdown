@@ -1867,16 +1867,20 @@ enum CLIErrorGuidance {
         if mode == "--export-pdf" {
             lines.append(summary(kind: .exportPDF, stage: .validateArguments, reason: .invalidInput, languagePreference: languagePreference))
         } else if mode == "--repair-quicklook"
+                    || mode == "--reconcile-editor-state"
                     || mode == "--quicklook-self-test"
                     || mode == "--quicklook-diagnostics"
                     || mode == "--default-md-state"
                     || mode == "--register-only" {
-            // H34-16: Distinguish each rejected Quick Look CLI mode with its own validation stage
-            // and mode-specific retry command so self-test argument errors never mislabel the stage
-            // as repair or suggest running `--repair-quicklook`.
+            // H34-16 & H-04: Distinguish each rejected Quick Look CLI mode with its own validation
+            // stage and mode-specific retry command so reconciliation or self-test argument errors
+            // never mislabel the stage as repair or suggest running `--repair-quicklook`.
             let validationStage: String
             let nextStepKey: String
             switch mode {
+            case "--reconcile-editor-state":
+                validationStage = "reconcile-validate-arguments"
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --reconcile-editor-state <path>` with a readable baseline file."
             case "--quicklook-self-test":
                 validationStage = "self-test-validate-arguments"
                 nextStepKey = "Check the command syntax and retry `FluxMarkdown --quicklook-self-test` with a valid UUID after `--probe-token` or without the option."
@@ -1938,6 +1942,43 @@ enum CLIErrorGuidance {
             """)
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// H-04: Formats localized, path-free failure guidance and contextual feedback summary for
+    /// `--reconcile-editor-state` failures (lock busy, unreadable/malformed baseline, or handler
+    /// restoration failure) directing retries back to `--reconcile-editor-state <path>`.
+    static func formatReconcileEditorStateFailure(
+        stage: String,
+        reason: IncidentReason,
+        languagePreference: String? = nil
+    ) -> String {
+        var incident = ErrorIncident(
+            kind: .quickLook,
+            source: .cli,
+            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
+            stage: stage
+        )
+        incident.reason = reason
+        let nextStepKey: String
+        switch stage {
+        case "reconcile-lock-busy":
+            nextStepKey = "Another Quick Look repair or editor reconciliation is currently holding the lock. Wait a moment and retry `FluxMarkdown --reconcile-editor-state <path>`."
+        case "reconcile-restore-failed":
+            nextStepKey = "Could not restore all default Markdown editor handlers from the baseline. Check your default app settings in Finder and retry `FluxMarkdown --reconcile-editor-state <path>`."
+        default:
+            nextStepKey = "Could not read or validate the editor baseline file. Check that the file exists, is readable, and contains a valid baseline, then retry `FluxMarkdown --reconcile-editor-state <path>`."
+        }
+        let nextStep = localized(nextStepKey, languagePreference: languagePreference)
+        let nextLabel = localized("Next step:", languagePreference: languagePreference)
+        let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
+        let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
+        return """
+        Stage: \(stage)
+        \(nextLabel) \(nextStep)
+        \(reportLabel) \(incident.feedbackURL().absoluteString)
+        \(summaryLabel)
+        \(incident.report)
+        """ + "\n"
     }
 
     /// Formats localized validation-stage Quick Look incident guidance for an invalid `--editor-state` JSON snapshot

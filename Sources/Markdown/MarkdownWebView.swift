@@ -206,10 +206,12 @@ struct MarkdownWebView: NSViewRepresentable {
             expectedOrigin: URL,
             clickArrivalSequence: UInt64? = nil,
             requestedTargetURL: URL? = nil,
-            canonicalTargetPath: String? = nil
+            canonicalTargetPath: String? = nil,
+            onFinished: (() -> Void)? = nil
         ) {
             let effectiveRequestedTarget = requestedTargetURL ?? url
             let present: (ErrorIncident) -> Void = { [weak self] incident in
+                defer { onFinished?() }
                 guard let self,
                       self.errorRegistry.scope == expectedScope,
                       self.currentFileURL == expectedOrigin,
@@ -230,7 +232,10 @@ struct MarkdownWebView: NSViewRepresentable {
             DocumentOpenSupport.classifyOpenFailureAsync(error, for: url) { [weak self] kind, reason in
                 guard let self,
                       self.errorRegistry.scope == expectedScope,
-                      self.currentFileURL == expectedOrigin else { return }
+                      self.currentFileURL == expectedOrigin else {
+                    onFinished?()
+                    return
+                }
                 let incident = self.errorRegistry.nativeFailure(kind, error: error, reason: reason)
                 present(incident)
             }
@@ -743,25 +748,55 @@ struct MarkdownWebView: NSViewRepresentable {
             let handler: (String) -> Void
             let onCancel: (() -> Void)?
         }
-        private var inFlightCanonicalLookupsByPath: [String: [CanonicalLookupWaiterEntry]] = [:]
+        private struct CanonicalLookupKey: Hashable {
+            let path: String
+            let identityGeneration: UInt64
+        }
+        private struct CanonicalLookupFlight {
+            let workerToken: UUID
+            var waiters: [CanonicalLookupWaiterEntry]
+        }
+        private var inFlightCanonicalLookupsByKey: [CanonicalLookupKey: CanonicalLookupFlight] = [:]
         internal var tsvCanonicalGraceSecondsForTesting: TimeInterval?
         internal var activeCanonicalLookupWorkerCountForTesting: Int { canonicalLookupLimiter.activeCountForTesting }
         internal var retainedCanonicalLookupWaiterCountForTesting: Int {
             canonicalLookupStateLock.lock()
             defer { canonicalLookupStateLock.unlock() }
-            return inFlightCanonicalLookupsByPath.values.reduce(0) { $0 + $1.count }
+            return inFlightCanonicalLookupsByKey.values.reduce(0) { $0 + $1.waiters.count }
         }
         /// Per-coordinator identity used to atomically claim store-backed position/search requests
         /// before evaluating JavaScript so two windows of the same file never both execute them (H34-05).
         private let coordinatorClaimantID = UUID()
-        /// Per-requested-target latest link click sequence so a stalled earlier click never surfaces
-        /// an open failure after a newer click for the same target already succeeded (H34-08).
-        private var latestLinkClickSequenceByTargetPath: [String: UInt64] = [:]
+        /// H34-08 & H-16: Per-requested-target active link click tracking so a stalled earlier click
+        /// never surfaces an open failure after a newer click for the same target succeeded, while
+        /// settled targets are pruned as soon as all in-flight attempts for that target finish.
+        private struct ActiveLinkClickTrack {
+            var latestSequence: UInt64
+            var activeCount: Int
+        }
+        private var latestLinkClickSequenceByTargetPath: [String: ActiveLinkClickTrack] = [:]
+        internal var retainedLinkClickTargetCountForTesting: Int {
+            latestLinkClickSequenceByTargetPath.count
+        }
 
-        private func recordLinkClickSequence(_ seq: UInt64, for requestedTargetURL: URL) {
+        private func beginLinkClickSequence(_ seq: UInt64, for requestedTargetURL: URL) {
             let key = requestedTargetURL.standardizedFileURL.path
-            if seq > (latestLinkClickSequenceByTargetPath[key] ?? 0) {
-                latestLinkClickSequenceByTargetPath[key] = seq
+            var track = latestLinkClickSequenceByTargetPath[key] ?? ActiveLinkClickTrack(latestSequence: seq, activeCount: 0)
+            if seq > track.latestSequence {
+                track.latestSequence = seq
+            }
+            track.activeCount += 1
+            latestLinkClickSequenceByTargetPath[key] = track
+        }
+
+        private func endLinkClickSequence(for requestedTargetURL: URL) {
+            let key = requestedTargetURL.standardizedFileURL.path
+            guard var track = latestLinkClickSequenceByTargetPath[key] else { return }
+            track.activeCount -= 1
+            if track.activeCount <= 0 {
+                latestLinkClickSequenceByTargetPath.removeValue(forKey: key)
+            } else {
+                latestLinkClickSequenceByTargetPath[key] = track
             }
         }
 
@@ -771,7 +806,7 @@ struct MarkdownWebView: NSViewRepresentable {
             canonicalPath: String? = nil
         ) -> Bool {
             let key = requestedTargetURL.standardizedFileURL.path
-            if let latest = latestLinkClickSequenceByTargetPath[key], seq < latest {
+            if let track = latestLinkClickSequenceByTargetPath[key], seq < track.latestSequence {
                 return false
             }
             if !AppDelegate.isRequestedURLArrivalCurrent(seq, for: key) {
@@ -783,32 +818,33 @@ struct MarkdownWebView: NSViewRepresentable {
             return true
         }
 
-        /// Coalesces physical canonical path lookups per standardized URL under `canonicalLookupLimiter`
-        /// so repeated retries on a stalled volume never accumulate blocked worker tasks or obsolete
-        /// waiter closures (H34-07, H-24). Passing a `slotKey` replaces any prior waiter for that
-        /// logical slot so repeated renders keep at most one subscriber per URL generation.
+        /// Coalesces physical canonical path lookups per `(standardizedPath, identityGeneration)` under
+        /// `canonicalLookupLimiter` so repeated retries on a stalled volume never accumulate blocked
+        /// worker tasks or obsolete waiter closures, and a delayed lookup from an invalidated symlink
+        /// target can never deliver its stale path to or detach a newer generation's lookup (H34-07, H-24, H-09).
         @discardableResult
         private func requestCoalescedCanonicalPathLookup(
             for url: URL,
+            identityGeneration: UInt64,
             slotKey: String? = nil,
             onCancel: (() -> Void)? = nil,
             resolver: @escaping (URL) -> String,
             completion: @escaping (String) -> Void
         ) -> UUID? {
-            let key = url.standardizedFileURL.path
+            let key = CanonicalLookupKey(path: url.standardizedFileURL.path, identityGeneration: identityGeneration)
             let waiterID = UUID()
             let entry = CanonicalLookupWaiterEntry(id: waiterID, slotKey: slotKey, handler: completion, onCancel: onCancel)
             var replacedCancellations: [() -> Void] = []
             canonicalLookupStateLock.lock()
-            if var waiters = inFlightCanonicalLookupsByPath[key] {
+            if var flight = inFlightCanonicalLookupsByKey[key] {
                 if let slotKey {
-                    for existing in waiters where existing.slotKey == slotKey {
+                    for existing in flight.waiters where existing.slotKey == slotKey {
                         if let cancel = existing.onCancel { replacedCancellations.append(cancel) }
                     }
-                    waiters.removeAll { $0.slotKey == slotKey }
+                    flight.waiters.removeAll { $0.slotKey == slotKey }
                 }
-                waiters.append(entry)
-                inFlightCanonicalLookupsByPath[key] = waiters
+                flight.waiters.append(entry)
+                inFlightCanonicalLookupsByKey[key] = flight
                 canonicalLookupStateLock.unlock()
                 for cancel in replacedCancellations { cancel() }
                 return waiterID
@@ -817,7 +853,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 canonicalLookupStateLock.unlock()
                 return nil
             }
-            inFlightCanonicalLookupsByPath[key] = [entry]
+            let workerToken = UUID()
+            inFlightCanonicalLookupsByKey[key] = CanonicalLookupFlight(workerToken: workerToken, waiters: [entry])
             canonicalLookupStateLock.unlock()
 
             DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -825,7 +862,13 @@ struct MarkdownWebView: NSViewRepresentable {
                 let resolved = resolver(url)
                 guard let self else { return }
                 self.canonicalLookupStateLock.lock()
-                let waiters = self.inFlightCanonicalLookupsByPath.removeValue(forKey: key) ?? []
+                let waiters: [CanonicalLookupWaiterEntry]
+                if let current = self.inFlightCanonicalLookupsByKey[key], current.workerToken == workerToken {
+                    self.inFlightCanonicalLookupsByKey.removeValue(forKey: key)
+                    waiters = current.waiters
+                } else {
+                    waiters = []
+                }
                 self.canonicalLookupStateLock.unlock()
                 for waiter in waiters {
                     waiter.handler(resolved)
@@ -834,12 +877,20 @@ struct MarkdownWebView: NSViewRepresentable {
             return waiterID
         }
 
-        private func cancelCanonicalLookupWaiter(_ waiterID: UUID, for url: URL) {
-            let key = url.standardizedFileURL.path
+        private func hasInFlightCanonicalLookup(for url: URL, identityGeneration: UInt64) -> Bool {
+            let key = CanonicalLookupKey(path: url.standardizedFileURL.path, identityGeneration: identityGeneration)
             canonicalLookupStateLock.lock()
-            if var waiters = inFlightCanonicalLookupsByPath[key] {
-                waiters.removeAll { $0.id == waiterID }
-                inFlightCanonicalLookupsByPath[key] = waiters
+            defer { canonicalLookupStateLock.unlock() }
+            guard let flight = inFlightCanonicalLookupsByKey[key] else { return false }
+            return !flight.waiters.isEmpty
+        }
+
+        private func cancelCanonicalLookupWaiter(_ waiterID: UUID, for url: URL, identityGeneration: UInt64) {
+            let key = CanonicalLookupKey(path: url.standardizedFileURL.path, identityGeneration: identityGeneration)
+            canonicalLookupStateLock.lock()
+            if var flight = inFlightCanonicalLookupsByKey[key] {
+                flight.waiters.removeAll { $0.id == waiterID }
+                inFlightCanonicalLookupsByKey[key] = flight
             }
             canonicalLookupStateLock.unlock()
         }
@@ -847,13 +898,16 @@ struct MarkdownWebView: NSViewRepresentable {
         private func clearAllCanonicalLookupWaiters() {
             var cancellations: [() -> Void] = []
             canonicalLookupStateLock.lock()
-            for key in inFlightCanonicalLookupsByPath.keys {
-                for entry in inFlightCanonicalLookupsByPath[key] ?? [] {
+            // H-09: Detach every old entry completely so a newly started identity generation
+            // never joins an emptied obsolete entry or receives a delayed previous symlink target.
+            let oldFlights = inFlightCanonicalLookupsByKey
+            inFlightCanonicalLookupsByKey.removeAll()
+            canonicalLookupStateLock.unlock()
+            for flight in oldFlights.values {
+                for entry in flight.waiters {
                     if let cancel = entry.onCancel { cancellations.append(cancel) }
                 }
-                inFlightCanonicalLookupsByPath[key] = []
             }
-            canonicalLookupStateLock.unlock()
             for cancel in cancellations { cancel() }
         }
         private var activeDiskReadTimeoutWorkItem: DispatchWorkItem?
@@ -1255,6 +1309,7 @@ struct MarkdownWebView: NSViewRepresentable {
         internal func setCanonicalFilePathForTesting(_ path: String?) {
             currentCanonicalFilePath = path
         }
+        internal var currentCanonicalFilePathForTesting: String? { currentCanonicalFilePath }
         internal func bindForTesting(webView: NativeMagnifyingWebView, fileURL: URL?, rendererReady: Bool = true) {
             if currentFileURL != fileURL {
                 documentURLIdentityGeneration &+= 1
@@ -1848,7 +1903,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 let lookupGen = canonicalLookupGeneration
                 let resolver = canonicalPathResolverForTesting ?? { DocumentOpenSupport.canonicalPhysicalPath(for: $0) }
                 let slotKey = "position:\(capturedURLIdentityGen)"
-                _ = requestCoalescedCanonicalPathLookup(for: fileURL, slotKey: slotKey, resolver: resolver) { [weak self, weak webView] resolved in
+                _ = requestCoalescedCanonicalPathLookup(for: fileURL, identityGeneration: capturedURLIdentityGen, slotKey: slotKey, resolver: resolver) { [weak self, weak webView] resolved in
                     DispatchQueue.main.async {
                         guard let self, let webView,
                               self.canonicalLookupGeneration == lookupGen,
@@ -3536,6 +3591,8 @@ struct MarkdownWebView: NSViewRepresentable {
                     notice.removeFromSuperview()
                 }
                 documentURLIdentityGeneration &+= 1
+                clearAllCanonicalLookupWaiters()
+                latestLinkClickSequenceByTargetPath.removeAll()
                 currentFileURL = fileURL
                 // Track any queued position & search handoffs from initial binding WITHOUT calling
                 // synchronous `resolvingSymlinksInPath()` on the UI thread (H9-05, H10-06, H12-23).
@@ -3574,7 +3631,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         let capturedURLIdentityGen = documentURLIdentityGeneration
                         let resolver = canonicalPathResolverForTesting ?? { DocumentOpenSupport.canonicalPhysicalPath(for: $0) }
                         let slotKey = "position-init:\(capturedURLIdentityGen)"
-                        _ = requestCoalescedCanonicalPathLookup(for: url, slotKey: slotKey, resolver: resolver) { [weak self] resolved in
+                        _ = requestCoalescedCanonicalPathLookup(for: url, identityGeneration: capturedURLIdentityGen, slotKey: slotKey, resolver: resolver) { [weak self] resolved in
                             DispatchQueue.main.async {
                                 guard let self,
                                       self.canonicalLookupGeneration == lookupGen,
@@ -3939,7 +3996,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     // AND replacing any obsolete render waiter slot so retained closures stay bounded.
                     if let url = fileURL, let self, self.analysisWorkerLimiter.hasAvailableCapacity {
                         let slotKey = "late-bind:\(capturedURLIdentityGen)"
-                        _ = self.requestCoalescedCanonicalPathLookup(for: url, slotKey: slotKey, resolver: canonicalPathResolver) { [weak self] resolved in
+                        _ = self.requestCoalescedCanonicalPathLookup(for: url, identityGeneration: capturedURLIdentityGen, slotKey: slotKey, resolver: canonicalPathResolver) { [weak self] resolved in
                             Task { @MainActor [weak self] in
                                 guard let self,
                                       self.currentFileURL == url,
@@ -3963,7 +4020,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     // a removable grace-period waiter that unregisters immediately when the brief
                     // grace ends so stalled TSV reloads never accumulate locks/semaphores or closures.
                     let lateSlotKey = "late-bind:\(capturedURLIdentityGen)"
-                    _ = self.requestCoalescedCanonicalPathLookup(for: url, slotKey: lateSlotKey, resolver: canonicalPathResolver) { [weak self] resolved in
+                    _ = self.requestCoalescedCanonicalPathLookup(for: url, identityGeneration: capturedURLIdentityGen, slotKey: lateSlotKey, resolver: canonicalPathResolver) { [weak self] resolved in
                         Task { @MainActor [weak self] in
                             guard let self,
                                   self.currentFileURL == url,
@@ -3986,6 +4043,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     let graceSlotKey = "tsv-grace:\(capturedURLIdentityGen)"
                     let graceWaiterID = self.requestCoalescedCanonicalPathLookup(
                         for: url,
+                        identityGeneration: capturedURLIdentityGen,
                         slotKey: graceSlotKey,
                         onCancel: {
                             valueLock.lock()
@@ -4014,7 +4072,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         settledEarly = true
                         resolvedCanonicalPath = earlyResolved
                         valueLock.unlock()
-                        self.cancelCanonicalLookupWaiter(graceWaiterID, for: url)
+                        self.cancelCanonicalLookupWaiter(graceWaiterID, for: url, identityGeneration: capturedURLIdentityGen)
                     } else {
                         resolvedCanonicalPath = nil
                     }
@@ -5944,8 +6002,8 @@ struct MarkdownWebView: NSViewRepresentable {
             pendingUnverifiedWriteWhileReading = false
         }
 
-        internal func triggerReloadFromDiskForTesting(url: URL, force: Bool = true, completion: ((Bool?) -> Void)? = nil) {
-            reloadFromDisk(url: url, force: force, completion: completion)
+        internal func triggerReloadFromDiskForTesting(url: URL, force: Bool = true, isReconciliation: Bool = false, completion: ((Bool?) -> Void)? = nil) {
+            reloadFromDisk(url: url, force: force, isReconciliation: isReconciliation, completion: completion)
         }
 
         private func reloadFromDisk(url: URL, force: Bool = false, isReconciliation: Bool = false, isUnverifiedWrite: Bool = false, internalRetryCount: Int = 0, completion: ((Bool?) -> Void)? = nil) {
@@ -6135,11 +6193,11 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.lastKnownFileSize = rev.size
                             self.lastKnownFileModificationDate = rev.modificationDate
                             self.hostFileMonitor.updateKnownRevision(rev)
-                            // H-15: When a same-URL reload adopts a new disk revision (e.g. a
-                            // symlinked parent directory retargeted from A -> B), invalidate the
-                            // cached physical canonical path and prior identity waiters so render
-                            // analysis refreshes the physical identity off-main for the new revision!
-                            if previousKnownRev == nil || rev != previousKnownRev {
+                            // H-15 & H-10: Invalidate the cached physical canonical path and prior
+                            // identity waiters ONLY when a real disk revision change occurs (not on
+                            // the initial `previousKnownRev == nil` baseline read where an initial
+                            // canonical lookup for the same document may still be resolving!).
+                            if let prevRev = previousKnownRev, rev != prevRev {
                                 self.currentCanonicalFilePath = nil
                                 self.committedDOMCanonicalPath = nil
                                 self.canonicalLookupGeneration &+= 1
@@ -6169,6 +6227,39 @@ struct MarkdownWebView: NSViewRepresentable {
                                 for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
                                     where !n.isFallbackOverlay && n.failureKind == .reload {
                                     n.removeFromSuperview()
+                                }
+                            }
+                            // H-10: If the mounted render still lacks a canonical binding (e.g. a
+                            // slow TSV lookup exceeded grace or was dropped) and no lookup is in
+                            // flight for this identity generation, start one fresh late-bind lookup!
+                            let activeIdentityGen = self.documentURLIdentityGeneration
+                            if self.currentCanonicalFilePath == nil,
+                               self.committedDOMCanonicalPath == nil,
+                               self.isDOMMountedForCurrentURL,
+                               !self.hasInFlightCanonicalLookup(for: url, identityGeneration: activeIdentityGen),
+                               self.analysisWorkerLimiter.hasAvailableCapacity {
+                                let resolver = self.canonicalPathResolverForTesting ?? { ReadingJourneyStore.path($0) }
+                                let lateSlotKey = "late-bind:\(activeIdentityGen)"
+                                _ = self.requestCoalescedCanonicalPathLookup(
+                                    for: url,
+                                    identityGeneration: activeIdentityGen,
+                                    slotKey: lateSlotKey,
+                                    resolver: resolver
+                                ) { [weak self] resolved in
+                                    Task { @MainActor [weak self] in
+                                        guard let self,
+                                              self.currentFileURL == url,
+                                              self.documentURLIdentityGeneration == activeIdentityGen else { return }
+                                        if self.currentCanonicalFilePath == nil {
+                                            self.currentCanonicalFilePath = resolved
+                                        }
+                                        if let liveWebView = self.currentWebView,
+                                           self.committedDOMFileURL == url,
+                                           self.committedDOMCanonicalPath == nil,
+                                           self.isDOMMountedForCurrentURL {
+                                            self.bindResolvedCanonicalPathToCurrentRender(resolved, for: url, in: liveWebView)
+                                        }
+                                    }
                                 }
                             }
                             settleCompletionOnce(true)
@@ -6324,35 +6415,54 @@ struct MarkdownWebView: NSViewRepresentable {
                         // a retargeted symlink (`current.md`: A -> B) or newer URL/link open always
                         // supersedes an earlier slow callback for the same requested path!
                         let requestedTargetPath = targetURL.standardizedFileURL.path
-                        self.recordLinkClickSequence(clickArrivalSeq, for: targetURL)
+                        self.beginLinkClickSequence(clickArrivalSeq, for: targetURL)
                         AppDelegate.recordRequestedURLArrival(clickArrivalSeq, for: requestedTargetPath)
+                        var didFinishClickTrack = false
+                        let finishClickTrack: () -> Void = { [weak self] in
+                            guard !didFinishClickTrack else { return }
+                            didFinishClickTrack = true
+                            self?.endLinkClickSequence(for: targetURL)
+                        }
                         // Avoid synchronous symlink resolution on the main thread: use cached origin canonical
                         // path and resolve target (and missing origin path) off-main before updating stores (H11-11).
                         let cachedOriginCanonical = self.currentCanonicalFilePath
                         DocumentOpenSupport.resolveForOpeningWithCanonicalPathAsync(targetURL) { [weak self] result in
                             guard let self,
                                   self.errorRegistry.scope == expectedScope,
-                                  self.currentFileURL == fileURL else { return }
+                                  self.currentFileURL == fileURL else {
+                                finishClickTrack()
+                                return
+                            }
                             switch result {
                             case .failure(let error):
-                                guard self.isLinkClickCurrent(clickArrivalSeq, requestedTargetURL: targetURL) else { return }
+                                guard self.isLinkClickCurrent(clickArrivalSeq, requestedTargetURL: targetURL) else {
+                                    finishClickTrack()
+                                    return
+                                }
                                 self.showOpenFailure(
                                     error,
                                     for: targetURL,
                                     expectedScope: expectedScope,
                                     expectedOrigin: fileURL,
                                     clickArrivalSequence: clickArrivalSeq,
-                                    requestedTargetURL: targetURL
+                                    requestedTargetURL: targetURL,
+                                    onFinished: finishClickTrack
                                 )
                             case .success(let resolved):
                                 let openWithOriginCanonical: (String) -> Void = { [weak self] originCanonical in
                                     guard let self,
                                           self.errorRegistry.scope == expectedScope,
-                                          self.currentFileURL == fileURL else { return }
+                                          self.currentFileURL == fileURL else {
+                                        finishClickTrack()
+                                        return
+                                    }
                                     // H-08: Recheck per-click and requested-path arrival BEFORE
                                     // mutating any intent store so a stale resolution for a
                                     // retargeted symlink never opens an older destination!
-                                    guard self.isLinkClickCurrent(clickArrivalSeq, requestedTargetURL: targetURL) else { return }
+                                    guard self.isLinkClickCurrent(clickArrivalSeq, requestedTargetURL: targetURL) else {
+                                        finishClickTrack()
+                                        return
+                                    }
                                     if self.currentCanonicalFilePath == nil {
                                         self.currentCanonicalFilePath = originCanonical
                                     }
@@ -6371,6 +6481,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                         windowPlacement: nil
                                     ) else {
                                         // Superseded by a newer click/URL event targeting the same requested or canonical file (H24-32, H-08).
+                                        finishClickTrack()
                                         return
                                     }
                                     let id = accepted.positionID
@@ -6390,7 +6501,10 @@ struct MarkdownWebView: NSViewRepresentable {
                                                     DocumentPositionStore.shared.discard(for: resolved.url, id: id, canonicalPath: targetCanonical)
                                                 }
                                                 guard let self,
-                                                      self.isLinkClickCurrent(clickArrivalSeq, requestedTargetURL: targetURL, canonicalPath: targetCanonical) else { return }
+                                                      self.isLinkClickCurrent(clickArrivalSeq, requestedTargetURL: targetURL, canonicalPath: targetCanonical) else {
+                                                    finishClickTrack()
+                                                    return
+                                                }
                                                 self.showOpenFailure(
                                                     error,
                                                     for: resolved.url,
@@ -6398,9 +6512,11 @@ struct MarkdownWebView: NSViewRepresentable {
                                                     expectedOrigin: fileURL,
                                                     clickArrivalSequence: clickArrivalSeq,
                                                     requestedTargetURL: targetURL,
-                                                    canonicalTargetPath: targetCanonical
+                                                    canonicalTargetPath: targetCanonical,
+                                                    onFinished: finishClickTrack
                                                 )
                                             } else {
+                                                defer { finishClickTrack() }
                                                 let stillCurrent = AppDelegate.isRequestedURLArrivalCurrent(clickArrivalSeq, for: requestedTargetPath)
                                                     && AppDelegate.isDocumentOpenArrivalCurrent(clickArrivalSeq, forCanonicalPath: targetCanonical)
                                                     && (self?.isLinkClickCurrent(clickArrivalSeq, requestedTargetURL: targetURL, canonicalPath: targetCanonical) ?? true)

@@ -530,6 +530,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     @Published private(set) var unavailableAttachmentIncidentIDs: [UUID] = []
     @Published private(set) var corruptAttachmentIncidentIDs: [UUID] = []
     @Published private(set) var attachmentRootUnavailable = false
+    /// H-12: Monotonic generation advanced whenever a non-error attachment scan completes on MainActor
+    /// so an in-flight Review detects intervening external removals or same-key revisions.
+    private var completedSuccessfulAttachmentScanGeneration: UInt64 = 0
     @Published private(set) var scopedFailures: [FollowUpOperationKey: FollowUpFailure] = [:]
     /// Next eligible refresh time when GitHub returned HTTP 403/429 rate limiting (H16-21).
     @Published private(set) var rateLimitedUntil: Date? = nil
@@ -1167,6 +1170,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             return
         }
         attachmentRootUnavailable = false
+        completedSuccessfulAttachmentScanGeneration &+= 1
         clearFailure(for: .attachmentScan)
         clearStatus(for: .attachmentScan)
         attachmentJobs = scan.jobs
@@ -3222,6 +3226,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         reviewSequence &+= 1
         let capturedReviewSeq = reviewSequence
         let capturedTargetInvalidation = invalidatedReviewVersionByTarget[target] ?? 0
+        let reviewStartSuccessfulScanGen = completedSuccessfulAttachmentScanGeneration
         activeReviewTokenByTarget[target] = capturedReviewSeq
         reviewingAttachmentKeys.insert(deletingKey)
         if let completion {
@@ -3339,8 +3344,24 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .changedOrRemoved)
                         return
                     }
-                    if let listed = self.attachmentJobs.first(where: { $0.incident.id == incidentID }),
-                       listed.key != expectedKey {
+                    if let listed = self.attachmentJobs.first(where: { $0.incident.id == incidentID }) {
+                        let sameKeyAndIdentity = listed.key == expectedKey
+                            && listed.effectiveRevision == liveMeta.effectiveRevision
+                            && listed.fingerprint == liveMeta.fingerprint
+                            && listed.zipSHA256 == liveMeta.zipSHA256
+                            && listed.notes == liveMeta.notes
+                            && listed.includeDiagnostics == liveMeta.includeDiagnostics
+                            && listed.sharePublic == liveMeta.sharePublic
+                        if listed.key != expectedKey || (self.completedSuccessfulAttachmentScanGeneration > reviewStartSuccessfulScanGen && !sameKeyAndIdentity) {
+                            self.clearFailure(for: .attachmentReview(incidentID, expectedKey))
+                            self.setStatusKey("Attachment changed since review. Refreshing attachment list.")
+                            self.reloadAttachmentJobs()
+                            self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .changedOrRemoved)
+                            return
+                        }
+                    } else if self.completedSuccessfulAttachmentScanGeneration > reviewStartSuccessfulScanGen {
+                        // H-12: A newer successful attachment scan completed while Review was in
+                        // flight and confirmed this attachment is no longer present!
                         self.clearFailure(for: .attachmentReview(incidentID, expectedKey))
                         self.setStatusKey("Attachment changed since review. Refreshing attachment list.")
                         self.reloadAttachmentJobs()

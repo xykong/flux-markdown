@@ -925,3 +925,17 @@
 "Keep Disabled Setting" = "保留已停用设置";
 "Copy Frozen Text Only" = "仅复制冻结文本";
 "An earlier Quick Look repair did not finish cleanly, and the Quick Look extension is now explicitly disabled in System Settings. Open FluxMarkdown and choose Keep Disabled Setting, or re-enable the extension in System Settings > Login Items & Extensions > Quick Look before retrying `FluxMarkdown --repair-quicklook`." = "上一次快速查看修复未正常完成，且快速查看扩展当前已在“系统设置”中被显式停用。请打开 FluxMarkdown 并选择“保留已停用设置”，或先在“系统设置 > 登录项与扩展 > 快速查看”中重新启用扩展后再重试 `FluxMarkdown --repair-quicklook`。";
+
+"Usage: FluxMarkdown --reconcile-editor-state <path>" = "用法：FluxMarkdown --reconcile-editor-state <path>";
+"Check the command syntax and retry `FluxMarkdown --reconcile-editor-state <path>` with a readable baseline file." = "请检查命令语法，并提供可读的基线文件后重试 `FluxMarkdown --reconcile-editor-state <path>`。";
+"Another Quick Look repair or editor reconciliation is currently holding the lock. Wait a moment and retry `FluxMarkdown --reconcile-editor-state <path>`." = "另一个 Quick Look 修复或默认编辑器对账操作正在持有锁。请稍候再重试 `FluxMarkdown --reconcile-editor-state <path>`。";
+"Could not read or validate the editor baseline file. Check that the file exists, is readable, and contains a valid baseline, then retry `FluxMarkdown --reconcile-editor-state <path>`." = "无法读取或校验默认编辑器基线文件。请确认文件存在、可读且包含有效基线后，重试 `FluxMarkdown --reconcile-editor-state <path>`。";
+"Could not restore all default Markdown editor handlers from the baseline. Check your default app settings in Finder and retry `FluxMarkdown --reconcile-editor-state <path>`." = "无法根据基线恢复所有默认 Markdown 编辑器关联。请在访达中检查默认应用设置后，重试 `FluxMarkdown --reconcile-editor-state <path>`。";
+"The saved reports index could not be read, so some saved reports may be missing from this list. Existing report files were kept on disk; reveal the folder to preserve them or retry." = "无法读取已保存报告的索引，因此列表中可能缺少部分已保存报告。现有报告文件已保留在磁盘上；可打开文件夹手动保留或重试。";
+"Saved reports are currently busy in another operation, so some saved reports may be missing from this list. Wait a moment and retry." = "已保存报告正被其他操作占用，因此列表中可能缺少部分报告。请稍候重试。";
+"Some saved reports could not be read from disk, so this list may be incomplete. Existing report files were kept on disk; retry or reveal the folder to preserve them." = "部分已保存报告无法从磁盘读取，列表可能不完整。现有报告文件已保留在磁盘上；可重试或打开文件夹手动保留。";
+"Reveal Saved Reports Folder" = "在访达中显示已保存报告文件夹";
+"Automatic local storage failed. Save a report copy, keep this window open, or discard these edits." = "自动本地保存失败。您可以保存报告副本、保持此窗口打开，或放弃这些编辑。";
+"There is no report content to save." = "没有可保存的报告内容。";
+"Saved report copy locally." = "已在本地保存报告副本。";
+"Could not save the report copy. Choose another save location or keep this window open." = "无法保存报告副本。请选择其他保存位置或保持此窗口打开。";

@@ -254,6 +254,14 @@ struct WindowAccessor: NSViewRepresentable {
         return box.canonicalPath
     }
 
+    internal static func cachedCanonicalPathForTesting(for window: NSWindow, url: URL) -> String? {
+        cachedCanonicalPath(for: window, url: url)
+    }
+
+    internal static func deferredSearchPlacementCanonicalPathForTesting(for window: NSWindow) -> String? {
+        deferredSearchPlacements.object(forKey: window)?.canonicalPath
+    }
+
     internal static func scheduleAsyncPlacementLookupIfNeeded(
         for window: NSWindow,
         url: URL,
@@ -279,15 +287,18 @@ struct WindowAccessor: NSViewRepresentable {
         canonicalPathResolutionQueue.async { [weak window, weak coordinator] in
             let resolved = resolver(url)
             DispatchQueue.main.async {
-                // H22-09 & H29-19: Check attachment & URL identity FIRST. If the user manually
-                // moved or resized while canonical resolution was in flight, discard ONLY a stale
-                // pre-interaction placement under `resolved` (`peeked.sequence <= retiredSeq`,
-                // preserving any newer placement arriving during the lookup!) BEFORE checking the
-                // resolution generation guard!
+                // H22-09, H29-19 & H-11: Check attachment, URL identity, AND resolver generation
+                // BEFORE touching the canonical cache or any deferred binding so a delayed lookup
+                // for A can never overwrite an authoritative newer target B or discard B's deferred
+                // placement; when the token IS still current, preserve sequence-based manual-move handling.
                 guard let window, let coordinator,
                       coordinator.window === window,
                       coordinator.attachmentEpoch == capturedAttachmentEpoch,
                       coordinator.currentFileURL == url else {
+                    completion?(nil)
+                    return
+                }
+                guard pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value == nextGen else {
                     completion?(nil)
                     return
                 }
@@ -302,10 +313,6 @@ struct WindowAccessor: NSViewRepresentable {
                        peeked.sequence <= retiredSeq {
                         store.discard(for: url, id: peeked.id, canonicalPath: resolved, allowBlockingResolve: false)
                     }
-                    completion?(nil)
-                    return
-                }
-                guard pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value == nextGen else {
                     completion?(nil)
                     return
                 }
@@ -425,6 +432,11 @@ struct WindowAccessor: NSViewRepresentable {
         screensProvider: (() -> [SearchWindowPlacement.Screen])? = nil
     ) -> CGRect? {
         if let canonicalPath {
+            // H-11: Invalidate any older in-flight async canonical lookup token for this window
+            // when an authoritative canonical path arrives directly, so a delayed earlier lookup
+            // can never revert the cache or discard a newer deferred placement.
+            let nextGen = (pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value ?? 0) &+ 1
+            pendingCanonicalResolveGenByWindow.setObject(NSNumber(value: nextGen), forKey: window)
             cachedCanonicalPathByWindow.setObject(
                 CachedCanonicalPathBox(standardizedPath: url.standardizedFileURL.path, canonicalPath: canonicalPath),
                 forKey: window

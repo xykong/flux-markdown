@@ -720,9 +720,34 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     @Published private(set) var dismissedArchivedCleanupFailures: [PendingArchivedCleanupFailure] = []
     /// Surfaceable cleanup failures when deleting a spilled failed-report file fails (H24-18).
     @Published var failedSpillCleanupFailures: [PendingSpillCleanupFailure] = []
+    enum FailedSaveInventoryFailureKind: Equatable {
+        case corruptIndex
+        case lockTimeout
+        case readFailure
+    }
+
+    struct FailedSaveInventoryFailure: Equatable {
+        let kind: FailedSaveInventoryFailureKind
+        let messageKey: String
+        let failureDraft: IncidentDraft
+        var includeDiagnostics: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.kind == rhs.kind
+                && lhs.messageKey == rhs.messageKey
+                && lhs.failureDraft.incident.id == rhs.failureDraft.incident.id
+                && lhs.includeDiagnostics == rhs.includeDiagnostics
+        }
+    }
+
     /// True when launch reconciliation encountered an unreadable recovery index or transiently
     /// unreadable failed-save payload, preserving unresolved records and surfacing retry (H26-06).
     @Published private(set) var hasIncompleteFailedSaveInventory: Bool = false
+    /// H-05: Contextual incident and guidance preserved when failed-save inventory scanning fails
+    /// (corrupt index, lock timeout, or transient read failure).
+    @Published private(set) var failedSaveInventoryFailure: FailedSaveInventoryFailure? = nil
+    /// Test hook intercepting "Reveal Saved Reports Folder" without opening Finder.
+    var revealFailedSavesFolderForTesting: ((URL) -> Void)? = nil
     /// True when launch reconciliation detected and quarantined a damaged/truncated declared
     /// failed-save snapshot file (H-02).
     @Published private(set) var hasCorruptedFailedSaveWarning: Bool = false
@@ -778,7 +803,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     private enum SpillPayloadVerification: Equatable {
         case verified
-        case conclusivelyInvalid
+        case missing
+        case corrupted
         case indeterminate
     }
 
@@ -996,9 +1022,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
 
-    /// Three-way payload classifier distinguishing verified bytes, conclusively missing/corrupt
-    /// files, and indeterminate transient I/O errors so launch recovery never deletes intact
-    /// snapshots after a transient read failure (H29-01).
+    /// Four-way payload classifier distinguishing verified bytes, absent files (`ENOENT`),
+    /// present-but-damaged files (size/digest/UTF-8 mismatch), and indeterminate transient I/O
+    /// errors so launch recovery never deletes or re-hashes damaged payloads (H29-01, H-02).
     private nonisolated static func classifySpillPayloadOnWorker(
         at url: URL,
         expectedByteSize: Int,
@@ -1018,10 +1044,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 && String(data: data, encoding: .utf8) != nil {
                 return .verified
             }
-            return .conclusivelyInvalid
+            return .corrupted
         } catch {
             if isNoSuchFileError(error) {
-                return .conclusivelyInvalid
+                return .missing
             }
             return .indeterminate
         }
@@ -2642,7 +2668,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             enum IndexReadClassification {
                 case absent
                 case loaded(PersistedFailedSaveIndex)
-                case unreadableOrCorrupt
+                case corrupt(Error)
+                case unreadable(Error)
             }
 
             var validRecords: [(record: PersistedFailedSaveRecord, fileURL: URL)] = []
@@ -2655,6 +2682,16 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             var corruptedDetected = false
             var cleanupErrors: [(URL, Error)] = []
             var inventoryIncomplete = false
+            var inventoryFailureKind: FailedSaveInventoryFailureKind? = nil
+            var inventoryFailureError: Error? = nil
+
+            func recordInventoryFailure(_ kind: FailedSaveInventoryFailureKind, error: Error?) {
+                inventoryIncomplete = true
+                if inventoryFailureKind == nil {
+                    inventoryFailureKind = kind
+                    inventoryFailureError = error
+                }
+            }
 
             let runLockedWork: () -> Void = {
                 let inFlightNames = Self.inFlightSpillFilenames(in: spillDir)
@@ -2674,29 +2711,36 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         if let indexReader {
                             rawIndex = try indexReader(indexURL)
                             if rawIndex.count > maxIndexBytes {
-                                return .unreadableOrCorrupt
+                                return .corrupt(CocoaError(.fileReadCorruptFile))
                             }
                         } else {
                             rawIndex = try BoundedFileReader.read(indexURL, maxBytes: maxIndexBytes, rejectSymlink: true)
                         }
                         // H-18: Enforce supported schema version before trusting or rewriting the index.
-                        guard let decoded = try? Self.decodeValidatedFailedSaveIndex(rawIndex) else {
-                            return .unreadableOrCorrupt
+                        do {
+                            let decoded = try Self.decodeValidatedFailedSaveIndex(rawIndex)
+                            return .loaded(decoded)
+                        } catch {
+                            return .corrupt(error)
                         }
-                        return .loaded(decoded)
                     } catch {
                         if Self.isNoSuchFileError(error) {
                             return .absent
                         }
-                        return .unreadableOrCorrupt
+                        if (error as? CocoaError)?.code == .fileReadTooLarge {
+                            return .corrupt(error)
+                        }
+                        return .unreadable(error)
                     }
                 }()
 
                 switch indexState {
-                case .unreadableOrCorrupt:
-                    // H25-01 / H26-06 / H-18: Never delete any `failed-save-*.md` or overwrite the index when
-                    // the recovery index is oversized, temporarily unreadable, undecodable, or an unsupported version!
-                    inventoryIncomplete = true
+                case .corrupt(let err):
+                    // H25-01 / H26-06 / H-18 / H-05: Preserve every file untouched and record corrupt-index failure.
+                    recordInventoryFailure(.corruptIndex, error: err)
+                case .unreadable(let err):
+                    // H25-01 / H26-06 / H-05: Preserve every file untouched and record transient read failure.
+                    recordInventoryFailure(.readFailure, error: err)
                 case .absent:
                     break
                 case .loaded(let decoded):
@@ -2742,7 +2786,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             case valid
                             case missing
                             case corrupted
-                            case transientIOError
+                            case transientIOError(Error)
                         }
                         let payloadStatus: PayloadStatus = {
                             do {
@@ -2762,7 +2806,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 if Self.isNoSuchFileError(error) {
                                     return .missing
                                 }
-                                return .transientIOError
+                                return .transientIOError(error)
                             }
                         }()
                         switch payloadStatus {
@@ -2780,10 +2824,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             validRecords.append((repaired, fileURL))
                             retainedRecordsForIndex.append(repaired)
                             keptFilenames.insert(repaired.spilledFilename)
-                        case .transientIOError:
+                        case .transientIOError(let ioErr):
                             // H25-01 & H26-06: Preserve temporarily unreadable payloads AND retain
                             // their index records across subsequent store mutations!
-                            inventoryIncomplete = true
+                            recordInventoryFailure(.readFailure, error: ioErr)
                             transientUnreadableRecords.append(rec)
                             retainedRecordsForIndex.append(rec)
                             keptFilenames.insert(rec.spilledFilename)
@@ -2821,7 +2865,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         } else {
                             listedURLs = []
                             enumerationFailed = true
-                            inventoryIncomplete = true
+                            recordInventoryFailure(.readFailure, error: error)
                         }
                     }
                     if !enumerationFailed {
@@ -2846,7 +2890,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             } catch {
                                 if !Self.isNoSuchFileError(error) {
                                     // H29-01: Unreadable pending marker leaves ownership uncertain -> skip sweep!
-                                    inventoryIncomplete = true
+                                    recordInventoryFailure(.readFailure, error: error)
                                 }
                                 continue
                             }
@@ -2856,7 +2900,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                   marker.spilledFilename.hasPrefix("failed-save-"),
                                   marker.spilledFilename.hasSuffix(".md") else {
                                 // H29-01: Undecodable/malformed pending marker leaves ownership uncertain -> skip sweep!
-                                inventoryIncomplete = true
+                                recordInventoryFailure(.corruptIndex, error: CocoaError(.fileReadCorruptFile))
                                 continue
                             }
                             if let committedGen = committedGenByID[marker.id], committedGen >= marker.storageGeneration {
@@ -2871,54 +2915,59 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 expectedDigest: marker.snapshotDigestSHA256,
                                 reader: reader
                             )
+                            let buildMarkerRecord: (Bool) -> PersistedFailedSaveRecord = { isCorrupted in
+                                let base: PersistedFailedSaveRecord
+                                if let embedded = marker.record,
+                                   embedded.id == marker.id,
+                                   embedded.spilledFilename == marker.spilledFilename,
+                                   embedded.snapshotByteSize == marker.snapshotByteSize,
+                                   embedded.snapshotDigestSHA256 == marker.snapshotDigestSHA256 {
+                                    base = embedded
+                                } else {
+                                    base = PersistedFailedSaveRecord(
+                                        id: marker.id,
+                                        originIncidentID: marker.id,
+                                        originNotesRevision: 0,
+                                        originDiagnosticsRevision: 0,
+                                        originDiagnosticsContentRevision: 0,
+                                        originSaveRequestID: 0,
+                                        snapshotDigestSHA256: marker.snapshotDigestSHA256,
+                                        snapshotByteSize: marker.snapshotByteSize,
+                                        spilledFilename: marker.spilledFilename,
+                                        storageGeneration: marker.storageGeneration,
+                                        metadataRevision: 0,
+                                        defaultFilename: "FluxMarkdown-report.md",
+                                        isArchivedOldestDraft: false,
+                                        needsMaterialReassembly: false,
+                                        expectedMaterialEditRevision: nil,
+                                        expectedPersistentMaterialVersionDigest: nil,
+                                        unverifiableMaterialBaseline: false,
+                                        parentNotesAtFailure: nil,
+                                        parentIncludeDiagnosticsAtFailure: nil,
+                                        materialsDriftDetected: false,
+                                        lastRetryErrorKey: nil,
+                                        includeFailureDiagnostics: true,
+                                        isOverflow: false,
+                                        persistedIncident: nil
+                                    )
+                                }
+                                return isCorrupted ? base.markingCorrupted(warningKey: Self.corruptedSnapshotWarningKey) : base
+                            }
                             switch payloadStatus {
                             case .indeterminate:
                                 // H29-01: Transient read error (e.g. EIO) must preserve BOTH marker and
                                 // payload and mark inventory incomplete so a later healthy scan recovers it!
                                 keptFilenames.insert(marker.spilledFilename)
-                                inventoryIncomplete = true
+                                recordInventoryFailure(.readFailure, error: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
                             case .verified:
                                 keptFilenames.insert(marker.spilledFilename)
                                 if !ownerAlive {
                                     // H29-03: Dead owner left a verified interrupted snapshot before index
                                     // publication: promote the highest generation per ID into recovery!
-                                    let promotedRecord: PersistedFailedSaveRecord
-                                    if let embedded = marker.record,
-                                       embedded.id == marker.id,
-                                       embedded.spilledFilename == marker.spilledFilename,
-                                       embedded.snapshotByteSize == marker.snapshotByteSize,
-                                       embedded.snapshotDigestSHA256 == marker.snapshotDigestSHA256 {
-                                        promotedRecord = embedded
-                                    } else {
-                                        promotedRecord = PersistedFailedSaveRecord(
-                                            id: marker.id,
-                                            originIncidentID: marker.id,
-                                            originNotesRevision: 0,
-                                            originDiagnosticsRevision: 0,
-                                            originDiagnosticsContentRevision: 0,
-                                            originSaveRequestID: 0,
-                                            snapshotDigestSHA256: marker.snapshotDigestSHA256,
-                                            snapshotByteSize: marker.snapshotByteSize,
-                                            spilledFilename: marker.spilledFilename,
-                                            storageGeneration: marker.storageGeneration,
-                                            metadataRevision: 0,
-                                            defaultFilename: "FluxMarkdown-report.md",
-                                            isArchivedOldestDraft: false,
-                                            needsMaterialReassembly: false,
-                                            expectedMaterialEditRevision: nil,
-                                            expectedPersistentMaterialVersionDigest: nil,
-                                            unverifiableMaterialBaseline: false,
-                                            parentNotesAtFailure: nil,
-                                            parentIncludeDiagnosticsAtFailure: nil,
-                                            materialsDriftDetected: false,
-                                            lastRetryErrorKey: nil,
-                                            includeFailureDiagnostics: true,
-                                            isOverflow: false,
-                                            persistedIncident: nil
-                                        )
-                                    }
+                                    let promotedRecord = buildMarkerRecord(false)
                                     if let existingPromoted = promotedMarkerByID[marker.id] {
-                                        if marker.storageGeneration > existingPromoted.record.effectiveStorageGeneration {
+                                        if marker.storageGeneration > existingPromoted.record.effectiveStorageGeneration
+                                            || (marker.storageGeneration == existingPromoted.record.effectiveStorageGeneration && existingPromoted.record.snapshotCorrupted) {
                                             markerURLsToDeleteAfterIndexPublish.append(existingPromoted.markerURL)
                                             promotedMarkerByID[marker.id] = (fileURL, promotedRecord, payloadURL)
                                         } else {
@@ -2928,7 +2977,28 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                         promotedMarkerByID[marker.id] = (fileURL, promotedRecord, payloadURL)
                                     }
                                 }
-                            case .conclusivelyInvalid:
+                            case .corrupted:
+                                // H-02: Present-but-damaged payload MUST reserve its filename BEFORE
+                                // the orphan sweep, preserve the marker's expected byte size/digest
+                                // and embedded record, and publish a quarantined entry BEFORE the
+                                // marker is retired so truncated or header-damaged bytes are neither
+                                // deleted nor promoted as complete!
+                                keptFilenames.insert(marker.spilledFilename)
+                                if !ownerAlive {
+                                    corruptedDetected = true
+                                    let quarantinedRecord = buildMarkerRecord(true)
+                                    if let existingPromoted = promotedMarkerByID[marker.id] {
+                                        if marker.storageGeneration > existingPromoted.record.effectiveStorageGeneration {
+                                            markerURLsToDeleteAfterIndexPublish.append(existingPromoted.markerURL)
+                                            promotedMarkerByID[marker.id] = (fileURL, quarantinedRecord, payloadURL)
+                                        } else {
+                                            markerURLsToDeleteAfterIndexPublish.append(fileURL)
+                                        }
+                                    } else {
+                                        promotedMarkerByID[marker.id] = (fileURL, quarantinedRecord, payloadURL)
+                                    }
+                                }
+                            case .missing:
                                 if ownerAlive {
                                     keptFilenames.insert(marker.spilledFilename)
                                 } else {
@@ -3019,7 +3089,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                         }
                                     } catch {
                                         if !Self.isNoSuchFileError(error) {
-                                            inventoryIncomplete = true
+                                            recordInventoryFailure(.readFailure, error: error)
                                             keptFilenames.insert(name)
                                         }
                                         continue
@@ -3098,7 +3168,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     }
                 } catch {
                     // Lock contention or directory error: treat inventory as incomplete and delete nothing!
-                    inventoryIncomplete = true
+                    let isTimeout = ((error as NSError).domain == NSPOSIXErrorDomain && (error as NSError).code == Int(ETIMEDOUT))
+                    recordInventoryFailure(isTimeout ? .lockTimeout : .readFailure, error: error)
                 }
             } else {
                 runLockedWork()
@@ -3111,7 +3182,42 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         || (self.removedFailedSaveEpochByID[id] ?? 0) > scanStartEpoch
                 }
                 self.hasIncompleteFailedSaveInventory = inventoryIncomplete
-                self.hasCorruptedFailedSaveWarning = corruptedDetected || self.allFailedReportSaves.contains { $0.snapshotCorrupted }
+                if inventoryIncomplete {
+                    let failureKind = inventoryFailureKind ?? .readFailure
+                    let messageKey: String
+                    let reason: IncidentReason
+                    switch failureKind {
+                    case .corruptIndex:
+                        messageKey = "The saved reports index could not be read, so some saved reports may be missing from this list. Existing report files were kept on disk; reveal the folder to preserve them or retry."
+                        reason = .invalidInput
+                    case .lockTimeout:
+                        messageKey = "Saved reports are currently busy in another operation, so some saved reports may be missing from this list. Wait a moment and retry."
+                        reason = .operationFailed
+                    case .readFailure:
+                        messageKey = "Some saved reports could not be read from disk, so this list may be incomplete. Existing report files were kept on disk; retry or reveal the folder to preserve them."
+                        reason = .operationFailed
+                    }
+                    let incident = ErrorFeedback.capture(
+                        .fileRead,
+                        error: inventoryFailureError,
+                        reason: reason,
+                        stage: "failed-save-scan",
+                        useCachedPreferences: true
+                    )
+                    let draft = IncidentDraft(incident)
+                    draft.includeDocument = false
+                    draft.materialContext = nil
+                    let priorInclude = self.failedSaveInventoryFailure?.includeDiagnostics ?? true
+                    draft.includeDiagnostics = priorInclude
+                    self.failedSaveInventoryFailure = FailedSaveInventoryFailure(
+                        kind: failureKind,
+                        messageKey: messageKey,
+                        failureDraft: draft,
+                        includeDiagnostics: priorInclude
+                    )
+                } else {
+                    self.failedSaveInventoryFailure = nil
+                }
                 for retired in survivingRetiredRecords where !self.pendingRetiredFailedSaveRecords.contains(retired) {
                     self.pendingRetiredFailedSaveRecords.append(retired)
                 }
@@ -3126,7 +3232,24 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     self.retainedUnreadablePersistedRecords.removeValue(forKey: rec.id)
                     // H27-08: Never revive a row explicitly dismissed while this rescan was reading disk!
                     guard !wasRemovedSinceScanStart(rec.id) else { continue }
-                    guard self.findFailedReportSave(rec.id) == nil else { continue }
+                    if let existing = self.findFailedReportSave(rec.id) {
+                        // H-08: Refresh verification / corruption status on existing disk-backed
+                        // rows when generation and file still match, preserving newer local
+                        // generations, in-flight retry/delete operations, and removals!
+                        if !self.inFlightFailedSaveRetryIDs.contains(rec.id),
+                           existing.storageGeneration == rec.effectiveStorageGeneration,
+                           existing.spilledSnapshotURL?.lastPathComponent == fileURL.lastPathComponent {
+                            self.mutateFailedReportSave(rec.id) { row in
+                                row.snapshotCorrupted = rec.snapshotCorrupted
+                                if rec.snapshotCorrupted {
+                                    row.lastRetryErrorKey = Self.corruptedSnapshotWarningKey
+                                } else if row.lastRetryErrorKey == Self.corruptedSnapshotWarningKey {
+                                    row.lastRetryErrorKey = nil
+                                }
+                            }
+                        }
+                        continue
+                    }
                     // H25-15: Reconstruct the original failure draft WITHOUT calling
                     // `ErrorFeedback.capture` so restarting never records fabricated errors!
                     let restoredIncident = rec.persistedIncident ?? ErrorIncident(
@@ -3185,6 +3308,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 while self.failedReportSaves.count < 8 && !self.overflowFailedReportSaves.isEmpty {
                     self.failedReportSaves.insert(self.overflowFailedReportSaves.removeLast(), at: 0)
                 }
+                // H-08: Recompute aggregate corruption warning AFTER refreshing existing rows so
+                // both valid->damaged and damaged->repaired rescans update the banner immediately!
+                self.hasCorruptedFailedSaveWarning = corruptedDetected || self.allFailedReportSaves.contains { $0.snapshotCorrupted }
                 for (failedURL, err) in cleanupErrors {
                     self.recordFailedSpillCleanupFailure(url: failedURL, error: err)
                 }
@@ -3221,6 +3347,37 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     func dismissRecoveredDraftsScanFailure() {
         recoveredDraftsScanFailure = nil
+    }
+
+    func revealFailedSavesFolder() {
+        let dir = Self.failedSaveSpillDirectory
+        if let hook = revealFailedSavesFolderForTesting {
+            hook(dir)
+            return
+        }
+        NSWorkspace.shared.open(dir)
+    }
+
+    func reportFailedSaveInventoryFailure(review: Bool) {
+        guard let failure = failedSaveInventoryFailure else { return }
+        failure.failureDraft.includeDiagnostics = failure.includeDiagnostics
+        if let handler = discardFailureReportHandlerForTesting {
+            handler(failure.failureDraft, review)
+            return
+        }
+        ErrorFeedback.report(failure.failureDraft, review: review, failure: { failedDraft in
+            ErrorFeedback.showDraft(failedDraft, failed: true)
+        })
+    }
+
+    func failedSaveInventoryFailureDiagnosticsBinding() -> Binding<Bool> {
+        Binding(
+            get: { self.failedSaveInventoryFailure?.includeDiagnostics ?? true },
+            set: { newValue in
+                self.failedSaveInventoryFailure?.includeDiagnostics = newValue
+                self.failedSaveInventoryFailure?.failureDraft.includeDiagnostics = newValue
+            }
+        )
     }
 
     func reportRecoveredDraftsScanFailure(review: Bool) {
@@ -7089,10 +7246,42 @@ struct FeedbackView: View {
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
                     if draft.hasIncompleteFailedSaveInventory {
-                        Button(feedbackText("Retry Loading Saved Reports")) {
-                            draft.reconcilePersistedFailedSavesOnLaunch()
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(feedbackText(
+                                draft.failedSaveInventoryFailure?.messageKey
+                                ?? "Some saved reports could not be read from disk, so this list may be incomplete. Existing report files were kept on disk; retry or reveal the folder to preserve them."
+                            ))
+                                .font(.caption)
+                                .foregroundColor(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(ErrorFeedback.disclosure)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Toggle(
+                                ErrorFeedback.text("Include diagnostics"),
+                                isOn: draft.failedSaveInventoryFailureDiagnosticsBinding()
+                            )
+                                .font(.caption)
+                            HStack(spacing: 8) {
+                                Button(feedbackText("Retry Loading Saved Reports")) {
+                                    draft.reconcilePersistedFailedSavesOnLaunch()
+                                }
+                                Button(feedbackText("Reveal Saved Reports Folder")) {
+                                    draft.revealFailedSavesFolder()
+                                }
+                                Button(ErrorFeedback.text("Report This Problem")) {
+                                    draft.reportFailedSaveInventoryFailure(review: false)
+                                }
+                                Button(ErrorFeedback.text("Review Feedback…")) {
+                                    draft.reportFailedSaveInventoryFailure(review: true)
+                                }
+                            }
+                            .controlSize(.small)
                         }
-                        .controlSize(.small)
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
                     if !draft.overflowFailedReportSaves.isEmpty {
                         Button(String(format: feedbackText("Show %d Older Unsaved Reports"), draft.overflowFailedReportSaves.count)) {
