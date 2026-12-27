@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Round 34 regression tests for build, release, installer, diagnostic, workflow, and benchmark hardening (B-01..B-43)."""
+from __future__ import annotations
 import base64
 import errno
 import fcntl
