@@ -650,6 +650,9 @@
 "The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path." = "导出在写入最终 PDF 时超时。重试前请检查目标文件是否已创建或更新，或选择其他输出路径。";
 "Restore previously saved edits?" = "恢复之前保存的更改？";
 "You edited the current draft while the earlier oversized copy was unreadable. Keep both versions, replace with the restored copy, or keep your current edits." = "在先前的超大副本无法读取期间，你编辑了当前草稿。你可以保留两个版本、替换为恢复的副本，或保留当前更改。";
+"Multiple saved versions of this draft exist on disk. Keep both versions, choose a saved version to restore, or keep what is currently shown." = "磁盘上存在此草稿的多个已保存版本。你可以保留两个版本、选择要恢复的已保存版本，或保留当前显示的内容。";
+"Multiple saved versions of this draft exist on disk and you also have unsaved local edits. Keep both versions, replace with a saved version, or keep your current edits." = "磁盘上存在此草稿的多个已保存版本，且你还有未保存的本地更改。你可以保留两个版本、替换为某个已保存版本，或保留当前更改。";
+"A saved version of this draft exists on disk and differs from your current edits. Keep both versions, replace with the restored copy, or keep your current edits." = "磁盘上存在此草稿的已保存版本，且与你的当前更改不同。你可以保留两个版本、替换为恢复的副本，或保留当前更改。";
 "Keep Both" = "保留两者";
 "Use Restored Copy" = "使用恢复的副本";
 "Keep Current Edits" = "保留当前更改";

@@ -296,11 +296,26 @@ final class DocumentPositionStore {
         pruneHighWaterHistoryLocked()
         return removed
     }
-    func discard(for url: URL, id: UUID, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) {
+    /// Discards pending request `id` for `url`. When `claimantID` is provided, atomically refuses
+    /// to discard a request actively claimed by a different coordinator/window so closing a second
+    /// window viewing the same file cannot wipe the first window's Find or jump request (H35-06).
+    func discard(
+        for url: URL,
+        id: UUID,
+        claimantID: UUID? = nil,
+        canonicalPath: String? = nil,
+        allowBlockingResolve: Bool = true
+    ) {
         guard hasPendingRequests else { return }
         guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return }
         lock.lock(); defer { lock.unlock() }
         guard requests[path]?.0 == id else { return }
+        if let claimantID,
+           let existingClaim = claimsByPath[path],
+           existingClaim.requestID == id,
+           existingClaim.claimantID != claimantID {
+            return
+        }
         requests.removeValue(forKey: path)
         claimsByPath.removeValue(forKey: path)
         order.removeAll { $0 == path }

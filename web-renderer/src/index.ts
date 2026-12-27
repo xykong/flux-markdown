@@ -99,7 +99,7 @@ import {
 } from './error-feedback';
 import { ExportTimeoutError, FrontMatterTruncatedExportError, waitForExportReady, prepareExport, trackSVGImageLoad, verifyCompletedZeroWidthImage } from './export-readiness';
 import { readAnchorHref, sanitizeDocumentFragment } from './safe-html';
-import { renderTSVTable } from './tsv';
+import { createTSVSourceNotice, renderTSVTable } from './tsv';
 import { installMathSyntax } from './math-syntax';
 import { rememberMathSource, uniqueMathTargets } from './math-source-store';
 import { rememberDiagramSource } from './diagram-source-store';
@@ -4813,11 +4813,13 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             document.documentElement.setAttribute('data-line-numbers-relative', 'false');
             outputDiv.classList.add('source-mode');
             outputDiv.setAttribute('dir', 'ltr');
-            const preview = renderTSVTable(text, options.isTruncated === true);
-            lastTsvLimited = preview.result.limited;
-            lastTsvTruncated = preview.result.truncated;
+            // H35-08: Source view renders the full captured text inside `<pre>`, so completeness
+            // depends strictly on captured byte truncation, never the 1,000-row Preview table cap.
+            const isByteTruncated = options.isTruncated === true;
+            lastTsvLimited = false;
+            lastTsvTruncated = isByteTruncated;
             outputDiv.replaceChildren();
-            const notice = preview.element.querySelector('.tsv-truncated, .tsv-empty');
+            const notice = createTSVSourceNotice(text, isByteTruncated);
             if (notice) outputDiv.appendChild(notice);
             const pre = document.createElement('pre');
             pre.textContent = text;

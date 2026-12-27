@@ -130,5 +130,27 @@ export function renderTSVTable(input: string, byteTruncated = false): { element:
     }
     return { element: wrapper, result };
 }
+
+/**
+ * Builds the Source View / source-export notice for a TSV document strictly from its captured
+ * byte-truncation state and emptiness, independent of the Preview table's row/column/cell limits
+ * so complete <500 KiB TSV files with >1,000 rows never emit a misleading omitted-rows notice (H35-08).
+ */
+export function createTSVSourceNotice(input: string, byteTruncated = false): HTMLParagraphElement | null {
+    const stripped = input.replace(/^\uFEFF/, '');
+    if (stripped.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'tsv-empty';
+        empty.textContent = byteTruncated ? rendererLabels().tsvRecordTooLarge : rendererLabels().tsvEmpty;
+        return empty;
+    }
+    if (byteTruncated) {
+        const notice = document.createElement('p');
+        notice.className = 'tsv-truncated';
+        notice.textContent = `${rendererLabels().tsvPreviewLimited} (500 KiB)`;
+        return notice;
+    }
+    return null;
+}
 import { rendererLabels } from './renderer-strings';
 

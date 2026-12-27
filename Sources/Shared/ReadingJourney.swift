@@ -78,7 +78,12 @@ final class ReadingJourneyStore:ObservableObject {
             records=Array(values.filter{$0.path.hasPrefix("/") && !$0.path.contains("\0") && $0.state.valid}.prefix(100))
         }
     }
-    static func path(_ url:URL)->String {url.standardizedFileURL.resolvingSymlinksInPath().path}
+    /// Optional test observer fired whenever synchronous `ReadingJourneyStore.path(_:)` executes (H35-01).
+    static var onSynchronousPathResolveForTesting: ((URL) -> Void)?
+    static func path(_ url:URL)->String {
+        onSynchronousPathResolveForTesting?(url)
+        return url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
     static func documentID(canonicalPath: String) -> String {
         SHA256.hash(data: Data(canonicalPath.utf8)).map { String(format: "%02x", $0) }.joined()
     }

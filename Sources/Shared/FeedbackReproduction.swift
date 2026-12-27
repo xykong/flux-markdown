@@ -119,9 +119,13 @@ enum FeedbackReproduction {
     /// Descriptor-safe read of a user-selected document with `O_NOFOLLOW` + `fstat` regular-file verification.
     /// Validates BOTH raw input size and decoded UTF-8 byte count against `inputLimit` so UTF-16 files whose
     /// decoded UTF-8 exceeds 20 MiB fail fast with the size error instead of committing nil material (Q12-23).
-    static func document(_ url: URL) throws -> Snapshot {
-        let data = try BoundedFileReader.read(url, maxBytes: inputLimit, rejectSymlink: true)
+    /// Supports cooperative cancellation so superseded or timed-out material picks abort between chunks (H35-12).
+    static func document(_ url: URL, shouldCancel: (() -> Bool)? = nil) throws -> Snapshot {
+        if shouldCancel?() == true { throw CancellationError() }
+        let data = try BoundedFileReader.read(url, maxBytes: inputLimit, rejectSymlink: true, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { throw CancellationError() }
         let source = try DocumentTextDecoder.decode(data).text
+        if shouldCancel?() == true { throw CancellationError() }
         guard source.utf8.count <= inputLimit else {
             throw CocoaError(.fileReadTooLarge)
         }

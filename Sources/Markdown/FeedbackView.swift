@@ -3081,13 +3081,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             diagnosticsEditRevision = recoveredDraft.diagnosticsEditRevision
             explicitDiagnosticsChoice = explicitDiagnosticsChoice || recoveredDraft.explicitDiagnosticsChoice
         }
-        if let recoveredDiag = recoveredDraft.customDiagnostics,
-           recoveredDraft.diagnosticsContentRevision > diagnosticsContentRevision {
-            diagnostics = recoveredDiag
-            hasInitializedDiagnostics = true
-            userEditedDiagnostics = true
-            diagnosticsContentRevision = recoveredDraft.diagnosticsContentRevision
-            userDiagnosticsEditRevision = max(userDiagnosticsEditRevision, recoveredDraft.diagnosticsContentRevision)
+        if recoveredDraft.diagnosticsContentRevision > diagnosticsContentRevision {
+            if let recoveredDiag = recoveredDraft.customDiagnostics {
+                diagnostics = recoveredDiag
+                hasInitializedDiagnostics = true
+                userEditedDiagnostics = true
+                diagnosticsContentRevision = recoveredDraft.diagnosticsContentRevision
+                userDiagnosticsEditRevision = max(userDiagnosticsEditRevision, recoveredDraft.diagnosticsContentRevision)
+            } else if !recoveredDraft.userEditedDiagnostics {
+                userEditedDiagnostics = false
+                diagnosticsContentRevision = recoveredDraft.diagnosticsContentRevision
+            }
         }
     }
 
@@ -4796,13 +4800,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Durably persists unsaved active and archived general report drafts (merging any closed
-    /// in-memory materials) into the private recovery store before app quit or Restart Now (H34-02).
+    /// in-memory materials or verified closed disk backings) into the private recovery store
+    /// before app quit or Restart Now without creating redundant conflicting copies (H34-02, H35-05).
     @discardableResult
     func persistUnsavedDraftsOnTermination() -> UInt64? {
         var persistedAny = false
         if hasUnsavedEditableContent,
            !FeedbackMaterialWindow.hasOpenRetainedWindow(for: trackingIncident.id) {
-            let state = FeedbackMaterialWindow.mergedStateForGeneralDraftTermination(
+            if FeedbackMaterialWindow.persistGeneralDraftOnTermination(
                 incidentID: trackingIncident.id,
                 notes: notes,
                 notesEditRevision: notesEditRevision,
@@ -4812,8 +4817,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 explicitDiagnosticsChoice: explicitDiagnosticsChoice,
                 userEditedDiagnostics: userEditedDiagnostics,
                 customDiagnostics: userEditedDiagnostics ? diagnostics : nil
-            )
-            if FeedbackMaterialWindow.persistUnsavedStateOnTermination(for: trackingIncident.id, state: state) {
+            ) {
                 persistedAny = true
             }
         }
@@ -4821,8 +4825,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let hasContent = !archived.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || archived.userEditedDiagnostics
                 || FeedbackMaterialWindow.hasClosedPreservedState(for: archived.id)
+                || FeedbackMaterialWindow.hasClosedVerifiedBacking(for: archived.id)
             guard hasContent, !FeedbackMaterialWindow.hasOpenRetainedWindow(for: archived.id) else { continue }
-            let state = FeedbackMaterialWindow.mergedStateForGeneralDraftTermination(
+            if FeedbackMaterialWindow.persistGeneralDraftOnTermination(
                 incidentID: archived.id,
                 notes: archived.notes,
                 notesEditRevision: archived.notesEditRevision,
@@ -4832,8 +4837,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 explicitDiagnosticsChoice: archived.explicitDiagnosticsChoice,
                 userEditedDiagnostics: archived.userEditedDiagnostics,
                 customDiagnostics: archived.userEditedDiagnostics ? archived.diagnostics : nil
-            )
-            if FeedbackMaterialWindow.persistUnsavedStateOnTermination(for: archived.id, state: state) {
+            ) {
                 persistedAny = true
             }
         }

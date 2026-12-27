@@ -8,7 +8,7 @@ import { createUnambiguousAnchorResolver } from './anchor-navigation';
 import { parseSrcset, preservedSVGFragment, relativeImageSource, splitLocalImageSuffix } from './image-source';
 import { cloneWithOriginMap, isRendererOwned } from './renderer-owned';
 import { rendererLabelsForLanguage } from './renderer-strings';
-import { renderTSVTable } from './tsv';
+import { createTSVSourceNotice } from './tsv';
 import type { ExportHTMLPackage, ExportImageCandidate, ExportImageSlot, RenderLifecycleStatus } from './render-types';
 
 export interface ActiveSourceSnapshot {
@@ -62,20 +62,13 @@ export function getActiveSourceSnapshot(): ActiveSourceSnapshot | null {
  * so localized `.tsv-truncated` and `.tsv-empty` notices are always preserved without
  * leaking live search highlights (W23), and leading newlines survive HTML parsing (W19).
  */
-export function buildTSVSourceFragment(previewDiv: HTMLElement | null, snapshot: ActiveSourceSnapshot): DocumentFragment {
+export function buildTSVSourceFragment(_previewDiv: HTMLElement | null, snapshot: ActiveSourceSnapshot): DocumentFragment {
     const fragment = document.createDocumentFragment();
-    const synthesized = renderTSVTable(snapshot.text, snapshot.isTruncated);
-    const synthesizedNotice = synthesized.element.querySelector('.tsv-truncated, .tsv-empty');
-    if (synthesizedNotice) {
-        fragment.appendChild(synthesizedNotice);
-    } else {
-        const existingNotice = previewDiv?.querySelector('.tsv-truncated, .tsv-empty');
-        if (existingNotice) {
-            const cleanNotice = document.createElement(existingNotice.tagName.toLowerCase());
-            cleanNotice.className = existingNotice.className;
-            cleanNotice.textContent = existingNotice.textContent || '';
-            fragment.appendChild(cleanNotice);
-        }
+    // H35-08: Build TSV source notices strictly from byte-truncation / emptiness so complete
+    // <500 KiB source exports with >1,000 rows never inject a limited-preview notice.
+    const notice = createTSVSourceNotice(snapshot.text, snapshot.isTruncated);
+    if (notice) {
+        fragment.appendChild(notice);
     }
     const pre = document.createElement('pre');
     // Wrap text inside an inline span so HTML5 parsers never strip a leading LF right after `<pre>` (W19).

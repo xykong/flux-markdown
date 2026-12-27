@@ -2394,6 +2394,10 @@ final class RendererErrorRegistry {
         }
         return nil
     }
+    internal func materialContextForTesting(id: String) -> FeedbackMaterialContext? {
+        contexts[id]
+    }
+
     func handle(_ body: Any) {
         guard let body = body as? [String: Any], let event = receive(body) else { return }
         if event.action == "recover" { onRecover?(event.incident); return }

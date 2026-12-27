@@ -645,6 +645,9 @@
 "The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path." = "انتهت مهلة التصدير أثناء كتابة ملف PDF النهائي. تحقق مما إذا كان الملف الوجهة قد أُنشئ أو حُدّث قبل إعادة المحاولة، أو اختر مسار إخراج آخر.";
 "Restore previously saved edits?" = "هل تريد استعادة التعديلات المحفوظة سابقًا؟";
 "You edited the current draft while the earlier oversized copy was unreadable. Keep both versions, replace with the restored copy, or keep your current edits." = "لقد عدّلت المسودة الحالية بينما كانت النسخة السابقة الكبيرة غير قابلة للقراءة. يمكنك الاحتفاظ بالنسختين، أو الاستبدال بالنسخة المستعادة، أو الاحتفاظ بتعديلاتك الحالية.";
+"Multiple saved versions of this draft exist on disk. Keep both versions, choose a saved version to restore, or keep what is currently shown." = "توجد عدة نسخ محفوظة من هذه المسودة على القرص. يمكنك الاحتفاظ بالنسختين، أو اختيار نسخة محفوظة لاستعادتها، أو الاحتفاظ بما هو معروض حاليًا.";
+"Multiple saved versions of this draft exist on disk and you also have unsaved local edits. Keep both versions, replace with a saved version, or keep your current edits." = "توجد عدة نسخ محفوظة من هذه المسودة على القرص ولديك أيضًا تعديلات محلية غير محفوظة. يمكنك الاحتفاظ بالنسختين، أو الاستبدال بنسخة محفوظة، أو الاحتفاظ بتعديلاتك الحالية.";
+"A saved version of this draft exists on disk and differs from your current edits. Keep both versions, replace with the restored copy, or keep your current edits." = "توجد نسخة محفوظة من هذه المسودة على القرص وتختلف عن تعديلاتك الحالية. يمكنك الاحتفاظ بالنسختين، أو الاستبدال بالنسخة المستعادة، أو الاحتفاظ بتعديلاتك الحالية.";
 "Keep Both" = "الاحتفاظ بالاثنين";
 "Use Restored Copy" = "استخدام النسخة المستعادة";
 "Keep Current Edits" = "الاحتفاظ بالتعديلات الحالية";

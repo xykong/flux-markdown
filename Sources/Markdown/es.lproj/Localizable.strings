@@ -650,6 +650,9 @@
 "The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path." = "La exportación agotó el tiempo de espera al escribir el PDF final. Comprueba si el archivo de destino se creó o actualizó antes de reintentar, o elige otra ruta de salida.";
 "Restore previously saved edits?" = "¿Restaurar los cambios guardados anteriormente?";
 "You edited the current draft while the earlier oversized copy was unreadable. Keep both versions, replace with the restored copy, or keep your current edits." = "Editaste el borrador actual mientras la copia anterior de gran tamaño no se podía leer. Conserva ambas versiones, reemplázalo con la copia restaurada o mantén tus cambios actuales.";
+"Multiple saved versions of this draft exist on disk. Keep both versions, choose a saved version to restore, or keep what is currently shown." = "Existen varias versiones guardadas de este borrador en el disco. Conserva ambas versiones, elige una versión guardada para restaurar o mantén lo que se muestra actualmente.";
+"Multiple saved versions of this draft exist on disk and you also have unsaved local edits. Keep both versions, replace with a saved version, or keep your current edits." = "Existen varias versiones guardadas de este borrador en el disco y también tienes cambios locales sin guardar. Conserva ambas versiones, reemplázalo con una versión guardada o mantén tus cambios actuales.";
+"A saved version of this draft exists on disk and differs from your current edits. Keep both versions, replace with the restored copy, or keep your current edits." = "Existe una versión guardada de este borrador en el disco que difiere de tus cambios actuales. Conserva ambas versiones, reemplázalo con la copia restaurada o mantén tus cambios actuales.";
 "Keep Both" = "Conservar ambas";
 "Use Restored Copy" = "Usar copia restaurada";
 "Keep Current Edits" = "Conservar cambios actuales";

@@ -327,6 +327,14 @@ struct MarkdownWebView: NSViewRepresentable {
                 // Pause usage and star reminder on renderer timeout so blank/failed views never count reading time (H10-08).
                 self.starReminder?.pauseForRendererLoss()
                 self.usage.pauseForRendererLoss()
+                if self.pendingToggleSearchWhileLoading {
+                    self.pendingToggleSearchWhileLoading = false
+                    self.pendingToggleSearchURL = nil
+                    let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                    self.showFailure(.search, error: timeoutErr, recoveryTitle: "Reload Preview", recovery: { [weak self] in
+                        self?.retryPreview()
+                    }, noticeGroupKey: Self.findNoticeGroupKey)
+                }
                 self.showFailure(.renderer)
             }
             rendererTimeout = work
@@ -1211,6 +1219,9 @@ struct MarkdownWebView: NSViewRepresentable {
         internal func simulateRendererReadyForTesting() {
             isWebViewLoaded = true
             flushPendingRender()
+            if pendingRenderRequest == nil, let webView = currentWebView {
+                flushPendingToggleSearchIfReady(in: webView)
+            }
         }
         private let pollingInterval: TimeInterval = 2.0
         internal var pollingIntervalForTesting: TimeInterval?
@@ -1248,8 +1259,8 @@ struct MarkdownWebView: NSViewRepresentable {
         init(appearancePreferences: AppearancePreference? = nil) {
             self.appearancePreferences = appearancePreferences ?? ErrorFeedback.preferenceProvider()
             super.init()
-            NotificationCenter.default.addObserver(self,selector:#selector(readingBack),name:Notification.Name("FluxMarkdown.readingBack"),object:nil)
-            NotificationCenter.default.addObserver(self,selector:#selector(readingForward),name:Notification.Name("FluxMarkdown.readingForward"),object:nil)
+            NotificationCenter.default.addObserver(self,selector:#selector(readingBack(_:)),name:Notification.Name("FluxMarkdown.readingBack"),object:nil)
+            NotificationCenter.default.addObserver(self,selector:#selector(readingForward(_:)),name:Notification.Name("FluxMarkdown.readingForward"),object:nil)
             NotificationCenter.default.addObserver(self,selector:#selector(updateReadingJourney),name:ReadingJourneyStore.changed,object:nil)
             NotificationCenter.default.addObserver(self,selector:#selector(restoreReadingJourney),name:ReadingJourneyStore.restore,object:nil)
             NotificationCenter.default.addObserver(self, selector: #selector(handlePositionRequest),
@@ -1315,8 +1326,29 @@ struct MarkdownWebView: NSViewRepresentable {
             stopFileMonitoring()
         }
         
-        @objc private func readingBack(){if let webView=currentWebView,webView.window?.isKeyWindow==true{webView.evaluateJavaScript("window.navigateReadingHistory?.(-1)",completionHandler:nil)}}
-        @objc private func readingForward(){if let webView=currentWebView,webView.window?.isKeyWindow==true{webView.evaluateJavaScript("window.navigateReadingHistory?.(1)",completionHandler:nil)}}
+        internal var readingHistoryNavigatorForTesting: ((Int) -> Void)?
+
+        @objc private func readingBack(_ notification: Notification) {
+            guard matchesCommandTarget(notification),
+                  currentFileURL?.isFileURL == true,
+                  let webView = currentWebView else { return }
+            if let hook = readingHistoryNavigatorForTesting {
+                hook(-1)
+                return
+            }
+            webView.evaluateJavaScript("window.navigateReadingHistory?.(-1)", completionHandler: nil)
+        }
+
+        @objc private func readingForward(_ notification: Notification) {
+            guard matchesCommandTarget(notification),
+                  currentFileURL?.isFileURL == true,
+                  let webView = currentWebView else { return }
+            if let hook = readingHistoryNavigatorForTesting {
+                hook(1)
+                return
+            }
+            webView.evaluateJavaScript("window.navigateReadingHistory?.(1)", completionHandler: nil)
+        }
         @objc private func updateReadingJourney() { if let webView=currentWebView{ReadingJourneyBridge.update(webView)} }
         @objc private func restoreReadingJourney(_ notification:Notification) {
             guard let url=notification.object as? URL,let currentFileURL else { return }
@@ -1431,7 +1463,7 @@ struct MarkdownWebView: NSViewRepresentable {
 
         private func trackPendingPosition(id: UUID, url: URL, canonicalPath: String?) {
             if let oldID = trackedPendingPositionID, oldID != id, let oldURL = trackedPendingPositionURL {
-                DocumentPositionStore.shared.discard(for: oldURL, id: oldID, canonicalPath: trackedPendingPositionCanonicalPath, allowBlockingResolve: false)
+                DocumentPositionStore.shared.discard(for: oldURL, id: oldID, claimantID: coordinatorClaimantID, canonicalPath: trackedPendingPositionCanonicalPath, allowBlockingResolve: false)
             }
             trackedPendingPositionID = id
             trackedPendingPositionURL = url
@@ -1442,7 +1474,7 @@ struct MarkdownWebView: NSViewRepresentable {
             if let id = trackedPendingPositionID,
                let url = trackedPendingPositionURL {
                 if discardPendingRequest {
-                    DocumentPositionStore.shared.discard(for: url, id: id, canonicalPath: trackedPendingPositionCanonicalPath, allowBlockingResolve: false)
+                    DocumentPositionStore.shared.discard(for: url, id: id, claimantID: coordinatorClaimantID, canonicalPath: trackedPendingPositionCanonicalPath, allowBlockingResolve: false)
                 } else {
                     DocumentPositionStore.shared.releaseClaim(for: url, id: id, claimantID: coordinatorClaimantID, canonicalPath: trackedPendingPositionCanonicalPath, allowBlockingResolve: false)
                 }
@@ -1454,7 +1486,7 @@ struct MarkdownWebView: NSViewRepresentable {
 
         private func trackPendingSearch(id: UUID, url: URL, canonicalPath: String?) {
             if let oldID = trackedPendingSearchID, oldID != id, let oldURL = trackedPendingSearchURL {
-                DocumentPositionStore.searchRequests.discard(for: oldURL, id: oldID, canonicalPath: trackedPendingSearchCanonicalPath, allowBlockingResolve: false)
+                DocumentPositionStore.searchRequests.discard(for: oldURL, id: oldID, claimantID: coordinatorClaimantID, canonicalPath: trackedPendingSearchCanonicalPath, allowBlockingResolve: false)
             }
             trackedPendingSearchID = id
             trackedPendingSearchURL = url
@@ -1465,7 +1497,7 @@ struct MarkdownWebView: NSViewRepresentable {
             if let id = trackedPendingSearchID,
                let url = trackedPendingSearchURL {
                 if discardPendingRequest {
-                    DocumentPositionStore.searchRequests.discard(for: url, id: id, canonicalPath: trackedPendingSearchCanonicalPath, allowBlockingResolve: false)
+                    DocumentPositionStore.searchRequests.discard(for: url, id: id, claimantID: coordinatorClaimantID, canonicalPath: trackedPendingSearchCanonicalPath, allowBlockingResolve: false)
                 } else {
                     DocumentPositionStore.searchRequests.releaseClaim(for: url, id: id, claimantID: coordinatorClaimantID, canonicalPath: trackedPendingSearchCanonicalPath, allowBlockingResolve: false)
                 }
@@ -1522,7 +1554,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         return
                     }
                     if domMounted {
-                        DocumentPositionStore.shared.discard(for: fileURL, id: pendingID, canonicalPath: canonicalPath)
+                        DocumentPositionStore.shared.discard(for: fileURL, id: pendingID, claimantID: self.coordinatorClaimantID, canonicalPath: canonicalPath)
                         if self.trackedPendingPositionID == pendingID {
                             self.clearTrackedPendingPosition(discardPendingRequest: false)
                         }
@@ -1728,7 +1760,7 @@ struct MarkdownWebView: NSViewRepresentable {
             if discardPendingRequest,
                let id = activeOverlayWaitSearchID,
                let url = activeOverlayWaitFileURL {
-                DocumentPositionStore.searchRequests.discard(for: url, id: id, canonicalPath: activeOverlayWaitCanonicalPath, allowBlockingResolve: false)
+                DocumentPositionStore.searchRequests.discard(for: url, id: id, claimantID: coordinatorClaimantID, canonicalPath: activeOverlayWaitCanonicalPath, allowBlockingResolve: false)
             }
             activeOverlayWaitAttemptToken &+= 1
             activeOverlayWaitSearchID = nil
@@ -1946,7 +1978,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     os_log("Document search failed (domain=%{public}@ code=%ld)", log: self.logger,
                            type: .error, nsError.domain, nsError.code)
                     let stillOwned = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false)?.id == requestID
-                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
+                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, claimantID: self.coordinatorClaimantID, canonicalPath: resolvedCanonical)
                     if self.activeOverlayWaitSearchID == requestID {
                         self.clearActiveOverlayWait(discardPendingRequest: false)
                     }
@@ -1961,7 +1993,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     return
                 }
                 if (value as? Bool) == true {
-                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
+                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, claimantID: self.coordinatorClaimantID, canonicalPath: resolvedCanonical)
                     if self.activeOverlayWaitSearchID == requestID {
                         self.clearActiveOverlayWait(discardPendingRequest: false)
                     }
@@ -1986,7 +2018,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 // Preserve unit-test compatibility when only `evaluator` is injected without a wait evaluator.
                 if evaluator != nil && waitEvaluator == nil { return }
                 guard allowRetry else {
-                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
+                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, claimantID: self.coordinatorClaimantID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
                     if self.activeOverlayWaitSearchID == requestID {
                         self.clearActiveOverlayWait(discardPendingRequest: false)
                     }
@@ -2025,13 +2057,14 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
                 var waitSettled = false
                 var waitTimeoutWork: DispatchWorkItem?
+                let capturedClaimantID = self.coordinatorClaimantID
                 let finishOverlayWait: (Result<Any, Error>) -> Void = { [weak self, weak webView] outcome in
                     guard !waitSettled else { return }
                     waitSettled = true
                     waitTimeoutWork?.cancel()
                     waitTimeoutWork = nil
                     guard let self else {
-                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
+                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, claimantID: capturedClaimantID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
                         return
                     }
                     // Only the CURRENT waiter attempt token may consume or discard the store entry (H12-08, H22-17).
@@ -2042,7 +2075,7 @@ struct MarkdownWebView: NSViewRepresentable {
                           self.latestSearchAttemptID == requestID,
                           (self.currentWebView === webView || waitEvaluator != nil),
                           (self.currentFileURL == fileURL || waitEvaluator != nil) else {
-                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
+                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, claimantID: self.coordinatorClaimantID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
                         return
                     }
                     if self.errorRegistry.scope != capturedScope {
@@ -2070,7 +2103,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     switch outcome {
                     case .failure(let error):
                         let stillOwned = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false)?.id == requestID
-                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
+                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, claimantID: self.coordinatorClaimantID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
                         if self.trackedPendingSearchID == requestID {
                             self.clearTrackedPendingSearch(discardPendingRequest: false)
                         }
@@ -2084,7 +2117,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         break
                     case .success:
                         let stillOwned = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false)?.id == requestID
-                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
+                        DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, claimantID: self.coordinatorClaimantID, canonicalPath: resolvedCanonical, allowBlockingResolve: false)
                         if self.trackedPendingSearchID == requestID {
                             self.clearTrackedPendingSearch(discardPendingRequest: false)
                         }
@@ -2135,6 +2168,11 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
+        private var pendingToggleSearchWhileLoading = false
+        private var pendingToggleSearchURL: URL?
+        internal var hasPendingToggleSearchWhileLoadingForTesting: Bool { pendingToggleSearchWhileLoading }
+        internal var toggleSearchEvaluatorForTesting: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
+
         @objc private func handleToggleSearchNotification(_ note: Notification) {
             guard matchesCommandTarget(note) else { return }
             handleToggleSearch()
@@ -2142,21 +2180,29 @@ struct MarkdownWebView: NSViewRepresentable {
 
         @objc func handleToggleSearch() {
             guard let webView = currentWebView else { return }
-            runToggleSearch(in: webView)
+            runToggleSearch(in: webView, evaluator: toggleSearchEvaluatorForTesting)
         }
 
-        /// Executes `window.toggleSearch()`, retiring stale Find failure notices on verified open
-        /// and surfacing a localized `.search` recovery notice on JS error (H9-45, H34-09).
+        /// Executes `window.toggleSearch()`, queuing one window-scoped Find request while the
+        /// renderer bundle is still loading, distinguishing a missing JS bridge from an intentional
+        /// Find close, retiring stale Find failure notices on verified open, and surfacing a
+        /// localized `.search` recovery notice on JS error or missing bridge (H9-45, H34-09, H35-09).
         internal func runToggleSearch(
             in webView: WKWebView,
             evaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)? = nil
         ) {
             let capturedURL = currentFileURL
+            if !isWebViewLoaded && evaluator == nil {
+                pendingToggleSearchWhileLoading = true
+                pendingToggleSearchURL = capturedURL
+                return
+            }
             let capturedScope = errorRegistry.scope
             let runEval: (String, @escaping (Any?, Error?) -> Void) -> Void = evaluator ?? { js, cb in
                 webView.evaluateJavaScript(js, completionHandler: cb)
             }
-            runEval("typeof window.toggleSearch === 'function' ? Boolean(window.toggleSearch()) : false;") { [weak self, weak webView] value, error in
+            let script = "typeof window.toggleSearch === 'function' ? (window.toggleSearch() ? 'opened' : 'closed') : 'missing';"
+            runEval(script) { [weak self, weak webView] value, error in
                 guard let self else { return }
                 guard (self.currentWebView === webView || evaluator != nil),
                       self.currentFileURL == capturedURL,
@@ -2169,10 +2215,40 @@ struct MarkdownWebView: NSViewRepresentable {
                     }, noticeGroupKey: Self.findNoticeGroupKey)
                     return
                 }
+                if let state = value as? String {
+                    switch state {
+                    case "opened":
+                        if let webView { self.retireFindNotices(in: webView) }
+                    case "closed":
+                        break
+                    case "missing":
+                        if !self.isWebViewLoaded {
+                            self.pendingToggleSearchWhileLoading = true
+                            self.pendingToggleSearchURL = capturedURL
+                        } else {
+                            self.showFailure(.search, error: nil, recoveryTitle: "Find...", recovery: { [weak self] in
+                                self?.handleToggleSearch()
+                            }, noticeGroupKey: Self.findNoticeGroupKey)
+                        }
+                    default:
+                        break
+                    }
+                    return
+                }
                 if (value as? Bool) == true, let webView {
                     self.retireFindNotices(in: webView)
                 }
             }
+        }
+
+        private func flushPendingToggleSearchIfReady(in webView: WKWebView) {
+            guard pendingToggleSearchWhileLoading,
+                  pendingToggleSearchURL == currentFileURL,
+                  isWebViewLoaded,
+                  currentWebView === webView else { return }
+            pendingToggleSearchWhileLoading = false
+            pendingToggleSearchURL = nil
+            runToggleSearch(in: webView, evaluator: toggleSearchEvaluatorForTesting)
         }
 
         @objc private func handleToggleHelpNotification(_ note: Notification) {
@@ -3213,6 +3289,8 @@ struct MarkdownWebView: NSViewRepresentable {
             lastAppliedThemeTarget = nil
             themeSyncFailed = false
             pendingDeferredPDFExportRequest = nil
+            pendingToggleSearchWhileLoading = false
+            pendingToggleSearchURL = nil
             clearActiveOverlayWait(discardPendingRequest: true)
             clearTrackedPendingSearch(discardPendingRequest: true)
             clearTrackedPendingPosition(discardPendingRequest: true)
@@ -3276,6 +3354,8 @@ struct MarkdownWebView: NSViewRepresentable {
             lastNativeToolbarWidth = nativeToolbarWidth
 
             if fileURL != currentFileURL {
+                pendingToggleSearchWhileLoading = false
+                pendingToggleSearchURL = nil
                 clearActiveOverlayWait(discardPendingRequest: true)
                 clearTrackedPendingSearch(discardPendingRequest: true)
                 clearTrackedPendingPosition(discardPendingRequest: true)
@@ -3332,11 +3412,27 @@ struct MarkdownWebView: NSViewRepresentable {
                     var matchedPos = false
                     var matchedSearch = false
                     if hasPos, let pendingPos = DocumentPositionStore.shared.peek(for: url, canonicalPath: nil, allowBlockingResolve: false) {
-                        trackPendingPosition(id: pendingPos.id, url: url, canonicalPath: nil)
+                        if !DocumentPositionStore.shared.isClaimedByOther(
+                            for: url,
+                            id: pendingPos.id,
+                            claimantID: coordinatorClaimantID,
+                            canonicalPath: nil,
+                            allowBlockingResolve: false
+                        ) {
+                            trackPendingPosition(id: pendingPos.id, url: url, canonicalPath: nil)
+                        }
                         matchedPos = true
                     }
                     if hasSearch, let pending = DocumentPositionStore.searchRequests.peek(for: url, canonicalPath: nil, allowBlockingResolve: false) {
-                        trackPendingSearch(id: pending.id, url: url, canonicalPath: nil)
+                        if !DocumentPositionStore.searchRequests.isClaimedByOther(
+                            for: url,
+                            id: pending.id,
+                            claimantID: coordinatorClaimantID,
+                            canonicalPath: nil,
+                            allowBlockingResolve: false
+                        ) {
+                            trackPendingSearch(id: pending.id, url: url, canonicalPath: nil)
+                        }
                         matchedSearch = true
                     }
                     if (hasPos && !matchedPos) || (hasSearch && !matchedSearch) {
@@ -3348,10 +3444,24 @@ struct MarkdownWebView: NSViewRepresentable {
                                       self.canonicalLookupGeneration == lookupGen,
                                       self.currentFileURL == url else { return }
                                 self.currentCanonicalFilePath = resolved
-                                if let pendingPos = DocumentPositionStore.shared.peek(for: url, canonicalPath: resolved, allowBlockingResolve: false) {
+                                if let pendingPos = DocumentPositionStore.shared.peek(for: url, canonicalPath: resolved, allowBlockingResolve: false),
+                                   !DocumentPositionStore.shared.isClaimedByOther(
+                                       for: url,
+                                       id: pendingPos.id,
+                                       claimantID: self.coordinatorClaimantID,
+                                       canonicalPath: resolved,
+                                       allowBlockingResolve: false
+                                   ) {
                                     self.trackPendingPosition(id: pendingPos.id, url: url, canonicalPath: resolved)
                                 }
-                                if let pending = DocumentPositionStore.searchRequests.peek(for: url, canonicalPath: resolved, allowBlockingResolve: false) {
+                                if let pending = DocumentPositionStore.searchRequests.peek(for: url, canonicalPath: resolved, allowBlockingResolve: false),
+                                   !DocumentPositionStore.searchRequests.isClaimedByOther(
+                                       for: url,
+                                       id: pending.id,
+                                       claimantID: self.coordinatorClaimantID,
+                                       canonicalPath: resolved,
+                                       allowBlockingResolve: false
+                                   ) {
                                     self.trackPendingSearch(id: pending.id, url: url, canonicalPath: resolved)
                                 }
                             }
@@ -3943,11 +4053,19 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                     }
 
+                    // H35-07: Freeze captured format and `.head` vs `.full` window scope when
+                    // staging feedback context so truncated >500 KiB TSV captures are labeled and
+                    // packaged accurately as partial previews rather than full documents.
+                    let stagedFormat: FeedbackDocumentFormat = isStandaloneMermaid
+                        ? .mermaid
+                        : (fileURL?.pathExtension.lowercased() == "tsv" ? .tsv : .markdown)
+                    let stagedScope: FeedbackPreviewWindowScope = capturedTruncated ? .head : .full
                     self.errorRegistry.setStagedContext(
                         forGeneration: feedbackGeneration,
                         sourceContext: { (content, fileURL) },
                         sourceLineOffset: nil,
                         sourceVirtualWrapperLines: isStandaloneMermaid ? { (leading: 1, trailing: 1) } : nil,
+                        sourceWindowMetadata: { (format: stagedFormat, scope: stagedScope, startLineUnknown: false) },
                         captureSettingsOverrides: nil
                     )
                     ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scopeUUID(forGeneration: feedbackGeneration))
@@ -4108,11 +4226,18 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.isDOMMountedForCurrentURL = (self.currentFileURL == fileURL)
                             self.lastCommittedContentByURL = (url: fileURL, content: content)
                             if fileURL?.pathExtension.lowercased() == "tsv" {
-                                self.lastCommittedTSVCompleteness = CLIErrorGuidance.evaluateTSVCompleteness(
-                                    statusValue: value,
-                                    evaluationError: nil,
-                                    byteTruncated: capturedTruncated
-                                )
+                                // H35-08: Source View renders the entire captured TSV string inside `<pre>`,
+                                // so its completeness depends solely on captured byte truncation, not the
+                                // 1,000-row Preview table layout cap.
+                                if viewMode == .source {
+                                    self.lastCommittedTSVCompleteness = capturedTruncated ? .limited : .complete
+                                } else {
+                                    self.lastCommittedTSVCompleteness = CLIErrorGuidance.evaluateTSVCompleteness(
+                                        statusValue: value,
+                                        evaluationError: nil,
+                                        byteTruncated: capturedTruncated
+                                    )
+                                }
                             } else {
                                 self.lastCommittedTSVCompleteness = .complete
                             }
@@ -4167,18 +4292,17 @@ struct MarkdownWebView: NSViewRepresentable {
                                 } else if let lateCanonical = self.currentCanonicalFilePath {
                                     // Canonical path resolved while JS was rendering: bind it now (H28-06).
                                     self.bindResolvedCanonicalPathToCurrentRender(lateCanonical, for: fileURL, in: webView)
-                                } else if viewMode != .source {
-                                    ReadingJourneyBridge.restore(webView, url: fileURL, canonicalPath: nil)
-                                    self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: nil)
                                 } else {
-                                    // H28-05: Never call synchronous `ReadingJourneyStore.path(url)`
-                                    // on the main thread when finishing an uncached Source render!
-                                    // `applyPendingPosition` with `canonicalPath: nil` uses
-                                    // `allowBlockingResolve: false` and never blocks MainActor.
+                                    // H28-05 & H35-01: Never call synchronous `ReadingJourneyStore.path(url)`
+                                    // on the main thread when finishing an uncached render (in either Source
+                                    // or Preview mode, including slow TSV path lookups)! `applyPendingPosition`
+                                    // with `canonicalPath: nil` uses `allowBlockingResolve: false`, and late
+                                    // identity binding restores reading history once the async lookup completes.
                                     self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: nil)
                                 }
                             }
                             ReadingJourneyBridge.update(webView)
+                            self.flushPendingToggleSearchIfReady(in: webView)
                             let reloadOutcome: Bool? = (effectiveIsDiskReload && effectiveReadGeneration < self.requestedReadGeneration) ? nil : true
                             for cb in ownedCompletions { cb(reloadOutcome) }
                             self.resumeDeferredPDFExportIfReady()
@@ -4492,6 +4616,13 @@ struct MarkdownWebView: NSViewRepresentable {
             usage.pauseForRendererLoss()
             cancelRendererTimeout()
             os_log("WebView didFail navigation (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
+            if pendingToggleSearchWhileLoading {
+                pendingToggleSearchWhileLoading = false
+                pendingToggleSearchURL = nil
+                showFailure(.search, error: error, recoveryTitle: "Reload Preview", recovery: { [weak self] in
+                    self?.retryPreview()
+                }, noticeGroupKey: Self.findNoticeGroupKey)
+            }
             showFailure(.renderer, error: error)
         }
         
@@ -4505,6 +4636,13 @@ struct MarkdownWebView: NSViewRepresentable {
             usage.pauseForRendererLoss()
             cancelRendererTimeout()
             os_log("WebView didFailProvisionalNavigation (domain=%{public}@ code=%ld)", log: logger, type: .error, nsError.domain, nsError.code)
+            if pendingToggleSearchWhileLoading {
+                pendingToggleSearchWhileLoading = false
+                pendingToggleSearchURL = nil
+                showFailure(.search, error: error, recoveryTitle: "Reload Preview", recovery: { [weak self] in
+                    self?.retryPreview()
+                }, noticeGroupKey: Self.findNoticeGroupKey)
+            }
             showFailure(.renderer, error: error)
         }
         
@@ -4669,6 +4807,9 @@ struct MarkdownWebView: NSViewRepresentable {
                             }
                         }
                         flushPendingRender()
+                        if pendingRenderRequest == nil, let webView = message.webView ?? currentWebView {
+                            flushPendingToggleSearchIfReady(in: webView)
+                        }
                     }
                 }
             } else if message.name == "readingToolsLayout" {

@@ -618,4 +618,45 @@ describe('Round 35 Web Renderer regressions (W-01..W-15)', () => {
         await window.renderMarkdown(' more English', { ...mathOpts, followAppendBase: mathInitial.length });
         expect(preview.getAttribute('dir')).not.toBe('rtl');
     });
+
+    test('H35-08: TSV Source view >1,000 rows (<500 KiB) reports complete with no limited-preview notice in DOM or HTML export, while Preview mode and byte-truncated Source remain limited', async () => {
+        const lines: string[] = [];
+        for (let i = 1; i <= 1001; i++) {
+            lines.push(`r${i}\tval${i}`);
+        }
+        lines[1000] = 'r1001\tEND_SENTINEL_1001';
+        const fullTsv = lines.join('\n') + '\n';
+        expect(Buffer.byteLength(fullTsv, 'utf8')).toBeLessThan(500 * 1024);
+
+        // 1. Source view with complete (<500 KiB) 1,001-row TSV: NOT limited, NO .tsv-truncated notice.
+        window.renderSource(fullTsv, 'light', undefined, { format: 'tsv', isTruncated: false });
+        const sourceStatus = window.lastRenderStatus();
+        expect(sourceStatus.status).toBe('completed');
+        expect(sourceStatus.tsvLimited).toBe(false);
+        expect(sourceStatus.tsvTruncated).toBe(false);
+        expect(document.querySelector('#markdown-preview .tsv-truncated')).toBeNull();
+        expect(document.querySelector('#markdown-preview pre')?.textContent).toContain('END_SENTINEL_1001');
+
+        const { exportDocumentHTML } = await import('../src/html-export');
+        const exportedComplete = exportDocumentHTML();
+        expect(exportedComplete).toContain('END_SENTINEL_1001');
+        expect(exportedComplete).not.toContain('tsv-truncated');
+
+        // 2. Source view with byte-truncated (>500 KiB) TSV: truncated notice MUST appear in DOM and HTML export.
+        window.renderSource(fullTsv, 'light', undefined, { format: 'tsv', isTruncated: true });
+        const truncSourceStatus = window.lastRenderStatus();
+        expect(truncSourceStatus.tsvLimited).toBe(false);
+        expect(truncSourceStatus.tsvTruncated).toBe(true);
+        expect(document.querySelector('#markdown-preview .tsv-truncated')).not.toBeNull();
+        const exportedTruncated = exportDocumentHTML();
+        expect(exportedTruncated).toContain('tsv-truncated');
+
+        // 3. Preview mode with 1,001-row TSV: table limit STILL applies (tsvLimited === true).
+        await window.renderMarkdown(fullTsv, { format: 'tsv', isTruncated: false });
+        const previewStatus = window.lastRenderStatus();
+        expect(previewStatus.status).toBe('completed');
+        expect(previewStatus.tsvLimited).toBe(true);
+        expect(previewStatus.tsvTruncated).toBe(false);
+        expect(document.querySelector('#markdown-preview .tsv-truncated')).not.toBeNull();
+    });
 });

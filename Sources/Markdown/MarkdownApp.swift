@@ -1116,8 +1116,18 @@ struct MarkdownApp: App {
                 }
             }
             CommandGroup(after: .toolbar) {
-                Button(NSLocalizedString("Back",comment:"Reading navigation")){NotificationCenter.default.post(name:Notification.Name("FluxMarkdown.readingBack"),object:nil)}.keyboardShortcut("[").disabled(!readingJourney.canBack)
-                Button(NSLocalizedString("Forward",comment:"Reading navigation")){NotificationCenter.default.post(name:Notification.Name("FluxMarkdown.readingForward"),object:nil)}.keyboardShortcut("]").disabled(!readingJourney.canForward)
+                Button(NSLocalizedString("Back", comment: "Reading navigation")) {
+                    guard let target = DocumentPathSelection.shared.resolveUniqueFileBackedDocumentTargetWindow() else { return }
+                    NotificationCenter.default.post(name: Notification.Name("FluxMarkdown.readingBack"), object: target)
+                }
+                .keyboardShortcut("[")
+                .disabled(!(readingJourney.canBack && documentPathSelection.hasActiveFileBackedDocumentWindow))
+                Button(NSLocalizedString("Forward", comment: "Reading navigation")) {
+                    guard let target = DocumentPathSelection.shared.resolveUniqueFileBackedDocumentTargetWindow() else { return }
+                    NotificationCenter.default.post(name: Notification.Name("FluxMarkdown.readingForward"), object: target)
+                }
+                .keyboardShortcut("]")
+                .disabled(!(readingJourney.canForward && documentPathSelection.hasActiveFileBackedDocumentWindow))
                 Divider()
 
                 ViewModeCommandButton()

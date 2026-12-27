@@ -649,6 +649,27 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     @Published private(set) var hasUnsavedSessionChanges = false
     /// Published initial load state so My Feedback distinguishes loading from an empty history (H13-30).
     @Published private(set) var isLoadingInitialHistory = false
+    /// Published initial attachment-scan state so My Feedback never announces an empty list before
+    /// the first attachment metadata scan finishes or times out (H35-11).
+    @Published private(set) var isLoadingInitialAttachments = false
+    private var activeAttachmentScanToken: UInt64 = 0
+    private var attachmentScanWatchdog: DispatchWorkItem?
+    private var attachmentScanQueueRotationCount = 0
+    private static let maxAttachmentScanQueueRotations = 4
+    internal static var defaultAttachmentScanTimeoutForTesting: TimeInterval? = nil
+    internal var attachmentScanTimeoutForTesting: TimeInterval? = nil
+    internal var shouldShowEmptyState: Bool {
+        !isLoadingInitialHistory
+            && !isLoadingInitialAttachments
+            && !historyUnavailable
+            && state.unread.isEmpty
+            && state.reports.isEmpty
+            && attachmentJobs.isEmpty
+            && unavailableAttachmentIncidentIDs.isEmpty
+            && corruptAttachmentIncidentIDs.isEmpty
+            && !attachmentRootUnavailable
+            && scopedFailures[.attachmentScan] == nil
+    }
     private var pendingRefreshAfterInitialLoad = false
     private var pendingForcedRefreshAfterInitialLoad = false
     private var loadedFromDiskIncidents = Set<UUID>()
@@ -684,8 +705,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private let persistenceQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.Persistence", qos: .utility)
     /// Dedicated background I/O worker for attachment directory scanning, isolated from both
     /// follow-up history persistence and attachment review reads so blocked reviews or scans
-    /// never stall each other or history writes/quit (H22-58, H34-12).
-    private let attachmentIOQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.AttachmentIO", qos: .utility)
+    /// never stall each other or history writes/quit (H22-58, H34-12, H35-11).
+    private var attachmentIOQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.AttachmentIO", qos: .utility)
     /// Dedicated bounded concurrent queue for attachment review reads & ZIP verification, isolated
     /// from `attachmentIOQueue` so a stalled review never blocks attachment list refreshes (H34-12).
     private let attachmentReviewQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.AttachmentReview", qos: .utility, attributes: .concurrent)
@@ -1520,6 +1541,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     /// separate coalesced attachment scan on `attachmentIOQueue`.
     private func loadInitialStateAsync() {
         isLoadingInitialHistory = true
+        isLoadingInitialAttachments = true
         let targetFile = file
         let preLoadHook = beforeInitialLoadHook
         inFlightPersistCount += 1
@@ -1642,7 +1664,46 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     private func dispatchAttachmentScanOnWorker(startingRevision: UInt64, explicitRefresh: Bool) {
         let scanner = attachmentScanProvider
-        attachmentIOQueue.async { [weak self] in
+        activeAttachmentScanToken &+= 1
+        let scanToken = activeAttachmentScanToken
+        let scanQueue = attachmentIOQueue
+        let timeoutBudget = max(0.02, attachmentScanTimeoutForTesting ?? Self.defaultAttachmentScanTimeoutForTesting ?? 10.0)
+        attachmentScanWatchdog?.cancel()
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self, self.activeAttachmentScanToken == scanToken else { return }
+            self.attachmentScanWatchdog = nil
+            // Fence the stalled scan so any late worker return is completely ignored (H35-11).
+            self.activeAttachmentScanToken &+= 1
+            self.attachmentScanStateLock.lock()
+            self.isAttachmentScanRunning = false
+            self.hasPendingCoalescedAttachmentScan = false
+            self.attachmentScanStateLock.unlock()
+            if self.attachmentScanQueueRotationCount < Self.maxAttachmentScanQueueRotations {
+                self.attachmentScanQueueRotationCount += 1
+                self.attachmentIOQueue = DispatchQueue(
+                    label: "com.xykong.Markdown.FeedbackFollowUp.AttachmentIO.\(self.attachmentScanQueueRotationCount)",
+                    qos: .utility
+                )
+            }
+            self.isLoadingInitialAttachments = false
+            let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+            self.applyAttachmentScanResult(
+                FeedbackAttachmentMetadataScanResult(
+                    jobs: [],
+                    unreadableIncidentIDs: [],
+                    corruptIncidentIDs: [],
+                    rootError: timeoutErr
+                ),
+                fromExplicitRefresh: explicitRefresh
+            )
+            let callbacks = self.attachmentJobsReloadCompletions
+            self.attachmentJobsReloadCompletions.removeAll()
+            for cb in callbacks { cb() }
+        }
+        attachmentScanWatchdog = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutBudget, execute: watchdog)
+
+        scanQueue.async { [weak self] in
             guard let self else { return }
             // Discard superseded work BEFORE executing expensive scanner I/O (H22-58).
             let liveRevBeforeScan = self.currentAttachmentScanRevisionThreadSafe()
@@ -1650,6 +1711,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             let scan = scanner()
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // Ignore late results from timed-out or superseded attachment scans (H35-11).
+                guard self.activeAttachmentScanToken == scanToken else { return }
+                self.attachmentScanWatchdog?.cancel()
+                self.attachmentScanWatchdog = nil
                 self.attachmentScanStateLock.lock()
                 let latestRev = self.attachmentJobsScanRevision
                 let needsAnotherPass = self.hasPendingCoalescedAttachmentScan || latestRev != scanRev
@@ -1664,6 +1729,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
                 self.isAttachmentScanRunning = false
                 self.attachmentScanStateLock.unlock()
+                self.isLoadingInitialAttachments = false
                 self.applyAttachmentScanResult(scan, fromExplicitRefresh: explicitRefresh)
                 let callbacks = self.attachmentJobsReloadCompletions
                 self.attachmentJobsReloadCompletions.removeAll()
@@ -5676,7 +5742,7 @@ private struct FeedbackFollowUpView: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                 }
 
-                if controller.isLoadingInitialHistory {
+                if controller.isLoadingInitialHistory || controller.isLoadingInitialAttachments {
                     Divider()
                     HStack(spacing: 8) {
                         ProgressView()
@@ -5686,13 +5752,7 @@ private struct FeedbackFollowUpView: View {
                             .foregroundColor(.secondary)
                     }
                     .accessibilityElement(children: .combine)
-                } else if !controller.historyUnavailable
-                            && controller.state.unread.isEmpty
-                            && controller.state.reports.isEmpty
-                            && controller.attachmentJobs.isEmpty
-                            && controller.unavailableAttachmentIncidentIDs.isEmpty
-                            && controller.corruptAttachmentIncidentIDs.isEmpty
-                            && !controller.attachmentRootUnavailable {
+                } else if controller.shouldShowEmptyState {
                     Divider()
                     Text(ErrorFeedback.text("No feedback reports or attachments yet."))
                         .font(.caption)

@@ -9,6 +9,9 @@ final class DocumentPathSelection: ObservableObject {
     /// True whenever an attached document window (saved OR untitled) is active or registered,
     /// enabling/disabling File export commands cleanly without silent no-ops (H22-11).
     @Published private(set) var hasActiveDocumentWindow: Bool = false
+    /// True whenever the uniquely resolved command target window is backed by a saved file URL,
+    /// matching ReadingJourney Back/Forward dispatch eligibility (H35-10).
+    @Published private(set) var hasActiveFileBackedDocumentWindow: Bool = false
     private weak var selectedWindow: NSWindow?
     private let urls = NSMapTable<NSWindow, NSURL>(keyOptions: .weakMemory, valueOptions: .strongMemory)
     private let registeredWindows = NSHashTable<NSWindow>.weakObjects()
@@ -33,6 +36,11 @@ final class DocumentPathSelection: ObservableObject {
                 }
             })
         }
+        for name in [NSWindow.didBecomeMainNotification, NSWindow.didResignMainNotification] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.refreshActiveDocumentWindowState()
+            })
+        }
     }
 
     deinit { observers.forEach(NotificationCenter.default.removeObserver) }
@@ -55,10 +63,26 @@ final class DocumentPathSelection: ObservableObject {
         refreshActiveDocumentWindowState()
     }
 
-    private func refreshActiveDocumentWindowState() {
-        let active = resolveUniqueCommandTargetWindow() != nil
+    internal func refreshActiveDocumentWindowState(
+        keyWindow: NSWindow? = NSApp?.keyWindow,
+        mainWindow: NSWindow? = NSApp?.mainWindow,
+        currentDocument: NSDocument? = NSDocumentController.shared.currentDocument
+    ) {
+        let active = resolveUniqueCommandTargetWindow(
+            keyWindow: keyWindow,
+            mainWindow: mainWindow,
+            currentDocument: currentDocument
+        ) != nil
         if hasActiveDocumentWindow != active {
             hasActiveDocumentWindow = active
+        }
+        let fileBacked = resolveUniqueFileBackedDocumentTargetWindow(
+            keyWindow: keyWindow,
+            mainWindow: mainWindow,
+            currentDocument: currentDocument
+        ) != nil
+        if hasActiveFileBackedDocumentWindow != fileBacked {
+            hasActiveFileBackedDocumentWindow = fileBacked
         }
     }
 
@@ -81,6 +105,31 @@ final class DocumentPathSelection: ObservableObject {
         }
         if let currentDocument, let docWindow = currentDocument.windowControllers.first?.window {
             return docWindow
+        }
+        return nil
+    }
+
+    /// Resolves AT MOST ONE saved, file-backed document window for reading-history Back/Forward
+    /// navigation, excluding untitled documents and non-document utility/feedback windows (H35-10).
+    func resolveUniqueFileBackedDocumentTargetWindow(
+        keyWindow: NSWindow? = NSApp?.keyWindow,
+        mainWindow: NSWindow? = NSApp?.mainWindow,
+        currentDocument: NSDocument? = NSDocumentController.shared.currentDocument
+    ) -> NSWindow? {
+        guard let target = resolveUniqueCommandTargetWindow(
+            keyWindow: keyWindow,
+            mainWindow: mainWindow,
+            currentDocument: currentDocument
+        ) else {
+            return nil
+        }
+        if let registeredURL = urls.object(forKey: target) as URL?, registeredURL.isFileURL {
+            return target
+        }
+        if let doc = target.windowController?.document as? NSDocument,
+           let docURL = doc.fileURL,
+           docURL.isFileURL {
+            return target
         }
         return nil
     }

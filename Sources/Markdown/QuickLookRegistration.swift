@@ -1623,39 +1623,20 @@ enum QuickLookRegistration {
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
         transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
     ) -> Bool {
-        let rawData: Data
-        var recoveredLegacyOversized = false
-        switch readBoundedLedgerFile(at: targetURL) {
-        case .missing:
-            return true
-        case .unreadable:
-            // H23-16: Allow bounded recovery ONLY of a valid schemaVersion == 2 ledger already
-            // produced above `maxLedgerBytes` by an earlier version; keep corrupt/unparseable
-            // oversized files (and custom test readers) strictly failing closed (H22-27).
-            guard ledgerFileReaderForTesting == nil,
-                  case .data(let legacyData) = readBoundedLedgerFile(at: targetURL, maxBytes: maxLegacyOversizedLedgerRecoveryBytes),
-                  let legacyJSON = try? JSONSerialization.jsonObject(with: legacyData) as? [String: Any],
-                  strictInt(legacyJSON["schemaVersion"]) == 2,
-                  let legacyTxID = legacyJSON["transactionID"] as? String, !legacyTxID.isEmpty,
-                  ((legacyJSON["transactionState"] as? String) == "committed" || validateCompleteActiveV2Ledger(legacyJSON)) else {
-                return false
+        let loadedLedger = loadAndClassifyRepairLedger(at: targetURL)
+        guard case .classified(var json, let classification, let recoveredLegacyOversized) = loadedLedger else {
+            if case .missing = loadedLedger {
+                return true
             }
-            rawData = legacyData
-            recoveredLegacyOversized = true
-        case .data(let data):
-            rawData = data
-        }
-        guard var json = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
-            // Unreadable or malformed existing ledger cannot be safely assumed reconciled (H15-10).
             return false
         }
 
-        // H17-29, H22-20, H30-13: Share the exact schema & required-field classifier with
-        // `--quicklook-diagnostics` so invalid or unsupported records are handled identically.
+        // H17-29, H22-20, H30-13, H35-14: Share the exact bounded legacy reader and schema/field
+        // classifier with `--quicklook-diagnostics` so valid committed/active records are handled identically.
         let effectiveMaxBytes = recoveredLegacyOversized ? maxLegacyOversizedLedgerRecoveryBytes : maxLedgerBytes
         let schemaVersion: Int?
         let expectedTxID: String?
-        switch classifyRepairLedgerRecord(json) {
+        switch classification {
         case .unsupportedSchema, .invalid:
             return false
         case .committed(let ver, let txID):
@@ -3297,21 +3278,58 @@ enum QuickLookRegistration {
         return .active(schemaVersion: schemaVersion, transactionID: json["transactionID"] as? String)
     }
 
+    private enum LoadedRepairLedger {
+        case missing
+        case unreadable
+        case classified(json: [String: Any], classification: RepairLedgerClassification, recoveredLegacyOversized: Bool)
+    }
+
+    /// Read-only bounded repair ledger loader shared by BOTH `--quicklook-diagnostics` and
+    /// `reconcilePendingRepairLedger`, applying the same 256 KiB cap and 2 MiB valid legacy
+    /// schema-2 fallback without ever deleting or mutating files (H23-16, H35-14).
+    private static func loadAndClassifyRepairLedger(at targetURL: URL) -> LoadedRepairLedger {
+        let rawData: Data
+        let recoveredLegacyOversized: Bool
+        switch readBoundedLedgerFile(at: targetURL) {
+        case .missing:
+            return .missing
+        case .unreadable:
+            guard ledgerFileReaderForTesting == nil,
+                  case .data(let legacyData) = readBoundedLedgerFile(at: targetURL, maxBytes: maxLegacyOversizedLedgerRecoveryBytes),
+                  let legacyJSON = try? JSONSerialization.jsonObject(with: legacyData) as? [String: Any],
+                  strictInt(legacyJSON["schemaVersion"]) == 2,
+                  let legacyTxID = legacyJSON["transactionID"] as? String, !legacyTxID.isEmpty,
+                  ((legacyJSON["transactionState"] as? String) == "committed" || validateCompleteActiveV2Ledger(legacyJSON)) else {
+                return .unreadable
+            }
+            rawData = legacyData
+            recoveredLegacyOversized = true
+        case .data(let data):
+            rawData = data
+            recoveredLegacyOversized = false
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
+            return .unreadable
+        }
+        return .classified(
+            json: json,
+            classification: classifyRepairLedgerRecord(json),
+            recoveredLegacyOversized: recoveredLegacyOversized
+        )
+    }
+
     static func readOnlyPendingLedgerStatus(at ledgerURL: URL? = nil) -> String {
         let targetURL = ledgerURL ?? resolvedDefaultGUILedgerURL()
         guard ledgerPathNeedsInspection(at: targetURL) else {
             return "none"
         }
-        switch readBoundedLedgerFile(at: targetURL) {
+        switch loadAndClassifyRepairLedger(at: targetURL) {
         case .missing:
             return "none"
         case .unreadable:
             return "unreadable"
-        case .data(let data):
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return "unreadable"
-            }
-            switch classifyRepairLedgerRecord(json) {
+        case .classified(_, let classification, _):
+            switch classification {
             case .committed:
                 return "committed"
             case .active:
