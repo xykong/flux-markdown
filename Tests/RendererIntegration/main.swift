@@ -1,8 +1,178 @@
 import AppKit
+import CoreGraphics
+import Foundation
 import WebKit
 
 // Unbuffered, so a timeout report shows which cases already passed.
 setvbuf(stdout, nil, _IONBF, 0)
+
+// R42 F-24: Reusable diagram artifact content validator verifying parsed SVG structure/drawable
+// elements/expected labels, non-blank PNG geometry and visible pixel content, and pixel similarity
+// between copied and exported PNG artifacts for the same input.
+private func decodeNormalizedRGBA8(_ pngData: Data) -> (width: Int, height: Int, pixels: [UInt8])? {
+    let pngSig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    guard pngData.count >= 33, Array(pngData.prefix(8)) == pngSig else { return nil }
+    guard let rep = NSBitmapImageRep(data: pngData),
+          let cgImage = rep.cgImage else { return nil }
+    let width = cgImage.width
+    let height = cgImage.height
+    guard width > 0, height > 0, width <= 16384, height <= 16384 else { return nil }
+    let byteCount = width * height * 4
+    var pixels = [UInt8](repeating: 0, count: byteCount)
+    guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(
+              data: &pixels,
+              width: width,
+              height: height,
+              bitsPerComponent: 8,
+              bytesPerRow: width * 4,
+              space: colorSpace,
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          ) else { return nil }
+    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return (width, height, pixels)
+}
+
+private func validateDiagramPNG(_ pngData: Data, label: String, minWidth: Int, minHeight: Int) -> (decoded: (width: Int, height: Int, pixels: [UInt8])?, error: String?) {
+    guard let decoded = decodeNormalizedRGBA8(pngData) else {
+        return (nil, "\(label) is not a valid decodable PNG")
+    }
+    guard decoded.width >= minWidth, decoded.height >= minHeight else {
+        return (nil, "\(label) dimensions \(decoded.width)x\(decoded.height) are below expected minimum \(minWidth)x\(minHeight)")
+    }
+    var nonTransparentCount = 0
+    var distinctColors = Set<UInt32>()
+    let px = decoded.pixels
+    var i = 0
+    while i + 3 < px.count {
+        let a = px[i + 3]
+        if a > 0 {
+            nonTransparentCount += 1
+            if distinctColors.count < 8 {
+                let packed = (UInt32(px[i]) << 24) | (UInt32(px[i + 1]) << 16) | (UInt32(px[i + 2]) << 8) | UInt32(a)
+                distinctColors.insert(packed)
+            }
+        }
+        i += 4
+    }
+    guard nonTransparentCount > 0 else {
+        return (nil, "\(label) contains only transparent pixels")
+    }
+    guard distinctColors.count >= 2 else {
+        return (nil, "\(label) is uniform solid color with no visible diagram strokes/text")
+    }
+    return (decoded, nil)
+}
+
+private func validateExportedDiagramArtifacts(
+    copyData: Data,
+    pngData: Data,
+    svgData: Data,
+    minWidth: Int,
+    minHeight: Int,
+    expectedLabels: [String]
+) -> String? {
+    let copyRes = validateDiagramPNG(copyData, label: "clipboard PNG", minWidth: minWidth, minHeight: minHeight)
+    if let err = copyRes.error { return err }
+    let pngRes = validateDiagramPNG(pngData, label: "exported PNG", minWidth: minWidth, minHeight: minHeight)
+    if let err = pngRes.error { return err }
+    guard let copyImg = copyRes.decoded, let pngImg = pngRes.decoded else {
+        return "missing decoded PNG buffers"
+    }
+    guard copyImg.width == pngImg.width && copyImg.height == pngImg.height else {
+        return "clipboard PNG (\(copyImg.width)x\(copyImg.height)) and exported PNG (\(pngImg.width)x\(pngImg.height)) dimensions differ"
+    }
+    let totalPixels = copyImg.width * copyImg.height
+    var matchingPixels = 0
+    var offset = 0
+    while offset + 3 < copyImg.pixels.count {
+        let dr = abs(Int(copyImg.pixels[offset]) - Int(pngImg.pixels[offset]))
+        let dg = abs(Int(copyImg.pixels[offset + 1]) - Int(pngImg.pixels[offset + 1]))
+        let db = abs(Int(copyImg.pixels[offset + 2]) - Int(pngImg.pixels[offset + 2]))
+        let da = abs(Int(copyImg.pixels[offset + 3]) - Int(pngImg.pixels[offset + 3]))
+        if dr <= 2 && dg <= 2 && db <= 2 && da <= 2 {
+            matchingPixels += 1
+        }
+        offset += 4
+    }
+    let matchRatio = Double(matchingPixels) / Double(max(1, totalPixels))
+    guard matchRatio >= 0.99 else {
+        return String(format: "clipboard PNG and exported PNG diverge (match ratio %.4f < 0.99)", matchRatio)
+    }
+
+    let xmlDoc: XMLDocument
+    do {
+        xmlDoc = try XMLDocument(data: svgData, options: [])
+    } catch {
+        return "exported SVG failed XML parsing: \(error)"
+    }
+    guard let root = xmlDoc.rootElement(), root.localName?.lowercased() == "svg" else {
+        return "exported SVG root element is not <svg>"
+    }
+    let drawableTags: Set<String> = ["path", "rect", "polygon", "circle", "ellipse", "line", "polyline", "text", "foreignobject", "image"]
+    var drawableCount = 0
+    var stack: [XMLElement] = [root]
+    while let el = stack.popLast() {
+        for child in el.children ?? [] {
+            guard let childEl = child as? XMLElement else { continue }
+            if let name = childEl.localName?.lowercased(), drawableTags.contains(name) {
+                drawableCount += 1
+            }
+            stack.append(childEl)
+        }
+    }
+    guard drawableCount > 0 else {
+        return "exported SVG contains no drawable elements"
+    }
+    let svgTextContent = root.stringValue ?? ""
+    for expected in expectedLabels {
+        if !svgTextContent.contains(expected) {
+            return "exported SVG is missing expected diagram label '\(expected)'"
+        }
+    }
+    return nil
+}
+
+// R42 F-23 & F-24: Support standalone diagram artifact verification mode AND validate positional
+// arguments BEFORE AppKit initialization so missing args exit 2 with usage instead of trapping!
+if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--verify-diagram-artifacts" {
+    guard CommandLine.arguments.count >= 7,
+          let minW = Int(CommandLine.arguments[5]), minW > 0,
+          let minH = Int(CommandLine.arguments[6]), minH > 0 else {
+        fputs("Usage: RendererIntegration --verify-diagram-artifacts <copy.png> <export.png> <export.svg> <min-width> <min-height> [expected-label...]\n", stderr)
+        exit(2)
+    }
+    let expectedLabels = Array(CommandLine.arguments.dropFirst(7))
+    do {
+        let copyData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
+        let pngData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3]))
+        let svgData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[4]))
+        if let err = validateExportedDiagramArtifacts(
+            copyData: copyData,
+            pngData: pngData,
+            svgData: svgData,
+            minWidth: minW,
+            minHeight: minH,
+            expectedLabels: expectedLabels
+        ) {
+            fputs("FAIL diagram artifact validation: \(err)\n", stderr)
+            exit(1)
+        }
+        print("PASS diagram artifact validation")
+        exit(0)
+    } catch {
+        fputs("FAIL diagram artifact read: \(error)\n", stderr)
+        exit(1)
+    }
+}
+
+guard CommandLine.arguments.count >= 3,
+      !CommandLine.arguments[1].isEmpty,
+      !CommandLine.arguments[2].isEmpty else {
+    fputs("Usage: RendererIntegration <renderer-dist-dir> <work-dir>\n", stderr)
+    exit(2)
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
 final class RendererIntegration: NSObject, WKScriptMessageHandler {
@@ -1902,23 +2072,49 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                 }
                 if name == "Reading workflow diagram native artifacts" {
                     // Verify all 3 distinct actions (copy, png, svg) traversed native bridge AND read
-                    // back generated PNG & SVG bytes so a stalled SVG click can never reuse PNG (B9-47).
+                    // back generated PNG & SVG bytes with structural SVG, visible PNG pixel, and
+                    // clipboard-vs-file equivalence checks (B9-47, R42 F-24).
                     guard self.workflowDiagramArtifacts.count == 3,
                           self.workflowDiagramArtifacts.map(\.action) == ["copy", "png", "svg"],
                           Set(self.workflowDiagramArtifacts.map(\.id)).count == 3 else {
                         fputs("FAIL diagram native artifacts mismatch: \(self.workflowDiagramArtifacts)\n", stderr); self.exitProbe(1)
                     }
+                    let copyArtifact = self.workflowDiagramArtifacts[0]
                     let pngArtifact = self.workflowDiagramArtifacts[1]
-                    guard let pngData = try? Data(contentsOf: pngArtifact.destination),
-                          let pngRep = NSBitmapImageRep(data: pngData),
-                          pngRep.pixelsWide > 0, pngRep.pixelsHigh > 0 else {
-                        fputs("FAIL exported PNG readback invalid at \(pngArtifact.destination.path)\n", stderr); self.exitProbe(1)
-                    }
                     let svgArtifact = self.workflowDiagramArtifacts[2]
-                    guard let svgData = try? Data(contentsOf: svgArtifact.destination),
-                          let svgText = String(data: svgData, encoding: .utf8),
-                          svgText.contains("<svg"), svgText.contains("</svg>") else {
-                        fputs("FAIL exported SVG readback invalid at \(svgArtifact.destination.path)\n", stderr); self.exitProbe(1)
+                    guard let copyData = try? Data(contentsOf: copyArtifact.destination),
+                          let pngData = try? Data(contentsOf: pngArtifact.destination),
+                          let svgData = try? Data(contentsOf: svgArtifact.destination) else {
+                        fputs("FAIL exported diagram artifact files unreadable\n", stderr); self.exitProbe(1)
+                    }
+                    let svgDims: (width: Double, height: Double) = {
+                        guard let doc = try? XMLDocument(data: svgData, options: []),
+                              let root = doc.rootElement() else { return (0, 0) }
+                        if let vb = root.attribute(forName: "viewBox")?.stringValue {
+                            let parts = vb.split { $0 == " " || $0 == "," || $0 == "\t" || $0 == "\n" }.compactMap(Double.init)
+                            if parts.count == 4, parts[2].isFinite, parts[3].isFinite, parts[2] > 0, parts[3] > 0 {
+                                return (parts[2], parts[3])
+                            }
+                        }
+                        let parseDim: (String?) -> Double = { raw in
+                            guard let raw else { return 0 }
+                            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "px", with: "")
+                            guard let val = Double(cleaned), val.isFinite, val > 0 else { return 0 }
+                            return val
+                        }
+                        return (parseDim(root.attribute(forName: "width")?.stringValue), parseDim(root.attribute(forName: "height")?.stringValue))
+                    }()
+                    let minW = max(20, Int(floor(svgDims.width * 0.5)))
+                    let minH = max(20, Int(floor(svgDims.height * 0.5)))
+                    if let err = validateExportedDiagramArtifacts(
+                        copyData: copyData,
+                        pngData: pngData,
+                        svgData: svgData,
+                        minWidth: minW,
+                        minHeight: minH,
+                        expectedLabels: ["Standalone diagram", "Native PNG and SVG"]
+                    ) {
+                        fputs("FAIL exported diagram content validation: \(err)\n", stderr); self.exitProbe(1)
                     }
                 }
                 if name == "native production clipboard byte boundaries", self.boundaryRequestCount != 7 {

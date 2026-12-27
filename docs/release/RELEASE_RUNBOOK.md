@@ -96,8 +96,16 @@ set -euo pipefail
 publish_rc=0
 ./scripts/publish-release.sh --expected-version "$release_version" || publish_rc=$?
 echo "publish_rc=$publish_rc"
-cat build/artifacts/publication-status.txt
+if [ -f "build/artifacts/publication-status-v${release_version}.txt" ]; then
+  echo "versioned_status (v${release_version}):"
+  cat "build/artifacts/publication-status-v${release_version}.txt"
+elif [ "$publish_rc" -ne 0 ]; then
+  echo "No versioned status file written for v${release_version} (preflight or lock contention failed before target publication; inspect stderr above and any build/artifacts/publication-preflight-failed-*.txt)." >&2
+fi
 if [ -f "build/artifacts/publication-checkpoint-v${release_version}.json" ]; then
+  if [ "$publish_rc" -ne 0 ]; then
+    echo "prior_or_partial_checkpoint (v${release_version}):"
+  fi
   cat "build/artifacts/publication-checkpoint-v${release_version}.json"
 fi
 ```

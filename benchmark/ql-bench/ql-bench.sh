@@ -503,6 +503,7 @@ try:
         saw_ihdr = False
         saw_iend = False
         saw_idat = False
+        saw_post_idat_chunk = False
         plte_entries = None
         idat_parts = []
         valid_depths = {0: {1, 2, 4, 8, 16}, 2: {8, 16}, 3: {1, 2, 4, 8}, 4: {8, 16}, 6: {8, 16}}
@@ -532,17 +533,23 @@ try:
                 if comp != 0 or flt != 0 or interlace not in (0, 1):
                     return (False, f"invalid PNG header flags comp={comp}/flt={flt}/interlace={interlace}")
                 saw_ihdr = True
+            elif ctype == b"IHDR":
+                return (False, "duplicate IHDR chunk")
             elif ctype == b"PLTE":
                 if plte_entries is not None:
                     return (False, "duplicate PLTE chunk")
                 if saw_idat:
                     return (False, "PLTE chunk appears after IDAT")
+                if color_type in (0, 4):
+                    return (False, f"PLTE chunk forbidden for grayscale color_type={color_type}")
                 if length == 0 or (length % 3) != 0 or length > 768:
                     return (False, f"invalid PLTE length {length}")
                 plte_entries = length // 3
                 if color_type == 3 and plte_entries > (1 << bit_depth):
                     return (False, f"PLTE entry count {plte_entries} exceeds 2^{bit_depth}")
             elif ctype == b"IDAT":
+                if saw_post_idat_chunk:
+                    return (False, "non-consecutive IDAT chunk")
                 saw_idat = True
                 idat_parts.append(cdata)
             elif ctype == b"IEND":
@@ -550,8 +557,16 @@ try:
                     return (False, "non-empty IEND chunk")
                 saw_iend = True
                 break
+            else:
+                # R42 F-13: Reject unknown critical PNG chunks (bit 5 of first byte == 0).
+                if (ctype[0] & 0x20) == 0:
+                    return (False, f"unknown critical PNG chunk {ctype!r}")
+                if saw_idat:
+                    saw_post_idat_chunk = True
         if not saw_ihdr or not saw_iend or not idat_parts:
             return (False, "incomplete PNG stream (missing IHDR, IDAT, or IEND)")
+        if pos != len(raw):
+            return (False, f"trailing data after IEND ({len(raw) - pos} bytes)")
         if color_type == 3 and plte_entries is None:
             return (False, "indexed PNG (color_type=3) missing required PLTE palette")
 
@@ -590,6 +605,10 @@ try:
         total_out = 0
         try:
             for part in idat_parts:
+                if decomp.eof:
+                    if part:
+                        return (False, "extra compressed bytes after zlib EOF in IDAT")
+                    continue
                 remaining = (expected_len + 1) - total_out
                 if remaining <= 0:
                     return (False, f"decoded PNG payload exceeds expected {expected_len} bytes")
@@ -597,11 +616,13 @@ try:
                 total_out += len(chunk)
                 if total_out > expected_len or decomp.unconsumed_tail:
                     return (False, f"decoded PNG payload exceeds expected {expected_len} bytes")
+                if decomp.unused_data:
+                    return (False, f"trailing compressed bytes in IDAT ({len(decomp.unused_data)} bytes)")
                 out_chunks.append(chunk)
             tail = decomp.flush((expected_len + 1) - total_out)
             total_out += len(tail)
-            if total_out > expected_len or not decomp.eof:
-                return (False, f"corrupt or excess IDAT stream (len={total_out}, expected={expected_len}, eof={decomp.eof})")
+            if total_out > expected_len or not decomp.eof or decomp.unused_data or decomp.unconsumed_tail:
+                return (False, f"corrupt or excess IDAT stream (len={total_out}, expected={expected_len}, eof={decomp.eof}, unused={len(decomp.unused_data)})")
             out_chunks.append(tail)
         except zlib.error as exc:
             return (False, f"corrupt IDAT stream ({exc})")
@@ -730,7 +751,8 @@ compute_stats_json() {
         mode="stdin"
         src=""
     fi
-    python3 - "$mode" "$src" <<'PYEOF'
+    # R42 F-28: Pass Python code via FD 3 heredoc so `compute_stats_json -` preserves piped stdin!
+    python3 /dev/fd/3 "$mode" "$src" 3<<'PYEOF'
 import sys, json, math
 
 mode = sys.argv[1]
@@ -756,7 +778,7 @@ else:
             samples.append(float(tok))
 
 if not samples:
-    print('{}')
+    print("{}")
     sys.exit(0)
 
 samples_sorted = sorted(samples)
@@ -770,15 +792,15 @@ def pct(p):
     return samples_sorted[idx]
 
 result = {
-    'n': n,
-    'mean': round(mean, 3),
-    'median': round(pct(50), 3),
-    'p95': round(pct(95), 3),
-    'p99': round(pct(99), 3),
-    'min': round(samples_sorted[0], 3),
-    'max': round(samples_sorted[-1], 3),
-    'stddev': round(stddev, 3),
-    'cv': round(stddev / mean, 4) if mean > 0 else 0,
+    "n": n,
+    "mean": round(mean, 3),
+    "median": round(pct(50), 3),
+    "p95": round(pct(95), 3),
+    "p99": round(pct(99), 3),
+    "min": round(samples_sorted[0], 3),
+    "max": round(samples_sorted[-1], 3),
+    "stddev": round(stddev, 3),
+    "cv": round(stddev / mean, 4) if mean > 0 else 0,
 }
 print(json.dumps(result))
 PYEOF

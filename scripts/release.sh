@@ -2800,7 +2800,8 @@ else
     python3 "$ISOLATED_BUILD_DIR/scripts/issue64/asset-closure.py" \
         "$RELEASE_APP_PATH" \
         --extension-bundle "$RELEASE_APP_PATH/Contents/PlugIns/MarkdownPreview.appex" \
-        --renderer-dir "$LOCAL_RENDERER_REF"
+        --renderer-dir "$LOCAL_RENDERER_REF" \
+        --reference-dist "$ISOLATED_BUILD_DIR/web-renderer/dist"
     python3 - "$RELEASE_APP_PATH" "$APP_RECEIPT_PATH" "$TAG_COMMIT" "$NEW_FULL_VERSION" <<'PY_WRITE_LOCAL_RECEIPT'
 import hashlib, json, os, sys, tempfile
 from pathlib import Path

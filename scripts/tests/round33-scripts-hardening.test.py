@@ -1183,7 +1183,7 @@ console.log('BENCH_PHASES_OK');
             out_parent = root / "upd-out"
             out_parent.mkdir()
             r_upd = run_cmd(
-                ["bash", str(ROOT / "scripts/diagnose-update.sh"), "--app", str(fake_app), "--duration", "1", "--output", str(out_parent)],
+                ["bash", str(ROOT / "scripts/diagnose-update.sh"), "--app", str(fake_app), "--duration", "4", "--output", str(out_parent)],
                 env={"FLUX_LAUNCHCTL_BIN": str(stub_lctl)},
                 timeout=30,
             )

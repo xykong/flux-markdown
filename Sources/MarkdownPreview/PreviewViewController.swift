@@ -5744,7 +5744,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let localImageClassification: MarkdownImageDataCollector.LocalImageCandidateClassification = (capturedURL != nil)
             ? MarkdownImageDataCollector.classifyLocalImageCandidate(
                 in: content,
-                sourceFormat: FeedbackDocumentFormat.infer(from: capturedURL),
+                isMarkdownSource: FeedbackDocumentFormat.infer(from: capturedURL) == .markdown,
                 stripLeadingFrontMatter: capturedWindowStart == 0 && !capturedWindowLineUnknown
             )
             : .none

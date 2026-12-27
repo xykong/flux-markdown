@@ -33,19 +33,10 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         self.source = source
         super.init()
     }
-    func armIndependentWatchdog() {
-        // B33-27: Install an independent non-main-queue GCD watchdog BEFORE constructing WKWebView
-        // so startup stalls or a blocked main queue cannot defeat the probe timeout!
-        let timeout: Double
-        if CommandLine.arguments.count > 5 {
-            guard let parsed = Double(CommandLine.arguments[5]), parsed.isFinite, parsed > 0 else {
-                fputs("Probe timeout must be a positive finite number\n", stderr)
-                exit(2)
-            }
-            timeout = parsed
-        } else {
-            timeout = 45
-        }
+    func armIndependentWatchdog(timeout: Double = probeTimeout) {
+        // B33-27 & R42 F-22: Arm an independent non-main-queue GCD watchdog IMMEDIATELY after
+        // validating arguments, BEFORE reading input files or constructing WKWebView!
+        guard watchdogTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(flags: [], queue: DispatchQueue.global(qos: .userInitiated))
         let maxNanosSeconds = Double(Int64.max / 1_000_000_000) - 1.0
         let clampedTimeout = min(timeout, maxNanosSeconds)
@@ -173,6 +164,49 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { fputs("\(error)\n",stderr); exit(1) }
 }
+func readBoundedUTF8RegularFile(atPath path: String, maxBytes: Int, stage: String) -> String {
+    let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK)
+    if fd < 0 {
+        fputs("Probe failed during stage=\(stage): could not open '\(path)' (errno=\(errno))\n", stderr)
+        exit(2)
+    }
+    defer { Darwin.close(fd) }
+    var st = stat()
+    if fstat(fd, &st) != 0 {
+        fputs("Probe failed during stage=\(stage): could not stat '\(path)' (errno=\(errno))\n", stderr)
+        exit(2)
+    }
+    guard (st.st_mode & S_IFMT) == S_IFREG else {
+        fputs("Probe failed during stage=\(stage): input '\(path)' is not a regular file\n", stderr)
+        exit(2)
+    }
+    if st.st_size > Int64(maxBytes) {
+        fputs("Probe failed during stage=\(stage): input '\(path)' exceeds size limit (\(maxBytes) bytes)\n", stderr)
+        exit(2)
+    }
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n < 0 {
+            if errno == EINTR { continue }
+            fputs("Probe failed during stage=\(stage): read error on '\(path)' (errno=\(errno))\n", stderr)
+            exit(2)
+        }
+        if n == 0 { break }
+        if data.count + n > maxBytes {
+            fputs("Probe failed during stage=\(stage): input '\(path)' exceeds size limit (\(maxBytes) bytes)\n", stderr)
+            exit(2)
+        }
+        data.append(buf, count: n)
+    }
+    guard let text = String(data: data, encoding: .utf8) else {
+        fputs("Probe failed during stage=\(stage): input '\(path)' is not valid UTF-8\n", stderr)
+        exit(2)
+    }
+    return text
+}
+
 guard CommandLine.arguments.count >= 5 else {
     fputs("Probe failed during stage=parse-arguments: expected <url> <bundle-root> <script-path> <source-path> [timeout]\n", stderr)
     exit(2)
@@ -181,21 +215,36 @@ guard let probeStartURL = URL(string: CommandLine.arguments[1]) else {
     fputs("Probe failed during stage=parse-arguments: invalid start URL\n", stderr)
     exit(2)
 }
+let probeTimeout: Double
+if CommandLine.arguments.count > 5 {
+    guard let parsed = Double(CommandLine.arguments[5]), parsed.isFinite, parsed > 0 else {
+        fputs("Probe failed during stage=parse-arguments: Probe timeout must be a positive finite number\n", stderr)
+        exit(2)
+    }
+    probeTimeout = parsed
+} else {
+    probeTimeout = 45
+}
+// R42 F-22: Start the independent off-main watchdog BEFORE reading input files!
+let earlyWatchdog = DispatchSource.makeTimerSource(flags: [], queue: DispatchQueue.global(qos: .userInitiated))
+do {
+    let maxNanosSeconds = Double(Int64.max / 1_000_000_000) - 1.0
+    let clampedTimeout = min(probeTimeout, maxNanosSeconds)
+    let nanos = Int64(clampedTimeout * 1_000_000_000.0)
+    earlyWatchdog.schedule(deadline: .now() + .nanoseconds(Int(min(nanos, Int64(Int.max)))))
+    earlyWatchdog.setEventHandler {
+        let msg = "Probe timeout\n"
+        _ = msg.withCString { ptr in
+            Darwin.write(STDERR_FILENO, ptr, strlen(ptr))
+        }
+        Darwin._exit(2)
+    }
+    earlyWatchdog.resume()
+}
 let probeBundleRoot = URL(fileURLWithPath: CommandLine.arguments[2])
-let probeScript: String
-do {
-    probeScript = try String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)
-} catch {
-    fputs("Probe failed during stage=read-workload-script: \(error)\n", stderr)
-    exit(2)
-}
-let probeSource: String
-do {
-    probeSource = try String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
-} catch {
-    fputs("Probe failed during stage=read-source-fixture: \(error)\n", stderr)
-    exit(2)
-}
+let probeScript = readBoundedUTF8RegularFile(atPath: CommandLine.arguments[3], maxBytes: 16 * 1024 * 1024, stage: "read-workload-script")
+let probeSource = readBoundedUTF8RegularFile(atPath: CommandLine.arguments[4], maxBytes: 64 * 1024 * 1024, stage: "read-source-fixture")
 let probe = Probe(startURL: probeStartURL, bundleRoot: probeBundleRoot, script: probeScript, source: probeSource)
+probe.watchdogTimer = earlyWatchdog
 probe.start()
 app.run()

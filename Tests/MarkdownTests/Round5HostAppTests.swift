@@ -189,6 +189,7 @@ final class Round5HostAppTests: XCTestCase {
             appURL: fakeApp,
             editors: [:],
             orderState: .absent,
+            ledgerURL: dir.appendingPathComponent("ledger-timeout.json"),
             runner: { exec, _ in
                 if exec.hasSuffix("lsregister") {
                     return RegistrationCommandResult(status: -15, output: "scan failed (-10822)")
@@ -209,6 +210,7 @@ final class Round5HostAppTests: XCTestCase {
             appURL: fakeApp,
             editors: [:],
             orderState: .valid([longID, QuickLookRegistration.identifier]),
+            ledgerURL: dir.appendingPathComponent("ledger-preserved.json"),
             runner: { exec, args in
                 calls.append((exec, args))
                 if exec == "/usr/bin/pluginkit" && args.first == "-m" {
@@ -228,6 +230,7 @@ final class Round5HostAppTests: XCTestCase {
             appURL: fakeApp,
             editors: [:],
             orderState: .valid(["com.other.QL"]),
+            ledgerURL: dir.appendingPathComponent("ledger-order-fail.json"),
             runner: { exec, args in
                 callsOrderFail.append((exec, args))
                 if exec == "/usr/bin/pluginkit" && args.first == "-m" {
@@ -251,6 +254,7 @@ final class Round5HostAppTests: XCTestCase {
             appURL: fakeApp,
             editors: [:],
             orderState: .valid(["com.other.QL"]),
+            ledgerURL: dir.appendingPathComponent("ledger-flag-fail.json"),
             runner: { exec, args in
                 callsFlagFail.append((exec, args))
                 if exec == "/usr/bin/pluginkit" && args.first == "-m" {
@@ -455,5 +459,72 @@ final class Round5HostAppTests: XCTestCase {
         selfTest.startWithOutcome { duplicateOutcome = $0 }
         XCTAssertEqual(duplicateOutcome, .alreadyRunning)
         selfTest.setRunningForTesting(false)
+    }
+
+    // MARK: - R42 Build F-01 (P0): Simulated Quick Look repair never overwrites external FLUX_QL_CHANGE_LEDGER sentinel
+
+    func testR42BuildF01_SimulatedQuickLookRepairPreservesExternalLedgerSentinelAndRestoresEnv() throws {
+        let externalDir = try makeTempDir("ext-ledger")
+        let sentinelURL = externalDir.appendingPathComponent("caller-ledger.json")
+        let sentinelBytes = Data("{\"caller\":\"preserve-me-verbatim\"}\n".utf8)
+        try sentinelBytes.write(to: sentinelURL)
+        let adjacentURL = externalDir.appendingPathComponent("adjacent.txt")
+        try Data("untouched".utf8).write(to: adjacentURL)
+
+        let prevEnv = getenv("FLUX_QL_CHANGE_LEDGER").map { String(cString: $0) }
+        setenv("FLUX_QL_CHANGE_LEDGER", sentinelURL.path, 1)
+        defer {
+            if let prevEnv {
+                setenv("FLUX_QL_CHANGE_LEDGER", prevEnv, 1)
+            } else {
+                unsetenv("FLUX_QL_CHANGE_LEDGER")
+            }
+        }
+
+        let childGuard = TestEnvironmentIsolationGuard(label: "r42-f01-child")
+        XCTAssertNil(getenv("FLUX_QL_CHANGE_LEDGER"), "Guard must clear inherited FLUX_QL_CHANGE_LEDGER during isolated test")
+
+        let fakeApp = childGuard.rootDirectory.appendingPathComponent("FluxMarkdown.app", isDirectory: true)
+        let fakeExt = fakeApp.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeExt, withIntermediateDirectories: true)
+        let enabledOutput = "+    \(QuickLookRegistration.identifier)(1.0)\t\(fakeExt.path)\n"
+
+        // Failure case (lsregister timeout)
+        let failRes = QuickLookRegistration.repair(
+            appURL: fakeApp,
+            editors: [:],
+            orderState: .absent,
+            runner: { exec, _ in
+                if exec.hasSuffix("lsregister") { return RegistrationCommandResult(status: -15, output: "") }
+                return RegistrationCommandResult(status: 0, output: "")
+            },
+            restore: { _ in [] }
+        )
+        XCTAssertFalse(failRes.succeeded)
+
+        // Success case
+        let okRes = QuickLookRegistration.repair(
+            appURL: fakeApp,
+            editors: [:],
+            orderState: .valid([QuickLookRegistration.identifier]),
+            runner: { exec, args in
+                if exec == "/usr/bin/pluginkit" && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: enabledOutput)
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            },
+            restore: { _ in [] }
+        )
+        XCTAssertTrue(okRes.succeeded)
+
+        // External sentinel bytes and directory entries MUST survive untouched!
+        XCTAssertEqual(try Data(contentsOf: sentinelURL), sentinelBytes)
+        XCTAssertEqual(try Data(contentsOf: adjacentURL), Data("untouched".utf8))
+        let entries = Set(try FileManager.default.contentsOfDirectory(atPath: externalDir.path))
+        XCTAssertEqual(entries, Set(["caller-ledger.json", "adjacent.txt"]))
+
+        childGuard.tearDown()
+        XCTAssertEqual(getenv("FLUX_QL_CHANGE_LEDGER").map { String(cString: $0) }, sentinelURL.path,
+                       "Guard tearDown must restore caller's FLUX_QL_CHANGE_LEDGER")
     }
 }

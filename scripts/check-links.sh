@@ -16,6 +16,9 @@ EOF
 fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# R42 F-12: Strip Git-local override env vars in child process so caller hooks/wrappers cannot
+# redirect tracked-file discovery to another checkout or alternate index.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX GIT_SUPER_PREFIX
 cd "$ROOT_DIR"
 
 NODE_BIN="$(command -v node 2>/dev/null || true)"
@@ -179,6 +182,11 @@ if (!trackedMode) {
 } else {
   let rawAll;
   try {
+    const topLevel = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: root }).toString('utf8').trim();
+    if (fs.realpathSync(topLevel) !== fs.realpathSync(root)) {
+      process.stderr.write(`[link-check] ERROR: git top-level (${topLevel}) does not match runner checkout root (${root})\n`);
+      process.exit(2);
+    }
     rawAll = execFileSync('git', ['ls-files', '-z'], { cwd: root });
   } catch (err) {
     process.stderr.write(`[link-check] ERROR: git ls-files failed: ${err.message}\n`);

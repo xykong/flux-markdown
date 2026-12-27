@@ -54,7 +54,7 @@ def make_disposable_app(
     version: str = '1.2.3',
     build: str = '3',
     bundle_id: str = 'com.xykong.Markdown',
-    exe_body: str = '#!/bin/sh\nexit 0\n',
+    exe_body: str = '#!/bin/sh\nif [ "$1" = "--default-md-roles" ]; then printf \'{"format":"role-handlers","schemaVersion":1,"roles":{}}\\n\'; fi\nif [ "$1" = "--default-md-state" ]; then printf \'{}\\n\'; fi\nexit 0\n',
     with_nested: bool = True,
 ) -> Path:
     contents = app_path / 'Contents'

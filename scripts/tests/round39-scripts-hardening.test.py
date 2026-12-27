@@ -832,8 +832,9 @@ class Round39ScriptsHardeningTests(unittest.TestCase):
         self.assertEqual(final3, "com.example.EditorA", "F-07 rollback must restore prior EditorA after lsregister takeover")
 
         rc4, out4, err4, _ = run_dev_case("unverifiable")
-        self.assertEqual(rc4, 0, f"F-07 unverifiable failed:\n{out4}\n{err4}")
-        self.assertIn("could not be verified", out4)
+        # R42 F-08: Unverifiable editor baseline in preserve mode fails closed before registration.
+        self.assertNotEqual(rc4, 0, f"F-07/R42 F-08 unverifiable must fail closed:\n{out4}\n{err4}")
+        self.assertIn("Refusing installation in preserve-default-editor mode", err4)
         self.assertNotIn("Existing default Markdown editor associations preserved (verified)", out4)
 
     # ------------------------------------------------------------------

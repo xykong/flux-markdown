@@ -106,7 +106,13 @@ def make_signed_dummy_app(app_path: Path, version: str = "1.70.1000", marker: st
     xpc_macos = xpc_dir / "Contents/MacOS"
     xpc_macos.mkdir(parents=True, exist_ok=True)
     exe = app_path / "Contents/MacOS/FluxMarkdown"
-    exe.write_text(f"#!/bin/sh\necho {marker}\n", encoding="utf-8")
+    exe.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--default-md-roles" ]; then printf \'{"format":"role-handlers","schemaVersion":1,"roles":{}}\\n\'; exit 0; fi\n'
+        'if [ "$1" = "--default-md-state" ]; then printf \'{}\\n\'; exit 0; fi\n'
+        f"echo {marker}\n",
+        encoding="utf-8",
+    )
     os.chmod(exe, 0o755)
     ext_exe = ext_macos / "MarkdownPreview"
     ext_exe.write_text(f"#!/bin/sh\necho {marker}\n", encoding="utf-8")

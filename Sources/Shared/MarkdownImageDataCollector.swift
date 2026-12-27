@@ -3511,10 +3511,10 @@ enum MarkdownImageDataCollector {
 
     static func classifyLocalImageCandidate(
         in content: String,
-        sourceFormat: FeedbackDocumentFormat = .markdown,
+        isMarkdownSource: Bool = true,
         stripLeadingFrontMatter: Bool = true
     ) -> LocalImageCandidateClassification {
-        guard sourceFormat == .markdown, !content.isEmpty else { return .none }
+        guard isMarkdownSource, !content.isEmpty else { return .none }
         let hasMarkupHint = content.contains("![")
             || content.range(of: "<img", options: .caseInsensitive) != nil
             || content.range(of: "<image", options: .caseInsensitive) != nil
@@ -3549,12 +3549,12 @@ enum MarkdownImageDataCollector {
     /// analysis slots or surfacing false missing-image warnings on analysis timeout (Q33-08).
     static func hasLocalImageCandidate(
         in content: String,
-        sourceFormat: FeedbackDocumentFormat = .markdown,
+        isMarkdownSource: Bool = true,
         stripLeadingFrontMatter: Bool = true
     ) -> Bool {
         classifyLocalImageCandidate(
             in: content,
-            sourceFormat: sourceFormat,
+            isMarkdownSource: isMarkdownSource,
             stripLeadingFrontMatter: stripLeadingFrontMatter
         ) != .none
     }

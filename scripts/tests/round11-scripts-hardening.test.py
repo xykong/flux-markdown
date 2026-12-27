@@ -58,7 +58,7 @@ def make_disposable_app(
     version: str = '1.0.1',
     build: str = '1',
     with_nested: bool = True,
-    exe_body: str = '#!/bin/bash\nexit 0\n',
+    exe_body: str = '#!/bin/bash\nif [ "$1" = "--default-md-roles" ]; then printf \'{"format":"role-handlers","schemaVersion":1,"roles":{}}\\n\'; fi\nif [ "$1" = "--default-md-state" ]; then printf \'{}\\n\'; fi\nexit 0\n',
     marker: str = 'new',
 ) -> Path:
     contents = app_path / 'Contents'
@@ -1475,7 +1475,7 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
                     [sys.executable, str(ROOT / 'scripts/research/issue64-math/monitor-memory.py'), str(probe), str(out_dir)],
                     env=clean_git_env(
                         PATH=f'{fake_bin}:/usr/bin:/bin',
-                        FLUX_MONITOR_MAX_SECONDS='1',
+                        FLUX_MONITOR_MAX_SECONDS='2',
                         FLUX_MONITOR_GRACE_SECONDS='0.3',
                     ),
                     capture_output=True, text=True, timeout=15,
@@ -1484,7 +1484,7 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
                 return res, samples, post_exit_entered.is_file()
 
             # 1. Negative case: post-exit ps overruns monitor deadline -> must hit post-exit lookup AND fail with deadline/timeout error!
-            r_over, samples_over, entered_over = run_case('overrun', post_exit_delay=1.6)
+            r_over, samples_over, entered_over = run_case('overrun', post_exit_delay=2.8)
             self.assertTrue(entered_over, 'Monitor must have entered the post-exit ps lookup')
             self.assertNotEqual(r_over.returncode, 0, 'Post-exit ps overrun past deadline must fail monitor-memory.py')
             self.assertEqual(samples_over['monitorStatus'], 'error')

@@ -1059,8 +1059,12 @@ jobs:
             const pairedAdditivePrefixRe = new RegExp(`\\bnot\\s+only\\s+(?:${advNoOnly}\\s+){0,2}$`, 'i');
             const pairedAdditiveSuffixRe = /(?:,?\s*\bbut\b(?:\s+[^.;!?]{0,80})?\balso\b|,\s*[^.;!?]{0,40}\balso\b)/i;
             const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\s+(?:(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#)|#)(\d+)\b/gi;
+            // R42 F-19: Mask quoted titles governed by a revert verb (`Revert "Fixes #12" and fixes #14`)
+            // so reverted commit/PR titles never trigger pending-release while independent affirmative clauses survive.
+            const revertQuotedTitleRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\s+(?:(?:of|the|pr|pull\s+request|commit|merge|change)\s+(?:#\d+\s+)?)?(?:\(\s*)?(?:"(?:\\.|[^"\\\n]){1,300}"|'(?:\\.|[^'\\\n]){1,300}'|“[^”\n]{1,300}”|‘[^’\n]{1,300}’)(?:\s*\))?/gi;
             const issueSet = new Set();
-            for (const paragraph of proseParagraphs) {
+            for (const rawParagraph of proseParagraphs) {
+              const paragraph = rawParagraph.replace(revertQuotedTitleRe, ' ');
               pattern.lastIndex = 0;
               for (const match of paragraph.matchAll(pattern)) {
                 const rawPrefix = paragraph.slice(Math.max(0, match.index - 320), match.index);

@@ -52,7 +52,7 @@ Combined: **_bold italic_**, ~~**bold strikethrough**~~.
 ## Links and Images
 
 [External Link](https://github.com)
-[Relative Link](../README.md)
+[Relative Link](../../README.md)
 
 ## Blockquotes
 

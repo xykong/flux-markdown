@@ -30,8 +30,12 @@ generate: build_renderer
 
 app: check_toolchain generate
 	@echo "🔨 Building application in $(or $(CONFIGURATION),Release) configuration ($(HOST_ARCH))..."
-	@xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration $(or $(CONFIGURATION),Release) -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) build -quiet 2> build_error.log || (cat build_error.log; rm -f build_error.log; exit 1)
-	@rm -f build_error.log
+	@err_log=$$(mktemp "$${TMPDIR:-/tmp}/flux-xcodebuild-err.XXXXXX") || exit 1; \
+	trap 'rm -f "$$err_log"' EXIT INT TERM HUP; \
+	if ! xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration $(or $(CONFIGURATION),Release) -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) build -quiet 2>"$$err_log"; then \
+		cat "$$err_log" >&2; \
+		exit 1; \
+	fi
 	@echo "✅ Build completed: $(or $(CONFIGURATION),Release) configuration"
 
 test: check_toolchain generate

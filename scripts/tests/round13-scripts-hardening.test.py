@@ -104,7 +104,12 @@ def make_disposable_app(
     (contents / 'Resources/marker').write_text(marker, encoding='utf-8')
     exe = contents / 'MacOS/FluxMarkdown'
     exe.write_text(
-        exe_body or '#!/bin/bash\nif [ "$1" = "--default-md-state" ]; then echo "{}"; exit 0; fi\nexit 0\n',
+        exe_body or (
+            '#!/bin/bash\n'
+            'if [ "$1" = "--default-md-roles" ]; then printf \'{"format":"role-handlers","schemaVersion":1,"roles":{}}\\n\'; exit 0; fi\n'
+            'if [ "$1" = "--default-md-state" ]; then echo "{}"; exit 0; fi\n'
+            'exit 0\n'
+        ),
         encoding='utf-8',
     )
     exe.chmod(0o755)
@@ -148,7 +153,7 @@ def make_defaults_shim(
 ) -> Path:
     log_snip = f'    open({str(write_log)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\n' if write_log else ''
     marker_snip = (
-        f'    pathlib.Path({str(slow_write_marker)!r}).write_text("started", encoding="utf-8")\n'
+        f'    import time; pathlib.Path({str(slow_write_marker)!r}).write_text(f"{{time.time():.6f}}", encoding="utf-8")\n'
         if slow_write_marker
         else ''
     )
@@ -791,7 +796,9 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual(r.returncode, 42)
             self.assertTrue(mutated_marker.is_file(), 'Repair helper must actually mutate preferences before failing')
             self.assertTrue(slow_write_started.is_file(), 'Legacy rollback must actually invoke the slow defaults write')
-            self.assertLess(elapsed, 4.5, f'Legacy rollback write must be bounded well below 10s sleep, took {elapsed:.2f}s')
+            slow_elapsed = time.time() - float(slow_write_started.read_text(encoding='utf-8').strip())
+            self.assertLess(slow_elapsed, 4.0, f'Slow rollback defaults write must be aborted promptly after 0.5s timeout (took {slow_elapsed:.2f}s)')
+            self.assertLess(elapsed, 9.0, f'Legacy rollback write must be bounded below 10s sleep, took {elapsed:.2f}s')
 
     # MARK: - B13-06, B13-07, B13-09, B13-10, B13-11, B13-13, B13-14: Dev installer hardening
 
@@ -898,7 +905,7 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             slow_defaults = make_defaults_shim(
                 tmp / 'defaults',
                 prefs,
-                slow_write_sec=4.0,
+                slow_write_sec=10.0,
                 slow_write_marker=slow_write_started,
             )
             noop = tmp / 'noop'
@@ -961,7 +968,9 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             self.assertIn('could not be confirmed', r.stdout, 'Timed-out priority write must report unconfirmed priority')
             self.assertIn('Failed to verify QuickLook displayOrder priority', r.stderr)
             self.assertTrue(slow_write_started.is_file(), 'Priority write slow path must actually have started')
-            self.assertLess(elapsed, 3.8, f'Fractional timeout 0.4s must abort BEFORE the full 4.0s sleep (took {elapsed:.2f}s)')
+            slow_elapsed = time.time() - float(slow_write_started.read_text(encoding='utf-8').strip())
+            self.assertLess(slow_elapsed, 4.0, f'Fractional timeout 0.4s must abort slow defaults write promptly (took {slow_elapsed:.2f}s)')
+            self.assertLess(elapsed, 9.0, f'Fractional timeout 0.4s must abort BEFORE the full 10.0s sleep (took {elapsed:.2f}s)')
 
             # 3b. B13-10, B14-18 & B30-08: Stray descendant left by normal zero-exit pluginkit -m
             # must be reaped AND fail closed (rc=143) instead of proceeding past registration!

@@ -1327,6 +1327,10 @@ try:
             _publish_checked_dmg_receipt(receipt_tmp_owned, dp, dp_orig_snap, receipt_payload_bytes)
             if os.environ.get("FLUX_TEST_SIGINT_AFTER_DMG_RECEIPT_COMMIT") == "1":
                 os.kill(os.getpid(), _dmg_signal.SIGINT)
+            elif os.environ.get("FLUX_TEST_SIGTERM_AFTER_DMG_RECEIPT_COMMIT") == "1":
+                os.kill(os.getpid(), _dmg_signal.SIGTERM)
+            elif os.environ.get("FLUX_TEST_SIGHUP_AFTER_DMG_RECEIPT_COMMIT") == "1":
+                os.kill(os.getpid(), _dmg_signal.SIGHUP)
             publication_committed = True
         finally:
             for _s, _h in _prev_commit_handlers.items():
@@ -1337,9 +1341,10 @@ try:
     else:
         publication_committed = True
 except BaseException:
-    # B35-09: Before rolling back the DMG on an ambiguous exception, inspect BOTH the live receipt
-    # and live DMG together under the lock — if our receipt AND DMG are ALREADY committed as a
-    # verified matching pair, do NOT roll back the DMG and strand the receipt!
+    # B35-09 & R42 F-05: Before rolling back the DMG on an ambiguous exception, inspect BOTH the
+    # live receipt and live DMG together under the lock — limit the inner try/except strictly to
+    # inspection OSError, and NEVER let a bare `raise` re-enter pre-commit rollback once the pair
+    # is verified as committed!
     if (
         not publication_committed
         and dp is not None
@@ -1350,6 +1355,7 @@ except BaseException:
         and dst_p.is_file()
         and not dst_p.is_symlink()
     ):
+        pair_already_committed = False
         try:
             st_live_dmg = os.lstat(dst_p)
             if (
@@ -1357,18 +1363,49 @@ except BaseException:
                 and (st_live_dmg.st_dev, st_live_dmg.st_ino) == (st_src.st_dev, st_src.st_ino)
                 and _file_sha256(dst_p) == actual_sha
             ):
-                publication_committed = True
-                if intent_installed_by_this_run and pub_intent_path is not None:
-                    pub_intent_path.unlink(missing_ok=True)
-                    pub_intent_path = None
-                raise
+                pair_already_committed = True
         except OSError:
-            pass
+            pair_already_committed = False
+        if pair_already_committed:
+            publication_committed = True
     if dtmp is not None:
         try:
             os.unlink(dtmp)
         except OSError:
             pass
+    if publication_committed:
+        # R42 F-05: Verified committed pair MUST exclude ALL pre-commit rollback/quarantine,
+        # including if backup or intent cleanup fails. Clean up verified backup/intent best-effort
+        # while keeping intent intact on any cleanup error, then re-raise the triggering exception.
+        backup_cleanup_ok = True
+        if prev_displaced and prev_backup is not None and os.path.lexists(prev_backup):
+            try:
+                if os.path.islink(prev_backup) or os.path.isdir(prev_backup):
+                    raise OSError(f"unexpected backup type at {prev_backup}")
+                st_pb = os.lstat(prev_backup)
+                if prev_backup_dev_ino is not None and (st_pb.st_dev, st_pb.st_ino) != prev_backup_dev_ino:
+                    raise OSError(f"backup {prev_backup} identity changed before cleanup")
+                if os.environ.get("FLUX_TEST_FAIL_DMG_BACKUP_UNLINK") == "1":
+                    raise OSError("injected DMG backup unlink failure")
+                os.unlink(prev_backup)
+            except OSError as bak_rm_exc:
+                backup_cleanup_ok = False
+                sys.stderr.write(
+                    f"⚠️  DMG and receipt are committed and verified, but failed to remove prior DMG backup "
+                    f"{prev_backup} ({bak_rm_exc}); keeping verified pair and intent intact.\n"
+                )
+        if backup_cleanup_ok and intent_installed_by_this_run and pub_intent_path is not None:
+            try:
+                if os.environ.get("FLUX_TEST_FAIL_DMG_INTENT_UNLINK") == "1":
+                    raise OSError("injected DMG intent unlink failure")
+                pub_intent_path.unlink(missing_ok=True)
+                pub_intent_path = None
+            except OSError as cleanup_exc:
+                sys.stderr.write(
+                    f"⚠️  DMG and receipt are committed and verified, but failed to retire publication intent "
+                    f"{pub_intent_path} ({cleanup_exc}); keeping verified pair and intent intact.\n"
+                )
+        raise
     if dmg_replaced and os.path.lexists(dst):
         # B26-02: Isolate whatever currently occupies `dst` into a preserved quarantine via
         # exclusive rename and check its identity THERE before allowing cleanup or restoring
@@ -1529,6 +1566,16 @@ if publication_committed:
                 f"{pub_intent_path} ({cleanup_exc}); keeping verified pair intact for cleanup-only retry.\n"
             )
             raise SystemExit(1)
+    # R42 F-16: After preserving the verified pair and completing safe bookkeeping, propagate any
+    # deferred catchable signal (INT=130, TERM=143, HUP=129) so cancellation is never swallowed
+    # into a false success banner!
+    if commit_deferred_sigs:
+        sig_num = commit_deferred_sigs[0]
+        sys.stderr.write(
+            f"⚠️  DMG and receipt were committed and verified, but publication was interrupted by signal {sig_num}; "
+            f"exiting {128 + sig_num} without success banner.\n"
+        )
+        raise SystemExit(128 + sig_num)
 PY_PUB_DMG
 TMP_DMG=""
 rmdir "$TMP_DMG_STAGE_DIR" 2>/dev/null || true

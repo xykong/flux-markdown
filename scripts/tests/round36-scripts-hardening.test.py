@@ -33,7 +33,13 @@ def _make_fake_app(app_path: Path, version: str = "1.99.999") -> Path:
     xpc_macos = app_path / "Contents" / "PlugIns" / "MarkdownPreview.appex" / "Contents" / "XPCServices" / "FluxMarkdownSearchLauncher.xpc" / "Contents" / "MacOS"
     for d in (macos, appex_macos, xpc_macos):
         d.mkdir(parents=True, exist_ok=True)
-    _make_executable(macos / "FluxMarkdown", "#!/bin/sh\nexit 0\n")
+    _make_executable(
+        macos / "FluxMarkdown",
+        "#!/bin/sh\n"
+        'if [ "$1" = "--default-md-roles" ]; then printf \'{"format":"role-handlers","schemaVersion":1,"roles":{}}\\n\'; exit 0; fi\n'
+        'if [ "$1" = "--default-md-state" ]; then printf \'{}\\n\'; exit 0; fi\n'
+        "exit 0\n",
+    )
     _make_executable(appex_macos / "MarkdownPreview", "#!/bin/sh\nexit 0\n")
     _make_executable(xpc_macos / "FluxMarkdownSearchLauncher", "#!/bin/sh\nexit 0\n")
     with (app_path / "Contents" / "Info.plist").open("wb") as fh:

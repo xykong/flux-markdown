@@ -656,6 +656,12 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
     marker = f'[{dispatch_token}]'
     matches: list[tuple[str, str]] = []
     seen_ids: set[str] = set()
+    seen_all_run_ids: set[str] = set()
+    seen_anonymous_runs = 0
+    expected_total_count: int | None = None
+    reached_verified_end = False
+    reached_cutoff = False
+    pages_fetched = 0
     page = 1
     max_pages = 50
 
@@ -677,15 +683,24 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
             return 'transient-error', '', '', f'Malformed JSON from workflow runs page {page} while reconciling {dispatch_token}: {exc}'
         if isinstance(payload, dict) and isinstance(payload.get('workflow_runs'), list):
             runs = payload['workflow_runs']
+            tc_raw = payload.get('total_count')
+            if isinstance(tc_raw, int) and not isinstance(tc_raw, bool) and tc_raw >= 0:
+                expected_total_count = tc_raw if expected_total_count is None else max(expected_total_count, tc_raw)
         elif isinstance(payload, list):
             runs = payload
         else:
             return 'transient-error', '', '', f'Unexpected workflow runs schema on page {page} while reconciling {dispatch_token}'
+        pages_fetched += 1
 
         oldest_created_on_page: datetime.datetime | None = None
         for r in runs:
             if not isinstance(r, dict):
                 continue
+            any_rid = str(r.get('id') or r.get('databaseId') or '').strip()
+            if any_rid:
+                seen_all_run_ids.add(any_rid)
+            else:
+                seen_anonymous_runs += 1
             created_dt = _parse_iso_utc(r.get('created_at') or r.get('createdAt'))
             if created_dt is not None and (oldest_created_on_page is None or created_dt < oldest_created_on_page):
                 oldest_created_on_page = created_dt
@@ -699,17 +714,31 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
                     seen_ids.add(rid)
                     matches.append((rid, str(r.get('html_url') or r.get('url') or '').strip()))
 
-        if len(runs) < per_page:
-            break
         if cutoff_dt is not None and oldest_created_on_page is not None and oldest_created_on_page < cutoff_dt:
+            reached_cutoff = True
+            break
+        if len(runs) < per_page:
+            observed_total = len(seen_all_run_ids) + seen_anonymous_runs
+            if expected_total_count is None or observed_total >= expected_total_count:
+                reached_verified_end = True
             break
         page += 1
 
-    if len(matches) == 1:
-        return 'found', matches[0][0], matches[0][1], ''
     if len(matches) > 1:
         ids = ', '.join(m[0] for m in matches)
         return 'ambiguous', '', '', f'Multiple workflow runs ({ids}) matched dispatch token {dispatch_token}'
+    # R42 F-17: Never accept an incomplete or page-cap-truncated run listing as unique or absent!
+    if not (reached_verified_end or reached_cutoff):
+        observed_total = len(seen_all_run_ids) + seen_anonymous_runs
+        return (
+            'transient-error',
+            '',
+            '',
+            f'Incomplete workflow run listing while reconciling {dispatch_token} '
+            f'(pages={pages_fetched}, seen={observed_total}, total_count={expected_total_count})',
+        )
+    if len(matches) == 1:
+        return 'found', matches[0][0], matches[0][1], ''
     return 'pending', '', '', f'No workflow run matching dispatch token {dispatch_token} is visible yet on {target_repo}'
 
 

@@ -266,6 +266,12 @@ elif cmd == "delete":
         binary.write_text(
             '#!/bin/bash\n'
             'case "$1" in\n'
+            '--default-md-roles)\n'
+            '  if [ -n "${FLUX_TEST_EDITOR_STATE_FILE:-}" ] && [ -f "$FLUX_TEST_EDITOR_STATE_FILE" ]; then\n'
+            '    /usr/bin/python3 -c \'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d if isinstance(d,dict) and d.get("format")=="role-handlers" else {"format":"role-handlers","schemaVersion":1,"roles":{k:{"all":v,"editor":v,"viewer":v} for k,v in d.items()}}))\' "$FLUX_TEST_EDITOR_STATE_FILE"\n'
+            '  else\n'
+            '    printf \'%s\' \'{"format":"role-handlers","schemaVersion":1,"roles":{"net.daringfireball.markdown":{"all":"com.example.Editor","editor":"com.example.Editor","viewer":"com.example.Editor"}}}\'\n'
+            '  fi;;\n'
             '--default-md-state)\n'
             '  if [ -n "${FLUX_TEST_EDITOR_STATE_FILE:-}" ] && [ -f "$FLUX_TEST_EDITOR_STATE_FILE" ]; then\n'
             '    cat "$FLUX_TEST_EDITOR_STATE_FILE"\n'
@@ -280,6 +286,7 @@ elif cmd == "delete":
             'printf \'%s\\nMID=%s\\n\' "$*" "$MID_ORDER" > "$FLUX_TEST_RECEIPT"\n'
             f'exit {"42" if failure else "0"};;\n'
             '--reconcile-editor-state)\n'
+            '  if [ "$#" -eq 3 ] && [ "$2" = "--" ] && [ -f "$3" ]; then exit 0; fi\n'
             '  [ "$#" -eq 2 ] && [ -f "$2" ] || exit 2\n'
             '  exit 0;;\n'
             '--register-only)\n'
@@ -959,7 +966,9 @@ elif cmd == "delete":
                     # MUST STILL be restored at `target` (never left missing!) and stage dir retained!
                     self.assertEqual((target / 'Contents/Resources/marker').read_text(), 'old', f'{installer}/{mode_name} must restore old app even when rm fails')
                     stage_dirs = list(self.apps.glob('.flux-*install.*'))
-                    expected_leftover = 'previous.app' if disable_swap == '0' else 'rollback-target.app'
+                    # R42 F-07: Swap rollback retains displaced current app at rollback-target.app
+                    # until editor reconciliation completes.
+                    expected_leftover = 'rollback-target.app'
                     self.assertIn(expected_leftover, res.stderr, f'{installer}/{mode_name}: expected leftover warning on stderr: {res.stderr}')
                     self.assertTrue(any((d / expected_leftover).is_dir() for d in stage_dirs), f'Unremovable {expected_leftover} not retained for {installer}/{mode_name}')
                     for d in stage_dirs:

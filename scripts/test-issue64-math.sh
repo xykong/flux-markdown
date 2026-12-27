@@ -1,6 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 PROJECT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# R42 F-12: Isolate Git-local environment overrides so caller hook/wrapper GIT_DIR / GIT_WORK_TREE /
+# GIT_INDEX_FILE never describe another checkout, and verify git top-level matches PROJECT_ROOT.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX GIT_SUPER_PREFIX
+GIT_TOPLEVEL_START=$(git -C "$PROJECT_ROOT" rev-parse --show-toplevel)
+if [ "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$GIT_TOPLEVEL_START")" != "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$PROJECT_ROOT")" ]; then
+    echo "❌ Git top-level ($GIT_TOPLEVEL_START) does not match runner checkout root ($PROJECT_ROOT); refusing validation." >&2
+    exit 2
+fi
 ISSUE64_EVIDENCE_ROOT="$PROJECT_ROOT/build/issue64-validation"
 mkdir -p "$ISSUE64_EVIDENCE_ROOT"
 ISSUE64_RUN=$(mktemp -d "$ISSUE64_EVIDENCE_ROOT/run.XXXXXX")

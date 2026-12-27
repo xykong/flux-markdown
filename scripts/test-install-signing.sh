@@ -70,6 +70,14 @@ with tempfile.TemporaryDirectory(prefix="flux-install-signing-test-") as td:
         if exe_name == "FluxMarkdown":
             exe.write_text(
                 '#!/bin/bash\n'
+                'if [ "$1" = "--default-md-roles" ]; then\n'
+                '  printf \'{"format":"role-handlers","schemaVersion":1,"roles":{}}\\n\'\n'
+                '  exit 0\n'
+                'fi\n'
+                'if [ "$1" = "--default-md-state" ]; then\n'
+                '  printf \'{}\\n\'\n'
+                '  exit 0\n'
+                'fi\n'
                 'if [ "$1" = "--register-only" ] && [ "$#" -eq 1 ] && [ -n "${FLUX_REGISTER_ONLY_ACK_TOKEN:-}" ]; then\n'
                 '  printf "flux_register_only_ack=%s\\n" "$FLUX_REGISTER_ONLY_ACK_TOKEN"\n'
                 '  exit 0\n'

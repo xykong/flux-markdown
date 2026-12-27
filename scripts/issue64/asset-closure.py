@@ -920,14 +920,36 @@ def is_host_only_typst_asset(rel_path: str) -> bool:
     return False
 
 
-def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False):
+NONEMPTY_ASSET_SUFFIXES = frozenset({
+    '.js', '.mjs', '.cjs', '.css', '.wasm', '.html', '.htm', '.json',
+    '.woff', '.woff2', '.ttf', '.otf', '.svg',
+})
+
+
+def verify_bundle(
+    bundle: Path,
+    renderer: Path,
+    *,
+    extension_mode: bool = False,
+    reference_dist: Path | None = None,
+):
     if bundle.is_symlink():
         raise ValueError(f'Renderer bundle root must not be a symlink: {bundle}')
     bundle = bundle.resolve()
     if not bundle.is_dir():
         raise ValueError(f'Bundle directory not found: {bundle}')
 
-    def bundled_fs_file(fs_name: str, *, display_name: str | None = None) -> Path:
+    resolved_reference_dist: Path | None = None
+    if reference_dist is not None:
+        if reference_dist.is_symlink() or not reference_dist.is_dir():
+            raise ValueError(f'Reference production dist directory not found or invalid: {reference_dist}')
+        cand_ref = reference_dist.resolve()
+        if cand_ref != bundle:
+            resolved_reference_dist = cand_ref
+
+    retained_rel_paths: set[str] = set()
+
+    def bundled_fs_file(fs_name: str, *, display_name: str | None = None, require_nonempty: bool = False) -> Path:
         clean_fs = _normalize_fs_rel(fs_name)
         raw_path = bundle / clean_fs
         # B25-34: Reject symlinks anywhere along the relative path inside the bundle root!
@@ -939,17 +961,22 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
         path = raw_path.resolve()
         if not path.is_relative_to(bundle) or not path.is_file():
             raise ValueError(f'Missing or escaping bundled resource: {display_name or fs_name}')
+        # R42 F-09: Reject zero-byte executable, stylesheet, WASM, font, HTML, and manifest assets.
+        if require_nonempty or path.suffix.lower() in NONEMPTY_ASSET_SUFFIXES:
+            if path.stat().st_size <= 0:
+                raise ValueError(f'Empty (0-byte) bundled resource: {display_name or fs_name}')
+        retained_rel_paths.add(clean_fs)
         return path
 
-    def bundled_file(name: str, *, is_url: bool = False) -> Path:
+    def bundled_file(name: str, *, is_url: bool = False, require_nonempty: bool = False) -> Path:
         """B27-28: Keep URL resolution separate from filesystem lookup — percent-decode ONCE at
         the filesystem boundary when `is_url=True`, and use literal filesystem paths when reading
         Vite manifest entries directly."""
         if is_url:
             clean_url = _normalize_rel(name)
             clean_fs = _url_path_to_fs_rel(clean_url)
-            return bundled_fs_file(clean_fs, display_name=clean_fs)
-        return bundled_fs_file(name, display_name=name)
+            return bundled_fs_file(clean_fs, display_name=clean_fs, require_nonempty=require_nonempty)
+        return bundled_fs_file(name, display_name=name, require_nonempty=require_nonempty)
 
     # 1. Verify actual emitted index.html and every active script/link asset it references (B22-51).
     index_path = bundled_file('index.html')
@@ -1186,7 +1213,7 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
         if key not in reachable_keys:
             raise ValueError(f'Unreachable SVG glyph module (no inbound edge from index.html): {glyph_name} ({key})')
         emitted_file = _normalize_rel(manifest[key]['file'])
-        bundled_file(emitted_file)
+        bundled_file(emitted_file, require_nonempty=True)
         prev_glyph = seen_glyph_files.get(emitted_file)
         if prev_glyph is not None:
             raise ValueError(
@@ -1216,6 +1243,31 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
             raise ValueError(f'Changed packaged attribution: {name}')
         licenses[name] = hashlib.sha256(packaged).hexdigest()
 
+    # 5. R42 F-09: When verifying a packaged bundle against the tested production dist build,
+    # compare EVERY retained packaged resource byte-for-byte (SHA-256) against reference_dist
+    # so truncated or altered modules/glyphs/styles cannot pass the packaged-resource gate.
+    verified_against_reference = 0
+    if resolved_reference_dist is not None:
+        for rel_fs in sorted(retained_rel_paths):
+            if extension_mode and is_host_only_typst_asset(rel_fs):
+                continue
+            ref_cur = resolved_reference_dist
+            for part in Path(rel_fs).parts:
+                ref_cur = ref_cur / part
+                if ref_cur.is_symlink():
+                    raise ValueError(f'Reference dist resource traverses symlink: {rel_fs} ({ref_cur})')
+            ref_path = (resolved_reference_dist / rel_fs).resolve()
+            if not ref_path.is_relative_to(resolved_reference_dist) or not ref_path.is_file():
+                raise ValueError(f'Packaged resource missing from tested production dist: {rel_fs}')
+            pkg_digest = hashlib.sha256((bundle / rel_fs).read_bytes()).hexdigest()
+            ref_digest = hashlib.sha256(ref_path.read_bytes()).hexdigest()
+            if pkg_digest != ref_digest:
+                raise ValueError(
+                    f'Packaged resource differs from tested production dist: {rel_fs} '
+                    f'(packaged={pkg_digest[:12]}, dist={ref_digest[:12]})'
+                )
+            verified_against_reference += 1
+
     return {
         'mode': 'extension' if extension_mode else 'host',
         'entryScript': expected_entry_script,
@@ -1228,6 +1280,7 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
         'manifestEntries': len(manifest),
         'licenses': licenses,
         'strippedHostOnlyAssets': sorted(set(stripped_verified)),
+        'verifiedAgainstReferenceDist': verified_against_reference,
     }
 
 
@@ -1338,6 +1391,7 @@ def main(argv=None):
     parser.add_argument('bundle', nargs='?', help='Path to dist, WebRenderer, Contents/Resources, or .app bundle')
     parser.add_argument('--extension-bundle', help='Optional path to QuickLook extension WebRenderer, Contents/Resources, or .appex bundle')
     parser.add_argument('--renderer-dir', help='Explicit path to web-renderer source directory (for snapshotted invocations)')
+    parser.add_argument('--reference-dist', help='Explicit path to tested production web-renderer/dist for byte-hash verification of packaged bundles')
     parser.add_argument('--resolve-root-only', action='store_true', help='Print resolved single renderer root path and exit')
     args = parser.parse_args(argv)
 
@@ -1347,10 +1401,16 @@ def main(argv=None):
     if args.resolve_root_only:
         print(str(host_bundle))
         return
-    result = verify_bundle(host_bundle, renderer, extension_mode=False)
+    if args.reference_dist:
+        ref_dist = resolve_renderer_root(Path(args.reference_dist))
+    else:
+        default_dist = renderer / 'dist'
+        ref_dist = default_dist.resolve() if default_dist.is_dir() and not default_dist.is_symlink() else None
+    result = verify_bundle(host_bundle, renderer, extension_mode=False, reference_dist=ref_dist)
     if args.extension_bundle:
         ext_bundle = resolve_renderer_root(Path(args.extension_bundle))
-        result['extension'] = verify_bundle(ext_bundle, renderer, extension_mode=True)
+        ext_ref = ref_dist if ref_dist is not None else host_bundle
+        result['extension'] = verify_bundle(ext_bundle, renderer, extension_mode=True, reference_dist=ext_ref)
     print(json.dumps(result, indent=2))
 
 

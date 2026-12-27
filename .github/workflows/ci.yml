@@ -34,7 +34,26 @@ jobs:
         run: bash scripts/check-links.sh
 
       - name: Test workflow security and Feishu notification payloads
-        run: node --test scripts/tests/feishu-notify.test.cjs scripts/tests/feishu-upstream-watch.test.cjs scripts/tests/workflow-security.test.cjs
+        run: |
+          executed_node_suites=()
+          for node_suite in \
+            scripts/tests/feishu-notify.test.cjs \
+            scripts/tests/feishu-upstream-watch.test.cjs \
+            scripts/tests/workflow-security.test.cjs
+          do
+            node --test "$node_suite"
+            executed_node_suites+=("$node_suite")
+          done
+          python3 - "${executed_node_suites[@]}" <<'PY_NODE_GUARD'
+          from pathlib import Path
+          import sys
+          executed = sorted(set(sys.argv[1:]))
+          discovered = sorted(p.as_posix() for p in Path('scripts/tests').glob('*.test.cjs'))
+          missing = sorted(set(discovered) - set(executed))
+          extra = sorted(set(executed) - set(discovered))
+          if missing or extra:
+              sys.exit(f'CI Node test suite mismatch: missing={missing!r} extra={extra!r}')
+          PY_NODE_GUARD
 
       - name: Verify redirect registry integrity
         run: node go/check.cjs
@@ -110,73 +129,81 @@ jobs:
         run: |
           /usr/bin/python3 scripts/verify-ed25519.py --help >/dev/null
           PATH="/usr/bin:/bin" /bin/bash scripts/check-links.sh CHANGELOG.md
+          path_py_real="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+          apple_py_real="$(/usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+          echo "CI Python matrix interpreters: path_python3=$path_py_real apple_python3=$apple_py_real"
           executed_suites=()
+          executed_matrix_records=()
           run_py_suite() {
             local suite="$1"
             shift
             "$@" "$suite"
             executed_suites+=("$suite")
           }
-          run_py_suite scripts/tests/appcast-generation.test.py /usr/bin/python3
-          run_py_suite scripts/tests/release-publication.test.py env PATH="/usr/bin:/bin:$PATH" /usr/bin/python3
-          for suite in \
-            scripts/tests/macports-export.test.py \
-            scripts/tests/quicklook-session.test.py \
-            scripts/tests/update-diagnostics.test.py \
-            scripts/tests/round2-scripts-hardening.test.py \
-            scripts/tests/round6-scripts-hardening.test.py \
-            scripts/tests/round7-scripts-hardening.test.py \
-            scripts/tests/round8-scripts-hardening.test.py \
-            scripts/tests/round9-scripts-hardening.test.py \
-            scripts/tests/round10-scripts-hardening.test.py \
-            scripts/tests/round11-scripts-hardening.test.py \
-            scripts/tests/round12-scripts-hardening.test.py \
-            scripts/tests/round13-scripts-hardening.test.py \
-            scripts/tests/round14-scripts-hardening.test.py \
-            scripts/tests/round15-scripts-hardening.test.py \
-            scripts/tests/round16-scripts-hardening.test.py \
-            scripts/tests/round17-scripts-hardening.test.py \
-            scripts/tests/round18-scripts-hardening.test.py \
-            scripts/tests/round19-scripts-hardening.test.py \
-            scripts/tests/round20-scripts-hardening.test.py \
-            scripts/tests/round21-scripts-hardening.test.py \
-            scripts/tests/round22-scripts-hardening.test.py \
-            scripts/tests/round23-scripts-hardening.test.py \
-            scripts/tests/round24-scripts-hardening.test.py \
-            scripts/tests/round25-scripts-hardening.test.py \
-            scripts/tests/round26-scripts-hardening.test.py \
-            scripts/tests/round27-scripts-hardening.test.py \
-            scripts/tests/round28-scripts-hardening.test.py \
-            scripts/tests/round29-scripts-hardening.test.py \
-            scripts/tests/round30-scripts-hardening.test.py \
-            scripts/tests/round31-scripts-hardening.test.py \
-            scripts/tests/round32-scripts-hardening.test.py \
-            scripts/tests/round33-scripts-hardening.test.py \
-            scripts/tests/round34-scripts-hardening.test.py \
-            scripts/tests/round35-scripts-hardening.test.py \
-            scripts/tests/round36-scripts-hardening.test.py \
-            scripts/tests/round37-scripts-hardening.test.py \
-            scripts/tests/round38-scripts-hardening.test.py \
-            scripts/tests/round39-scripts-hardening.test.py \
-            scripts/tests/round40-scripts-hardening.test.py \
+          run_matrix_py_suite() {
+            local interp_tag="$1"
+            local suite="$2"
+            shift 2
+            # R42 F-10: Require full suite invocation (no selected-method filter arguments) and
+            # record successful full runs keyed by resolved interpreter tag + suite path.
+            "$@" "$suite"
+            executed_suites+=("$suite")
+            executed_matrix_records+=("${interp_tag}|full|${suite}")
+          }
+          ALL_PY_SUITES=(
+            scripts/tests/appcast-generation.test.py
+            scripts/tests/release-publication.test.py
+            scripts/tests/macports-export.test.py
+            scripts/tests/quicklook-session.test.py
+            scripts/tests/update-diagnostics.test.py
+            scripts/tests/round2-scripts-hardening.test.py
+            scripts/tests/round6-scripts-hardening.test.py
+            scripts/tests/round7-scripts-hardening.test.py
+            scripts/tests/round8-scripts-hardening.test.py
+            scripts/tests/round9-scripts-hardening.test.py
+            scripts/tests/round10-scripts-hardening.test.py
+            scripts/tests/round11-scripts-hardening.test.py
+            scripts/tests/round12-scripts-hardening.test.py
+            scripts/tests/round13-scripts-hardening.test.py
+            scripts/tests/round14-scripts-hardening.test.py
+            scripts/tests/round15-scripts-hardening.test.py
+            scripts/tests/round16-scripts-hardening.test.py
+            scripts/tests/round17-scripts-hardening.test.py
+            scripts/tests/round18-scripts-hardening.test.py
+            scripts/tests/round19-scripts-hardening.test.py
+            scripts/tests/round20-scripts-hardening.test.py
+            scripts/tests/round21-scripts-hardening.test.py
+            scripts/tests/round22-scripts-hardening.test.py
+            scripts/tests/round23-scripts-hardening.test.py
+            scripts/tests/round24-scripts-hardening.test.py
+            scripts/tests/round25-scripts-hardening.test.py
+            scripts/tests/round26-scripts-hardening.test.py
+            scripts/tests/round27-scripts-hardening.test.py
+            scripts/tests/round28-scripts-hardening.test.py
+            scripts/tests/round29-scripts-hardening.test.py
+            scripts/tests/round30-scripts-hardening.test.py
+            scripts/tests/round31-scripts-hardening.test.py
+            scripts/tests/round32-scripts-hardening.test.py
+            scripts/tests/round33-scripts-hardening.test.py
+            scripts/tests/round34-scripts-hardening.test.py
+            scripts/tests/round35-scripts-hardening.test.py
+            scripts/tests/round36-scripts-hardening.test.py
+            scripts/tests/round37-scripts-hardening.test.py
+            scripts/tests/round38-scripts-hardening.test.py
+            scripts/tests/round39-scripts-hardening.test.py
+            scripts/tests/round40-scripts-hardening.test.py
             scripts/tests/round41-scripts-hardening.test.py
-          do
-            run_py_suite "$suite" python3
+            scripts/tests/round42-scripts-hardening.test.py
+          )
+          for suite in "${ALL_PY_SUITES[@]}"; do
+            if [ "$suite" = "scripts/tests/release-publication.test.py" ]; then
+              run_matrix_py_suite "path-python3" "$suite" env PATH="/usr/bin:/bin:$PATH" python3
+              run_matrix_py_suite "apple-python3" "$suite" env PATH="/usr/bin:/bin:$PATH" /usr/bin/python3
+            else
+              run_matrix_py_suite "path-python3" "$suite" python3
+              run_matrix_py_suite "apple-python3" "$suite" /usr/bin/python3
+            fi
           done
-          # B29-07, B29-17, B30-12, B31-11, B31-25, B31-39, B32-10, B34-38 & B35-14: Also run Apple system Python 3.9 compatibility checks.
-          /usr/bin/python3 scripts/tests/round29-scripts-hardening.test.py Round29ScriptsHardeningTests.test_b29_07_product_export_python39_compat Round29ScriptsHardeningTests.test_b29_16_and_17_asset_closure_nbsp_and_rawtext_py39
-          /usr/bin/python3 scripts/tests/round30-scripts-hardening.test.py Round30ScriptsHardeningTests.test_b30_12_asset_closure_plaintext_terminal_state
-          /usr/bin/python3 scripts/tests/round31-scripts-hardening.test.py Round31ScriptsHardeningTests.test_b31_11_and_25_and_39_asset_closure_script_eof_css_type_rawtext_py39_and_walk_error
-          /usr/bin/python3 scripts/tests/round32-scripts-hardening.test.py Round32ScriptsHardeningTests.test_b32_10_noscript_rawtext_inside_template_py39_and_go
-          /usr/bin/python3 scripts/tests/round33-scripts-hardening.test.py Round33ScriptsHardeningTests.test_b33_03_dmg_installer_rejects_inconclusive_election_and_no_python
-          /usr/bin/python3 scripts/tests/round34-scripts-hardening.test.py Round34ScriptsHardeningTests.test_b34_37_and_38_check_links_and_html5_comment_bang Round34ScriptsHardeningTests.test_b34_02_and_15_publish_release_checkpoint_and_status_failure
-          /usr/bin/python3 scripts/tests/round35-scripts-hardening.test.py
-          /usr/bin/python3 scripts/tests/round36-scripts-hardening.test.py
-          /usr/bin/python3 scripts/tests/round37-scripts-hardening.test.py
-          /usr/bin/python3 scripts/tests/round38-scripts-hardening.test.py
-          /usr/bin/python3 scripts/tests/round39-scripts-hardening.test.py
-          /usr/bin/python3 scripts/tests/round40-scripts-hardening.test.py
-          /usr/bin/python3 scripts/tests/round41-scripts-hardening.test.py
           python3 - "${executed_suites[@]}" <<'PY'
           from pathlib import Path
           import sys
@@ -187,6 +214,30 @@ jobs:
           if missing or extra:
               sys.exit(f'CI Python test suite mismatch: missing={missing!r} extra={extra!r}')
           PY
+          python3 - "${executed_matrix_records[@]}" <<'PY_MATRIX_GUARD'
+          from pathlib import Path
+          import sys
+          required_interpreters = ('path-python3', 'apple-python3')
+          discovered = sorted(p.as_posix() for p in Path('scripts/tests').glob('*.test.py'))
+          seen = {interp: set() for interp in required_interpreters}
+          unexpected = []
+          for rec in sys.argv[1:]:
+              parts = rec.split('|')
+              if len(parts) != 3 or parts[0] not in seen or parts[1] != 'full':
+                  unexpected.append(rec)
+                  continue
+              seen[parts[0]].add(parts[2])
+          errors = []
+          if unexpected:
+              errors.append(f'non-full or malformed matrix entries={unexpected!r}')
+          for interp in required_interpreters:
+              missing = sorted(set(discovered) - seen[interp])
+              extra = sorted(seen[interp] - set(discovered))
+              if missing or extra:
+                  errors.append(f'{interp}: missing={missing!r} extra={extra!r}')
+          if errors:
+              sys.exit('CI Python interpreter matrix mismatch: ' + '; '.join(errors))
+          PY_MATRIX_GUARD
           python3 scripts/research/issue64-math/test_process_identity.py
           python3 Tests/scripts/test-vendor-installer.py
           bash scripts/test-install-signing.sh

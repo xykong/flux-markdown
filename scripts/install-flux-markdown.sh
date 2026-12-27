@@ -211,6 +211,7 @@ ql_native_gui_ledger_file="${FLUX_QL_NATIVE_GUI_LEDGER_FILE:-${ql_native_repair_
 ql_user_unresolved_file="${ql_user_lock_file}.unresolved-owner"
 export FLUX_QL_USER_UNRESOLVED_FILE="$ql_user_unresolved_file"
 ql_user_lock_acquired=false
+ql_native_repair_lock_acquired=false
 ql_base_commit_seq=""
 ql_base_commit_epoch=""
 ql_commit_tx_id=""
@@ -224,6 +225,7 @@ run_stage_dir=""
 work_dir_id=""
 placed=false
 staged_object_id=""
+editor_baseline_needs_restore=false
 repair_started=false
 repair_in_progress_recorded=false
 ql_registration_intent_recorded=false
@@ -364,6 +366,17 @@ my $pid = fork();
 die "fork failed: $!\n" unless defined $pid;
 if ($pid == 0) {
     close($gate_w);
+    # R42 F-14: Preserve FD 7 strictly for verified native global-lock handoff when explicitly
+    # requested by cooperating native helpers; close FD 7 for all other child processes!
+    my $inherit_fd = defined($ENV{FLUX_QL_GLOBAL_LOCK_INHERITED_FD}) ? $ENV{FLUX_QL_GLOBAL_LOCK_INHERITED_FD} : "";
+    if ($inherit_fd ne "7") {
+        POSIX::close(7);
+    } else {
+        my $fd_flags = POSIX::fcntl(7, POSIX::F_GETFD, 0);
+        if (defined($fd_flags) && ($fd_flags & POSIX::FD_CLOEXEC)) {
+            POSIX::fcntl(7, POSIX::F_SETFD, $fd_flags & ~POSIX::FD_CLOEXEC);
+        }
+    }
     POSIX::close(8);
     POSIX::close(9);
     POSIX::setpgid(0, 0);
@@ -2118,10 +2131,70 @@ verify_source_distinct_from_destination || exit 2
         release_lock
         return 1
     fi
+
+    # R42 F-14: Acquire the shared native Quick Look repair lock (FD 7) in fixed order
+    # (FD 8 -> FD 9 -> FD 7) BEFORE journal replay so interrupted vendor rollback registration
+    # and preference/election recovery can never race with an active native GUI repair!
+    local native_lock_dir
+    native_lock_dir=$(/usr/bin/dirname "$ql_native_repair_lock_file")
+    if [ -L "$native_lock_dir" ]; then
+        printf 'Refusing symlinked native Quick Look repair lock directory: %s\n' "$native_lock_dir" >&2
+        release_lock
+        return 1
+    fi
+    (umask 077 && mkdir -p "$native_lock_dir")
+    if [ -L "$native_lock_dir" ] || [ ! -d "$native_lock_dir" ]; then
+        printf 'Refusing unsafe native Quick Look repair lock directory: %s\n' "$native_lock_dir" >&2
+        release_lock
+        return 1
+    fi
+    if [ -L "$ql_native_repair_lock_file" ] || [ -d "$ql_native_repair_lock_file" ]; then
+        printf 'Refusing unsafe native Quick Look repair lock path: %s\n' "$ql_native_repair_lock_file" >&2
+        release_lock
+        return 1
+    fi
+    exec 7<>"$ql_native_repair_lock_file"
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+        my ($deadline, $is_zero) = @ARGV;
+        die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+        $deadline += 0;
+        $is_zero = (defined($is_zero) && $is_zero eq "1") ? 1 : 0;
+        open(my $fh, "+<&=", 7) or die "fdopen 7 failed: $!\n";
+        while (1) {
+            if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
+                exit 11;
+            }
+            if (flock($fh, LOCK_EX | LOCK_NB)) {
+                if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+                    flock($fh, LOCK_UN);
+                    exit 11;
+                }
+                exit 0;
+            }
+            exit 11 if $is_zero;
+            my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+            exit 11 if $rem <= 0;
+            my $sl = $rem < 0.05 ? $rem : 0.05;
+            sleep($sl);
+        }
+    ' "$acq_deadline" "$acq_zero_budget"; then
+        { exec 7>&-; } 2>/dev/null || true
+        printf 'Timed out waiting for native Quick Look repair lock: %s\n' "$ql_native_repair_lock_file" >&2
+        release_lock
+        return 1
+    fi
+    ql_native_repair_lock_acquired=true
     return 0
 }
 
 release_lock() {
+    if [ "$ql_native_repair_lock_acquired" = true ]; then
+        if [ "$unresolved_child_ownership" != true ]; then
+            /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 7) && flock($fh, LOCK_UN);' 2>/dev/null || true
+        fi
+        { exec 7>&-; } 2>/dev/null || true
+        ql_native_repair_lock_acquired=false
+    fi
     if [ "$lock_acquired" = true ]; then
         if [ "$unresolved_child_ownership" != true ]; then
             /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 9) && flock($fh, LOCK_UN);' 2>/dev/null || true
@@ -2685,7 +2758,23 @@ JXA_TXN_RESTORE
                 post_swap_pid=$(/usr/bin/stat -f '%d:%i' "$post_swap_pdir" 2>/dev/null || true)
                 post_swap_bid=$(/usr/bin/stat -f '%d:%i' "$rec_backup" 2>/dev/null || true)
                 if [ "$post_swap_pdir" = "$rec_stage_dir" ] && [ "$post_swap_pid" = "$rec_stage_dir_id" ] && [ "$post_swap_bid" = "$rec_staged_id" ]; then
-                    if ! remove_verified_bundle_quarantined "$rec_backup" "$rec_staged_id" "$rec_stage_dir" "$rec_stage_dir_id"; then
+                    # R42 F-07: If rollback re-registration or editor reconciliation is still pending,
+                    # move the verified current helper bundle into `rec_rb_slot` instead of deleting
+                    # it before editor reconciliation completes!
+                    if { [ "$rec_rereg_p" = "true" ] || [ "$rec_editors_p" = "true" ] || [ "$rec_repair_in_prog" = "true" ]; } \
+                        && [ -n "$rec_rb_slot" ] && [ ! -e "$rec_rb_slot" ] && [ ! -L "$rec_rb_slot" ]; then
+                        if ! /usr/bin/osascript -l JavaScript - "$rec_backup" "$rec_rb_slot" <<'JXA_REC_PRESERVE_HELPER' >/dev/null 2>&1
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    if ($.renameatx_np(-2, argv[0], -2, argv[1], 4) !== 0) throw Error('RENAME_EXCL failed');
+}
+JXA_REC_PRESERVE_HELPER
+                        then
+                            printf 'Failed to preserve current helper bundle from %s to %s; retaining %s.\n' "$rec_backup" "$rec_rb_slot" "$txn_file" >&2
+                            return 1
+                        fi
+                    elif ! remove_verified_bundle_quarantined "$rec_backup" "$rec_staged_id" "$rec_stage_dir" "$rec_stage_dir_id"; then
                         printf 'Failed quarantined removal of post-swap displaced staged bundle %s; retaining %s.\n' "$rec_backup" "$txn_file" >&2
                         return 1
                     fi
@@ -2953,9 +3042,11 @@ JXA_TXN_RB_FB
 
     local all_post_ok=true
 
-    # R41 F-06: Complete pending LaunchServices/Quick Look re-registration FIRST before clearing
-    # no-ledger repair_in_progress, reconciling editors, or removing rollback_slot so any fresh
-    # takeover by re-registering the previous app is always reconciled afterwards!
+    # R41 F-06 & R42 F-03: Complete pending LaunchServices/Quick Look re-registration FIRST before
+    # clearing no-ledger repair_in_progress, reconciling editors, or removing rollback_slot so any
+    # fresh takeover by re-registering the previous app is always reconciled afterwards (and clear
+    # any pre-rollback ledger `editorsRestored=true` so fresh role reconciliation runs!).
+    local rec_rereg_ran="false"
     if [ "$rec_rereg_p" = "true" ]; then
         if [ -n "$rec_ql_work" ] && { [ -f "$rec_ql_work/editor-state-before.json" ] || { [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; }; }; then
             rec_editors_p="true"
@@ -2966,10 +3057,17 @@ JXA_TXN_RB_FB
             local ls_rc=0 pk_rc=0
             run_bounded_cmd "$rec_tmp/rereg-ls.out" "$lsregister_bin" -f "$target" || ls_rc=$?
             if [ "$ls_rc" -eq 0 ]; then
+                rec_rereg_ran="true"
                 run_bounded_cmd "$rec_tmp/rereg-pk.out" "$pluginkit_bin" -a "$target/Contents/PlugIns/MarkdownPreview.appex" || pk_rc=$?
             fi
             rm -rf "$rec_tmp" || true
             if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
+                if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ] && [ ! -L "$rec_ql_ledger" ]; then
+                    if ! invalidate_ledger_editors_restored "$rec_ql_ledger"; then
+                        all_post_ok=false
+                        printf 'Failed to invalidate pre-reregistration editorsRestored flag in %s; retaining recovery state.\n' "$rec_ql_ledger" >&2
+                    fi
+                fi
                 rec_rereg_p="false"
                 # B22-05: Checkpoint cleared reregister_pending immediately BEFORE starting preference/editor rollback!
                 if ! write_rollback_txn_verified "false" "false" "$rec_prefs_p" "$rec_elec_p" \
@@ -3180,7 +3278,11 @@ JXA_RIP_CMP
                 all_post_ok=false
             else
                 local ledger_ed_rc=0
-                reconcile_interrupted_editor_state "$rec_ql_work" "$rec_ql_ledger" "false" "${rec_rb_slot:-}" || ledger_ed_rc=$?
+                local force_ed="false"
+                if [ "$rec_rereg_ran" = "true" ] || [ "$rec_editors_p" = "true" ]; then
+                    force_ed="true"
+                fi
+                reconcile_interrupted_editor_state "$rec_ql_work" "$rec_ql_ledger" "false" "${rec_rb_slot:-}" "$force_ed" || ledger_ed_rc=$?
                 if [ "$ledger_ed_rc" -eq 125 ]; then
                     return 125
                 elif [ "$ledger_ed_rc" -eq 0 ]; then
@@ -3302,6 +3404,76 @@ JXA_RIP_CMP
 }
 
 # B05: Top-level helper shared by BOTH `cleanup()` and `reconcile_interrupted_install_txn()` to
+# R42 F-03: Invalidate stale pre-rollback `editorsRestored=true` inside ql-changes.json after
+# rollback re-registration (`lsregister -f`) ran so live cleanup and resumed replay always perform
+# a fresh role-aware reconciliation against the saved baseline.
+invalidate_ledger_editors_restored() {
+    local ledger_path="$1"
+    [ -n "$ledger_path" ] && [ -f "$ledger_path" ] && [ ! -L "$ledger_path" ] || return 0
+    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+        use strict;
+        use warnings;
+        my ($path) = @ARGV;
+        open(my $in, "<:raw", $path) or exit 1;
+        local $/ = undef;
+        my $raw = <$in>;
+        close($in);
+        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+        exit 0 unless ref($obj) eq "HASH";
+        exit 0 unless exists($obj->{editorsRestored}) && JSON::PP::is_bool($obj->{editorsRestored}) && $obj->{editorsRestored};
+        $obj->{editorsRestored} = JSON::PP::false;
+        my $tmp = "$path.edinv.$$";
+        open(my $out, ">:raw", $tmp) or exit 1;
+        print $out JSON::PP->new->utf8->canonical->encode($obj), "\n" or exit 1;
+        $out->flush() and defined($out->sync()) or exit 1;
+        close($out) or exit 1;
+        rename($tmp, $path) or do { unlink($tmp); exit 1; };
+        exit 0;
+    ' -- "$ledger_path"
+}
+
+# R42 F-02: Classify whether a durable pre-repair baseline file contains any non-self handler
+# (returning 0 if non-self or unreadable/fail-closed, 1 if cleanly self-only/empty).
+vendor_editor_baseline_has_non_self() {
+    local path="$1"
+    local mode="${2:-flat}"
+    [ -n "$path" ] && [ -f "$path" ] && [ ! -L "$path" ] || return 1
+    local verdict=""
+    verdict=$(/usr/bin/perl -MJSON::PP -e '
+        use strict; use warnings;
+        my ($p, $m) = @ARGV;
+        open(my $fh, "<:raw", $p) or exit 2;
+        local $/ = undef; my $raw = <$fh>; close($fh);
+        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+        exit 2 unless ref($obj) eq "HASH";
+        my $self_id = "com.xykong.markdown";
+        my $has = 0;
+        if ($m eq "ledger") {
+            if (exists $obj->{preEditors}) {
+                exit 2 unless ref($obj->{preEditors}) eq "HASH";
+                for my $v (values %{$obj->{preEditors}}) { exit 2 unless defined($v) && !ref($v); $has = 1 if length($v) && lc($v) ne $self_id; }
+            }
+            if (exists $obj->{preEditorRoles}) {
+                exit 2 unless ref($obj->{preEditorRoles}) eq "HASH";
+                for my $rm (values %{$obj->{preEditorRoles}}) {
+                    exit 2 unless ref($rm) eq "HASH";
+                    for my $v (values %$rm) { exit 2 unless defined($v) && !ref($v); $has = 1 if length($v) && lc($v) ne $self_id; }
+                }
+            }
+        } elsif (exists($obj->{format}) && defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers") {
+            my $roles = $obj->{roles}; exit 2 unless ref($roles) eq "HASH";
+            for my $rm (values %$roles) {
+                exit 2 unless ref($rm) eq "HASH";
+                for my $v (values %$rm) { exit 2 unless defined($v) && !ref($v); $has = 1 if length($v) && lc($v) ne $self_id; }
+            }
+        } else {
+            for my $v (values %$obj) { exit 2 unless defined($v) && !ref($v); $has = 1 if length($v) && lc($v) ne $self_id; }
+        }
+        print($has ? "needs-restore\n" : "no-non-self\n");
+    ' -- "$path" "$mode" 2>/dev/null || echo "needs-restore")
+    [ "$verdict" != "no-non-self" ]
+}
+
 # reconcile interrupted default Markdown editor takeovers from `ql-changes.json` or durable
 # `editor-state-before.json` using stock macOS `/usr/bin/perl` + native `--reconcile-editor-state`.
 reconcile_interrupted_editor_state() {
@@ -3309,6 +3481,7 @@ reconcile_interrupted_editor_state() {
     local ed_ledger="$2"
     local ed_require_file="$3"
     local ed_rb_slot="${4:-}"
+    local ed_force_reconcile="${5:-false}"
     local ed_baseline_file=""
     local ed_mode=""
     if [ -n "$ed_ledger" ] && [ -f "$ed_ledger" ] && [ ! -L "$ed_ledger" ]; then
@@ -3329,7 +3502,7 @@ reconcile_interrupted_editor_state() {
     if ! ed_check=$(/usr/bin/perl -MJSON::PP -e '
         use strict;
         use warnings;
-        my ($path, $mode) = @ARGV;
+        my ($path, $mode, $force) = @ARGV;
         open(my $fh, "<:raw", $path) or exit 2;
         local $/ = undef;
         my $raw = <$fh>;
@@ -3339,14 +3512,18 @@ reconcile_interrupted_editor_state() {
         my $self_id = "com.xykong.markdown";
         if ($mode eq "ledger") {
             if (exists $obj->{editorsRestored}) {
-                if (JSON::PP::is_bool($obj->{editorsRestored}) && $obj->{editorsRestored}) {
-                    print "done\n";
-                    exit 0;
-                }
                 if (!JSON::PP::is_bool($obj->{editorsRestored})) {
                     exit 2;
                 }
+                if ($force ne "true" && $obj->{editorsRestored}) {
+                    print "done\n";
+                    exit 0;
+                }
             } elsif (!exists($obj->{preEditorRoles}) && !exists($obj->{preEditors})) {
+                print "legacy-none\n";
+                exit 0;
+            }
+            if (!exists($obj->{preEditorRoles}) && !exists($obj->{preEditors})) {
                 print "legacy-none\n";
                 exit 0;
             }
@@ -3394,7 +3571,7 @@ reconcile_interrupted_editor_state() {
         }
         print($has_non_self ? "needs-restore\n" : "no-non-self\n");
         exit 0;
-    ' -- "$ed_baseline_file" "$ed_mode" 2>/dev/null); then
+    ' -- "$ed_baseline_file" "$ed_mode" "$ed_force_reconcile" 2>/dev/null); then
         printf 'Pre-registration editor baseline %s is malformed or unreadable; retaining %s.\n' "$ed_baseline_file" "$txn_file" >&2
         return 1
     fi
@@ -3404,31 +3581,54 @@ reconcile_interrupted_editor_state() {
     fi
     if [ "$ed_check" = "legacy-none" ]; then
         if [ -n "$ed_work" ] && [ -f "$ed_work/editor-state-before.json" ] && [ ! -L "$ed_work/editor-state-before.json" ]; then
-            reconcile_interrupted_editor_state "$ed_work" "" "true" "$ed_rb_slot"
+            reconcile_interrupted_editor_state "$ed_work" "" "true" "$ed_rb_slot" "$ed_force_reconcile"
             return $?
         fi
         return 0
     fi
 
     if [ "$ed_check" = "needs-restore" ]; then
+        # R42 F-07: Prefer verified CURRENT helper (explicit override -> retained rollback slot ->
+        # verified source bundle) BEFORE falling back to a potentially older restored target binary,
+        # and verify the postcondition readback so a no-op binary can NEVER retire editor recovery!
         local helper_bin=""
         if [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ -x "${FLUX_EDITOR_RECONCILE_BIN}" ]; then
             helper_bin="$FLUX_EDITOR_RECONCILE_BIN"
         elif [ -n "$ed_rb_slot" ] && [ -x "$ed_rb_slot/Contents/MacOS/FluxMarkdown" ]; then
             helper_bin="$ed_rb_slot/Contents/MacOS/FluxMarkdown"
-        elif [ -x "$target/Contents/MacOS/FluxMarkdown" ]; then
-            helper_bin="$target/Contents/MacOS/FluxMarkdown"
         elif [ -n "${source_app:-}" ] && [ -x "$source_app/Contents/MacOS/FluxMarkdown" ]; then
             helper_bin="$source_app/Contents/MacOS/FluxMarkdown"
+        elif [ -x "$target/Contents/MacOS/FluxMarkdown" ]; then
+            helper_bin="$target/Contents/MacOS/FluxMarkdown"
         fi
         if [ -z "$helper_bin" ]; then
             printf 'Cannot reconcile interrupted default Markdown editor changes: no verified FluxMarkdown helper binary available; retaining %s.\n' "$txn_file" >&2
             return 1
         fi
+        # R42 F-03: If the ledger lacks role-aware preEditorRoles while durable editor-state-before.json
+        # has full role-handlers, reconcile against the richer role-handlers baseline!
+        local effective_baseline="$ed_baseline_file"
+        if [ "$ed_mode" = "ledger" ] && [ -n "$ed_work" ] && [ -f "$ed_work/editor-state-before.json" ] && [ ! -L "$ed_work/editor-state-before.json" ]; then
+            if /usr/bin/perl -MJSON::PP -e '
+                use strict; use warnings;
+                my ($lp, $ep) = @ARGV;
+                open(my $lf, "<:raw", $lp) or exit 1; local $/ = undef; my $lobj = eval { JSON::PP->new->utf8->decode(<$lf>) }; close($lf);
+                exit 1 unless ref($lobj) eq "HASH" && !exists($lobj->{preEditorRoles});
+                open(my $ef, "<:raw", $ep) or exit 1; my $eobj = eval { JSON::PP->new->utf8->decode(<$ef>) }; close($ef);
+                exit 0 if ref($eobj) eq "HASH" && defined($eobj->{format}) && $eobj->{format} eq "role-handlers";
+                exit 1;
+            ' -- "$ed_baseline_file" "$ed_work/editor-state-before.json" 2>/dev/null; then
+                effective_baseline="$ed_work/editor-state-before.json"
+            fi
+        fi
         local ed_out="$ed_work/editor-reconcile.out"
         local ed_err="$ed_work/editor-reconcile.err"
         local ed_rc=0
-        run_bounded_cmd_streams "$ed_out" "$ed_err" "$helper_bin" --reconcile-editor-state "$ed_baseline_file" || ed_rc=$?
+        if [ "$ql_native_repair_lock_acquired" = true ]; then
+            FLUX_QL_GLOBAL_LOCK_INHERITED_FD=7 run_bounded_cmd_streams "$ed_out" "$ed_err" "$helper_bin" --reconcile-editor-state "$effective_baseline" || ed_rc=$?
+        else
+            run_bounded_cmd_streams "$ed_out" "$ed_err" "$helper_bin" --reconcile-editor-state "$effective_baseline" || ed_rc=$?
+        fi
         if [ -s "$ed_err" ]; then
             cat "$ed_err" >&2
         fi
@@ -3440,6 +3640,78 @@ reconcile_interrupted_editor_state() {
         fi
         if [ "$ed_rc" -ne 0 ]; then
             printf 'Interrupted default Markdown editor restoration failed (rc=%s); retaining %s.\n' "$ed_rc" "$txn_file" >&2
+            return 1
+        fi
+        # R42 F-07: Postcondition readback — confirm the live handler snapshot proves NO saved
+        # non-self UTI/role remains taken over by com.xykong.Markdown (rejecting no-op helpers!).
+        local post_out="$ed_work/editor-postcheck.out"
+        local post_err="$ed_work/editor-postcheck.err"
+        local post_rc=0
+        local want_roles=false
+        if /usr/bin/perl -MJSON::PP -e '
+            use strict; use warnings;
+            my ($p) = @ARGV;
+            open(my $f, "<:raw", $p) or exit 1; local $/ = undef; my $o = eval { JSON::PP->new->utf8->decode(<$f>) }; close($f);
+            exit 0 if ref($o) eq "HASH" && ((defined($o->{format}) && $o->{format} eq "role-handlers") || exists($o->{preEditorRoles}));
+            exit 1;
+        ' -- "$effective_baseline" 2>/dev/null; then
+            want_roles=true
+        fi
+        if [ "$want_roles" = true ]; then
+            run_bounded_cmd_streams "$post_out" "$post_err" "$helper_bin" --default-md-roles || post_rc=$?
+        else
+            run_bounded_cmd_streams "$post_out" "$post_err" "$helper_bin" --default-md-state || post_rc=$?
+        fi
+        if [ "$post_rc" -eq 125 ]; then
+            rm -f "$post_out" "$post_err" || true
+            unresolved_child_ownership=true
+            keep_work_on_exit=true
+            return 125
+        fi
+        local post_ok=false
+        if [ "$post_rc" -eq 0 ] && [ -s "$post_out" ]; then
+            if /usr/bin/perl -MJSON::PP -e '
+                use strict; use warnings;
+                my ($base_p, $live_p, $want_roles) = @ARGV;
+                open(my $bf, "<:raw", $base_p) or exit 1; local $/ = undef; my $base = eval { JSON::PP->new->utf8->decode(<$bf>) }; close($bf);
+                open(my $lf, "<:raw", $live_p) or exit 1; my $live = eval { JSON::PP->new->utf8->decode(<$lf>) }; close($lf);
+                exit 1 unless ref($base) eq "HASH" && ref($live) eq "HASH";
+                my $self_id = "com.xykong.markdown";
+                if ($want_roles eq "true") {
+                    exit 1 unless defined($live->{format}) && $live->{format} eq "role-handlers" && ref($live->{roles}) eq "HASH";
+                    my $saved_roles = exists($base->{preEditorRoles}) ? $base->{preEditorRoles} : $base->{roles};
+                    exit 1 unless ref($saved_roles) eq "HASH";
+                    my $live_roles = $live->{roles};
+                    for my $uti (keys %$saved_roles) {
+                        my $srm = $saved_roles->{$uti};
+                        next unless ref($srm) eq "HASH";
+                        my $lrm = ref($live_roles->{$uti}) eq "HASH" ? $live_roles->{$uti} : {};
+                        for my $rk (keys %$srm) {
+                            my $sv = $srm->{$rk};
+                            next unless defined($sv) && !ref($sv) && length($sv) && lc($sv) ne $self_id;
+                            my $lv = $lrm->{$rk};
+                            exit 1 if defined($lv) && !ref($lv) && lc($lv) eq $self_id;
+                        }
+                    }
+                    exit 0;
+                } else {
+                    my $saved_flat = exists($base->{preEditors}) ? $base->{preEditors} : $base;
+                    exit 1 unless ref($saved_flat) eq "HASH";
+                    for my $uti (keys %$saved_flat) {
+                        my $sv = $saved_flat->{$uti};
+                        next unless defined($sv) && !ref($sv) && length($sv) && lc($sv) ne $self_id;
+                        my $lv = $live->{$uti};
+                        exit 1 if defined($lv) && !ref($lv) && lc($lv) eq $self_id;
+                    }
+                    exit 0;
+                }
+            ' -- "$effective_baseline" "$post_out" "$want_roles" 2>/dev/null; then
+                post_ok=true
+            fi
+        fi
+        rm -f "$post_out" "$post_err" || true
+        if [ "$post_ok" != true ]; then
+            printf 'Post-reconciliation default Markdown editor verification failed (helper=%s, post_rc=%s); retaining %s.\n' "$helper_bin" "$post_rc" "$txn_file" >&2
             return 1
         fi
     fi
@@ -4254,12 +4526,19 @@ cleanup() {
         local rb_uid
         rb_uid=$(id -u)
         local rb_ledger="$work/ql-changes.json"
-        # B21-07 & B22-03: Compute pending Quick Look compensation flags AND unresolved repair state
-        # INDEPENDENTLY of target occupancy so missing targets or late-arriving ledgers never drop them!
+        # B21-07, B22-03 & R42 F-02: Compute pending Quick Look compensation flags, unresolved
+        # repair state, AND editor recovery obligation from durable pre-repair baselines BEFORE
+        # modifying the bundle so NO checkpoint or crash can prematurely clear editors_pending!
         if [ "$repair_started" = true ] || [ "$repair_in_progress_recorded" = true ]; then
             if [ -f "$rb_ledger" ]; then
                 rb_prefs_pending=true
                 rb_elec_pending=true
+                if vendor_editor_baseline_has_non_self "$rb_ledger" "ledger"; then
+                    rb_editors_pending=true
+                fi
+            fi
+            if [ "$editor_baseline_needs_restore" = true ] || vendor_editor_baseline_has_non_self "$work/editor-state-before.json" "flat"; then
+                rb_editors_pending=true
             fi
             if [ "$unresolved_child_ownership" = true ]; then
                 rb_repair_in_prog=true
@@ -4365,12 +4644,12 @@ JXA_CLEANUP_MIDSWAP_REV
                 fi
                 local allow_swap_rollback=true
                 if [ "$backup_mismatch_detected" != true ] && [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
-                    if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
-                        # B21-06 & B23-09: Carry full recovery state (including rb_repair_in_prog,
-                        # ql_base_commit_seq, ql_base_commit_epoch) in EVERY rollback checkpoint!
+                    if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ] || [ "$rb_editors_pending" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
+                        # B21-06, B23-09 & R42 F-02: Carry full recovery state (including rb_editors_pending,
+                        # rb_repair_in_prog, ql_base_commit_seq, ql_base_commit_epoch) in EVERY rollback checkpoint!
                         if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
                             "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
-                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch"; then
+                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" "${rb_editors_pending:-false}"; then
                             rb_txn_active=true
                         else
                             allow_swap_rollback=false
@@ -4439,27 +4718,49 @@ function run(argv) {
 JXA_RB_SWAP
                     if [ "$rb_swap_rc" -eq 0 ]; then
                         restored_by_swap=true
-                        if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
+                        if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ] || [ "$rb_editors_pending" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
                             write_rollback_txn_verified "false" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
                                 "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
-                                "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" && rb_txn_active=true || true
+                                "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" "${rb_editors_pending:-false}" && rb_txn_active=true || true
                             if [ "${FLUX_TEST_KILL_AFTER_POST_SWAP_CKPT:-0}" = "1" ]; then
                                 kill -KILL $$
                             fi
                         fi
-                        # B23-02: NEVER rm -rf $work/previous.app by name after checkpoint I/O!
-                        # Quarantine + verify identity before deletion; retain journal on mismatch!
-                        local rm_prev_rc=0
-                        remove_verified_bundle_quarantined "$work/previous.app" "$staged_object_id" "$work" "$work_dir_id" || rm_prev_rc=$?
-                        if [ "$rm_prev_rc" -ne 0 ]; then
-                            keep_work=true
-                            if [ "$rm_prev_rc" -eq 2 ]; then
+                        # B23-02 & R42 F-07: If editor recovery or re-registration is still pending,
+                        # move the verified current helper bundle from `$work/previous.app` into
+                        # `$rollback_slot` so BOTH live cleanup and resumed replay retain the current
+                        # compatible helper through final role readback! Otherwise quarantine & remove.
+                        if { [ "$rb_editors_pending" = true ] || [ "$rb_rereg_pending" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; } \
+                            && [ ! -e "$rollback_slot" ] && [ ! -L "$rollback_slot" ]; then
+                            local mv_prev_id=""
+                            mv_prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
+                            if [ "$mv_prev_id" = "$staged_object_id" ] && /usr/bin/osascript -l JavaScript - "$work/previous.app" "$rollback_slot" <<'JXA_RETAIN_HELPER' >/dev/null 2>&1
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    if ($.renameatx_np(-2, argv[0], -2, argv[1], 4) !== 0) throw Error('RENAME_EXCL retain helper failed');
+}
+JXA_RETAIN_HELPER
+                            then
+                                pending_cleanup_slot="$rollback_slot"
+                            else
+                                keep_work=true
                                 rb_txn_active=true
+                                printf 'Previous %s restored atomically, but could not stage helper bundle into %s; preserving %s.\n' "$target" "$rollback_slot" "$work" >&2
                             fi
-                            printf 'Previous %s restored atomically, but failed to remove failed staged bundle at %s/previous.app (rc=%s)\n' "$target" "$work" "$rm_prev_rc" >&2
-                        elif [ "$rb_rereg_pending" != true ] && [ "$rb_prefs_pending" != true ] && [ "$rb_elec_pending" != true ] && [ "${rb_repair_in_prog:-false}" != true ]; then
-                            rm -f "$txn_file" || true
-                            rb_txn_active=false
+                        else
+                            local rm_prev_rc=0
+                            remove_verified_bundle_quarantined "$work/previous.app" "$staged_object_id" "$work" "$work_dir_id" || rm_prev_rc=$?
+                            if [ "$rm_prev_rc" -ne 0 ]; then
+                                keep_work=true
+                                if [ "$rm_prev_rc" -eq 2 ]; then
+                                    rb_txn_active=true
+                                fi
+                                printf 'Previous %s restored atomically, but failed to remove failed staged bundle at %s/previous.app (rc=%s)\n' "$target" "$work" "$rm_prev_rc" >&2
+                            elif [ "$rb_rereg_pending" != true ] && [ "$rb_prefs_pending" != true ] && [ "$rb_elec_pending" != true ] && [ "$rb_editors_pending" != true ] && [ "${rb_repair_in_prog:-false}" != true ]; then
+                                rm -f "$txn_file" || true
+                                rb_txn_active=false
+                            fi
                         fi
                     elif [ "$rb_swap_rc" -eq 2 ] || [ "$rb_swap_rc" -eq 3 ]; then
                         rb_swap_mismatch=true
@@ -4475,10 +4776,10 @@ JXA_RB_SWAP
                 if [ "$allow_swap_rollback" = true ] && [ "$restored_by_swap" != true ] && [ "$backup_mismatch_detected" != true ] && [ "$rb_swap_mismatch" != true ]; then
                     local allow_fallback_isolate=true
                     if [ "$has_prev_backup" = true ]; then
-                        # B16-02 & B23-09: Carry full recovery state in fallback rollback checkpoint!
+                        # B16-02, B23-09 & R42 F-02: Carry full recovery state (including rb_editors_pending) in fallback rollback checkpoint!
                         if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
                             "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
-                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch"; then
+                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" "${rb_editors_pending:-false}"; then
                             rb_txn_active=true
                         else
                             allow_fallback_isolate=false
@@ -4541,11 +4842,11 @@ JXA_RESTORE_INTERVENING
                         printf 'Refusing exclusive restore of %s/previous.app: identity (%s) does not match pinned original target ID (%s); preserving %s and %s untouched.\n' "$work" "${prev_id:-invalid}" "${initial_target_id:-empty}" "$work" "$txn_file" >&2
                     else
                         local allow_excl_restore=true
-                        # B21-07 & B23-09: Carry full recovery state before exclusive restore!
-                        if [ "${rb_txn_active:-false}" != true ] && { [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; }; then
+                        # B21-07, B23-09 & R42 F-02: Carry full recovery state (including rb_editors_pending) before exclusive restore!
+                        if [ "${rb_txn_active:-false}" != true ] && { [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_editors_pending:-false}" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; }; then
                             if write_rollback_txn_verified "true" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                                 "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
-                                "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch"; then
+                                "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" "${rb_editors_pending:-false}"; then
                                 rb_txn_active=true
                             else
                                 allow_excl_restore=false
@@ -4567,10 +4868,10 @@ JXA_RESTORE_EXCL
                             then
                                 restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
                                 if [ -n "$initial_target_id" ] && [ "$restored_id" = "$initial_target_id" ]; then
-                                    if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
+                                    if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_editors_pending:-false}" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
                                         write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                                             "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
-                                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" && rb_txn_active=true || true
+                                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" "${rb_editors_pending:-false}" && rb_txn_active=true || true
                                         if [ "${FLUX_TEST_KILL_AFTER_POST_EXCL_CKPT:-0}" = "1" ]; then
                                             kill -KILL $$
                                         fi
@@ -4595,6 +4896,7 @@ JXA_RESTORE_EXCL
                 fi
             fi
         fi
+        local live_rereg_ran=false
         if [ "$previous_restored_on_disk" = true ]; then
                             local rereg_ok=true
                             if [ "$unresolved_child_ownership" = true ]; then
@@ -4606,6 +4908,7 @@ JXA_RESTORE_EXCL
                                 local rereg_ls_rc=0 rereg_pk_rc=0
                                 run_bounded_cmd "$rereg_ls_out" "$lsregister_bin" -f "$target" || rereg_ls_rc=$?
                                 if [ "$rereg_ls_rc" -eq 0 ]; then
+                                    live_rereg_ran=true
                                     rm -f "$rereg_ls_out" || true
                                 elif [ "$rereg_ls_rc" -eq 125 ]; then
                                     rereg_ok=false
@@ -4634,11 +4937,22 @@ JXA_RESTORE_EXCL
                                 fi
                             fi
                             if [ "$rereg_ok" = true ]; then
+                                if [ "$live_rereg_ran" = true ]; then
+                                    # R42 F-03: Invalidate any pre-rollback ledger editorsRestored=true
+                                    # after rollback lsregister -f ran so live & resumed paths reconcile!
+                                    invalidate_ledger_editors_restored "$rb_ledger" || keep_work=true
+                                    if [ "$editor_baseline_needs_restore" = true ] || vendor_editor_baseline_has_non_self "$rb_ledger" "ledger" || vendor_editor_baseline_has_non_self "$work/editor-state-before.json" "flat"; then
+                                        rb_editors_pending=true
+                                    fi
+                                fi
                                 rb_rereg_pending=false
                                 if [ "${rb_txn_active:-false}" = true ] || [ "$txn_owned_by_this_run" = true ]; then
                                     write_rollback_txn_verified "false" "false" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                                         "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
                                         "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" "${rb_editors_pending:-false}" || true
+                                fi
+                                if [ "${FLUX_TEST_KILL_AFTER_REREG_CKPT:-0}" = "1" ]; then
+                                    kill -KILL $$
                                 fi
                                 printf '%s\n' 'Registration failed; previous application restored.' >&2
                             else
@@ -4711,7 +5025,11 @@ JXA_RESTORE_EXCL
                     fi
                 else
                     local ed_cleanup_rc=0
-                    reconcile_interrupted_editor_state "$work" "$rb_ledger" "true" "${rollback_slot:-}" || ed_cleanup_rc=$?
+                    local live_force_ed="false"
+                    if [ "$live_rereg_ran" = true ] || [ "${rb_editors_pending:-false}" = true ]; then
+                        live_force_ed="true"
+                    fi
+                    reconcile_interrupted_editor_state "$work" "$rb_ledger" "true" "${rollback_slot:-}" "$live_force_ed" || ed_cleanup_rc=$?
                     if [ "$ed_cleanup_rc" -eq 125 ]; then
                         unresolved_child_ownership=true
                         rb_editors_pending=true
@@ -4724,6 +5042,11 @@ JXA_RESTORE_EXCL
                         printf 'Default Markdown editor recovery failed during rollback (rc=%s); retaining evidence in %s\n' "$ed_cleanup_rc" "$work" >&2
                     else
                         rb_editors_pending=false
+                        if [ "${rb_txn_active:-false}" = true ] || [ "$txn_owned_by_this_run" = true ]; then
+                            write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                                "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
+                                "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" "false" || true
+                        fi
                     fi
                 fi
                 local ql_keys_rc=0
@@ -4962,45 +5285,12 @@ verify_source_distinct_from_journal_cleanup_paths() {
     ' -- "$source_app" "$txn_file" "$quarantine_journal_file"
 }
 
-# B06: Reconcile any abandoned native GUI Quick Look repair ledger under the shared native repair
-# lock (FD 7) AND immediately capture our vendor baseline snapshots under that same lock BEFORE
-# releasing FD 7, so an abandoned GUI repair can never taint our baseline snapshot and cause later
-# recovery to fail on a stale pre-reconciliation comparison! Uses stock macOS `/usr/bin/perl` only.
+# B06 & R42 F-14: Reconcile any abandoned native GUI Quick Look repair ledger AND capture our
+# vendor baseline snapshots under the ALREADY-HELD shared native repair lock (FD 7, acquired by
+# `acquire_lock` before journal replay), keeping FD 7 held across the full transaction and rollback!
 reconcile_native_gui_ledger_and_capture_baseline() {
-    local native_lock_dir
-    native_lock_dir=$(/usr/bin/dirname "$ql_native_repair_lock_file")
-    if [ -L "$native_lock_dir" ]; then
-        printf 'Refusing symlinked native Quick Look repair lock directory: %s\n' "$native_lock_dir" >&2
-        return 1
-    fi
-    (umask 077 && mkdir -p "$native_lock_dir")
-    if [ -L "$native_lock_dir" ] || [ ! -d "$native_lock_dir" ]; then
-        printf 'Refusing unsafe native Quick Look repair lock directory: %s\n' "$native_lock_dir" >&2
-        return 1
-    fi
-    if [ -L "$ql_native_repair_lock_file" ] || [ -d "$ql_native_repair_lock_file" ]; then
-        printf 'Refusing unsafe native Quick Look repair lock path: %s\n' "$ql_native_repair_lock_file" >&2
-        return 1
-    fi
-    local lock_deadline=""
-    lock_deadline=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
-        my $t = shift @ARGV;
-        $t = 60 if !defined($t) || $t !~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
-        printf "%.9f\n", clock_gettime(CLOCK_MONOTONIC) + $t;
-    ' -- "$lock_timeout")
-    exec 7<>"$ql_native_repair_lock_file"
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
-        my ($deadline) = @ARGV;
-        $deadline += 0;
-        open(my $fh, "+<&=", 7) or die "fdopen 7 failed: $!\n";
-        while (1) {
-            if (flock($fh, LOCK_EX | LOCK_NB)) { exit 0; }
-            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
-            sleep(0.05);
-        }
-    ' -- "$lock_deadline"; then
-        exec 7>&- || true
-        printf 'Timed out waiting for native Quick Look repair lock: %s\n' "$ql_native_repair_lock_file" >&2
+    if [ "$ql_native_repair_lock_acquired" != true ]; then
+        printf 'Internal error: native Quick Look repair lock (FD 7) is not held.\n' >&2
         return 1
     fi
 
@@ -5406,23 +5696,19 @@ reconcile_native_gui_ledger_and_capture_baseline() {
         ' -- "$ql_native_gui_ledger_file" "$defaults_bin" "$pluginkit_bin" "${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-15}" "$lock_unresolved_file" "${ql_user_unresolved_file:-}" "$PERL_GROUP_SUPERVISOR" || recon_rc=$?
     fi
     if [ "$recon_rc" -eq 125 ]; then
-        exec 7>&- || true
         unresolved_child_ownership=true
         keep_work_on_exit=true
         return 125
     elif [ "$recon_rc" -ne 0 ]; then
-        exec 7>&- || true
         return "$recon_rc"
     fi
 
     local snap_rc=0
     snapshot_ql_keys || snap_rc=$?
     if [ "$snap_rc" -ne 0 ]; then
-        exec 7>&- || true
         return "$snap_rc"
     fi
     snapshot_ql_election || snap_rc=$?
-    exec 7>&- || true
     return "$snap_rc"
 }
 
@@ -5564,6 +5850,9 @@ if [ "$editor_baseline_persisted" != true ]; then
 fi
 editor_state=$(cat "$work/editor-state-before.json")
 rm -f "$editor_state_out" "$editor_state_err" || true
+if vendor_editor_baseline_has_non_self "$work/editor-state-before.json" "flat"; then
+    editor_baseline_needs_restore=true
+fi
 
 # B14-10 & B17-04: Persist a common placement+registration journal BEFORE either placement method
 # (RENAME_SWAP or fallback RENAME_EXCL, and fresh installs too!) and retire it ONLY after confirmed
@@ -5851,7 +6140,11 @@ repair_started=true
 repair_out_file="$work/repair-quicklook.out"
 repair_err_file="$work/repair-quicklook.err"
 repair_rc=0
-FLUX_QL_CHANGE_LEDGER="$work/ql-changes.json" run_bounded_cmd_streams "$repair_out_file" "$repair_err_file" "$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state" || repair_rc=$?
+if [ "$ql_native_repair_lock_acquired" = true ]; then
+    FLUX_QL_GLOBAL_LOCK_INHERITED_FD=7 FLUX_QL_CHANGE_LEDGER="$work/ql-changes.json" run_bounded_cmd_streams "$repair_out_file" "$repair_err_file" "$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state" || repair_rc=$?
+else
+    FLUX_QL_CHANGE_LEDGER="$work/ql-changes.json" run_bounded_cmd_streams "$repair_out_file" "$repair_err_file" "$target/Contents/MacOS/FluxMarkdown" --repair-quicklook --editor-state "$editor_state" || repair_rc=$?
+fi
 if [ -s "$repair_err_file" ]; then
     cat "$repair_err_file" >&2
 fi

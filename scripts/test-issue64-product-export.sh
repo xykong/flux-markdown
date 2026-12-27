@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 PROJECT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# R42 F-12: Isolate Git-local environment overrides in child processes so caller hook/wrapper
+# GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE never describe another checkout.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_PREFIX GIT_SUPER_PREFIX
 if [[ $# -ne 2 ]]; then
     printf 'Usage: %s /path/to/FluxMarkdown.app NEW_EVIDENCE_DIRECTORY\n' "$0" >&2
     exit 2
@@ -65,6 +68,16 @@ if rel is not None:
     if str(rel) == ".":
         sys.stderr.write(
             f"❌ Output directory '{raw_out}' aliases the repository checkout root; refusing to write.\n"
+        )
+        raise SystemExit(2)
+    top_r = subprocess.run(
+        ['git', '-C', str(repo_root), 'rev-parse', '--show-toplevel'],
+        capture_output=True,
+        text=True,
+    )
+    if top_r.returncode != 0 or Path(os.path.realpath(top_r.stdout.strip())) != repo_root:
+        sys.stderr.write(
+            f"❌ Git top-level ({top_r.stdout.strip()!r}) does not match runner checkout root ({repo_root}); refusing git check-ignore.\n"
         )
         raise SystemExit(2)
     chk = subprocess.run(
@@ -415,10 +428,16 @@ PY_SUP
 
 # B14-28 & B15-29: Capture starting runner checkout commit AND exact SHA-256 of raw `git status --porcelain -z`
 # bytes in Python (never shell command substitution which strips trailing newlines!) BEFORE running any export!
-START_RUNNER_COMMIT=$(git rev-parse HEAD)
-IFS=$'\t' read -r START_RUNNER_STATUS_SHA START_RUNNER_DIRTY < <(python3 - <<'PY_GIT_ST'
-import hashlib, subprocess
-raw = subprocess.check_output(['git', 'status', '--porcelain', '-z'])
+# R42 F-12: Verify git top-level matches PROJECT_ROOT before provenance capture.
+GIT_TOPLEVEL_START=$(git -C "$PROJECT_ROOT" rev-parse --show-toplevel)
+if [ "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$GIT_TOPLEVEL_START")" != "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$PROJECT_ROOT")" ]; then
+    echo "❌ Git top-level ($GIT_TOPLEVEL_START) does not match runner checkout root ($PROJECT_ROOT); refusing provenance capture." >&2
+    exit 2
+fi
+START_RUNNER_COMMIT=$(git -C "$PROJECT_ROOT" rev-parse HEAD)
+IFS=$'\t' read -r START_RUNNER_STATUS_SHA START_RUNNER_DIRTY < <(python3 - "$PROJECT_ROOT" <<'PY_GIT_ST'
+import hashlib, subprocess, sys
+raw = subprocess.check_output(['git', '-C', sys.argv[1], 'status', '--porcelain', '-z'])
 print(f"{hashlib.sha256(raw).hexdigest()}\t{1 if raw else 0}")
 PY_GIT_ST
 )

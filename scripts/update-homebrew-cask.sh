@@ -13,6 +13,11 @@ ARTIFACTS_DIR="$REPO_ROOT/build/artifacts"
 TEMPLATE_FILE="$REPO_ROOT/scripts/homebrew/flux-markdown-installer.rb.in"
 DMG_PATH="${FLUX_DMG_PATH:-}"
 TAP_DIR="${HOMEBREW_TAP_DIR:-$REPO_ROOT/../homebrew-tap}"
+# R42 F-26: Resolve any caller-relative HOMEBREW_TAP_DIR against the caller's cwd BEFORE
+# changing directories or formatting checkout-anchored continuation commands.
+if [ "${TAP_DIR#/}" = "$TAP_DIR" ]; then
+    TAP_DIR=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$TAP_DIR")
+fi
 EXPECTED_TAP_REPO="${HOMEBREW_TAP_REPO:-xykong/homebrew-tap}"
 EXPECTED_TAP_REPO_LOWER=$(printf '%s' "$EXPECTED_TAP_REPO" | tr '[:upper:]' '[:lower:]')
 CANONICAL_TAP_REPO="xykong/homebrew-tap"
@@ -26,6 +31,15 @@ REFRESH_HANDOFF_BASE=0
 VERSION_ARG_PROVIDED=0
 REQUESTED_VERSION=""
 SCRIPT_ABS_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
+
+format_resume_manual_command() {
+    local quoted_repo quoted_dir quoted_script quoted_ver
+    quoted_repo=$(printf '%q' "$REPO_ROOT")
+    quoted_dir=$(printf '%q' "$TAP_DIR")
+    quoted_script=$(printf '%q' "$SCRIPT_ABS_PATH")
+    quoted_ver=$(printf '%q' "$VERSION")
+    printf '(cd %s && HOMEBREW_TAP_DIR=%s %s --resume-manual %s)' "$quoted_repo" "$quoted_dir" "$quoted_script" "$quoted_ver"
+}
 
 # B32-04: Validate GIT_INDEX_FILE separately for the tap checkout (and producing checkout when
 # inside git) BEFORE any inspection, manual recovery, or ref updates!
@@ -599,14 +613,50 @@ PY_READ_REFRESH
         echo "❌ Remote origin/master (${REMOTE_MASTER_NOW}) is NOT a fast-forward descendant of recorded base (${EXPECTED_BASE_OID}); refusing handoff refresh." >&2
         exit 4
     fi
-    for rel_cask in "$CASK_REL" "$OFFICIAL_REL"; do
-        old_entry=$(git -C "$TAP_DIR" ls-tree "$EXPECTED_BASE_OID" -- "$rel_cask" | head -n 1 || true)
-        new_entry=$(git -C "$TAP_DIR" ls-tree "$REMOTE_MASTER_NOW" -- "$rel_cask" | head -n 1 || true)
-        if [ "$old_entry" != "$new_entry" ]; then
-            echo "❌ Remote origin/master (${REMOTE_MASTER_NOW}) modified $rel_cask relative to recorded base (${EXPECTED_BASE_OID}); refusing handoff refresh." >&2
-            exit 4
-        fi
-    done
+    # R42 F-11: Require BOTH git ls-tree lookups to succeed (no `|| true` masking errors) and return
+    # exactly one verified blob entry with matching mode, OID, and path before advancing expected_base_oid.
+    python3 - "$TAP_DIR" "$EXPECTED_BASE_OID" "$REMOTE_MASTER_NOW" "$CASK_REL" "$OFFICIAL_REL" <<'PY_VERIFY_TREE_UNCHANGED' || exit 4
+import re, subprocess, sys
+tap_dir, base_oid, remote_oid, cask_rel, official_rel = sys.argv[1:6]
+entry_re = re.compile(r"^(100644|100755) blob ([0-9a-f]{40})\t(.+)$")
+def read_blob_entry(commit_oid, rel_path):
+    r = subprocess.run(
+        ["git", "-C", tap_dir, "ls-tree", "-z", commit_oid, "--", rel_path],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        sys.stderr.write(
+            f"❌ Failed to read Git tree entry for {rel_path} at {commit_oid[:12]} "
+            f"(exit {r.returncode}): {r.stderr.strip()}\n"
+        )
+        sys.exit(4)
+    records = [rec for rec in r.stdout.split("\0") if rec]
+    if len(records) != 1:
+        sys.stderr.write(
+            f"❌ Expected exactly 1 blob entry for {rel_path} at {commit_oid[:12]}, "
+            f"found {len(records)}; refusing handoff refresh.\n"
+        )
+        sys.exit(4)
+    m = entry_re.match(records[0])
+    if not m or m.group(3) != rel_path:
+        sys.stderr.write(
+            f"❌ Unexpected tree entry for {rel_path} at {commit_oid[:12]}: {records[0]!r}; "
+            "refusing handoff refresh.\n"
+        )
+        sys.exit(4)
+    return (m.group(1), m.group(2), m.group(3))
+
+for rel_cask in (cask_rel, official_rel):
+    old_e = read_blob_entry(base_oid, rel_cask)
+    new_e = read_blob_entry(remote_oid, rel_cask)
+    if old_e != new_e:
+        sys.stderr.write(
+            f"❌ Remote origin/master ({remote_oid}) modified {rel_cask} relative to recorded base "
+            f"({base_oid}): {old_e[0]}:{old_e[1][:12]} -> {new_e[0]}:{new_e[1][:12]}; refusing handoff refresh.\n"
+        )
+        sys.exit(4)
+PY_VERIFY_TREE_UNCHANGED
     python3 - "$PENDING_MANUAL_FILE" "$PENDING_MANUAL_DEV_INO" "$PENDING_MANUAL_SHA256" "$EXPECTED_BASE_OID" "$REMOTE_MASTER_NOW" <<'PY_REBIND_HANDOFF'
 import hashlib, json, os, sys, tempfile
 from pathlib import Path
@@ -639,7 +689,7 @@ except BaseException:
 PY_REBIND_HANDOFF
     echo "✅ Refreshed pending manual handoff base for v$VERSION: ${EXPECTED_BASE_OID:0:12} -> ${REMOTE_MASTER_NOW:0:12} (fast-forward verified; both cask blobs and modes unchanged)."
     echo "   After fast-forwarding local master to origin/master while preserving both cask files, run:"
-    echo "   HOMEBREW_TAP_DIR=$TAP_DIR ./scripts/update-homebrew-cask.sh --resume-manual $VERSION"
+    printf '   %s\n' "$(format_resume_manual_command)"
     exit 0
 fi
 
@@ -2007,13 +2057,8 @@ for f in "${TARGET_FILES[@]}"; do
 done
 
 print_manual_commands() {
-    local quoted_repo quoted_dir quoted_script quoted_ver
-    quoted_repo=$(printf '%q' "$REPO_ROOT")
-    quoted_dir=$(printf '%q' "$TAP_DIR")
-    quoted_script=$(printf '%q' "$SCRIPT_ABS_PATH")
-    quoted_ver=$(printf '%q' "$VERSION")
     printf '   # Guarded commit/push continuation (anchored to producing checkout; verifies base commit, digests, remote readback, and finalizes publication checkpoint):\n'
-    printf '   (cd %s && HOMEBREW_TAP_DIR=%s %s --resume-manual %s)\n' "$quoted_repo" "$quoted_dir" "$quoted_script" "$quoted_ver"
+    printf '   %s\n' "$(format_resume_manual_command)"
 }
 
 if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then

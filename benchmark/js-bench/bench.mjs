@@ -72,6 +72,30 @@ const getArg = (name, defaultVal) => {
   const idx = args.indexOf(name);
   return idx >= 0 ? args[idx + 1] : defaultVal;
 };
+export function parseFixtureFilterArg(argv) {
+  let found = false;
+  let value = null;
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (tok === '--fixture') {
+      if (i + 1 >= argv.length) {
+        throw new Error('Invalid --fixture: missing fixture filter value');
+      }
+      found = true;
+      value = argv[i + 1];
+      i += 1;
+    } else if (tok.startsWith('--fixture=')) {
+      found = true;
+      value = tok.slice('--fixture='.length);
+    }
+  }
+  if (!found) return null;
+  const trimmed = String(value ?? '').trim();
+  if (!trimmed || trimmed.startsWith('-')) {
+    throw new Error(`Invalid --fixture: expected a non-empty fixture name or substring, got ${JSON.stringify(value)}`);
+  }
+  return trimmed;
+}
 function parseStrictIntArg(name, raw, minVal) {
   const s = String(raw ?? '').trim();
   if (!/^\d+$/.test(s)) {
@@ -88,7 +112,7 @@ const WARMUP_RUNS = parseStrictIntArg('--warmup', getArg('--warmup', '3'), 0);
 const BENCH_RUNS = parseStrictIntArg('--iterations', getArg('--iterations', '10'), 1);
 const COLD_WARMUP_RUNS = parseStrictIntArg('--cold-warmup', getArg('--cold-warmup', '3'), 0);
 const COLD_BENCH_RUNS = parseStrictIntArg('--cold-iterations', getArg('--cold-iterations', String(BENCH_RUNS)), 1);
-const FIXTURE_FILTER = getArg('--fixture', null); // e.g. "03-medium-code"
+const FIXTURE_FILTER = parseFixtureFilterArg(args); // e.g. "03-medium-code"
 export const DEFAULT_SAMPLE_TIMEOUT_MS = parseStrictIntArg(
   'BENCH_SAMPLE_TIMEOUT_MS',
   process.env.BENCH_SAMPLE_TIMEOUT_MS ?? '60000',
@@ -559,14 +583,104 @@ export async function measureOnPage(page, fixtureContent, fixtureName, measureOp
   return result;
 }
 
-// ─── Wait for renderer to be ready ───────────────────────────────────────────
+// ─── Wait for renderer to be ready (R42 F-21: 3rd-arg options + Node-side deadline) ──
 async function waitForRenderer(page, timeoutMs = 15000) {
-  await page.waitForFunction(
-    () => typeof window.renderMarkdown === 'function',
-    { timeout: timeoutMs }
-  );
-  // Extra settle time for any async initialization in index.ts
-  await page.waitForTimeout(100);
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 15000;
+  const deadline = Date.now() + effectiveTimeout;
+  let timer = null;
+  const waitWork = (async () => {
+    await page.waitForFunction(
+      () => typeof window.renderMarkdown === 'function',
+      undefined,
+      { timeout: effectiveTimeout }
+    );
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error(`Renderer readiness timed out after ${effectiveTimeout}ms`);
+    }
+    if (typeof page.waitForTimeout === 'function') {
+      await page.waitForTimeout(Math.min(100, remaining));
+    }
+  })();
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Renderer readiness timed out after ${effectiveTimeout}ms`));
+    }, effectiveTimeout);
+  });
+  try {
+    await Promise.race([waitWork, timeoutPromise]);
+  } catch (err) {
+    waitWork.catch(() => {});
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+async function createAndPreparePageBounded(browser, baseUrl, fixtureName, label, timeoutMs, closeTimeoutMs) {
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_SAMPLE_TIMEOUT_MS;
+  const deadline = Date.now() + effectiveTimeout;
+  let page = null;
+  let timedOut = false;
+
+  const newPagePromise = Promise.resolve().then(() => browser.newPage());
+  let newPageTimer = null;
+  try {
+    page = await Promise.race([
+      newPagePromise,
+      new Promise((_, reject) => {
+        newPageTimer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`Page creation timed out after ${effectiveTimeout}ms for ${fixtureName} [${label}]`));
+        }, effectiveTimeout);
+      }),
+    ]);
+  } catch (err) {
+    if (timedOut) {
+      newPagePromise
+        .then((latePage) => {
+          if (latePage) return closePageBounded(latePage, closeTimeoutMs);
+        })
+        .catch(() => {});
+    }
+    throw err;
+  } finally {
+    if (newPageTimer !== null) clearTimeout(newPageTimer);
+  }
+
+  try {
+    const gotoRemaining = deadline - Date.now();
+    if (gotoRemaining <= 0) {
+      throw new Error(`Page setup timed out before navigation for ${fixtureName} [${label}]`);
+    }
+    let gotoTimer = null;
+    const gotoWork = Promise.resolve().then(() => page.goto(baseUrl, { timeout: gotoRemaining }));
+    try {
+      await Promise.race([
+        gotoWork,
+        new Promise((_, reject) => {
+          gotoTimer = setTimeout(() => {
+            reject(new Error(`Page navigation timed out after ${gotoRemaining}ms for ${fixtureName} [${label}]`));
+          }, gotoRemaining);
+        }),
+      ]);
+    } catch (err) {
+      gotoWork.catch(() => {});
+      throw err;
+    } finally {
+      if (gotoTimer !== null) clearTimeout(gotoTimer);
+    }
+
+    const readyRemaining = deadline - Date.now();
+    if (readyRemaining <= 0) {
+      throw new Error(`Renderer readiness timed out before check for ${fixtureName} [${label}]`);
+    }
+    await waitForRenderer(page, readyRemaining);
+    return page;
+  } catch (err) {
+    await closePageBounded(page, closeTimeoutMs);
+    throw err;
+  }
 }
 
 // ─── Benchmark a single fixture ──────────────────────────────────────────────
@@ -594,12 +708,9 @@ export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureNam
     : coldTotal;
   for (let i = 0; i < effectiveColdTotal; i++) {
     const tag = i < coldWarmupRuns ? `cold-warmup-${i}` : `cold-${i - coldWarmupRuns}`;
-    const page = await browser.newPage();
+    const page = await createAndPreparePageBounded(browser, baseUrl, fixtureName, tag, sampleTimeoutMs, closeTimeoutMs);
     let result;
     try {
-      await page.goto(baseUrl, { timeout: sampleTimeoutMs });
-      await waitForRenderer(page, sampleTimeoutMs);
-
       result = await measureOnPage(page, content, fixtureName, {
         iterationLabel: tag,
         timeoutMs: sampleTimeoutMs,
@@ -619,11 +730,8 @@ export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureNam
 
   // ── WARM runs (same page, multiple renders) ──────────────────────────────
   console.log(`     Warm runs (${warmupRuns} warmup + ${benchRuns} measured)...`);
-  const warmPage = await browser.newPage();
+  const warmPage = await createAndPreparePageBounded(browser, baseUrl, fixtureName, 'warm-setup', sampleTimeoutMs, closeTimeoutMs);
   try {
-    await warmPage.goto(baseUrl, { timeout: sampleTimeoutMs });
-    await waitForRenderer(warmPage, sampleTimeoutMs);
-
     // Warmup on the warm page
     for (let i = 0; i < warmupRuns; i++) {
       const result = await measureOnPage(warmPage, content, fixtureName, {

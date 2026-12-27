@@ -67,7 +67,8 @@ jobs:
           done
           python3 scripts/issue64/asset-closure.py \
             build/release/FluxMarkdown.app/Contents/Resources \
-            --extension-bundle build/release/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/Resources
+            --extension-bundle build/release/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/Resources \
+            --reference-dist web-renderer/dist
       - name: Package signed bundle and provenance
         run: |
           mkdir -p build/artifacts

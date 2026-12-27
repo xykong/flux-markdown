@@ -1200,7 +1200,9 @@ class Round21ScriptsHardeningTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 124, f'B21-20 ({cap_fn}): late capture without identity must exit 124 (got {r.returncode}): {r.stderr}')
                 self.assertTrue((raw / 'testcap.timeout').is_file(), f'B21-20 ({cap_fn}): timeout marker must be created')
 
-        # 3. B21-21: verify_truncation.sh propagates SIGABRT (134) on stop-file shutdown and passes clean SIGTERM stop!
+        # 3. B21-21: verify_truncation.sh propagates unexpected termination signals (e.g. SIGUSR1 -> 128+30=158,
+        # avoiding core-dump signals like SIGABRT that trigger macOS CrashReporter) on stop-file shutdown
+        # and passes clean SIGTERM stop!
         with tempfile.TemporaryDirectory(prefix='flux-b21-21-') as d:
             tmp = Path(d)
             big = tmp / 'big.md'
@@ -1219,22 +1221,22 @@ class Round21ScriptsHardeningTests(unittest.TestCase):
             )
             ok_log.chmod(0o755)
 
-            abort_ql = tmp / 'ql-abort'
-            abort_ql.write_text(
+            unexpected_sig_ql = tmp / 'ql-unexpected-sig'
+            unexpected_sig_ql.write_text(
                 f'#!{sys.executable}\n'
                 'import os, signal, time\n'
-                'signal.signal(signal.SIGTERM, lambda *_: os.kill(os.getpid(), signal.SIGABRT))\n'
+                'signal.signal(signal.SIGTERM, lambda *_: os.kill(os.getpid(), signal.SIGUSR1))\n'
                 'time.sleep(10)\n',
                 encoding='utf-8',
             )
-            abort_ql.chmod(0o755)
-            r_abrt = subprocess.run(
+            unexpected_sig_ql.chmod(0o755)
+            r_unexp = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/verify_truncation.sh'), str(big)],
-                env=clean_git_env(FLUX_LOG_BIN=str(ok_log), FLUX_QLMANAGE_BIN=str(abort_ql)),
+                env=clean_git_env(FLUX_LOG_BIN=str(ok_log), FLUX_QLMANAGE_BIN=str(unexpected_sig_ql)),
                 capture_output=True, text=True, timeout=25,
             )
-            self.assertNotEqual(r_abrt.returncode, 0, 'B21-21: SIGABRT crash during shutdown must NOT pass')
-            self.assertIn('rc=134', r_abrt.stderr)
+            self.assertNotEqual(r_unexp.returncode, 0, 'B21-21: Unexpected termination signal during shutdown must NOT pass')
+            self.assertIn(f'rc={128 + int(signal.SIGUSR1)}', r_unexp.stderr)
 
             clean_ql = tmp / 'ql-clean'
             clean_ql.write_text('#!/bin/bash\nexec /bin/sleep 10\n', encoding='utf-8')

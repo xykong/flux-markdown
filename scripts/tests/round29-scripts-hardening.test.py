@@ -95,7 +95,13 @@ def _make_disposable_app(app_path: Path, *, version: str = '1.2.3', build: str =
         'CFBundleVersion': build,
     }))
     exe = macos / 'FluxMarkdown'
-    exe.write_text(f'#!/bin/bash\n# {marker}\nexit 0\n', encoding='utf-8')
+    exe.write_text(
+        f'#!/bin/bash\n# {marker}\n'
+        'if [ "$1" = "--default-md-roles" ]; then printf \'{"format":"role-handlers","schemaVersion":1,"roles":{}}\\n\'; fi\n'
+        'if [ "$1" = "--default-md-state" ]; then printf \'{}\\n\'; fi\n'
+        'exit 0\n',
+        encoding='utf-8',
+    )
     exe.chmod(0o755)
     (res / 'marker.txt').write_text(marker, encoding='utf-8')
     return app_path

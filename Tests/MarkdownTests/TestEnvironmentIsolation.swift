@@ -23,6 +23,7 @@ final class TestEnvironmentIsolationGuard {
     private let savedQLLocBootstrapper: (String) -> Void
     private let savedMagnifyingPrefProvider: () -> AppearancePreference
     private let savedQLLedgerURL: URL?
+    private let savedQLLedgerEnv: String?
     private let savedQLGlobalLockURL: URL?
     private let savedMaterialSpillDir: URL?
 
@@ -95,6 +96,7 @@ final class TestEnvironmentIsolationGuard {
         self.savedQLLocBootstrapper = PreviewViewController.localizationBootstrapper
         self.savedMagnifyingPrefProvider = NativeMagnifyingWebView.defaultAppearancePreferencesProvider
         self.savedQLLedgerURL = QuickLookRegistration.defaultLedgerURLForTesting
+        self.savedQLLedgerEnv = getenv("FLUX_QL_CHANGE_LEDGER").map { String(cString: $0) }
         self.savedQLGlobalLockURL = QuickLookRegistration.globalRepairLockURLForTesting
         self.savedMaterialSpillDir = FeedbackMaterialWindow.spillDirectoryForTesting
 
@@ -108,6 +110,7 @@ final class TestEnvironmentIsolationGuard {
         PreviewViewController.defaultAppearancePreferencesProvider = { pref }
         PreviewViewController.localizationBootstrapper = { _ in }
         NativeMagnifyingWebView.defaultAppearancePreferencesProvider = { pref }
+        unsetenv("FLUX_QL_CHANGE_LEDGER")
         QuickLookRegistration.defaultLedgerURLForTesting = root.appendingPathComponent("QuickLookRepairLedger.json")
         QuickLookRegistration.globalRepairLockURLForTesting = root.appendingPathComponent("QuickLookRepairGlobal.lock")
         FeedbackMaterialWindow.spillDirectoryForTesting = root.appendingPathComponent("FeedbackMaterialSpill", isDirectory: true)
@@ -123,6 +126,11 @@ final class TestEnvironmentIsolationGuard {
         PreviewViewController.localizationBootstrapper = savedQLLocBootstrapper
         NativeMagnifyingWebView.defaultAppearancePreferencesProvider = savedMagnifyingPrefProvider
         QuickLookRegistration.defaultLedgerURLForTesting = savedQLLedgerURL
+        if let prevLedgerEnv = savedQLLedgerEnv {
+            setenv("FLUX_QL_CHANGE_LEDGER", prevLedgerEnv, 1)
+        } else {
+            unsetenv("FLUX_QL_CHANGE_LEDGER")
+        }
         QuickLookRegistration.globalRepairLockURLForTesting = savedQLGlobalLockURL
         FeedbackMaterialWindow.spillDirectoryForTesting = savedMaterialSpillDir
         UserDefaults().removePersistentDomain(forName: suiteName)

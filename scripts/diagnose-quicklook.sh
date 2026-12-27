@@ -487,6 +487,11 @@ run_bounded_into() {
     printf -v "$out_var" '%s' ''
     out_file=$(mktemp) || return 1
     err_file=$(mktemp) || { rm -f "$out_file"; return 1; }
+    local orig_out_id=""
+    orig_out_id=$(/usr/bin/perl -e '
+        my @st = lstat($ARGV[0]) or exit 1;
+        print "$st[0]:$st[1]";
+    ' -- "$out_file" 2>/dev/null) || { rm -f "$out_file" "$err_file"; return 1; }
     ACTIVE_TMP_OUT="$out_file"
     ACTIVE_TMP_ERR="$err_file"
     /usr/bin/perl -e "$PERL_DIAG_SUPERVISOR" -- "$CMD_TIMEOUT" "$out_file" "$err_file" "$@" &
@@ -514,22 +519,38 @@ run_bounded_into() {
     ACTIVE_SUPERVISOR_PID=""
     ACTIVE_SUPERVISOR_LSTART=""
     if [ "$rc" -eq 0 ]; then
-        # B14: Require complete, error-free reading of the regular capture file (never swallowing
-        # missing/unreadable capture files with `|| true`); discard partial bytes and return nonzero
-        # on any read error so callers take their `unavailable` branch instead of emitting zeroes!
+        # B14 & R42 F-20: Open capture file NONBLOCK + NOFOLLOW so a FIFO replacement cannot hang
+        # past the command timeout, verify regular file type AND original (dev, ino) identity
+        # (rejecting replaced regular files too), and bound readback with a monotonic deadline!
         local captured="" read_rc=0
         if [ -n "${FLUX_DIAG_TEST_UNLINK_CAPTURE_BEFORE_READ:-}" ] && [ "${FLUX_DIAG_TEST_UNLINK_CAPTURE_BEFORE_READ}" = "1" ]; then
             rm -f "$out_file" 2>/dev/null || true
         fi
-        captured=$(/usr/bin/perl -MFcntl=O_RDONLY,O_NOFOLLOW -e '
+        if [ -n "${FLUX_DIAG_TEST_REPLACE_CAPTURE_WITH_FIFO:-}" ] && [ "${FLUX_DIAG_TEST_REPLACE_CAPTURE_WITH_FIFO}" = "1" ]; then
+            rm -f "$out_file" 2>/dev/null || true
+            mkfifo "$out_file" 2>/dev/null || true
+        fi
+        if [ -n "${FLUX_DIAG_TEST_REPLACE_CAPTURE_WITH_FILE:-}" ] && [ "${FLUX_DIAG_TEST_REPLACE_CAPTURE_WITH_FILE}" = "1" ]; then
+            rm -f "$out_file" 2>/dev/null || true
+            printf 'forged replacement\n' > "$out_file" 2>/dev/null || true
+        fi
+        captured=$(/usr/bin/perl -MFcntl=O_RDONLY,O_NONBLOCK,O_NOFOLLOW -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
             use strict;
             use warnings;
-            my $p = $ARGV[0];
-            sysopen(my $fh, $p, O_RDONLY | O_NOFOLLOW) or exit 1;
+            my ($p, $expected_id, $read_timeout) = @ARGV;
+            $read_timeout = 2.0 unless defined $read_timeout && $read_timeout > 0;
+            my $deadline = clock_gettime(CLOCK_MONOTONIC) + $read_timeout;
+            sysopen(my $fh, $p, O_RDONLY | O_NONBLOCK | O_NOFOLLOW) or exit 1;
             my @st = stat($fh) or do { close($fh); exit 1; };
             if (!(-f $fh)) { close($fh); exit 1; }
+            if ("$st[0]:$st[1]" ne $expected_id) { close($fh); exit 1; }
+            my $max_bytes = 16 * 1024 * 1024;
             my $buf = "";
             while (1) {
+                if (clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+                    close($fh);
+                    exit 124;
+                }
                 my $chunk = "";
                 my $n = sysread($fh, $chunk, 65536);
                 if (!defined($n)) {
@@ -537,12 +558,16 @@ run_bounded_into() {
                     exit 1;
                 }
                 last if $n == 0;
+                if (length($buf) + $n > $max_bytes) {
+                    close($fh);
+                    exit 1;
+                }
                 $buf .= $chunk;
             }
             close($fh) or exit 1;
             print $buf;
             exit 0;
-        ' -- "$out_file" 2>/dev/null) || read_rc=$?
+        ' -- "$out_file" "$orig_out_id" "$CMD_TIMEOUT" 2>/dev/null) || read_rc=$?
         if [ "$read_rc" -eq 0 ]; then
             printf -v "$out_var" '%s' "$captured"
         else

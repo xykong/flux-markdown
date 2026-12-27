@@ -717,23 +717,14 @@ if (
     and norm_desc == norm_expected
 ):
     if force_replace != "1" and out_sha_file:
-        # B21-13, B22-27, B22-29 & B27-17: Reuse the EXACT checked receipt publisher from
-        # write-appcast-item.py against the entry-captured receipt snapshot so a competing file
-        # created or replaced during DMG/notes preparation is NEVER overwritten!
-        import base64 as _b64
-        _snap_raw = os.environ.get("APPCAST_RECEIPT_SNAPSHOT_JSON", "").strip()
-        if _snap_raw:
-            _sd = json.loads(_snap_raw)
-            _snap = {
-                "existed": bool(_sd.get("existed")),
-                "dev_ino": tuple(_sd["dev_ino"]) if _sd.get("dev_ino") else None,
-                "bytes": _b64.b64decode(_sd.get("bytes_b64") or ""),
-            }
-        else:
-            _snap = _wai._snapshot_digest_output(_appcast_p, Path(out_sha_file))
+        # B21-13, B22-27, B22-29, B27-17 & R42 F-15: Reuse the FULL shared snapshot loader
+        # `_wai._snapshot_digest_output` (which parses APPCAST_RECEIPT_SNAPSHOT_JSON AND preserves
+        # `path_real`, `parent_real`, and `parent_dev_ino`) so parent directory rotation/symlink
+        # retargeting is rejected identically on the identical-entry fast path!
         if _appcast_p.read_bytes() != raw_bytes:
             sys.exit("❌ Concurrent external replacement of appcast.xml detected before recording identical digest; refusing stale verdict.")
         try:
+            _snap = _wai._snapshot_digest_output(_appcast_p, Path(out_sha_file))
             _wai._verify_digest_snapshot_unchanged(_appcast_p, Path(out_sha_file), _snap)
             _wai._atomic_publish_checked_digest(Path(out_sha_file), initial_sha, _snap)
         except Exception as _pub_exc:

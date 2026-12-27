@@ -606,6 +606,24 @@ run_bounded_cmd() {
     return "$rc"
 }
 
+# R42 F-08: Capture machine-readable stdout separately from stderr warnings so harmless stderr
+# output never corrupts JSON parsing during role-aware editor baseline capture.
+run_bounded_cmd_split_streams() {
+    local out_file="$1"
+    local err_file="$2"
+    shift 2
+    if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ]; then
+        return 125
+    fi
+    local rc=0
+    /usr/bin/perl -e "$PERL_GROUP_SUPERVISOR" -- "$CMD_TIMEOUT" "$out_file" "$err_file" "$LOCK_UNRESOLVED_FILE" "${QL_USER_UNRESOLVED_FILE:-}" "$@" || rc=$?
+    if [ "$rc" -eq 125 ]; then
+        UNRESOLVED_CHILD_OWNERSHIP=true
+        KEEP_STAGE_ON_EXIT=true
+    fi
+    return "$rc"
+}
+
 validate_staged_nested_identifiers() {
     local bundle_path="$1"
     if ! validate_flux_bundle_at_path "$bundle_path"; then
@@ -4341,7 +4359,8 @@ cleanup() {
             if [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
                 rb_elec_pending=true
             fi
-            if [ "${SET_DEFAULT_EDITOR:-false}" != true ] && [ "${DEV_EDITOR_RESTORE_PENDING:-false}" = true ] \
+            if [ "${SET_DEFAULT_EDITOR:-false}" != true ] \
+                && { [ "${DEV_EDITOR_RESTORE_PENDING:-false}" = true ] || [ "${DEV_EDITOR_ROLLBACK_REQUIRED:-false}" = true ]; } \
                 && [ "${DEV_EDITOR_BASELINE_MODE:-unverified}" = "native-roles" ] \
                 && [ -n "${DEV_EDITOR_BASELINE_FILE:-}" ] && [ -f "${DEV_EDITOR_BASELINE_FILE:-}" ]; then
                 rb_editor_pending=true
@@ -4704,6 +4723,15 @@ PY_RESTORE_EXCL
                 fi
             fi
             if [ "$previous_restored_on_disk" = true ]; then
+                # R42 F-04: Re-journal pending rollback editor reconciliation BEFORE running old-app
+                # registration so even a crash mid-reregistration remembers to reconcile afterward!
+                if [ "${rb_editor_pending:-false}" = true ] && { [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ]; }; then
+                    write_rollback_txn_verified "false" "true" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                        "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${pending_cleanup_slot:-$rollback_slot}" "$STAGED_OBJECT_ID" \
+                        "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
+                        "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" \
+                        "true" "${DEV_EDITOR_BASELINE_MODE:-}" "${DEV_EDITOR_BASELINE_FILE:-}" "${DEV_EDITOR_BASELINE_ID:-}" "${DEV_EDITOR_BASELINE_SHA256:-}" "${DEV_EDITOR_HELPER_BIN:-}" "${DEV_EDITOR_HELPER_ID:-}" || true
+                fi
                 local rereg_ok=true
                 if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ]; then
                     rereg_ok=false
@@ -5914,19 +5942,23 @@ DEV_EDITOR_BASELINE_SHA256=""
 DEV_EDITOR_HELPER_BIN=""
 DEV_EDITOR_HELPER_ID=""
 DEV_EDITOR_RESTORE_PENDING=false
+DEV_EDITOR_ROLLBACK_REQUIRED=false
 DEV_EDITOR_PRESERVATION_STATE="unconfirmed"
 
 if [ "$SET_DEFAULT_EDITOR" != true ]; then
     DEV_EDITOR_BASELINE_FILE="$STAGE_DIR/editor-state-before.json"
     DEV_EDITOR_HELPER_BIN="${FLUX_EDITOR_RECONCILE_BIN:-$TARGET_APP/Contents/MacOS/FluxMarkdown}"
     ED_ROLES_OUT="$STAGE_DIR/default-md-roles.out"
+    ED_ROLES_ERR="$STAGE_DIR/default-md-roles.err"
     ED_CAP_OUT="$STAGE_DIR/default-md-state.out"
+    ED_CAP_ERR="$STAGE_DIR/default-md-state.err"
     ED_ROLES_RC=1
     ED_CAP_RC=1
     ED_CAP_INCOMPLETE=false
     if [ -n "$DEV_EDITOR_HELPER_BIN" ] && [ -x "$DEV_EDITOR_HELPER_BIN" ]; then
         ED_ROLES_RC=0
-        run_bounded_cmd "$ED_ROLES_OUT" "$DEV_EDITOR_HELPER_BIN" --default-md-roles || ED_ROLES_RC=$?
+        run_bounded_cmd_split_streams "$ED_ROLES_OUT" "$ED_ROLES_ERR" "$DEV_EDITOR_HELPER_BIN" --default-md-roles || ED_ROLES_RC=$?
+        rm -f "$ED_ROLES_ERR" || true
         if [ "$ED_ROLES_RC" -eq 125 ]; then
             UNRESOLVED_CHILD_OWNERSHIP=true
             exit 125
@@ -5989,7 +6021,8 @@ PY_SAVE_ED_ROLES
 
         if [ "$DEV_EDITOR_BASELINE_MODE" != "native-roles" ]; then
             ED_CAP_RC=0
-            run_bounded_cmd "$ED_CAP_OUT" "$DEV_EDITOR_HELPER_BIN" --default-md-state || ED_CAP_RC=$?
+            run_bounded_cmd_split_streams "$ED_CAP_OUT" "$ED_CAP_ERR" "$DEV_EDITOR_HELPER_BIN" --default-md-state || ED_CAP_RC=$?
+            rm -f "$ED_CAP_ERR" || true
             if [ "$ED_CAP_RC" -eq 125 ]; then
                 UNRESOLVED_CHILD_OWNERSHIP=true
                 exit 125
@@ -6044,8 +6077,13 @@ elif "preEditorRoles" in obj:
     else:
         print("invalid")
         raise SystemExit(0)
+elif len(obj) == 0:
+    # R42 F-08: An empty `{}` map from --default-md-state verifies the complete absence of prior
+    # default Markdown handlers (zero split viewer/editor entries to lose); normalize to role-handlers.
+    obj = {"format": "role-handlers", "schemaVersion": 1, "roles": {}}
+    is_role_aware = True
 else:
-    # Flat single-ID-per-UTI capture lacks viewer/editor role separation -> incomplete (treat as unverified!).
+    # Non-empty flat single-ID-per-UTI capture lacks viewer/editor role separation -> incomplete (fail closed!).
     print("incomplete")
     raise SystemExit(0)
 
@@ -6075,17 +6113,27 @@ PY_SAVE_ED_STATE
             ED_CAP_CLASS=$(classify_dev_editor_baseline_file "$DEV_EDITOR_BASELINE_FILE")
             if [ "$ED_CAP_CLASS" = "needs-restore" ]; then
                 DEV_EDITOR_RESTORE_PENDING=true
+                DEV_EDITOR_ROLLBACK_REQUIRED=true
             elif [ "$ED_CAP_CLASS" = "no-prior" ]; then
                 DEV_EDITOR_RESTORE_PENDING=false
+                DEV_EDITOR_ROLLBACK_REQUIRED=false
             else
                 DEV_EDITOR_BASELINE_MODE="unverified"
                 DEV_EDITOR_RESTORE_PENDING=false
+                DEV_EDITOR_ROLLBACK_REQUIRED=false
                 rm -f "$DEV_EDITOR_BASELINE_FILE" || true
             fi
-        elif [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ "$ED_CAP_INCOMPLETE" != true ]; then
-            echo "❌ Failed to capture role-aware default Markdown editor baseline from FLUX_EDITOR_RECONCILE_BIN ($DEV_EDITOR_HELPER_BIN, roles_rc=$ED_ROLES_RC, state_rc=$ED_CAP_RC)." >&2
-            exit 1
         fi
+    fi
+    # R42 F-08: In preserve mode (--set-default-editor omitted), NEVER run registration or commit
+    # without a verified role-aware baseline (or verified absence of prior handlers)!
+    if [ "$DEV_EDITOR_BASELINE_MODE" != "native-roles" ]; then
+        if [ "$ED_CAP_INCOMPLETE" = true ]; then
+            echo "❌ Refusing installation in preserve-default-editor mode: captured only a flat non-role-aware Markdown handler map from $DEV_EDITOR_HELPER_BIN (could not verify split viewer/editor roles before registration)." >&2
+        else
+            echo "❌ Refusing installation in preserve-default-editor mode: failed to capture a verified role-aware default Markdown editor baseline from $DEV_EDITOR_HELPER_BIN (roles_rc=$ED_ROLES_RC, state_rc=$ED_CAP_RC)." >&2
+        fi
+        exit 1
     fi
 fi
 
@@ -6322,6 +6370,14 @@ if [ "$SET_DEFAULT_EDITOR" != true ]; then
         fi
     fi
 fi
+
+# R42 F-04: Deterministic test hook for signals arriving immediately after forward editor
+# reconciliation succeeds and before signal deferral / commit begins.
+case "${FLUX_TEST_SIGNAL_AFTER_DEV_FORWARD_EDITOR_RECONCILE:-}" in
+    HUP|INT|TERM)
+        kill "-${FLUX_TEST_SIGNAL_AFTER_DEV_FORWARD_EDITOR_RECONCILE}" $$
+        ;;
+esac
 
 # Re-verify target object identity before committing and discarding backup (P2-01).
 FINAL_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)

@@ -88,13 +88,60 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null;
 }
 
-function commentContentDigest(comment) {
+const COMMENT_DIGEST_VERSION = 2;
+
+function canonicalCommentUrlForDigest(rawUrl) {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const m = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/(?:issues|pull)\/([1-9]\d*)$/);
+    if (parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'github.com' && m) {
+      const [, owner, repo, num] = m;
+      return `https://github.com/${owner.toLowerCase()}/${repo.toLowerCase()}/issues/${num}${parsed.hash}`;
+    }
+  } catch {
+    // Fall back to trimmed string for synthetic inputs.
+  }
+  return trimmed;
+}
+
+function legacyCommentContentDigestV1(comment, urlOverride = null) {
   const payload = JSON.stringify([
     String(comment?.user?.login || 'GitHub'),
     String(comment?.body || ''),
-    String(comment?.html_url || ''),
+    String(urlOverride !== null ? urlOverride : (comment?.html_url || '')),
   ]);
   return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+function commentContentDigest(comment) {
+  // R42 F-18: Version 2 content digest keys strictly on immutable comment ID, body, and
+  // canonicalized URL (normalizing /pull/N <-> /issues/N and excluding mutable author display login).
+  const payload = JSON.stringify([
+    COMMENT_DIGEST_VERSION,
+    String(comment?.id ?? ''),
+    String(comment?.body || ''),
+    canonicalCommentUrlForDigest(comment?.html_url || ''),
+  ]);
+  return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+function matchesLegacyCommentDigestV1(storedDigest, comment) {
+  if (typeof storedDigest !== 'string') return false;
+  if (storedDigest === legacyCommentContentDigestV1(comment)) return true;
+  const rawUrl = typeof comment?.html_url === 'string' ? comment.html_url.trim() : '';
+  if (rawUrl.includes('/pull/')) {
+    if (storedDigest === legacyCommentContentDigestV1(comment, rawUrl.replace('/pull/', '/issues/'))) {
+      return true;
+    }
+  } else if (rawUrl.includes('/issues/')) {
+    if (storedDigest === legacyCommentContentDigestV1(comment, rawUrl.replace('/issues/', '/pull/'))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -153,6 +200,13 @@ function validateRestoredCursorState(state, { requireEstablished = false } = {})
       if (!/^[1-9]\d*$/.test(cid) || typeof dg !== 'string' || !SHA256_HEX_RE.test(dg)) {
         throw new Error(`Malformed comment digest entry for key ${JSON.stringify(cid)}: ${JSON.stringify(dg)}`);
       }
+    }
+  }
+  if (state.commentDigestVersion !== undefined) {
+    if (!Number.isInteger(state.commentDigestVersion) || (state.commentDigestVersion !== 1 && state.commentDigestVersion !== COMMENT_DIGEST_VERSION)) {
+      throw new Error(
+        `Unsupported commentDigestVersion (${JSON.stringify(state.commentDigestVersion)}); refusing resolve, save, or delivery.`
+      );
     }
   }
   // B31-28: Strictly validate `unverifiedCommentTimestamps` shape, IDs, ISO timestamps, and
@@ -1086,6 +1140,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       metadata: nextMeta,
       comments: Object.fromEntries(comments.map(c => [String(c.id), c.updated_at])),
       commentDigests: Object.fromEntries(comments.map(c => [String(c.id), commentContentDigest(c)])),
+      commentDigestVersion: COMMENT_DIGEST_VERSION,
     };
     validateRestoredCursorState(candidateState, { requireEstablished: true });
     for (const k of Object.keys(state)) delete state[k];
@@ -1126,6 +1181,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       metadata: nextMeta,
       comments: Object.fromEntries(comments.map(c => [String(c.id), c.updated_at])),
       commentDigests: Object.fromEntries(comments.map(c => [String(c.id), commentContentDigest(c)])),
+      commentDigestVersion: COMMENT_DIGEST_VERSION,
     };
     validateRestoredCursorState(candidateState, { requireEstablished: true });
     for (const k of Object.keys(state)) delete state[k];
@@ -1224,6 +1280,15 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
         clearUnverifiedCommentTimestamp(state, cid);
         continue;
       }
+      if (storedDigest !== undefined && state.commentDigestVersion !== COMMENT_DIGEST_VERSION && matchesLegacyCommentDigestV1(storedDigest, c)) {
+        // R42 F-18: Quietly migrate pre-v2 comment digests (including author-login/pull-vs-issues
+        // URL metadata equivalence) to version 2 without replaying historical edit notifications.
+        if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
+        state.commentDigests[cid] = curDigest;
+        clearUnverifiedCommentTimestamp(state, cid);
+        migratedCommentDigests = true;
+        continue;
+      }
       if (storedDigest === undefined) {
         // B28-24: If this timestamp came from a digestless legacy delivery/confirmation, NEVER
         // silently absorb current upstream bytes into commentDigests (a same-second edit could be
@@ -1312,9 +1377,9 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
     persistedResolution = true;
   } else if (migratedCommentDigests) {
-    // B23-49: When legacy v2 timestamp-only comment entries were migrated to populate content digests,
-    // bump generation and return a persisted status (`migrated-digests`) so CI commits the migrated
-    // hashes into remote cache & generation artifacts instead of losing them on the next run!
+    // B23-49 & R42 F-18: When legacy timestamp-only or v1 digest comment entries were migrated
+    // to version 2 content digests, record commentDigestVersion, bump generation, and persist!
+    state.commentDigestVersion = COMMENT_DIGEST_VERSION;
     advanceGeneration(state, effectiveFloor);
     save();
     return { status: 'migrated-digests', hasPending: false, persisted: true, generation: state.generation, inconsistentObservations };

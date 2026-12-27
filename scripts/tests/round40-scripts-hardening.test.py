@@ -472,12 +472,12 @@ class Round40ScriptsHardeningTests(unittest.TestCase):
         self.assertEqual(roles3["editor"], "com.example.Writer")
         self.assertEqual(roles3["viewer"], "com.example.Viewer")
 
-        # 4. Incomplete flat-only CLI capture -> treated as unverified, ZERO flattening reconcile calls!
+        # 4. Incomplete flat-only CLI capture -> fails closed BEFORE registration (R42 F-08), ZERO flattening reconcile calls, split Viewer intact!
         rc4, out4, err4, roles4, calls4 = run_split_case("flat-incomplete")
-        self.assertEqual(rc4, 0, f"F-02 flat-incomplete failed:\n{out4}\n{err4}")
+        self.assertNotEqual(rc4, 0, f"F-02/R42 F-08: flat-incomplete must fail closed before registration:\n{out4}\n{err4}")
         self.assertEqual(calls4, [], "F-02: Flat-only capture must NOT invoke flat reconciliation that overwrites Viewer")
-        self.assertNotEqual(roles4["viewer"], "com.example.Writer", "F-02: Must NEVER overwrite Viewer with Writer")
-        self.assertIn("could not be verified", out4)
+        self.assertEqual(roles4["viewer"], "com.example.Viewer", "F-02/R42 F-08: Must NEVER run lsregister or overwrite Viewer")
+        self.assertIn("flat non-role-aware", out4 + "\n" + err4)
         self.assertNotIn("Existing default Markdown editor associations preserved (verified)", out4)
 
     # ------------------------------------------------------------------
