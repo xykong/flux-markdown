@@ -515,24 +515,15 @@ struct FeedbackFollowUpState: Codable {
                                     let sorted = byNumber.values.sorted { $0.number < $1.number }
                                     return (Array(sorted.prefix(2)), sorted.count > 1)
                                 }
-                                if sp.nextPage > dp.nextPage {
-                                    var resolved = sp
-                                    let combined = reconcileMatches(dp.matchedIssues, sp.matchedIssues)
-                                    resolved.matchedIssues = combined.issues
-                                    if combined.ambiguous || dp.ambiguous {
-                                        resolved.ambiguous = true
-                                    }
-                                    if dp.overLimit {
-                                        resolved.overLimit = true
-                                    }
-                                    merged.reports[existingIdx].discoveryProgress = resolved
+                                if dp.effectivePerPage != sp.effectivePerPage {
+                                    // Incompatible page sizes within the same scan generation: restart cleanly.
+                                    merged.reports[existingIdx].discoveryProgress = nil
                                 } else if sp.nextPage == dp.nextPage {
                                     // F-09: Reconcile distinct matched candidates at the same page
                                     // deterministically (symmetric in A+B vs B+A), cap at 2 and mark
                                     // multiple distinct issue numbers ambiguous; invalidate the
                                     // checkpoint if same-page boundary evidence conflicts.
-                                    let boundariesMatch = (dp.effectivePerPage == sp.effectivePerPage)
-                                        && (dp.lastPageLastIssueNumber == sp.lastPageLastIssueNumber)
+                                    let boundariesMatch = (dp.lastPageLastIssueNumber == sp.lastPageLastIssueNumber)
                                         && (dp.lastPageLastIssueUpdatedAt == sp.lastPageLastIssueUpdatedAt)
                                     if !boundariesMatch {
                                         merged.reports[existingIdx].discoveryProgress = nil
@@ -553,7 +544,24 @@ struct FeedbackFollowUpState: Codable {
                                         }
                                         merged.reports[existingIdx].discoveryProgress = resolved
                                     }
+                                } else {
+                                    // R40 F-08: Reconcile candidates, ambiguity, and over-limit
+                                    // evidence symmetrically in BOTH orders (whether local is ahead
+                                    // of disk OR behind disk) before keeping the farther checkpoint.
+                                    var resolved = sp.nextPage > dp.nextPage ? sp : dp
+                                    let combined = reconcileMatches(dp.matchedIssues, sp.matchedIssues)
+                                    resolved.matchedIssues = combined.issues
+                                    if combined.ambiguous || dp.ambiguous || sp.ambiguous {
+                                        resolved.ambiguous = true
+                                    }
+                                    if dp.overLimit || sp.overLimit {
+                                        resolved.overLimit = true
+                                    }
+                                    merged.reports[existingIdx].discoveryProgress = resolved
                                 }
+                            } else if sp.effectiveScanGeneration == dp.effectiveScanGeneration {
+                                // Incompatible scan anchors within the same generation: restart cleanly.
+                                merged.reports[existingIdx].discoveryProgress = nil
                             }
                         } else if loadedDiscoveryProgressFromDisk[sessionReport.incident] != sp {
                             // Never resurrect an untouched loaded discovery cursor already cleared on disk (Q26-18).

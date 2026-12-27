@@ -1010,8 +1010,12 @@ enum ErrorFeedback {
         return base + " " + text("FluxMarkdown can check this public Issue for replies while running. Manage reminders in My Feedback.")
     }
 
+    static func reportActionHelp(includeDiagnostics: Bool) -> String {
+        githubSubmissionDisclosure(includeDiagnostics: includeDiagnostics)
+    }
+
     static var reportActionHelp: String {
-        githubSubmissionDisclosure(includeDiagnostics: true)
+        reportActionHelp(includeDiagnostics: true)
     }
     static func reviewActionHelp(hasCapturedDocument: Bool) -> String {
         if isQuickLookProcess {

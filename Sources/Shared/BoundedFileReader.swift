@@ -270,15 +270,56 @@ enum PrivateFileWriter {
         }
     }
 
+    /// Verifies that the file swapped back into `stagingURL` during conflict rollback is STILL our
+    /// exact untouched export (matching inode identity, byte length, and SHA-256) so an in-place
+    /// save written by a second writer onto the export inode between swap and rollback is NEVER
+    /// deleted by failure cleanup (R40 F-01).
+    private static func fileMatchesUntouchedExport(
+        at url: URL,
+        expectedIdentity: FileIdentity,
+        expectedSize: UInt64?,
+        expectedSHA256: Data?
+    ) -> Bool {
+        guard let expectedSize, let expectedSHA256 else { return false }
+        let fd = url.withUnsafeFileSystemRepresentation { p -> Int32 in
+            guard let p else { return -1 }
+            return Darwin.open(p, O_RDONLY | O_NOFOLLOW)
+        }
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var beforeSt = stat()
+        guard Darwin.fstat(fd, &beforeSt) == 0,
+              (beforeSt.st_mode & S_IFMT) == S_IFREG,
+              FileIdentity(beforeSt) == expectedIdentity else {
+            return false
+        }
+        let beforeRev = BoundedFileReader.FileRevisionSnapshot(beforeSt)
+        guard beforeRev.size == expectedSize,
+              let hashed = sha256AndSize(fd: fd, maxBytes: expectedSize),
+              hashed.size == expectedSize,
+              hashed.digest == expectedSHA256 else {
+            return false
+        }
+        var afterSt = stat()
+        guard Darwin.fstat(fd, &afterSt) == 0,
+              BoundedFileReader.FileRevisionSnapshot(afterSt) == beforeRev else {
+            return false
+        }
+        return true
+    }
+
     /// Atomically exchanges `stagingURL` and `destinationURL` via `renamex_np(..., RENAME_SWAP)` so
     /// an independent save inserted between pre-check and replacement is NEVER discarded. Validates
     /// the displaced file sitting at `stagingURL` against `approved` before unlinking it; on conflict
     /// atomically swaps the independent save back to `destinationURL` (or preserves it as a sibling
-    /// file if `destinationURL` already moved again) and throws `.destinationChanged` (QS-01).
+    /// file if `destinationURL` already moved again) and preserves any file swapped back into
+    /// `stagingURL` unless its contents still match our untouched export (QS-01, R40 F-01).
     private static func atomicExchangeReplace(
         from stagingURL: URL,
         to destinationURL: URL,
         stagingIdentity: FileIdentity?,
+        expectedExportSize: UInt64?,
+        expectedExportSHA256: Data?,
         approved: ApprovedTargetSnapshot,
         preserveStagingOnError: inout Bool
     ) throws {
@@ -321,7 +362,7 @@ enum PrivateFileWriter {
 
         // Conflict detected: the displaced file at `stagingURL` is NOT the approved revision.
         // Restore it atomically back to `destinationURL` if `destinationURL` still holds our staged inode.
-        var restoredBackToDestination = false
+        var stagingConfirmedUntouchedExport = false
         if let stagingIdentity,
            lstatRevision(at: destinationURL)?.identity == stagingIdentity {
             let rollbackRC: Int32
@@ -337,11 +378,16 @@ enum PrivateFileWriter {
                 }
             }
             if rollbackRC == 0,
-               lstatRevision(at: stagingURL)?.identity == stagingIdentity {
-                restoredBackToDestination = true
+               fileMatchesUntouchedExport(
+                   at: stagingURL,
+                   expectedIdentity: stagingIdentity,
+                   expectedSize: expectedExportSize,
+                   expectedSHA256: expectedExportSHA256
+               ) {
+                stagingConfirmedUntouchedExport = true
             }
         }
-        if !restoredBackToDestination {
+        if !stagingConfirmedUntouchedExport {
             if preserveDisplacedConflictFile(from: stagingURL, originalDestination: destinationURL) == nil {
                 preserveStagingOnError = true
             }
@@ -558,6 +604,8 @@ enum PrivateFileWriter {
                     from: stagingURL,
                     to: destinationURL,
                     stagingIdentity: stagingIdentity,
+                    expectedExportSize: resolvedExpectedSize,
+                    expectedExportSHA256: resolvedExpectedDigest,
                     approved: approved,
                     preserveStagingOnError: &preserveStagingOnError
                 )
@@ -587,6 +635,8 @@ enum PrivateFileWriter {
                     from: stagingURL,
                     to: destinationURL,
                     stagingIdentity: stagingIdentity,
+                    expectedExportSize: resolvedExpectedSize,
+                    expectedExportSHA256: resolvedExpectedDigest,
                     approved: approved,
                     preserveStagingOnError: &preserveStagingOnError
                 )
@@ -618,6 +668,8 @@ enum PrivateFileWriter {
                 from: stagingURL,
                 to: destinationURL,
                 stagingIdentity: stagingIdentity,
+                expectedExportSize: resolvedExpectedSize,
+                expectedExportSHA256: resolvedExpectedDigest,
                 approved: approved,
                 preserveStagingOnError: &preserveStagingOnError
             )
@@ -2883,7 +2935,7 @@ enum PreviewFileReader {
                 }
             }
             beforePostReadStabilityCheckForTesting?()
-            let tailStability = evaluateTailReadStability(
+            var tailStability = evaluateTailReadStability(
                 file: file,
                 url: url,
                 openFileRevision: openFileRevision,
@@ -2892,6 +2944,56 @@ enum PreviewFileReader {
                 rejectSymlink: rejectSymlink,
                 scanRewriteDetected: scanRewriteDetected
             )
+            // R40 F-10: Require prefix verification covering the FINAL stability observation on
+            // ordinary (non-append-only) files whenever growth was observed at `evaluateTailReadStability`,
+            // so late growth after a same-size in-place prefix rewrite can never masquerade as a pure append.
+            if !tailStability.shrunkOrReplaced && !scanRewriteDetected && !revision.isAppendOnly
+                && tailStability.observedMaxSize > openFileRevision.size {
+                if cut > 0 {
+                    if let expectedDigest = scanPrefixDigest {
+                        let currentDigest = sha256Digest(
+                            of: file,
+                            rangeStart: scanDigestStart,
+                            length: cut - scanDigestStart,
+                            shouldCancel: shouldCancel
+                        )
+                        if currentDigest != expectedDigest {
+                            scanRewriteDetected = true
+                        }
+                    } else if cut > scanDigestStart {
+                        scanRewriteDetected = true
+                    }
+                    if !scanRewriteDetected && scanDigestStart == 0 && !headerSample.isEmpty {
+                        let headerCheckLen = min(headerSample.count, 4096)
+                        let currentHeader = readSample(file, at: 0, length: headerCheckLen)
+                        if currentHeader != headerSample.prefix(headerCheckLen) {
+                            scanRewriteDetected = true
+                        }
+                    }
+                    if !scanRewriteDetected && chosen.byte > cut,
+                       let baseOffset = scannedVerifyBaseOffset,
+                       cut >= baseOffset {
+                        let extraEnd = min(chosen.byte, baseOffset + UInt64(scannedVerifyBuffer.count))
+                        if extraEnd > cut {
+                            let lo = Int(cut - baseOffset)
+                            let hi = Int(extraEnd - baseOffset)
+                            let expectedSpan = Data(scannedVerifyBuffer[lo..<hi])
+                            let currentSpan = readSample(file, at: cut, length: expectedSpan.count)
+                            if currentSpan != expectedSpan {
+                                scanRewriteDetected = true
+                            }
+                        }
+                    }
+                } else if !data.isEmpty {
+                    let currentHead = readSample(file, at: 0, length: data.count)
+                    if currentHead != data {
+                        scanRewriteDetected = true
+                    }
+                }
+                if scanRewriteDetected {
+                    tailStability = (true, true, tailStability.observedMaxSize)
+                }
+            }
             if scanRewriteDetected {
                 prefixScanBounded = true
             }
@@ -3308,11 +3410,8 @@ enum PreviewFileReader {
                 }
             }
         }
-        if scanRewriteDetected {
-            prefixScanBounded = true
-        }
         beforePostReadStabilityCheckForTesting?()
-        let tailStability = evaluateTailReadStability(
+        var tailStability = evaluateTailReadStability(
             file: file,
             url: url,
             openFileRevision: openFileRevision,
@@ -3321,6 +3420,49 @@ enum PreviewFileReader {
             rejectSymlink: rejectSymlink,
             scanRewriteDetected: scanRewriteDetected
         )
+        // R40 F-10: Verify fixed-width scanned prefix continuity covering the final stability
+        // observation when late growth occurs on a non-append-only file.
+        if !tailStability.shrunkOrReplaced && !scanRewriteDetected && !revision.isAppendOnly
+            && tailStability.observedMaxSize > openFileRevision.size {
+            if alignedCut > scanDigestStart {
+                if let expectedDigest = scanPrefixDigest {
+                    let currentDigest = sha256Digest(
+                        of: file,
+                        rangeStart: scanDigestStart,
+                        length: alignedCut - scanDigestStart,
+                        shouldCancel: shouldCancel
+                    )
+                    if currentDigest != expectedDigest {
+                        scanRewriteDetected = true
+                    }
+                } else {
+                    scanRewriteDetected = true
+                }
+                if !scanRewriteDetected && chosen.byte > alignedCut,
+                   let baseOffset = scannedVerifyBaseOffset,
+                   alignedCut >= baseOffset {
+                    let extraEnd = min(chosen.byte, baseOffset + UInt64(scannedVerifyBuffer.count))
+                    if extraEnd > alignedCut {
+                        let lo = Int(alignedCut - baseOffset)
+                        let hi = Int(extraEnd - baseOffset)
+                        let expectedSpan = Data(scannedVerifyBuffer[lo..<hi])
+                        let currentSpan = readSample(file, at: alignedCut, length: expectedSpan.count)
+                        if currentSpan != expectedSpan {
+                            scanRewriteDetected = true
+                        }
+                    }
+                }
+            } else if !rawTail.isEmpty {
+                let currentSpan = readSample(file, at: chosen.byte, length: rawTail.count)
+                if currentSpan != rawTail {
+                    scanRewriteDetected = true
+                }
+            }
+            if scanRewriteDetected {
+                prefixScanBounded = true
+                tailStability = (true, true, tailStability.observedMaxSize)
+            }
+        }
         let decodedRes = try DocumentTextDecoder.decodeFixedWidthUTFWithTrailingCount(rawTail, encoding: info.encoding, truncated: true)
         return Snapshot(
             content: decodedRes.text,

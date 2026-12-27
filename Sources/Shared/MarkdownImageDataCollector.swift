@@ -3313,7 +3313,79 @@ enum MarkdownImageDataCollector {
         return out
     }
 
-    /// Implements the WHATWG HTML `srcset` parsing algorithm:
+    /// Validates a WHATWG HTML `srcset` descriptor token to match the web renderer's `parseSrcset` /
+    /// `isValidSrcsetDescriptor` semantics (R40 F-12):
+    /// - Empty descriptor (implicit `1x`) is valid.
+    /// - Exactly one whitespace-separated token: either positive integer width (`[1-9][0-9]*w`) or
+    ///   strictly positive finite pixel density (`(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?x`).
+    static func isValidSrcsetDescriptor(_ rawDescriptor: String) -> Bool {
+        func isASCIIWS(_ s: Unicode.Scalar) -> Bool {
+            s == " " || s == "\t" || s == "\n" || s == "\r" || s == "\u{0C}"
+        }
+        let scalars = Array(rawDescriptor.unicodeScalars)
+        var tokens: [[Unicode.Scalar]] = []
+        var i = 0
+        while i < scalars.count {
+            while i < scalars.count && isASCIIWS(scalars[i]) { i += 1 }
+            if i >= scalars.count { break }
+            let start = i
+            while i < scalars.count && !isASCIIWS(scalars[i]) { i += 1 }
+            tokens.append(Array(scalars[start..<i]))
+        }
+        if tokens.isEmpty { return true }
+        guard tokens.count == 1 else { return false }
+        let tok = tokens[0]
+        guard tok.count >= 2, let suffix = tok.last else { return false }
+        let body = tok.dropLast()
+        func isDigit(_ s: Unicode.Scalar) -> Bool { s >= "0" && s <= "9" }
+
+        if suffix == "w" || suffix == "W" {
+            guard let first = body.first, first >= "1" && first <= "9" else { return false }
+            return body.allSatisfy(isDigit)
+        }
+
+        if suffix == "x" || suffix == "X" {
+            var idx = body.startIndex
+            let end = body.endIndex
+            var hasIntDigits = false
+            while idx < end && isDigit(body[idx]) {
+                hasIntDigits = true
+                idx = body.index(after: idx)
+            }
+            var hasFracDigits = false
+            if idx < end && body[idx] == "." {
+                idx = body.index(after: idx)
+                while idx < end && isDigit(body[idx]) {
+                    hasFracDigits = true
+                    idx = body.index(after: idx)
+                }
+                guard hasFracDigits else { return false }
+            }
+            guard hasIntDigits || hasFracDigits else { return false }
+            if idx < end && (body[idx] == "e" || body[idx] == "E") {
+                idx = body.index(after: idx)
+                if idx < end && (body[idx] == "+" || body[idx] == "-") {
+                    idx = body.index(after: idx)
+                }
+                var hasExpDigits = false
+                while idx < end && isDigit(body[idx]) {
+                    hasExpDigits = true
+                    idx = body.index(after: idx)
+                }
+                guard hasExpDigits else { return false }
+            }
+            guard idx == end else { return false }
+            let numStr = String(String.UnicodeScalarView(body))
+            guard let value = Double(numStr), value.isFinite, value > 0 else { return false }
+            return true
+        }
+
+        return false
+    }
+
+    /// Implements the WHATWG HTML `srcset` parsing algorithm and filters out candidates with invalid
+    /// descriptors (e.g. `0x`, `-1x`, `0w`, `1x 2x`) so discarded entries never consume Quick Look's
+    /// image budget or trigger false missing-image diagnostics (R40 F-12):
     /// https://html.spec.whatwg.org/multipage/images.html#parse-a-srcset-attribute
     static func extractSrcsetURLs(from srcset: String) -> [String] {
         var urls: [String] = []
@@ -3352,11 +3424,14 @@ enum MarkdownImageDataCollector {
 
             // 4. Parse descriptors (tracking parentheses) until unparenthesized comma or EOF.
             while i < len && isASCIIWS(scalars[i]) { i += 1 }
+            let descStart = i
+            var descEnd = i
             var inParens = false
             while i < len {
                 let s = scalars[i]
                 if !inParens {
                     if s == "," {
+                        descEnd = i
                         i += 1
                         break
                     } else if s == "(" {
@@ -3366,9 +3441,11 @@ enum MarkdownImageDataCollector {
                     inParens = false
                 }
                 i += 1
+                descEnd = i
             }
 
-            if !url.isEmpty {
+            let descriptor = String(String.UnicodeScalarView(scalars[descStart..<descEnd]))
+            if !url.isEmpty && isValidSrcsetDescriptor(descriptor) {
                 urls.append(url)
             }
         }

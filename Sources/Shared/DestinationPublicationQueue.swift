@@ -25,23 +25,54 @@ final class DestinationPublicationQueue {
         private let lock = NSLock()
         private let semaphore = DispatchSemaphore(value: 0)
         private var resolved: DestinationExpectation?
+        private var cancelled = false
+        private let deadlineUptime: TimeInterval?
         private var waiters: Int = 0
 
         init(immediate: DestinationExpectation) {
             self.resolved = immediate
+            self.deadlineUptime = nil
         }
 
-        init() {
+        init(deadlineUptime: TimeInterval? = nil) {
             self.resolved = nil
+            self.deadlineUptime = deadlineUptime
         }
 
-        func fulfill(_ value: DestinationExpectation) {
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            if resolved == nil {
+                resolved = .captureTimedOut
+            }
+            let toSignal = waiters
+            waiters = 0
+            lock.unlock()
+            for _ in 0..<toSignal {
+                semaphore.signal()
+            }
+        }
+
+        func fulfill(_ value: DestinationExpectation, enforceDeadline: Bool = true) {
             lock.lock()
             guard resolved == nil else {
                 lock.unlock()
                 return
             }
-            resolved = value
+            // R40 F-09: Enforce the reservation completion deadline inside ExpectationBox so a
+            // slow probe returning after its budget can never escape timeout even if enqueue
+            // occurs after lengthy export preparation.
+            if cancelled || (enforceDeadline && deadlineUptime.map { ProcessInfo.processInfo.systemUptime >= $0 } == true) {
+                resolved = .captureTimedOut
+            } else {
+                resolved = value
+            }
             let toSignal = waiters
             waiters = 0
             lock.unlock()
@@ -53,6 +84,9 @@ final class DestinationPublicationQueue {
         var immediateValue: DestinationExpectation? {
             lock.lock()
             defer { lock.unlock() }
+            if resolved == nil, let deadlineUptime, ProcessInfo.processInfo.systemUptime >= deadlineUptime {
+                resolved = .captureTimedOut
+            }
             return resolved
         }
 
@@ -62,9 +96,35 @@ final class DestinationPublicationQueue {
                 lock.unlock()
                 return value
             }
+            if let deadlineUptime, ProcessInfo.processInfo.systemUptime >= deadlineUptime {
+                resolved = .captureTimedOut
+                let toSignal = waiters
+                waiters = 0
+                lock.unlock()
+                for _ in 0..<toSignal {
+                    semaphore.signal()
+                }
+                return .captureTimedOut
+            }
+            let boundedTimeout: TimeInterval
+            if let deadlineUptime {
+                boundedTimeout = min(timeout, max(0, deadlineUptime - ProcessInfo.processInfo.systemUptime))
+            } else {
+                boundedTimeout = timeout
+            }
+            if boundedTimeout <= 0 {
+                resolved = .captureTimedOut
+                let toSignal = waiters
+                waiters = 0
+                lock.unlock()
+                for _ in 0..<toSignal {
+                    semaphore.signal()
+                }
+                return .captureTimedOut
+            }
             waiters += 1
             lock.unlock()
-            let waitResult = semaphore.wait(timeout: .now() + max(0.01, timeout))
+            let waitResult = semaphore.wait(timeout: .now() + boundedTimeout)
             lock.lock()
             if let value = resolved {
                 lock.unlock()
@@ -349,11 +409,13 @@ final class DestinationPublicationQueue {
     private let defaultMaxPhysicalExpectationProbes = 8
     private let expectationProbeCapLock = NSLock()
     private var activePhysicalExpectationProbes = 0
-    private var cancelledTicketSequences = Set<UInt64>()
     internal var activePhysicalExpectationProbeCountForTesting: Int {
         expectationProbeCapLock.lock(); defer { expectationProbeCapLock.unlock() }
         return activePhysicalExpectationProbes
     }
+    /// R40 F-15: Cancellation lives on each ticket's `ExpectationBox` rather than a queue-wide
+    /// sequence set, so cancelled ticket IDs never accumulate for the life of the queue.
+    internal var retainedCancelledTicketCountForTesting: Int { 0 }
     /// Optional test cap on concurrent physical destination-key resolutions (QS-03).
     var maxPhysicalKeyLookupsForTesting: Int?
     private let defaultMaxPhysicalKeyLookups = 8
@@ -462,15 +524,15 @@ final class DestinationPublicationQueue {
         inFlightTickets.insert(seq)
         lock.unlock()
 
-        let box = ExpectationBox()
         let timeout = max(0.05, expectationCaptureTimeoutForTesting ?? defaultExpectationCaptureTimeout)
         let reservedDeadline = ProcessInfo.processInfo.systemUptime + timeout
+        let box = ExpectationBox(deadlineUptime: reservedDeadline)
         let provider = destinationExpectationProviderForTesting ?? { DestinationExpectation.capture(at: $0) }
         let maxProbes = max(1, maxPhysicalExpectationProbesForTesting ?? defaultMaxPhysicalExpectationProbes)
 
-        // F-04: Cap physical expectation probes globally from reservation onward so repeated
-        // cancelled or timed-out saves on a stalled volume cannot accumulate unbounded blocked
-        // filesystem workers; discard cancelled work before invoking `provider`.
+        // F-04 & R40 F-15: Cap physical expectation probes globally from reservation onward so
+        // repeated cancelled or timed-out saves on a stalled volume cannot accumulate unbounded
+        // blocked filesystem workers; track cancellation directly on `box` so no ticket IDs leak.
         expectationProbeCapLock.lock()
         let acquiredProbeSlot: Bool
         if activePhysicalExpectationProbes < maxProbes {
@@ -482,24 +544,20 @@ final class DestinationPublicationQueue {
         expectationProbeCapLock.unlock()
 
         if !acquiredProbeSlot {
-            box.fulfill(.captureTimedOut)
+            box.fulfill(.captureTimedOut, enforceDeadline: false)
         } else {
             expectationCaptureQueue.async { [weak self] in
                 guard let self else {
-                    box.fulfill(.captureTimedOut)
+                    box.fulfill(.captureTimedOut, enforceDeadline: false)
                     return
                 }
                 defer {
                     self.expectationProbeCapLock.lock()
                     self.activePhysicalExpectationProbes = max(0, self.activePhysicalExpectationProbes - 1)
-                    self.cancelledTicketSequences.remove(seq)
                     self.expectationProbeCapLock.unlock()
                 }
-                self.expectationProbeCapLock.lock()
-                let isAlreadyCancelled = self.cancelledTicketSequences.contains(seq)
-                self.expectationProbeCapLock.unlock()
-                if isAlreadyCancelled || ProcessInfo.processInfo.systemUptime >= reservedDeadline {
-                    box.fulfill(.captureTimedOut)
+                if box.isCancelled || ProcessInfo.processInfo.systemUptime >= reservedDeadline {
+                    box.fulfill(.captureTimedOut, enforceDeadline: false)
                     return
                 }
                 let rawCaptured = provider(destinationURL)
@@ -514,7 +572,7 @@ final class DestinationPublicationQueue {
                 default:
                     captured = rawCaptured
                 }
-                box.fulfill(captured)
+                box.fulfill(captured, enforceDeadline: true)
             }
         }
         return Ticket(
@@ -690,10 +748,7 @@ final class DestinationPublicationQueue {
 
     /// Retires an unused ticket that aborted before reaching destination publication.
     func cancelTicket(_ ticket: Ticket, outcome: PublicationOutcome = .cancelled) {
-        expectationProbeCapLock.lock()
-        cancelledTicketSequences.insert(ticket.sequence)
-        expectationProbeCapLock.unlock()
-        ticket.expectationBox.fulfill(.captureTimedOut)
+        ticket.expectationBox.cancel()
         lock.lock()
         if inFlightTickets.remove(ticket.sequence) != nil {
             recordOutcomeLocked(outcome)
@@ -730,13 +785,15 @@ final class DestinationPublicationQueue {
         let expectationBox = ticket.expectationBox
         let effectiveBudget = max(0.05, ticket.captureTimeout > 0 ? ticket.captureTimeout : (expectationCaptureTimeoutForTesting ?? defaultExpectationCaptureTimeout))
         let enqueueNow = ProcessInfo.processInfo.systemUptime
-        // F-04: Carry the absolute deadline started at `reserveTicket(for:)` across any in-flight
-        // expectation wait AND key lookup, while giving an already-resolved fast probe a clean
-        // bounded key-lookup window after lengthy export preparation.
+        // F-04 & R40 F-09: Carry the absolute deadline started at `reserveTicket(for:)` across any
+        // in-flight expectation wait AND key lookup, giving a fresh bounded key-lookup window ONLY
+        // when the probe completed timely (not `.captureTimedOut`) before enqueue.
         let expectationDeadlineUptime = ticket.reservedDeadlineUptime > 0
             ? ticket.reservedDeadlineUptime
             : (enqueueNow + effectiveBudget)
-        let deadlineUptime = (expectationBox.immediateValue != nil)
+        let preResolvedAtEnqueue = expectationBox.immediateValue
+        let hasTimelyPreResolvedCapture = (preResolvedAtEnqueue != nil && preResolvedAtEnqueue != .captureTimedOut)
+        let deadlineUptime = hasTimelyPreResolvedCapture
             ? (enqueueNow + effectiveBudget)
             : expectationDeadlineUptime
         let resolver = canonicalPathResolverForTesting

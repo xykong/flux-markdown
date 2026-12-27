@@ -252,6 +252,19 @@ public class SharedPreferenceStore {
         return writable
     }
 
+    /// Serializes a validated preference dictionary once and enforces the same `maxPreferenceFileBytes`
+    /// ceiling that cold readers enforce, preventing oversized writes from producing unreadable plists (R40 F-11).
+    private static func serializeValidatedPreferencePlist(_ dict: [String: Any]) -> Data? {
+        guard PropertyListSerialization.propertyList(dict, isValidFor: .xml) else {
+            return nil
+        }
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0),
+              data.count <= maxPreferenceFileBytes else {
+            return nil
+        }
+        return data
+    }
+
     private static func isNoSuchFileError(_ error: Error) -> Bool {
         let ns = error as NSError
         if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError { return true }
@@ -564,10 +577,18 @@ public class SharedPreferenceStore {
             }
             merged[Self.migrationDoneKey] = true
 
-            guard PropertyListSerialization.propertyList(merged, isValidFor: .xml) else {
+            guard let serialized = Self.serializeValidatedPreferencePlist(merged) else {
+                os_log("Migrated preferences are invalid or exceed %d-byte limit — migration write skipped",
+                       log: logger, type: .error, Self.maxPreferenceFileBytes)
                 return []
             }
-            let success = (merged as NSDictionary).write(to: fileURL, atomically: true)
+            let success: Bool
+            do {
+                try serialized.write(to: fileURL, options: .atomic)
+                success = true
+            } catch {
+                success = false
+            }
             let newFingerprint = success ? Self.fileFingerprint(of: fileURL) : nil
             if success {
                 queue.sync {
@@ -1199,16 +1220,21 @@ public class SharedPreferenceStore {
                 merged[key] = value
             }
 
-            // Validate that all values are plist-serializable before writing
-            guard PropertyListSerialization.propertyList(
-                merged, isValidFor: .xml
-            ) else {
-                os_log("Cache contains non-plist-serializable values — write skipped. Keys: %{public}@",
-                       log: logger, type: .error, Array(merged.keys).joined(separator: ", "))
+            // Serialize once and enforce `maxPreferenceFileBytes` before atomic replacement so a
+            // successful save can never produce a plist rejected by cold readers (R40 F-11).
+            guard let serialized = Self.serializeValidatedPreferencePlist(merged) else {
+                os_log("Preferences are non-plist-serializable or exceed %d-byte limit — write skipped. Keys: %{public}@",
+                       log: logger, type: .error, Self.maxPreferenceFileBytes, Array(merged.keys).joined(separator: ", "))
                 return false
             }
 
-            let success = (merged as NSDictionary).write(to: fileURL, atomically: true)
+            let success: Bool
+            do {
+                try serialized.write(to: fileURL, options: .atomic)
+                success = true
+            } catch {
+                success = false
+            }
             let newFingerprint = success ? Self.fileFingerprint(of: fileURL) : nil
             if success {
                 queue.sync {

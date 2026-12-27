@@ -396,7 +396,7 @@ final class IncidentNotice: NSView {
         if let recoveryTitleKey {
             primaryRecoveryButton?.title = ErrorFeedback.text(recoveryTitleKey)
         }
-        let reportHelp = ErrorFeedback.reportActionHelp
+        let reportHelp = ErrorFeedback.reportActionHelp(includeDiagnostics: draft.includeDiagnostics)
         reportButtonView?.title = ErrorFeedback.text("Report This Problem")
         reportButtonView?.toolTip = reportHelp
         reportButtonView?.setAccessibilityHelp(reportHelp)
@@ -1125,8 +1125,17 @@ final class IncidentNotice: NSView {
         }
         let existing = view.subviews.compactMap { $0 as? IncidentNotice }
         var keepNewerOnTop = false
-        if notice.isFallbackOverlay {
-            for old in existing where old.isFallbackOverlay {
+        if notice.isTrackingPendingOverlay {
+            // R40 F-13: Track pending reply-registration overlays independently by incident so
+            // unrelated fallbacks (e.g. a failed Review handoff) never wipe the marker-only retry.
+            for old in existing where old.isTrackingPendingOverlay && old.draft.incident.id == notice.draft.incident.id {
+                old.removeFromSuperview()
+            }
+            for prior in view.subviews.compactMap({ $0 as? IncidentNotice }) {
+                prior.isHidden = true
+            }
+        } else if notice.isFallbackOverlay {
+            for old in existing where old.isFallbackOverlay && !old.isTrackingPendingOverlay {
                 old.removeFromSuperview()
             }
             for prior in view.subviews.compactMap({ $0 as? IncidentNotice }) {
