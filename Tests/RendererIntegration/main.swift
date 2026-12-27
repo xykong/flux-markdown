@@ -98,6 +98,89 @@ private func parseInlineStyleProperties(_ style: String?) -> [String: String] {
     return props
 }
 
+private func resolvedWatchdogTimeoutSeconds(defaultTimeoutSeconds: Double) -> Double {
+    if let raw = ProcessInfo.processInfo.environment["FLUX_WEBKIT_TIMEOUT_SECONDS"],
+       let val = Double(raw), val.isFinite, val > 0, val <= 600 {
+        return val
+    }
+    return defaultTimeoutSeconds
+}
+
+private func armProcessWatchdog(timeoutSeconds: Double) -> DispatchSourceTimer {
+    let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+    watchdog.schedule(deadline: .now() + timeoutSeconds)
+    watchdog.setEventHandler {
+        terminateOnWatchdogTimeout("FAIL integration timeout (watchdog \(timeoutSeconds)s)\n", code: 124)
+    }
+    watchdog.resume()
+    return watchdog
+}
+
+private func parseSVGPositiveDimension(_ raw: String?) -> Double? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !trimmed.isEmpty else { return nil }
+    var numStr = ""
+    var seenDot = false
+    var seenExp = false
+    for (idx, ch) in trimmed.enumerated() {
+        if ch.isNumber {
+            numStr.append(ch)
+        } else if (ch == "+" || ch == "-") && (idx == 0 || numStr.last == "e") {
+            numStr.append(ch)
+        } else if ch == "." && !seenDot && !seenExp {
+            seenDot = true
+            numStr.append(ch)
+        } else if ch == "e" && !seenExp && !numStr.isEmpty {
+            seenExp = true
+            numStr.append(ch)
+        } else {
+            break
+        }
+    }
+    guard let val = Double(numStr), val.isFinite else { return nil }
+    return val
+}
+
+private func hasPaintableSVGPathData(_ d: String?) -> Bool {
+    guard let d else { return false }
+    let trimmed = d.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    let hasCommand = trimmed.unicodeScalars.contains { scalar in
+        "MmLlHhVvCcSsQqTtAaZz".unicodeScalars.contains(scalar)
+    }
+    let hasDigit = trimmed.unicodeScalars.contains { CharacterSet.decimalDigits.contains($0) }
+    return hasCommand && hasDigit
+}
+
+private func hasPaintableSVGPoints(_ points: String?) -> Bool {
+    guard let points else { return false }
+    let tokens = points
+        .replacingOccurrences(of: ",", with: " ")
+        .split(whereSeparator: { $0.isWhitespace })
+    var finiteCount = 0
+    for tok in tokens {
+        if let v = Double(tok), v.isFinite {
+            finiteCount += 1
+        }
+    }
+    return finiteCount >= 4
+}
+
+private func svgElementPaintDisabled(_ el: XMLElement, styleProps: [String: String]) -> Bool {
+    let fillVal = (styleProps["fill"] ?? el.attribute(forName: "fill")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    let strokeVal = (styleProps["stroke"] ?? el.attribute(forName: "stroke")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    let fillOp = parseSVGPositiveDimension(styleProps["fill-opacity"] ?? el.attribute(forName: "fill-opacity")?.stringValue)
+    let strokeOp = parseSVGPositiveDimension(styleProps["stroke-opacity"] ?? el.attribute(forName: "stroke-opacity")?.stringValue)
+    let fillNone = (fillVal == "none") || (fillOp != nil && fillOp! <= 0.0)
+    let strokeNone = (strokeVal == "none") || (strokeOp != nil && strokeOp! <= 0.0)
+    return fillNone && strokeNone
+}
+
+private func svgDimension(_ el: XMLElement, name: String, styleProps: [String: String]) -> Double? {
+    parseSVGPositiveDimension(styleProps[name] ?? el.attribute(forName: name)?.stringValue)
+}
+
 private func validateExportedDiagramArtifacts(
     copyData: Data,
     pngData: Data,
@@ -163,27 +246,36 @@ private func validateExportedDiagramArtifacts(
 
     let nonRenderedTags: Set<String> = [
         "defs", "symbol", "clippath", "mask", "pattern", "marker", "filter",
-        "lineargradient", "radialgradient", "metadata", "title", "desc", "style", "script"
+        "lineargradient", "radialgradient", "metadata", "title", "desc", "style", "script",
+        "head", "template", "noscript"
     ]
-    let drawableTags: Set<String> = [
-        "path", "rect", "polygon", "circle", "ellipse", "line", "polyline", "text", "foreignobject", "image"
-    ]
+    let renderableTextContainers: Set<String> = ["text", "tspan", "textpath"]
     var visibleDrawableCount = 0
     var visibleTextChunks: [String] = []
 
-    func walkRendered(_ el: XMLElement, inheritedVisible: Bool, inReferencedSubtree: Bool, visitedUseIDs: Set<String>) {
+    // R44 F-26: Collect text STRICTLY from renderable SVG text contexts (`<text>`, `<tspan>`,
+    // `<textPath>`) or positive-dimensioned visible `<foreignObject>` subtrees, and count a
+    // drawable element ONLY when it carries actual paintable geometry (never raw `<g>text</g>`
+    // or empty `<path d=""/>`).
+    func walkRendered(
+        _ el: XMLElement,
+        inheritedVisible: Bool,
+        inReferencedSubtree: Bool,
+        inTextContext: Bool,
+        visitedUseIDs: Set<String>
+    ) -> Bool {
         let tag = el.localName?.lowercased() ?? ""
         if !inReferencedSubtree && nonRenderedTags.contains(tag) {
-            return
+            return false
         }
         let styleProps = parseInlineStyleProperties(el.attribute(forName: "style")?.stringValue)
         let displayVal = styleProps["display"] ?? el.attribute(forName: "display")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if displayVal == "none" {
-            return
+            return false
         }
         let opacityRaw = styleProps["opacity"] ?? el.attribute(forName: "opacity")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let opacityRaw, let opacityNum = Double(opacityRaw), opacityNum <= 0.0 {
-            return
+            return false
         }
         let visVal = styleProps["visibility"] ?? el.attribute(forName: "visibility")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isVisible: Bool
@@ -204,25 +296,110 @@ private func validateExportedDiagramArtifacts(
                 if !targetID.isEmpty, !visitedUseIDs.contains(targetID), let targetEl = elementsByID[targetID] {
                     var nextVisited = visitedUseIDs
                     nextVisited.insert(targetID)
-                    walkRendered(targetEl, inheritedVisible: isVisible, inReferencedSubtree: true, visitedUseIDs: nextVisited)
+                    return walkRendered(
+                        targetEl,
+                        inheritedVisible: isVisible,
+                        inReferencedSubtree: true,
+                        inTextContext: inTextContext,
+                        visitedUseIDs: nextVisited
+                    )
                 }
             }
-            return
+            return false
         }
 
-        if isVisible && drawableTags.contains(tag) {
-            visibleDrawableCount += 1
+        if tag == "foreignobject" {
+            let w = svgDimension(el, name: "width", styleProps: styleProps) ?? 0
+            let h = svgDimension(el, name: "height", styleProps: styleProps) ?? 0
+            guard w > 0 && h > 0 else {
+                // SVG spec: <foreignObject> with zero/missing width or height renders nothing.
+                return false
+            }
+            var hadVisibleContent = false
+            for node in el.children ?? [] {
+                if let childEl = node as? XMLElement {
+                    if walkRendered(childEl, inheritedVisible: isVisible, inReferencedSubtree: false, inTextContext: true, visitedUseIDs: visitedUseIDs) {
+                        hadVisibleContent = true
+                    }
+                } else if isVisible && node.kind == .text, let txt = node.stringValue, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    visibleTextChunks.append(txt)
+                    hadVisibleContent = true
+                }
+            }
+            if isVisible && hadVisibleContent {
+                visibleDrawableCount += 1
+            }
+            return hadVisibleContent
         }
-        for node in el.children ?? [] {
-            if let childEl = node as? XMLElement {
-                walkRendered(childEl, inheritedVisible: isVisible, inReferencedSubtree: false, visitedUseIDs: visitedUseIDs)
-            } else if isVisible && node.kind == .text, let txt = node.stringValue, !txt.isEmpty {
-                visibleTextChunks.append(txt)
+
+        var hasPaintableGeometry = false
+        if isVisible && !svgElementPaintDisabled(el, styleProps: styleProps) {
+            switch tag {
+            case "path":
+                hasPaintableGeometry = hasPaintableSVGPathData(el.attribute(forName: "d")?.stringValue)
+            case "rect":
+                let w = svgDimension(el, name: "width", styleProps: styleProps) ?? 0
+                let h = svgDimension(el, name: "height", styleProps: styleProps) ?? 0
+                hasPaintableGeometry = (w > 0 && h > 0)
+            case "circle":
+                let r = svgDimension(el, name: "r", styleProps: styleProps) ?? 0
+                hasPaintableGeometry = (r > 0)
+            case "ellipse":
+                let rx = svgDimension(el, name: "rx", styleProps: styleProps) ?? 0
+                let ry = svgDimension(el, name: "ry", styleProps: styleProps) ?? 0
+                hasPaintableGeometry = (rx > 0 && ry > 0)
+            case "line":
+                let x1 = svgDimension(el, name: "x1", styleProps: styleProps) ?? 0
+                let y1 = svgDimension(el, name: "y1", styleProps: styleProps) ?? 0
+                let x2 = svgDimension(el, name: "x2", styleProps: styleProps) ?? 0
+                let y2 = svgDimension(el, name: "y2", styleProps: styleProps) ?? 0
+                let strokeVal = styleProps["stroke"] ?? el.attribute(forName: "stroke")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                hasPaintableGeometry = (strokeVal != "none") && (x1 != x2 || y1 != y2)
+            case "polygon", "polyline":
+                hasPaintableGeometry = hasPaintableSVGPoints(el.attribute(forName: "points")?.stringValue)
+            case "image":
+                let w = svgDimension(el, name: "width", styleProps: styleProps) ?? 0
+                let h = svgDimension(el, name: "height", styleProps: styleProps) ?? 0
+                let href = el.attribute(forName: "href")?.stringValue
+                    ?? el.attribute(forName: "xlink:href")?.stringValue
+                    ?? el.attributes?.first(where: { $0.localName?.lowercased() == "href" })?.stringValue
+                    ?? ""
+                hasPaintableGeometry = (w > 0 && h > 0 && !href.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            default:
+                break
             }
         }
+        if hasPaintableGeometry {
+            visibleDrawableCount += 1
+        }
+
+        let childTextContext = inTextContext || renderableTextContainers.contains(tag)
+        var subtreeProducedText = false
+        for node in el.children ?? [] {
+            if let childEl = node as? XMLElement {
+                if walkRendered(
+                    childEl,
+                    inheritedVisible: isVisible,
+                    inReferencedSubtree: false,
+                    inTextContext: childTextContext,
+                    visitedUseIDs: visitedUseIDs
+                ) {
+                    subtreeProducedText = true
+                }
+            } else if isVisible && childTextContext && node.kind == .text, let txt = node.stringValue, !txt.isEmpty {
+                visibleTextChunks.append(txt)
+                if !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    subtreeProducedText = true
+                }
+            }
+        }
+        if isVisible && tag == "text" && subtreeProducedText {
+            visibleDrawableCount += 1
+        }
+        return hasPaintableGeometry || subtreeProducedText
     }
 
-    walkRendered(root, inheritedVisible: true, inReferencedSubtree: false, visitedUseIDs: [])
+    _ = walkRendered(root, inheritedVisible: true, inReferencedSubtree: false, inTextContext: false, visitedUseIDs: [])
     guard visibleDrawableCount > 0 else {
         return "exported SVG contains no visible drawable elements"
     }
@@ -235,9 +412,16 @@ private func validateExportedDiagramArtifacts(
     return nil
 }
 
-// R42 F-23 & F-24: Support standalone diagram artifact verification mode AND validate positional
-// arguments BEFORE AppKit initialization so missing args exit 2 with usage instead of trapping!
+// R42 F-23, F-24 & R44 F-25: Arm an independent monotonic watchdog BEFORE either mode (including
+// `--verify-diagram-artifacts`) and read all diagram artifacts via `BoundedFileReader` (nonblocking
+// regular-file `fstat` + byte caps) so a FIFO or oversized artifact can never hang or OOM.
+private let globalProcessTimeoutSeconds: Double = resolvedWatchdogTimeoutSeconds(
+    defaultTimeoutSeconds: (CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--verify-diagram-artifacts") ? 30.0 : 240.0
+)
+private let globalProcessWatchdog: DispatchSourceTimer = armProcessWatchdog(timeoutSeconds: globalProcessTimeoutSeconds)
+
 if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--verify-diagram-artifacts" {
+    _ = globalProcessWatchdog
     guard CommandLine.arguments.count >= 7,
           let minW = Int(CommandLine.arguments[5]), minW > 0,
           let minH = Int(CommandLine.arguments[6]), minH > 0 else {
@@ -245,10 +429,12 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--verify-dia
         exit(2)
     }
     let expectedLabels = Array(CommandLine.arguments.dropFirst(7))
+    let maxPNGBytes = 32 * 1024 * 1024
+    let maxSVGBytes = 16 * 1024 * 1024
     do {
-        let copyData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
-        let pngData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3]))
-        let svgData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[4]))
+        let copyData = try BoundedFileReader.read(URL(fileURLWithPath: CommandLine.arguments[2]), maxBytes: maxPNGBytes, rejectSymlink: false)
+        let pngData = try BoundedFileReader.read(URL(fileURLWithPath: CommandLine.arguments[3]), maxBytes: maxPNGBytes, rejectSymlink: false)
+        let svgData = try BoundedFileReader.read(URL(fileURLWithPath: CommandLine.arguments[4]), maxBytes: maxSVGBytes, rejectSymlink: false)
         if let err = validateExportedDiagramArtifacts(
             copyData: copyData,
             pngData: pngData,
@@ -1667,23 +1853,10 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
     private var imageDirectoryURL: URL!
 
     func run() {
-        // B22-73 & R43 F-17: Arm the independent background-queue DispatchSourceTimer watchdog at
-        // the VERY START of `run()` BEFORE any file I/O, stderr logging, rule-store compilation, or
-        // WebView launch so even an early blocked stderr write or stalled setup exits 124 promptly!
-        let timeoutSeconds: Double = {
-            if let raw = ProcessInfo.processInfo.environment["FLUX_WEBKIT_TIMEOUT_SECONDS"],
-               let val = Double(raw), val.isFinite, val > 0, val <= 600 {
-                return val
-            }
-            return 240.0
-        }()
-        let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
-        watchdog.schedule(deadline: .now() + timeoutSeconds)
-        watchdog.setEventHandler {
-            terminateOnWatchdogTimeout("FAIL integration timeout (watchdog \(timeoutSeconds)s)\n", code: 124)
-        }
-        watchdog.resume()
-        self.integrationWatchdog = watchdog
+        // B22-73, R43 F-17 & R44 F-25: Retain the process-level independent watchdog already armed
+        // before either mode started so early blocked I/O or stalled setup exits 124 promptly!
+        let timeoutSeconds = globalProcessTimeoutSeconds
+        self.integrationWatchdog = globalProcessWatchdog
 
         if let filter = ProcessInfo.processInfo.environment["FLUX_WEBKIT_CASE_FILTER"] {
             cases = cases.filter { $0.0.localizedCaseInsensitiveContains(filter) }

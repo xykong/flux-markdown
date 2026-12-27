@@ -724,20 +724,43 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
             if created_dt is not None and (oldest_created_on_page is None or created_dt < oldest_created_on_page):
                 oldest_created_on_page = created_dt
             sha = str(r.get('head_sha') or r.get('headSha') or '').strip()
+            title_val = r.get('display_title')
+            if title_val is None:
+                title_val = r.get('displayTitle')
+            if title_val is None:
+                title_val = r.get('name')
+            title = str(title_val or '')
+            # R44 F-14: Treat missing identity fields (`head_sha` or `display_title`/`name`) on
+            # potentially matching rows as inconclusive transient API replies instead of skipping!
+            if not sha:
+                if (marker in title) or (not title.strip()):
+                    return (
+                        'transient-error',
+                        '',
+                        '',
+                        f'Workflow run {rid} missing head_sha on page {page} while reconciling {dispatch_token}',
+                    )
+                continue
             if sha != expected_commit:
                 continue
-            title = str(r.get('display_title') or r.get('displayTitle') or r.get('name') or '')
+            if not title.strip():
+                return (
+                    'transient-error',
+                    '',
+                    '',
+                    f'Workflow run {rid} matching commit {expected_commit[:12]} missing display_title on page {page} while reconciling {dispatch_token}',
+                )
             if marker in title:
                 if rid not in seen_ids:
                     seen_ids.add(rid)
                     matches.append((rid, str(r.get('html_url') or r.get('url') or '').strip()))
 
-        # R43 F-10: Validate short-page consistency BEFORE accepting the time cutoff so a
-        # contradictory truncated page (`len(runs) < per_page` with fewer distinct valid runs
-        # than `total_count`) cannot be accepted as complete via an old timestamp on that page.
+        # R43 F-10 & R44 F-14: Validate short-page consistency BEFORE accepting the time cutoff so a
+        # contradictory page (`observed_total < total_count` OR `observed_total > total_count`, e.g.
+        # 1 run returned with `total_count=0`) cannot be accepted as proof of uniqueness!
         if len(runs) < per_page:
             observed_total = len(seen_all_run_ids)
-            if expected_total_count is not None and observed_total < expected_total_count:
+            if expected_total_count is not None and observed_total != expected_total_count:
                 return (
                     'transient-error',
                     '',

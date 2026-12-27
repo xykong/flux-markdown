@@ -552,7 +552,9 @@ wait_bounded_ms() {
   fi
   local rc=0 _wait_reap_to=0 _wait_alrm_pid=""
   trap '_wait_reap_to=1' ALRM
-  /usr/bin/perl -MTime::HiRes=sleep -e 'my ($p,$s)=@ARGV; sleep($s); kill("ALRM",$p);' -- "$$" "${FLUX_WAIT_REAP_DEADLINE_SEC:-2.0}" &
+  # R44 F-19: Target the actual waiting shell's PID (`getppid()` of the direct timer child)
+  # rather than `$$` (which stays the top-level main shell PID inside background subshells like `baseline &`).
+  "${FLUX_WAIT_REAP_TIMER_BIN:-/usr/bin/perl}" -MTime::HiRes=sleep -e 'my ($s)=@ARGV; my $p=getppid(); sleep($s); kill("ALRM",$p) if $p > 1 && getppid() == $p;' -- "${FLUX_WAIT_REAP_DEADLINE_SEC:-2.0}" &
   _wait_alrm_pid=$!
   wait "$pid" 2>/dev/null || rc=$?
   kill -KILL "$_wait_alrm_pid" 2>/dev/null || :

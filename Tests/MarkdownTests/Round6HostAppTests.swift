@@ -7,37 +7,18 @@ import XCTest
 /// Regression suite for Round 6 Codex Host App, UI & CLI findings
 /// (H6-01..H6-03, H6-05, H6-08..H6-14, H6-18..H6-20, H6-22..H6-25).
 final class Round6HostAppTests: XCTestCase {
+    private var isolation: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
-    private var savedAttachmentJobsDir: URL?
-    private var savedAttachmentStagingDir: URL?
-    private var savedErrorPrefProvider: (() -> AppearancePreference)!
-    private var savedLanguageProvider: (() -> String)!
     private var isolatedDefaultsNames: [String] = []
 
     override func setUp() {
         super.setUp()
-        savedAttachmentJobsDir = FeedbackAttachmentJob.directoryOverride
-        savedAttachmentStagingDir = IncidentDraft.attachmentDirectoryOverride
-        savedErrorPrefProvider = ErrorFeedback.preferenceProvider
-        savedLanguageProvider = DiagnosticEnvironment.defaultLanguageProvider
-
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("r6-host-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        tempDirs.append(root)
-        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
-        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
-
-        let pref = makeIsolatedPreference(in: root)
-        ErrorFeedback.preferenceProvider = { pref }
-        DiagnosticEnvironment.defaultLanguageProvider = { pref.uiLanguage }
+        // R44 F-04: Always install the shared isolation guard so inherited FLUX_QL_CHANGE_LEDGER,
+        // global Quick Look locks, preferences, and reading journey state never escape the fixture.
+        isolation = TestEnvironmentIsolationGuard(label: "r6-host")
     }
 
     override func tearDown() {
-        FeedbackAttachmentJob.directoryOverride = savedAttachmentJobsDir
-        IncidentDraft.attachmentDirectoryOverride = savedAttachmentStagingDir
-        ErrorFeedback.preferenceProvider = savedErrorPrefProvider
-        DiagnosticEnvironment.defaultLanguageProvider = savedLanguageProvider
         for name in isolatedDefaultsNames {
             UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
         }
@@ -47,6 +28,8 @@ final class Round6HostAppTests: XCTestCase {
             try? FileManager.default.removeItem(at: dir)
         }
         tempDirs.removeAll()
+        isolation.tearDown()
+        isolation = nil
         super.tearDown()
     }
 
@@ -209,7 +192,8 @@ final class Round6HostAppTests: XCTestCase {
             restore: { map in
                 restoredCalls.append(map)
                 return []
-            }
+            },
+            ledgerURL: dir.appendingPathComponent("ledger-scenario-a.json")
         )
         XCTAssertTrue(res.succeeded)
         XCTAssertEqual(liveOrder, [QuickLookRegistration.identifier, "com.example.B", "com.example.C", "com.example.A"], "Concurrent order entry C must be preserved")
@@ -231,7 +215,8 @@ final class Round6HostAppTests: XCTestCase {
             restore: { _ in
                 sigFailRestored = true
                 return []
-            }
+            },
+            ledgerURL: dir.appendingPathComponent("ledger-scenario-b.json")
         )
         XCTAssertFalse(sigFail.succeeded)
         XCTAssertFalse(sigFailRestored, "Pre-registration signature failure must NOT write back auto-captured editors")
@@ -265,7 +250,8 @@ final class Round6HostAppTests: XCTestCase {
                 }
                 return RegistrationCommandResult(status: 0, output: "")
             },
-            restore: { _ in [] }
+            restore: { _ in [] },
+            ledgerURL: dir.appendingPathComponent("ledger-case1.json")
         )
         XCTAssertFalse(r1.succeeded)
         XCTAssertEqual(order1, .valid(["A", "B"]), "Timed-out displayOrder write that landed on disk must be rolled back")
@@ -296,7 +282,8 @@ final class Round6HostAppTests: XCTestCase {
                 }
                 return RegistrationCommandResult(status: 0, output: "")
             },
-            restore: { _ in [] }
+            restore: { _ in [] },
+            ledgerURL: dir.appendingPathComponent("ledger-case2.json")
         )
         XCTAssertFalse(r2.succeeded)
         XCTAssertEqual(order2, .valid(["A", "B"]), "displayOrder must roll back when userHasOrdered times out")
@@ -327,7 +314,8 @@ final class Round6HostAppTests: XCTestCase {
                 }
                 return RegistrationCommandResult(status: 0, output: "")
             },
-            restore: { _ in [] }
+            restore: { _ in [] },
+            ledgerURL: dir.appendingPathComponent("ledger-case3.json")
         )
         XCTAssertFalse(r3.succeeded)
         XCTAssertTrue(r3.errors.contains("preview-order-rollback:2"), "Rollback failure must be recorded explicitly: \(r3.errors)")

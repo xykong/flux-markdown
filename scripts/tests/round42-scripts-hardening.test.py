@@ -757,15 +757,16 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_TRUNCATE_ME\n")
 
-            # Symlink sentinel + concurrent failing builds
+            # Symlink sentinel + concurrent failing builds (R44 F-30: scoped process-group cleanup)
             real_target = tmp / "external-target.log"
             real_target.write_text("SYMLINK_REFERENT_SAFE\n", encoding="utf-8")
             sentinel.unlink()
             sentinel.symlink_to(real_target)
-            p1 = subprocess.Popen(["make", "app"], cwd=tmp, env={**env, "FAIL_BUILD": "1", "TAG": "A"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            p2 = subprocess.Popen(["make", "app"], cwd=tmp, env={**env, "FAIL_BUILD": "1", "TAG": "B"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            o1, e1 = p1.communicate(timeout=20)
-            o2, e2 = p2.communicate(timeout=20)
+            with ql_test_isolation.ScopedProcessGroup() as spg:
+                p1 = spg.popen(["make", "app"], cwd=tmp, env={**env, "FAIL_BUILD": "1", "TAG": "A"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                p2 = spg.popen(["make", "app"], cwd=tmp, env={**env, "FAIL_BUILD": "1", "TAG": "B"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                o1, e1 = p1.communicate(timeout=20)
+                o2, e2 = p2.communicate(timeout=20)
             self.assertNotEqual(p1.returncode, 0)
             self.assertNotEqual(p2.returncode, 0)
             self.assertIn("BUILD_ERR_A", o1 + e1)
@@ -834,25 +835,38 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_f10_ci_matrix_and_node_suite_guards_reject_omissions_and_partial_runs(self) -> None:
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        # 1) Extract PY_MATRIX_GUARD and verify complete matrix passes, missing interpreter/suite fails, partial fails!
+        # 1) Extract PY_MATRIX_GUARD and verify complete 4-field distinct-interpreter matrix passes,
+        # missing interpreter/suite fails, partial fails, and 3-field identity-less records fail (R44 F-10)!
         m_mat = re.search(r"python3 - \"\$\{executed_matrix_records\[@\]\}\" <<'PY_MATRIX_GUARD'\n(.*?)\n\s*PY_MATRIX_GUARD\b", ci_text, re.S)
         self.assertIsNotNone(m_mat, "F-10: Missing PY_MATRIX_GUARD in ci.yml")
         mat_code = textwrap.dedent(m_mat.group(1))
         discovered_py = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "scripts" / "tests").glob("*.test.py"))
-        full_records = [f"path-python3|full|{s}" for s in discovered_py] + [f"apple-python3|full|{s}" for s in discovered_py]
+        full_records = (
+            [f"path-python3|full|{s}|/opt/homebrew/bin/python3.13" for s in discovered_py]
+            + [f"apple-python3|full|{s}|/usr/bin/python3" for s in discovered_py]
+        )
+        guard_env = _clean_git_env(
+            EXPECTED_PATH_PY_REAL="/opt/homebrew/bin/python3.13",
+            EXPECTED_APPLE_PY_REAL="/usr/bin/python3",
+        )
 
-        r_ok = subprocess.run([sys.executable, "-c", mat_code, *full_records], cwd=ROOT, capture_output=True, text=True)
+        r_ok = subprocess.run([sys.executable, "-c", mat_code, *full_records], cwd=ROOT, env=guard_env, capture_output=True, text=True)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
 
         # Missing one apple-python3 suite -> MUST FAIL!
-        r_miss = subprocess.run([sys.executable, "-c", mat_code, *full_records[:-1]], cwd=ROOT, capture_output=True, text=True)
+        r_miss = subprocess.run([sys.executable, "-c", mat_code, *full_records[:-1]], cwd=ROOT, env=guard_env, capture_output=True, text=True)
         self.assertNotEqual(r_miss.returncode, 0)
         self.assertIn("apple-python3", r_miss.stderr)
 
         # Selected-method/partial run instead of full -> MUST FAIL!
-        partial_records = full_records[:-1] + [f"apple-python3|partial|{discovered_py[-1]}"]
-        r_part = subprocess.run([sys.executable, "-c", mat_code, *partial_records], cwd=ROOT, capture_output=True, text=True)
+        partial_records = full_records[:-1] + [f"apple-python3|partial|{discovered_py[-1]}|/usr/bin/python3"]
+        r_part = subprocess.run([sys.executable, "-c", mat_code, *partial_records], cwd=ROOT, env=guard_env, capture_output=True, text=True)
         self.assertNotEqual(r_part.returncode, 0)
+
+        # 3-field records missing executable identity -> MUST FAIL (R44 F-10)!
+        no_id_records = [f"path-python3|full|{s}" for s in discovered_py] + [f"apple-python3|full|{s}" for s in discovered_py]
+        r_noid = subprocess.run([sys.executable, "-c", mat_code, *no_id_records], cwd=ROOT, env=guard_env, capture_output=True, text=True)
+        self.assertNotEqual(r_noid.returncode, 0)
 
         # 2) Extract PY_NODE_GUARD and verify complete Node list passes and unregistered Node file fails!
         m_node = re.search(r"python3 - \"\$\{executed_node_suites\[@\]\}\" <<'PY_NODE_GUARD'\n(.*?)\n\s*PY_NODE_GUARD\b", ci_text, re.S)

@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from process_identity import extract_memphase_lines, normalize_lstart, process_lstart, read_trace_text_raw, split_physical_lines, web_content_pid
@@ -87,17 +88,47 @@ def processes(timeout: float = 5.0):
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
-    tmp = path.with_suffix('.json.tmp')
-    tmp.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
-    os.replace(tmp, path)
+    # R44 F-24: Create scratch file exclusively (O_CREAT | O_EXCL via mkstemp) and fsync before
+    # atomic replace so a pre-existing `.tmp` file is never silently truncated or overwritten.
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(json.dumps(payload, indent=2) + '\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
+
+MONITOR_OWNED_EVIDENCE_NAMES = (
+    'process-identity.json',
+    'samples.json',
+    'stdout.json',
+    'stderr.log',
+    'probe-launch.json',
+    'process-identity.json.tmp',
+    'samples.json.tmp',
+    'probe-launch.json.tmp',
+)
 
 try:
-    # Refuse pre-existing evidence files so process-identity.json and samples.json from two runs
-    # can never be mixed (P3-21). An empty directory or profile-footprint's own logs are allowed.
-    for existing_name in ('process-identity.json', 'samples.json', 'stdout.json', 'stderr.log'):
-        if (out / existing_name).exists():
+    # Refuse pre-existing monitor evidence OR leftover monitor scratch files (including symlinks)
+    # so prior launch records (`probe-launch.json`) or partial `.tmp` evidence can never be erased
+    # or mixed across runs (P3-21, R44 F-24). Empty dirs and profile-footprint's `monitor.log` /
+    # `.monitor.lock` remain allowed.
+    for existing_name in MONITOR_OWNED_EVIDENCE_NAMES:
+        if os.path.lexists(out / existing_name):
             raise SystemExit(f'Refusing to mix evidence in output directory containing existing {existing_name}: {out}')
+    for entry in sorted(os.listdir(out)):
+        if entry in ('.monitor.lock', 'monitor.log'):
+            continue
+        if entry.endswith('.tmp'):
+            raise SystemExit(f'Refusing to mix evidence in output directory containing existing scratch file {entry}: {out}')
 
     samples = []
     reported_pid = None

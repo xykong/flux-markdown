@@ -673,6 +673,7 @@ class EntryAssetParser:
         self.refs: list[str] = []
         self.module_scripts: list[str] = []
         self.stylesheets: list[str] = []
+        self.inline_styles: list[str] = []
         self.base_href: str | None = None
         self.unclosed_script: bool = False
 
@@ -689,6 +690,7 @@ class EntryAssetParser:
         self.refs = []
         self.module_scripts = []
         self.stylesheets = []
+        self.inline_styles = []
         self.base_href = None
         self.unclosed_script = False
 
@@ -830,9 +832,41 @@ class EntryAssetParser:
                 i = j
                 continue
 
-            # Raw-text / RCDATA elements (other than script): scan strictly for HTML5 ASCII-WS/slash/> end tag!
+            # Raw-text / RCDATA elements (other than script and active style): scan strictly for HTML5 end tag!
             if tag_l in self._RAWTEXT_AND_RCDATA_ELEMENTS and tag_l != 'script':
                 end_m = self._RAWTEXT_END_PATTERNS[tag_l].search(html, j)
+                style_body = html[j:end_m.start()] if end_m else html[j:]
+                # R44 F-15: Collect active inline <style> blocks (never inside <template> inert subtrees!)
+                # so inline @import and url(...) dependencies in index.html undergo full closure verification.
+                if tag_l == 'style' and not inert_stack:
+                    style_attrs: dict[str, str | None] = {}
+                    for k, v in attrs:
+                        if k in style_attrs:
+                            if k in self._RESOURCE_ATTRS:
+                                raise ValueError(
+                                    f'Duplicate resource-relevant attribute {k!r} on <style> in index.html'
+                                )
+                            continue
+                        style_attrs[k] = v
+                    active_style = True
+                    if 'disabled' in style_attrs:
+                        active_style = False
+                    if active_style and 'type' in style_attrs:
+                        st_type = _strip_html_ascii_ws(style_attrs.get('type') or '').lower()
+                        if st_type and st_type != 'text/css':
+                            active_style = False
+                    if active_style:
+                        st_media = _strip_html_ascii_ws(style_attrs.get('media') or '')
+                        if st_media:
+                            matches_screen, unsupported_reason = _evaluate_screen_media_query(st_media)
+                            if unsupported_reason is not None:
+                                raise ValueError(
+                                    f'Inline <style> has unsupported media query: {unsupported_reason}'
+                                )
+                            if not matches_screen:
+                                active_style = False
+                    if active_style and style_body.strip():
+                        self.inline_styles.append(style_body)
                 if not end_m:
                     break
                 i = end_m.end()
@@ -920,6 +954,9 @@ def is_host_only_typst_asset(rel_path: str) -> bool:
     return False
 
 
+# R44 F-09: Match Sources/Shared/RendererBundleSchemeHandler.swift's exact 32 MiB per-resource ceiling.
+RENDERER_BUNDLE_MAX_RESOURCE_BYTES = 32 * 1024 * 1024  # 33_554_432 bytes
+
 NONEMPTY_ASSET_SUFFIXES = frozenset({
     '.js', '.mjs', '.cjs', '.css', '.wasm', '.html', '.htm', '.json',
     '.woff', '.woff2', '.ttf', '.otf', '.svg',
@@ -961,9 +998,16 @@ def verify_bundle(
         path = raw_path.resolve()
         if not path.is_relative_to(bundle) or not path.is_file():
             raise ValueError(f'Missing or escaping bundled resource: {display_name or fs_name}')
-        # R42 F-09: Reject zero-byte executable, stylesheet, WASM, font, HTML, and manifest assets.
+        # R42 F-09 & R44 F-09: Reject zero-byte assets AND any resource exceeding RendererBundleSchemeHandler's
+        # 33,554,432-byte (32 MiB) per-resource ceiling BEFORE hashing or accepting!
+        st_size = path.stat().st_size
+        if st_size > RENDERER_BUNDLE_MAX_RESOURCE_BYTES:
+            raise ValueError(
+                f'Bundled resource exceeds RendererBundleSchemeHandler 32 MiB limit '
+                f'({st_size} > {RENDERER_BUNDLE_MAX_RESOURCE_BYTES} bytes): {display_name or fs_name}'
+            )
         if require_nonempty or path.suffix.lower() in NONEMPTY_ASSET_SUFFIXES:
-            if path.stat().st_size <= 0:
+            if st_size <= 0:
                 raise ValueError(f'Empty (0-byte) bundled resource: {display_name or fs_name}')
         retained_rel_paths.add(clean_fs)
         return path
@@ -1130,8 +1174,9 @@ def verify_bundle(
         if not stripped_verified:
             raise ValueError('Extension bundle check expected at least one stripped host-only Typst asset in manifest')
 
-    # B24-28: Traverse all emitted stylesheets (linked from index.html + manifest CSS entries),
-    # resolving local @import and url(...) dependencies relative to each CSS file with cycle handling!
+    # B24-28 & R44 F-15: Traverse ALL active inline <style> blocks from index.html (resolved against
+    # effective_base) AND all emitted stylesheets (linked from index.html + manifest CSS entries),
+    # resolving local @import and url(...) dependencies with cycle handling!
     from urllib.parse import quote as _url_quote
     css_queue: list[str] = sorted(set(parsed_stylesheets) | {
         _normalize_fs_rel(css_name)
@@ -1141,6 +1186,32 @@ def verify_bundle(
     })
     visited_css: set[str] = set()
     verified_css_deps: list[str] = []
+    for inline_idx, inline_css in enumerate(parser.inline_styles, start=1):
+        local_imports, local_urls = _extract_css_local_dependencies(inline_css)
+        for imp_ref in local_imports:
+            resolved_imp_url = _normalize_rel(imp_ref, base_url=effective_base)
+            if not resolved_imp_url:
+                continue
+            resolved_imp_fs = _url_path_to_fs_rel(resolved_imp_url)
+            if extension_mode and is_host_only_typst_asset(resolved_imp_fs):
+                raise ValueError(
+                    f'Inline <style> #{inline_idx} in index.html imports stripped host-only asset {resolved_imp_fs!r}'
+                )
+            bundled_file(resolved_imp_fs, is_url=False)
+            verified_css_deps.append(resolved_imp_fs)
+            if resolved_imp_fs not in visited_css:
+                css_queue.append(resolved_imp_fs)
+        for url_ref in local_urls:
+            resolved_url = _normalize_rel(url_ref, base_url=effective_base)
+            if not resolved_url:
+                continue
+            resolved_url_fs = _url_path_to_fs_rel(resolved_url)
+            if extension_mode and is_host_only_typst_asset(resolved_url_fs):
+                raise ValueError(
+                    f'Inline <style> #{inline_idx} in index.html references stripped host-only asset {resolved_url_fs!r}'
+                )
+            bundled_file(resolved_url_fs, is_url=False)
+            verified_css_deps.append(resolved_url_fs)
     while css_queue:
         css_rel = css_queue.pop(0)
         if not css_rel or css_rel in visited_css:

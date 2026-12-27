@@ -96,8 +96,10 @@ jobs:
           cache: npm
           cache-dependency-path: web-renderer/package-lock.json
 
-      - name: Install xcodegen
-        run: brew install xcodegen
+      - name: Install xcodegen and distinct PATH Python
+        run: |
+          brew install xcodegen python@3.13
+          echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
 
       - name: Build web renderer
         working-directory: web-renderer
@@ -134,6 +136,10 @@ jobs:
           path_py_real="$("$path_py_bin" -c 'import os, sys; print(os.path.realpath(sys.executable))')"
           apple_py_real="$(/usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')"
           echo "CI Python matrix interpreters: path_python3=$path_py_bin ($path_py_real) apple_python3=/usr/bin/python3 ($apple_py_real)"
+          if [ -z "$path_py_real" ] || [ -z "$apple_py_real" ] || [ "$path_py_real" = "$apple_py_real" ]; then
+            echo "❌ CI Python matrix requires two distinct Python executables (path_python3=$path_py_real, apple_python3=$apple_py_real)" >&2
+            exit 1
+          fi
           executed_suites=()
           executed_matrix_records=()
           run_py_suite() {
@@ -199,6 +205,7 @@ jobs:
             scripts/tests/round41-scripts-hardening.test.py
             scripts/tests/round42-scripts-hardening.test.py
             scripts/tests/round43-scripts-hardening.test.py
+            scripts/tests/round44-scripts-hardening.test.py
           )
           for suite in "${ALL_PY_SUITES[@]}"; do
             if [ "$suite" = "scripts/tests/release-publication.test.py" ]; then
@@ -226,26 +233,38 @@ jobs:
           import os, sys
           required_interpreters = ('path-python3', 'apple-python3')
           expected_exes = {
-              'path-python3': os.environ.get('EXPECTED_PATH_PY_REAL', ''),
-              'apple-python3': os.environ.get('EXPECTED_APPLE_PY_REAL', ''),
+              'path-python3': os.environ.get('EXPECTED_PATH_PY_REAL', '').strip(),
+              'apple-python3': os.environ.get('EXPECTED_APPLE_PY_REAL', '').strip(),
           }
+          if not expected_exes['path-python3'] or not expected_exes['apple-python3']:
+              sys.exit('CI Python interpreter matrix requires non-empty EXPECTED_PATH_PY_REAL and EXPECTED_APPLE_PY_REAL')
+          resolved_expected = {k: os.path.realpath(v) for k, v in expected_exes.items()}
+          if resolved_expected['path-python3'] == resolved_expected['apple-python3']:
+              sys.exit(
+                  f'CI Python interpreter matrix expected identical executables: '
+                  f'path-python3={expected_exes["path-python3"]!r} ({resolved_expected["path-python3"]!r}), '
+                  f'apple-python3={expected_exes["apple-python3"]!r} ({resolved_expected["apple-python3"]!r})'
+              )
           discovered = sorted(p.as_posix() for p in Path('scripts/tests').glob('*.test.py'))
           seen = {interp: set() for interp in required_interpreters}
+          seen_exes = {interp: set() for interp in required_interpreters}
           unexpected = []
           for rec in sys.argv[1:]:
               parts = rec.split('|')
-              if len(parts) not in (3, 4) or parts[0] not in seen or parts[1] != 'full':
+              if len(parts) != 4 or parts[0] not in seen or parts[1] != 'full' or not parts[3].strip():
                   unexpected.append(rec)
                   continue
-              if len(parts) == 4:
-                  exp_exe = expected_exes[parts[0]]
-                  if not parts[3] or (exp_exe and parts[3] != exp_exe):
-                      unexpected.append(rec)
-                      continue
+              actual_real = os.path.realpath(parts[3].strip())
+              if parts[3].strip() != expected_exes[parts[0]] or actual_real != resolved_expected[parts[0]]:
+                  unexpected.append(rec)
+                  continue
               seen[parts[0]].add(parts[2])
+              seen_exes[parts[0]].add(actual_real)
           errors = []
           if unexpected:
               errors.append(f'non-full, mismatched-interpreter, or malformed matrix entries={unexpected!r}')
+          if seen_exes['path-python3'] & seen_exes['apple-python3']:
+              errors.append(f'duplicate interpreter identity across columns: {seen_exes!r}')
           for interp in required_interpreters:
               missing = sorted(set(discovered) - seen[interp])
               extra = sorted(seen[interp] - set(discovered))

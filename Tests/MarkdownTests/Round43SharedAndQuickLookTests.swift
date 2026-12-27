@@ -36,12 +36,10 @@ private final class QS43MockSchemeTask: NSObject, WKURLSchemeTask {
 /// Isolated regression tests for Round 43 Wave R43-2 (Quick Look & Shared Core: F-01..F-10).
 final class Round43SharedAndQuickLookTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
-    private var savedJourneySnapshot: Data?
 
     override func setUp() {
         super.setUp()
         isolation = TestEnvironmentIsolationGuard(label: "r43-shared")
-        savedJourneySnapshot = UserDefaults.standard.data(forKey: "ReadingJourneyRecordsV1")
         PrivateFileWriter.beforeReplaceExchangeHookForTesting = nil
         PrivateFileWriter.rollbackSwapHookForTesting = nil
         PrivateFileWriter.preserveDisplacedHookForTesting = nil
@@ -61,11 +59,6 @@ final class Round43SharedAndQuickLookTests: XCTestCase {
     }
 
     override func tearDown() {
-        if let savedJourneySnapshot {
-            UserDefaults.standard.set(savedJourneySnapshot, forKey: "ReadingJourneyRecordsV1")
-        } else {
-            UserDefaults.standard.removeObject(forKey: "ReadingJourneyRecordsV1")
-        }
         PrivateFileWriter.beforeReplaceExchangeHookForTesting = nil
         PrivateFileWriter.rollbackSwapHookForTesting = nil
         PrivateFileWriter.preserveDisplacedHookForTesting = nil

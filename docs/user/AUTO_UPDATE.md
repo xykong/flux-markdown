@@ -26,14 +26,16 @@ Sparkle 需要访问 `appcast.xml` 来检查更新。
 注意：
 - 必须使用 **raw** URL（返回 XML 原文），不要用 GitHub 的 `blob` 页面 URL（会返回 HTML）。
 
-### 方法 2（可选）：GitHub Pages
+### 方法 2（仅限自定义分发，不兼容本仓库默认发布检查）：GitHub Pages
 
-如果你想用 Pages（例如希望 `github.io` 域名更“产品化”）：
+⚠️ **注意**：本仓库的默认发布与验签策略（`scripts/publish-release.sh` 与 `scripts/verify-release-entitlements.sh`）强制校验 `SUFeedURL` 必须指向 `https://raw.githubusercontent.com/<owner>/<repo>/master/appcast.xml`。如果仅修改 `Info.plist` 指向 `github.io`，正式发布校验会直接拒绝通过。
+
+仅在维护自定义 fork/分发渠道，并同步调整上述发布策略脚本的 `SUFeedURL` 校验规则时，才可采用 Pages：
 
 1. 在 GitHub 仓库设置中启用 Pages
 2. 选择 `master` 分支的根目录（或你指定的目录）
 3. 确保 `appcast.xml` 在该目录下
-4. 设置：
+4. 同步调整发布校验策略并设置：
 
 ```xml
 <key>SUFeedURL</key>
@@ -67,14 +69,25 @@ Sparkle 需要访问 `appcast.xml` 来检查更新。
 
 ### 2.2 本地预览（仅本地验证，勿直接推送）
 
-若仅需在本地预演 `appcast.xml` XML 结构与签名生成（不向公开更新源推送），请先明确设置已验证的 `release_version` 变量并对带引号的 manifest 绑定 DMG 路径运行：
+`scripts/generate-appcast.sh` 会从当前检出目录的 `.version` 读取版本号、tag 与 manifest 绑定关系。若要预览历史版本或目标版本的 `appcast.xml` 生成结果，请先在**与目标版本匹配的一次性检出/worktree** 中核对 `.version`，确认一致后再对带引号的 manifest 绑定 DMG 路径运行：
 
 ```bash
 release_version="1.25.310" # 替换为实际已验证的版本号
-./scripts/generate-appcast.sh --from-tag --require-packaged-key "build/artifacts/v${release_version}/FluxMarkdown.dmg"
+preview_dir="$(mktemp -d "${TMPDIR:-/tmp}/flux-appcast-preview.XXXXXX")"
+git worktree add --detach "$preview_dir" "v${release_version}"
+(
+  cd "$preview_dir"
+  checkout_version="$(tr -d '[:space:]' < .version)"
+  if [ "$checkout_version" != "$release_version" ]; then
+    echo "Checkout .version (${checkout_version}) does not match release_version (${release_version})" >&2
+    exit 1
+  fi
+  ./scripts/generate-appcast.sh --from-tag --require-packaged-key "build/artifacts/v${release_version}/FluxMarkdown.dmg"
+)
+git worktree remove --force "$preview_dir"
 ```
 
-预览完成后恢复未发布的本地改动，待公开资产与 manifest 校验通过后再经由 `scripts/publish-release.sh` 发布。
+预览完成后移除临时 worktree 且不要推送未验证改动；待公开资产与 manifest 校验通过后再经由 `scripts/publish-release.sh` 正式发布。
 
 ---
 

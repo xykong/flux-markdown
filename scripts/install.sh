@@ -796,16 +796,26 @@ recorded_prior = "disabled" if prior == "disabled" else "default"
 payload = {"priorElection": recorded_prior, "wroteElection": "use", "qlBaseCommitSeq": base_seq}
 if base_epoch:
     payload["qlBaseCommitEpoch"] = base_epoch
-fd, tmp = tempfile.mkstemp(prefix=".ql-elec-", suffix=".tmp", dir=str(marker_path.parent))
+# R44 F-11: Use a dedicated verified temporary slot inside the owned stage directory so an
+# abrupt interruption before os.replace is cleanly collected on replay without leaving random
+# `.ql-elec-*.tmp` scratch files rejected by stage cleaners (preserving unrelated lookalikes!).
+slot_tmp = marker_path.parent / "ql-election-written.json.tmp"
+if os.path.lexists(slot_tmp):
+    st_t = os.lstat(slot_tmp)
+    if os.path.islink(slot_tmp) or not os.path.isfile(slot_tmp) or st_t.st_uid != os.getuid():
+        sys.stderr.write(f"❌ Refusing to overwrite unexpected temp slot {slot_tmp}.\n")
+        raise SystemExit(1)
+    os.unlink(slot_tmp)
+fd = os.open(str(slot_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, sort_keys=True))
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(tmp, marker_path)
+    os.replace(slot_tmp, marker_path)
 except BaseException:
     try:
-        os.unlink(tmp)
+        os.unlink(slot_tmp)
     except OSError:
         pass
     raise
@@ -1634,8 +1644,11 @@ known_files = {
     "FluxMarkdown.app",
     "ql-prefs-snapshot.json",
     "ql-prefs-written",
+    "ql-prefs-written.ckpt.tmp",
     "ql-election-snapshot.json",
     "ql-election-written.json",
+    "ql-election-written.json.tmp",
+    "ql-election-written.json.retire.tmp",
     "rollback-target.app",
     "rollback-recovered.app",
     "open-register.out",
@@ -1651,11 +1664,13 @@ known_files = {
     "default-md-state.out",
     "default-md-state.err",
     "editor-state-before.json",
+    "superseded-live-roles.json",
     "editor-reconcile.out",
     "editor-reconcile.err",
 }
 lock_files = {
     "editor-state-before.json.lock",
+    "superseded-live-roles.json.lock",
 }
 if allow_previous_backup and bak_id:
     known_files.add("previous.app")
@@ -1710,8 +1725,8 @@ for name in entries:
         finally:
             os.close(lfd)
     elif name in known_files:
-        # B28-04: Require a regular file (never a directory, symlink, or special object) for
-        # every non-bundle scratch entry before recursive stage cleanup!
+        # B28-04 & R44 F-11: Require a regular file (never a directory, symlink, or special object)
+        # AND matching owner UID for owned temp slots before recursive stage cleanup!
         try:
             est = os.lstat(full)
             is_reg = stat.S_ISREG(est.st_mode)
@@ -1720,7 +1735,10 @@ for name in entries:
         if not is_reg:
             sys.stderr.write(f"⚠️  Unexpected non-regular-file scratch entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n")
             raise SystemExit(2)
-    elif re.fullmatch(r"editor-state-before\.json\.tmp\.\d+", name):
+        if name.endswith(".tmp") and (est.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != est.st_uid)):
+            sys.stderr.write(f"⚠️  Temp slot {name!r} in {stage_dir} has unexpected owner uid={est.st_uid}; retaining {stage_dir} untouched.\n")
+            raise SystemExit(2)
+    elif re.fullmatch(r"(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+", name):
         # R43 F-22: Recognize interrupted owned temp writes for editor-state-before.json after
         # verifying regular-file type (never symlink) and matching owner UID.
         try:
@@ -1889,17 +1907,26 @@ def query_state() -> tuple[int, str]:
     return (0, next(iter(states)))
 
 def persist_retired_marker() -> None:
-    import tempfile as _tf
+    # R44 F-11: Write retirement checkpoint to dedicated verified slot `ql-election-written.json.retire.tmp`
+    # so an interruption before os.replace is cleanly collected on replay while unrelated lookalikes stay untouched.
     mp = Path(marker_path)
     updated = dict(journal)
     updated["retired"] = True
     payload = json.dumps(updated, sort_keys=True)
-    fd, tmp_p = _tf.mkstemp(prefix=".ql-elec-ret-", suffix=".tmp", dir=str(mp.parent))
+    tmp_p = mp.parent / "ql-election-written.json.retire.tmp"
+    if os.path.lexists(tmp_p):
+        st_t = os.lstat(tmp_p)
+        if os.path.islink(tmp_p) or not os.path.isfile(tmp_p) or st_t.st_uid != os.getuid():
+            raise RuntimeError(f"unexpected occupant at retirement slot {tmp_p}")
+        os.unlink(tmp_p)
+    fd = os.open(str(tmp_p), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
+        if os.environ.get("FLUX_TEST_KILL_AFTER_ELECTION_RETIRE_TMP") == "1":
+            os._exit(137)
         os.replace(tmp_p, mp)
     except BaseException:
         try:
@@ -2425,13 +2452,16 @@ write_rollback_txn_verified() {
     local ed_baseline_sha="${23:-}"
     local ed_helper_bin="${24:-}"
     local ed_helper_id="${25:-}"
+    local sup_live_roles_pending="${26:-false}"
+    local sup_live_roles_file="${27:-}"
     if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
         return 1
     fi
     python3 - "$TXN_FILE" "$TARGET_APP" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
         "$bundle_pending" "$rereg_pending" "$ql_prefs_pending" "$ql_elec_pending" \
         "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" "$base_commit_seq" "$base_commit_epoch" \
-        "$ed_restore_pending" "$ed_baseline_mode" "$ed_baseline_file" "$ed_baseline_id" "$ed_baseline_sha" "$ed_helper_bin" "$ed_helper_id" <<'PY_RB_TXN'
+        "$ed_restore_pending" "$ed_baseline_mode" "$ed_baseline_file" "$ed_baseline_id" "$ed_baseline_sha" "$ed_helper_bin" "$ed_helper_id" \
+        "$sup_live_roles_pending" "$sup_live_roles_file" <<'PY_RB_TXN'
 import json, os, sys, tempfile
 from pathlib import Path
 
@@ -2440,7 +2470,8 @@ from pathlib import Path
     bundle_p, rereg_p, prefs_p, elec_p,
     prefs_snap, prefs_marker, elec_marker, owner_uid, init_state, stage_dir, stage_dir_id, staged_path, base_seq_raw, base_epoch,
     ed_restore_p, ed_mode, ed_file, ed_id, ed_sha, ed_helper, ed_helper_id,
-) = sys.argv[1:28]
+    sup_roles_p, sup_roles_file,
+) = sys.argv[1:30]
 payload = {
     "schema_version": 2,
     "writer": "dev",
@@ -2464,6 +2495,10 @@ payload = {
     "ql_election_write_marker": elec_marker,
     "user_uid": owner_uid,
 }
+if sup_roles_p == "true":
+    payload["superseded_live_roles_pending"] = True
+if sup_roles_file:
+    payload["superseded_live_roles_file"] = sup_roles_file
 if base_seq_raw.isdigit():
     payload["ql_base_commit_seq"] = int(base_seq_raw)
 if base_epoch:
@@ -2658,14 +2693,20 @@ resolve_verified_editor_reconcile_helper() {
             fi
         fi
     done
-    # R43 F-05: If an older journal lost rollback_slot after isolating `.flux-unconfirmed-rollback-*.app`,
-    # recover a unique matching `(dev, ino)` bundle inside the verified stage or target parent directory.
+    # R43 F-05 & R44 F-05: Rediscover a displaced staged bundle by verified `expected_staged_id`
+    # across backup (`previous.app`) and recovery (`rollback-recovered.app`, `rollback-recovered-*.app`,
+    # `.flux-unconfirmed-rollback-*.app`) slots inside verified stage or target parent directory!
     if [ -n "$expected_staged_id" ]; then
         local scan_dir="" unique_match="" match_count=0
         for scan_dir in "$stage_dir" "$(/usr/bin/dirname "$TARGET_APP")"; do
             [ -n "$scan_dir" ] && [ -d "$scan_dir" ] && [ ! -L "$scan_dir" ] || continue
             local entry=""
-            for entry in "$scan_dir"/.flux-unconfirmed-rollback-*.app; do
+            for entry in \
+                "$scan_dir"/rollback-recovered.app \
+                "$scan_dir"/rollback-recovered-*.app \
+                "$scan_dir"/previous.app \
+                "$scan_dir"/.flux-unconfirmed-rollback-*.app
+            do
                 [ -d "$entry" ] && [ ! -L "$entry" ] || continue
                 cand_id=$(/usr/bin/stat -f '%d:%i' "$entry" 2>/dev/null || true)
                 cand_bin="$entry/Contents/MacOS/FluxMarkdown"
@@ -2813,6 +2854,10 @@ if "ql_registration_intent" in rec and type(rec["ql_registration_intent"]) is no
     sys.exit(f"❌ Malformed ql_registration_intent={rec['ql_registration_intent']!r} in {txn_path}; preserving record untouched.")
 if "editor_restore_pending" in rec and type(rec["editor_restore_pending"]) is not bool:
     sys.exit(f"❌ Malformed editor_restore_pending={rec['editor_restore_pending']!r} in {txn_path}; preserving record untouched.")
+if "superseded_live_roles_pending" in rec and type(rec["superseded_live_roles_pending"]) is not bool:
+    sys.exit(f"❌ Malformed superseded_live_roles_pending={rec['superseded_live_roles_pending']!r} in {txn_path}; preserving record untouched.")
+if "superseded_live_roles_file" in rec and not isinstance(rec["superseded_live_roles_file"], str):
+    sys.exit(f"❌ Malformed superseded_live_roles_file={rec['superseded_live_roles_file']!r} in {txn_path}; preserving record untouched.")
 if "ql_base_commit_seq" in rec:
     bseq = rec["ql_base_commit_seq"]
     if type(bseq) is not int or bseq < 0:
@@ -2905,8 +2950,11 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
         "FluxMarkdown.app",
         "ql-prefs-snapshot.json",
         "ql-prefs-written",
+        "ql-prefs-written.ckpt.tmp",
         "ql-election-snapshot.json",
         "ql-election-written.json",
+        "ql-election-written.json.tmp",
+        "ql-election-written.json.retire.tmp",
         "rollback-target.app",
         "rollback-recovered.app",
         "open-register.out",
@@ -2918,6 +2966,7 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
         "rereg-ls.out",
         "rereg-pk.out",
         "editor-state-before.json",
+        "superseded-live-roles.json",
         "default-md-roles.out",
         "default-md-roles.err",
         "default-md-state.out",
@@ -2927,6 +2976,7 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
     }
     lock_files = {
         "editor-state-before.json.lock",
+        "superseded-live-roles.json.lock",
     }
     if allow_previous_backup and bak_id:
         known_files.add("previous.app")
@@ -2995,8 +3045,8 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
             finally:
                 os.close(lfd)
         elif name in known_files:
-            # B28-04: Require a regular file (never a directory, symlink, or special object) for
-            # every non-bundle scratch entry before recursive stage cleanup!
+            # B28-04 & R44 F-11: Require a regular file (never a directory, symlink, or special object)
+            # AND matching owner UID for owned temp slots before recursive stage cleanup!
             try:
                 est = os.lstat(full)
                 is_reg = stat.S_ISREG(est.st_mode)
@@ -3007,7 +3057,12 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
                     f"⚠️  Unexpected non-regular-file scratch entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n"
                 )
                 return 2
-        elif re.fullmatch(r"editor-state-before\.json\.tmp\.\d+", name):
+            if name.endswith(".tmp") and (est.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != est.st_uid)):
+                sys.stderr.write(
+                    f"⚠️  Temp slot {name!r} in {stage_dir} has unexpected owner uid={est.st_uid}; retaining {stage_dir} untouched.\n"
+                )
+                return 2
+        elif re.fullmatch(r"(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+", name):
             # R43 F-22: Recognize interrupted owned temp writes for editor-state-before.json after
             # verifying regular-file type (never symlink) and matching owner UID.
             try:
@@ -3289,7 +3344,13 @@ def resolve_verified_backup_source() -> str:
 def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> None:
     has_post = any(
         record.get(k) is True
-        for k in ("reregister_pending", "ql_prefs_pending", "ql_election_pending", "editor_restore_pending")
+        for k in (
+            "reregister_pending",
+            "ql_prefs_pending",
+            "ql_election_pending",
+            "editor_restore_pending",
+            "superseded_live_roles_pending",
+        )
     )
     if not has_post:
         rb_slot_done = str(record.get("rollback_slot") or "")
@@ -3308,6 +3369,7 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
             and record.get("ql_prefs_pending") is False
             and record.get("ql_election_pending") is False
             and record.get("editor_restore_pending", False) is False
+            and record.get("superseded_live_roles_pending", False) is False
         )
         if not already_terminal:
             if os.environ.get("FLUX_TEST_FAIL_ROLLBACK_TXN") == "1":
@@ -3319,6 +3381,7 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
             term_rec["ql_prefs_pending"] = False
             term_rec["ql_election_pending"] = False
             term_rec["editor_restore_pending"] = False
+            term_rec["superseded_live_roles_pending"] = False
             persist_updated_txn(term_rec)
             rb_check = json.loads(txn_path.read_text(encoding="utf-8"))
             if (
@@ -3328,6 +3391,7 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
                 or rb_check.get("ql_prefs_pending") is not False
                 or rb_check.get("ql_election_pending") is not False
                 or rb_check.get("editor_restore_pending") is not False
+                or rb_check.get("superseded_live_roles_pending", False) is not False
             ):
                 sys.exit(f"❌ Terminal rollback record readback mismatch at {txn_path}; retaining staging inputs.")
         if rb_slot_done and os.path.lexists(rb_slot_done):
@@ -3365,6 +3429,11 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
     record["ql_prefs_pending"] = bool(record.get("ql_prefs_pending", False))
     record["ql_election_pending"] = bool(record.get("ql_election_pending", False))
     record["editor_restore_pending"] = bool(record.get("editor_restore_pending", False))
+    record["superseded_live_roles_pending"] = bool(record.get("superseded_live_roles_pending", False))
+    if not record.get("rollback_slot") or not os.path.lexists(str(record.get("rollback_slot") or "")):
+        rediscovered = find_unique_isolated_unconfirmed_slot()
+        if rediscovered:
+            record["rollback_slot"] = rediscovered
     if staged_path and not record.get("staged"):
         record["staged"] = staged_path
     persist_updated_txn(record)
@@ -3374,6 +3443,8 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
     print(f"TXN_QL_PREFS_PENDING={'true' if record.get('ql_prefs_pending') else 'false'}")
     print(f"TXN_QL_ELEC_PENDING={'true' if record.get('ql_election_pending') else 'false'}")
     print(f"TXN_EDITOR_RESTORE_PENDING={'true' if record.get('editor_restore_pending') else 'false'}")
+    print(f"TXN_SUPERSEDED_LIVE_ROLES_PENDING={'true' if record.get('superseded_live_roles_pending') else 'false'}")
+    print(f"TXN_SUPERSEDED_LIVE_ROLES_FILE={shlex.quote(str(record.get('superseded_live_roles_file') or ''))}")
     print(f"TXN_EDITOR_BASELINE_MODE={shlex.quote(str(record.get('editor_baseline_mode') or ''))}")
     print(f"TXN_EDITOR_BASELINE_FILE={shlex.quote(str(record.get('editor_baseline_file') or ''))}")
     print(f"TXN_EDITOR_BASELINE_ID={shlex.quote(str(record.get('editor_baseline_id') or ''))}")
@@ -3409,8 +3480,9 @@ def detect_pending_ql_on_disk(record: dict) -> dict:
 
 
 def find_unique_isolated_unconfirmed_slot() -> str:
-    """R43 F-05: Recover a unique `.flux-unconfirmed-rollback-*.app` matching staged_id inside
-    verified `stage_dir` (or target parent) for older journals killed before rollback_slot checkpoint."""
+    """R43 F-05 & R44 F-05: Rediscover a unique displaced staged bundle matching staged_id
+    across backup (`previous.app`) and recovery (`rollback-recovered.app`, `rollback-recovered-*.app`,
+    `.flux-unconfirmed-rollback-*.app`) slots inside verified `stage_dir` or target parent."""
     if not staged_id:
         return ""
     candidate_dirs = []
@@ -3431,8 +3503,16 @@ def find_unique_isolated_unconfirmed_slot() -> str:
             entries = os.listdir(cdir)
         except OSError:
             continue
+        is_stage = bool(stage_dir and os.path.realpath(cdir) == os.path.realpath(stage_dir))
         for name in entries:
-            if not (name.startswith(".flux-unconfirmed-rollback-") and name.endswith(".app")):
+            if name.startswith(".flux-unconfirmed-rollback-") and name.endswith(".app"):
+                pass
+            elif is_stage and (
+                name in ("rollback-recovered.app", "previous.app")
+                or (name.startswith("rollback-recovered-") and name.endswith(".app"))
+            ):
+                pass
+            else:
                 continue
             full = os.path.join(cdir, name)
             if os.path.islink(full) or not os.path.isdir(full):
@@ -3480,11 +3560,12 @@ def isolate_and_remove_unconfirmed_absent_target(record: dict, *, keep_slot: boo
 
 def restore_previous_over_staged(record: dict) -> dict:
     bak_src = resolve_verified_backup_source()
-    # B19-07, B20-04 & R43 F-03: Persist `phase=rollback`, `bundle_pending=True`, resolved `backup=bak_src`,
-    # preserved `staged`, and required `reregister_pending` (ONLY when registration intent started or
-    # is indeterminate, or QL markers exist — never before registration intent!) BEFORE replacing
-    # target_app so a mid-swap crash or restart can NEVER lose the actual backup path or trigger
-    # unneeded LaunchServices registration!
+    # B19-07, B20-04, R43 F-03 & R44 F-05: Reserve and persist the exact `rollback_slot` BEFORE
+    # either RENAME_SWAP or fallback RENAME_EXCL so a second interruption immediately after swap
+    # or recovery restore NEVER strands the displaced staged reconciliation helper!
+    rb_slot = record.get("rollback_slot") or os.path.join(os.path.dirname(bak_src), "rollback-recovered.app")
+    if os.path.lexists(rb_slot):
+        rb_slot = os.path.join(os.path.dirname(bak_src), f"rollback-recovered-{os.getpid()}.app")
     record = dict(record)
     if phase == "install":
         record = detect_pending_ql_on_disk(record)
@@ -3498,6 +3579,7 @@ def restore_previous_over_staged(record: dict) -> dict:
     record["ql_prefs_pending"] = bool(record.get("ql_prefs_pending", False))
     record["ql_election_pending"] = bool(record.get("ql_election_pending", False))
     record["backup"] = bak_src
+    record["rollback_slot"] = rb_slot
     if staged_path:
         record["staged"] = staged_path
     persist_updated_txn(record)
@@ -3515,7 +3597,6 @@ def restore_previous_over_staged(record: dict) -> dict:
             _t.sleep(0.02)
 
     restored = False
-    rb_slot = record.get("rollback_slot") or (os.path.join(os.path.dirname(bak_src), "rollback-recovered.app"))
     if os.environ.get("FLUX_TEST_DISABLE_RENAME_SWAP") != "1":
         # B23-05: Re-verify BOTH backup and target identities immediately BEFORE RENAME_SWAP!
         if not bak_id or not staged_id or dev_ino(bak_src) != bak_id or dev_ino(target_app) != staged_id:
@@ -3533,15 +3614,19 @@ def restore_previous_over_staged(record: dict) -> dict:
             while _t2.monotonic() < _dl2 and not Path(post_rel).exists():
                 _t2.sleep(0.02)
         if libc.renameatx_np(-2, os.fsencode(bak_src), -2, os.fsencode(target_app), RENAME_SWAP) == 0:
+            if os.environ.get("FLUX_TEST_KILL_AFTER_RECOVERY_SWAP_BEFORE_SLOT_MOVE") == "1":
+                os._exit(137)
             new_target_id = dev_ino(target_app)
             displaced_id = dev_ino(bak_src)
-            # B18-01, B23-02, B23-05: Verify BOTH sides of RENAME_SWAP before quarantined deletion!
-            # If either target OR backup changed (e.g. backup substituted with C), undo symmetrically
-            # whenever both sides remain positively identified so B stays at target and C at backup!
+            # B18-01, B23-02, B23-05 & R44 F-05: Verify BOTH sides of RENAME_SWAP before quarantined
+            # deletion, preserving displaced staged helper whenever editor or superseded-role recovery is pending!
             if new_target_id == bak_id and staged_id and displaced_id == staged_id:
-                if record.get("editor_restore_pending") is True:
+                if record.get("editor_restore_pending") is True or record.get("superseded_live_roles_pending") is True:
                     if os.path.lexists(rb_slot):
                         rb_slot = os.path.join(os.path.dirname(bak_src), f"rollback-recovered-{os.getpid()}.app")
+                        record = dict(record)
+                        record["rollback_slot"] = rb_slot
+                        persist_updated_txn(record)
                     if libc.renameatx_np(-2, os.fsencode(bak_src), -2, os.fsencode(rb_slot), RENAME_EXCL) == 0 and dev_ino(rb_slot) == staged_id:
                         record = dict(record)
                         record["rollback_slot"] = rb_slot
@@ -3552,6 +3637,8 @@ def restore_previous_over_staged(record: dict) -> dict:
                     bak_pid = stage_dir_id if stage_dir and os.path.realpath(bak_pdir) == os.path.realpath(stage_dir) else ""
                     if remove_verified_bundle_quarantined_py(bak_src, staged_id, bak_pdir, bak_pid) != 0:
                         sys.exit(f"❌ Displaced bundle {bak_src} failed quarantined removal after rollback swap; preserving {bak_src} and {txn_path} untouched.")
+                    record = dict(record)
+                    record["rollback_slot"] = ""
                 restored = True
                 sys.stderr.write("ℹ️  Recovered previous FluxMarkdown bundle atomically via RENAME_SWAP.\n")
             else:
@@ -3669,32 +3756,50 @@ if not os.path.lexists(target_app):
     emit_post_steps(rec, cleanup_stage_if_done=True)
     raise SystemExit(0)
 
-# B15-11, B17-04, B26-05: Target exists — positively classify its dev:ino against backup_id / staged_id!
-def cleanup_post_swap_displaced_staged_in_backup_slot() -> None:
-    """B26-05: When target already holds restored bak_id and `bak` inside our verified private
-    stage_dir holds the displaced unconfirmed staged_id (interrupted immediately after rollback
-    RENAME_SWAP before quarantined removal), quarantine and remove ONLY that exact verified object!
-    Retain recovery state on removal failure; leave any foreign replacement untouched."""
+# B15-11, B17-04, B26-05 & R44 F-05: Target exists — positively classify its dev:ino against backup_id / staged_id!
+def cleanup_post_swap_displaced_staged_in_backup_slot(record: dict) -> dict:
+    """B26-05 & R44 F-05: When target already holds restored bak_id and `bak` inside our verified
+    private stage_dir holds the displaced unconfirmed staged_id (interrupted immediately after
+    rollback RENAME_SWAP), preserve it into `rollback_slot` if editor/superseded-role recovery is
+    still pending; otherwise quarantine and remove ONLY that exact verified object!"""
     if not bak or not staged_id or not bak_id or staged_id == bak_id or not stage_dir or not stage_dir_id:
-        return
+        return record
     if not os.path.lexists(bak) or os.path.islink(bak):
-        return
+        return record
     bak_pdir = os.path.dirname(os.path.abspath(bak))
     if os.path.realpath(bak_pdir) != os.path.realpath(stage_dir) or dev_ino(bak_pdir) != stage_dir_id:
-        return
+        return record
     if dev_ino(bak) != staged_id:
-        return
+        return record
+    if record.get("editor_restore_pending") is True or record.get("superseded_live_roles_pending") is True:
+        updated = dict(record)
+        target_slot = str(updated.get("rollback_slot") or "") or os.path.join(bak_pdir, "rollback-recovered.app")
+        if os.path.lexists(target_slot) and dev_ino(target_slot) != staged_id:
+            target_slot = os.path.join(bak_pdir, f"rollback-recovered-{os.getpid()}.app")
+        if not os.path.lexists(target_slot):
+            if libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_slot), RENAME_EXCL) == 0 and dev_ino(target_slot) == staged_id:
+                updated["rollback_slot"] = target_slot
+                persist_updated_txn(updated)
+                return updated
+            sys.exit(
+                f"❌ Failed to preserve post-swap displaced staged helper {bak} -> {target_slot}; "
+                f"retaining {bak} and {txn_path} untouched."
+            )
+        updated["rollback_slot"] = target_slot if dev_ino(target_slot) == staged_id else bak
+        persist_updated_txn(updated)
+        return updated
     if remove_verified_bundle_quarantined_py(bak, staged_id, stage_dir, stage_dir_id) != 0:
         sys.exit(
             f"❌ Failed quarantined removal of post-swap displaced staged bundle {bak}; "
             f"retaining {bak} and {txn_path} untouched."
         )
+    return record
 
 
 cur_target_id = dev_ino(target_app)
 if phase == "rollback":
     if cur_target_id == bak_id and is_valid_flux_bundle(target_app):
-        cleanup_post_swap_displaced_staged_in_backup_slot()
+        rec = cleanup_post_swap_displaced_staged_in_backup_slot(rec)
         emit_post_steps(rec, cleanup_stage_if_done=True)
         raise SystemExit(0)
     if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
@@ -3706,20 +3811,22 @@ if phase == "rollback":
         f"{bak} (id={bak_id}) is pending; retaining {txn_path} and backup untouched. Remove the obstruction and retry."
     )
 
-# Forward install phase (B17-04 & B18-16):
+# Forward install phase (B17-04, B18-16 & R44 F-02):
 # - If target is STILL the original backup_id, placement never happened -> only replay any QL markers if present,
 #   clean up the verified abandoned staging directory, then retire journal.
 # - If target is the unconfirmed staged_id -> hard stop hit BEFORE registration finished! Roll back to verified
-#   backup_id, re-register, and replay any QL preference/election journals BEFORE taking new snapshots!
+#   backup_id, and ONLY mark reregister_pending when ql_registration_intent is not False or QL markers exist!
 if cur_target_id == bak_id and is_valid_flux_bundle(target_app):
-    cleanup_post_swap_displaced_staged_in_backup_slot()
+    rec = cleanup_post_swap_displaced_staged_in_backup_slot(rec)
     rec = detect_pending_ql_on_disk(rec)
     emit_post_steps(rec, cleanup_stage_if_done=True)
     raise SystemExit(0)
 if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
     rec = restore_previous_over_staged(rec)
     rec = detect_pending_ql_on_disk(rec)
-    if os.path.isdir(os.path.join(target_app, "Contents/PlugIns/MarkdownPreview.appex")):
+    if os.path.isdir(os.path.join(target_app, "Contents/PlugIns/MarkdownPreview.appex")) and (
+        ql_reg_intent is not False or rec.get("ql_prefs_pending") or rec.get("ql_election_pending")
+    ):
         rec["reregister_pending"] = True
     emit_post_steps(rec, cleanup_stage_if_done=True)
     raise SystemExit(0)
@@ -3739,6 +3846,8 @@ PY_TXN_REC
     local TXN_QL_PREFS_PENDING=false
     local TXN_QL_ELEC_PENDING=false
     local TXN_EDITOR_RESTORE_PENDING=false
+    local TXN_SUPERSEDED_LIVE_ROLES_PENDING=false
+    local TXN_SUPERSEDED_LIVE_ROLES_FILE=""
     local TXN_EDITOR_BASELINE_MODE=""
     local TXN_EDITOR_BASELINE_FILE=""
     local TXN_EDITOR_BASELINE_ID=""
@@ -3777,104 +3886,276 @@ PY_TXN_REC
         return 1
     fi
 
-    # R43 F-04: Evaluate user-scoped supersession BEFORE re-registration and editor reconciliation
-    # so an older rollback in directory A can NEVER undo a newer explicit `--set-default-editor`
-    # decision committed from directory B, while preserving newer roles across any required rereg!
+    # R43 F-04 & R44 F-01: Evaluate user-scoped supersession BEFORE re-registration and editor
+    # reconciliation. When superseded (`ed_sup_rc == 0`), durably persist the validated newer roles
+    # AND `superseded_live_roles_pending=true` BEFORE calling `lsregister -f`; stop BEFORE
+    # registration on inconclusive coordination (`ed_sup_rc == 2`) or failed role capture; restore
+    # AND verify readback after every attempt (including partial failures), retaining the capture
+    # until verified!
     local ed_sup_rc=1
     if [ -n "${TXN_QL_BASE_SEQ:-}" ] || [ -n "${TXN_QL_BASE_EPOCH:-}" ]; then
         ed_sup_rc=0
         ql_rollback_superseded_by_later_commit "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" || ed_sup_rc=$?
     fi
 
-    # R41 F-06 & R43 F-09: Complete ALL pending LaunchServices/Quick Look re-registration FIRST before
-    # reconciling default Markdown editors or retiring the staged helper bundle so a late
-    # `lsregister -f` takeover can never survive after editor reconciliation has already cleared!
-    # Handle exit 125 BEFORE removing `rec_tmp` so captured logs and unresolved status survive!
-    local post_rereg_live_roles_file=""
-    local post_rereg_live_roles_tmp=""
-    local post_rereg_live_helper=""
+    _validate_superseded_roles_json_file() {
+        local p="$1"
+        [ -n "$p" ] && [ -f "$p" ] && [ ! -L "$p" ] || return 1
+        python3 - "$p" <<'PY_VAL_SUP_ROLES' >/dev/null 2>&1
+import json, sys
+from pathlib import Path
+obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not isinstance(obj, dict) or obj.get("format") != "role-handlers" or obj.get("schemaVersion") != 1:
+    raise SystemExit(1)
+roles = obj.get("roles")
+if not isinstance(roles, dict):
+    raise SystemExit(1)
+for uti, rm in roles.items():
+    if not isinstance(uti, str) or not uti or not isinstance(rm, dict):
+        raise SystemExit(1)
+    for rk, rv in rm.items():
+        if rk not in ("all", "viewer", "editor") or not isinstance(rv, str):
+            raise SystemExit(1)
+PY_VAL_SUP_ROLES
+    }
+
+    _reconcile_and_verify_superseded_roles() {
+        local baseline_p="$1"
+        local helper_bin="$2"
+        _validate_superseded_roles_json_file "$baseline_p" || return 1
+        [ -n "$helper_bin" ] && [ -x "$helper_bin" ] || return 1
+        local cls=""
+        cls=$(classify_dev_editor_baseline_file "$baseline_p")
+        if [ "$cls" = "no-prior" ]; then
+            return 0
+        elif [ "$cls" != "needs-restore" ]; then
+            return 1
+        fi
+        local vtmp
+        vtmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-txn-sup-verify.XXXXXX")
+        local rrc=0
+        reconcile_dev_editor_baseline_roles "$baseline_p" "native-roles" "$vtmp" "$helper_bin" || rrc=$?
+        if [ "$rrc" -eq 125 ]; then
+            UNRESOLVED_CHILD_OWNERSHIP=true
+            KEEP_STAGE_ON_EXIT=true
+            echo "❌ Post-reregistration newer-role preservation left unresolved child ownership (rc=125); preserving $vtmp and $TXN_FILE." >&2
+            return 125
+        fi
+        if [ "$rrc" -ne 0 ] && [ "$rrc" -ne 10 ]; then
+            rm -rf "$vtmp" || true
+            return 1
+        fi
+        local post_rc=0
+        run_bounded_cmd_split_streams "$vtmp/live-after.out" "$vtmp/live-after.err" "$helper_bin" --default-md-roles || post_rc=$?
+        if [ "$post_rc" -eq 125 ]; then
+            UNRESOLVED_CHILD_OWNERSHIP=true
+            KEEP_STAGE_ON_EXIT=true
+            echo "❌ Post-reregistration newer-role readback verification left unresolved child ownership (rc=125); preserving $vtmp and $TXN_FILE." >&2
+            return 125
+        fi
+        if [ "$post_rc" -ne 0 ] || [ ! -s "$vtmp/live-after.out" ]; then
+            rm -rf "$vtmp" || true
+            return 1
+        fi
+        local match_ok=false
+        if python3 - "$baseline_p" "$vtmp/live-after.out" <<'PY_VERIFY_SUP_READBACK' >/dev/null 2>&1
+import json, sys
+from pathlib import Path
+base = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+live = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+if not isinstance(live, dict) or live.get("format") != "role-handlers" or live.get("schemaVersion") != 1:
+    raise SystemExit(1)
+lroles = live.get("roles")
+if not isinstance(lroles, dict):
+    raise SystemExit(1)
+for uti, rm in (base.get("roles") or {}).items():
+    lrm = lroles.get(uti)
+    if not isinstance(lrm, dict):
+        raise SystemExit(1)
+    for rk, rv in rm.items():
+        if rv and rv.lower() != "com.xykong.markdown":
+            got = lrm.get(rk)
+            if not isinstance(got, str) or got.lower() != rv.lower():
+                raise SystemExit(1)
+PY_VERIFY_SUP_READBACK
+        then
+            match_ok=true
+        fi
+        rm -rf "$vtmp" || true
+        [ "$match_ok" = true ]
+    }
+
+    _checkpoint_txn_dev() {
+        write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
+            "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
+            "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
+            "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
+            "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" \
+            "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" "$TXN_SUPERSEDED_LIVE_ROLES_FILE"
+    }
+
+    # R41 F-06, R43 F-09 & R44 F-01: Complete pending LaunchServices/Quick Look re-registration
+    # FIRST, but NEVER run `lsregister -f` when coordination is inconclusive or when superseded
+    # live roles could not be captured and durably journaled first!
     if [ "$TXN_REREG_PENDING" = "true" ]; then
         if [ -d "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" ]; then
-            if [ "$ed_sup_rc" -eq 0 ]; then
-                # R43 F-04: Snapshot current newer role handlers BEFORE re-registering old TARGET_APP
-                # so any role mutated by `lsregister -f` can be restored to the newer decision.
+            local can_run_rereg=true
+            local post_rereg_live_helper=""
+            if [ "$ed_sup_rc" -eq 2 ]; then
+                can_run_rereg=false
+                all_post_ok=false
+                echo "❌ Could not verify user-scoped editor coordination state before rollback re-registration; retaining $TXN_FILE without running lsregister." >&2
+            elif [ "$ed_sup_rc" -eq 0 ]; then
                 post_rereg_live_helper=$(resolve_verified_editor_reconcile_helper "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" "$TXN_STAGE_DIR" "$TXN_BACKUP_ID" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || true)
-                if [ -n "$post_rereg_live_helper" ]; then
-                    post_rereg_live_roles_tmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-txn-live-roles.XXXXXX")
+                if [ -z "$post_rereg_live_helper" ]; then
+                    can_run_rereg=false
+                    all_post_ok=false
+                    echo "❌ Cannot capture newer Markdown roles before superseded rollback re-registration (no verified helper); retaining $TXN_FILE without running lsregister." >&2
+                elif _validate_superseded_roles_json_file "$TXN_SUPERSEDED_LIVE_ROLES_FILE"; then
+                    # Reuse the ALREADY durable pre-lsregister capture from a prior attempt so a
+                    # partial failure after lsregister never overwrites the newer user's choice!
+                    if [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" != "true" ]; then
+                        TXN_SUPERSEDED_LIVE_ROLES_PENDING=true
+                        if ! _checkpoint_txn_dev; then
+                            can_run_rereg=false
+                            all_post_ok=false
+                            echo "❌ Failed to persist superseded_live_roles_pending before re-registration; retaining $TXN_FILE." >&2
+                        fi
+                    fi
+                else
+                    local cap_dir=""
+                    if [ -n "$TXN_STAGE_DIR" ] && [ -d "$TXN_STAGE_DIR" ] && [ ! -L "$TXN_STAGE_DIR" ]; then
+                        cap_dir="$TXN_STAGE_DIR"
+                    else
+                        cap_dir=$(/usr/bin/dirname "$TXN_FILE")
+                    fi
+                    local durable_sup_file="$cap_dir/superseded-live-roles.json"
+                    local cap_tmp
+                    cap_tmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-txn-live-roles.XXXXXX")
                     local cap_live_rc=0
-                    run_bounded_cmd_split_streams "$post_rereg_live_roles_tmp/live-roles.out" "$post_rereg_live_roles_tmp/live-roles.err" "$post_rereg_live_helper" --default-md-roles || cap_live_rc=$?
+                    run_bounded_cmd_split_streams "$cap_tmp/live-roles.out" "$cap_tmp/live-roles.err" "$post_rereg_live_helper" --default-md-roles || cap_live_rc=$?
                     if [ "$cap_live_rc" -eq 125 ]; then
                         UNRESOLVED_CHILD_OWNERSHIP=true
                         KEEP_STAGE_ON_EXIT=true
-                        echo "❌ Interrupted rollback live-role capture left unresolved child ownership (rc=125); preserving $post_rereg_live_roles_tmp and $TXN_FILE." >&2
+                        echo "❌ Interrupted rollback live-role capture left unresolved child ownership (rc=125); preserving $cap_tmp and $TXN_FILE." >&2
                         return 125
                     fi
-                    if [ "$cap_live_rc" -eq 0 ] && [ -s "$post_rereg_live_roles_tmp/live-roles.out" ]; then
-                        post_rereg_live_roles_file="$post_rereg_live_roles_tmp/live-roles.out"
+                    if [ "$cap_live_rc" -eq 0 ] && [ -s "$cap_tmp/live-roles.out" ] && python3 - "$cap_tmp/live-roles.out" "$durable_sup_file" <<'PY_PERSIST_SUP_ROLES' 2>/dev/null
+import json, os, sys
+from pathlib import Path
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+obj = json.loads(src.read_text(encoding="utf-8"))
+if not isinstance(obj, dict) or obj.get("format") != "role-handlers" or obj.get("schemaVersion") != 1:
+    raise SystemExit(1)
+roles = obj.get("roles")
+if not isinstance(roles, dict):
+    raise SystemExit(1)
+for uti, rm in roles.items():
+    if not isinstance(uti, str) or not uti or not isinstance(rm, dict):
+        raise SystemExit(1)
+    for rk, rv in rm.items():
+        if rk not in ("all", "viewer", "editor") or not isinstance(rv, str):
+            raise SystemExit(1)
+tmp_p = dst.parent / f"superseded-live-roles.json.tmp.{os.getpid()}"
+with open(tmp_p, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(obj, sort_keys=True) + "\n")
+    fh.flush()
+    os.fsync(fh.fileno())
+os.replace(tmp_p, dst)
+PY_PERSIST_SUP_ROLES
+                    then
+                        rm -rf "$cap_tmp" || true
+                        TXN_SUPERSEDED_LIVE_ROLES_FILE="$durable_sup_file"
+                        TXN_SUPERSEDED_LIVE_ROLES_PENDING=true
+                        if ! _checkpoint_txn_dev; then
+                            can_run_rereg=false
+                            all_post_ok=false
+                            echo "❌ Failed to journal persisted newer-role snapshot before re-registration; retaining $TXN_FILE without running lsregister." >&2
+                        fi
+                    else
+                        rm -rf "$cap_tmp" || true
+                        can_run_rereg=false
+                        all_post_ok=false
+                        echo "❌ Failed to capture validated newer Markdown roles before superseded rollback re-registration (rc=$cap_live_rc); retaining $TXN_FILE without running lsregister." >&2
                     fi
                 fi
             fi
-            local rec_tmp
-            rec_tmp=$(mktemp -d "${TMPDIR:-/tmp}/flux-txn-rec.XXXXXX")
-            local ls_rc=0 pk_rc=0
-            run_bounded_cmd "$rec_tmp/rereg-ls.out" "$LSREGISTER_BIN" -f "$TARGET_APP" || ls_rc=$?
-            if [ "$ls_rc" -eq 0 ]; then
-                run_bounded_cmd "$rec_tmp/rereg-pk.out" "$PLUGINKIT_BIN" -a "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" || pk_rc=$?
-            fi
-            if [ "$ls_rc" -eq 125 ] || [ "$pk_rc" -eq 125 ]; then
-                UNRESOLVED_CHILD_OWNERSHIP=true
-                KEEP_STAGE_ON_EXIT=true
-                [ -n "$post_rereg_live_roles_tmp" ] && rm -rf "$post_rereg_live_roles_tmp" || true
-                echo "❌ Interrupted rollback re-registration left unresolved child ownership (ls=$ls_rc, pk=$pk_rc); preserving logs in $rec_tmp and retaining $TXN_FILE." >&2
-                return 125
-            fi
-            rm -rf "$rec_tmp" || true
-            if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
-                if [ "$ed_sup_rc" -eq 0 ] && [ -n "$post_rereg_live_roles_file" ] && [ -n "$post_rereg_live_helper" ]; then
-                    local live_rec_rc=0
-                    reconcile_dev_editor_baseline_roles "$post_rereg_live_roles_file" "native-roles" "$post_rereg_live_roles_tmp" "$post_rereg_live_helper" || live_rec_rc=$?
-                    if [ "$live_rec_rc" -eq 125 ]; then
-                        UNRESOLVED_CHILD_OWNERSHIP=true
-                        KEEP_STAGE_ON_EXIT=true
-                        echo "❌ Post-reregistration newer-role preservation left unresolved child ownership (rc=125); preserving $post_rereg_live_roles_tmp and $TXN_FILE." >&2
-                        return 125
-                    fi
+
+            if [ "$can_run_rereg" = true ]; then
+                local rec_tmp
+                rec_tmp=$(mktemp -d "${TMPDIR:-/tmp}/flux-txn-rec.XXXXXX")
+                local ls_rc=0 pk_rc=0
+                run_bounded_cmd "$rec_tmp/rereg-ls.out" "$LSREGISTER_BIN" -f "$TARGET_APP" || ls_rc=$?
+                if [ "$ls_rc" -eq 0 ]; then
+                    run_bounded_cmd "$rec_tmp/rereg-pk.out" "$PLUGINKIT_BIN" -a "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" || pk_rc=$?
                 fi
-                [ -n "$post_rereg_live_roles_tmp" ] && rm -rf "$post_rereg_live_roles_tmp" || true
-                TXN_REREG_PENDING=false
-                # B22-05: Checkpoint cleared reregister_pending immediately BEFORE editor/preference rollback!
-                if ! write_rollback_txn_verified "false" "false" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
-                    "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
-                    "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
-                    "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
+                if [ "$ls_rc" -eq 125 ] || [ "$pk_rc" -eq 125 ]; then
+                    UNRESOLVED_CHILD_OWNERSHIP=true
+                    KEEP_STAGE_ON_EXIT=true
+                    # R44 F-01: NEVER delete durable $TXN_SUPERSEDED_LIVE_ROLES_FILE on exit 125!
+                    echo "❌ Interrupted rollback re-registration left unresolved child ownership (ls=$ls_rc, pk=$pk_rc); preserving logs in $rec_tmp and retaining $TXN_FILE." >&2
+                    return 125
+                fi
+                rm -rf "$rec_tmp" || true
+                if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
+                    TXN_REREG_PENDING=false
+                    # B22-05: Checkpoint cleared reregister_pending immediately (retaining superseded_live_roles_pending=true until restored & verified!).
+                    if ! _checkpoint_txn_dev; then
+                        all_post_ok=false
+                        echo "❌ Failed to checkpoint completed re-registration in $TXN_FILE; retaining recovery state." >&2
+                    fi
+                else
+                    # R44 F-01: On partial failure (e.g. lsregister ran then pluginkit failed), immediately
+                    # restore newer roles from durable $TXN_SUPERSEDED_LIVE_ROLES_FILE while RETAINING
+                    # both the durable capture and `superseded_live_roles_pending=true` for retry!
+                    if [ "$ls_rc" -eq 0 ] && [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" = "true" ] && [ -n "$post_rereg_live_helper" ]; then
+                        local partial_sup_rc=0
+                        _reconcile_and_verify_superseded_roles "$TXN_SUPERSEDED_LIVE_ROLES_FILE" "$post_rereg_live_helper" || partial_sup_rc=$?
+                        if [ "$partial_sup_rc" -eq 125 ]; then
+                            return 125
+                        fi
+                    fi
                     all_post_ok=false
-                    echo "❌ Failed to checkpoint completed re-registration in $TXN_FILE; retaining recovery state." >&2
+                    echo "❌ Interrupted rollback re-registration failed (ls=$ls_rc, pk=$pk_rc); retaining $TXN_FILE and preserved newer-role capture." >&2
                 fi
-            else
-                [ -n "$post_rereg_live_roles_tmp" ] && rm -rf "$post_rereg_live_roles_tmp" || true
-                all_post_ok=false
-                echo "❌ Interrupted rollback re-registration failed (ls=$ls_rc, pk=$pk_rc); retaining $TXN_FILE." >&2
             fi
         else
             TXN_REREG_PENDING=false
-            write_rollback_txn_verified "false" "false" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
-                "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
-                "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
-                "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || all_post_ok=false
+            _checkpoint_txn_dev || all_post_ok=false
         fi
     fi
 
-    if [ "$TXN_REREG_PENDING" != "true" ] && [ "$TXN_EDITOR_RESTORE_PENDING" = "true" ]; then
+    # R44 F-01: Restore and verify readback for any pending superseded newer-role capture BEFORE
+    # clearing obsolete editor obligations or retiring rollback_slot!
+    if [ "$TXN_REREG_PENDING" != "true" ] && [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" = "true" ]; then
+        local sup_helper=""
+        sup_helper=$(resolve_verified_editor_reconcile_helper "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" "$TXN_STAGE_DIR" "$TXN_BACKUP_ID" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || true)
+        local sup_rec_rc=0
+        if [ -n "$sup_helper" ]; then
+            _reconcile_and_verify_superseded_roles "$TXN_SUPERSEDED_LIVE_ROLES_FILE" "$sup_helper" || sup_rec_rc=$?
+        else
+            sup_rec_rc=1
+        fi
+        if [ "$sup_rec_rc" -eq 125 ]; then
+            return 125
+        fi
+        if [ "$sup_rec_rc" -eq 0 ]; then
+            TXN_SUPERSEDED_LIVE_ROLES_PENDING=false
+            if ! _checkpoint_txn_dev; then
+                all_post_ok=false
+                echo "❌ Failed to checkpoint verified newer-role restoration in $TXN_FILE; retaining recovery state." >&2
+            fi
+        else
+            all_post_ok=false
+            echo "❌ Post-reregistration newer-role restoration/verification failed (rc=$sup_rec_rc); retaining $TXN_FILE and $TXN_SUPERSEDED_LIVE_ROLES_FILE." >&2
+        fi
+    fi
+
+    if [ "$TXN_REREG_PENDING" != "true" ] && [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" != "true" ] && [ "$TXN_EDITOR_RESTORE_PENDING" = "true" ]; then
         if [ "$ed_sup_rc" -eq 0 ]; then
             echo "ℹ️  Default Markdown editor rollback for $TARGET_APP superseded by a later committed installation; preserving newer user editor choice." >&2
             TXN_EDITOR_RESTORE_PENDING=false
-            if ! write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
-                "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
-                "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
-                "false" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
+            if ! _checkpoint_txn_dev; then
                 all_post_ok=false
                 echo "❌ Failed to checkpoint superseded default Markdown editor recovery in $TXN_FILE; retaining recovery state." >&2
             fi
@@ -3901,11 +4182,7 @@ PY_TXN_REC
             rm -rf "$rec_ed_tmp" || true
             if [ "$rec_ed_rc" -eq 0 ] || [ "$rec_ed_rc" -eq 10 ]; then
                 TXN_EDITOR_RESTORE_PENDING=false
-                if ! write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
-                    "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
-                    "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
-                    "false" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
+                if ! _checkpoint_txn_dev; then
                     all_post_ok=false
                     echo "❌ Failed to checkpoint completed default Markdown editor recovery in $TXN_FILE; retaining recovery state." >&2
                 fi
@@ -3919,7 +4196,7 @@ PY_TXN_REC
         fi
     fi
 
-    if [ "$TXN_REREG_PENDING" != "true" ] && [ "$TXN_EDITOR_RESTORE_PENDING" != "true" ] && [ -n "$TXN_ROLLBACK_SLOT" ] && { [ -e "$TXN_ROLLBACK_SLOT" ] || [ -L "$TXN_ROLLBACK_SLOT" ]; }; then
+    if [ "$TXN_REREG_PENDING" != "true" ] && [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" != "true" ] && [ "$TXN_EDITOR_RESTORE_PENDING" != "true" ] && [ -n "$TXN_ROLLBACK_SLOT" ] && { [ -e "$TXN_ROLLBACK_SLOT" ] || [ -L "$TXN_ROLLBACK_SLOT" ]; }; then
         local rb_slot_pdir
         rb_slot_pdir=$(/usr/bin/dirname "$TXN_ROLLBACK_SLOT")
         local rb_slot_pid=""
@@ -3931,18 +4208,20 @@ PY_TXN_REC
     fi
 
     if [ "$TXN_QL_PREFS_PENDING" = "true" ]; then
-        # B22-04: Do NOT require TXN_QL_PREFS_SNAP to exist — the write marker carries per-write originals!
+        # B22-04 & R44 F-06: Do NOT require TXN_QL_PREFS_SNAP to exist — the write marker carries
+        # per-write originals; short-circuit immediately on exit 125 without launching later steps!
         if [ -n "$TXN_QL_PREFS_MARKER" ] && [ -f "$TXN_QL_PREFS_MARKER" ]; then
             local rec_prefs_rc=0
             restore_ql_keys "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" || rec_prefs_rc=$?
-            if [ "$rec_prefs_rc" -eq 0 ]; then
+            if [ "$rec_prefs_rc" -eq 125 ]; then
+                UNRESOLVED_CHILD_OWNERSHIP=true
+                KEEP_STAGE_ON_EXIT=true
+                echo "❌ Interrupted rollback Quick Look preference restoration left unresolved child ownership (rc=125); retaining $TXN_FILE and $TXN_QL_PREFS_MARKER." >&2
+                return 125
+            elif [ "$rec_prefs_rc" -eq 0 ]; then
                 TXN_QL_PREFS_PENDING=false
                 # B22-05: Checkpoint cleared ql_prefs_pending immediately BEFORE election rollback!
-                if ! write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "false" "$TXN_QL_ELEC_PENDING" \
-                    "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
-                    "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
-                    "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
+                if ! _checkpoint_txn_dev; then
                     all_post_ok=false
                     echo "❌ Failed to checkpoint completed preference recovery in $TXN_FILE; retaining recovery state." >&2
                 fi
@@ -3960,13 +4239,14 @@ PY_TXN_REC
         if [ -n "$TXN_QL_ELEC_MARKER" ] && [ -f "$TXN_QL_ELEC_MARKER" ]; then
             local rec_elec_rc=0
             restore_ql_election "$TXN_QL_ELEC_MARKER" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" || rec_elec_rc=$?
-            if [ "$rec_elec_rc" -eq 0 ]; then
+            if [ "$rec_elec_rc" -eq 125 ]; then
+                UNRESOLVED_CHILD_OWNERSHIP=true
+                KEEP_STAGE_ON_EXIT=true
+                echo "❌ Interrupted rollback Quick Look election restoration left unresolved child ownership (rc=125); retaining $TXN_FILE and $TXN_QL_ELEC_MARKER." >&2
+                return 125
+            elif [ "$rec_elec_rc" -eq 0 ]; then
                 TXN_QL_ELEC_PENDING=false
-                write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "false" \
-                    "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
-                    "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
-                    "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || all_post_ok=false
+                _checkpoint_txn_dev || all_post_ok=false
             else
                 all_post_ok=false
                 echo "❌ Interrupted rollback Quick Look election restoration failed (rc=$rec_elec_rc); retaining $TXN_FILE and $TXN_QL_ELEC_MARKER." >&2
@@ -3977,14 +4257,15 @@ PY_TXN_REC
         fi
     fi
 
-    if [ "$all_post_ok" = true ] && [ "$TXN_REREG_PENDING" = "false" ] && [ "$TXN_QL_PREFS_PENDING" = "false" ] && [ "$TXN_QL_ELEC_PENDING" = "false" ] && [ "$TXN_EDITOR_RESTORE_PENDING" = "false" ]; then
+    if [ "$all_post_ok" = true ] && [ "$TXN_REREG_PENDING" = "false" ] && [ "$TXN_QL_PREFS_PENDING" = "false" ] && [ "$TXN_QL_ELEC_PENDING" = "false" ] && [ "$TXN_EDITOR_RESTORE_PENDING" = "false" ] && [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" = "false" ]; then
         # B20-01: Persist and read back a terminal rollback record with all pending flags cleared
         # BEFORE deleting any staging directory or replay inputs! Retain inputs on persistence failure.
         if ! write_rollback_txn_verified "false" "false" "false" "false" \
             "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
             "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
             "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
-            "false" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID"; then
+            "false" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" \
+            "false" "$TXN_SUPERSEDED_LIVE_ROLES_FILE"; then
             echo "❌ Failed to persist terminal rollback completion record $TXN_FILE; retaining $TXN_STAGE_DIR and replay inputs." >&2
             return 1
         fi
@@ -4005,11 +4286,7 @@ PY_TXN_REC
         echo "ℹ️  Completed interrupted rollback re-registration and Quick Look preference recovery." >&2
         return 0
     fi
-    write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
-        "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
-        "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-        "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" "$TXN_QL_BASE_EPOCH" \
-        "$TXN_EDITOR_RESTORE_PENDING" "$TXN_EDITOR_BASELINE_MODE" "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || true
+    _checkpoint_txn_dev || true
     return 1
 }
 
@@ -4247,8 +4524,14 @@ def persist_journal_checkpoint() -> bool:
     if not journal_path or not isinstance(journal, dict):
         return True
     jp = Path(journal_path)
-    fd, tmp = tempfile.mkstemp(prefix=".ql-journal-ckpt-", suffix=".tmp", dir=str(jp.parent))
+    tmp = jp.parent / "ql-prefs-written.ckpt.tmp"
     try:
+        if os.path.lexists(tmp):
+            st_t = os.lstat(tmp)
+            if os.path.islink(tmp) or not os.path.isfile(tmp) or st_t.st_uid != os.getuid():
+                return False
+            os.unlink(tmp)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(journal, sort_keys=True))
             fh.flush()
@@ -5168,6 +5451,9 @@ PY_RESTORE_EXCL
         else
             rm -rf "$SWIFT_TMP_DIR" || true
         fi
+    fi
+    if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ] && [ "${SIGNAL_EXIT:-0}" -eq 0 ]; then
+        status=125
     fi
     release_install_lock
     exit "$status"

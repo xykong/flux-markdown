@@ -151,22 +151,38 @@ function effectiveCommentDigestVersion(state, cid) {
   return state.commentDigestVersion;
 }
 
-function recordCommentDigestV2(state, cid, digest) {
+function recordCommentDigestVersioned(state, cid, digest, version) {
   if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
   state.commentDigests[cid] = digest;
-  if (state.commentDigestVersion !== COMMENT_DIGEST_VERSION) {
+  if (version === COMMENT_DIGEST_VERSION) {
+    if (state.commentDigestVersion === COMMENT_DIGEST_VERSION) {
+      if (isPlainObject(state.commentDigestVersions)) {
+        delete state.commentDigestVersions[cid];
+        if (Object.keys(state.commentDigestVersions).length === 0) {
+          delete state.commentDigestVersions;
+        }
+      }
+    } else {
+      if (!isPlainObject(state.commentDigestVersions)) state.commentDigestVersions = {};
+      state.commentDigestVersions[cid] = COMMENT_DIGEST_VERSION;
+    }
+  } else {
+    // R44 F-16: Preserve legacy/unversioned digest identity per comment instead of
+    // mislabeling a replayed v1 digest as v2 before matching against live upstream content.
     if (!isPlainObject(state.commentDigestVersions)) state.commentDigestVersions = {};
-    state.commentDigestVersions[cid] = COMMENT_DIGEST_VERSION;
+    state.commentDigestVersions[cid] = 1;
   }
 }
 
+function recordCommentDigestV2(state, cid, digest) {
+  recordCommentDigestVersioned(state, cid, digest, COMMENT_DIGEST_VERSION);
+}
+
 function maybePromoteGlobalCommentDigestVersion(state) {
-  if (state.commentDigestVersion === COMMENT_DIGEST_VERSION) {
-    if (state.commentDigestVersions !== undefined) delete state.commentDigestVersions;
-    return;
-  }
   const commentIds = isPlainObject(state.comments) ? Object.keys(state.comments) : [];
-  const allMigrated = commentIds.every(cid => {
+  const hasPerCommentLegacy = isPlainObject(state.commentDigestVersions)
+    && Object.values(state.commentDigestVersions).some(v => v !== COMMENT_DIGEST_VERSION);
+  const allMigrated = !hasPerCommentLegacy && commentIds.every(cid => {
     const hasUnverified = isPlainObject(state.unverifiedCommentTimestamps) && state.unverifiedCommentTimestamps[cid] !== undefined;
     if (hasUnverified) return false;
     return effectiveCommentDigestVersion(state, cid) === COMMENT_DIGEST_VERSION;
@@ -519,9 +535,16 @@ function parseCanonicalCursorTransition(pending) {
     if (typeof ns.contentSha256 !== 'string' || !SHA256_HEX_RE.test(ns.contentSha256.trim())) return null;
     contentSha256 = ns.contentSha256.trim();
   }
+  let contentDigestVersion = null;
+  if (ns.contentDigestVersion !== undefined && ns.contentDigestVersion !== null) {
+    if (!Number.isInteger(ns.contentDigestVersion) || (ns.contentDigestVersion !== 1 && ns.contentDigestVersion !== COMMENT_DIGEST_VERSION)) {
+      return null;
+    }
+    contentDigestVersion = ns.contentDigestVersion;
+  }
   try {
     const canonicalUpdatedAt = normalizeIsoTimestamp(ns.updatedAt.trim(), target || 'pending');
-    return { kind: 'comment', commentId: rawCommentId, updatedAt: canonicalUpdatedAt, contentSha256 };
+    return { kind: 'comment', commentId: rawCommentId, updatedAt: canonicalUpdatedAt, contentSha256, contentDigestVersion };
   } catch {
     return null;
   }
@@ -725,9 +748,12 @@ function resolvePendingIfRequested(
         if (!isPlainObject(state.comments)) state.comments = {};
         state.comments[cid] = canonicalTransition.updatedAt;
         if (resolvedDigest) {
-          if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
-          state.commentDigests[cid] = resolvedDigest;
+          const resolvedVersion = canonicalTransition.contentSha256
+            ? (canonicalTransition.contentDigestVersion ?? 1)
+            : (liveComment && resolvedDigest === commentContentDigest(liveComment) ? COMMENT_DIGEST_VERSION : 1);
+          recordCommentDigestVersioned(state, cid, resolvedDigest, resolvedVersion);
           clearUnverifiedCommentTimestamp(state, cid);
+          maybePromoteGlobalCommentDigestVersion(state);
         } else {
           // B30-15: Preserve unverifiedCommentTimestamps whenever an acknowledged transition lacks
           // a confirmed digest — even if liveComment exists with an older/regressed timestamp — so
@@ -1377,7 +1403,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       body: bodyOnly,
       text: clean(`${bodyOnly}\n${commentUrl}`),
       issueTitle: issue.title,
-      nextState: { commentId: cid, updatedAt: c.updated_at, contentSha256: curDigest },
+      nextState: { commentId: cid, updatedAt: c.updated_at, contentSha256: curDigest, contentDigestVersion: COMMENT_DIGEST_VERSION },
     };
     candidatePending.pendingId = computePendingTransitionId(candidatePending);
     const candidateTransition = parseCanonicalCursorTransition(candidatePending);
@@ -1520,7 +1546,10 @@ async function deliverPending(state, send, save, options = {}) {
     if (!isPlainObject(state.comments)) state.comments = {};
     state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
     if (canonicalTransition.contentSha256) {
-      recordCommentDigestV2(state, canonicalTransition.commentId, canonicalTransition.contentSha256);
+      // R44 F-16: Only record as v2 when the pending transition itself was stamped with v2;
+      // legacy/unversioned pending digests stay v1 until matched against the live comment.
+      const digestVersion = canonicalTransition.contentDigestVersion ?? 1;
+      recordCommentDigestVersioned(state, canonicalTransition.commentId, canonicalTransition.contentSha256, digestVersion);
       clearUnverifiedCommentTimestamp(state, canonicalTransition.commentId);
       maybePromoteGlobalCommentDigestVersion(state);
     } else {

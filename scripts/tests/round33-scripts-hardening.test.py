@@ -696,33 +696,36 @@ exit 0
                     "FLUX_QL_RESET_SLEEP_SECONDS": "0",
                 }
             )
-            proc = subprocess.Popen(
-                ["bash", str(ROOT / "benchmark/ql-bench/ql-bench.sh"), "--warmup", "0", "--iterations", "1", "--fixture", "01-tiny"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-                start_new_session=True,
-            )
-            worker_pid = None
-            dl = time.monotonic() + 10.0
-            while time.monotonic() < dl:
-                if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip().isdigit():
-                    worker_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                    break
-                time.sleep(0.05)
-            self.assertIsNotNone(worker_pid, "Stub qlmanage worker never started")
-            # Interrupt the benchmark process group (like Ctrl+C in terminal)
-            os.killpg(proc.pid, signal.SIGINT)
-            proc.communicate(timeout=10)
-            time.sleep(0.2)
-            # Worker in its own new session MUST have been quiesced by Python wrapper's signal handler!
-            still_alive = True
-            try:
-                os.kill(worker_pid, 0)
-            except ProcessLookupError:
-                still_alive = False
-            self.assertFalse(still_alive, f"qlmanage worker pid={worker_pid} survived SIGINT!")
+            from ql_test_isolation import ScopedProcessGroup
+            with ScopedProcessGroup() as spg:
+                proc = spg.popen(
+                    ["bash", str(ROOT / "benchmark/ql-bench/ql-bench.sh"), "--warmup", "0", "--iterations", "1", "--fixture", "01-tiny"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                    start_new_session=True,
+                )
+                worker_pid = None
+                dl = time.monotonic() + 10.0
+                while time.monotonic() < dl:
+                    if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip().isdigit():
+                        worker_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                        spg.track_pgid(worker_pid)
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(worker_pid, "Stub qlmanage worker never started")
+                # Interrupt the benchmark process group (like Ctrl+C in terminal)
+                os.killpg(proc.pid, signal.SIGINT)
+                proc.communicate(timeout=10)
+                time.sleep(0.2)
+                # Worker in its own new session MUST have been quiesced by Python wrapper's signal handler!
+                still_alive = True
+                try:
+                    os.kill(worker_pid, 0)
+                except ProcessLookupError:
+                    still_alive = False
+                self.assertFalse(still_alive, f"qlmanage worker pid={worker_pid} survived SIGINT!")
 
     # ------------------------------------------------------------------
     # B-10 & B-13: --no-follow-tags on release pushes + --refresh-handoff-base

@@ -1015,12 +1015,15 @@ snap = json.loads(sys.argv[1])
 dmg, tar, notes = sys.argv[2:5]
 manifest = snap['manifest']
 sha = manifest['sha256']
-bound_dmg = manifest.get('dmg_path')
-if not bound_dmg:
-    for k in sha.keys():
-        if k.endswith('.dmg'):
-            bound_dmg = k
-            break
+if 'dmg_path' in manifest and manifest.get('dmg_path') is not None:
+    bound_dmg = manifest.get('dmg_path')
+    if not isinstance(bound_dmg, str) or not bound_dmg.strip():
+        sys.exit(f'Manifest has invalid dmg_path: {bound_dmg!r}')
+else:
+    dmg_keys = [k for k in sha.keys() if isinstance(k, str) and k.endswith('.dmg')]
+    if len(dmg_keys) != 1:
+        sys.exit(f'Manifest omits dmg_path and has ambiguous/missing .dmg entries in sha256: {dmg_keys!r}')
+    bound_dmg = dmg_keys[0]
 dmg = bound_dmg or dmg
 print(f"MANIFEST_PATH={shlex.quote(snap['manifest_path'])}")
 print(f"MANIFEST_SHA256={shlex.quote(snap['manifest_sha256'])}")

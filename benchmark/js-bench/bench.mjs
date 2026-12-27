@@ -96,16 +96,31 @@ export function parseFixtureFilterArg(argv) {
   }
   return trimmed;
 }
-function parseStrictIntArg(name, raw, minVal) {
+// R44 F-23: Signed 32-bit timer ceiling for Node `setTimeout` (`2^31 - 1` ms). Values above this
+// overflow Node timers to ~1ms, causing false immediate timeouts on slow fixtures.
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+export function parseStrictIntArg(name, raw, minVal, maxVal = Number.MAX_SAFE_INTEGER) {
   const s = String(raw ?? '').trim();
   if (!/^\d+$/.test(s)) {
     throw new Error(`Invalid ${name}: expected integer >= ${minVal}, got ${JSON.stringify(raw)}`);
   }
   const n = Number.parseInt(s, 10);
-  if (!Number.isSafeInteger(n) || n < minVal) {
-    throw new Error(`Invalid ${name}: expected integer >= ${minVal}, got ${JSON.stringify(raw)}`);
+  if (!Number.isSafeInteger(n) || n < minVal || n > maxVal) {
+    const bound = maxVal < Number.MAX_SAFE_INTEGER ? `in [${minVal}, ${maxVal}]` : `>= ${minVal}`;
+    throw new Error(`Invalid ${name}: expected integer ${bound}, got ${JSON.stringify(raw)}`);
   }
   return n;
+}
+
+export function validateTimerTimeoutMs(name, raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0 || raw > MAX_TIMER_DELAY_MS) {
+    throw new Error(
+      `Invalid ${name}: expected finite number in (0, ${MAX_TIMER_DELAY_MS}], got ${JSON.stringify(raw)}`
+    );
+  }
+  return raw;
 }
 
 const WARMUP_RUNS = parseStrictIntArg('--warmup', getArg('--warmup', '3'), 0);
@@ -116,7 +131,8 @@ const FIXTURE_FILTER = parseFixtureFilterArg(args); // e.g. "03-medium-code"
 export const DEFAULT_SAMPLE_TIMEOUT_MS = parseStrictIntArg(
   'BENCH_SAMPLE_TIMEOUT_MS',
   process.env.BENCH_SAMPLE_TIMEOUT_MS ?? '60000',
-  1
+  1,
+  MAX_TIMER_DELAY_MS
 );
 
 // ─── Statistics helpers ──────────────────────────────────────────────────────
@@ -577,11 +593,8 @@ export async function closeBrowserBounded(browser, closeTimeoutMs = 5000) {
 // at most ONE bounded close on timeout so stalled evaluate() or close() can never hang the runner!
 export async function measureOnPage(page, fixtureContent, fixtureName, measureOptions = {}) {
   const iterationLabel = String(measureOptions?.iterationLabel || 'sample');
-  const rawTimeout = measureOptions?.timeoutMs ?? DEFAULT_SAMPLE_TIMEOUT_MS;
-  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_SAMPLE_TIMEOUT_MS;
-  const closeTimeoutMs = Number.isFinite(measureOptions?.closeTimeoutMs) && measureOptions.closeTimeoutMs > 0
-    ? measureOptions.closeTimeoutMs
-    : 2000;
+  const timeoutMs = validateTimerTimeoutMs('timeoutMs', measureOptions?.timeoutMs, DEFAULT_SAMPLE_TIMEOUT_MS);
+  const closeTimeoutMs = validateTimerTimeoutMs('closeTimeoutMs', measureOptions?.closeTimeoutMs, 2000);
 
   const sampleWork = (async () => {
     // Inject instrumentation under the sample deadline if not done
@@ -670,7 +683,8 @@ async function waitForRenderer(page, timeoutMs = 15000) {
 }
 
 async function createAndPreparePageBounded(browser, baseUrl, fixtureName, label, timeoutMs, closeTimeoutMs) {
-  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_SAMPLE_TIMEOUT_MS;
+  const effectiveTimeout = validateTimerTimeoutMs('timeoutMs', timeoutMs, DEFAULT_SAMPLE_TIMEOUT_MS);
+  const effectiveCloseTimeout = validateTimerTimeoutMs('closeTimeoutMs', closeTimeoutMs, 2000);
   const deadline = Date.now() + effectiveTimeout;
   let page = null;
   let timedOut = false;
@@ -691,7 +705,7 @@ async function createAndPreparePageBounded(browser, baseUrl, fixtureName, label,
     if (timedOut) {
       newPagePromise
         .then((latePage) => {
-          if (latePage) return closePageBounded(latePage, closeTimeoutMs);
+          if (latePage) return closePageBounded(latePage, effectiveCloseTimeout);
         })
         .catch(() => {});
     }
@@ -730,7 +744,7 @@ async function createAndPreparePageBounded(browser, baseUrl, fixtureName, label,
     await waitForRenderer(page, readyRemaining);
     return page;
   } catch (err) {
-    await closePageBounded(page, closeTimeoutMs).catch(() => {});
+    await closePageBounded(page, effectiveCloseTimeout).catch(() => {});
     throw err;
   }
 }
@@ -739,8 +753,8 @@ async function createAndPreparePageBounded(browser, baseUrl, fixtureName, label,
 export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureName, runtimeOptions = {}) {
   const content = readFileSync(fixturePath, 'utf8');
   const contentLengthKB = (Buffer.byteLength(content, 'utf8') / 1024).toFixed(1);
-  const sampleTimeoutMs = runtimeOptions?.timeoutMs ?? DEFAULT_SAMPLE_TIMEOUT_MS;
-  const closeTimeoutMs = runtimeOptions?.closeTimeoutMs ?? 2000;
+  const sampleTimeoutMs = validateTimerTimeoutMs('timeoutMs', runtimeOptions?.timeoutMs, DEFAULT_SAMPLE_TIMEOUT_MS);
+  const closeTimeoutMs = validateTimerTimeoutMs('closeTimeoutMs', runtimeOptions?.closeTimeoutMs, 2000);
   const coldWarmupRuns = runtimeOptions?.coldWarmupRuns ?? COLD_WARMUP_RUNS;
   const coldBenchRuns = runtimeOptions?.coldBenchRuns ?? COLD_BENCH_RUNS;
   const warmupRuns = runtimeOptions?.warmupRuns ?? WARMUP_RUNS;

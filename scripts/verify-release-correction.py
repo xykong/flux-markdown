@@ -191,6 +191,66 @@ def cmd_resolve_manifest_dmg(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_cask_top_level_metadata(content: str) -> dict[str, list[str]]:
+    """R44 F-13: Depth- and heredoc-aware top-level cask metadata reader matching
+    `scripts/update-homebrew-cask.sh` so alignment spaces/tabs are accepted while
+    heredocs, comments, nested blocks, and duplicate fields are handled identically."""
+    top_versions: list[str] = []
+    top_hashes: list[str] = []
+    depth = 0
+    heredoc_end: str | None = None
+
+    for raw_line in content.splitlines():
+        if heredoc_end is not None:
+            if raw_line.strip() == heredoc_end:
+                heredoc_end = None
+            continue
+
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        hd_match = re.search(r'<<[-~]?[\'"]?([A-Za-z_][A-Za-z0-9_]*)[\'"]?', stripped)
+        if hd_match:
+            heredoc_end = hd_match.group(1)
+
+        if re.match(r'^end\b', stripped):
+            if depth > 0:
+                depth -= 1
+            continue
+
+        if depth == 0 and re.match(r'^cask[ \t]+"[^"]+"[ \t]+do\b', stripped):
+            depth = 1
+            continue
+
+        if depth >= 1 and re.search(r'\bdo\b(?:\s*\|[^|]*\|)?\s*$', stripped):
+            depth += 1
+            continue
+
+        if depth == 1:
+            vm = re.match(r'^version[ \t]+"([^"]+)"[ \t]*$', stripped)
+            if vm:
+                top_versions.append(vm.group(1))
+                continue
+            sm = re.match(r'^sha256[ \t]+"([^"]+)"[ \t]*$', stripped)
+            if sm:
+                top_hashes.append(sm.group(1))
+                continue
+
+    return {"versions": top_versions, "sha256": top_hashes}
+
+
+def _load_appcast_writer_module():
+    import importlib.util
+    writer_path = Path(__file__).resolve().parent / "write-appcast-item.py"
+    spec = importlib.util.spec_from_file_location("flux_write_appcast_item", str(writer_path))
+    if spec is None or spec.loader is None:
+        _fail(f"Unable to load appcast validator from {writer_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def cmd_verify_homebrew(args: argparse.Namespace) -> int:
     version = args.version.strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
@@ -208,8 +268,9 @@ def cmd_verify_homebrew(args: argparse.Namespace) -> int:
         raw_bytes = cask_path.read_bytes()
         rendered_digests[rel] = hashlib.sha256(raw_bytes).hexdigest()
         text = raw_bytes.decode("utf-8")
-        versions = re.findall(r'^\s*version "([^"]+)"', text, re.M)
-        shas = re.findall(r'^\s*sha256 "([^"]+)"', text, re.M)
+        meta = _parse_cask_top_level_metadata(text)
+        versions = meta["versions"]
+        shas = meta["sha256"]
         if versions != [version]:
             _fail(f"Cask {rel} version mismatch: expected {[version]!r}, found {versions!r}")
         if shas != [checksum]:
@@ -275,15 +336,32 @@ def cmd_verify_appcast_invariance(args: argparse.Namespace) -> int:
     except Exception as exc:
         _fail(f"Failed to parse appcast XML: {exc}")
 
+    # R44 F-12: Reuse write-appcast-item.py's canonical normalized shortVersionString reader and
+    # whole-feed uniqueness checks (covering element + enclosure attributes, conflicting values,
+    # duplicate elements, and duplicate normalized versions) before comparing descriptions!
+    writer_mod = _load_appcast_writer_module()
+    try:
+        writer_mod.validate_feed_uniqueness(before_root, context=f"before appcast ({before_path})")
+        writer_mod.validate_feed_uniqueness(after_root, context=f"after appcast ({after_path})")
+    except Exception as exc:
+        _fail(str(exc))
+
+    before_channel = before_root.find("./channel")
+    after_channel = after_root.find("./channel")
+    assert before_channel is not None and after_channel is not None
+
     for ver in target_versions:
-        b_items = [
-            i for i in before_root.findall("./channel/item")
-            if i.findtext("s:shortVersionString", namespaces=SPARKLE_NS) == ver
-        ]
-        a_items = [
-            i for i in after_root.findall("./channel/item")
-            if i.findtext("s:shortVersionString", namespaces=SPARKLE_NS) == ver
-        ]
+        try:
+            b_items = [
+                i for i in before_channel.findall("item")
+                if writer_mod._normalized_short_version(i) == ver
+            ]
+            a_items = [
+                i for i in after_channel.findall("item")
+                if writer_mod._normalized_short_version(i) == ver
+            ]
+        except Exception as exc:
+            _fail(f"Invalid item version identity in appcast XML: {exc}")
         if len(b_items) != 1:
             _fail(f"Expected exactly 1 existing target item for v{ver} in {before_path}, found {len(b_items)}")
         if len(a_items) != 1:

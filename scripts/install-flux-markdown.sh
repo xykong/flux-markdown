@@ -1600,6 +1600,7 @@ cleanup_verified_vendor_stage_dir() {
             "default-md-roles.out",
             "default-md-roles.err",
             "editor-state-before.json",
+            "superseded-live-roles.json",
             "editor-reconcile.out",
             "editor-reconcile.err",
             "repair-quicklook.out",
@@ -1613,6 +1614,7 @@ cleanup_verified_vendor_stage_dir() {
         my %lock_files = map { $_ => 1 } (
             "ql-changes.json.lock",
             "editor-state-before.json.lock",
+            "superseded-live-roles.json.lock",
         );
         $known{"previous.app"} = 1 if $allow_prev eq "1" && $bak_id ne "";
         opendir(my $dh, $sdir) or do {
@@ -1663,7 +1665,7 @@ cleanup_verified_vendor_stage_dir() {
                 }
                 flock($lfh, LOCK_UN);
                 close($lfh);
-            } elsif ($name =~ /^(?:ql-ledger-live\.plist\.cmd-\d+\.(?:out|err)|editor-state-before\.json\.tmp\.\d+|ql-changes\.json\.edckpt\.\d+|ql-changes\.json\.elec\.tmp\.\d+)$/) {
+            } elsif ($name =~ /^(?:ql-ledger-live\.plist\.cmd-\d+\.(?:out|err)|(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+|ql-changes\.json\.edckpt\.\d+|ql-changes\.json\.elec\.tmp\.\d+)$/) {
                 # R43 F-22: Verify regular-file type AND matching owner UID for temp checkpoint files.
                 if (!@est || -l $full || !-f _) {
                     warn "Unexpected non-file scratch entry \"$name\" in $sdir; retaining $sdir untouched.\n";
@@ -1798,9 +1800,15 @@ JXA_ELEC
     local live_rc=0
     run_bounded_cmd "$live_file" "$pluginkit_bin" -m -A -D -v -i com.xykong.Markdown.QuickLook || live_rc=$?
     if [ "$live_rc" -ne 0 ]; then
+        if [ "$live_rc" -eq 125 ]; then
+            # R44 F-06: Retain capture evidence on exit 125 (unresolved child ownership).
+            unresolved_child_ownership=true
+            keep_work_on_exit=true
+            printf 'Warning: Quick Look extension election read left unresolved child ownership (rc=125); preserving %s.\n' "$live_file" >&2
+            return 125
+        fi
         rm -f "$live_file" || true
         printf 'Warning: could not read Quick Look extension election during rollback (rc=%s).\n' "$live_rc" >&2
-        [ "$live_rc" -eq 125 ] && return 125
         return 1
     fi
     local live_out=""
@@ -1859,15 +1867,26 @@ JXA_ELEC
     local undo_file="$active_work/ql-election-undo.out"
     local undo_rc=0
     run_bounded_cmd "$undo_file" "$pluginkit_bin" -e "$undo_flag" -i com.xykong.Markdown.QuickLook || undo_rc=$?
+    if [ "$undo_rc" -eq 125 ]; then
+        unresolved_child_ownership=true
+        keep_work_on_exit=true
+        printf 'Warning: Quick Look extension election restore left unresolved child ownership (rc=125); preserving %s.\n' "$undo_file" >&2
+        return 125
+    fi
     rm -f "$undo_file" || true
     if [ "$undo_rc" -ne 0 ]; then
         printf 'Warning: failed to restore Quick Look extension election via -e %s (rc=%s).\n' "$undo_flag" "$undo_rc" >&2
-        [ "$undo_rc" -eq 125 ] && return 125
         return 1
     fi
     local verify_file="$active_work/ql-election-verify.out"
     local verify_rc=0
     run_bounded_cmd "$verify_file" "$pluginkit_bin" -m -A -D -v -i com.xykong.Markdown.QuickLook || verify_rc=$?
+    if [ "$verify_rc" -eq 125 ]; then
+        unresolved_child_ownership=true
+        keep_work_on_exit=true
+        printf 'Warning: Quick Look extension election verify left unresolved child ownership (rc=125); preserving %s.\n' "$verify_file" >&2
+        return 125
+    fi
     local verify_out=""
     local verify_read_ok=false
     if [ "$verify_rc" -eq 0 ]; then
@@ -1878,7 +1897,6 @@ JXA_ELEC
     rm -f "$verify_file" || true
     if [ "$verify_rc" -ne 0 ] || [ "$verify_read_ok" != true ]; then
         printf 'Warning: could not verify restored Quick Look extension election (rc=%s, read_ok=%s).\n' "$verify_rc" "$verify_read_ok" >&2
-        [ "$verify_rc" -eq 125 ] && return 125
         return 1
     fi
     local verified_state
@@ -2365,11 +2383,13 @@ write_rollback_txn_verified() {
         base_commit_epoch="${ql_base_commit_epoch:-}"
     fi
     local editors_p="${19:-false}"
+    local sup_roles_p="${20:-false}"
+    local sup_roles_file="${21:-}"
     if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
         return 1
     fi
     /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
-        my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id, $bp, $rp, $pp, $ep, $qw, $ql, $uid, $init_state, $sdir, $sdir_id, $staged_p, $rip, $bseq, $bepoch, $edp) = @ARGV;
+        my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id, $bp, $rp, $pp, $ep, $qw, $ql, $uid, $init_state, $sdir, $sdir_id, $staged_p, $rip, $bseq, $bepoch, $edp, $srp, $srf) = @ARGV;
         my $dec = sub { defined($_[0]) ? Encode::decode("UTF-8", $_[0], Encode::FB_CROAK | Encode::LEAVE_SRC) : "" };
         my $tmp = "$txn.tmp.$$";
         my $obj = {
@@ -2395,6 +2415,12 @@ write_rollback_txn_verified() {
             ql_change_ledger => $dec->($ql),
             user_uid => $dec->($uid),
         };
+        if (defined($srp) && $srp eq "true") {
+            $obj->{superseded_live_roles_pending} = JSON::PP::true;
+        }
+        if (defined($srf) && length($srf) > 0) {
+            $obj->{superseded_live_roles_file} = $dec->($srf);
+        }
         if (defined($bseq) && $bseq =~ /\A\d+\z/) {
             $obj->{ql_base_commit_seq} = int($bseq);
         }
@@ -2413,7 +2439,7 @@ write_rollback_txn_verified() {
         $rb =~ s/\r?\n\z// if defined $rb;
         die "txn readback mismatch\n" unless defined($rb) && $rb eq $json;
     ' -- "$txn_file" "$target" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
-         "$bundle_p" "$rereg_p" "$ql_prefs_p" "$ql_elec_p" "$ql_work" "$ql_ledger" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" "$repair_in_prog" "$base_commit_seq" "$base_commit_epoch" "$editors_p" 2>/dev/null
+         "$bundle_p" "$rereg_p" "$ql_prefs_p" "$ql_elec_p" "$ql_work" "$ql_ledger" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" "$repair_in_prog" "$base_commit_seq" "$base_commit_epoch" "$editors_p" "$sup_roles_p" "$sup_roles_file" 2>/dev/null
 }
 
 # B14-10, B15-02, B15-11, B16-03, B17-03, B17-04, B17-05, B17-17: Reconcile any interrupted forward-placement
@@ -2462,10 +2488,13 @@ function run(argv) {
             return 'CORRUPT';
         }
     }
-    var optBools = ['repair_in_progress', 'ql_registration_intent', 'editors_pending'];
+    var optBools = ['repair_in_progress', 'ql_registration_intent', 'editors_pending', 'superseded_live_roles_pending'];
     for (var oi = 0; oi < optBools.length; oi++) {
         var ok = optBools[oi];
         if (hasOwn.call(j, ok) && typeof j[ok] !== 'boolean') return 'CORRUPT';
+    }
+    if (hasOwn.call(j, 'superseded_live_roles_file') && typeof j.superseded_live_roles_file !== 'string') {
+        return 'CORRUPT';
     }
     var baseCommitSeq = '';
     if (hasOwn.call(j, 'ql_base_commit_seq')) {
@@ -2495,6 +2524,8 @@ function run(argv) {
     var elecP = (j.ql_election_pending === true) ? 'true' : 'false';
     var repairInProg = (j.repair_in_progress === true) ? 'true' : 'false';
     var editorsP = (j.editors_pending === true) ? 'true' : 'false';
+    var supRolesP = (j.superseded_live_roles_pending === true) ? 'true' : 'false';
+    var supRolesFile = (typeof j.superseded_live_roles_file === 'string') ? j.superseded_live_roles_file : '';
     var qlRegIntent = hasOwn.call(j, 'ql_registration_intent') ? (j.ql_registration_intent ? 'true' : 'false') : 'unknown';
     var qlWork = (typeof j.ql_work_dir === 'string') ? j.ql_work_dir : '';
     var qlLedger = (typeof j.ql_change_ledger === 'string') ? j.ql_change_ledger : '';
@@ -2518,7 +2549,7 @@ function run(argv) {
     // B27-04: Percent-encode every journal field into pure single-line ASCII separated by `|`
     // so paths containing newlines (`\n`), unit separators (`\x1f`), tabs, or spaces round-trip
     // losslessly without splitting in Bash `read`!
-    var fields = [j.target, j.backup, j.backup_id, phase, initState, stagedPath, stagedId, rbSlot, bundleP, reregP, prefsP, elecP, qlWork, qlLedger, uid, stageDir, stageDirId, repairInProg, qlRegIntent, baseCommitSeq, baseCommitEpoch, txId, editorsP];
+    var fields = [j.target, j.backup, j.backup_id, phase, initState, stagedPath, stagedId, rbSlot, bundleP, reregP, prefsP, elecP, qlWork, qlLedger, uid, stageDir, stageDirId, repairInProg, qlRegIntent, baseCommitSeq, baseCommitEpoch, txId, editorsP, supRolesP, supRolesFile];
     return 'OK|' + fields.map(function(v) { return encodeURIComponent(String(v)); }).join('|');
 }
 JXA_TXN
@@ -2542,6 +2573,7 @@ JXA_TXN
     local rec_target="" rec_backup="" rec_backup_id="" rec_phase="" rec_init_state="" rec_staged_path="" rec_staged_id="" rec_rb_slot=""
     local rec_bundle_p="false" rec_rereg_p="false" rec_prefs_p="false" rec_elec_p="false" rec_ql_work="" rec_ql_ledger="" rec_uid="" rec_stage_dir="" rec_stage_dir_id=""
     local rec_repair_in_prog="false" rec_ql_reg_intent="unknown" rec_ql_base_seq="" rec_ql_base_epoch="" rec_tx_id="" rec_editors_p="false"
+    local rec_sup_roles_p="false" rec_sup_roles_file=""
     local _txn_decoded_ok=false
     if {
         IFS= read -r -d '' rec_target &&
@@ -2566,13 +2598,15 @@ JXA_TXN
         IFS= read -r -d '' rec_ql_base_seq &&
         IFS= read -r -d '' rec_ql_base_epoch &&
         IFS= read -r -d '' rec_tx_id &&
-        IFS= read -r -d '' rec_editors_p
+        IFS= read -r -d '' rec_editors_p &&
+        IFS= read -r -d '' rec_sup_roles_p &&
+        IFS= read -r -d '' rec_sup_roles_file
     } < <(/usr/bin/perl -e '
         use strict; use warnings;
         my $raw = $ARGV[0];
         $raw =~ s/^OK\|// or exit 1;
         my @parts = split(/\|/, $raw, -1);
-        exit 1 unless @parts == 23;
+        exit 1 unless @parts == 25;
         binmode(STDOUT);
         for my $p (@parts) {
             $p =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
@@ -2797,16 +2831,24 @@ JXA_REC_PRESERVE_HELPER
             local identity_race_detected=false
             if bak_src=$(_resolve_verified_backup_src); then
                 if [ "$rec_phase" = "install" ]; then
-                    if [ -d "$bak_src/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                    local _has_ql_ledger=false
+                    if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
+                        _has_ql_ledger=true
+                    fi
+                    # R44 F-02: Honor persisted `ql_registration_intent=false` when neither repair
+                    # started nor a native ledger was written so pre-registration rollback never
+                    # triggers `lsregister -f` and risks overwriting split viewer roles!
+                    if [ -d "$bak_src/Contents/PlugIns/MarkdownPreview.appex" ] && { [ "$rec_ql_reg_intent" != "false" ] || [ "$rec_repair_in_prog" = "true" ] || [ "$_has_ql_ledger" = true ]; }; then
                         rec_rereg_p="true"
                     fi
-                    if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
+                    if [ "$_has_ql_ledger" = true ]; then
                         rec_prefs_p="true"
                         rec_elec_p="true"
                         rec_editors_p="true"
-                    elif [ "$rec_repair_in_prog" = "true" ] || { [ -n "$rec_ql_work" ] && [ -f "$rec_ql_work/editor-state-before.json" ]; }; then
-                        # R41 F-06: Keep editor recovery pending even when killed before the ledger
-                        # was written so post-reregistration editor takeovers are always reconciled!
+                    elif [ "$rec_repair_in_prog" = "true" ] || { [ "$rec_rereg_p" = "true" ] && [ -n "$rec_ql_work" ] && [ -f "$rec_ql_work/editor-state-before.json" ]; }; then
+                        # R41 F-06 & R44 F-02: Keep editor recovery pending when repair or registration
+                        # ran (or is indeterminate), while skipping unnecessary editor replay on pure
+                        # pre-registration bundle rollback!
                         rec_editors_p="true"
                     fi
                 fi
@@ -2984,7 +3026,7 @@ JXA_TXN_RB_FB
         fi
     fi
 
-    if [ "$rec_rereg_p" != "true" ] && [ "$rec_prefs_p" != "true" ] && [ "$rec_elec_p" != "true" ] && [ "$rec_editors_p" != "true" ] && [ "$rec_repair_in_prog" != "true" ]; then
+    if [ "$rec_rereg_p" != "true" ] && [ "$rec_prefs_p" != "true" ] && [ "$rec_elec_p" != "true" ] && [ "$rec_editors_p" != "true" ] && [ "$rec_repair_in_prog" != "true" ] && [ "$rec_sup_roles_p" != "true" ]; then
         if [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
             local rb_cur_id=""
             rb_cur_id=$(/usr/bin/stat -f '%d:%i' "$rec_rb_slot" 2>/dev/null || true)
@@ -3038,35 +3080,65 @@ JXA_TXN_RB_FB
     fi
     rec_uid="$effective_rec_uid"
 
-    # B16-03 & B18-01: Persist bundle_pending=false and complete pending re-registration and Quick Look
-    # preference/election rollback before starting any new installation snapshot! Verify rollback slot
-    # identity matches rec_staged_id before removal!
-    write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
-        "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || true
+    _checkpoint_txn_vendor() {
+        write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
+            "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+            "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" "$rec_sup_roles_p" "$rec_sup_roles_file"
+    }
+
+    _validate_vendor_superseded_roles_file() {
+        local p="$1"
+        [ -n "$p" ] && [ -f "$p" ] && [ ! -L "$p" ] || return 1
+        /usr/bin/perl -MJSON::PP -e '
+            use strict; use warnings;
+            open(my $fh, "<:raw", $ARGV[0]) or exit 1;
+            local $/ = undef; my $raw = <$fh>; close($fh);
+            my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+            exit 1 unless ref($obj) eq "HASH";
+            exit 1 unless defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers";
+            my $sv = $obj->{schemaVersion};
+            exit 1 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
+            my $roles = $obj->{roles};
+            exit 1 unless ref($roles) eq "HASH";
+            for my $uti (keys %$roles) {
+                exit 1 unless defined($uti) && length($uti) > 0 && ref($roles->{$uti}) eq "HASH";
+                for my $rk (keys %{$roles->{$uti}}) {
+                    exit 1 unless $rk eq "all" || $rk eq "viewer" || $rk eq "editor";
+                    my $v = $roles->{$uti}{$rk};
+                    exit 1 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                }
+            }
+            exit 0;
+        ' -- "$p" 2>/dev/null
+    }
+
+    _checkpoint_txn_vendor || true
 
     local all_post_ok=true
 
-    # R43 F-04: Evaluate user-scoped supersession BEFORE re-registration and editor reconciliation
-    # so an older rollback in directory A can never undo a newer explicit default-editor choice
-    # committed from directory B, while preserving newer roles through any required re-registration!
+    # R43 F-04 & R44 F-01: Evaluate user-scoped supersession BEFORE re-registration and editor
+    # reconciliation. Stop before registration on inconclusive coordination or failed capture;
+    # durably persist newer roles + `superseded_live_roles_pending=true` BEFORE `lsregister -f`;
+    # restore & verify readback after every attempt (including partial failures)!
     local rec_ed_sup_rc=1
     if [ -n "${rec_ql_base_seq:-}" ] || [ -n "${rec_ql_base_epoch:-}" ]; then
         rec_ed_sup_rc=0
         ql_rollback_superseded_by_later_commit "$rec_ql_base_seq" "$rec_ql_base_epoch" || rec_ed_sup_rc=$?
     fi
 
-    # R41 F-06, R42 F-03, R43 F-04 & R43 F-09: Complete pending LaunchServices/Quick Look re-registration
-    # FIRST before clearing no-ledger repair_in_progress, reconciling editors, or removing rollback_slot,
-    # handling exit 125 BEFORE deleting rec_tmp so captured logs and unresolved status survive!
     local rec_rereg_ran="false"
     if [ "$rec_rereg_p" = "true" ]; then
         if [ "$rec_ed_sup_rc" -eq 1 ] && [ -n "$rec_ql_work" ] && { [ -f "$rec_ql_work/editor-state-before.json" ] || { [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; }; }; then
             rec_editors_p="true"
         fi
         if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
-            local rec_live_roles_tmp="" rec_live_roles_file="" rec_live_helper=""
-            if [ "$rec_ed_sup_rc" -eq 0 ]; then
+            local can_run_rereg=true
+            local rec_live_helper=""
+            if [ "$rec_ed_sup_rc" -eq 2 ]; then
+                can_run_rereg=false
+                all_post_ok=false
+                printf 'Could not verify user-scoped editor coordination state before rollback re-registration; retaining %s without running lsregister.\n' "$txn_file" >&2
+            elif [ "$rec_ed_sup_rc" -eq 0 ]; then
                 if [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ -x "${FLUX_EDITOR_RECONCILE_BIN}" ]; then
                     rec_live_helper="$FLUX_EDITOR_RECONCILE_BIN"
                 elif [ -n "$rec_rb_slot" ] && [ -x "$rec_rb_slot/Contents/MacOS/FluxMarkdown" ]; then
@@ -3076,73 +3148,158 @@ JXA_TXN_RB_FB
                 elif [ -x "$target/Contents/MacOS/FluxMarkdown" ]; then
                     rec_live_helper="$target/Contents/MacOS/FluxMarkdown"
                 fi
-                if [ -n "$rec_live_helper" ]; then
-                    rec_live_roles_tmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-vendor-live-roles.XXXXXX")
+                if [ -z "$rec_live_helper" ]; then
+                    can_run_rereg=false
+                    all_post_ok=false
+                    printf 'Cannot capture newer Markdown roles before superseded rollback re-registration (no verified helper); retaining %s without running lsregister.\n' "$txn_file" >&2
+                elif _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
+                    if [ "$rec_sup_roles_p" != "true" ]; then
+                        rec_sup_roles_p="true"
+                        if ! _checkpoint_txn_vendor; then
+                            can_run_rereg=false
+                            all_post_ok=false
+                            printf 'Failed to persist superseded_live_roles_pending before re-registration; retaining %s.\n' "$txn_file" >&2
+                        fi
+                    fi
+                else
+                    local cap_dir=""
+                    if [ -n "$rec_stage_dir" ] && [ -d "$rec_stage_dir" ] && [ ! -L "$rec_stage_dir" ]; then
+                        cap_dir="$rec_stage_dir"
+                    elif [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ ! -L "$rec_ql_work" ]; then
+                        cap_dir="$rec_ql_work"
+                    else
+                        cap_dir=$(/usr/bin/dirname "$txn_file")
+                    fi
+                    local durable_sup_file="$cap_dir/superseded-live-roles.json"
+                    local cap_tmp=""
+                    cap_tmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-vendor-live-roles.XXXXXX")
                     local cap_lr_rc=0
-                    run_bounded_cmd_streams "$rec_live_roles_tmp/editor-state-before.json" "$rec_live_roles_tmp/editor-state-before.err" "$rec_live_helper" --default-md-roles || cap_lr_rc=$?
+                    run_bounded_cmd_streams "$cap_tmp/live-roles.out" "$cap_tmp/live-roles.err" "$rec_live_helper" --default-md-roles || cap_lr_rc=$?
                     if [ "$cap_lr_rc" -eq 125 ]; then
                         unresolved_child_ownership=true
                         keep_work_on_exit=true
-                        printf 'Interrupted rollback live-role capture left unresolved child ownership (rc=125); preserving %s and %s.\n' "$rec_live_roles_tmp" "$txn_file" >&2
+                        printf 'Interrupted rollback live-role capture left unresolved child ownership (rc=125); preserving %s and %s.\n' "$cap_tmp" "$txn_file" >&2
                         return 125
                     fi
-                    if [ "$cap_lr_rc" -eq 0 ] && [ -s "$rec_live_roles_tmp/editor-state-before.json" ]; then
-                        rec_live_roles_file="$rec_live_roles_tmp/editor-state-before.json"
-                    fi
-                fi
-            fi
-            local rec_tmp
-            rec_tmp=$(mktemp -d "${TMPDIR:-/tmp}/flux-vendor-rec.XXXXXX")
-            local ls_rc=0 pk_rc=0
-            run_bounded_cmd "$rec_tmp/rereg-ls.out" "$lsregister_bin" -f "$target" || ls_rc=$?
-            if [ "$ls_rc" -eq 0 ]; then
-                rec_rereg_ran="true"
-                run_bounded_cmd "$rec_tmp/rereg-pk.out" "$pluginkit_bin" -a "$target/Contents/PlugIns/MarkdownPreview.appex" || pk_rc=$?
-            fi
-            if [ "$ls_rc" -eq 125 ] || [ "$pk_rc" -eq 125 ]; then
-                unresolved_child_ownership=true
-                keep_work_on_exit=true
-                [ -n "$rec_live_roles_tmp" ] && rm -rf "$rec_live_roles_tmp" || true
-                printf 'Interrupted rollback re-registration left unresolved child ownership (ls=%s, pk=%s); preserving logs in %s and retaining %s.\n' "$ls_rc" "$pk_rc" "$rec_tmp" "$txn_file" >&2
-                return 125
-            fi
-            rm -rf "$rec_tmp" || true
-            if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
-                if [ "$rec_ed_sup_rc" -eq 0 ] && [ -n "$rec_live_roles_file" ]; then
-                    local live_ed_rc=0
-                    reconcile_interrupted_editor_state "$rec_live_roles_tmp" "" "false" "${rec_rb_slot:-}" "true" || live_ed_rc=$?
-                    if [ "$live_ed_rc" -eq 125 ]; then
-                        unresolved_child_ownership=true
-                        keep_work_on_exit=true
-                        printf 'Post-reregistration newer-role preservation left unresolved child ownership (rc=125); preserving %s and %s.\n' "$rec_live_roles_tmp" "$txn_file" >&2
-                        return 125
-                    fi
-                fi
-                [ -n "$rec_live_roles_tmp" ] && rm -rf "$rec_live_roles_tmp" || true
-                if [ "$rec_ed_sup_rc" -ne 0 ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ] && [ ! -L "$rec_ql_ledger" ]; then
-                    if ! invalidate_ledger_editors_restored "$rec_ql_ledger"; then
+                    if [ "$cap_lr_rc" -eq 0 ] && [ -s "$cap_tmp/live-roles.out" ] && /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+                        use strict; use warnings;
+                        my ($in_p, $out_p) = @ARGV;
+                        open(my $in, "<:raw", $in_p) or exit 1;
+                        local $/ = undef; my $raw = <$in>; close($in);
+                        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+                        exit 1 unless ref($obj) eq "HASH";
+                        exit 1 unless defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers";
+                        my $sv = $obj->{schemaVersion};
+                        exit 1 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
+                        my $roles = $obj->{roles};
+                        exit 1 unless ref($roles) eq "HASH";
+                        for my $uti (keys %$roles) {
+                            exit 1 unless defined($uti) && length($uti) > 0 && ref($roles->{$uti}) eq "HASH";
+                            for my $rk (keys %{$roles->{$uti}}) {
+                                exit 1 unless $rk eq "all" || $rk eq "viewer" || $rk eq "editor";
+                                my $v = $roles->{$uti}{$rk};
+                                exit 1 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                            }
+                        }
+                        my $tmp = "$out_p.tmp.$$";
+                        open(my $out, ">:raw", $tmp) or exit 1;
+                        print $out JSON::PP->new->utf8->canonical->encode($obj), "\n" or exit 1;
+                        $out->flush() and defined($out->sync()) or exit 1;
+                        close($out) or exit 1;
+                        rename($tmp, $out_p) or do { unlink($tmp); exit 1; };
+                    ' -- "$cap_tmp/live-roles.out" "$durable_sup_file" 2>/dev/null; then
+                        rm -rf "$cap_tmp" || true
+                        rec_sup_roles_file="$durable_sup_file"
+                        rec_sup_roles_p="true"
+                        if ! _checkpoint_txn_vendor; then
+                            can_run_rereg=false
+                            all_post_ok=false
+                            printf 'Failed to journal persisted newer-role snapshot before re-registration; retaining %s without running lsregister.\n' "$txn_file" >&2
+                        fi
+                    else
+                        rm -rf "$cap_tmp" || true
+                        can_run_rereg=false
                         all_post_ok=false
-                        printf 'Failed to invalidate pre-reregistration editorsRestored flag in %s; retaining recovery state.\n' "$rec_ql_ledger" >&2
+                        printf 'Failed to capture validated newer Markdown roles before superseded rollback re-registration (rc=%s); retaining %s without running lsregister.\n' "$cap_lr_rc" "$txn_file" >&2
                     fi
                 fi
-                rec_rereg_p="false"
-                # B22-05: Checkpoint cleared reregister_pending immediately BEFORE starting preference/editor rollback!
-                if ! write_rollback_txn_verified "false" "false" "$rec_prefs_p" "$rec_elec_p" \
-                    "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p"; then
-                    all_post_ok=false
-                    printf 'Failed to checkpoint completed re-registration in %s; retaining recovery state.\n' "$txn_file" >&2
+            fi
+
+            if [ "$can_run_rereg" = true ]; then
+                local rec_tmp
+                rec_tmp=$(mktemp -d "${TMPDIR:-/tmp}/flux-vendor-rec.XXXXXX")
+                local ls_rc=0 pk_rc=0
+                run_bounded_cmd "$rec_tmp/rereg-ls.out" "$lsregister_bin" -f "$target" || ls_rc=$?
+                if [ "$ls_rc" -eq 0 ]; then
+                    rec_rereg_ran="true"
+                    run_bounded_cmd "$rec_tmp/rereg-pk.out" "$pluginkit_bin" -a "$target/Contents/PlugIns/MarkdownPreview.appex" || pk_rc=$?
                 fi
-            else
-                [ -n "$rec_live_roles_tmp" ] && rm -rf "$rec_live_roles_tmp" || true
-                all_post_ok=false
-                printf 'Interrupted rollback re-registration failed (ls=%s, pk=%s); retaining %s.\n' "$ls_rc" "$pk_rc" "$txn_file" >&2
+                if [ "$ls_rc" -eq 125 ] || [ "$pk_rc" -eq 125 ]; then
+                    unresolved_child_ownership=true
+                    keep_work_on_exit=true
+                    # R44 F-01: NEVER delete durable $rec_sup_roles_file on exit 125!
+                    printf 'Interrupted rollback re-registration left unresolved child ownership (ls=%s, pk=%s); preserving logs in %s and retaining %s.\n' "$ls_rc" "$pk_rc" "$rec_tmp" "$txn_file" >&2
+                    return 125
+                fi
+                rm -rf "$rec_tmp" || true
+                if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
+                    if [ "$rec_ed_sup_rc" -ne 0 ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ] && [ ! -L "$rec_ql_ledger" ]; then
+                        if ! invalidate_ledger_editors_restored "$rec_ql_ledger"; then
+                            all_post_ok=false
+                            printf 'Failed to invalidate pre-reregistration editorsRestored flag in %s; retaining recovery state.\n' "$rec_ql_ledger" >&2
+                        fi
+                    fi
+                    rec_rereg_p="false"
+                    # B22-05: Checkpoint cleared reregister_pending immediately (retaining superseded_live_roles_pending=true until restored & verified!).
+                    if ! _checkpoint_txn_vendor; then
+                        all_post_ok=false
+                        printf 'Failed to checkpoint completed re-registration in %s; retaining recovery state.\n' "$txn_file" >&2
+                    fi
+                else
+                    # R44 F-01: On partial failure (e.g. lsregister succeeded then pluginkit failed),
+                    # immediately restore newer roles from durable $rec_sup_roles_file while RETAINING
+                    # both the durable file and `superseded_live_roles_pending=true` for retry!
+                    if [ "$ls_rc" -eq 0 ] && [ "$rec_sup_roles_p" = "true" ] && _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
+                        local partial_ed_rc=0
+                        reconcile_interrupted_editor_state "$rec_ql_work" "" "true" "${rec_rb_slot:-}" "true" "$rec_sup_roles_file" || partial_ed_rc=$?
+                        if [ "$partial_ed_rc" -eq 125 ]; then
+                            unresolved_child_ownership=true
+                            keep_work_on_exit=true
+                            return 125
+                        fi
+                    fi
+                    all_post_ok=false
+                    printf 'Interrupted rollback re-registration failed (ls=%s, pk=%s); retaining %s and preserved newer-role capture.\n' "$ls_rc" "$pk_rc" "$txn_file" >&2
+                fi
             fi
         else
             rec_rereg_p="false"
-            write_rollback_txn_verified "false" "false" "$rec_prefs_p" "$rec_elec_p" \
-                "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || all_post_ok=false
+            _checkpoint_txn_vendor || all_post_ok=false
+        fi
+    fi
+
+    # R44 F-01: Dedicated post-reregistration newer-role restoration & readback verification!
+    if [ "$rec_rereg_p" != "true" ] && [ "$rec_sup_roles_p" = "true" ]; then
+        if _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
+            local sup_ed_rc=0
+            reconcile_interrupted_editor_state "$rec_ql_work" "" "true" "${rec_rb_slot:-}" "true" "$rec_sup_roles_file" || sup_ed_rc=$?
+            if [ "$sup_ed_rc" -eq 125 ]; then
+                unresolved_child_ownership=true
+                keep_work_on_exit=true
+                return 125
+            elif [ "$sup_ed_rc" -eq 0 ]; then
+                rec_sup_roles_p="false"
+                if ! _checkpoint_txn_vendor; then
+                    all_post_ok=false
+                    printf 'Failed to checkpoint verified newer-role restoration in %s; retaining recovery state.\n' "$txn_file" >&2
+                fi
+            else
+                all_post_ok=false
+                printf 'Post-reregistration newer-role restoration/verification failed (rc=%s); retaining %s and %s.\n' "$sup_ed_rc" "$txn_file" "$rec_sup_roles_file" >&2
+            fi
+        else
+            all_post_ok=false
+            printf 'Persisted newer-role snapshot %s is missing or malformed; retaining %s.\n' "${rec_sup_roles_file:-<empty>}" "$txn_file" >&2
         fi
     fi
 
@@ -3331,17 +3488,15 @@ JXA_RIP_CMP
 
     if [ "$rec_editors_p" = "true" ] || [ "$rec_prefs_p" = "true" ] || [ "$rec_elec_p" = "true" ]; then
         if [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
-            # B05, F-02, R41 F-06 & R43 F-04: Only reconcile and clear `editors_pending` AFTER `rec_rereg_p` is clear,
-            # and skip obsolete editor rollback when superseded by a later committed install!
-            if [ "$rec_rereg_p" = "true" ]; then
+            # B05, F-02, R41 F-06, R43 F-04 & R44 F-01: Only reconcile and clear `editors_pending` AFTER
+            # `rec_rereg_p` AND `rec_sup_roles_p` are both clear!
+            if [ "$rec_rereg_p" = "true" ] || [ "$rec_sup_roles_p" = "true" ]; then
                 all_post_ok=false
             elif [ "$rec_ed_sup_rc" -eq 0 ]; then
                 printf 'Notice: Default Markdown editor rollback for %s superseded by a later committed installation; preserving newer user editor choice.\n' "$target" >&2
                 if [ "$rec_editors_p" = "true" ]; then
                     rec_editors_p="false"
-                    write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
-                        "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "false" || all_post_ok=false
+                    _checkpoint_txn_vendor || all_post_ok=false
                 fi
             elif [ "$rec_ed_sup_rc" -eq 2 ]; then
                 all_post_ok=false
@@ -3354,31 +3509,34 @@ JXA_RIP_CMP
                 fi
                 reconcile_interrupted_editor_state "$rec_ql_work" "$rec_ql_ledger" "false" "${rec_rb_slot:-}" "$force_ed" || ledger_ed_rc=$?
                 if [ "$ledger_ed_rc" -eq 125 ]; then
+                    unresolved_child_ownership=true
+                    keep_work_on_exit=true
                     return 125
                 elif [ "$ledger_ed_rc" -eq 0 ]; then
                     if [ "$rec_editors_p" = "true" ]; then
                         rec_editors_p="false"
-                        write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
-                            "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                            "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "false" || all_post_ok=false
+                        _checkpoint_txn_vendor || all_post_ok=false
                     fi
                 else
                     rec_editors_p="true"
                     all_post_ok=false
                 fi
             fi
-            # B17-05 & B20-05: Pass replay paths explicitly without mutating global $work, and treat
-            # malformed/unusable ledgers (rc=65) as incomplete recovery — NEVER discarding evidence or
-            # announcing recovery success!
+            # B17-05, B20-05 & R44 F-06: Pass replay paths explicitly without mutating global $work,
+            # short-circuit immediately on exit 125 (unresolved child ownership), and treat malformed
+            # ledgers (rc=65) as incomplete recovery!
             if [ "$rec_prefs_p" = "true" ]; then
                 local kp_rc=0
                 restore_ql_keys_if_changed "$rec_ql_work" "$rec_ql_ledger" "$rec_ql_work/ql-domain-before.plist" "ok" "$rec_ql_base_seq" "$rec_ql_base_epoch" || kp_rc=$?
-                if [ "$kp_rc" -eq 0 ]; then
+                if [ "$kp_rc" -eq 125 ]; then
+                    unresolved_child_ownership=true
+                    keep_work_on_exit=true
+                    printf 'Interrupted rollback Quick Look preference restoration left unresolved child ownership (rc=125); retaining %s and %s.\n' "$rec_ql_work" "$txn_file" >&2
+                    return 125
+                elif [ "$kp_rc" -eq 0 ]; then
                     rec_prefs_p="false"
                     # B22-05: Checkpoint cleared ql_prefs_pending immediately BEFORE election rollback!
-                    if ! write_rollback_txn_verified "false" "$rec_rereg_p" "false" "$rec_elec_p" \
-                        "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p"; then
+                    if ! _checkpoint_txn_vendor; then
                         all_post_ok=false
                         printf 'Failed to checkpoint completed preference recovery in %s; retaining recovery state.\n' "$txn_file" >&2
                     fi
@@ -3393,11 +3551,14 @@ JXA_RIP_CMP
             if [ "$rec_elec_p" = "true" ]; then
                 local ep_rc=0
                 restore_ql_election_if_changed "$rec_ql_work" "$rec_ql_ledger" "$rec_ql_base_seq" "$rec_ql_base_epoch" || ep_rc=$?
-                if [ "$ep_rc" -eq 0 ]; then
+                if [ "$ep_rc" -eq 125 ]; then
+                    unresolved_child_ownership=true
+                    keep_work_on_exit=true
+                    printf 'Interrupted rollback Quick Look election restoration left unresolved child ownership (rc=125); retaining %s and %s.\n' "$rec_ql_work" "$txn_file" >&2
+                    return 125
+                elif [ "$ep_rc" -eq 0 ]; then
                     rec_elec_p="false"
-                    write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "false" \
-                        "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || all_post_ok=false
+                    _checkpoint_txn_vendor || all_post_ok=false
                 elif [ "$ep_rc" -eq 65 ]; then
                     all_post_ok=false
                     printf 'Interrupted rollback Quick Look election ledger %s is malformed or unusable (rc=65); retaining %s and %s untouched without blind writes.\n' "$rec_ql_ledger" "$rec_ql_work" "$txn_file" >&2
@@ -3407,7 +3568,7 @@ JXA_RIP_CMP
                 fi
             fi
         elif [ "$rec_editors_p" = "true" ] && [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ -f "$rec_ql_work/editor-state-before.json" ]; then
-            if [ "$rec_rereg_p" = "true" ]; then
+            if [ "$rec_rereg_p" = "true" ] || [ "$rec_sup_roles_p" = "true" ]; then
                 all_post_ok=false
             elif [ "$rec_ed_sup_rc" -eq 0 ]; then
                 printf 'Notice: Default Markdown editor rollback for %s superseded by a later committed installation; preserving newer user editor choice.\n' "$target" >&2
@@ -3419,6 +3580,8 @@ JXA_RIP_CMP
                 local flat_ed_rc=0
                 reconcile_interrupted_editor_state "$rec_ql_work" "" "true" "${rec_rb_slot:-}" || flat_ed_rc=$?
                 if [ "$flat_ed_rc" -eq 125 ]; then
+                    unresolved_child_ownership=true
+                    keep_work_on_exit=true
                     return 125
                 elif [ "$flat_ed_rc" -eq 0 ]; then
                     rec_editors_p="false"
@@ -3436,8 +3599,9 @@ JXA_RIP_CMP
         fi
     fi
 
-    # F-02 & R41 F-06: Retain rollback slot helper binary until `rec_rereg_p`, `rec_editors_p`, and `rec_repair_in_prog` are ALL verified cleared!
-    if [ "$rec_rereg_p" != "true" ] && [ "$rec_editors_p" != "true" ] && [ "$rec_repair_in_prog" != "true" ] && [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
+    # F-02, R41 F-06 & R44 F-01: Retain rollback slot helper binary until `rec_rereg_p`, `rec_sup_roles_p`,
+    # `rec_editors_p`, and `rec_repair_in_prog` are ALL verified cleared!
+    if [ "$rec_rereg_p" != "true" ] && [ "$rec_sup_roles_p" != "true" ] && [ "$rec_editors_p" != "true" ] && [ "$rec_repair_in_prog" != "true" ] && [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
         local rb_slot_pdir2
         rb_slot_pdir2=$(/usr/bin/dirname "$rec_rb_slot")
         local rb_slot_pid2=""
@@ -3448,12 +3612,12 @@ JXA_RIP_CMP
         fi
     fi
 
-    if [ "$all_post_ok" = true ] && [ "$rec_rereg_p" = "false" ] && [ "$rec_prefs_p" = "false" ] && [ "$rec_elec_p" = "false" ] && [ "$rec_editors_p" = "false" ] && [ "$rec_repair_in_prog" = "false" ]; then
+    if [ "$all_post_ok" = true ] && [ "$rec_rereg_p" = "false" ] && [ "$rec_prefs_p" = "false" ] && [ "$rec_elec_p" = "false" ] && [ "$rec_editors_p" = "false" ] && [ "$rec_repair_in_prog" = "false" ] && [ "$rec_sup_roles_p" = "false" ]; then
         # B20-01: Persist and read back a terminal rollback record with all pending flags cleared
         # BEFORE deleting any staging directory or replay inputs! Retain inputs on persistence failure.
         if ! write_rollback_txn_verified "false" "false" "false" "false" \
             "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-            "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "false"; then
+            "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "false" "false" "$rec_sup_roles_file"; then
             printf 'Failed to persist terminal rollback completion record %s; retaining %s and replay inputs.\n' "$txn_file" "${rec_stage_dir:-$rec_ql_work}" >&2
             return 1
         fi
@@ -3473,9 +3637,7 @@ JXA_RIP_CMP
         printf 'Completed interrupted rollback re-registration and Quick Look preference recovery.\n' >&2
         return 0
     fi
-    write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
-        "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || true
+    _checkpoint_txn_vendor || true
     return 1
 }
 
@@ -3558,9 +3720,13 @@ reconcile_interrupted_editor_state() {
     local ed_require_file="$3"
     local ed_rb_slot="${4:-}"
     local ed_force_reconcile="${5:-false}"
+    local ed_override_baseline_file="${6:-}"
     local ed_baseline_file=""
     local ed_mode=""
-    if [ -n "$ed_ledger" ] && [ -f "$ed_ledger" ] && [ ! -L "$ed_ledger" ]; then
+    if [ -n "$ed_override_baseline_file" ] && [ -f "$ed_override_baseline_file" ] && [ ! -L "$ed_override_baseline_file" ]; then
+        ed_baseline_file="$ed_override_baseline_file"
+        ed_mode="flat"
+    elif [ -n "$ed_ledger" ] && [ -f "$ed_ledger" ] && [ ! -L "$ed_ledger" ]; then
         ed_baseline_file="$ed_ledger"
         ed_mode="ledger"
     elif [ -n "$ed_work" ] && [ -f "$ed_work/editor-state-before.json" ] && [ ! -L "$ed_work/editor-state-before.json" ]; then
@@ -4181,11 +4347,14 @@ function run(argv) {
         var errData = $.NSData.dataWithContentsOfFile(errFile);
         var outStr = (outData && !outData.isNil()) ? (ObjC.unwrap($.NSString.alloc.initWithDataEncoding(outData, $.NSUTF8StringEncoding)) || '') : '';
         var errStr = (errData && !errData.isNil()) ? (ObjC.unwrap($.NSString.alloc.initWithDataEncoding(errData, $.NSUTF8StringEncoding)) || '') : '';
-        if (fm.fileExistsAtPath(outFile)) fm.removeItemAtPathError(outFile, null);
-        if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
         if (st === 125 || fm.fileExistsAtPath(unresolvedMarker)) {
+            // R44 F-06: Preserve out/err captures AND record unresolvedMarker so the shell caller
+            // always sees rc=125 instead of osascript's uncaught-exception status 1!
+            $.NSString.stringWithString('unresolved\n').writeToFileAtomicallyEncodingError(unresolvedMarker, true, $.NSUTF8StringEncoding, null);
             throw Error('UNRESOLVED_CHILD_OWNERSHIP: rollback child group still running');
         }
+        if (fm.fileExistsAtPath(outFile)) fm.removeItemAtPathError(outFile, null);
+        if (fm.fileExistsAtPath(errFile)) fm.removeItemAtPathError(errFile, null);
         return { status: st, output: outStr + '\n' + errStr, timedOut: st === 124 };
     }
     function readLivePlist(outPath) {
@@ -5322,6 +5491,9 @@ JXA_RESTORE_EXCL
             printf 'Retaining staging path %s untouched because live cleanup verification failed (rc=%s).\n' "$owned_work" "$final_clean_rc" >&2
         fi
     fi
+    if [ "$unresolved_child_ownership" = true ] && [ "${signal_exit:-0}" -eq 0 ]; then
+        status=125
+    fi
     release_lock
     exit "$status"
 }
@@ -5970,6 +6142,16 @@ if [ "$editor_supports_roles" = true ]; then
         fi
     fi
     rm -f "$editor_roles_out" "$editor_roles_err" || true
+    # R44 F-02: When the staged binary supports `--default-md-roles`, NEVER silently fall back to
+    # flat `--default-md-state` (which only reports `.all` and can drop split viewer roles after a
+    # timeout/error!). Fail closed before placement or registration!
+    if [ "$editor_baseline_persisted" != true ]; then
+        printf 'Failed to capture verified role-aware default Markdown editor baseline via --default-md-roles (rc=%s); refusing fallback to flat .all-only map.\n' "$editor_roles_rc" >&2
+        if [ "$editor_roles_rc" -ne 0 ]; then
+            exit "$editor_roles_rc"
+        fi
+        exit 1
+    fi
 fi
 
 if [ "$editor_baseline_persisted" != true ]; then

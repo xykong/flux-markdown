@@ -637,6 +637,10 @@ class Round43ScriptsHardeningTests(unittest.TestCase):
             shims = tmp / "shims"
             _make_exec(shims / "codesign", "#!/bin/sh\nexit 0\n")
             _make_exec(shims / "qlmanage", "#!/bin/sh\nexit 0\n")
+            # R44 F-03: Block both duti and swift default-handler tools inside shims so real
+            # LSSetDefaultRoleHandlerForContentType can never run even if invoked accidentally.
+            _make_exec(shims / "duti", "#!/bin/sh\necho 'duti blocked in test' >&2\nexit 99\n")
+            _make_exec(shims / "swift", "#!/bin/sh\necho 'swift blocked in test' >&2\nexit 99\n")
             _make_exec(
                 shims / "open",
                 '#!/bin/bash\nack=""; ev=""; app=""; args=(); sa=0\n'
@@ -679,7 +683,7 @@ class Round43ScriptsHardeningTests(unittest.TestCase):
 
             # Run 1: Fresh install killed right after lsregister (roles now com.xykong.Markdown)!
             r1 = subprocess.run(
-                ["/bin/bash", str(dev_script), "Debug", "true", "development", str(src_app)],
+                ["/bin/bash", str(dev_script), "--preserve-default-editor", "Debug", "true", "development", str(src_app)],
                 cwd=str(ROOT), env=dict(base_env, FLUX_TEST_KILL_AFTER_LSREGISTER="1"),
                 capture_output=True, text=True, timeout=30,
             )
@@ -688,7 +692,7 @@ class Round43ScriptsHardeningTests(unittest.TestCase):
 
             # Run 2: Recovery killed IMMEDIATELY after isolating `.flux-unconfirmed-rollback-<pid>.app`!
             r2 = subprocess.run(
-                ["/bin/bash", str(dev_script), "Debug", "true", "development", str(src_app)],
+                ["/bin/bash", str(dev_script), "--preserve-default-editor", "Debug", "true", "development", str(src_app)],
                 cwd=str(ROOT), env=dict(base_env, FLUX_TEST_KILL_AFTER_ABSENT_ISOLATION="1"),
                 capture_output=True, text=True, timeout=30,
             )
@@ -704,7 +708,7 @@ class Round43ScriptsHardeningTests(unittest.TestCase):
 
             # Run 3: WITHOUT FLUX_EDITOR_RECONCILE_BIN override -> recovers helper, restores roles, cleans up & installs!
             r3 = subprocess.run(
-                ["/bin/bash", str(dev_script), "Debug", "true", "development", str(src_app)],
+                ["/bin/bash", str(dev_script), "--preserve-default-editor", "Debug", "true", "development", str(src_app)],
                 cwd=str(ROOT), env=base_env,
                 capture_output=True, text=True, timeout=30,
             )
@@ -1373,7 +1377,8 @@ console.log('OK');
                 check=True, capture_output=True, text=True, timeout=120,
             )
 
-            # F-17: Create an anonymous pipe filled completely to capacity (never drained!) and attach as stderr!
+            # F-17 & R44 F-30: Create an anonymous pipe filled completely to capacity (never drained!)
+            # and attach as stderr, running every probe inside ScopedProcessGroup so timeouts kill & reap!
             def run_with_full_stderr(argv: list[str], env_extra: dict[str, str]) -> int:
                 r_fd, w_fd = os.pipe()
                 try:
@@ -1385,16 +1390,17 @@ console.log('OK');
                         except BlockingIOError:
                             break
                     os.set_blocking(w_fd, True)
-                    proc = subprocess.Popen(
-                        argv,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=w_fd,
-                        env=_clean_git_env(**env_extra),
-                    )
-                    os.close(w_fd)
-                    w_fd = -1
-                    return proc.wait(timeout=8.0)
+                    with ql_test_isolation.ScopedProcessGroup() as spg:
+                        proc = spg.popen(
+                            argv,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=w_fd,
+                            env=_clean_git_env(**env_extra),
+                        )
+                        os.close(w_fd)
+                        w_fd = -1
+                        return proc.wait(timeout=8.0)
                 finally:
                     if w_fd >= 0:
                         os.close(w_fd)

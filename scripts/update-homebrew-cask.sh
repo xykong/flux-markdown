@@ -41,8 +41,17 @@ format_resume_manual_command() {
     printf '(cd %s && HOMEBREW_TAP_DIR=%s %s --resume-manual %s)' "$quoted_repo" "$quoted_dir" "$quoted_script" "$quoted_ver"
 }
 
-# B32-04: Validate GIT_INDEX_FILE separately for the tap checkout (and producing checkout when
-# inside git) BEFORE any inspection, manual recovery, or ref updates!
+# B32-04 & R44 F-07: Reject ALL inherited Git repository-redirection environment variables BEFORE
+# any source or tap git operations, validate GIT_INDEX_FILE, and verify physical roots independently
+# with clean unredirected Git environments so --resume-manual can never commit into another clone!
+for _git_redirect_var in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE; do
+    if [ "${!_git_redirect_var+x}" = "x" ] && [ -n "${!_git_redirect_var}" ]; then
+        echo "❌ Error: Redirected Git environment variable ${_git_redirect_var} is not supported during Homebrew cask updates; unset ${_git_redirect_var} and retry." >&2
+        exit 1
+    fi
+done
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE
+
 if [ -n "${GIT_INDEX_FILE:-}" ]; then
     if git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
         require_default_git_index_for_repo "$REPO_ROOT" "Homebrew cask update (source checkout)"
@@ -53,6 +62,26 @@ if [ -n "${GIT_INDEX_FILE:-}" ]; then
         echo "❌ Error: Custom GIT_INDEX_FILE=${GIT_INDEX_FILE} is not supported during Homebrew cask updates; unset GIT_INDEX_FILE and retry." >&2
         exit 1
     fi
+fi
+
+# Verify physical repository root binding for both source checkout (when inside git) and tap checkout.
+verify_unredirected_repo_root() {
+    local target_dir="$1"
+    local label="$2"
+    [ -d "$target_dir" ] || return 0
+    local phys_dir git_top phys_top
+    phys_dir=$(cd "$target_dir" && pwd -P) || return 1
+    git_top=$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_INDEX_FILE -u GIT_GRAFT_FILE git -C "$phys_dir" rev-parse --show-toplevel 2>/dev/null || true)
+    [ -n "$git_top" ] || return 0
+    phys_top=$(cd "$git_top" && pwd -P) || return 1
+    if [ "$phys_top" != "$phys_dir" ]; then
+        echo "❌ Error: ${label} physical root (${phys_dir}) disagrees with git toplevel (${phys_top}); refusing redirected checkout." >&2
+        exit 1
+    fi
+}
+verify_unredirected_repo_root "$REPO_ROOT" "Homebrew cask update (source checkout)"
+if [ -d "$TAP_DIR" ]; then
+    verify_unredirected_repo_root "$TAP_DIR" "Homebrew cask update (tap repository)"
 fi
 
 while [ "$#" -gt 0 ]; do

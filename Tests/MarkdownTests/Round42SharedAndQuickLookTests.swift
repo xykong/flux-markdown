@@ -39,12 +39,10 @@ final class Round42SharedAndQuickLookTests: XCTestCase {
     private var openedWindows: [NSWindow] = []
     private var openedReportWindows: [IncidentReportWindow] = []
     private var isolatedDefaultSuites: [String] = []
-    private var savedJourneySnapshot: Data?
 
     override func setUp() {
         super.setUp()
         isolation = TestEnvironmentIsolationGuard(label: "r42-shared")
-        savedJourneySnapshot = UserDefaults.standard.data(forKey: "ReadingJourneyRecordsV1")
         PrivateFileWriter.beforeReplaceExchangeHookForTesting = nil
         PrivateFileWriter.rollbackSwapHookForTesting = nil
         PrivateFileWriter.preserveDisplacedHookForTesting = nil
@@ -83,11 +81,6 @@ final class Round42SharedAndQuickLookTests: XCTestCase {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
-        if let savedJourneySnapshot {
-            UserDefaults.standard.set(savedJourneySnapshot, forKey: "ReadingJourneyRecordsV1")
-        } else {
-            UserDefaults.standard.removeObject(forKey: "ReadingJourneyRecordsV1")
-        }
         PrivateFileWriter.beforeReplaceExchangeHookForTesting = nil
         PrivateFileWriter.rollbackSwapHookForTesting = nil
         PrivateFileWriter.preserveDisplacedHookForTesting = nil

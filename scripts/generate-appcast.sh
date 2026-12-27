@@ -289,11 +289,27 @@ if candidate is not None:
         sys.exit(f"❌ Error: Unreadable release manifest {candidate}: {exc}")
     if not isinstance(manifest, dict) or manifest.get("version") != version:
         sys.exit(f"❌ Error: Release manifest {candidate} version disagrees with v{version}; refusing appcast generation.")
-    dmg_path = manifest.get("dmg_path")
     sha_map = manifest.get("sha256")
-    expected_sha = sha_map.get(dmg_path) if isinstance(dmg_path, str) and isinstance(sha_map, dict) else None
+    if not isinstance(sha_map, dict):
+        sys.exit(f"❌ Error: Release manifest {candidate} is missing a valid sha256 map; refusing appcast generation.")
+    # R44 F-08: Mirror release-manifest.py & verify-release-correction.py canonical DMG resolution:
+    # honor explicit `dmg_path` when present, and fall back to a unique `.dmg` entry in `sha256`
+    # ONLY when top-level `dmg_path` is absent (rejecting ambiguous 2+ DMGs or mismatched paths).
+    if "dmg_path" in manifest and manifest.get("dmg_path") is not None:
+        dmg_path = manifest.get("dmg_path")
+        if not isinstance(dmg_path, str) or not dmg_path.strip():
+            sys.exit(f"❌ Error: Release manifest {candidate} has invalid dmg_path ({dmg_path!r}); refusing appcast generation.")
+    else:
+        dmg_keys = [k for k in sha_map.keys() if isinstance(k, str) and k.endswith(".dmg")]
+        if len(dmg_keys) != 1:
+            sys.exit(
+                f"❌ Error: Release manifest {candidate} omits dmg_path and has {len(dmg_keys)} .dmg entries "
+                f"in sha256 ({dmg_keys!r}); refusing appcast generation."
+            )
+        dmg_path = dmg_keys[0]
+    expected_sha = sha_map.get(dmg_path)
     if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
-        sys.exit(f"❌ Error: Release manifest {candidate} is missing a valid DMG SHA-256 digest; refusing appcast generation.")
+        sys.exit(f"❌ Error: Release manifest {candidate} is missing a valid DMG SHA-256 digest for {dmg_path!r}; refusing appcast generation.")
     if actual_sha != expected_sha:
         sys.exit(
             f"❌ Error: Private DMG snapshot SHA-256 ({actual_sha}) disagrees with verified release manifest "

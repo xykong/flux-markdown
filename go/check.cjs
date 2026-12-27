@@ -276,19 +276,26 @@ function extractActiveLocalScripts(htmlPath) {
   const dir = path.dirname(path.resolve(htmlPath));
   const rawHtml = fs.readFileSync(htmlPath, 'utf8');
   const scriptTags = parseActiveScriptTags(rawHtml, htmlPath);
-  const resolvedPaths = [];
+  const blockingPaths = [];
+  const deferredPaths = [];
   const seenResolved = new Set();
 
   for (const tag of scriptTags) {
     if (tag.attrs.has('nomodule')) {
       throw new Error(`Inert nomodule <script> tag is not allowed in ${htmlPath}`);
     }
+    if (tag.attrs.has('async')) {
+      throw new Error(`Ambiguous async <script> loading order is not allowed in ${htmlPath}`);
+    }
+    let isModule = false;
     if (tag.attrs.has('type')) {
       // B27-51: HTML classic-script MIME check matches the ENTIRE ASCII-trimmed type string
       // without parameters (e.g. `text/javascript; charset=utf-8` is left inert by browsers!).
       const rawType = String(tag.attrs.get('type') || '').replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
       if (rawType !== '') {
-        if (!EXECUTABLE_JS_SCRIPT_MIME_TYPES.has(rawType.toLowerCase())) {
+        if (rawType.toLowerCase() === 'module') {
+          isModule = true;
+        } else if (!EXECUTABLE_JS_SCRIPT_MIME_TYPES.has(rawType.toLowerCase())) {
           throw new Error(`Unsupported or inert <script type="${rawType}"> is not allowed in ${htmlPath}`);
         }
       }
@@ -364,9 +371,16 @@ function extractActiveLocalScripts(htmlPath) {
       throw new Error(`Duplicate <script> reference in ${htmlPath}: ${rawSrc}`);
     }
     seenResolved.add(fullPath);
-    resolvedPaths.push(fullPath);
+    // R44 F-18: Model real HTML5 execution order — blocking classic scripts execute in document
+    // order BEFORE deferred/module scripts (never in raw source order when mixed).
+    if (tag.attrs.has('defer') || isModule) {
+      deferredPaths.push(fullPath);
+    } else {
+      blockingPaths.push(fullPath);
+    }
   }
 
+  const resolvedPaths = [...blockingPaths, ...deferredPaths];
   if (resolvedPaths.length === 0) {
     throw new Error(`No active executable local <script src="..."> tag found in ${htmlPath}`);
   }

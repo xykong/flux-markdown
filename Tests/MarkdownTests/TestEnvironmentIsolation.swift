@@ -13,6 +13,7 @@ final class TestEnvironmentIsolationGuard {
     let defaults: UserDefaults
     let preference: AppearancePreference
     let updateDiagnostics: UpdateDiagnostics
+    let readingJourneyStore: ReadingJourneyStore
 
     private let savedPrefProvider: () -> AppearancePreference
     private let savedLanguageProvider: () -> String
@@ -26,6 +27,7 @@ final class TestEnvironmentIsolationGuard {
     private let savedQLLedgerEnv: String?
     private let savedQLGlobalLockURL: URL?
     private let savedMaterialSpillDir: URL?
+    private let savedReadingJourneyStore: ReadingJourneyStore?
 
     enum IsolationSetupError: Error, Equatable {
         case directoryCreationFailed(String)
@@ -86,6 +88,8 @@ final class TestEnvironmentIsolationGuard {
         pref.applyObservedLanguage = { _ in }
         self.preference = pref
         self.updateDiagnostics = UpdateDiagnostics(defaults: localDefaults)
+        let journeyStore = ReadingJourneyStore(defaults: localDefaults)
+        self.readingJourneyStore = journeyStore
 
         self.savedPrefProvider = ErrorFeedback.preferenceProvider
         self.savedLanguageProvider = DiagnosticEnvironment.defaultLanguageProvider
@@ -99,6 +103,7 @@ final class TestEnvironmentIsolationGuard {
         self.savedQLLedgerEnv = getenv("FLUX_QL_CHANGE_LEDGER").map { String(cString: $0) }
         self.savedQLGlobalLockURL = QuickLookRegistration.globalRepairLockURLForTesting
         self.savedMaterialSpillDir = FeedbackMaterialWindow.spillDirectoryForTesting
+        self.savedReadingJourneyStore = ReadingJourneyStore.sharedOverrideForTesting
 
         ErrorFeedback.preferenceProvider = { pref }
         DiagnosticEnvironment.defaultLanguageProvider = { pref.uiLanguage }
@@ -114,6 +119,7 @@ final class TestEnvironmentIsolationGuard {
         QuickLookRegistration.defaultLedgerURLForTesting = root.appendingPathComponent("QuickLookRepairLedger.json")
         QuickLookRegistration.globalRepairLockURLForTesting = root.appendingPathComponent("QuickLookRepairGlobal.lock")
         FeedbackMaterialWindow.spillDirectoryForTesting = root.appendingPathComponent("FeedbackMaterialSpill", isDirectory: true)
+        ReadingJourneyStore.sharedOverrideForTesting = journeyStore
     }
 
     func tearDown() {
@@ -133,6 +139,7 @@ final class TestEnvironmentIsolationGuard {
         }
         QuickLookRegistration.globalRepairLockURLForTesting = savedQLGlobalLockURL
         FeedbackMaterialWindow.spillDirectoryForTesting = savedMaterialSpillDir
+        ReadingJourneyStore.sharedOverrideForTesting = savedReadingJourneyStore
         UserDefaults().removePersistentDomain(forName: suiteName)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
         try? FileManager.default.removeItem(at: rootDirectory)

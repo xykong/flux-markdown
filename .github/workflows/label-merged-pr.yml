@@ -1064,7 +1064,40 @@ jobs:
             // so reverted commit/PR titles never trigger pending-release while independent affirmative clauses survive.
             const revertQuotedTitleRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\s+(?:(?:of|the|a|an)\s+)?(?:(?:pr|pull\s+request|commit|merge|patch|change|fix|hotfix)\s+)?(?:(?:#\d+|[0-9a-f]{6,40})\s+)?(?:\(\s*)?(?:"(?:\\.|[^"\\\n]){1,300}"|'(?:\\.|[^'\\\n]){1,300}'|“[^”\n]{1,300}”|‘[^’\n]{1,300}’)(?:\s*\))?/gi;
             const revertParenTitleRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\s+(?:(?:of|the|a|an)\s+)?(?:(?:pr|pull\s+request|commit|merge|patch|change|fix|hotfix)\s+)?(?:(?:#\d+|[0-9a-f]{6,40})\s*)?\([^()\n]{1,300}\)/gi;
-            const unquotedRevertClauseRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\b(?:\s+[^.;!?,]{0,120})?(?:\b(?:that|which|who)\b(?:\s+[^.;!?,]{0,40})?|:)?\s*$/i;
+            const revertVerbStartRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\b/gi;
+            // R43 F-13 & R44 F-17: Match unquoted revert clauses including nonrestrictive relative
+            // clauses (`, which fixed #47`), while splitting coordinated affirmative predicates after
+            // an already-completed reverted issue reference (`reverts a commit fixing #23 and fixes #24`).
+            const isGovernedByUnquotedRevert = (clausePrefix, matchedText) => {
+              let lastRevert = null;
+              revertVerbStartRe.lastIndex = 0;
+              for (const m of clausePrefix.matchAll(revertVerbStartRe)) {
+                lastRevert = m;
+              }
+              if (!lastRevert) return false;
+              const afterRevert = clausePrefix.slice(lastRevert.index + lastRevert[0].length);
+              // If an earlier closing verb + issue ref appears inside `afterRevert` followed by an
+              // independent coordinated predicate (`and fixes #24`, `, and resolves #24`), do NOT let
+              // the earlier revert swallow the coordinated affirmative predicate!
+              const coordAfterIssue = afterRevert.match(
+                /\b(close[sd]?|closing|fix(?:e[sd])?|fixing|resolve[sd]?|resolving|refs?|tracks?)\s+#\d+\b([\s\S]*)$/i
+              );
+              if (coordAfterIssue) {
+                const priorVerb = coordAfterIssue[1].toLowerCase();
+                const tail = coordAfterIssue[2];
+                if (/^\s*,?\s*\band\b(?:\s+(?:also|now|properly|cleanly|fully|directly|instead|actually))*\s*$/i.test(tail)) {
+                  const matchedVerb = (matchedText.match(/^([a-z]+)/i)?.[1] || '').toLowerCase();
+                  const priorIsParticiple = priorVerb.endsWith('ing');
+                  const matchedIsPresentFinite = /^(?:close|closes|fix|fixes|resolve|resolves|ref|refs|track|tracks)$/.test(matchedVerb);
+                  const hasCommaBeforeAnd = /^\s*,\s*\band\b/i.test(tail);
+                  const hasRelativeBeforePrior = /\b(?:that|which|who)\b/i.test(afterRevert.slice(0, coordAfterIssue.index));
+                  if (priorIsParticiple || hasCommaBeforeAnd || (matchedIsPresentFinite && !hasRelativeBeforePrior)) {
+                    return false;
+                  }
+                }
+              }
+              return /^(?:\s+[^.;!?,]{0,120})?(?:(?:,\s*)?\b(?:that|which|who)\b(?:\s+[^.;!?,]{0,40})?|:)?\s*$/i.test(afterRevert);
+            };
             const issueSet = new Set();
             for (const rawParagraph of proseParagraphs) {
               const paragraph = rawParagraph
@@ -1180,10 +1213,10 @@ jobs:
                 if (interrogativeOrUncertainRe.test(uncertainClausePrefix) || trailingUncertainRe.test(uncertainClauseSuffix)) {
                   continue;
                 }
-                // R43 F-13: Exclude closing verbs governed by an unquoted revert clause in the
-                // active clause (e.g. `This change reverts the patch that fixes #42`), while
-                // preserving independent affirmative clauses after contrast conjunctions (`but`).
-                if (unquotedRevertClauseRe.test(uncertainClausePrefix)) {
+                // R43 F-13 & R44 F-17: Exclude closing verbs governed by an unquoted revert clause
+                // (including `, which fixed #47`), while preserving independent coordinated predicates
+                // (`reverts a commit fixing #23 and fixes #24`) and contrast clauses (`but`).
+                if (isGovernedByUnquotedRevert(uncertainClausePrefix, match[0])) {
                   continue;
                 }
                 // B21-18: Handle affirmative paired additive clauses (`not only fixes #12 but also resolves #13`)

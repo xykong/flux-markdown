@@ -59,7 +59,12 @@ extension NSDocumentController: DocumentOpening {}
 
 final class ReadingJourneyStore:ObservableObject {
     struct Entry: Codable { let path: String; var state: ReadingSnapshot; var url: URL { URL(fileURLWithPath:path) } }
-    static let shared=ReadingJourneyStore()
+    private static let _defaultShared=ReadingJourneyStore()
+    /// R44 F-29: Optional isolated store override installed by `TestEnvironmentIsolationGuard`
+    /// so XCTests never read or mutate `UserDefaults.standard` (`readingSnapshots.v1`) or
+    /// process-wide navigation state across tests.
+    static var sharedOverrideForTesting: ReadingJourneyStore?
+    static var shared: ReadingJourneyStore { sharedOverrideForTesting ?? _defaultShared }
     static let changed=Notification.Name("FluxMarkdown.readingJourneyChanged")
     static let restore=Notification.Name("FluxMarkdown.restoreReadingSnapshot")
     private func changed() {objectWillChange.send();NotificationCenter.default.post(name:Self.changed,object:nil)}
@@ -270,18 +275,17 @@ final class ReadingJourneyStore:ObservableObject {
 }
 
 final class ReadingJourneyBridge {
-    static func options(canonicalPath: String) -> [String: Any] {
+    static func options(canonicalPath: String, store: ReadingJourneyStore = .shared) -> [String: Any] {
         var options: [String: Any] = ["documentId": ReadingJourneyStore.documentID(canonicalPath: canonicalPath)]
-        if let state = ReadingJourneyStore.shared.state(canonicalPath: canonicalPath) {
+        if let state = store.state(canonicalPath: canonicalPath) {
             options["readingState"] = state.object
         }
         return options
     }
-    static func options(for url:URL)->[String:Any] {
-        options(canonicalPath: ReadingJourneyStore.path(url))
+    static func options(for url:URL, store: ReadingJourneyStore = .shared)->[String:Any] {
+        options(canonicalPath: ReadingJourneyStore.path(url), store: store)
     }
-    static func update(_ webView:WKWebView) {
-        let store=ReadingJourneyStore.shared
+    static func update(_ webView:WKWebView, store: ReadingJourneyStore = .shared) {
         webView.callAsyncJavaScript("window.updateReadingNavigation?.(back,forward)",arguments:["back":store.canBack,"forward":store.canForward],in:nil,in:.page,completionHandler:nil)
     }
     static func restore(_ webView:WKWebView,canonicalPath:String,store:ReadingJourneyStore = .shared) {
@@ -293,12 +297,12 @@ final class ReadingJourneyBridge {
         let key = canonicalPath ?? ReadingJourneyStore.path(url)
         restore(webView, canonicalPath: key, store: store)
     }
-    static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true) {
+    static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true,store:ReadingJourneyStore = .shared) {
         guard RendererBridgePolicy.accepts(message) else { return }
-        handleBody(message.body, webView: message.webView, url: url, canonicalPath: canonicalPath, generation: generation, allowNavigation: allowNavigation, allowSave: allowSave, allowSynchronousPathResolution: allowSynchronousPathResolution)
+        handleBody(message.body, webView: message.webView, url: url, canonicalPath: canonicalPath, generation: generation, allowNavigation: allowNavigation, allowSave: allowSave, allowSynchronousPathResolution: allowSynchronousPathResolution, store: store)
     }
 
-    static func handleBody(_ rawBody:Any,webView:WKWebView?,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true) {
+    static func handleBody(_ rawBody:Any,webView:WKWebView?,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true,store:ReadingJourneyStore = .shared) {
         // QS-06: Validate message shape and `generation` BEFORE computing expected document ID so
         // stale callbacks from a previous document never trigger synchronous symlink resolution for
         // the next file on the main thread; when `allowSynchronousPathResolution` is false (Quick Look),
@@ -318,7 +322,6 @@ final class ReadingJourneyBridge {
         }
         let expectedDocID = ReadingJourneyStore.documentID(canonicalPath: resolvedCanonical)
         guard body["documentId"] as? String == expectedDocID else { return }
-        let store=ReadingJourneyStore.shared
         switch action {
         case "save":
             if allowSave, let state=body["state"].flatMap(ReadingSnapshot.init(body:)){
@@ -330,6 +333,6 @@ final class ReadingJourneyBridge {
         case "availability":break
         default:return
         }
-        if let webView{update(webView)}
+        if let webView{update(webView, store: store)}
     }
 }

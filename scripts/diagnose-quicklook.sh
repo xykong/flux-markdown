@@ -638,6 +638,7 @@ scalar() {
 PLISTBUDDY_BIN="${FLUX_DIAG_PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}"
 SW_VERS_BIN="${FLUX_DIAG_SW_VERS_BIN:-/usr/bin/sw_vers}"
 UNAME_BIN="${FLUX_DIAG_UNAME_BIN:-/usr/bin/uname}"
+DEFAULTS_BIN="${FLUX_DIAG_DEFAULTS_BIN:-/usr/bin/defaults}"
 CODESIGN_BIN="${FLUX_DIAG_CODESIGN_BIN:-/usr/bin/codesign}"
 SPCTL_BIN="${FLUX_DIAG_SPCTL_BIN:-/usr/sbin/spctl}"
 
@@ -799,16 +800,107 @@ else:
 PY_MOCK_ORD
     )
 else
+    # R44 F-20: Capture `defaults export <domain> -` into a pre-created regular file under the
+    # bounded supervisor, verify nonblocking O_NOFOLLOW + regular file + original (dev, ino)
+    # identity + 4 MiB ceiling, and run plist parsing under the same bounded supervisor so a
+    # FIFO replacement, forged replacement file, or oversized export never hangs or OOMs.
     order_plist_tmp=$(mktemp) || order_plist_tmp=""
-    if [ -n "$order_plist_tmp" ]; then
+    order_plist_err=$(mktemp) || order_plist_err=""
+    if [ -n "$order_plist_tmp" ] && [ -n "$order_plist_err" ]; then
+        order_orig_id=$(/usr/bin/perl -e 'my @st = lstat($ARGV[0]) or exit 1; print "$st[0]:$st[1]";' -- "$order_plist_tmp" 2>/dev/null || true)
         ACTIVE_TMP_OUT="$order_plist_tmp"
-        if run_bounded_status /usr/bin/defaults export com.apple.preferences.extensions.QuickLook "$order_plist_tmp"; then
-            first_order_result=$(/usr/bin/python3 - "$order_plist_tmp" <<'PY_LIVE_ORD' 2>/dev/null || echo "unknown"
-import plistlib, re, sys
-from pathlib import Path
+        ACTIVE_TMP_ERR="$order_plist_err"
+        export_rc=0
+        /usr/bin/perl -e "$PERL_DIAG_SUPERVISOR" -- "$CMD_TIMEOUT" "$order_plist_tmp" "$order_plist_err" "$DEFAULTS_BIN" export com.apple.preferences.extensions.QuickLook - &
+        ACTIVE_SUPERVISOR_PID=$!
+        ACTIVE_SUPERVISOR_LSTART=$(_bounded_diag_lstart "$ACTIVE_SUPERVISOR_PID")
+        outer_ord_ms=$(( CMD_TIMEOUT * 1000 + 4500 ))
+        if _wait_supervisor_bounded "$ACTIVE_SUPERVISOR_PID" "$ACTIVE_SUPERVISOR_LSTART" "$outer_ord_ms" 1; then
+            _reap_supervisor_with_deadline "$ACTIVE_SUPERVISOR_PID" || export_rc=$?
+        else
+            kill -TERM "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || true
+            if _wait_supervisor_bounded "$ACTIVE_SUPERVISOR_PID" "$ACTIVE_SUPERVISOR_LSTART" 1500 0; then
+                _reap_supervisor_with_deadline "$ACTIVE_SUPERVISOR_PID" || true
+            else
+                cur_ord_ls=$(_bounded_diag_lstart "$ACTIVE_SUPERVISOR_PID")
+                if [ -z "$ACTIVE_SUPERVISOR_LSTART" ] || [ "$cur_ord_ls" = "$ACTIVE_SUPERVISOR_LSTART" ]; then
+                    kill -KILL "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || true
+                    if _wait_supervisor_bounded "$ACTIVE_SUPERVISOR_PID" "$ACTIVE_SUPERVISOR_LSTART" 1000 0; then
+                        _reap_supervisor_with_deadline "$ACTIVE_SUPERVISOR_PID" || true
+                    fi
+                fi
+            fi
+            export_rc=125
+        fi
+        ACTIVE_SUPERVISOR_PID=""
+        ACTIVE_SUPERVISOR_LSTART=""
+        if [ "$export_rc" -eq 125 ]; then
+            rm -f "$order_plist_tmp" "$order_plist_err"
+            ACTIVE_TMP_OUT=""
+            ACTIVE_TMP_ERR=""
+            printf 'unresolved_probe_ownership=true\n'
+            printf '❌ Diagnostic probe left an unresolved process group (exit 125); stopping further probes.\n' >&2
+            exit 125
+        fi
+        if [ "$export_rc" -eq 129 ] || [ "$export_rc" -eq 130 ] || [ "$export_rc" -eq 143 ]; then
+            rm -f "$order_plist_tmp" "$order_plist_err"
+            ACTIVE_TMP_OUT=""
+            ACTIVE_TMP_ERR=""
+            SIGNAL_EXIT="$export_rc"
+            exit "$export_rc"
+        fi
+        if [ "$export_rc" -eq 0 ] && [ -n "$order_orig_id" ]; then
+            if [ "${FLUX_DIAG_TEST_REPLACE_ORDER_WITH_FIFO:-0}" = "1" ]; then
+                rm -f "$order_plist_tmp" 2>/dev/null || true
+                mkfifo "$order_plist_tmp" 2>/dev/null || true
+            elif [ "${FLUX_DIAG_TEST_REPLACE_ORDER_WITH_FILE:-0}" = "1" ]; then
+                rm -f "$order_plist_tmp" 2>/dev/null || true
+                printf '<?xml version="1.0"?><plist version="1.0"><dict><key>displayOrder</key><array><string>com.xykong.Markdown.QuickLook</string></array></dict></plist>\n' > "$order_plist_tmp" 2>/dev/null || true
+            fi
+            parsed_order=""
+            if run_bounded_into parsed_order /usr/bin/python3 -c '
+import os, plistlib, re, stat, sys
+
+path, expected_id = sys.argv[1], sys.argv[2]
+max_bytes = 4 * 1024 * 1024
+fd = -1
+try:
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        print("unknown")
+        raise SystemExit(0)
+    if f"{st.st_dev}:{st.st_ino}" != expected_id:
+        print("unknown")
+        raise SystemExit(0)
+    if st.st_size > max_bytes:
+        print("unknown")
+        raise SystemExit(0)
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            print("unknown")
+            raise SystemExit(0)
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+except Exception:
+    print("unknown")
+    raise SystemExit(0)
+finally:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 try:
-    data = plistlib.loads(Path(sys.argv[1]).read_bytes())
+    data = plistlib.loads(raw)
 except Exception:
     print("unknown")
     raise SystemExit(0)
@@ -821,17 +913,24 @@ if not isinstance(arr, list) or len(arr) == 0 or not isinstance(arr[0], str):
     print("unknown")
     raise SystemExit(0)
 first = arr[0]
-if not re.fullmatch(r'[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)+', first):
+if not re.fullmatch(r"[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)+", first):
     print("unknown")
 elif first == "com.xykong.Markdown.QuickLook":
     print("true")
 else:
     print("false")
-PY_LIVE_ORD
-            )
+' "$order_plist_tmp" "$order_orig_id"; then
+                case "$parsed_order" in
+                    true|false|unknown) first_order_result="$parsed_order" ;;
+                    *) first_order_result="unknown" ;;
+                esac
+            fi
         fi
-        rm -f "$order_plist_tmp"
+        rm -f "$order_plist_tmp" "$order_plist_err"
         ACTIVE_TMP_OUT=""
+        ACTIVE_TMP_ERR=""
+    else
+        rm -f "${order_plist_tmp:-}" "${order_plist_err:-}" 2>/dev/null || true
     fi
 fi
 printf 'flux_first_in_saved_order=%s\n' "$first_order_result"

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -221,31 +222,150 @@ private func checkMenu(_ stage: String) {
     }
 }
 
-private func waitForCondition(
-    _ description: String,
-    deadline: Date,
-    condition: @escaping () -> Bool,
-    then action: @escaping () -> Void
-) {
-    if condition() {
-        action()
-        return
+// R44 F-27: Independent background-queue monotonic watchdog (nonblocking stderr write + _exit(124))
+// so a stalled synchronous AppKit dispatch (`newDocument`, menu validation) never outlives the probe.
+private final class ProbeWatchdog {
+    private let timer: DispatchSourceTimer
+
+    init(timeoutSeconds: Double, label: String, onTimeout: (() -> Void)? = nil) {
+        let clamped = timeoutSeconds.isFinite && timeoutSeconds > 0 ? timeoutSeconds : 20.0
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        t.schedule(deadline: .now() + clamped)
+        t.setEventHandler {
+            if let onTimeout {
+                onTimeout()
+                return
+            }
+            let msg = "FAIL document menu probe timed out (\(label), watchdog \(clamped)s)\n"
+            let flags = fcntl(STDERR_FILENO, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK) }
+            _ = msg.withCString { ptr in Darwin.write(STDERR_FILENO, ptr, strlen(ptr)) }
+            Darwin._exit(124)
+        }
+        t.resume()
+        self.timer = t
     }
-    if Date() >= deadline {
-        fputs("FAIL timed out waiting for: \(description)\n", stderr)
-        exit(1)
-    }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-        waitForCondition(description, deadline: deadline, condition: condition, then: action)
+
+    func cancel() {
+        timer.cancel()
     }
 }
 
-@main private struct MenuProbe: App {
+private enum ReadinessStepResult: Equatable {
+    case timedOut
+    case ready
+    case pending
+}
+
+/// R44 F-27: Always check the monotonic deadline BEFORE evaluating `condition()` so a late
+/// transition that crosses the deadline can never be counted as timely.
+private func evaluateReadinessStep(
+    nowNanos: UInt64,
+    deadlineNanos: UInt64,
+    condition: () -> Bool
+) -> ReadinessStepResult {
+    if nowNanos >= deadlineNanos {
+        return .timedOut
+    }
+    return condition() ? .ready : .pending
+}
+
+private func monotonicDeadline(afterSeconds seconds: Double, from start: UInt64 = DispatchTime.now().uptimeNanoseconds) -> UInt64 {
+    let clamped = max(0.001, seconds.isFinite ? seconds : 8.0)
+    let delta = UInt64(clamped * 1_000_000_000.0)
+    let (dl, ovf) = start.addingReportingOverflow(delta)
+    return ovf ? UInt64.max : dl
+}
+
+private var activeProbeWatchdog: ProbeWatchdog?
+
+private func waitForCondition(
+    _ description: String,
+    deadlineNanos: UInt64,
+    nowNanos: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+    condition: @escaping () -> Bool,
+    then action: @escaping () -> Void
+) {
+    switch evaluateReadinessStep(nowNanos: nowNanos(), deadlineNanos: deadlineNanos, condition: condition) {
+    case .timedOut:
+        fputs("FAIL timed out waiting for: \(description)\n", stderr)
+        exit(124)
+    case .ready:
+        action()
+        return
+    case .pending:
+        break
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+        waitForCondition(description, deadlineNanos: deadlineNanos, nowNanos: nowNanos, condition: condition, then: action)
+    }
+}
+
+private func runDeadlineSelfTest() -> Int32 {
+    // 1. Fake clock crossing the deadline boundary rejects even when condition() returns true!
+    var fakeNow: UInt64 = 1_000_000_000
+    let dl: UInt64 = fakeNow + 50_000_000
+    var conditionCalledAfterExpiry = false
+    if evaluateReadinessStep(nowNanos: fakeNow, deadlineNanos: dl, condition: { false }) != .pending {
+        fputs("FAIL self-test: expected pending before deadline\n", stderr)
+        return 1
+    }
+    fakeNow = dl
+    let atBoundary = evaluateReadinessStep(nowNanos: fakeNow, deadlineNanos: dl, condition: {
+        conditionCalledAfterExpiry = true
+        return true
+    })
+    if atBoundary != .timedOut || conditionCalledAfterExpiry {
+        fputs("FAIL self-test: deadline expiry must reject BEFORE evaluating readiness condition\n", stderr)
+        return 1
+    }
+    if evaluateReadinessStep(nowNanos: dl - 1, deadlineNanos: dl, condition: { true }) != .ready {
+        fputs("FAIL self-test: timely condition must return ready\n", stderr)
+        return 1
+    }
+
+    // 2. Blocked synchronous callback on caller thread is still caught by independent watchdog!
+    let fired = DispatchSemaphore(value: 0)
+    let wd = ProbeWatchdog(timeoutSeconds: 0.15, label: "self-test-blocked-dispatch") {
+        fired.signal()
+    }
+    defer { wd.cancel() }
+    if fired.wait(timeout: .now() + 2.0) != .success {
+        fputs("FAIL self-test: independent watchdog failed to fire while caller thread was blocked\n", stderr)
+        return 1
+    }
+    print("PASS DocumentMenuIntegration deadline & watchdog self-test")
+    return 0
+}
+
+@main private enum MenuProbeEntry {
+    static func main() {
+        if CommandLine.arguments.contains("--self-test") {
+            exit(runDeadlineSelfTest())
+        }
+        let overallTimeout: Double = {
+            if let raw = ProcessInfo.processInfo.environment["FLUX_DOC_MENU_PROBE_TIMEOUT_SECONDS"],
+               let val = Double(raw), val.isFinite, val > 0, val <= 120 {
+                return val
+            }
+            return 20.0
+        }()
+        // Arm the independent monotonic watchdog BEFORE SwiftUI/AppKit startup and both dispatches!
+        activeProbeWatchdog = ProbeWatchdog(timeoutSeconds: overallTimeout, label: "overall")
+        if CommandLine.arguments.contains("--test-blocked-dispatch") {
+            // Simulate a blocked synchronous main-thread dispatch; watchdog must terminate with 124.
+            while true { Thread.sleep(forTimeInterval: 1.0) }
+        }
+        MenuProbeApp.main()
+    }
+}
+
+private struct MenuProbeApp: App {
     init() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         DocumentMenuPolicy.startObserving()
-        let startDeadline = Date().addingTimeInterval(8)
-        waitForCondition("welcome scene readiness", deadline: startDeadline, condition: {
+        let startDeadline = monotonicDeadline(afterSeconds: 8)
+        waitForCondition("welcome scene readiness", deadlineNanos: startDeadline, condition: {
             ProbeState.welcomeReady && NSApplication.shared.mainMenu != nil
         }) {
             runNegativeAndDispatchControls()
@@ -253,13 +373,14 @@ private func waitForCondition(
             let initialDocCount = NSDocumentController.shared.documents.count
             NSDocumentController.shared.newDocument(nil)
             // Explicitly verify a real DocumentGroup scene and NSDocument appeared before checking menu (B7-42).
-            let docDeadline = Date().addingTimeInterval(8)
-            waitForCondition("document scene readiness", deadline: docDeadline, condition: {
+            let docDeadline = monotonicDeadline(afterSeconds: 8)
+            waitForCondition("document scene readiness", deadlineNanos: docDeadline, condition: {
                 ProbeState.documentSceneReady
                     && NSDocumentController.shared.documents.count > initialDocCount
                     && !NSApplication.shared.windows.isEmpty
             }) {
                 checkMenu("document")
+                activeProbeWatchdog?.cancel()
                 exit(0)
             }
         }

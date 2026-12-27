@@ -31,6 +31,23 @@ if ! [[ "$LOG_WAIT_TICKS" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$LOG_WAIT_TICKS" -gt 360
     echo "❌ Invalid FLUX_LOG_WAIT_TICKS ('$LOG_WAIT_TICKS'): must be a positive integer between 1 and 3600." >&2
     exit 2
 fi
+# R44 F-21: Validate FLUX_TRUNCATION_PREVIEW_WAIT up front (finite bounded seconds in (0, 60])
+# BEFORE starting either helper so an excessive or non-numeric delay never launches or stalls!
+PREVIEW_WAIT_RAW="${FLUX_TRUNCATION_PREVIEW_WAIT:-5}"
+PREVIEW_WAIT_MS=$(/usr/bin/perl -e '
+    use strict;
+    use warnings;
+    my $raw = $ARGV[0];
+    exit 1 unless defined($raw) && $raw =~ /\A[0-9]{1,3}(?:\.[0-9]{1,3})?\z/;
+    my $val = 0.0 + $raw;
+    exit 1 unless $val > 0.0 && $val <= 60.0;
+    my $ms = int($val * 1000.0 + 0.5);
+    $ms = 1 if $ms < 1;
+    print $ms;
+' -- "$PREVIEW_WAIT_RAW" 2>/dev/null) || {
+    echo "❌ Invalid FLUX_TRUNCATION_PREVIEW_WAIT ('$PREVIEW_WAIT_RAW'): must be a finite number in (0, 60] seconds." >&2
+    exit 2
+}
 WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-truncation-verify.XXXXXX")
 PROBE_FILE="$WORK_DIR/flux-quicklook-probe-${PROBE_TOKEN}.${PROBE_EXT}"
 LOG_FILE="$WORK_DIR/stream.log"
@@ -423,19 +440,20 @@ start_supervised_child() {
             }
             exit 125;
         };
-        # B26-21: Always resolve a latched interruption signal BEFORE an ordinary stop file,
-        # preserving exact 128 + first signal (129 HUP / 130 INT / 143 TERM) and 125 for unresolved cleanup!
+        # B26-21 & R44 F-22: Always resolve a latched interruption signal FIRST, then parent loss,
+        # then an EXPIRED monotonic deadline BEFORE a stop file (at both the pre-launch gate and the
+        # poll loop) so a late stop marker never converts a timeout (124) into clean success (0)!
         if ($stop_sig) {
             $abort_pre_gate->(128 + $stop_sig);
-        }
-        if (-e $stop_file) {
-            $abort_pre_gate->(0);
         }
         if (getppid() != $orig_ppid) {
             $abort_pre_gate->(143);
         }
         if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
             $abort_pre_gate->(124);
+        }
+        if (-e $stop_file) {
+            $abort_pre_gate->(0);
         }
         my $nw = POSIX::write(fileno($gate_w), "G", 1);
         close($gate_w);
@@ -448,9 +466,9 @@ start_supervised_child() {
             if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
             if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
             if ($stop_sig) { $stop_trigger = "signal"; last; }
-            if (-e $stop_file) { $stopped_clean = 1; $stop_trigger = "stop-file"; last; }
             if (getppid() != $orig_ppid) { $stop_trigger = "parent-lost"; last; }
             if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $timed_out = 1; $stop_trigger = "timeout"; last; }
+            if (-e $stop_file) { $stopped_clean = 1; $stop_trigger = "stop-file"; last; }
             sleep 0.02;
         }
         if (!$reaped) {
@@ -687,7 +705,20 @@ QL_PID=$!
 QL_LSTART=$(pid_lstart_retry "$QL_PID" 600)
 
 echo "Waiting for preview generation..."
-sleep "${FLUX_TRUNCATION_PREVIEW_WAIT:-5}"
+# R44 F-21: Poll preview child liveness against a monotonic deadline instead of sleeping blindly
+# so an immediate preview exit/failure returns promptly without waiting out the full delay.
+PREVIEW_WAIT_DL_MS=$(( $(mono_now_ms) + PREVIEW_WAIT_MS ))
+while kill -0 "$QL_PID" 2>/dev/null; do
+    _pw_now=$(mono_now_ms)
+    if [ "$_pw_now" -ge "$PREVIEW_WAIT_DL_MS" ]; then
+        break
+    fi
+    _pw_rem=$(( PREVIEW_WAIT_DL_MS - _pw_now ))
+    if [ "$_pw_rem" -gt 50 ]; then
+        _pw_rem=50
+    fi
+    /usr/bin/perl -MTime::HiRes=sleep -e 'sleep($ARGV[0] / 1000.0)' -- "$_pw_rem"
+done
 
 QL_RC=0
 QL_FORCED_SUPERVISOR_KILL=0

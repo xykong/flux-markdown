@@ -787,12 +787,16 @@ def main(argv=None) -> int:
         if not isinstance(stored, dict):
             sys.exit(f'Manifest {record} root must be a JSON object')
         require_prep = ('prep_notes_sha256' in stored) or ('prep_changelog_sha256' in stored)
-        stored_dmg_path = stored.get('dmg_path')
-        if not stored_dmg_path:
-            for k in (stored.get('sha256') or {}).keys():
-                if k.endswith('.dmg'):
-                    stored_dmg_path = k
-                    break
+        if 'dmg_path' in stored and stored.get('dmg_path') is not None:
+            stored_dmg_path = stored.get('dmg_path')
+            if not isinstance(stored_dmg_path, str) or not stored_dmg_path.strip():
+                sys.exit(f'Manifest {record} has invalid dmg_path: {stored_dmg_path!r}')
+        else:
+            sha_dict = stored.get('sha256')
+            dmg_keys = [k for k in (sha_dict or {}).keys() if isinstance(k, str) and k.endswith('.dmg')] if isinstance(sha_dict, dict) else []
+            if len(dmg_keys) != 1:
+                sys.exit(f'Manifest {record} omits dmg_path and has ambiguous/missing .dmg keys in sha256: {dmg_keys!r}')
+            stored_dmg_path = dmg_keys[0]
         tag_commit = git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
         effective_target_commit = target_commit
         resolved_pf_commit = portfile_commit

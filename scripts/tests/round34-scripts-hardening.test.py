@@ -45,7 +45,11 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from ql_test_isolation import apply_ql_test_isolation, create_suite_ql_isolation_dir
 _QL_ISO_DIR_R34 = create_suite_ql_isolation_dir('flux-r34-ql-')
 def clean_git_env(extra=None):
-    merged = {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP}
+    merged = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in GIT_ENV_STRIP and k not in ("FLUX_DIAG_CMD_TIMEOUT", "FLUX_DIAG_CMD_TIMEOUT_SECONDS")
+    }
     merged["PYTHONDONTWRITEBYTECODE"] = "1"
     merged = apply_ql_test_isolation(merged, _QL_ISO_DIR_R34)
     if extra:
@@ -709,7 +713,7 @@ class Round34ScriptsHardeningTests(unittest.TestCase):
             r_ql = run_cmd(
                 ["bash", str(ROOT / "scripts/diagnose-quicklook.sh"), "--app", str(app_b)],
                 env={
-                    "FLUX_DIAG_CMD_TIMEOUT_SECONDS": "2",
+                    "FLUX_DIAG_CMD_TIMEOUT": "2",
                     "FLUX_DIAG_CODESIGN_BIN": str(lingering_codesign),
                     "FLUX_DIAG_SPCTL_BIN": str(ok_stub),
                     "FLUX_DIAG_PLUGINKIT_BIN": str(ok_stub),
