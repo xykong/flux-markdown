@@ -91,7 +91,12 @@ if $RESUME; then
         echo "❌ Invalid version in $VERSION_FILE ('$EARLY_RESUME_VERSION') during --resume." >&2
         exit 1
     fi
-    if [ -z "$(git status --porcelain --untracked-files=no)" ] && compgen -G "build/artifacts/prep-intent-v*.json" >/dev/null 2>&1; then
+    EARLY_TRACKED_STATUS=""
+    if ! EARLY_TRACKED_STATUS=$(git status --porcelain --untracked-files=no); then
+        echo "❌ Error: git status failed during --resume preflight." >&2
+        exit 1
+    fi
+    if [ -z "$EARLY_TRACKED_STATUS" ] && compgen -G "build/artifacts/prep-intent-v*.json" >/dev/null 2>&1; then
         PRESWAP_INTENT_VERSION=$(python3 - "$EARLY_RESUME_VERSION" <<'PY_FIND_PRESWAP'
 import json, re, sys
 from pathlib import Path
@@ -131,7 +136,14 @@ HAS_PENDING_EXPORT_INTENT=false
 if [ -f "build/artifacts/.bump-commit-intent.json" ] || [ -f "build/artifacts/.portfile-commit-intent.json" ] || compgen -G "build/artifacts/.portfile-export-intent-v*.json" >/dev/null 2>&1 || compgen -G "build/artifacts/prep-intent-v*.json" >/dev/null 2>&1; then
     HAS_PENDING_EXPORT_INTENT=true
 fi
-if $RESUME && { [ -n "$(git status --porcelain --untracked-files=no)" ] || [ "$HAS_PENDING_EXPORT_INTENT" = true ]; }; then
+RESUME_TRACKED_STATUS=""
+if $RESUME; then
+    if ! RESUME_TRACKED_STATUS=$(git status --porcelain --untracked-files=no); then
+        echo "❌ Error: git status failed during --resume dirty-tree check." >&2
+        exit 1
+    fi
+fi
+if $RESUME && { [ -n "$RESUME_TRACKED_STATUS" ] || [ "$HAS_PENDING_EXPORT_INTENT" = true ]; }; then
     python3 - "$VERSION_FILE" "$CHANGELOG_FILE" <<'PY_RESUME_PRECOMMIT'
 from __future__ import annotations
 import hashlib, json, os, re, subprocess, sys
@@ -1656,12 +1668,24 @@ sys.exit('Commit tracked changes before release preparation')
 PY_RESUME_PRECOMMIT
 fi
 
-if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+# B35-20: Capture git preflight inspections in status-checked assignments so a failed or killed
+# git subprocess with empty stdout can NEVER pass the dirty-tree or shallow-repository gate!
+PREFLIGHT_TRACKED_STATUS=""
+if ! PREFLIGHT_TRACKED_STATUS=$(git status --porcelain --untracked-files=no); then
+    echo "❌ Error: git status failed during release preflight." >&2
+    exit 1
+fi
+if [ -n "$PREFLIGHT_TRACKED_STATUS" ]; then
     echo "Commit tracked changes before release preparation" >&2
     exit 1
 fi
-if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
-    echo "❌ Error: Shallow clone detected. Fetch full git history before preparing a release so Sparkle build numbers remain monotonic." >&2
+IS_SHALLOW_REPO=""
+if ! IS_SHALLOW_REPO=$(git rev-parse --is-shallow-repository); then
+    echo "❌ Error: git rev-parse --is-shallow-repository failed during release preflight." >&2
+    exit 1
+fi
+if [ "$IS_SHALLOW_REPO" != "false" ]; then
+    echo "❌ Error: Shallow or unverified clone detected (is-shallow-repository='$IS_SHALLOW_REPO'). Fetch full git history before preparing a release so Sparkle build numbers remain monotonic." >&2
     exit 1
 fi
 

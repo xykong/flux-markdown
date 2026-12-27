@@ -1250,11 +1250,16 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
     const isEdit = hasStoredTs;
     const commentUrl = typeof c.html_url === 'string' ? c.html_url.trim() : '';
-    const bodyOnly = clean(`Parameter Foundry 上游申请 · ${isEdit ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${truncateCodePoints(c.body, 700)}`);
+    const commentAuthor = c.user?.login || 'GitHub';
+    const bodyOnly = clean(
+      `Parameter Foundry 上游申请 · ${isEdit ? '评论已编辑' : '新评论'}\n` +
+      `${isEdit ? `评论作者：${commentAuthor}（编辑者未核实）` : commentAuthor}\n` +
+      `${truncateCodePoints(c.body, 700)}`
+    );
     const candidatePending = {
       eventKind: isEdit ? 'comment_edited' : 'comment_created',
       action: isEdit ? 'edited' : 'created',
-      actor: c.user?.login || 'GitHub',
+      actor: commentAuthor,
       url: commentUrl,
       body: bodyOnly,
       text: clean(`${bodyOnly}\n${commentUrl}`),
@@ -1477,12 +1482,17 @@ function buildUpstreamMessage(text, pending, issueTitle, mention = '') {
     }, mention);
   }
   const commentAction = eventKind === 'comment_edited' ? 'edited' : (pending?.action || 'created');
+  const commentAuthor = pending?.actor || 'upstream-watch';
+  // B35-26: For observed comment edits, the upstream issues/comments API only returns the original
+  // comment author (`c.user.login`), not the editor — label author separately and mark editor unverified.
   return buildMessage('issue_comment', {
     repository,
     issue: { number: 5412, title, html_url: url },
     action: commentAction,
-    sender: { login: pending?.actor || 'upstream-watch' },
-    comment: { body: detailBody, html_url: url },
+    sender: commentAction === 'edited' ? undefined : { login: commentAuthor },
+    comment: commentAction === 'edited'
+      ? { author: commentAuthor, editor: null, body: detailBody, html_url: url }
+      : { body: detailBody, html_url: url },
   }, mention);
 }
 

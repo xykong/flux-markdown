@@ -182,36 +182,56 @@ class Round34ScriptsHardeningTests(unittest.TestCase):
             state_file = root / "publication-status.txt"
             ver_state_file = root / "publication-status-v1.70.1000.txt"
             cp_file = root / "publication-checkpoint-v1.70.1000.json"
+            manifest_file = root / "release-manifest-v1.70.1000.json"
+            manifest_bytes = (
+                json.dumps({"version": "1.70.1000", "commit": "a" * 40, "artifacts": {}}, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            manifest_file.write_bytes(manifest_bytes)
+            manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
             state_file.write_text("PRIOR_SHARED_STATUS\n", encoding="utf-8")
             ver_state_file.write_text("PRIOR_VERSIONED_STATUS\n", encoding="utf-8")
-            cp_file.write_text(
+            orig_cp_bytes = (
                 json.dumps({
                     "version": "1.70.1000",
-                    "commit": "a" * 40,
-                    "manifest_sha256": "b" * 64,
+                    "manifest_sha256": manifest_sha,
                     "github": "pending",
                     "sparkle": "pending",
                     "homebrew": "pending",
-                }) + "\n",
-                encoding="utf-8",
-            )
-            # B-02: Inject python3 failure ONLY on checkpoint write -> `record` MUST fail nonzero and NOT announce completion!
+                }, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            cp_file.write_bytes(orig_cp_bytes)
+            # B34-02 & B35-16: Supply real publisher variables (`LOCK_HELD`, `CHECKOUT_LOCK_HELD`,
+            # `NEW_FULL_VERSION`, real `MANIFEST_PATH` + `MANIFEST_SHA256`), call `record "$line" 1`,
+            # let real Python pass manifest verification, and fail ONLY on the checkpoint-save call
+            # with a unique invocation marker!
             fake_bin = root / "fake-bin"
             fake_bin.mkdir()
+            cp_save_marker = root / "checkpoint-save-invoked.marker"
             fake_py = fake_bin / "python3"
-            fake_py.write_text("#!/bin/sh\necho 'INJECTED_CHECKPOINT_IO_ERROR' >&2\nexit 1\n", encoding="utf-8")
+            fake_py.write_text(
+                "#!/bin/sh\n"
+                f'if [ "$#" -ge 2 ] && [ "$1" = "-" ] && [ "$2" = {json.dumps(str(cp_file))} ]; then\n'
+                f'  printf "CP_SAVE_CALLED\\n" > {json.dumps(str(cp_save_marker))}\n'
+                '  echo "INJECTED_CHECKPOINT_SAVE_IO_ERROR" >&2\n'
+                '  exit 1\n'
+                'fi\n'
+                f'exec {json.dumps(sys.executable)} "$@"\n',
+                encoding="utf-8",
+            )
             os.chmod(fake_py, 0o755)
             driver_b02 = root / "driver-b02.sh"
             driver_b02.write_text(
                 "#!/bin/bash\nset -euo pipefail\n"
-                f"VERSION=1.70.1000\nTAG=v1.70.1000\nMANIFEST_COMMIT={'a'*40}\nMANIFEST_SHA256={'b'*64}\n"
+                "LOCK_HELD=1\nCHECKOUT_LOCK_HELD=1\nHAS_DURABLE_COMPLETE_CHECKPOINT=0\n"
+                f"NEW_FULL_VERSION=1.70.1000\nMANIFEST_PATH={json.dumps(str(manifest_file))}\n"
+                f"MANIFEST_SHA256={json.dumps(manifest_sha)}\n"
                 f"CHECKPOINT_FILE={json.dumps(str(cp_file))}\n"
                 f"STATE_FILE={json.dumps(str(state_file))}\n"
                 f"VERSIONED_STATE_FILE={json.dumps(str(ver_state_file))}\n"
+                "GITHUB_CHANNEL_STATUS=complete\nSPARKLE_CHANNEL_STATUS=complete\nHOMEBREW_CHANNEL_STATUS=complete\n"
                 "DURABLE_GITHUB_STATUS=pending\nDURABLE_SPARKLE_STATUS=pending\nDURABLE_HOMEBREW_STATUS=pending\n"
-                "CURRENT_STEP=final\n"
                 + helpers_src
-                + "\nrecord complete complete complete 1\necho UNEXPECTED_COMPLETED\n",
+                + '\nrecord "github=complete sparkle=complete homebrew=complete (v1.70.1000)" 1\necho UNEXPECTED_COMPLETED\n',
                 encoding="utf-8",
             )
             r_b02 = run_cmd(
@@ -219,7 +239,13 @@ class Round34ScriptsHardeningTests(unittest.TestCase):
                 env={"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"},
             )
             self.assertNotEqual(r_b02.returncode, 0, msg="Checkpoint write failure must abort record()!")
+            self.assertTrue(
+                cp_save_marker.is_file(),
+                msg=f"Driver must reach actual checkpoint save call before failing! stderr={r_b02.stderr!r}",
+            )
+            self.assertIn("INJECTED_CHECKPOINT_SAVE_IO_ERROR", r_b02.stderr)
             self.assertNotIn("UNEXPECTED_COMPLETED", r_b02.stdout)
+            self.assertEqual(cp_file.read_bytes(), orig_cp_bytes, "Prior durable checkpoint bytes must be preserved on write failure")
             self.assertEqual(state_file.read_text(encoding="utf-8"), "PRIOR_SHARED_STATUS\n")
             self.assertEqual(ver_state_file.read_text(encoding="utf-8"), "PRIOR_VERSIONED_STATUS\n")
 

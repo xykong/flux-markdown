@@ -35,15 +35,25 @@ if [ ! -d "$output_parent" ]; then
   echo 'Output parent must be an existing directory.' >&2
   exit 2
 fi
+# B35-22: Preserve trailing line feeds with a sentinel when physically resolving BOTH
+# app_path and output_parent, and verify both requested-to-resolved identities match!
 app_path_orig="$app_path"
-app_path=$(cd -P -- "$app_path" && pwd -P) || { echo 'Cannot physically resolve application directory.' >&2; exit 2; }
-output_parent=$(cd -P -- "$output_parent" && pwd -P) || { echo 'Cannot physically resolve output directory.' >&2; exit 2; }
+output_parent_orig="$output_parent"
+app_path_sent=$(cd -P -- "$app_path" && pwd -P && printf 'x') || { echo 'Cannot physically resolve application directory.' >&2; exit 2; }
+app_path="${app_path_sent%$'\nx'}"
+output_parent_sent=$(cd -P -- "$output_parent" && pwd -P && printf 'x') || { echo 'Cannot physically resolve output directory.' >&2; exit 2; }
+output_parent="${output_parent_sent%$'\nx'}"
 /usr/bin/perl -MFile::Basename=dirname -e '
-  my ($app_orig, $app_real, $out_real) = @ARGV;
+  my ($app_orig, $app_real, $out_orig, $out_real) = @ARGV;
   my @orig_st = stat($app_orig) or die "Cannot stat application path: $app_orig\n";
   my @app_st = stat($app_real) or die "Cannot stat resolved application path: $app_real\n";
   if ("$orig_st[0]:$orig_st[1]" ne "$app_st[0]:$app_st[1]") {
     die "Resolved application path ($app_real) does not match requested application ($app_orig).\n";
+  }
+  my @out_orig_st = stat($out_orig) or die "Cannot stat output directory: $out_orig\n";
+  my @out_real_st = stat($out_real) or die "Cannot stat resolved output directory: $out_real\n";
+  if ("$out_orig_st[0]:$out_orig_st[1]" ne "$out_real_st[0]:$out_real_st[1]") {
+    die "Resolved output directory ($out_real) does not match requested output directory ($out_orig).\n";
   }
   my $app_id = "$app_st[0]:$app_st[1]";
   my $probe = $out_real;
@@ -61,7 +71,7 @@ output_parent=$(cd -P -- "$output_parent" && pwd -P) || { echo 'Cannot physicall
     last if $par eq $probe;
     $probe = $par;
   }
-' -- "$app_path_orig" "$app_path" "$output_parent" || exit 2
+' -- "$app_path_orig" "$app_path" "$output_parent_orig" "$output_parent" || exit 2
 output_dir=$(mktemp -d "$output_parent/flux-update-evidence.XXXXXX")
 # B17-07: Bound every diagnostic probe with an independent monotonic deadline and output byte cap
 # under a child process-group supervisor, recording timeout and truncation separately so a hung or

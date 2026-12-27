@@ -1641,7 +1641,7 @@ def advance_branch_ref_checked(
     ref_committed = False
     try:
         try:
-            _acquire_excl_lock(head_lock, "HEAD", head_slot)
+            head_fd, head_id = _acquire_excl_lock(head_lock, "HEAD", head_slot)
             _check_ref_signal()
             try:
                 head_raw = head_path.read_text(encoding="utf-8").strip()
@@ -1653,7 +1653,7 @@ def advance_branch_ref_checked(
                     f"expected 'ref: {expected_branch_ref}'; leaving {expected_branch_ref} untouched"
                 )
 
-            ref_fd, _ = _acquire_excl_lock(ref_lock, expected_branch_ref, ref_slot)
+            ref_fd, ref_id = _acquire_excl_lock(ref_lock, expected_branch_ref, ref_slot)
             _check_ref_signal()
             cur_ref_res = subprocess.run(
                 ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"{expected_branch_ref}^{{commit}}"],
@@ -1668,11 +1668,59 @@ def advance_branch_ref_checked(
                 )
             _ref_defer_depth[0] += 1
             try:
-                write_all_checked(ref_fd, f"{new_commit}\n".encode("ascii"))
-                os.close(ref_fd)
-                ref_slot[0] = (None, ref_slot[0][1])
+                expected_ref_payload = f"{new_commit}\n".encode("ascii")
+                write_all_checked(ref_fd, expected_ref_payload)
+                # B35-02: Optional deterministic test seams to simulate external lock replacement
+                # before final identity verification and publication.
+                if os.environ.get("FLUX_TEST_REPLACE_REF_LOCK_BEFORE_PUBLISH") == "1":
+                    try:
+                        os.unlink(ref_lock)
+                    except OSError:
+                        pass
+                    ref_lock.write_text("", encoding="ascii")
+                if os.environ.get("FLUX_TEST_REPLACE_HEAD_LOCK_BEFORE_PUBLISH") == "1":
+                    try:
+                        os.unlink(head_lock)
+                    except OSError:
+                        pass
+                    head_lock.write_text("", encoding="ascii")
+                # B35-02: Keep BOTH lock descriptors open until AFTER verifying live pathname
+                # `(st_dev, st_ino)` for BOTH HEAD.lock and refs/heads/<branch>.lock (preventing
+                # inode reuse while we hold the FDs), verifying HEAD still points to the branch,
+                # and verifying the lockfile bytes before publishing!
+                try:
+                    cur_head_lstat = os.lstat(head_lock)
+                except OSError as exc:
+                    raise RuntimeError(f"HEAD.lock disappeared before branch publication: {exc}") from exc
+                if (cur_head_lstat.st_dev, cur_head_lstat.st_ino) != head_id:
+                    raise RuntimeError(
+                        f"HEAD.lock was replaced by another writer before branch publication "
+                        f"(observed={(cur_head_lstat.st_dev, cur_head_lstat.st_ino)}, owned={head_id}); "
+                        f"leaving {expected_branch_ref} untouched"
+                    )
+                if head_path.read_text(encoding="utf-8").strip() != f"ref: {expected_branch_ref}":
+                    raise RuntimeError(f"HEAD moved away from {expected_branch_ref} before branch publication")
+                try:
+                    cur_ref_lstat = os.lstat(ref_lock)
+                except OSError as exc:
+                    raise RuntimeError(f"{ref_lock} disappeared before branch publication: {exc}") from exc
+                if (cur_ref_lstat.st_dev, cur_ref_lstat.st_ino) != ref_id:
+                    raise RuntimeError(
+                        f"{ref_lock} was replaced by another writer before branch publication "
+                        f"(observed={(cur_ref_lstat.st_dev, cur_ref_lstat.st_ino)}, owned={ref_id}); "
+                        f"refusing to install foreign lockfile as {expected_branch_ref}"
+                    )
+                if ref_lock.read_bytes() != expected_ref_payload:
+                    raise RuntimeError(
+                        f"{ref_lock} contents diverged before branch publication; leaving {expected_branch_ref} untouched"
+                    )
+                # Keep `ref_fd` open across `os.replace` so our inode remains pinned; close only after swap!
                 os.replace(ref_lock, ref_path)
                 ref_committed = True
+                try:
+                    os.close(ref_fd)
+                finally:
+                    ref_slot[0] = (None, ref_slot[0][1])
             finally:
                 _ref_defer_depth[0] -= 1
             try:

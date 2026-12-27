@@ -116,17 +116,26 @@ case "$duration" in ''|*[!0-9]*) exit 2;; esac
 duration=$((10#$duration))
 [ "$duration" -ge 1 ] && [ "$duration" -le 900 ] || exit 2
 [ -f "$app/Contents/Info.plist" ] && [ -d "$parent" ] || { echo 'App or output directory missing.' >&2; exit 2; }
-# B34-09 & B34-25: Physically resolve BOTH --app and --output with `cd -P --`, verify identity
-# matches the requested app, and reject writing diagnostics inside the inspected app bundle!
+# B34-09, B34-25 & B35-22: Physically resolve BOTH --app and --output preserving any trailing
+# line feeds via a sentinel, verify BOTH requested-to-resolved identities match, and reject
+# writing diagnostics inside the inspected app bundle!
 app_orig="$app"
-app=$(cd -P -- "$app" && pwd -P) || { echo 'Cannot physically resolve application directory.' >&2; exit 2; }
-parent=$(cd -P -- "$parent" && pwd -P) || { echo 'Cannot physically resolve output directory.' >&2; exit 2; }
+parent_orig="$parent"
+app_sent=$(cd -P -- "$app" && pwd -P && printf 'x') || { echo 'Cannot physically resolve application directory.' >&2; exit 2; }
+app="${app_sent%$'\nx'}"
+parent_sent=$(cd -P -- "$parent" && pwd -P && printf 'x') || { echo 'Cannot physically resolve output directory.' >&2; exit 2; }
+parent="${parent_sent%$'\nx'}"
 /usr/bin/perl -MFile::Basename=dirname -e '
-  my ($app_orig, $app_real, $out_real) = @ARGV;
+  my ($app_orig, $app_real, $out_orig, $out_real) = @ARGV;
   my @orig_st = stat($app_orig) or die "Cannot stat requested application: $app_orig\n";
   my @app_st = stat($app_real) or die "Cannot stat resolved application: $app_real\n";
   if ("$orig_st[0]:$orig_st[1]" ne "$app_st[0]:$app_st[1]") {
     die "Resolved application ($app_real) does not match requested path ($app_orig).\n";
+  }
+  my @out_orig_st = stat($out_orig) or die "Cannot stat requested output directory: $out_orig\n";
+  my @out_real_st = stat($out_real) or die "Cannot stat resolved output directory: $out_real\n";
+  if ("$out_orig_st[0]:$out_orig_st[1]" ne "$out_real_st[0]:$out_real_st[1]") {
+    die "Resolved output directory ($out_real) does not match requested path ($out_orig).\n";
   }
   my $app_id = "$app_st[0]:$app_st[1]";
   my $probe = $out_real;
@@ -144,7 +153,7 @@ parent=$(cd -P -- "$parent" && pwd -P) || { echo 'Cannot physically resolve outp
     last if $par eq $probe;
     $probe = $par;
   }
-' -- "$app_orig" "$app" "$parent" || exit 2
+' -- "$app_orig" "$app" "$parent_orig" "$parent" || exit 2
 # Reject a different application rather than inspecting arbitrary bundles.
 bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)
 [ "$bundle_id" = com.xykong.Markdown ] || { echo 'Expected FluxMarkdown bundle identifier.' >&2; exit 2; }
@@ -912,12 +921,14 @@ run_packaging_step_bounded_out() {
       }
       exit 124;
     }
+    my $forced_cleanup = 0;
     if (kill(0, -$cpid)) {
       my $now = clock_gettime(CLOCK_MONOTONIC);
       my $rem = $dl - $now;
       my $nat_dl = $now + ($rem > 0 ? ($rem < 0.15 ? $rem : 0.15) : 0);
       while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
       if (kill(0, -$cpid)) {
+        $forced_cleanup = 1;
         kill("TERM", -$cpid);
         $now = clock_gettime(CLOCK_MONOTONIC);
         $rem = $dl - $now;
@@ -926,6 +937,7 @@ run_packaging_step_bounded_out() {
         while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
       }
       if (kill(0, -$cpid)) {
+        $forced_cleanup = 1;
         kill("KILL", -$cpid);
         my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
         while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
@@ -938,6 +950,8 @@ run_packaging_step_bounded_out() {
       }
     }
     exit 124 if $timed_out || clock_gettime(CLOCK_MONOTONIC) > $dl;
+    # B35-23: Never return leader exit 0 after forcibly signaling surviving same-group workers!
+    exit 123 if $forced_cleanup;
     exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
   ' -- "$dl_ms" "$out_file" "$@"
 }
@@ -1839,12 +1853,15 @@ NOTE
     pkg_stage="freeze-expected"
   elif ! { pkg_step_rc=0; run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_DITTO_BIN:-/usr/bin/ditto}" --norsrc --noextattr -c -k --keepParent "$zip_stage_dir" "$zip_tmp" || pkg_step_rc=$?; [ "$pkg_step_rc" -eq 0 ]; }; then
     pkg_stage="create-zip"
+    if [ "$pkg_step_rc" -eq 123 ]; then printf 'packagingForcedCleanup=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
     if [ "$pkg_step_rc" -eq 125 ]; then pkg_unresolved=1; printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
   elif ! { pkg_step_rc=0; run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -tq "$zip_tmp" || pkg_step_rc=$?; [ "$pkg_step_rc" -eq 0 ]; }; then
     pkg_stage="verify-zip"
+    if [ "$pkg_step_rc" -eq 123 ]; then printf 'packagingForcedCleanup=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
     if [ "$pkg_step_rc" -eq 125 ]; then pkg_unresolved=1; printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
   elif ! { pkg_step_rc=0; run_packaging_step_bounded_out "$pkg_dl_ms" "$members_raw" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -Z1 "$zip_tmp" || pkg_step_rc=$?; [ "$pkg_step_rc" -eq 0 ]; }; then
     pkg_stage="list-zip"
+    if [ "$pkg_step_rc" -eq 123 ]; then printf 'packagingForcedCleanup=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
     if [ "$pkg_step_rc" -eq 125 ]; then pkg_unresolved=1; printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
   elif ! /usr/bin/perl -e '
     my ($exp_file, $raw_file) = @ARGV;
@@ -1882,6 +1899,7 @@ NOTE
       run_packaging_step_bounded_out "$pkg_dl_ms" "$extracted_tmp" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -p "$zip_tmp" "shareable/$rel_entry" || pkg_step_rc=$?
       if [ "$pkg_step_rc" -ne 0 ]; then
         pkg_stage="extract-zip-member"
+        if [ "$pkg_step_rc" -eq 123 ]; then printf 'packagingForcedCleanup=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
         if [ "$pkg_step_rc" -eq 125 ]; then pkg_unresolved=1; printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
         break
       fi
@@ -1889,6 +1907,7 @@ NOTE
       run_packaging_step_bounded "$pkg_dl_ms" /usr/bin/cmp -s "$extracted_tmp" "$zip_stage_dir/$rel_entry" || pkg_step_rc=$?
       if [ "$pkg_step_rc" -ne 0 ]; then
         pkg_stage="verify-zip-bytes"
+        if [ "$pkg_step_rc" -eq 123 ]; then printf 'packagingForcedCleanup=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
         if [ "$pkg_step_rc" -eq 125 ]; then pkg_unresolved=1; printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
         break
       fi

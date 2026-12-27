@@ -706,27 +706,55 @@ classify_ql_election_for_target() {
     printf '%s' "$parsed"
 }
 
+# B35-13: Strictly read a regular, non-symlink capture file to EOF without swallowing read errors
+# so a failed/unreadable pluginkit output file can NEVER masquerade as an empty ("absent") list.
+read_regular_capture_file() {
+    local capture_path="$1"
+    /usr/bin/perl -e '
+        my ($p) = @ARGV;
+        die "missing capture path\n" unless defined($p) && length($p);
+        my @lst = lstat($p) or die "lstat capture failed: $!\n";
+        die "capture path is symlink or non-regular\n" if -l _ || !-f _;
+        open(my $fh, "<:raw", $p) or die "open capture failed: $!\n";
+        my @fst = stat($fh) or die "fstat capture failed: $!\n";
+        die "capture identity changed on open\n" unless "$lst[0]:$lst[1]" eq "$fst[0]:$fst[1]" && -f _;
+        my $buf = "";
+        while (1) {
+            my $n = read($fh, my $chunk, 65536);
+            die "read capture failed: $!\n" unless defined $n;
+            last if $n == 0;
+            $buf .= $chunk;
+        }
+        close($fh) or die "close capture failed: $!\n";
+        print $buf;
+    ' -- "$capture_path"
+}
+
 snapshot_ql_election() {
     ql_election_snap="$work/ql-election-before.json"
     ql_prior_election="unknown"
     local pk_out_file="$work/ql-election-snap.out"
     local pk_out=""
     local pk_rc=0
+    local pk_read_ok=false
     run_bounded_cmd "$pk_out_file" "$pluginkit_bin" -m -A -D -v -i com.xykong.Markdown.QuickLook || pk_rc=$?
-    if [ "$pk_rc" -eq 0 ] && [ -f "$pk_out_file" ]; then
-        pk_out=$(cat "$pk_out_file" 2>/dev/null || true)
-        ql_prior_election=$(classify_ql_election_for_target "$pk_out" "$target")
+    if [ "$pk_rc" -eq 0 ]; then
+        if pk_out=$(read_regular_capture_file "$pk_out_file" 2>/dev/null); then
+            pk_read_ok=true
+            ql_prior_election=$(classify_ql_election_for_target "$pk_out" "$target")
+        else
+            ql_prior_election="read-error"
+        fi
     fi
     rm -f "$pk_out_file" || true
-    # B33-03: Reject unsuccessful or inconclusive election snapshots (timeout=124, unresolved=125,
-    # non-zero exit, unknown, unmatched, or ambiguous) BEFORE copying the application or writing
-    # repair_in_progress=true, so recovery is never stranded on an unusable priorElection value!
+    # B33-03 & B35-13: Reject unsuccessful, unreadable, or inconclusive election snapshots BEFORE
+    # copying the application or writing repair_in_progress=true!
     if [ "$pk_rc" -eq 125 ]; then
         printf 'Failed to snapshot Quick Look extension election state (unresolved pluginkit process group, rc=125); aborting before modifying application.\n' >&2
         return 125
     fi
-    if [ "$pk_rc" -ne 0 ]; then
-        printf 'Failed to snapshot Quick Look extension election state before installation (pluginkit rc=%s); aborting without modifying application.\n' "$pk_rc" >&2
+    if [ "$pk_rc" -ne 0 ] || [ "$pk_read_ok" != true ]; then
+        printf 'Failed to snapshot Quick Look extension election state before installation (pluginkit rc=%s, state=%s); aborting without modifying application.\n' "$pk_rc" "$ql_prior_election" >&2
         if [ "$pk_rc" -eq 124 ]; then
             return 124
         fi
@@ -1715,7 +1743,11 @@ JXA_ELEC
         return 1
     fi
     local live_out=""
-    live_out=$(cat "$live_file" 2>/dev/null || true)
+    if ! live_out=$(read_regular_capture_file "$live_file" 2>/dev/null); then
+        rm -f "$live_file" || true
+        printf 'Warning: could not read Quick Look extension election capture during rollback (%s); preserving evidence.\n' "$live_file" >&2
+        return 1
+    fi
     rm -f "$live_file" || true
     local live_state
     live_state=$(classify_ql_election_for_target "$live_out" "$target")
@@ -1723,7 +1755,44 @@ JXA_ELEC
         printf 'Warning: live Quick Look extension election for %s is %s; preserving evidence without blind rollback.\n' "$target" "$live_state" >&2
         return 1
     fi
+    # B35-05: Atomically retire election state in the ledger and verify readback for BOTH no-op
+    # already-restored states and post-undo verified states; keep transaction unresolved on failure!
+    _retire_ql_election_ledger_verified() {
+        local lp="$1"
+        /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -MFile::Basename=dirname -e '
+            my ($path) = @ARGV;
+            die "invalid ledger path\n" unless defined($path) && length($path) && -f $path && !-l $path;
+            open(my $rfh, "<:raw", $path) or die "open ledger failed: $!\n";
+            my $raw = do { local $/; <$rfh> };
+            close($rfh) or die "close ledger failed: $!\n";
+            my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+            die "parse ledger failed\n" unless ref($obj) eq "HASH";
+            $obj->{pluginElectionRollbackState} = "retired";
+            my $json = JSON::PP->new->utf8->canonical->encode($obj);
+            my $tmp = "$path.elec.tmp.$$";
+            open(my $fh, ">:raw", $tmp) or die "open tmp ledger failed: $!\n";
+            if (!(print($fh "$json\n") && $fh->flush() && defined($fh->sync()) && close($fh))) {
+                close($fh);
+                unlink($tmp);
+                die "write/sync tmp ledger failed: $!\n";
+            }
+            if (!rename($tmp, $path)) {
+                unlink($tmp);
+                die "rename tmp ledger failed: $!\n";
+            }
+            if (opendir(my $dh, dirname($path))) { closedir($dh); }
+            open(my $vfh, "<:raw", $path) or die "readback open failed: $!\n";
+            my $vraw = do { local $/; <$vfh> };
+            close($vfh) or die "readback close failed: $!\n";
+            my $vobj = eval { JSON::PP->new->utf8->decode($vraw) };
+            die "readback verify failed\n" unless ref($vobj) eq "HASH" && ($vobj->{pluginElectionRollbackState} // "") eq "retired";
+        ' -- "$lp"
+    }
     if [ "$live_state" = "$expected_prior" ] || { [ "$expected_prior" = "default" ] && [ "$live_state" = "absent" ]; } || [ "$live_state" != "enabled" ]; then
+        if ! _retire_ql_election_ledger_verified "$ledger_file"; then
+            printf 'Warning: Quick Look extension election already matched %s, but failed to persist retirement in %s; keeping transaction pending.\n' "$live_state" "$ledger_file" >&2
+            return 1
+        fi
         return 0
     fi
     local undo_file="$active_work/ql-election-undo.out"
@@ -1739,10 +1808,15 @@ JXA_ELEC
     local verify_rc=0
     run_bounded_cmd "$verify_file" "$pluginkit_bin" -m -A -D -v -i com.xykong.Markdown.QuickLook || verify_rc=$?
     local verify_out=""
-    [ -f "$verify_file" ] && verify_out=$(cat "$verify_file" 2>/dev/null || true)
+    local verify_read_ok=false
+    if [ "$verify_rc" -eq 0 ]; then
+        if verify_out=$(read_regular_capture_file "$verify_file" 2>/dev/null); then
+            verify_read_ok=true
+        fi
+    fi
     rm -f "$verify_file" || true
-    if [ "$verify_rc" -ne 0 ]; then
-        printf 'Warning: could not verify restored Quick Look extension election (rc=%s).\n' "$verify_rc" >&2
+    if [ "$verify_rc" -ne 0 ] || [ "$verify_read_ok" != true ]; then
+        printf 'Warning: could not verify restored Quick Look extension election (rc=%s, read_ok=%s).\n' "$verify_rc" "$verify_read_ok" >&2
         [ "$verify_rc" -eq 125 ] && return 125
         return 1
     fi
@@ -1752,26 +1826,10 @@ JXA_ELEC
         printf 'Warning: Quick Look extension election readback mismatch after rollback (expected %s, got %s).\n' "$expected_prior" "$verified_state" >&2
         return 1
     fi
-    # B23-08: Retire election in ledger atomically after verified restoration so no retry can replay it!
-    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
-        my ($path) = @ARGV;
-        exit 0 unless -f $path && !-l $path;
-        open(my $rfh, "<:raw", $path) or exit 0;
-        my $raw = do { local $/; <$rfh> };
-        close($rfh);
-        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
-        exit 0 unless ref($obj) eq "HASH";
-        $obj->{pluginElectionRollbackState} = "retired";
-        my $json = JSON::PP->new->utf8->canonical->encode($obj);
-        my $tmp = "$path.elec.tmp.$$";
-        open(my $fh, ">:raw", $tmp) or exit 0;
-        if (print($fh "$json\n") && $fh->flush() && defined($fh->sync()) && close($fh)) {
-            rename($tmp, $path) or unlink($tmp);
-        } else {
-            close($fh);
-            unlink($tmp);
-        }
-    ' -- "$ledger_file" 2>/dev/null || true
+    if ! _retire_ql_election_ledger_verified "$ledger_file"; then
+        printf 'Warning: Quick Look extension election restored to %s, but failed to persist retirement in %s; keeping transaction pending.\n' "$verified_state" "$ledger_file" >&2
+        return 1
+    fi
     return 0
 }
 
@@ -2971,9 +3029,14 @@ JXA_RIP_CMP
                         local rip_pk_rc=0
                         run_bounded_cmd "$rip_pk_file" "$pluginkit_bin" -m -A -D -v -i com.xykong.Markdown.QuickLook || rip_pk_rc=$?
                         local rip_pk_out=""
-                        [ -f "$rip_pk_file" ] && rip_pk_out=$(cat "$rip_pk_file" 2>/dev/null || true)
-                        rm -f "$rip_pk_file" || true
+                        local rip_pk_read_ok=false
                         if [ "$rip_pk_rc" -eq 0 ]; then
+                            if rip_pk_out=$(read_regular_capture_file "$rip_pk_file" 2>/dev/null); then
+                                rip_pk_read_ok=true
+                            fi
+                        fi
+                        rm -f "$rip_pk_file" || true
+                        if [ "$rip_pk_rc" -eq 0 ] && [ "$rip_pk_read_ok" = true ]; then
                             local rip_live_elec=""
                             rip_live_elec=$(classify_ql_election_for_target "$rip_pk_out" "$target")
                             if [ "$rip_live_elec" = "$saved_prior_elec" ]; then
@@ -2984,7 +3047,7 @@ JXA_RIP_CMP
                             fi
                         else
                             all_post_ok=false
-                            printf 'Previous repair helper exited without writing change ledger %s and live Quick Look extension election could not be queried (rc=%s); retaining %s and %s.\n' "${rec_ql_ledger:-<empty>}" "$rip_pk_rc" "$rec_ql_work" "$txn_file" >&2
+                            printf 'Previous repair helper exited without writing change ledger %s and live Quick Look extension election could not be queried/read (rc=%s, read_ok=%s); retaining %s and %s.\n' "${rec_ql_ledger:-<empty>}" "$rip_pk_rc" "$rip_pk_read_ok" "$rec_ql_work" "$txn_file" >&2
                         fi
                         ;;
                     *)
@@ -4456,7 +4519,89 @@ trap 'on_signal 2' INT
 trap 'on_signal 15' TERM
 trap cleanup EXIT
 
+# B35-01: Under BOTH installer locks and BEFORE reconciling pending quarantine or interrupted
+# install journals, refuse any install whose resolved source bundle (or any ancestor) overlaps
+# a journal-owned stage, backup, or quarantine cleanup path so committed-recovery cleanup can
+# NEVER delete a previous.app supplied as the rollback install source!
+verify_source_distinct_from_journal_cleanup_paths() {
+    /usr/bin/perl -MCwd=abs_path -MFile::Basename=dirname -MJSON::PP -e '
+        my ($src_raw, $txn_p, $quar_p) = @ARGV;
+        my $src_real = abs_path($src_raw) // die "Cannot physically resolve source bundle: $src_raw\n";
+        my %src_anc_ids = ();
+        my @src_anc_paths = ();
+        my $cur = $src_real;
+        while (1) {
+            push @src_anc_paths, $cur;
+            if (my @st = stat($cur)) {
+                $src_anc_ids{"$st[0]:$st[1]"} = $cur;
+            }
+            my $par = dirname($cur);
+            last if $par eq $cur;
+            $cur = $par;
+        }
+        my $contains_or_eq = sub {
+            my ($outer, $inner) = @_;
+            return 0 unless defined($outer) && length($outer) && defined($inner) && length($inner);
+            my ($ol, $il) = (lc($outer), lc($inner));
+            $ol =~ s{/+$}{} unless $ol eq "/";
+            $il =~ s{/+$}{} unless $il eq "/";
+            return 1 if $il eq $ol || index($il, "$ol/") == 0;
+            return 0;
+        };
+        my @cleanup_paths = ();
+        my @cleanup_ids = ();
+        for my $jp ($txn_p, $quar_p) {
+            next unless defined($jp) && length($jp) && -f $jp && !-l $jp;
+            open(my $fh, "<:raw", $jp) or next;
+            my $raw = do { local $/; <$fh> };
+            close($fh);
+            my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+            next unless ref($obj) eq "HASH";
+            for my $k (qw(stage_dir backup_path staged_path rollback_slot ql_work_dir quarantine_dir quarantined_path)) {
+                my $v = $obj->{$k};
+                if (defined($v) && !ref($v) && length($v)) {
+                    push @cleanup_paths, [$jp, $k, $v];
+                }
+            }
+            if (defined($obj->{quarantine_dir}) && !ref($obj->{quarantine_dir}) && length($obj->{quarantine_dir})
+                && defined($obj->{base_name}) && !ref($obj->{base_name}) && length($obj->{base_name})) {
+                push @cleanup_paths, [$jp, "quarantined_entry", "$obj->{quarantine_dir}/$obj->{base_name}"];
+            }
+            for my $ik (qw(stage_dir_id backup_id staged_id quarantine_dir_id expected_id bundle_id)) {
+                my $iv = $obj->{$ik};
+                if (defined($iv) && !ref($iv) && $iv =~ /^\d+:\d+$/) {
+                    push @cleanup_ids, [$jp, $ik, $iv];
+                }
+            }
+        }
+        for my $entry (@cleanup_ids) {
+            my ($jp, $ik, $iv) = @$entry;
+            if (exists $src_anc_ids{$iv}) {
+                die "Refusing installation: input source ($src_real) overlaps journal-owned cleanup identity $ik=$iv in $jp. Copy the backup bundle outside the installer staging directory before retrying.\n";
+            }
+        }
+        for my $entry (@cleanup_paths) {
+            my ($jp, $k, $p) = @$entry;
+            my $pr = abs_path($p) // $p;
+            if (my @pst = lstat($p)) {
+                if (exists $src_anc_ids{"$pst[0]:$pst[1]"}) {
+                    die "Refusing installation: input source ($src_real) overlaps journal-owned cleanup path $k=$p in $jp. Copy the backup bundle outside the installer staging directory before retrying.\n";
+                }
+            }
+            if (my @prst = stat($pr)) {
+                if (exists $src_anc_ids{"$prst[0]:$prst[1]"}) {
+                    die "Refusing installation: input source ($src_real) overlaps journal-owned cleanup path $k=$pr in $jp. Copy the backup bundle outside the installer staging directory before retrying.\n";
+                }
+            }
+            if ($contains_or_eq->($pr, $src_real) || $contains_or_eq->($src_real, $pr)) {
+                die "Refusing installation: input source ($src_real) overlaps journal-owned cleanup path $k=$pr in $jp. Copy the backup bundle outside the installer staging directory before retrying.\n";
+            }
+        }
+    ' -- "$source_app" "$txn_file" "$quarantine_journal_file"
+}
+
 acquire_lock
+verify_source_distinct_from_journal_cleanup_paths || exit 2
 # B23-03 & B28-03: Reconcile ANY user-wide pending_commit and pending quarantine cleanup BEFORE
 # reconciling interrupted install transactions or admitting rollback!
 reconcile_ql_user_pending_commit

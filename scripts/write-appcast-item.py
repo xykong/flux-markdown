@@ -375,37 +375,103 @@ def _validate_distinct_digest_output(appcast_path: Path, out_sha_target: Path | 
 
 
 def _snapshot_digest_output(appcast_path: Path, out_sha_target: Path | None):
-    """B25-23, B27-17 & B33-44: Validate and snapshot the original digest receipt existence, identity, and
-    contents (honoring an entry-captured APPCAST_RECEIPT_SNAPSHOT_JSON when bound to the same
-    resolved destination, and using nonblocking regular-file reads) so any concurrent replacement
-    during preparation or lock wait is preserved and FIFOs never stall."""
+    """B25-23, B27-17, B33-44 & B35-11: Validate and snapshot the original digest receipt existence,
+    parent directory identity, target identity, and contents. When APPCAST_RECEIPT_SNAPSHOT_JSON is
+    provided for this destination, abort if the parent symlink or resolved destination moved rather
+    than silently adopting a different directory's receipt!"""
     if out_sha_target is None:
         return None
     _validate_distinct_digest_output(appcast_path, out_sha_target)
+    cur_real = os.path.realpath(str(out_sha_target))
+    cur_parent_real = os.path.realpath(str(out_sha_target.parent))
+    cur_parent_st = os.stat(cur_parent_real) if os.path.isdir(cur_parent_real) else None
+    cur_parent_id = (cur_parent_st.st_dev, cur_parent_st.st_ino) if cur_parent_st is not None else None
     env_snap_raw = os.environ.get('APPCAST_RECEIPT_SNAPSHOT_JSON', '').strip()
     if env_snap_raw:
         try:
             env_snap = json.loads(env_snap_raw)
-            if isinstance(env_snap, dict) and env_snap.get('path_real') == os.path.realpath(str(out_sha_target)):
-                import base64 as _b64
-                return {
-                    'existed': bool(env_snap.get('existed')),
-                    'dev_ino': tuple(env_snap['dev_ino']) if env_snap.get('dev_ino') else None,
-                    'bytes': _b64.b64decode(env_snap.get('bytes_b64') or '') if env_snap.get('existed') else None,
-                }
         except Exception as exc:
             raise ValueError(f'Invalid APPCAST_RECEIPT_SNAPSHOT_JSON: {exc}') from exc
+        if not isinstance(env_snap, dict):
+            raise ValueError('Invalid APPCAST_RECEIPT_SNAPSHOT_JSON: expected object')
+        snap_raw_path = env_snap.get('raw_path')
+        snap_real = env_snap.get('path_real')
+        snap_parent_real = env_snap.get('parent_real')
+        snap_parent_id = tuple(env_snap['parent_dev_ino']) if env_snap.get('parent_dev_ino') else None
+        # If the snapshot carries `raw_path` for this target (or has no raw_path at all, i.e., legacy
+        # caller binding the single active APPCAST_DIGEST_OUT), destination/parent rotation MUST abort!
+        same_supplied_target = (snap_raw_path is None) or (str(snap_raw_path) == str(out_sha_target)) or (os.path.abspath(str(snap_raw_path)) == os.path.abspath(str(out_sha_target)))
+        if same_supplied_target:
+            if snap_real and snap_real != cur_real:
+                raise ValueError(
+                    f'Digest output destination {out_sha_target} moved between preparation and insertion '
+                    f'({snap_real!r} -> {cur_real!r}); refusing to overwrite moved target'
+                )
+            if snap_parent_real and snap_parent_real != cur_parent_real:
+                raise ValueError(
+                    f'Digest output parent directory moved between preparation and insertion '
+                    f'({snap_parent_real!r} -> {cur_parent_real!r}); refusing to overwrite moved target'
+                )
+            if snap_parent_id is not None and cur_parent_id != snap_parent_id:
+                raise ValueError(
+                    f'Digest output parent directory identity changed between preparation and insertion '
+                    f'({snap_parent_id!r} -> {cur_parent_id!r}); refusing to overwrite moved target'
+                )
+            import base64 as _b64
+            return {
+                'existed': bool(env_snap.get('existed')),
+                'dev_ino': tuple(env_snap['dev_ino']) if env_snap.get('dev_ino') else None,
+                'bytes': _b64.b64decode(env_snap.get('bytes_b64') or '') if env_snap.get('existed') else None,
+                'path_real': cur_real,
+                'parent_real': cur_parent_real,
+                'parent_dev_ino': cur_parent_id,
+            }
     if os.path.lexists(out_sha_target):
         st, raw = _read_regular_receipt_nonblocking(out_sha_target)
-        return {'existed': True, 'dev_ino': (st.st_dev, st.st_ino), 'bytes': raw}
-    return {'existed': False, 'dev_ino': None, 'bytes': None}
+        return {
+            'existed': True,
+            'dev_ino': (st.st_dev, st.st_ino),
+            'bytes': raw,
+            'path_real': cur_real,
+            'parent_real': cur_parent_real,
+            'parent_dev_ino': cur_parent_id,
+        }
+    return {
+        'existed': False,
+        'dev_ino': None,
+        'bytes': None,
+        'path_real': cur_real,
+        'parent_real': cur_parent_real,
+        'parent_dev_ino': cur_parent_id,
+    }
 
 
 def _verify_digest_snapshot_unchanged(appcast_path: Path, out_sha_target: Path | None, snap) -> None:
-    """B25-23: Re-verify under lock that the digest receipt destination still matches its snapshot."""
+    """B25-23 & B35-11: Re-verify under lock that BOTH the digest receipt parent directory AND
+    destination file still match their captured snapshot."""
     if out_sha_target is None or snap is None:
         return
     _validate_distinct_digest_output(appcast_path, out_sha_target)
+    cur_real = os.path.realpath(str(out_sha_target))
+    cur_parent_real = os.path.realpath(str(out_sha_target.parent))
+    if snap.get('path_real') and cur_real != snap['path_real']:
+        raise ValueError(
+            f'Digest output destination {out_sha_target} moved under lock '
+            f'({snap["path_real"]!r} -> {cur_real!r}); refusing to overwrite moved target'
+        )
+    if snap.get('parent_real') and cur_parent_real != snap['parent_real']:
+        raise ValueError(
+            f'Digest output parent directory moved under lock '
+            f'({snap["parent_real"]!r} -> {cur_parent_real!r}); refusing to overwrite moved target'
+        )
+    if snap.get('parent_dev_ino') is not None:
+        cur_pst = os.stat(cur_parent_real) if os.path.isdir(cur_parent_real) else None
+        cur_pid = (cur_pst.st_dev, cur_pst.st_ino) if cur_pst is not None else None
+        if cur_pid != snap['parent_dev_ino']:
+            raise ValueError(
+                f'Digest output parent directory identity changed under lock '
+                f'({snap["parent_dev_ino"]!r} -> {cur_pid!r}); refusing to overwrite moved target'
+            )
     if not snap['existed']:
         if os.path.lexists(out_sha_target):
             raise ValueError(
@@ -589,6 +655,10 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
 
         # Pre-existing hash-shaped receipt: use RENAME_SWAP on macOS (or checked fallback) and
         # verify displaced bytes match the captured snapshot before retiring!
+        # B35-12: Capture our staged candidate `(st_dev, st_ino)` BEFORE swapping so rollback NEVER
+        # reverse-swaps an older displaced write A over a newer competing live write B!
+        cand_st_pre = os.lstat(tmp_name)
+        cand_id = (cand_st_pre.st_dev, cand_st_pre.st_ino)
         swapped = False
         libc = None
         if sys.platform == 'darwin' and os.environ.get('FLUX_TEST_DISABLE_RENAME_SWAP') != '1':
@@ -607,16 +677,55 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                     )
         if swapped:
             disp_st = os.lstat(tmp_path)
+            disp_id = (disp_st.st_dev, disp_st.st_ino)
             disp_bytes = tmp_path.read_bytes()
-            if (disp_st.st_dev, disp_st.st_ino) != snap['dev_ino'] or disp_bytes != snap['bytes']:
+            if disp_id != snap['dev_ino'] or disp_bytes != snap['bytes']:
+                if os.environ.get('FLUX_TEST_MUTATE_LIVE_RECEIPT_BEFORE_REVERSE') == '1':
+                    t2_fd, t2_name = tempfile.mkstemp(prefix='.receipt-race-b.', dir=str(out_sha_target.parent))
+                    with os.fdopen(t2_fd, 'wb') as t2fh:
+                        t2fh.write(b'b' * 64 + b'\n')
+                        t2fh.flush()
+                    os.replace(t2_name, out_sha_target)
+                # B35-12: Verify live `out_sha_target` is STILL our exact installed candidate before
+                # attempting reverse swap; if another writer B already replaced the live path, keep B
+                # live and preserve displaced A at `tmp_path` with both paths & identities reported!
+                live_still_ours = False
+                live_id = None
+                try:
+                    if not out_sha_target.is_symlink() and out_sha_target.is_file():
+                        lst = os.lstat(out_sha_target)
+                        live_id = (lst.st_dev, lst.st_ino)
+                        live_still_ours = (live_id == cand_id and out_sha_target.read_bytes() == payload_bytes)
+                except OSError:
+                    live_still_ours = False
+                if not live_still_ours:
+                    preserve_tmp = True
+                    raise ValueError(
+                        f'Receipt conflict: {out_sha_target} (live_id={live_id!r}) was replaced by a newer competing '
+                        f'write before rollback could reverse displaced copy {tmp_path} (disp_id={disp_id!r}); '
+                        f'preserving latest live file at {out_sha_target} and displaced copy at {tmp_path} '
+                        f'(computed appcast sha256={written_sha})'
+                    )
                 if libc.renameatx_np(-2, os.fsencode(tmp_name), -2, os.fsencode(str(out_sha_target)), 0x00000002) != 0:
                     preserve_tmp = True
                     raise ValueError(
                         f'Receipt conflict: {out_sha_target} changed concurrently and reverse-swap failed '
-                        f'(computed appcast sha256={written_sha}); competing file preserved at {tmp_path}'
+                        f'(computed appcast sha256={written_sha}); competing file preserved at {tmp_path} (id={disp_id!r})'
                     )
-                if tmp_path.read_bytes() != payload_bytes:
+                try:
+                    rev_st = os.lstat(tmp_path)
+                    rev_id = (rev_st.st_dev, rev_st.st_ino)
+                    rev_bytes = tmp_path.read_bytes()
+                except OSError:
+                    rev_id = None
+                    rev_bytes = b''
+                if rev_id != cand_id or rev_bytes != payload_bytes:
                     preserve_tmp = True
+                    raise ValueError(
+                        f'Receipt conflict: ambiguous reverse-swap at {out_sha_target} — another writer raced '
+                        f'during rollback; preserved swapped-out live file at {tmp_path} (id={rev_id!r}) and '
+                        f'restored file at {out_sha_target} (id={disp_id!r}; computed appcast sha256={written_sha})'
+                    )
                 raise ValueError(
                     f'Receipt conflict: {out_sha_target} was replaced concurrently after feed update '
                     f'(computed appcast sha256={written_sha}); restored competing file untouched'

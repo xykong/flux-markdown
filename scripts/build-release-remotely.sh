@@ -63,13 +63,16 @@ try:
         sys.stderr.write(f'❌ State file {state_path} is missing required version/commit/repo fields; preserving untouched.\n')
         raise SystemExit(1)
     def _extract(obj):
-        return {
+        rec = {
             k: obj[k]
             for k in ('version', 'ref', 'commit', 'repo', 'dispatch_state', 'dispatch_token', 'dispatch_started_at', 'run_id', 'run_url')
             if k in obj
         }
+        if isinstance(rec.get('repo'), str):
+            rec['repo'] = rec['repo'].strip().lower()
+        return rec
     def _id_key(r, v, c):
-        return f'{r}|{v}|{c}'
+        return f'{r.strip().lower()}|{v}|{c}'
     records = {}
     raw_map = saved.get('by_identity')
     if raw_map is not None:
@@ -83,11 +86,15 @@ try:
             if not all(isinstance(entry.get(k), str) and entry.get(k) for k in ('version', 'commit', 'repo')):
                 sys.stderr.write(f'❌ by_identity entry {mk!r} missing required version/commit/repo fields; preserving untouched.\n')
                 raise SystemExit(1)
+            raw_mk = f"{entry['repo']}|{entry['version']}|{entry['commit']}"
             exp_mk = _id_key(entry['repo'], entry['version'], entry['commit'])
-            if mk != exp_mk:
+            if mk != raw_mk and mk != exp_mk:
                 sys.stderr.write(f'❌ by_identity key {mk!r} disagrees with entry identity {exp_mk!r}; preserving untouched.\n')
                 raise SystemExit(1)
-            records[mk] = _extract(entry)
+            if exp_mk in records:
+                sys.stderr.write(f'❌ Duplicate normalized identity collision for {exp_mk!r} in {state_path}; preserving untouched.\n')
+                raise SystemExit(1)
+            records[exp_mk] = _extract(entry)
     top_key = _id_key(saved['repo'], saved['version'], saved['commit'])
     top_flat = _extract(saved)
     if raw_map is not None:
@@ -102,7 +109,7 @@ try:
 
     matched_keys = [
         mk for mk, entry in records.items()
-        if entry['repo'].lower() == repo.lower() and entry['version'] == version and entry['commit'] == commit
+        if entry['repo'].lower() == repo.strip().lower() and entry['version'] == version and entry['commit'] == commit
     ]
     if len(matched_keys) > 1:
         sys.stderr.write(f'❌ Ambiguous duplicate identity entries for ({repo}, v{version}, {commit[:12]}) in {state_path}; preserving untouched.\n')
@@ -406,9 +413,9 @@ def run_bounded(
                 return 125, '', 'subprocess group failed to terminate cleanly'
             return 124, '', 'shared remote release build deadline exceeded during launch'
         out, err = proc.communicate(timeout=post_rem)
-        # B21-19: Always check process-group liveness AFTER leader exit (including inherited-stream
-        # calls where communicate() returns while same-group descendants are still alive!), drain
-        # surviving descendants with bounded TERM/KILL waits, and fail with 125 if unresolved.
+        # B21-19 & B35-07: Always check process-group liveness AFTER leader exit, drain surviving
+        # descendants with bounded TERM/KILL waits, return 125 on unresolved teardown, and return
+        # 123 (never the leader's 0!) whenever forced termination had to signal surviving workers!
         if _group_alive(proc.pid):
             nat_dl = time.monotonic() + min(0.15, max(0.0, remaining_budget()))
             while _group_alive(proc.pid) and time.monotonic() < nat_dl:
@@ -422,6 +429,11 @@ def run_bounded(
                         'and could not be confirmed quiescent.\n'
                     )
                     return 125, (out or ''), (err or '') + '\nsubprocess group left surviving descendants'
+                sys.stderr.write(
+                    f'❌ Subprocess group pgid={proc.pid} left surviving descendants after leader exit '
+                    '(rc=%s) and required forced termination.\n' % (proc.returncode,)
+                )
+                return 123, (out or ''), (err or '') + '\nsubprocess group required forced termination'
         # B23-13: Reject completion observed past the absolute monotonic deadline!
         if remaining_budget() <= 0:
             return 124, (out or ''), (err or '') + '\nshared remote release build deadline exceeded'
@@ -701,22 +713,31 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
     return 'pending', '', '', f'No workflow run matching dispatch token {dispatch_token} is visible yet on {target_repo}'
 
 
+def _normalize_repo_name(repo_name: str) -> str:
+    return repo_name.strip().lower()
+
+
 def _identity_key(repo_name: str, ver: str, commit_sha: str) -> str:
-    return f'{repo_name}|{ver}|{commit_sha}'
+    # B35-08: Always normalize GitHub owner/repo casing in partition keys so mixed-case
+    # flat or partitioned checkpoints match the canonical lowercase lookup and never dispatch duplicates!
+    return f'{_normalize_repo_name(repo_name)}|{ver}|{commit_sha}'
 
 
 def _extract_flat_record(obj: dict) -> dict:
-    return {
+    rec = {
         k: obj[k]
         for k in ('version', 'ref', 'commit', 'repo', 'dispatch_state', 'dispatch_token', 'dispatch_started_at', 'run_id', 'run_url')
         if k in obj
     }
+    if isinstance(rec.get('repo'), str):
+        rec['repo'] = _normalize_repo_name(rec['repo'])
+    return rec
 
 
 def _load_partitioned_state(path: Path) -> dict[str, dict]:
-    """B19-17, B20-11, B21-09: Load run state partitioned by (repo, version, commit) while
-    preserving full backward compatibility with flat single-identity checkpoints and failing closed
-    on any malformed, non-regular, or structurally invalid state file."""
+    """B19-17, B20-11, B21-09, B35-08: Load run state partitioned by normalized (repo, version, commit)
+    while preserving full backward compatibility with flat single-identity and mixed-case checkpoints,
+    detecting normalized collisions, and failing closed on malformed or invalid state files."""
     if not path.exists() and not path.is_symlink():
         return {}
     try:
@@ -737,10 +758,13 @@ def _load_partitioned_state(path: Path) -> dict[str, dict]:
                     raise ValueError(f'invalid by_identity entry for {map_key!r}')
                 if not all(isinstance(entry.get(k), str) and entry.get(k) for k in ('version', 'commit', 'repo')):
                     raise ValueError(f'by_identity entry {map_key!r} missing required version/commit/repo fields')
-                expected_key = _identity_key(entry['repo'], entry['version'], entry['commit'])
-                if map_key != expected_key:
-                    raise ValueError(f'by_identity key {map_key!r} disagrees with entry identity {expected_key!r}')
-                records[map_key] = _extract_flat_record(entry)
+                raw_expected_key = f"{entry['repo']}|{entry['version']}|{entry['commit']}"
+                norm_key = _identity_key(entry['repo'], entry['version'], entry['commit'])
+                if map_key != raw_expected_key and map_key != norm_key:
+                    raise ValueError(f'by_identity key {map_key!r} disagrees with entry identity {norm_key!r}')
+                if norm_key in records:
+                    raise ValueError(f'duplicate normalized identity collision for {norm_key!r} in by_identity')
+                records[norm_key] = _extract_flat_record(entry)
         top_key = _identity_key(saved['repo'], saved['version'], saved['commit'])
         top_flat = _extract_flat_record(saved)
         if raw_map is not None:
@@ -980,6 +1004,76 @@ def _recover_interrupted_promotions(
                         f'unresolved displaced directory identity mismatch for {output_dir}; '
                         f'preserved occupant untouched at {prev_loc} (sidecar: {promo_state_path})'
                     )
+                if pstate.get('phase') == 'exchanging_prev':
+                    # B35-19: Reconcile pre-swap or post-swap interruption of an atomic directory
+                    # exchange by inspecting BOTH `output_dir` and `extract_dir` against the two
+                    # recorded `(prev_dev_ino, cand_dev_ino)` identities!
+                    if prev_loc.parent.resolve() != build_root_real or not prev_loc.name.startswith(f'.remote-release-{rec_run_id}-extract-'):
+                        raise ValueError(f'exchange extract_dir {prev_loc} has unexpected path layout')
+                    q_dir_raw = str(pstate.get('quarantine_dir') or '').strip()
+                    q_dir_path = Path(q_dir_raw) if q_dir_raw else None
+                    if q_dir_path is not None:
+                        if q_dir_path.parent.resolve() != build_root_real or not q_dir_path.name.startswith(f'.remote-release-{rec_run_id}-displaced-'):
+                            raise ValueError(f'exchange quarantine_dir {q_dir_path} has unexpected path layout')
+                    live_out_id = _dir_identity_or_none(output_dir)
+                    live_ext_id = _dir_identity_or_none(prev_loc)
+                    import shutil as _shutil_ex
+                    if prev_dev_ino and live_out_id == prev_dev_ino:
+                        # Interrupted BEFORE swap: output_dir still holds prev; reclaim verified candidate extract_dir!
+                        if prev_loc.exists() or prev_loc.is_symlink():
+                            cur_c_plist = _bundle_plist_sha_or_none(prev_loc)
+                            cur_c_tree = _bundle_tree_inventory_sha_or_none(prev_loc) if cand_tree_sha else None
+                            if (
+                                not cand_dev_ino
+                                or live_ext_id != cand_dev_ino
+                                or (cand_plist_sha and cur_c_plist != cand_plist_sha)
+                                or (cand_tree_sha and cur_c_tree != cand_tree_sha)
+                            ):
+                                raise RuntimeError(
+                                    f'pre-swap candidate {prev_loc} identity/content mismatch during exchange recovery; '
+                                    f'preserving untouched and retaining {promo_state_path}'
+                                )
+                            _shutil_ex.rmtree(prev_loc)
+                        if q_dir_path is not None and (q_dir_path.exists() or q_dir_path.is_symlink()):
+                            if stale_dir_dev_ino and _dir_identity_or_none(q_dir_path) != stale_dir_dev_ino:
+                                raise RuntimeError(f'exchange quarantine_dir {q_dir_path} identity mismatch')
+                            if os.listdir(q_dir_path):
+                                raise RuntimeError(f'exchange quarantine_dir {q_dir_path} is unexpectedly non-empty')
+                            os.rmdir(q_dir_path)
+                        promo_state_path.unlink(missing_ok=True)
+                        sys.stderr.write(f'ℹ️  Reclaimed pre-swap remote extraction candidate {prev_loc}.\n')
+                        continue
+                    elif cand_dev_ino and live_out_id == cand_dev_ino:
+                        # Interrupted AFTER swap: output_dir holds candidate, prev_loc holds displaced prev!
+                        cur_o_plist = _bundle_plist_sha_or_none(output_dir)
+                        cur_o_tree = _bundle_tree_inventory_sha_or_none(output_dir) if cand_tree_sha else None
+                        if (cand_plist_sha and cur_o_plist != cand_plist_sha) or (cand_tree_sha and cur_o_tree != cand_tree_sha):
+                            raise RuntimeError(
+                                f'post-swap promoted output {output_dir} content mismatch during exchange recovery; '
+                                f'preserving displaced previous tree at {prev_loc} and sidecar {promo_state_path}'
+                            )
+                        if prev_loc.exists() or prev_loc.is_symlink():
+                            if not prev_dev_ino or live_ext_id != prev_dev_ino:
+                                raise RuntimeError(
+                                    f'post-swap displaced previous dir {prev_loc} identity mismatch '
+                                    f'(live={live_ext_id!r}, expected={prev_dev_ino!r}); preserving untouched'
+                                )
+                            _shutil_ex.rmtree(prev_loc)
+                        if q_dir_path is not None and (q_dir_path.exists() or q_dir_path.is_symlink()):
+                            if stale_dir_dev_ino and _dir_identity_or_none(q_dir_path) != stale_dir_dev_ino:
+                                raise RuntimeError(f'exchange quarantine_dir {q_dir_path} identity mismatch')
+                            if os.listdir(q_dir_path):
+                                raise RuntimeError(f'exchange quarantine_dir {q_dir_path} is unexpectedly non-empty')
+                            os.rmdir(q_dir_path)
+                        promo_state_path.unlink(missing_ok=True)
+                        sys.stderr.write(f'ℹ️  Completed post-swap displaced cleanup for remote extraction {output_dir}.\n')
+                        continue
+                    else:
+                        raise RuntimeError(
+                            f'ambiguous exchange recovery layout for {output_dir} '
+                            f'(out_id={live_out_id!r}, ext_id={live_ext_id!r}, prev={prev_dev_ino!r}, cand={cand_dev_ino!r}); '
+                            f'retaining sidecar {promo_state_path}'
+                        )
                 if pstate.get('phase') == 'displaced_cleanup_pending':
                     # B31-07: Phase-specific, identity-checked recovery for BOTH quarantined
                     # (`.remote-release-<run>-displaced-.../prev`) and bare extraction
@@ -1771,7 +1865,36 @@ def _run_remote_build() -> None:
                                 f'Shared remote release build deadline exceeded after candidate verification for run {run_id}'
                             )
                         prev_dev_ino = _dir_identity_or_none(output_dir) or ''
-                        if _atomic_swap_dirs(extract_dir, output_dir):
+                        # B35-19: Prepare quarantine directory AND persist durable exchange intent
+                        # BEFORE invoking `_atomic_swap_dirs` so a low-disk mkdtemp failure or hard
+                        # stop right after the swap can NEVER orphan the displaced previous extraction!
+                        q_disp_dir: Path | None = None
+                        q_disp_id = ''
+                        q_disp_prev: Path | None = None
+                        pre_swap_ready = False
+                        if os.environ.get('FLUX_TEST_DISABLE_EXCHANGE') != '1':
+                            if os.environ.get('FLUX_TEST_FAIL_POST_SWAP_MKDTEMP') == '1':
+                                raise OSError('injected pre-swap displaced quarantine mkdtemp failure')
+                            q_disp_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-displaced-', dir=str(build_root)))
+                            q_disp_id = _dir_identity_or_none(q_disp_dir) or ''
+                            q_disp_prev = q_disp_dir / 'prev'
+                            atomic_write_json(promo_state_path, {
+                                'version': expected_version,
+                                'run_id': run_id,
+                                'phase': 'exchanging_prev',
+                                'displaced_layout': 'exchange_pair',
+                                'output_dir': str(output_dir),
+                                'candidate_dir': str(extract_dir),
+                                'displaced_prev': str(extract_dir),
+                                'quarantine_dir': str(q_disp_dir),
+                                'stale_dir_dev_ino': q_disp_id,
+                                'prev_dev_ino': prev_dev_ino,
+                                'candidate_dev_ino': verified_cand_dev_ino,
+                                'candidate_plist_sha256': verified_cand_plist_sha,
+                                'candidate_tree_sha256': verified_cand_tree_sha,
+                            })
+                            pre_swap_ready = True
+                        if pre_swap_ready and _atomic_swap_dirs(extract_dir, output_dir):
                             # B29-03: Mark exchange immediately BEFORE reading either tree so any
                             # post-swap I/O error or mismatch reverses safely or preserves the
                             # displaced previous extraction untouched (excluded from finally cleanup)!
@@ -1782,12 +1905,10 @@ def _run_remote_build() -> None:
                                 raise RuntimeError(f'promoted output {output_dir} failed post-swap verification')
                             published_extract = True
                             swapped_with_prev = False
-                            # B30-04: Quarantine displaced previous output under a private dir and
-                            # verify its exact `(dev:ino)` matches `prev_dev_ino` before deleting!
-                            # On mismatch or cleanup failure, preserve paths and recovery sidecar!
-                            q_disp_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-displaced-', dir=str(build_root)))
-                            q_disp_id = _dir_identity_or_none(q_disp_dir) or ''
-                            q_disp_prev = q_disp_dir / 'prev'
+                            # B30-04 & B35-19: Move verified displaced previous output into the
+                            # pre-created quarantine dir and verify its exact `(dev:ino)` matches
+                            # `prev_dev_ino` before deleting and retiring `promo_state_path`!
+                            assert q_disp_dir is not None and q_disp_prev is not None
                             if not _rename_excl_dirs(extract_dir, q_disp_prev):
                                 try:
                                     os.rmdir(q_disp_dir)
@@ -1838,6 +1959,7 @@ def _run_remote_build() -> None:
                                     raise OSError('injected displaced directory cleanup failure')
                                 shutil.rmtree(q_disp_prev)
                                 os.rmdir(q_disp_dir)
+                                promo_state_path.unlink(missing_ok=True)
                             except OSError as disp_rm_err:
                                 atomic_write_json(promo_state_path, {
                                     'version': expected_version,
@@ -1857,6 +1979,12 @@ def _run_remote_build() -> None:
                                     f'{q_disp_prev} ({disp_rm_err}); retained paths and sidecar {promo_state_path}'
                                 ) from disp_rm_err
                         else:
+                            if q_disp_dir is not None:
+                                try:
+                                    os.rmdir(q_disp_dir)
+                                except OSError:
+                                    pass
+                            promo_state_path.unlink(missing_ok=True)
                             stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
                             stale_target = stale_dir / 'prev'
                             stale_dir_id = _dir_identity_or_none(stale_dir) or ''

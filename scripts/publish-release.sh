@@ -379,14 +379,26 @@ atomic_write_status() {
     local target="$1"
     local line="$2"
     local tmp
-    # B34-15: Check mktemp, payload write, and rename explicitly; remove only our owned temp file
-    # on write/rename failure so an empty or partial file never replaces the last readable status.
+    # B34-15 & B35-21: Check mktemp, payload write, atomic non-directory replacement (os.replace
+    # rejects directory targets with EISDIR instead of moving inside them like `mv`), and readback!
+    if [ -d "$target" ] || [ -L "$target" ]; then
+        return 1
+    fi
     tmp=$(mktemp "$(dirname "$target")/.status.XXXXXX") || return 1
     if ! printf '%s\n' "$line" > "$tmp"; then
         rm -f "$tmp" 2>/dev/null || true
         return 1
     fi
-    if ! mv "$tmp" "$target"; then
+    if ! /usr/bin/perl -e '
+        my ($src, $dst, $expected) = @ARGV;
+        die "target is directory or symlink\n" if -d $dst || -l $dst;
+        rename($src, $dst) or die "rename failed: $!\n";
+        die "installed status is not regular file\n" if -l $dst || !-f $dst;
+        open(my $fh, "<:raw", $dst) or die "readback open failed: $!\n";
+        my $got = do { local $/; <$fh> };
+        close($fh) or die "readback close failed: $!\n";
+        die "readback mismatch\n" unless defined($got) && $got eq "$expected\n";
+    ' -- "$tmp" "$target" "$line" 2>/dev/null; then
         rm -f "$tmp" 2>/dev/null || true
         return 1
     fi

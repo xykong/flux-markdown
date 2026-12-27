@@ -186,6 +186,8 @@ cd flux-markdown
 make install
 ```
 
+> `make install` preserves your existing default Markdown editor. Pass `FLUX_SET_DEFAULT_EDITOR=1 make install` (or `./scripts/install.sh --set-default-editor`) only if you want FluxMarkdown set as the default handler for `.md` files.
+
 ## 📄 License
 
 **FluxMarkdown is dual-licensed:**

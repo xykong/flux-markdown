@@ -981,7 +981,7 @@ elif cmd == "delete":
             FLUX_PLUGINKIT_BIN=str(self.pluginkit_shim),
         )
         proc = subprocess.Popen(
-            ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)],
+            ['/bin/bash', str(ROOT / 'scripts/install.sh'), '--set-default-editor', 'Release', 'true', 'release', str(src)],
             cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         try:

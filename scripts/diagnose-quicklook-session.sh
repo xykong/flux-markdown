@@ -314,17 +314,26 @@ duration=$((10#$duration))
 [ "$duration" -ge 1 ] && [ "$duration" -le 300 ] || { echo 'Duration must be 1–300 seconds.' >&2;exit 2; }
 case "$observed" in not-reported|rendered|plain-text|blank|error|not-checked) :;; *) echo 'Invalid observed outcome; use --help.' >&2;exit 2;; esac
 [ -d "$app" ] && [ -d "$parent" ] || { echo 'Choose an existing app and output folder with --app / --output.' >&2;exit 2; }
-# B34-09 & B34-25: Physically resolve BOTH --app and --output using `cd -P --`, verify identity
-# matches the requested app, and refuse writing diagnostic sessions inside the inspected app bundle!
+# B34-09, B34-25 & B35-22: Physically resolve BOTH --app and --output preserving any trailing
+# line feeds via a sentinel, verify BOTH requested-to-resolved identities match, and refuse
+# writing diagnostic sessions inside the inspected app bundle!
 app_orig="$app"
-app=$(cd -P -- "$app" && pwd -P) || { echo 'Cannot physically resolve application directory.' >&2; exit 2; }
-parent=$(cd -P -- "$parent" && pwd -P) || { echo 'Cannot physically resolve output directory.' >&2; exit 2; }
+parent_orig="$parent"
+app_sent=$(cd -P -- "$app" && pwd -P && printf 'x') || { echo 'Cannot physically resolve application directory.' >&2; exit 2; }
+app="${app_sent%$'\nx'}"
+parent_sent=$(cd -P -- "$parent" && pwd -P && printf 'x') || { echo 'Cannot physically resolve output directory.' >&2; exit 2; }
+parent="${parent_sent%$'\nx'}"
 /usr/bin/perl -MFile::Basename=dirname -e '
-  my ($app_orig, $app_real, $out_real) = @ARGV;
+  my ($app_orig, $app_real, $out_orig, $out_real) = @ARGV;
   my @orig_st = stat($app_orig) or die "Cannot stat requested application: $app_orig\n";
   my @app_st = stat($app_real) or die "Cannot stat resolved application: $app_real\n";
   if ("$orig_st[0]:$orig_st[1]" ne "$app_st[0]:$app_st[1]") {
     die "Resolved application ($app_real) does not match requested path ($app_orig).\n";
+  }
+  my @out_orig_st = stat($out_orig) or die "Cannot stat requested output directory: $out_orig\n";
+  my @out_real_st = stat($out_real) or die "Cannot stat resolved output directory: $out_real\n";
+  if ("$out_orig_st[0]:$out_orig_st[1]" ne "$out_real_st[0]:$out_real_st[1]") {
+    die "Resolved output directory ($out_real) does not match requested path ($out_orig).\n";
   }
   my $app_id = "$app_st[0]:$app_st[1]";
   my $probe = $out_real;
@@ -342,14 +351,15 @@ parent=$(cd -P -- "$parent" && pwd -P) || { echo 'Cannot physically resolve outp
     last if $par eq $probe;
     $probe = $par;
   }
-' -- "$app_orig" "$app" "$parent" || exit 2
+' -- "$app_orig" "$app" "$parent_orig" "$parent" || exit 2
 bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)
 [ "$bundle" = com.xykong.Markdown ] || { echo 'Choose the FluxMarkdown application with --app.' >&2;exit 2; }
 exe="$app/Contents/MacOS/FluxMarkdown"
 ext="$app/Contents/PlugIns/MarkdownPreview.appex/Contents/MacOS/MarkdownPreview"
 [ -x "$exe" ] && [ -x "$ext" ] || { echo 'Application is incomplete; install the current DMG before this diagnostic.' >&2;exit 2; }
 output=$(/usr/bin/mktemp -d "$parent/flux-quicklook-session.XXXXXX") || { echo 'Cannot create session folder; choose another --output directory.' >&2;exit 1; }
-output=$(cd -P -- "$output" && pwd -P) || { echo 'Cannot physically resolve created session folder.' >&2; exit 1; }
+output_sent=$(cd -P -- "$output" && pwd -P && printf 'x') || { echo 'Cannot physically resolve created session folder.' >&2; exit 1; }
+output="${output_sent%$'\nx'}"
 raw="$output/raw";safe="$output/shareable"
 mkdir "$raw" "$safe" || exit 1
 self_token=$(/usr/bin/uuidgen);finder_token=$(/usr/bin/uuidgen);finder_nonce=$(/usr/bin/uuidgen)
@@ -1180,12 +1190,14 @@ run_packaging_step_bounded(){
    }
    exit 124;
   }
+  my $forced_cleanup = 0;
   if (kill(0, -$cpid)) {
    my $now = clock_gettime(CLOCK_MONOTONIC);
    my $rem = $dl - $now;
    my $nat_dl = $now + ($rem > 0 ? ($rem < 0.15 ? $rem : 0.15) : 0);
    while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
    if (kill(0, -$cpid)) {
+    $forced_cleanup = 1;
     kill("TERM", -$cpid);
     $now = clock_gettime(CLOCK_MONOTONIC);
     $rem = $dl - $now;
@@ -1194,6 +1206,7 @@ run_packaging_step_bounded(){
     while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
    }
    if (kill(0, -$cpid)) {
+    $forced_cleanup = 1;
     kill("KILL", -$cpid);
     my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
     while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
@@ -1206,6 +1219,8 @@ run_packaging_step_bounded(){
    }
   }
   exit 124 if $timed_out || clock_gettime(CLOCK_MONOTONIC) > $dl;
+  # B35-23: Never return leader exit 0 after forcibly signaling surviving same-group workers!
+  exit 123 if $forced_cleanup;
   exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
  ' -- "$dl_ms" "$out_file" "$@"
 }
@@ -1242,18 +1257,18 @@ verify_shareable_zip(){
  [ "$dl_ms" -gt 0 ] 2>/dev/null || dl_ms=$(( $(mono_now_ms) + ${FLUX_PACKAGING_TIMEOUT_MS:-12000} ))
  local members_raw="$raw/zip-members.raw" members_sorted="$raw/zip-members.sorted" extracted="$raw/zip-member.tmp"
  step_rc=0; run_packaging_step_bounded "$dl_ms" "" "${FLUX_ZIP_BIN:-/usr/bin/zip}" -T "$z" || step_rc=$?
- if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=zip-test exit=%s\n' "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
+ if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=zip-test exit=%s\n' "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 123 ] && printf 'archive-forced-cleanup=yes\n' >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
  step_rc=0; run_packaging_step_bounded "$dl_ms" "$members_raw" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -Z1 "$z" || step_rc=$?
- if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=unzip-list exit=%s\n' "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
+ if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=unzip-list exit=%s\n' "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 123 ] && printf 'archive-forced-cleanup=yes\n' >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
  step_rc=0; run_packaging_step_bounded "$dl_ms" "$members_sorted" /usr/bin/sort "$members_raw" || step_rc=$?
- if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=sort-members exit=%s\n' "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
+ if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=sort-members exit=%s\n' "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 123 ] && printf 'archive-forced-cleanup=yes\n' >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
  members=$(cat "$members_sorted" 2>/dev/null || true)
  [ "$members" = "$(printf 'README.txt\ncollection-health.txt\nreport.json')" ] || { printf 'archive-failed-stage=member-set\n' >> "$raw/archive-health.txt"; return 1; }
  for name in README.txt collection-health.txt report.json; do
   step_rc=0; run_packaging_step_bounded "$dl_ms" "$extracted" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -p "$z" "$name" || step_rc=$?
-  if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=extract-%s exit=%s\n' "$name" "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
+  if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=extract-%s exit=%s\n' "$name" "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 123 ] && printf 'archive-forced-cleanup=yes\n' >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
   step_rc=0; run_packaging_step_bounded "$dl_ms" "" /usr/bin/cmp -s "$extracted" "$safe/$name" || step_rc=$?
-  if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=compare-%s exit=%s\n' "$name" "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
+  if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=compare-%s exit=%s\n' "$name" "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 123 ] && printf 'archive-forced-cleanup=yes\n' >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
  done
  /bin/rm -f "$members_raw" "$members_sorted" "$extracted"
  # B25-32: Recheck shared monotonic deadline immediately before declaring verification passed!
@@ -1398,6 +1413,9 @@ TXT
  # absolute monotonic deadline, preserving temp archive/work files whenever worker ownership is unresolved!
  local zip_create_rc=0 zip_verify_rc=0 zip_unresolved=0
  run_packaging_step_bounded "$pkg_dl_ms" "" "${FLUX_ZIP_BIN:-/usr/bin/zip}" -q -X -j "$zip_tmp" "$safe/report.json" "$safe/collection-health.txt" "$safe/README.txt" || zip_create_rc=$?
+ if [ "$zip_create_rc" -eq 123 ]; then
+  printf 'archive-forced-cleanup=yes stage=zip-create\n' >> "$raw/archive-health.txt"
+ fi
  if [ "$zip_create_rc" -eq 125 ]; then
   zip_unresolved=1
   printf 'archive-unresolved-owner=yes stage=zip-create\n' >> "$raw/archive-health.txt"

@@ -1420,7 +1420,9 @@ class Round20ScriptsHardeningTests(unittest.TestCase):
                             + f'run_packaging_step_bounded "$dl" {extra_arg}"{wrapper}"\n'
                         )
                         r = subprocess.run(['/bin/bash', '-c', snippet], capture_output=True, text=True, timeout=15)
-                        self.assertEqual(r.returncode, leader_rc, f'Must preserve leader exit {leader_rc}: stderr={r.stderr}')
+                        # B20-15 & B35-23: Confirmed forced teardown of lingering same-group descendants
+                        # returns distinct nonzero 123 (never leader's 0 or silent pass)!
+                        self.assertEqual(r.returncode, 123, f'Must return 123 after forced descendant cleanup (leader_rc={leader_rc}): stderr={r.stderr}')
                         self.assertTrue(worker_pid_f.is_file(), 'Descendant worker must have started')
                         wpid = int(worker_pid_f.read_text(encoding='utf-8').strip())
                         self.assertTrue(wait_for_dead(wpid, timeout=3.0), f'Descendant worker pid={wpid} MUST be reaped on return!')

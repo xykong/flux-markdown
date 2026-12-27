@@ -1410,7 +1410,7 @@ class Round26ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual(rc, expected_rc)
         pe_txt = (ROOT / 'scripts/test-issue64-product-export.sh').read_text(encoding='utf-8')
         self.assertIn('if final_rc < 0:\n        raise SystemExit(128 + (-final_rc))', pe_txt)
-        self.assertIn('if [ "$ISSUE64_INVALID_EXIT" -eq 124 ] || [ "$ISSUE64_INVALID_EXIT" -eq 125 ] || [ "$ISSUE64_INVALID_EXIT" -gt 128 ]; then', pe_txt)
+        self.assertIn('if [ "$ISSUE64_INVALID_EXIT" -eq 123 ] || [ "$ISSUE64_INVALID_EXIT" -eq 124 ] || [ "$ISSUE64_INVALID_EXIT" -eq 125 ] || [ "$ISSUE64_INVALID_EXIT" -gt 128 ]; then', pe_txt)
 
     # MARK: - B26-27: Hidden/empty CHTML nodes and disjoint family sets are rejected
     def test_b26_27_chtml_font_evidence_rejects_hidden_empty_and_disjoint_sets(self):

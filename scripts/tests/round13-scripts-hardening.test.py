@@ -865,7 +865,7 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             (tools / 'duti').chmod(0o755)
             t0 = time.monotonic()
             r_duti = subprocess.run(
-                ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(new_src)],
+                ['/bin/bash', str(ROOT / 'scripts/install.sh'), '--set-default-editor', 'Release', 'true', 'release', str(new_src)],
                 env=clean_git_env(
                     PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin',
                     FLUX_INSTALL_APPDIR=str(apps),

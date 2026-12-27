@@ -421,6 +421,11 @@ async function main() {
       process.exit(1);
     }
   }
+  // B35-18: Fail BEFORE launching Chromium or overwriting js-bench-latest.json when no fixtures exist!
+  if (fixtures.length === 0) {
+    console.error(`No benchmark fixtures (.md or .tsv) found in ${FIXTURES_DIR}`);
+    process.exit(1);
+  }
 
   console.log(`  Fixtures to run: ${fixtures.map(f => f.name).join(', ')}`);
 

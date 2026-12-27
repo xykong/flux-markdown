@@ -930,6 +930,73 @@ if pub_intent_candidate.is_file():
         and _same_target(_canonical_path(old_rec["dmg_path"]), _canonical_path(str(dst_p)))
     )
     same_requested_receipt = _same_target(_canonical_path(str(old_dp)), _canonical_path(str(dp)))
+    # B35-15: Record and verify BOTH staged candidate DMG and staged receipt temporary file so
+    # EVERY recoverable intent branch removes verified unused staged artifacts and empty private
+    # staging directories before retiring the intent, while preserving any mismatched paths!
+    old_rcpt_path = old_int.get("staged_receipt_path")
+    old_rcpt_dev = old_int.get("staged_receipt_dev")
+    old_rcpt_ino = old_int.get("staged_receipt_ino")
+    old_stg_dir = old_int.get("staged_parent_dir")
+
+    def _cleanup_verified_planned_stage_artifacts() -> None:
+        mismatches: list[str] = []
+        same_as_current_src = False
+        if isinstance(old_stg_path, str) and old_stg_path and os.path.lexists(old_stg_path):
+            try:
+                st_os = os.lstat(old_stg_path)
+                if (st_os.st_dev, st_os.st_ino) == (st_src.st_dev, st_src.st_ino):
+                    # Retry is reusing this exact staged DMG as its current candidate input; do not delete it!
+                    same_as_current_src = True
+                elif (
+                    not stat.S_ISLNK(st_os.st_mode)
+                    and stat.S_ISREG(st_os.st_mode)
+                    and old_stg_dev is not None
+                    and old_stg_ino is not None
+                    and (st_os.st_dev, st_os.st_ino) == (old_stg_dev, old_stg_ino)
+                    and st_os.st_size == old_size
+                    and _file_sha256(Path(old_stg_path)) == old_sha
+                ):
+                    os.unlink(old_stg_path)
+                else:
+                    mismatches.append(f"staged DMG {old_stg_path}")
+            except OSError as exc:
+                mismatches.append(f"staged DMG {old_stg_path} ({exc})")
+        if isinstance(old_rcpt_path, str) and old_rcpt_path and os.path.lexists(old_rcpt_path):
+            try:
+                st_or = os.lstat(old_rcpt_path)
+                if (
+                    not stat.S_ISLNK(st_or.st_mode)
+                    and stat.S_ISREG(st_or.st_mode)
+                    and old_rcpt_dev is not None
+                    and old_rcpt_ino is not None
+                    and (st_or.st_dev, st_or.st_ino) == (old_rcpt_dev, old_rcpt_ino)
+                ):
+                    os.unlink(old_rcpt_path)
+                else:
+                    mismatches.append(f"staged receipt {old_rcpt_path}")
+            except OSError as exc:
+                mismatches.append(f"staged receipt {old_rcpt_path} ({exc})")
+        if (
+            not same_as_current_src
+            and isinstance(old_stg_dir, str)
+            and old_stg_dir
+            and os.path.isdir(old_stg_dir)
+            and not os.path.islink(old_stg_dir)
+        ):
+            old_stg_p = Path(old_stg_dir)
+            if (
+                old_stg_p.parent == dst_p.parent
+                and (old_stg_p.name.startswith(f".{dst_p.name}.stage.") or old_stg_p.name.startswith(".dmg-stage."))
+            ):
+                try:
+                    os.rmdir(old_stg_dir)
+                except OSError:
+                    pass
+        if mismatches:
+            sys.stderr.write(
+                f"⚠️  Preserved mismatched staged artifact(s) during DMG intent recovery: {', '.join(mismatches)}\n"
+            )
+
     if live_dst_matches_old and live_dp_matches_old:
         bak_cleaned, bak_err = _cleanup_verified_old_prev()
         if not bak_cleaned:
@@ -971,12 +1038,14 @@ if pub_intent_candidate.is_file():
             st_dp = os.lstat(dp)
             dp_orig_snap = (st_dp.st_dev, st_dp.st_ino, dp.read_bytes())
     elif not os.path.lexists(dst_p) and old_had_prev and isinstance(old_prev, str) and old_prev and os.path.isfile(old_prev) and not os.path.islink(old_prev):
-        # Case 2 (B26-09 interrupted between backup move and candidate placement): restore verified backup!
+        # Case 2 (B26-09 & B35-15 interrupted between backup move and candidate placement): restore verified backup
+        # and remove verified unused staged candidate + staged receipt before retiring the intent!
         st_op = os.lstat(old_prev)
         if old_prev_dev is not None and old_prev_ino is not None and (st_op.st_dev, st_op.st_ino) != (old_prev_dev, old_prev_ino):
             sys.exit(f"❌ Prior DMG backup {old_prev} identity mismatch during intent recovery; preserving untouched.")
         if not _rename_excl(old_prev, str(dst_p)):
             sys.exit(f"❌ Could not restore prior DMG backup {old_prev} to {dst_p} during intent recovery; preserving untouched.")
+        _cleanup_verified_planned_stage_artifacts()
         pub_intent_candidate.unlink(missing_ok=True)
     elif (
         not os.path.lexists(dst_p)
@@ -1001,16 +1070,8 @@ if pub_intent_candidate.is_file():
         )
         and not live_dp_matches_old
     ):
-        # Case 2b (B27-06): Interrupted first publication (initially absent destination, zero
-        # predecessor) BEFORE candidate placement! Retire the untouched planned intent cleanly
-        # (and unlink the verified abandoned stage file if still present).
-        if isinstance(old_stg_path, str) and old_stg_path and os.path.isfile(old_stg_path) and not os.path.islink(old_stg_path):
-            try:
-                st_old_s = os.lstat(old_stg_path)
-                if (st_old_s.st_dev, st_old_s.st_ino) == (old_stg_dev, old_stg_ino):
-                    os.unlink(old_stg_path)
-            except OSError:
-                pass
+        # Case 2b (B27-06 & B35-15): Interrupted first publication BEFORE candidate placement.
+        _cleanup_verified_planned_stage_artifacts()
         pub_intent_candidate.unlink(missing_ok=True)
     elif (
         dst_p.is_file()
@@ -1021,7 +1082,9 @@ if pub_intent_candidate.is_file():
         and (os.lstat(dst_p).st_dev, os.lstat(dst_p).st_ino) == (old_prev_dev, old_prev_ino)
         and (not old_prev or not os.path.lexists(old_prev))
     ):
-        # Case 3 (interrupted before displacing previous DMG): retire stale planned intent.
+        # Case 3 (B35-15 interrupted before displacing previous DMG): clean verified unused staged
+        # candidate + staged receipt before retiring stale planned intent!
+        _cleanup_verified_planned_stage_artifacts()
         pub_intent_candidate.unlink(missing_ok=True)
     elif (
         dst_p.is_file()
@@ -1069,6 +1132,7 @@ if pub_intent_candidate.is_file():
             q_dir.rmdir()
         except OSError:
             pass
+        _cleanup_verified_planned_stage_artifacts()
         pub_intent_candidate.unlink(missing_ok=True)
     else:
         sys.exit(
@@ -1104,6 +1168,8 @@ dmg_replaced = False
 publication_committed = False
 rollback_verified = False
 displaced_conflict_recorded = False
+receipt_payload_bytes: bytes | None = None
+commit_deferred_sigs: list[int] = []
 try:
     dst_p.parent.mkdir(parents=True, exist_ok=True)
     if os.path.lexists(dst) and dp is not None:
@@ -1114,6 +1180,8 @@ try:
         os.unlink(prev_backup)
 
     if dp is not None:
+        st_dtmp_intent = os.lstat(dtmp) if dtmp is not None else None
+        src_parent_dir = str(Path(src).parent)
         ifd, itmp = tempfile.mkstemp(prefix=".dmg-intent.", suffix=".tmp", dir=str(dst_p.parent))
         try:
             with os.fdopen(ifd, "w", encoding="utf-8") as ih:
@@ -1121,8 +1189,12 @@ try:
                     "dmg_path": str(dst_p),
                     "digest_path": str(dp),
                     "staged_path": str(src),
+                    "staged_parent_dir": src_parent_dir,
                     "staged_dev": st_src.st_dev,
                     "staged_ino": st_src.st_ino,
+                    "staged_receipt_path": dtmp,
+                    "staged_receipt_dev": st_dtmp_intent.st_dev if st_dtmp_intent else None,
+                    "staged_receipt_ino": st_dtmp_intent.st_ino if st_dtmp_intent else None,
                     "sha256": actual_sha,
                     "size": expected["size"],
                     "had_prev": (prev_backup is not None),
@@ -1233,16 +1305,65 @@ try:
             os._exit(99)
         if os.environ.get("FLUX_TEST_FAIL_DMG_RECEIPT_RENAME") == "1":
             raise OSError("injected DMG receipt rename failure")
-        # B31-03: Transfer exclusive cleanup ownership of `dtmp` to `_publish_checked_dmg_receipt`
-        # BEFORE swapping so the outer `except` handler can NEVER unlink a preserved competing copy!
+        # B31-03 & B35-09: Transfer exclusive cleanup ownership of `dtmp` AND defer catchable
+        # signals across receipt installation/exchange AND the `publication_committed = True` handoff
+        # so SIGINT right after installing the receipt can NEVER roll back the DMG while stranding the receipt!
         receipt_tmp_owned = dtmp
         receipt_payload_bytes = Path(receipt_tmp_owned).read_bytes()
         dtmp = None
-        _publish_checked_dmg_receipt(receipt_tmp_owned, dp, dp_orig_snap, receipt_payload_bytes)
-    # B26-10: Receipt replacement is the irrevocable commit point! Any post-commit intent cleanup
-    # failure runs OUTSIDE this rollback handler so a verified published pair is NEVER rolled back!
-    publication_committed = True
+        import signal as _dmg_signal
+        _prev_commit_handlers: dict[int, object] = {}
+        def _on_commit_sig(signum, _frame):
+            commit_deferred_sigs.append(signum)
+        for _sn in ("SIGINT", "SIGTERM", "SIGHUP"):
+            _s = getattr(_dmg_signal, _sn, None)
+            if _s is not None:
+                try:
+                    _prev_commit_handlers[_s] = _dmg_signal.getsignal(_s)
+                    _dmg_signal.signal(_s, _on_commit_sig)
+                except (ValueError, OSError):
+                    pass
+        try:
+            _publish_checked_dmg_receipt(receipt_tmp_owned, dp, dp_orig_snap, receipt_payload_bytes)
+            if os.environ.get("FLUX_TEST_SIGINT_AFTER_DMG_RECEIPT_COMMIT") == "1":
+                os.kill(os.getpid(), _dmg_signal.SIGINT)
+            publication_committed = True
+        finally:
+            for _s, _h in _prev_commit_handlers.items():
+                try:
+                    _dmg_signal.signal(_s, _h)
+                except (ValueError, OSError):
+                    pass
+    else:
+        publication_committed = True
 except BaseException:
+    # B35-09: Before rolling back the DMG on an ambiguous exception, inspect BOTH the live receipt
+    # and live DMG together under the lock — if our receipt AND DMG are ALREADY committed as a
+    # verified matching pair, do NOT roll back the DMG and strand the receipt!
+    if (
+        not publication_committed
+        and dp is not None
+        and receipt_payload_bytes is not None
+        and dmg_replaced
+        and dp.is_file()
+        and not dp.is_symlink()
+        and dst_p.is_file()
+        and not dst_p.is_symlink()
+    ):
+        try:
+            st_live_dmg = os.lstat(dst_p)
+            if (
+                dp.read_bytes() == receipt_payload_bytes
+                and (st_live_dmg.st_dev, st_live_dmg.st_ino) == (st_src.st_dev, st_src.st_ino)
+                and _file_sha256(dst_p) == actual_sha
+            ):
+                publication_committed = True
+                if intent_installed_by_this_run and pub_intent_path is not None:
+                    pub_intent_path.unlink(missing_ok=True)
+                    pub_intent_path = None
+                raise
+        except OSError:
+            pass
     if dtmp is not None:
         try:
             os.unlink(dtmp)

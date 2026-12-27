@@ -288,7 +288,7 @@ class Round8ScriptsHardeningTests(unittest.TestCase):
             cl = tmp / 'CHANGELOG.md'
             cl.write_text(
                 '## [Unreleased]\n'
-                '- **Fixed**: Fixed crash thanks to [Person][p]\n'
+                '- **Fixed**: Fixed crash thanks to [Person][p] ([#1](https://github.com/xykong/flux-markdown/issues/1))\n'
                 '* **CI**: Internal build script tweak\n'
                 '+ **Test**: Internal test tweak\n'
                 '1. **Internal**: Internal numbered cleanup\n'

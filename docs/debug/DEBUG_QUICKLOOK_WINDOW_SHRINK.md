@@ -34,19 +34,20 @@ QuickLook preview windows can shrink to a tiny size and persist that size, requi
 ### Reproduction Script
 
 ```bash
-# 1. Build and install Debug version
-cd /Users/happyelements/Documents/git/markdown-quicklook
+# 1. From the repository root, build and install Debug version
 ./scripts/install.sh Debug true
 
 # 2. Clear QuickLook cache
 qlmanage -r
 qlmanage -r cache
 
-# 3. Start log collection
-./scripts/collect-quicklook-window-logs.sh
+# 3. Start Quick Look session diagnostic collection into an existing output directory
+mkdir -p ./logs
+./scripts/diagnose-quicklook-session.sh --output ./logs
 
-# 4. Follow the on-screen instructions to reproduce the bug
-#    The script will save logs to a timestamped file
+# 4. Follow the on-screen instructions to reproduce the bug.
+#    The collector creates a timestamped session folder under ./logs containing
+#    private raw/ logs (for local inspection) and shareable.zip (redacted summary).
 ```
 
 ## Log Collection
@@ -54,15 +55,21 @@ qlmanage -r cache
 ### Start Collecting Logs
 
 ```bash
-# Start with default settings (writes to /tmp)
-./scripts/collect-quicklook-window-logs.sh
+# Start with default output directory (current working directory)
+./scripts/diagnose-quicklook-session.sh
 
-# Or specify custom output directory
-./scripts/collect-quicklook-window-logs.sh --output ./logs
+# Or specify an existing custom output directory
+mkdir -p ./logs
+./scripts/diagnose-quicklook-session.sh --output ./logs
 
 # Show help
-./scripts/collect-quicklook-window-logs.sh --help
+./scripts/diagnose-quicklook-session.sh --help
 ```
+
+> **Note:** `scripts/diagnose-quicklook-session.sh` captures structured Quick Look session diagnostics in `shareable.zip` alongside private raw logs in `raw/`. Unlike the historical ad-hoc window-resize collector, live Debug resize messages below can also be streamed directly via:
+> ```bash
+> log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
+> ```
 
 ### What to Look For in Logs
 

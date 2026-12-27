@@ -142,14 +142,27 @@ appcast_p = Path(sys.argv[2])
 hidden_lock = os.path.realpath(str(appcast_p.parent / f".{appcast_p.name}.lock"))
 if out_real == hidden_lock:
     sys.exit(f"❌ Refusing to write appcast digest to {out_raw!r}: path aliases appcast lock ({hidden_lock!r}).")
-snap = {"path_real": out_real, "existed": False, "dev_ino": None, "bytes_b64": ""}
+parent_real = os.path.realpath(str(out_p.parent))
+parent_st = os.stat(parent_real) if os.path.isdir(parent_real) else None
+snap = {
+    "raw_path": out_raw,
+    "path_real": out_real,
+    "parent_real": parent_real,
+    "parent_dev_ino": [parent_st.st_dev, parent_st.st_ino] if parent_st is not None else None,
+    "existed": False,
+    "dev_ino": None,
+    "bytes_b64": "",
+}
 if out_p.is_file():
     st = os.lstat(out_p)
     existing_raw = out_p.read_bytes()
     if existing_raw and not re.fullmatch(rb'[0-9a-f]{64}\r?\n?', existing_raw):
         sys.exit(f"❌ Refusing to overwrite existing unrelated non-empty file {out_raw!r} as APPCAST_DIGEST_OUT.")
     snap = {
+        "raw_path": out_raw,
         "path_real": out_real,
+        "parent_real": parent_real,
+        "parent_dev_ino": [parent_st.st_dev, parent_st.st_ino] if parent_st is not None else None,
         "existed": True,
         "dev_ino": [st.st_dev, st.st_ino],
         "bytes_b64": base64.b64encode(existing_raw).decode("ascii"),

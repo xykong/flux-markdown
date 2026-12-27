@@ -76,8 +76,10 @@ if verified_out != abs_out or verified_out == abs_app or abs_app in verified_out
     raise SystemExit(2)
 
 abs_prov = ""
-if raw_prov.strip():
-    prov_p = Path(raw_prov.strip()).expanduser()
+# B35-25: Use the supplied provenance pathname byte-for-byte without stripping leading/trailing
+# spaces so a sibling file differing only in whitespace can never be silently substituted!
+if len(raw_prov) > 0:
+    prov_p = Path(raw_prov).expanduser()
     abs_prov = str((prov_p if prov_p.is_absolute() else (cwd / prov_p)).resolve())
 
 print(f"ISSUE64_APP={shlex.quote(str(abs_app))}")
@@ -304,7 +306,9 @@ try:
             err_fh.write(msg.encode("utf-8"))
             err_fh.flush()
             sys.stderr.write(msg)
-            raise SystemExit(125)
+            # B35-24: Return 123 for confirmed forced cleanup (matching stage-supervisor.sh) so the
+            # wrapper clears STEP_IN_FLIGHT and removes the snapshot; keep 125 only when unresolved!
+            raise SystemExit(123 if quiesced else 125)
     # B34-27: Never return leader success if an interruption signal arrived before completion!
     if interrupted_sig:
         raise SystemExit(128 + interrupted_sig)
@@ -381,14 +385,15 @@ import hashlib, json, os, sys
 from pathlib import Path
 
 orig_app = Path(sys.argv[1])
-env_prov_raw = sys.argv[2].strip()
+# B35-25: Preserve exact caller-supplied provenance filename bytes without `.strip()`.
+env_prov_raw = sys.argv[2]
 out_dir = Path(sys.argv[3])
 meta_path = Path(sys.argv[4])
 
 entries = []
 seen_identities: set[tuple[int, int] | str] = set()
 raw_sources: list[tuple[str, Path]] = []
-if env_prov_raw:
+if len(env_prov_raw) > 0:
     raw_sources.append(('env', Path(env_prov_raw).resolve()))
 raw_sources.append(('adjacent', Path(str(orig_app) + '.provenance.json').resolve()))
 
@@ -576,8 +581,8 @@ fi
 verify_frozen_inventory invalid-export
 if [ "$ISSUE64_INVALID_EXIT" -ne 1 ]; then
     printf 'Invalid formula export exited with unexpected code %s (expected 1; timeouts and crashes/signals are rejected)\n' "$ISSUE64_INVALID_EXIT" >&2
-    # B26-29: Propagate timeout (124), unresolved group (125), and interruption (>128) unchanged!
-    if [ "$ISSUE64_INVALID_EXIT" -eq 124 ] || [ "$ISSUE64_INVALID_EXIT" -eq 125 ] || [ "$ISSUE64_INVALID_EXIT" -gt 128 ]; then
+    # B26-29 & B35-24: Propagate forced-cleanup (123), timeout (124), unresolved group (125), and interruption (>128) unchanged!
+    if [ "$ISSUE64_INVALID_EXIT" -eq 123 ] || [ "$ISSUE64_INVALID_EXIT" -eq 124 ] || [ "$ISSUE64_INVALID_EXIT" -eq 125 ] || [ "$ISSUE64_INVALID_EXIT" -gt 128 ]; then
         exit "$ISSUE64_INVALID_EXIT"
     fi
     exit 1

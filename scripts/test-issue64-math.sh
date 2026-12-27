@@ -309,11 +309,58 @@ if [ ! -r "$ISSUE64_RUN/math-resource-boundary.log" ]; then
     printf 'Missing math-resource-boundary.log\n' >&2
     exit 1
 fi
-if grep -Fq 'FORBIDDEN_MATH_RESOURCE_REQUEST' "$ISSUE64_RUN/math-resource-boundary.log"; then
+# B35-27: Check exact grep exit status (0=forbidden match, 1=clean, >=2=I/O error) and pin
+# math-resource-boundary evidence digests immediately before running later stages!
+ISSUE64_GREP_RC=0
+grep -Fq 'FORBIDDEN_MATH_RESOURCE_REQUEST' "$ISSUE64_RUN/math-resource-boundary.log" || ISSUE64_GREP_RC=$?
+if [ "$ISSUE64_GREP_RC" -eq 0 ]; then
     printf 'Unsupported mathematical image initiated a resource request\n' >&2
     exit 1
+elif [ "$ISSUE64_GREP_RC" -ne 1 ]; then
+    printf 'Failed to inspect math-resource-boundary.log (grep exit=%s)\n' "$ISSUE64_GREP_RC" >&2
+    exit 1
 fi
+python3 - "$ISSUE64_RUN" <<'PY_PIN_MATH_BOUNDARY'
+from pathlib import Path
+import hashlib, json, sys
+out = Path(sys.argv[1])
+json_bytes = (out / 'math-resource-boundary.json').read_bytes()
+log_bytes = (out / 'math-resource-boundary.log').read_bytes()
+parsed = json.loads(json_bytes.decode('utf-8'))
+if not isinstance(parsed, dict):
+    raise SystemExit('math-resource-boundary.json must be a JSON object')
+if log_bytes.decode('utf-8', errors='replace').count('FORBIDDEN_MATH_RESOURCE_REQUEST') != 0:
+    raise SystemExit('math-resource-boundary.log contained forbidden resource request markers')
+(out / 'math-resource-boundary-pin.json').write_text(json.dumps({
+    'jsonSha256': hashlib.sha256(json_bytes).hexdigest(),
+    'logSha256': hashlib.sha256(log_bytes).hexdigest(),
+}, indent=2) + '\n', encoding='utf-8')
+PY_PIN_MATH_BOUNDARY
 run_supervised_stage "http-resource-boundary" 120 "$ISSUE64_RUN/http-resource-boundary-run.log" "$ISSUE64_RUN/http-resource-boundary-run.err" "$ISSUE64_RUN" -- python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/verify-math-resource-http.py" "$ISSUE64_RUN/probe" "$FROZEN_DIST" "$ISSUE64_RUN/http-resource-boundary"
+# B35-27: Immediately validate and pin http-resource-boundary/report.json bytes & semantics!
+python3 - "$ISSUE64_RUN" <<'PY_PIN_HTTP_BOUNDARY'
+from pathlib import Path
+import hashlib, json, sys
+out = Path(sys.argv[1])
+http_path = out / 'http-resource-boundary' / 'report.json'
+http_bytes = http_path.read_bytes()
+http_rep = json.loads(http_bytes.decode('utf-8'))
+if (
+    not isinstance(http_rep, dict)
+    or http_rep.get('complete') is not True
+    or http_rep.get('ordinaryImageLoaded') is not True
+    or not isinstance(http_rep.get('ordinaryImageRequests'), int)
+    or isinstance(http_rep.get('ordinaryImageRequests'), bool)
+    or http_rep['ordinaryImageRequests'] < 1
+    or not isinstance(http_rep.get('mathematicalImageRequests'), int)
+    or isinstance(http_rep.get('mathematicalImageRequests'), bool)
+    or http_rep['mathematicalImageRequests'] != 0
+):
+    raise SystemExit(f'HTTP resource boundary report failed semantic validation: {http_rep!r}')
+(out / 'http-resource-boundary-pin.json').write_text(json.dumps({
+    'reportSha256': hashlib.sha256(http_bytes).hexdigest(),
+}, indent=2) + '\n', encoding='utf-8')
+PY_PIN_HTTP_BOUNDARY
 verify_frozen_validation_tree "layout-matrix"
 mkdir -p "$ISSUE64_RUN/layout-cases"
 ISSUE64_LAYOUT_CASE_FILES=()
@@ -460,9 +507,40 @@ if revalidated_summary!=layout_bundle['summary']:
 report={'sourceCommit':start_pin['startCommit'],'startCommit':start_pin['startCommit'],'platform':subprocess.check_output(['sw_vers','-productVersion'],text=True).strip(),'architecture':subprocess.check_output(['uname','-m'],text=True).strip(),'bundleIndexSha256':dist_pin['bundleIndexSha256'],'frozenBundleTreeSha256':dist_pin['treeDigest'],'fixtureManifestSha256':input_pin['fixtureManifestSha256'],'mathCasesSha256':input_pin['mathCasesSha256'],'inputPayloadSha256':input_pin['inputPayloadSha256'],'production':json.loads((out/'production-summary.json').read_text()),'offline':json.loads((out/'offline.json').read_text()),'notCovered':['actual selected App/QuickLook/Finder UI','VoiceOver speech','PDF visual inspection','memory acceptance','independent reviewer sign-off']}
 report['assetClosure']={'static':static_closure,'native':native_closure,'missingGlyphDetected':{'static':True,'native':True,'module':(out/'missing-glyph-path.txt').read_text(encoding='utf-8').strip()}}
 report['resourceFailure']=json.loads((out/'resource-failure.json').read_text())
-report['mathResourceBoundary']=json.loads((out/'math-resource-boundary.json').read_text())
-report['mathResourceBoundary']['sentinelResourceRequests']=(out/'math-resource-boundary.log').read_text().count('FORBIDDEN_MATH_RESOURCE_REQUEST')
-report['mathResourceHTTP']=json.loads((out/'http-resource-boundary/report.json').read_text())
+# B35-27: Verify pinned math-resource-boundary and http-resource-boundary bytes did not drift
+# AND revalidate completion flags, positive HTTP control, and zero forbidden counts in memory
+# before writing report.json or printing PASS!
+math_boundary_pin=json.loads((out/'math-resource-boundary-pin.json').read_text(encoding='utf-8'))
+http_boundary_pin=json.loads((out/'http-resource-boundary-pin.json').read_text(encoding='utf-8'))
+math_boundary_json_bytes=(out/'math-resource-boundary.json').read_bytes()
+math_boundary_log_bytes=(out/'math-resource-boundary.log').read_bytes()
+if hashlib.sha256(math_boundary_json_bytes).hexdigest()!=math_boundary_pin['jsonSha256'] or hashlib.sha256(math_boundary_log_bytes).hexdigest()!=math_boundary_pin['logSha256']:
+    raise SystemExit('math-resource-boundary evidence changed after stage completion')
+math_boundary_obj=json.loads(math_boundary_json_bytes.decode('utf-8'))
+if not isinstance(math_boundary_obj,dict):
+    raise SystemExit('math-resource-boundary.json must be a JSON object')
+sentinel_count=math_boundary_log_bytes.decode('utf-8',errors='replace').count('FORBIDDEN_MATH_RESOURCE_REQUEST')
+if sentinel_count!=0:
+    raise SystemExit(f'math-resource-boundary observed {sentinel_count} forbidden resource request(s)')
+http_report_bytes=(out/'http-resource-boundary/report.json').read_bytes()
+if hashlib.sha256(http_report_bytes).hexdigest()!=http_boundary_pin['reportSha256']:
+    raise SystemExit('http-resource-boundary/report.json changed after stage completion')
+http_report_obj=json.loads(http_report_bytes.decode('utf-8'))
+if (
+    not isinstance(http_report_obj,dict)
+    or http_report_obj.get('complete') is not True
+    or http_report_obj.get('ordinaryImageLoaded') is not True
+    or not isinstance(http_report_obj.get('ordinaryImageRequests'),int)
+    or isinstance(http_report_obj.get('ordinaryImageRequests'),bool)
+    or http_report_obj['ordinaryImageRequests']<1
+    or not isinstance(http_report_obj.get('mathematicalImageRequests'),int)
+    or isinstance(http_report_obj.get('mathematicalImageRequests'),bool)
+    or http_report_obj['mathematicalImageRequests']!=0
+):
+    raise SystemExit(f'http-resource-boundary/report.json failed revalidation during aggregation: {http_report_obj!r}')
+report['mathResourceBoundary']=math_boundary_obj
+report['mathResourceBoundary']['sentinelResourceRequests']=sentinel_count
+report['mathResourceHTTP']=http_report_obj
 report['mathLayout']=in_memory_cases
 report['mathLayoutMatrix']=revalidated_summary
 report['unverifiedOutOfScope']=[

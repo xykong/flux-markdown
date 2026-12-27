@@ -261,9 +261,17 @@ for (const filePath of files) {
           const kind = trackedFiles.has(normTarget) ? 'NOT A DIRECTORY' : 'MISSING (UNTRACKED)';
           process.stderr.write(`[link-check] ${kind}: ${loc} -> ${href}\n`);
           failures++;
+        } else if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) {
+          // B35-30: Verify directory target ALSO exists in the current working tree!
+          process.stderr.write(`[link-check] MISSING IN WORKING TREE: ${loc} -> ${href}\n`);
+          failures++;
         }
       } else if (!trackedFiles.has(normTarget) && !trackedDirs.has(normTarget)) {
         process.stderr.write(`[link-check] MISSING (UNTRACKED): ${loc} -> ${href}\n`);
+        failures++;
+      } else if (!fs.existsSync(candidate)) {
+        // B35-30: Catch unstaged local deletions of tracked non-Markdown targets (scripts, images, etc.)!
+        process.stderr.write(`[link-check] MISSING IN WORKING TREE: ${loc} -> ${href}\n`);
         failures++;
       }
     } else {

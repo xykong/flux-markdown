@@ -1102,6 +1102,50 @@ jobs:
                       continue;
                     }
                   }
+                  // B35-29: Suppress ambiguous clauses where an earlier negative predicate governs
+                  // the matched base-infinitive closing verb across arbitrary intervening qualifiers
+                  // (`This does not under any circumstances fix #42.`), OR where an earlier negative
+                  // nominal/passive/infinitival predicate governs `to <base-verb>` (`No attempt was
+                  // made to fix #42.`, `Nothing was done to fix #42.`), while preserving affirmative
+                  // clauses after contrast conjunctions (`but`, `, yet`, `however`, `instead`, `rather`),
+                  // comma-separated finite clauses (`Does not fix #99, closes #46`), and paired additive!
+                  if (baseInfVerbRe.test(match[0])) {
+                    const strippedParenPrefix = prefix.replace(
+                      /,\s*[^,#.;!?]{1,80}\s*,/g,
+                      m => (/\b(?:but|yet|however|instead|rather)\b/i.test(m) && !/^,\s*(?:however|though)\s*,$/i.test(m) ? m : ' ')
+                    );
+                    const contrastParts = strippedParenPrefix.split(/\b(?:but|however|instead|rather)\b/i);
+                    const postContrast = contrastParts[contrastParts.length - 1];
+                    const yetParts = postContrast.split(/,\s*\byet\b/i);
+                    const activeClause = yetParts[yetParts.length - 1];
+                    const broadNegAuxMatch = activeClause.match(
+                      /\b(?:doesn['’]t|does\s+not|don['’]t|do\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|cannot|can\s+not|can['’]t|couldn['’]t|could\s+not|wouldn['’]t|would\s+not|shouldn['’]t|should\s+not|mightn['’]t|might\s+not|mustn['’]t|must\s+not|never|without)\b([\s\S]*)$/i
+                    );
+                    if (broadNegAuxMatch) {
+                      const between = broadNegAuxMatch[1];
+                      const words = between.trim() ? between.trim().split(/\s+/).length : 0;
+                      const trailingOr = /\b(?:or|nor)\s+(?:[a-z]+\s+){0,2}$/i.test(between);
+                      if (words <= 20 && ((!(/#\d+\b/.test(between)) && !(/,/.test(between))) || trailingOr)) {
+                        continue;
+                      }
+                    }
+                    const toInfMatch = activeClause.match(
+                      /^([\s\S]*?)\bto\s+(?:(?:currently|presently|still|now|yet|fully|partially|completely|entirely|actually|really|directly|indirectly|ever|even|properly|merely|simply|only)\s+){0,2}$/i
+                    );
+                    if (toInfMatch) {
+                      const beforeTo = toInfMatch[1];
+                      const broadNegInfMatch = beforeTo.match(
+                        /\b(?:no|nothing|none|nobody|no\s+one|never|neither|nor|without|not|hardly|scarcely|barely|fail(?:s|ed|ing)?|refus(?:es|ed|ing)|declin(?:es|ed|ing)|avoid(?:s|ed|ing)?|unable|unlikely|insufficient)\b([\s\S]*)$/i
+                      );
+                      if (broadNegInfMatch) {
+                        const betweenTo = broadNegInfMatch[1];
+                        const wordsTo = betweenTo.trim() ? betweenTo.trim().split(/\s+/).length : 0;
+                        if (wordsTo <= 16 && !/#\d+\b/.test(betweenTo) && !/,/.test(betweenTo)) {
+                          continue;
+                        }
+                      }
+                    }
+                  }
                 }
                 const num = parseInt(match[1], 10);
                 if (num > 0) issueSet.add(num);

@@ -999,7 +999,9 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
                 ],
                 capture_output=True, text=True, timeout=10,
             )
-            self.assertEqual(r28.returncode, 125, f'B15-28: Leader exiting with live descendant must fail 125 (got {r28.returncode})')
+            # B15-28 & B35-24: Leader exiting with live descendant whose group IS confirmed quiesced
+            # returns 123 (distinct from unresolved 125 so the snapshot is cleaned up!).
+            self.assertEqual(r28.returncode, 123, f'B15-28/B35-24: Leader exiting with live descendant must fail 123 when quiesced (got {r28.returncode})')
             self.assertIn('issue64-descendant-leak', r28.stderr)
             bg_pid = int(bg_pid_f.read_text(encoding='utf-8').strip())
             with self.assertRaises(ProcessLookupError, msg='B15-28: Lingering descendant must be terminated and quiescent'):

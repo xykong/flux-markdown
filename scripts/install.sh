@@ -8,14 +8,47 @@ PROJECT_ROOT="$DIR/.."
 ORIG_PWD="$(pwd)"
 cd "$PROJECT_ROOT"
 
-if [ "$#" -gt 4 ]; then
-    echo "❌ Usage: $0 [Release|Debug] [true|false] [development|release] [APP_PATH]" >&2
+SET_DEFAULT_EDITOR=false
+if [ "${FLUX_SET_DEFAULT_EDITOR:-0}" = "1" ] || [ "${FLUX_SET_DEFAULT_EDITOR:-}" = "true" ]; then
+    SET_DEFAULT_EDITOR=true
+fi
+POSITIONAL_ARGS=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --set-default-editor)
+            SET_DEFAULT_EDITOR=true
+            shift
+            ;;
+        --preserve-default-editor)
+            SET_DEFAULT_EDITOR=false
+            shift
+            ;;
+        --)
+            shift
+            while [ "$#" -gt 0 ]; do
+                POSITIONAL_ARGS+=("$1")
+                shift
+            done
+            ;;
+        -*)
+            echo "❌ Unknown option '$1'. Usage: $0 [--set-default-editor] [Release|Debug] [true|false] [development|release] [APP_PATH]" >&2
+            exit 2
+            ;;
+        *)
+            POSITIONAL_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [ "${#POSITIONAL_ARGS[@]}" -gt 4 ]; then
+    echo "❌ Usage: $0 [--set-default-editor] [Release|Debug] [true|false] [development|release] [APP_PATH]" >&2
     exit 2
 fi
-CONFIGURATION=${1:-Release}
-SKIP_BUILD=${2:-false}
-INSTALL_MODE=${3:-development}
-EXPLICIT_APP_PATH=${4:-${APP_PATH:-}}
+CONFIGURATION=${POSITIONAL_ARGS[0]:-Release}
+SKIP_BUILD=${POSITIONAL_ARGS[1]:-false}
+INSTALL_MODE=${POSITIONAL_ARGS[2]:-development}
+EXPLICIT_APP_PATH=${POSITIONAL_ARGS[3]:-${APP_PATH:-}}
 case "$CONFIGURATION" in
     Release|Debug) ;;
     *) echo "❌ Invalid CONFIGURATION '$CONFIGURATION' (expected Release or Debug)." >&2; exit 2 ;;
@@ -4446,6 +4479,79 @@ echo "📋 Configuration: $CONFIGURATION"
 echo "📋 Acquiring installer lock and staging bundle on target volume..."
 
 acquire_install_lock
+# B35-01: Under BOTH installer locks and BEFORE reconciling pending quarantine or interrupted
+# install journals, refuse any install whose resolved source bundle (or any ancestor) overlaps
+# a journal-owned stage, backup, or quarantine cleanup path so committed-recovery cleanup can
+# NEVER delete a previous.app supplied as the rollback install source!
+python3 - "$APP_PATH" "$TXN_FILE" "$QUARANTINE_JOURNAL_FILE" <<'PY_CHK_JOURNAL_SRC_OVERLAP' || exit 2
+import json, os, sys
+from pathlib import Path
+
+src_raw, txn_raw, quar_raw = sys.argv[1:4]
+src = Path(os.path.realpath(src_raw))
+src_anc_ids: set[str] = set()
+cur = src
+while True:
+    try:
+        st = os.stat(cur)
+        src_anc_ids.add(f"{st.st_dev}:{st.st_ino}")
+    except OSError:
+        pass
+    if cur.parent == cur:
+        break
+    cur = cur.parent
+
+def _contains_or_eq(outer: Path, inner: Path) -> bool:
+    o = str(outer).rstrip("/").lower() or "/"
+    i = str(inner).rstrip("/").lower() or "/"
+    return i == o or i.startswith(o + "/")
+
+for jp_str in (txn_raw, quar_raw):
+    if not jp_str:
+        continue
+    jp = Path(jp_str)
+    if jp.is_symlink() or not jp.is_file():
+        continue
+    try:
+        obj = json.loads(jp.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    if not isinstance(obj, dict):
+        continue
+    for ik in ("stage_dir_id", "backup_id", "staged_id", "quarantine_dir_id", "expected_id", "bundle_id"):
+        iv = obj.get(ik)
+        if isinstance(iv, str) and iv in src_anc_ids:
+            sys.exit(
+                f"❌ Refusing installation: input source ({src}) overlaps journal-owned cleanup identity "
+                f"{ik}={iv} in {jp}. Copy the backup bundle outside the installer staging directory before retrying."
+            )
+    cleanup_paths = []
+    for k in ("stage_dir", "backup_path", "staged_path", "rollback_slot", "ql_work_dir", "quarantine_dir", "quarantined_path"):
+        v = obj.get(k)
+        if isinstance(v, str) and v:
+            cleanup_paths.append((k, v))
+    qdir = obj.get("quarantine_dir")
+    bname = obj.get("base_name")
+    if isinstance(qdir, str) and qdir and isinstance(bname, str) and bname:
+        cleanup_paths.append(("quarantined_entry", os.path.join(qdir, bname)))
+    for k, raw_p in cleanup_paths:
+        for probe in (raw_p, os.path.realpath(raw_p)):
+            try:
+                pst = os.lstat(probe)
+                if f"{pst.st_dev}:{pst.st_ino}" in src_anc_ids:
+                    sys.exit(
+                        f"❌ Refusing installation: input source ({src}) overlaps journal-owned cleanup path "
+                        f"{k}={raw_p} in {jp}. Copy the backup bundle outside the installer staging directory before retrying."
+                    )
+            except OSError:
+                pass
+        pr = Path(os.path.realpath(raw_p))
+        if _contains_or_eq(pr, src) or _contains_or_eq(src, pr):
+            sys.exit(
+                f"❌ Refusing installation: input source ({src}) overlaps journal-owned cleanup path "
+                f"{k}={pr} in {jp}. Copy the backup bundle outside the installer staging directory before retrying."
+            )
+PY_CHK_JOURNAL_SRC_OVERLAP
 # B23-03 & B28-03: Reconcile ANY user-wide pending_commit and pending quarantine cleanup BEFORE
 # reconciling interrupted install transactions or admitting rollback!
 reconcile_ql_user_pending_commit
@@ -5054,83 +5160,126 @@ if [ "${PENDING_SIGNAL:-0}" -ne 0 ]; then
     exit "$SIGNAL_EXIT"
 fi
 
-# 7. Post-commit: set as default handler for .md files (all commands supervised with bounded group
-# helper so a stalled duti/swift helper never holds FD 9 indefinitely, B13-14).
-echo "🔗 Setting as default handler for Markdown files..."
+# 7. Post-commit: preserve existing Markdown editor associations by default (B35-04).
+# Only modify default file associations when explicitly requested via `--set-default-editor`
+# or `FLUX_SET_DEFAULT_EDITOR=1`, verifying each requested association and reporting partial results.
 BUNDLE_ID="com.xykong.Markdown"
 DEFAULT_HANDLER_OK=true
+DEFAULT_HANDLER_APPLIED=false
+DEFAULT_HANDLER_VERIFIED=()
+DEFAULT_HANDLER_FAILED=()
 
-if command -v duti >/dev/null 2>&1; then
-    echo "   Using duti to set default associations..."
-    SWIFT_TMP_DIR=$(umask 077 && mktemp -d)
-    DUTI_OUT="$SWIFT_TMP_DIR/duti.out"
-    for uti in net.daringfireball.markdown .md .markdown .mdown; do
-        DUTI_RC=0
-        run_bounded_cmd "$DUTI_OUT" duti -s "$BUNDLE_ID" "$uti" all || DUTI_RC=$?
-        if [ "$DUTI_RC" -ne 0 ]; then
-            if [ "$DUTI_RC" -eq 124 ]; then
-                echo "   ⚠️  duti timed out for $uti (incomplete default association)" >&2
-            elif [ "$DUTI_RC" -eq 125 ]; then
-                echo "   ⚠️  duti left unresolved child ownership for $uti; preserving $SWIFT_TMP_DIR and skipping remaining association writes" >&2
+if [ "$SET_DEFAULT_EDITOR" != true ]; then
+    echo "ℹ️  Preserving existing default Markdown editor associations (pass --set-default-editor or FLUX_SET_DEFAULT_EDITOR=1 to change)."
+else
+    DEFAULT_HANDLER_APPLIED=true
+    echo "🔗 Setting as default handler for Markdown files (--set-default-editor requested)..."
+    if command -v duti >/dev/null 2>&1; then
+        echo "   Using duti to set and verify default associations..."
+        SWIFT_TMP_DIR=$(umask 077 && mktemp -d)
+        DUTI_OUT="$SWIFT_TMP_DIR/duti.out"
+        DUTI_VERIFY_OUT="$SWIFT_TMP_DIR/duti-verify.out"
+        for uti in net.daringfireball.markdown .md .markdown .mdown; do
+            DUTI_RC=0
+            run_bounded_cmd "$DUTI_OUT" duti -s "$BUNDLE_ID" "$uti" all || DUTI_RC=$?
+            if [ "$DUTI_RC" -ne 0 ]; then
+                if [ "$DUTI_RC" -eq 124 ]; then
+                    echo "   ⚠️  duti timed out for $uti (incomplete default association)" >&2
+                elif [ "$DUTI_RC" -eq 125 ]; then
+                    echo "   ⚠️  duti left unresolved child ownership for $uti; preserving $SWIFT_TMP_DIR and skipping remaining association writes" >&2
+                    DEFAULT_HANDLER_OK=false
+                    DEFAULT_HANDLER_UNRESOLVED=true
+                    DEFAULT_HANDLER_FAILED+=("$uti")
+                    break
+                else
+                    echo "   ⚠️  duti failed for $uti (rc=$DUTI_RC)" >&2
+                fi
+                DEFAULT_HANDLER_OK=false
+                DEFAULT_HANDLER_FAILED+=("$uti")
+                continue
+            fi
+            VERIFY_TARGET="$uti"
+            case "$uti" in
+                .*) VERIFY_TARGET="${uti#.}" ;;
+            esac
+            VERIFY_RC=0
+            run_bounded_cmd "$DUTI_VERIFY_OUT" duti -x "$VERIFY_TARGET" || VERIFY_RC=$?
+            if [ "$VERIFY_RC" -eq 125 ]; then
+                echo "   ⚠️  duti verification left unresolved child ownership for $uti; preserving $SWIFT_TMP_DIR" >&2
                 DEFAULT_HANDLER_OK=false
                 DEFAULT_HANDLER_UNRESOLVED=true
+                DEFAULT_HANDLER_FAILED+=("$uti")
                 break
+            elif [ "$VERIFY_RC" -eq 0 ] && grep -Fq "$BUNDLE_ID" "$DUTI_VERIFY_OUT" 2>/dev/null; then
+                DEFAULT_HANDLER_VERIFIED+=("$uti")
             else
-                echo "   ⚠️  duti failed for $uti (rc=$DUTI_RC)" >&2
+                echo "   ⚠️  Could not verify default association for $uti after duti -s (rc=$VERIFY_RC)" >&2
+                DEFAULT_HANDLER_OK=false
+                DEFAULT_HANDLER_FAILED+=("$uti")
             fi
-            DEFAULT_HANDLER_OK=false
+        done
+        if [ "$DEFAULT_HANDLER_UNRESOLVED" = false ]; then
+            rm -f "$DUTI_OUT" "$DUTI_VERIFY_OUT" || true
         fi
-    done
-    if [ "$DEFAULT_HANDLER_UNRESOLVED" = false ]; then
-        rm -f "$DUTI_OUT" || true
-    fi
-    if [ "$DEFAULT_HANDLER_OK" = true ]; then
-        echo "   ✓ Default associations set via duti"
-    fi
-else
-    echo "   Using Swift LaunchServices API (duti not available)..."
-    SWIFT_TMP_DIR=$(umask 077 && mktemp -d)
-    SWIFT_HELPER="$SWIFT_TMP_DIR/set_default_handler.swift"
-    SWIFT_OUT="$SWIFT_TMP_DIR/set_default_handler.out"
-    cat << 'EOF' > "$SWIFT_HELPER"
+        if [ "$DEFAULT_HANDLER_OK" = true ]; then
+            echo "   ✓ Verified default associations via duti: ${DEFAULT_HANDLER_VERIFIED[*]}"
+        else
+            echo "   ⚠️  Partial/failed default associations via duti (verified: ${DEFAULT_HANDLER_VERIFIED[*]:-none}; failed: ${DEFAULT_HANDLER_FAILED[*]:-none})" >&2
+        fi
+    else
+        echo "   Using Swift LaunchServices API (duti not available)..."
+        SWIFT_TMP_DIR=$(umask 077 && mktemp -d)
+        SWIFT_HELPER="$SWIFT_TMP_DIR/set_default_handler.swift"
+        SWIFT_OUT="$SWIFT_TMP_DIR/set_default_handler.out"
+        cat << 'EOF' > "$SWIFT_HELPER"
 import Foundation
 import CoreServices
 
-func setDefaultHandler(bundleId: String, contentType: String) -> Bool {
+func setAndVerifyDefaultHandler(bundleId: String, contentType: String) -> Bool {
     let cfBundleId = bundleId as CFString
     let cfContentType = contentType as CFString
     let result = LSSetDefaultRoleHandlerForContentType(cfContentType, LSRolesMask.all, cfBundleId)
-    return result == noErr
+    guard result == noErr else { return false }
+    guard let live = LSCopyDefaultRoleHandlerForContentType(cfContentType, LSRolesMask.all)?.takeRetainedValue() as String? else {
+        return false
+    }
+    return live.caseInsensitiveCompare(bundleId) == .orderedSame
 }
 
 let bundleId = "com.xykong.Markdown"
 let types = ["net.daringfireball.markdown", "public.markdown"]
 
-var allSuccess = true
+var succeeded: [String] = []
+var failed: [String] = []
 for type in types {
-    if setDefaultHandler(bundleId: bundleId, contentType: type) {
-        print("   ✓ Set handler for \(type)")
+    if setAndVerifyDefaultHandler(bundleId: bundleId, contentType: type) {
+        print("   ✓ Set and verified handler for \(type)")
+        succeeded.append(type)
     } else {
-        print("   ⚠ Failed for \(type)")
-        allSuccess = false
+        print("   ⚠ Failed or unverified for \(type)")
+        failed.append(type)
     }
 }
-exit(allSuccess ? 0 : 1)
+if !failed.isEmpty {
+    print("   ⚠ Partial/failed LaunchServices update (verified: \(succeeded.isEmpty ? "none" : succeeded.joined(separator: ", ")); failed: \(failed.joined(separator: ", ")))")
+}
+exit(failed.isEmpty ? 0 : 1)
 EOF
-    SWIFT_RC=0
-    run_bounded_cmd "$SWIFT_OUT" swift "$SWIFT_HELPER" || SWIFT_RC=$?
-    [ -s "$SWIFT_OUT" ] && cat "$SWIFT_OUT"
-    if [ "$SWIFT_RC" -ne 0 ]; then
-        DEFAULT_HANDLER_OK=false
-        if [ "$SWIFT_RC" -eq 124 ]; then
-            echo "   ⚠️  Automatic default app setting timed out (incomplete)." >&2
-        elif [ "$SWIFT_RC" -eq 125 ]; then
-            DEFAULT_HANDLER_UNRESOLVED=true
-            echo "   ⚠️  Automatic default app setting left unresolved child ownership; preserving $SWIFT_TMP_DIR." >&2
-        else
-            echo "   ⚠️  Automatic default app setting failed (rc=$SWIFT_RC)." >&2
+        SWIFT_RC=0
+        run_bounded_cmd "$SWIFT_OUT" swift "$SWIFT_HELPER" || SWIFT_RC=$?
+        [ -s "$SWIFT_OUT" ] && cat "$SWIFT_OUT"
+        if [ "$SWIFT_RC" -ne 0 ]; then
+            DEFAULT_HANDLER_OK=false
+            if [ "$SWIFT_RC" -eq 124 ]; then
+                echo "   ⚠️  Automatic default app setting timed out (incomplete)." >&2
+            elif [ "$SWIFT_RC" -eq 125 ]; then
+                DEFAULT_HANDLER_UNRESOLVED=true
+                echo "   ⚠️  Automatic default app setting left unresolved child ownership; preserving $SWIFT_TMP_DIR." >&2
+            else
+                echo "   ⚠️  Automatic default app setting failed or was partial (rc=$SWIFT_RC)." >&2
+            fi
+            echo "   📝 You can set it manually or install duti: brew install duti" >&2
         fi
-        echo "   📝 You can set it manually or install duti: brew install duti" >&2
     fi
 fi
 
@@ -5151,8 +5300,10 @@ else
 fi
 echo "   ✓ QuickLook cache reset"
 echo "   ✓ Launched once to complete registration"
-if [ "$DEFAULT_HANDLER_OK" = true ]; then
-    echo "   ✓ Set as default handler for .md files"
+if [ "$DEFAULT_HANDLER_APPLIED" != true ]; then
+    echo "   ✓ Existing default Markdown editor associations preserved"
+elif [ "$DEFAULT_HANDLER_OK" = true ]; then
+    echo "   ✓ Set and verified as default handler for .md files"
 else
     echo "   ⚠ Default handler for .md files was NOT fully applied (see warnings above)"
 fi

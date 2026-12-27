@@ -784,6 +784,49 @@ function parseGitHubIssueOrPRNumber(href) {
     return m ? m[1] : null;
 }
 
+// B35-28: Attribution phrase cues used to detect code-formatted handles (`reported by \`@alice\``)
+// and explicit reporter/contributor attribution items that require BOTH a clickable GitHub profile
+// link AND a clickable GitHub issue or PR link while leaving ordinary code examples untouched.
+const CODE_HANDLE_ATTRIBUTION_BEFORE_RE = /(?:\b(?:reported|contributed|authored|submitted|fixed|implemented|suggested|filed|raised|identified|discovered|spotted|flagged|tested|verified|co-authored)\s+by|\b(?:special\s+|many\s+)?thanks?(?:\s+to)?|\bthank\s+you(?:\s+to)?|\bcredit(?:s|ed)?\s+to|\bshout[- ]?out\s+to|(?:感谢|致谢|鸣谢|由))\s*(?:[,:&/]|and|or|和|与|及|、|\s|@[\w-]+)*$/i;
+const CODE_HANDLE_ATTRIBUTION_AFTER_RE = /^\s*(?:(?:for|on)\s+(?:reporting|contributing|feedback|the\s+report|the\s+fix|identifying|testing|verifying|suggesting|filing|raising)|(?:报告|反馈|贡献|提交|发现|协助|排查|提供|修复|测试|验证))/i;
+// Phrases that unconditionally declare a human reporter/contributor credit on a change item:
+const UNCONDITIONAL_CREDIT_PHRASE_RE = /\b(?:reported|contributed|authored|submitted|filed|raised|co-authored)\s+by\b/i;
+// Phrases that declare a reporter/contributor credit when paired with a handle or GitHub profile link
+// (so ordinary technical prose like "fixed by clearing the cache" or "faster thanks to lazy loading" stays allowed):
+const PERSON_PAIRED_CREDIT_PHRASE_RE = /(?:\b(?:reported|contributed|authored|submitted|fixed|implemented|suggested|filed|raised|identified|discovered|spotted|flagged|tested|verified|co-authored)\s+by\b|\b(?:special\s+|many\s+)?thanks?(?:\s+to)?\b|\bthank\s+you(?:\s+to)?\b|\bcredit(?:s|ed)?\s+to\b|\bshout[- ]?out\s+to\b|(?:感谢|致谢|鸣谢|报告|反馈|贡献))/i;
+
+function isAttributionCodeSpan(children, idx) {
+    const token = children[idx];
+    if (!token || token.type !== 'code_inline') return false;
+    const raw = String(token.content || '');
+    // Preserve ordinary code/path/package/command snippets such as `$HOME | \path @inside` or `@scope/pkg`.
+    if (/[/\\$|=]/.test(raw)) return false;
+    let before = '';
+    for (let j = idx - 1; j >= 0 && before.length < 120; j--) {
+        const prev = children[j];
+        if (prev.type === 'text' || prev.type === 'code_inline') {
+            before = prev.content + before;
+        }
+    }
+    let after = '';
+    for (let j = idx + 1; j < children.length && after.length < 100; j++) {
+        const next = children[j];
+        if (next.type === 'text' || next.type === 'code_inline') {
+            after += next.content;
+        }
+    }
+    return CODE_HANDLE_ATTRIBUTION_BEFORE_RE.test(before) || CODE_HANDLE_ATTRIBUTION_AFTER_RE.test(after);
+}
+
+function hasExplicitCreditRequirement(plainText, itemHandles, itemLinks) {
+    const text = String(plainText || '');
+    if (UNCONDITIONAL_CREDIT_PHRASE_RE.test(text)) return true;
+    if (!PERSON_PAIRED_CREDIT_PHRASE_RE.test(text)) return false;
+    const hasPersonHandle = Array.isArray(itemHandles) && itemHandles.length > 0;
+    const hasProfileLink = Array.isArray(itemLinks) && itemLinks.some(l => normalizeGitHubProfileUsername(l.href));
+    return hasPersonHandle || hasProfileLink;
+}
+
 function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
     const tokens = Array.isArray(preParsedTokens) ? preParsedTokens : mdSafe.parse(markdownText, {});
     const items = [];
@@ -809,7 +852,8 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
         const itemIssueRefs = [];
         const handleRe = /(?:^|[^A-Za-z0-9._%+-])(@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})))\b/g;
         const issueRefRe = /(?:^|[^A-Za-z0-9_/])(#([1-9]\d*))\b/g;
-        for (const c of inlineTok.children) {
+        for (let ci = 0; ci < inlineTok.children.length; ci++) {
+            const c = inlineTok.children[ci];
             if (c.type === 'link_open') {
                 activeHref = c.attrGet('href') || '';
                 activeText = '';
@@ -851,6 +895,19 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
                             linkedHref: activeHref,
                         });
                     }
+                } else if (isAttributionCodeSpan(inlineTok.children, ci)) {
+                    // B35-28: Treat code-formatted `@username` inside explicit attribution phrases
+                    // (e.g. "reported by `@alice`") as an attribution handle requiring a clickable
+                    // profile anchor, while preserving ordinary code examples (`@scope/pkg`, `$HOME @inside`).
+                    handleRe.lastIndex = 0;
+                    let hm;
+                    while ((hm = handleRe.exec(c.content)) !== null) {
+                        itemProseHandles.push({
+                            handle: hm[1],
+                            username: hm[2].toLowerCase(),
+                            linkedHref: activeHref,
+                        });
+                    }
                 }
             }
         }
@@ -861,15 +918,16 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
             targetScope.handles.push(...itemProseHandles);
             targetScope.issueRefs.push(...itemIssueRefs);
             targetScope.links.push(...itemLinks);
-        } else if (itemProseHandles.length > 0) {
+        } else if (itemProseHandles.length > 0 || hasExplicitCreditRequirement(plainText, itemProseHandles, itemLinks)) {
             proseHandleAudits.push({
                 renderedHtml,
                 plainText: plainText.trim(),
                 handles: itemProseHandles,
                 issueRefs: itemIssueRefs,
                 links: itemLinks,
+                requiresCompleteAttribution: hasExplicitCreditRequirement(plainText, itemProseHandles, itemLinks),
             });
-            if (isStandaloneCreditOnlyItemText(plainText)) {
+            if (itemProseHandles.length > 0 && isStandaloneCreditOnlyItemText(plainText)) {
                 creditOnlyItems.push(plainText.trim());
             }
         }
@@ -921,15 +979,17 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
             const scope = listItemStack.pop();
             if (scope) {
                 const combinedPlain = scope.plainParts.join(' ').trim();
-                if (scope.handles.length > 0) {
+                const requiresComplete = hasExplicitCreditRequirement(combinedPlain, scope.handles, scope.links);
+                if (scope.handles.length > 0 || requiresComplete) {
                     proseHandleAudits.push({
                         renderedHtml: scope.renderedParts.join('\n'),
                         plainText: combinedPlain,
                         handles: scope.handles,
                         issueRefs: scope.issueRefs,
                         links: scope.links,
+                        requiresCompleteAttribution: requiresComplete,
                     });
-                    if (!scope.hasNestedContent && isStandaloneCreditOnlyItemText(combinedPlain)) {
+                    if (scope.handles.length > 0 && !scope.hasNestedContent && isStandaloneCreditOnlyItemText(combinedPlain)) {
                         creditOnlyItems.push(combinedPlain);
                     }
                 }
@@ -1081,6 +1141,26 @@ function validateClickableCreditAnchors(semantics, sparkleHtml, version) {
             if (!hasMatchingItemAnchor || !hasMatchingSparkleAnchor) {
                 throw new Error(
                     `Attributed issue/PR reference ${ref.refText} in v${version} did not render as a matching clickable anchor in Sparkle HTML.`
+                );
+            }
+        }
+        // B35-28: Explicit reporter/contributor credits MUST include BOTH a clickable GitHub profile
+        // anchor AND a clickable GitHub issue or PR anchor in that change item!
+        if (audit.requiresCompleteAttribution) {
+            const hasItemProfileAnchor = itemAnchors.some(a => Boolean(normalizeGitHubProfileUsername(a.href)));
+            const hasSparkleProfileAnchor = allAnchors.some(a => Boolean(normalizeGitHubProfileUsername(a.href)));
+            if (!hasItemProfileAnchor || !hasSparkleProfileAnchor) {
+                throw new Error(
+                    `Explicit reporter/contributor attribution in v${version} (${JSON.stringify(audit.plainText.slice(0, 120))}) ` +
+                    'is missing a clickable GitHub profile link; use [@user](https://github.com/user).'
+                );
+            }
+            const hasItemIssueOrPRAnchor = itemAnchors.some(a => Boolean(parseGitHubIssueOrPRNumber(a.href)));
+            const hasSparkleIssueOrPRAnchor = allAnchors.some(a => Boolean(parseGitHubIssueOrPRNumber(a.href)));
+            if (!hasItemIssueOrPRAnchor || !hasSparkleIssueOrPRAnchor) {
+                throw new Error(
+                    `Explicit reporter/contributor attribution in v${version} (${JSON.stringify(audit.plainText.slice(0, 120))}) ` +
+                    'is missing a clickable GitHub issue or PR link (e.g. [#42](https://github.com/xykong/flux-markdown/issues/42)).'
                 );
             }
         }

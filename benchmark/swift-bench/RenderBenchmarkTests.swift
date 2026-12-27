@@ -435,7 +435,12 @@ final class RenderBenchmarkTests: XCTestCase {
             .filter { $0.pathExtension == "md" || $0.pathExtension == "tsv" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
 
-        XCTAssertFalse(fixtures.isEmpty, "No fixture files found in \(fixturesDir.path)")
+        // B35-18: Guard empty fixture discovery and return immediately so an empty run NEVER
+        // overwrites swift-bench-latest.json with `results: []`.
+        guard !fixtures.isEmpty else {
+            XCTFail("No fixture files found in \(fixturesDir.path)")
+            return
+        }
 
         var allResults: [[String: Any]] = []
 

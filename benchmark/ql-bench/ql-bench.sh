@@ -482,13 +482,47 @@ try:
             pixels = zlib.decompress(b"".join(idat_parts))
         except zlib.error as exc:
             return (False, f"corrupt IDAT stream ({exc})")
+        bpp = channels_by_type[color_type] * bit_depth
         if interlace == 0:
-            row_bytes = (width * channels_by_type[color_type] * bit_depth + 7) // 8
-            expected_len = height * (1 + row_bytes)
+            row_bytes = (width * bpp + 7) // 8
+            stride = 1 + row_bytes
+            expected_len = height * stride
             if len(pixels) != expected_len:
                 return (False, f"decoded pixel buffer length {len(pixels)} != expected {expected_len}")
-        elif len(pixels) == 0:
-            return (False, "empty interlaced pixel buffer")
+            # B35-17: Validate EVERY scanline filter byte is in the PNG spec range 0..4!
+            for row_idx in range(height):
+                fbyte = pixels[row_idx * stride]
+                if fbyte > 4:
+                    return (False, f"invalid PNG scanline filter byte {fbyte} at row {row_idx}")
+        else:
+            # B35-17: Validate exact Adam7 pass dimensions, total byte count, AND every scanline filter byte!
+            adam7 = (
+                (0, 0, 8, 8),
+                (0, 4, 8, 8),
+                (4, 0, 8, 4),
+                (0, 2, 4, 4),
+                (2, 0, 4, 2),
+                (0, 1, 2, 2),
+                (1, 0, 2, 1),
+            )
+            offset = 0
+            for pass_idx, (r0, c0, r_step, c_step) in enumerate(adam7):
+                p_h = (height - r0 + r_step - 1) // r_step if height > r0 else 0
+                p_w = (width - c0 + c_step - 1) // c_step if width > c0 else 0
+                if p_h == 0 or p_w == 0:
+                    continue
+                p_row_bytes = (p_w * bpp + 7) // 8
+                p_stride = 1 + p_row_bytes
+                pass_len = p_h * p_stride
+                if offset + pass_len > len(pixels):
+                    return (False, f"truncated Adam7 pass {pass_idx + 1} (need {offset + pass_len}, have {len(pixels)})")
+                for row_idx in range(p_h):
+                    fbyte = pixels[offset + row_idx * p_stride]
+                    if fbyte > 4:
+                        return (False, f"invalid Adam7 pass {pass_idx + 1} filter byte {fbyte} at row {row_idx}")
+                offset += pass_len
+            if offset != len(pixels):
+                return (False, f"decoded Adam7 pixel buffer length {len(pixels)} != expected {offset}")
         return (True, f"{width}x{height}")
 
     valid_pngs = []

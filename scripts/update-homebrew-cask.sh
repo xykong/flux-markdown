@@ -1993,6 +1993,16 @@ for f in "${TARGET_FILES[@]}"; do
     fi
 done
 
+print_manual_commands() {
+    local quoted_repo quoted_dir quoted_script quoted_ver
+    quoted_repo=$(printf '%q' "$REPO_ROOT")
+    quoted_dir=$(printf '%q' "$TAP_DIR")
+    quoted_script=$(printf '%q' "$SCRIPT_ABS_PATH")
+    quoted_ver=$(printf '%q' "$VERSION")
+    printf '   # Guarded commit/push continuation (anchored to producing checkout; verifies base commit, digests, remote readback, and finalizes publication checkpoint):\n'
+    printf '   (cd %s && HOMEBREW_TAP_DIR=%s %s --resume-manual %s)\n' "$quoted_repo" "$quoted_dir" "$quoted_script" "$quoted_ver"
+}
+
 if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
     # Fresh cask update MUST start from the exact remote origin/master base so unrelated unpushed
     # local commits are never pushed along with the cask bump (B10-13).
@@ -2075,16 +2085,6 @@ except BaseException:
         pass
     raise
 PY_SAVE_PENDING
-    }
-
-    print_manual_commands() {
-        local quoted_repo quoted_dir quoted_script quoted_ver
-        quoted_repo=$(printf '%q' "$REPO_ROOT")
-        quoted_dir=$(printf '%q' "$TAP_DIR")
-        quoted_script=$(printf '%q' "$SCRIPT_ABS_PATH")
-        quoted_ver=$(printf '%q' "$VERSION")
-        printf '   # Guarded commit/push continuation (anchored to producing checkout; verifies base commit, digests, remote readback, and finalizes publication checkpoint):\n'
-        printf '   (cd %s && HOMEBREW_TAP_DIR=%s %s --resume-manual %s)\n' "$quoted_repo" "$quoted_dir" "$quoted_script" "$quoted_ver"
     }
 
     echo "📝 Changes detected in: ${CHANGED_FILES[*]}"
@@ -2364,7 +2364,61 @@ if [ -z "$ADVERTISED_MASTER_OID" ] || [ "$ADVERTISED_MASTER_OID" != "$REMOTE_MAS
     exit 4
 fi
 if [ "$EXISTING_PENDING_MATCH" -eq 1 ]; then
-    remove_pending_manual_if_unchanged
+    # B35-06: Compute canonical-origin status in the normal path too, and NEVER discard a formal or
+    # manifest-bound pending manual handoff from the ordinary updater unless BOTH a matching verified
+    # receipt AND (when canonical) a completed publication checkpoint have already been read back on
+    # disk! Otherwise preserve the handoff and instruct guarded --resume-manual.
+    NORMAL_CANONICAL_TAP_VERIFIED=0
+    if [ "${TAP_HAS_ORIGIN:-0}" -eq 1 ] && [ "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" != "1" ] && [ "$EXPECTED_TAP_REPO_LOWER" = "$CANONICAL_TAP_REPO" ]; then
+        NORMAL_CANONICAL_TAP_VERIFIED=1
+    fi
+    if [ "$NORMAL_CANONICAL_TAP_VERIFIED" -eq 1 ] || [ -n "${MANIFEST_RECORD_SHA256:-}" ]; then
+        CAN_RETIRE_PENDING=0
+        if python3 - "$ARTIFACTS_DIR" "$VERSION" "$MANIFEST_RECORD_SHA256" "$REMOTE_MASTER_NOW" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$EXPECTED_TAP_REPO_LOWER" "$NORMAL_CANONICAL_TAP_VERIFIED" <<'PY_CHK_PENDING_RETIRE'
+import json, sys
+from pathlib import Path
+
+art_dir, ver, mf_sha, rem_oid, tap_sha, off_sha, tap_repo, canon_raw = sys.argv[1:9]
+art = Path(art_dir)
+canon = (canon_raw == "1")
+rec_p = art / (f"homebrew-verified-v{ver}.json" if canon else f"homebrew-verified-test-v{ver}.json")
+if rec_p.is_symlink() or not rec_p.is_file():
+    raise SystemExit(1)
+rec = json.loads(rec_p.read_text(encoding="utf-8"))
+if not isinstance(rec, dict) or rec.get("version") != ver:
+    raise SystemExit(1)
+if rec.get("remote_master_oid") != rem_oid or rec.get("rendered_tap_sha256") != tap_sha or rec.get("rendered_official_sha256") != off_sha:
+    raise SystemExit(1)
+if str(rec.get("tap_repo") or "").strip().lower() != tap_repo:
+    raise SystemExit(1)
+if mf_sha and rec.get("manifest_sha256") != mf_sha:
+    raise SystemExit(1)
+if canon:
+    cp_p = art / f"publication-checkpoint-v{ver}.json"
+    if mf_sha or cp_p.exists() or cp_p.is_symlink():
+        if cp_p.is_symlink() or not cp_p.is_file():
+            raise SystemExit(1)
+        cp = json.loads(cp_p.read_text(encoding="utf-8"))
+        if not isinstance(cp, dict) or cp.get("version") != ver or cp.get("homebrew") != "complete":
+            raise SystemExit(1)
+        if mf_sha and cp.get("manifest_sha256") != mf_sha:
+            raise SystemExit(1)
+raise SystemExit(0)
+PY_CHK_PENDING_RETIRE
+        then
+            CAN_RETIRE_PENDING=1
+        fi
+        if [ "$CAN_RETIRE_PENDING" -eq 1 ]; then
+            remove_pending_manual_if_unchanged
+        else
+            echo "⚠️  Remote tap already matches v$VERSION, but bound pending manual handoff $PENDING_MANUAL_FILE still requires verified receipt & checkpoint finalization." >&2
+            echo "   Preserving $PENDING_MANUAL_FILE untouched. Complete guarded finalization with:" >&2
+            print_manual_commands >&2
+            exit 2
+        fi
+    else
+        remove_pending_manual_if_unchanged
+    fi
 fi
 echo "✅ Both cask files match the published tap."
 

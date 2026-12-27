@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Round 33 hardening regression tests for build, release, installer, workflow, diagnostic & benchmark scripts."""
+from __future__ import annotations
+
 import fcntl
 import importlib.util
 import json
@@ -259,23 +261,72 @@ class Round33ScriptsHardeningTests(unittest.TestCase):
             stub_bin.mkdir()
             pk_marker = root / "pluginkit-invoked.marker"
 
+            # B35-03: Fully isolate HOME, Quick Look lock/commit-state paths, defaults, and lsregister,
+            # stripping inherited FLUX_* installer overrides, and verify a synthetic home with
+            # sentinel state stays byte-identical even on timeout!
+            synth_home = root / "synthetic-home"
+            synth_app_support = synth_home / "Library/Application Support/FluxMarkdown"
+            synth_app_support.mkdir(parents=True)
+            sentinel_state = synth_app_support / "ql-commit-state.json"
+            sentinel_bytes = b'{"version":1,"commit_seq":99,"last_commit_epoch":1700000000,"last_tx_id":"sentinel"}\n'
+            sentinel_state.write_bytes(sentinel_bytes)
+
+            isolated_state_dir = root / "isolated-ql-state"
+            isolated_state_dir.mkdir()
+            isolated_lock = isolated_state_dir / "ql-transaction.flock"
+            isolated_commit = isolated_state_dir / "ql-commit-state.json"
+
+            # Disposable stubs for defaults & lsregister so live preferences and LaunchServices are never touched
+            stub_defaults = stub_bin / "defaults-stub"
+            stub_defaults.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = "domains" ]; then echo "com.apple.preferences.extensions.QuickLook"; exit 0; fi\n'
+                'if [ "$1" = "export" ] && [ -n "${3:-}" ]; then\n'
+                '  printf \'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>\\n\' > "$3"\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 0\n',
+                encoding="utf-8",
+            )
+            os.chmod(stub_defaults, 0o755)
+            stub_lsregister = stub_bin / "lsregister-stub"
+            stub_lsregister.write_text('#!/bin/sh\nexit 0\n', encoding="utf-8")
+            os.chmod(stub_lsregister, 0o755)
+
             # Stub pluginkit that records invocation and times out past 0.25s command timeout
             pk_timeout = stub_bin / "pluginkit-timeout"
             pk_timeout.write_text(f'#!/bin/sh\necho invoked > "{pk_marker}"\nsleep 5\n', encoding="utf-8")
             os.chmod(pk_timeout, 0o755)
 
-            res = run_cmd(
+            clean_env = clean_git_env()
+            for key in list(clean_env.keys()):
+                if key.startswith("FLUX_"):
+                    clean_env.pop(key, None)
+            clean_env.update({
+                "HOME": str(synth_home),
+                "FLUX_PLUGINKIT_BIN": str(pk_timeout),
+                "FLUX_DEFAULTS_BIN": str(stub_defaults),
+                "FLUX_LSREGISTER_BIN": str(stub_lsregister),
+                "FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS": "0.25",
+                "FLUX_QL_USER_LOCK_FILE": str(isolated_lock),
+                "FLUX_QL_USER_COMMIT_STATE_FILE": str(isolated_commit),
+            })
+
+            res = subprocess.run(
                 ["bash", str(installer), "--source", str(src_app), "--appdir", str(app_dir)],
-                env={
-                    "FLUX_PLUGINKIT_BIN": str(pk_timeout),
-                    "FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS": "0.25",
-                },
+                cwd=str(ROOT),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
             self.assertEqual(res.returncode, 124, msg=f"Timed-out pluginkit snapshot must abort with rc=124: {res.stderr}")
             self.assertTrue(pk_marker.is_file(), "Stub pluginkit must actually have been invoked (not failed at arg parsing!)")
             self.assertIn("Failed to snapshot Quick Look extension election state", res.stderr)
             self.assertFalse((app_dir / "FluxMarkdown.app").exists(), "App must NOT be copied after inconclusive snapshot")
             self.assertFalse((app_dir / ".flux-install.txn.json").exists(), "No repair transaction may be written on snapshot timeout")
+            self.assertEqual(sentinel_state.read_bytes(), sentinel_bytes, "Synthetic HOME Quick Look sentinel state must stay byte-identical!")
+            self.assertFalse((synth_app_support / "ql-transaction.flock").exists(), "Synthetic HOME must NOT gain ql-transaction.flock!")
 
     # ------------------------------------------------------------------
     # B-04 & B-05: release-manifest.py canonical raw version & latest-only archival

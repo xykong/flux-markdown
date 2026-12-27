@@ -181,14 +181,22 @@ async function resolveTrustedReviewEvent({ run, event, expectedRepo, github }) {
     if (!isExpectedRepoUrl(comment.html_url, expectedRepo)) {
       throw new Error('Unexpected review comment URL from GitHub API');
     }
+    const commentAuthor = comment.user?.login || 'GitHub';
+    const effectiveAction = action || 'created';
+    const isEdited = effectiveAction === 'edited';
+    // B35-26: For edited review comments, the REST comment endpoint only identifies the original
+    // comment author, NOT the editor who performed the edit. Keep author distinct and leave
+    // editor unverified unless independently confirmed.
     return {
       eventName: 'pull_request_review_comment',
       payload: {
-        action: action || 'created',
+        action: effectiveAction,
         repository: trustedRepo,
-        sender: { login: comment.user?.login || 'GitHub' },
+        sender: isEdited ? undefined : { login: commentAuthor },
         pull_request: trustedPR,
         comment: {
+          author: commentAuthor,
+          editor: null,
           path: comment.path || '',
           body: comment.body || '',
           html_url: comment.html_url,
@@ -205,6 +213,9 @@ async function resolveTrustedReviewEvent({ run, event, expectedRepo, github }) {
         sender: { login: 'unverified (comment deleted)' },
         pull_request: trustedPR,
         comment: {
+          author: null,
+          editor: null,
+          unverified: true,
           path: '',
           body: `代码行评论 #${commentId} 已删除或不可用（未转发未经核验的 artifact 内容）`,
           html_url: trustedPR.html_url,
@@ -238,6 +249,24 @@ function buildMessage(event, payload, mention = '') {
     link = payload.comment.html_url || link;
   }
   let actorLines = [`操作者：${clean(payload.sender?.login || 'GitHub Actions', 100)}`];
+  if (payload.comment && payload.action === 'edited') {
+    // B35-26: Label API-derived identity as the comment author and show an editor only when
+    // independently verified, never misattributing an edit to the original author as 操作者!
+    const commentAuthor = payload.comment.author || payload.comment.user?.login || '';
+    const verifiedEditor = payload.comment.editor
+      || (payload.comment.editor === undefined && payload.sender?.login ? payload.sender.login : '');
+    actorLines = [];
+    if (commentAuthor) {
+      actorLines.push(`评论作者：${clean(commentAuthor, 100)}`);
+    } else if (payload.comment.unverified) {
+      actorLines.push('评论作者：未核实');
+    }
+    if (verifiedEditor) {
+      actorLines.push(`编辑者：${clean(verifiedEditor, 100)}`);
+    } else {
+      actorLines.push('编辑者：未核实');
+    }
+  }
   if (payload.review) {
     action = `审核 ${clean(payload.review.state, 80)}`;
     detail = payload.review.body;

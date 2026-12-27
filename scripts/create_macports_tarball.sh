@@ -1402,6 +1402,48 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                             pass
                     raise
 
+            # B35-10: Before retiring the recovery intent OR unlinking the displaced original
+            # Portfile (`ptmp`), perform a FINAL identity, mode, and exact byte verification on
+            # `ptmp` so edits written through an editor's pre-swap open file descriptor are NEVER
+            # silently unlinked! On any mismatch or read error, preserve `ptmp` and the intent!
+            ptmp_unchanged = False
+            ptmp_mismatch_reason = ""
+            try:
+                if not ptmp or os.path.islink(ptmp) or not os.path.isfile(ptmp):
+                    ptmp_mismatch_reason = f"displaced Portfile {ptmp!r} is missing or non-regular"
+                else:
+                    final_disp_st = os.lstat(ptmp)
+                    final_disp_bytes = Path(ptmp).read_bytes()
+                    if (final_disp_st.st_dev, final_disp_st.st_ino) != (pre_write_stat.st_dev, pre_write_stat.st_ino):
+                        ptmp_mismatch_reason = (
+                            f"displaced Portfile identity changed "
+                            f"({(final_disp_st.st_dev, final_disp_st.st_ino)} != {(pre_write_stat.st_dev, pre_write_stat.st_ino)})"
+                        )
+                    elif (final_disp_st.st_mode & 0o7777) != (pre_write_stat.st_mode & 0o7777):
+                        ptmp_mismatch_reason = (
+                            f"displaced Portfile mode changed "
+                            f"({oct(final_disp_st.st_mode & 0o7777)} != {oct(pre_write_stat.st_mode & 0o7777)})"
+                        )
+                    elif final_disp_bytes != pre_write_worktree_bytes:
+                        ptmp_mismatch_reason = "displaced Portfile bytes changed after exchange (open-descriptor edit detected)"
+                    else:
+                        ptmp_unchanged = True
+            except OSError as ptmp_err:
+                ptmp_mismatch_reason = f"could not inspect displaced Portfile {ptmp!r} ({ptmp_err})"
+            if not ptmp_unchanged:
+                preserved_ptmp_loc = ptmp
+                portfile_swapped = False
+                tar_replaced = False
+                retain_export_intent = True
+                preserve_tar_backup = True
+                ptmp = None
+                sys.stderr.write(
+                    f"❌ Refusing to unlink displaced Portfile ({ptmp_mismatch_reason}); "
+                    f"preserved edited/changed predecessor untouched at {preserved_ptmp_loc} "
+                    f"and retained recovery intent at {export_intent_path}.\n"
+                )
+                raise SystemExit(1)
+
             # B20-08 & B27-23: Make export intent retirement a checked transition verifying BOTH
             # installed identity (dev, ino) AND exact payload bytes so a concurrently replaced file
             # at `export_intent_path` is NEVER unlinked!
