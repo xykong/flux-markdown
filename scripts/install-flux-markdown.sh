@@ -2550,8 +2550,11 @@ JXA_TXN
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir "$allow_commit_prev" || clean_rc=$?
-        if [ "$clean_rc" -ne 0 ]; then
-            printf 'Owned staging cleanup was not verified for committed transaction %s (rc=%s); retaining cleanup journal.\n' "$txn_file" "$clean_rc" >&2
+        if [ "$clean_rc" -eq 3 ]; then
+            printf 'Owned staging cleanup failed for committed transaction %s (rc=3); retaining cleanup journal.\n' "$txn_file" >&2
+            return 1
+        elif [ "$clean_rc" -ne 0 ] && [ -n "$rec_stage_dir" ] && { [ -e "$rec_stage_dir/previous.app" ] || [ -L "$rec_stage_dir/previous.app" ]; }; then
+            printf 'Committed staging directory %s still holds previous.app and could not be verified clean (rc=%s); retaining %s and cleanup journal %s.\n' "$rec_stage_dir" "$clean_rc" "$rec_stage_dir" "$txn_file" >&2
             return 1
         fi
         if ! rm -f "$txn_file"; then

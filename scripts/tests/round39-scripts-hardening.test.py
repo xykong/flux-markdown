@@ -185,11 +185,14 @@ class Round39ScriptsHardeningTests(unittest.TestCase):
             )
             self.assertEqual(r_dev.returncode, 0, f"F-01 dev install after vendor upgrades failed:\n{r_dev.stdout}\n{r_dev.stderr}")
 
-            # Negative control: unrelated file in a committed vendor stage dir prevents deletion AND keeps txn journal!
+            # Negative control: unrelated file alongside previous.app in a committed vendor stage dir
+            # prevents deletion AND keeps txn journal so previous.app is never orphaned!
             stray_stage = app_dir / ".flux-install.stray01"
             stray_stage.mkdir()
+            stray_prev = _make_signed_app(stray_stage / "previous.app", version="1.66.970")
             (stray_stage / "user-precious.txt").write_text("KEEP", encoding="utf-8")
             st_stage = os.stat(stray_stage)
+            st_prev = os.stat(stray_prev)
             st_target = os.stat(app_dir / "FluxMarkdown.app")
             (app_dir / ".flux-install.txn.json").write_text(json.dumps({
                 "schema_version": 2,
@@ -201,9 +204,9 @@ class Round39ScriptsHardeningTests(unittest.TestCase):
                 "target": str(app_dir / "FluxMarkdown.app"),
                 "staged": str(stray_stage / "FluxMarkdown.app"),
                 "staged_id": f"{st_target.st_dev}:{st_target.st_ino}",
-                "initial_target_state": "absent",
-                "backup": str(stray_stage / "previous.app"),
-                "backup_id": "",
+                "initial_target_state": "present",
+                "backup": str(stray_prev),
+                "backup_id": f"{st_prev.st_dev}:{st_prev.st_ino}",
                 "ql_work_dir": str(stray_stage),
                 "ql_change_ledger": "",
                 "ql_base_commit_seq": 0,
@@ -213,9 +216,9 @@ class Round39ScriptsHardeningTests(unittest.TestCase):
                 ["bash", str(ROOT / "scripts/install-flux-markdown.sh"), "--source", str(src3), "--appdir", str(app_dir)],
                 cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=45,
             )
-            self.assertNotEqual(r_stray.returncode, 0, "F-01: unrelated entry in committed stage must block journal retirement")
+            self.assertNotEqual(r_stray.returncode, 0, "F-01: unrelated entry with previous.app in committed stage must block journal retirement")
             self.assertEqual((stray_stage / "user-precious.txt").read_text(encoding="utf-8"), "KEEP")
-            self.assertTrue((app_dir / ".flux-install.txn.json").exists(), "F-01: committed journal must remain retained on cleanup refusal")
+            self.assertTrue((app_dir / ".flux-install.txn.json").exists(), "F-01: committed journal must remain retained when previous.app cannot be cleaned")
 
     # ------------------------------------------------------------------
     # F-02 (P1): Failed editor restore during vendor rollback persists
