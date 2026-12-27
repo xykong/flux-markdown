@@ -585,14 +585,18 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 5.0) { vc.windowStartByteForTesting == 4096 && vc.pendingMarkdownForTesting == tailContent })
         XCTAssertTrue(vc.isFollowEnabledForTesting)
 
-        // Return 3 consecutive status probe failures.
+        // Return 3 consecutive status probe failures (synchronizing each tick instead of blind 30ms sleeps).
+        var probeFailures1 = 0
         vc.evalScriptRunnerForTesting = { _, completion in
+            probeFailures1 += 1
             completion(nil, NSError(domain: "WKErrorDomain", code: 4))
         }
-        for _ in 0..<3 {
-            vc.triggerFollowPollTickForTesting()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-        }
+        XCTAssertTrue(waitUntil(timeout: 5.0) {
+            if !vc.isFollowPollBusyForTesting && probeFailures1 < 3 {
+                vc.triggerFollowPollTickForTesting()
+            }
+            return probeFailures1 >= 3 && !vc.isFollowEnabledForTesting
+        }, "3 failed status probes must suspend Follow")
         XCTAssertFalse(vc.isFollowEnabledForTesting, "3 failed status probes must suspend Follow")
         XCTAssertTrue(vc.currentAllNoticesForTesting().contains(where: { $0.incidentForTesting.stage == "follow-status" }),
                       "follow-status recovery notice must be presented")
@@ -627,13 +631,18 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
         }, "Explicit successful Follow restart must resolve the follow-status notice")
 
         // Suspend again, then verify explicit manual Reload resolves the follow-status notice as well.
+        var probeFailures2 = 0
         vc.evalScriptRunnerForTesting = { _, completion in
+            probeFailures2 += 1
             completion(nil, NSError(domain: "WKErrorDomain", code: 4))
         }
-        for _ in 0..<3 {
-            vc.triggerFollowPollTickForTesting()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-        }
+        XCTAssertTrue(waitUntil(timeout: 5.0) {
+            if !vc.isFollowPollBusyForTesting && probeFailures2 < 3 {
+                vc.triggerFollowPollTickForTesting()
+            }
+            return probeFailures2 >= 3
+                && vc.currentAllNoticesForTesting().contains(where: { $0.incidentForTesting.stage == "follow-status" })
+        }, "3 failed status probes after Follow restart must present follow-status notice")
         XCTAssertTrue(vc.currentAllNoticesForTesting().contains(where: { $0.incidentForTesting.stage == "follow-status" }))
 
         let manualReloadExp = expectation(description: "explicit manual reload")
