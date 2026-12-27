@@ -53,8 +53,7 @@ def clean_git_env(**extra: str) -> dict[str, str]:
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_TERMINAL_PROMPT'] = '0'
-    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R22)
-    env.update(extra)
+    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R22, overrides=extra)
     return env
 
 

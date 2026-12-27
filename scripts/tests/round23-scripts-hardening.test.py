@@ -34,9 +34,7 @@ def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = os.devnull
-    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R23)
-    if extra:
-        env.update(extra)
+    env = apply_ql_test_isolation(env, _QL_ISO_DIR_R23, overrides=extra)
     return env
 
 

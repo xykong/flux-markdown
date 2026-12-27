@@ -30,7 +30,13 @@ def apply_ql_test_isolation(
 ) -> dict[str, str]:
     """Return a copy of `env` with all inherited FLUX_QL_USER_* and FLUX_QL_NATIVE_*
     variables stripped and replaced by disposable paths inside `isolated_dir`, then
-    apply any deliberate `overrides`."""
+    apply any deliberate `overrides`.
+
+    When a test explicitly overrides `FLUX_QL_USER_LOCK_FILE` without overriding
+    `FLUX_QL_USER_COMMIT_STATE_FILE` or `FLUX_QL_USER_UNRESOLVED_FILE`, derive the
+    paired companion paths beside that disposable lock file (matching the installers'
+    default derivation) while keeping `FLUX_QL_NATIVE_*` isolated.
+    """
     iso = Path(isolated_dir)
     out = {k: v for k, v in env.items() if not k.startswith(QL_ISOLATED_ENV_PREFIXES)}
     out["FLUX_QL_USER_LOCK_FILE"] = str(iso / "ql-user.flock")
@@ -39,5 +45,11 @@ def apply_ql_test_isolation(
     out["FLUX_QL_NATIVE_GUI_LEDGER_FILE"] = str(iso / "ql-native-gui-ledger.json")
     out["FLUX_QL_NATIVE_REPAIR_LOCK_FILE"] = str(iso / "ql-native-repair.lock")
     if overrides:
+        lock_override = overrides.get("FLUX_QL_USER_LOCK_FILE")
+        if lock_override:
+            if "FLUX_QL_USER_COMMIT_STATE_FILE" not in overrides:
+                out["FLUX_QL_USER_COMMIT_STATE_FILE"] = f"{lock_override}.ql-commit-state.json"
+            if "FLUX_QL_USER_UNRESOLVED_FILE" not in overrides:
+                out["FLUX_QL_USER_UNRESOLVED_FILE"] = f"{lock_override}.unresolved-owner"
         out.update(overrides)
     return out
