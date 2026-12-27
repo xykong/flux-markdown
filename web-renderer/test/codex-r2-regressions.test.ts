@@ -405,6 +405,9 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
     });
 
     test('W20, W21, W29, W30, W31: Search keeps focus on input when revealing quotes/details, segments CJK once, strips SVG highlight on export, and respects inline-markup word boundaries', async () => {
+        // Establish a completed render state so synchronous window.exportHTML() does not depend on
+        // prior test execution order (e.g., S2-13 invoking window.resetDocumentSurface()).
+        await window.renderMarkdown('Setup', { context: 'app' });
         const preview = document.getElementById('markdown-preview')!;
         preview.innerHTML = `
             <blockquote data-source-line="1"><p>zebra inside quote</p></blockquote>
