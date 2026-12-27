@@ -6668,7 +6668,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 let hasMultipleReadable = restoredItems.count >= 2
                 let liveFingerprintDiffersFromConflictOpen: Bool = {
                     if let baseline = self.materialEditFingerprintAtConflictOrUnreadable {
-                        return self.currentPersistedEditFingerprint() != baseline
+                        let current = self.currentPersistedEditFingerprint()
+                        // H26-12 & H35-13: Treat edits to material/resources, notes, or custom
+                        // diagnostics text as local edits; a pure `includeDiagnostics` checkbox
+                        // toggle is already preserved seamlessly by `.useRestored` (`sessionDiagnosticsToggleModified`).
+                        return current.resourceSelectionRevision != baseline.resourceSelectionRevision
+                            || current.diagnosticsContentRevision != baseline.diagnosticsContentRevision
+                            || current.textEditRevision != baseline.textEditRevision
                     }
                     return (self.resourceSelectionRevision > self.materialEditRevisionAtUnreadableLoad
                             || capturedRevision > self.materialEditRevisionAtUnreadableLoad)

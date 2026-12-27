@@ -8171,6 +8171,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var activeCopyGenerationForTesting: String { activeCopyGeneration }
     internal var currentFeedbackScopeForTesting: String { errorRegistry.scope.uuidString }
     internal var isFollowEnabledForTesting: Bool { followState.enabled }
+    internal var isFileReadInFlightForTesting: Bool { isFileReadInFlight }
     internal var hasKeyDownMonitorForTesting: Bool { keyDownEventMonitor != nil }
     internal var isRendererReloadNeededForTesting: Bool { rendererNeedsReload }
     internal var pendingZoomAfterHandshakeForTesting: CGFloat? { pendingZoomToApplyAfterHandshake }

@@ -1335,14 +1335,16 @@ enum ErrorFeedback {
                     // Q34-08 & Q35-03: Apply browser-launch confirmation ONLY for direct GitHub
                     // launch (`!review`), never for a host Review Feedback handoff, so opening
                     // Review Feedback never clears an unrelated launch failure or tracking-pending retry.
+                    // Explicit callers that provide `onConfirmed` (e.g., review handoff confirmation)
+                    // still receive their callback (Q32-07); IncidentNotice.review() passes `nil`.
                     if !review {
                         windows[draft.incident.id]?.updateBrowserLaunchOutcome(
                             failed: false,
                             trackingPending: false,
                             attemptToken: browserAttemptToken
                         )
-                        onConfirmed?(draft)
                     }
+                    onConfirmed?(draft)
                 case .confirmedTrackingPending:
                     // Q32-05: Browser launch is already confirmed; retire the direct-open operationID
                     // immediately so a later explicit Report opens a new tab instead of hitting the

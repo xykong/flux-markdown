@@ -2719,6 +2719,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         prepareSnapshot.attachmentResources = consent.resources
         prepareSnapshot.attachmentFingerprint = consent.fingerprint ?? draft.attachmentFingerprint
         prepareSnapshot.attachmentZipSHA256 = expectedZipSHA256
+        prepareSnapshot.restoredSourceDocumentMissing = draft.restoredSourceDocumentMissing
+        prepareSnapshot.preparedAttachmentJobKey = draft.preparedAttachmentJobKey
         prepareSnapshot.materialRevision = capturedMaterialRevision
 
         pendingConsent = nil

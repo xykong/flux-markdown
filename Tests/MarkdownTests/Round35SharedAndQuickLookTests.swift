@@ -184,12 +184,11 @@ final class Round35SharedAndQuickLookTests: XCTestCase {
         wait(for: [prepExp], timeout: 5.0)
         vc.webView?.stopLoading()
 
-        // Start Follow BEFORE rendererReady handshake and let forced tail read finish first.
+        // Start Follow BEFORE rendererReady handshake and let forced tail read + its main-actor
+        // completion settle completely while `isWebViewLoaded == false`.
         vc.startFollowingForTesting()
         XCTAssertTrue(vc.isFollowEnabledForTesting)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { forcedTailReadCalls >= 1 })
-        // Let the forced tail read's main-actor completion run while isWebViewLoaded == false.
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(waitUntil(timeout: 3.0) { forcedTailReadCalls >= 1 && !vc.isFileReadInFlightForTesting })
         XCTAssertFalse(vc.hasCommittedPreviewForTesting)
 
         // Now complete handshake and render initial mode.

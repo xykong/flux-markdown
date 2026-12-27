@@ -1313,10 +1313,13 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 return reloaded
             }
 
-            // Q35-05: Inspect job metadata first under the journal lock so a damaged non-UTF-8
-            // `document.txt` sidecar never blocks reusing an intact, verified recovery ZIP,
-            // while any missing-ZIP rebuild or legacy repair still requires a readable source.
-            if var previous = try loadMetadataIfPresent(draft.incident.id) {
+            // Q35-05: When reusing an intact, verified recovery ZIP after a missing or damaged
+            // `document.txt` sidecar, inspect metadata first under the journal lock without
+            // decoding `document.txt`. Normal live-document prepares still load the full job
+            // so `previous.document` stays populated and verified for retry uploads.
+            if var previous = draft.restoredSourceDocumentMissing
+                ? try loadMetadataIfPresent(draft.incident.id)
+                : try loadIfPresent(draft.incident.id) {
                 // Only reuse an existing persisted ZIP when diagnostics/notes inputs ALSO match what
                 // was archived inside `diagnostics.txt` and no deletion is pending (Q9-02, Q9-04).
                 let diagnosticsInputsMatch = previous.includeDiagnostics == draft.includeDiagnostics
