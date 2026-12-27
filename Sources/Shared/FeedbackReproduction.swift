@@ -529,6 +529,59 @@ struct FeedbackMaterialContext {
         )
     }
 
+    /// Precomputed 1-based line boundaries for one immutable document snapshot so recording many
+    /// renderer errors near EOF does O(1) range lookup instead of re-scanning from byte 0 (R42 F-17).
+    struct LineIndex {
+        let document: String
+        private let lineStarts: [String.Index]
+        private let lineEnds: [String.Index]
+
+        /// Test-only counter tracking full document scans performed by `LineIndex.init`.
+        nonisolated(unsafe) static var scanCountForTesting: Int = 0
+
+        init(document: String) {
+            Self.scanCountForTesting &+= 1
+            self.document = document
+            var starts: [String.Index] = []
+            var ends: [String.Index] = []
+            if !document.isEmpty {
+                let utf8 = document.utf8
+                starts.append(document.startIndex)
+                var idx = utf8.startIndex
+                while idx < utf8.endIndex {
+                    let b = utf8[idx]
+                    if b == 0x0A || b == 0x0D {
+                        ends.append(idx)
+                        let after = utf8.index(after: idx)
+                        let nextIdx = (b == 0x0D && after < utf8.endIndex && utf8[after] == 0x0A)
+                            ? utf8.index(after: after)
+                            : after
+                        starts.append(nextIdx)
+                        idx = nextIdx
+                    } else {
+                        idx = utf8.index(after: idx)
+                    }
+                }
+                ends.append(document.endIndex)
+            }
+            self.lineStarts = starts
+            self.lineEnds = ends
+        }
+
+        var lineCount: Int { lineStarts.count }
+
+        func sliceLines(first: Int, last: Int, maxUTF8Bytes: Int? = nil) -> String? {
+            guard first >= 1, last >= first, last <= lineStarts.count else { return nil }
+            let start = lineStarts[first - 1]
+            let end = lineEnds[last - 1]
+            if let maxUTF8Bytes {
+                let dist = document.utf8.distance(from: start, to: end)
+                if dist > maxUTF8Bytes { return nil }
+            }
+            return String(document[start..<end])
+        }
+    }
+
     static func captured(
         document: String,
         url: URL?,
@@ -539,7 +592,8 @@ struct FeedbackMaterialContext {
         virtualWrapperTrailingLines: Int = 0,
         sourceFormat: FeedbackDocumentFormat? = nil,
         windowScope: FeedbackPreviewWindowScope = .full,
-        startLineUnknown: Bool = false
+        startLineUnknown: Bool = false,
+        lineIndex: LineIndex? = nil
     ) -> Self {
         var sample: String?
         let safeOffset = startLineUnknown ? 0 : max(0, startLineOffset)
@@ -549,18 +603,25 @@ struct FeedbackMaterialContext {
             if virtualWrapperLeadingLines > 0 || virtualWrapperTrailingLines > 0 {
                 // Clamp wrapped virtual ranges (e.g. standalone `.mmd` wrapped in ```mermaid ... ```)
                 // to the actual original document line interval [1...totalLines] (S5-25).
-                let totalLines = lineCount(in: document)
+                let totalLines = lineIndex?.lineCount ?? lineCount(in: document)
                 if totalLines > 0 {
                     localFirst = max(1, localFirst)
                     localLast = min(totalLines, localLast)
                 }
             }
-            // Q30-23: `document` is already byte-bounded and `last - first < 100` + `value.utf8.count <= 6000`
-            // bound extraction without arbitrarily discarding valid high line numbers past 1,000,000.
-            if localFirst > 0, localLast >= localFirst,
-               let value = sliceLines(in: document, first: localFirst, last: localLast),
-               value.utf8.count <= 6000 {
-                sample = FeedbackMaterialContext.withReferenceContext(value, document: document)
+            // Q30-23 & R42 F-17: Use cached O(1) line index with pre-slice 6000-byte check when provided.
+            if localFirst > 0, localLast >= localFirst {
+                let sliced: String?
+                if let lineIndex {
+                    sliced = lineIndex.sliceLines(first: localFirst, last: localLast, maxUTF8Bytes: 6000)
+                } else if let raw = sliceLines(in: document, first: localFirst, last: localLast), raw.utf8.count <= 6000 {
+                    sliced = raw
+                } else {
+                    sliced = nil
+                }
+                if let value = sliced {
+                    sample = FeedbackMaterialContext.withReferenceContext(value, document: document)
+                }
             }
         }
         return Self(

@@ -15,6 +15,8 @@
 
 "Could not open GitHub" = "No se pudo abrir GitHub";
 "Opening GitHub was not confirmed" = "No se confirmó la apertura de GitHub";
+"Opening document was not confirmed" = "No se confirmó la apertura del documento";
+"Opening search was not confirmed" = "No se confirmó la apertura de la búsqueda";
 "GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually." = "GitHub no confirmó su apertura a tiempo. Si la página no aparece, copia el enlace para abrirlo manualmente.";
 "QuickLook preview does not support link navigation" = "La vista previa de QuickLook no admite navegación de enlaces";
 "Use Open in FluxMarkdown above to open this document and follow links." = "Usa «Abrir en FluxMarkdown» arriba para abrir este documento y seguir los enlaces.";

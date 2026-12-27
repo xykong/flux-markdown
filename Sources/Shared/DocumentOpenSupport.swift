@@ -613,7 +613,9 @@ enum DocumentOpenSupport {
         if (incident.kind == .fileTooLarge || incident.isEncodingFailure), let targetURL, targetURL.isFileURL {
             return ("Open in External Editor", {
                 openInExternalEditor(targetURL) { error in
-                    let failureIncident = ErrorFeedback.capture(.link, error: error, scope: incident.scope, stage: "external-editor")
+                    // R42 F-07: Capture incident from cached preferences so displaying external-editor
+                    // failure guidance never blocks the main thread on preference file I/O.
+                    let failureIncident = ErrorFeedback.capture(.link, error: error, scope: incident.scope, stage: "external-editor", useCachedPreferences: true)
                     ErrorFeedback.present(failureIncident, recoveryTitle: "Copy Document Path", recovery: {
                         if !DocumentPathClipboard.copy(targetURL) {
                             // Q35-09: Keep the path locally selectable with contextual copy-failure feedback

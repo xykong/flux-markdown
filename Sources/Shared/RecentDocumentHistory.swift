@@ -15,6 +15,9 @@ final class RecentDocumentHistory: ObservableObject {
     private var pendingMoveProbeCount: Int = 0
     private var activeMoveProbePaths: [String: Int] = [:]
     private var overflowPaths: [String] = []
+    /// Pre-probe baseline preserved while move probes are in flight so a long rename burst on one
+    /// file never evicts unrelated recent documents before probes settle (R42 F-15).
+    private var preProbeBaselinePaths: [String] = []
     /// Exposed for regression testing bounded sequence-map retention (Q29-30).
     internal var recordedSequenceKeyCountForTesting: Int { lastRecordedSequenceByPath.count }
 
@@ -60,6 +63,10 @@ final class RecentDocumentHistory: ObservableObject {
         for extra in overflowPaths where seen.insert(extra).inserted {
             combinedPaths.append(extra)
         }
+        for base in preProbeBaselinePaths where seen.insert(base).inserted {
+            combinedPaths.append(base)
+        }
+        preProbeBaselinePaths.removeAll { $0 == path }
         let filteredPaths = combinedPaths.filter { $0 != path }
         guard filteredPaths.count != combinedPaths.count else { return }
         lastRecordedSequenceByPath.removeValue(forKey: path)
@@ -91,6 +98,9 @@ final class RecentDocumentHistory: ObservableObject {
         let expectedPreviousSeq = previousPath.flatMap { lastRecordedSequenceByPath[$0] }
         let willProbeMove = previousURL != nil && previousPath != nil && previousPath != newPath
         if willProbeMove, let previousPath {
+            if pendingMoveProbeCount == 0 {
+                preProbeBaselinePaths = urls.map { $0.standardizedFileURL.path }
+            }
             pendingMoveProbeCount += 1
             activeMoveProbePaths[previousPath, default: 0] += 1
         }
@@ -121,6 +131,7 @@ final class RecentDocumentHistory: ObservableObject {
                     self.pendingMoveProbeCount = max(0, self.pendingMoveProbeCount - 1)
                     if self.pendingMoveProbeCount == 0 {
                         self.overflowPaths.removeAll()
+                        self.preProbeBaselinePaths.removeAll()
                     }
                     self.pruneRecordedSequences(retaining: self.defaults.stringArray(forKey: self.key) ?? [])
                 }
@@ -155,14 +166,20 @@ final class RecentDocumentHistory: ObservableObject {
         clearGeneration &+= 1
         lastRecordedSequenceByPath.removeAll()
         overflowPaths.removeAll()
+        preProbeBaselinePaths.removeAll()
         objectWillChange.send()
         defaults.set([String](), forKey: key)
     }
 
     private func save(_ urls: [URL]) {
         var combined = urls.filter(\.isFileURL).map { $0.standardizedFileURL.path }
-        if pendingMoveProbeCount > 0 && !overflowPaths.isEmpty {
-            combined.append(contentsOf: overflowPaths)
+        if pendingMoveProbeCount > 0 {
+            if !overflowPaths.isEmpty {
+                combined.append(contentsOf: overflowPaths)
+            }
+            if !preProbeBaselinePaths.isEmpty {
+                combined.append(contentsOf: preProbeBaselinePaths)
+            }
         }
         savePaths(combined)
     }
@@ -170,6 +187,7 @@ final class RecentDocumentHistory: ObservableObject {
     private func pruneRecordedSequences(retaining visiblePaths: [String]) {
         var retain = Set(visiblePaths)
         retain.formUnion(overflowPaths)
+        retain.formUnion(preProbeBaselinePaths)
         retain.formUnion(activeMoveProbePaths.keys)
         lastRecordedSequenceByPath = lastRecordedSequenceByPath.filter { retain.contains($0.key) }
     }
@@ -178,7 +196,22 @@ final class RecentDocumentHistory: ObservableObject {
         var seen = Set<String>()
         let unique = rawPaths.filter { seen.insert($0).inserted }
         if pendingMoveProbeCount > 0 {
-            overflowPaths = Array(unique.dropFirst(limit).prefix(max(limit, 20)))
+            // R42 F-15: Preserve displaced baseline entries in overflow alongside recent overflow
+            // without letting a burst of chained renames of a single file evict unrelated entries.
+            let tail = Array(unique.dropFirst(limit))
+            let regularCap = max(limit, 20)
+            let baselineSet = Set(preProbeBaselinePaths)
+            var kept: [String] = []
+            var nonBaselineCount = 0
+            for p in tail {
+                if baselineSet.contains(p) {
+                    kept.append(p)
+                } else if nonBaselineCount < regularCap {
+                    kept.append(p)
+                    nonBaselineCount += 1
+                }
+            }
+            overflowPaths = kept
         } else {
             overflowPaths.removeAll()
         }

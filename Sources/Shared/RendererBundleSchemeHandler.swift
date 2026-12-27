@@ -12,12 +12,90 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
     private let rootDirectory: URL
     private let taskLock = NSLock()
     private var activeTasks: [ObjectIdentifier: UUID] = [:]
-    private let ioQueue = DispatchQueue(
-        label: "com.xykong.Markdown.RendererBundleScheme.IO",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-    private let concurrencyGate = DispatchSemaphore(value: 4)
+    /// Shared bounded admission pool across all handler instances (including WebView rebuilds)
+    /// so stopped tasks are cancelled and released BEFORE occupying a physical worker thread and
+    /// concurrent physical bundle reads remain capped at 4 globally (R42 F-13).
+    private final class BundleReadAdmissionPool {
+        struct PendingRead {
+            let key: ObjectIdentifier
+            let token: UUID
+            weak var handler: RendererBundleSchemeHandler?
+            let work: () -> Void
+        }
+        static let shared = BundleReadAdmissionPool(maxConcurrent: 4)
+        private let lock = NSLock()
+        private let maxConcurrent: Int
+        private var activeCount: Int = 0
+        private var pending: [PendingRead] = []
+        private let ioQueue = DispatchQueue(
+            label: "com.xykong.Markdown.RendererBundleScheme.IO",
+            qos: .userInitiated,
+            attributes: .concurrent
+        )
+
+        init(maxConcurrent: Int) {
+            self.maxConcurrent = max(1, maxConcurrent)
+        }
+
+        func enqueue(key: ObjectIdentifier, token: UUID, handler: RendererBundleSchemeHandler, work: @escaping () -> Void) {
+            var toRun: (() -> Void)?
+            lock.lock()
+            if activeCount < maxConcurrent {
+                activeCount += 1
+                toRun = work
+            } else {
+                pending.append(PendingRead(key: key, token: token, handler: handler, work: work))
+            }
+            lock.unlock()
+            if let toRun {
+                dispatchWork(toRun)
+            }
+        }
+
+        func cancelPending(key: ObjectIdentifier, handler: RendererBundleSchemeHandler) {
+            lock.lock()
+            pending.removeAll { item in
+                item.handler == nil || (item.handler === handler && item.key == key)
+            }
+            lock.unlock()
+        }
+
+        var metricsForTesting: (active: Int, pending: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (activeCount, pending.count)
+        }
+
+        private func dispatchWork(_ work: @escaping () -> Void) {
+            ioQueue.async { [weak self] in
+                work()
+                self?.finishOneAndDrain()
+            }
+        }
+
+        private func finishOneAndDrain() {
+            var nextWork: (() -> Void)?
+            lock.lock()
+            while !pending.isEmpty {
+                let candidate = pending.removeFirst()
+                if let h = candidate.handler, h.isTaskActive(candidate.key, token: candidate.token) {
+                    nextWork = candidate.work
+                    break
+                }
+            }
+            if nextWork == nil {
+                activeCount = max(0, activeCount - 1)
+            }
+            lock.unlock()
+            if let nextWork {
+                dispatchWork(nextWork)
+            }
+        }
+    }
+
+    internal static var poolMetricsForTesting: (active: Int, pending: Int) {
+        BundleReadAdmissionPool.shared.metricsForTesting
+    }
     /// Optional testing seam replacing disk file reading to verify non-blocking main-queue delivery
     /// and cancellation between chunks (Q22-25).
     var fileReaderForTesting: ((URL, _ isActive: @escaping () -> Bool) throws -> Data)?
@@ -115,10 +193,8 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         let testReader = fileReaderForTesting
-        ioQueue.async { [weak self] in
+        BundleReadAdmissionPool.shared.enqueue(key: key, token: token, handler: self) { [weak self] in
             guard let self else { return }
-            self.concurrencyGate.wait()
-            defer { self.concurrencyGate.signal() }
 
             let checkActive: () -> Bool = { [weak self] in
                 self?.isTaskActive(key, token: token) ?? false
@@ -177,6 +253,7 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         taskLock.lock()
         activeTasks.removeValue(forKey: key)
         taskLock.unlock()
+        BundleReadAdmissionPool.shared.cancelPending(key: key, handler: self)
         os_log("Stopped renderer resource load: %{private}@", log: logger, type: .debug, urlSchemeTask.request.url?.path ?? "unknown")
     }
 

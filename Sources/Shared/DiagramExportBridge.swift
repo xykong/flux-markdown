@@ -635,8 +635,12 @@ final class DiagramExportBridge {
                                     if let hostWindow, hostWindow.isVisible {
                                         panel.beginSheetModal(for: hostWindow) { response in
                                             guard response == .OK, let target = panel.url else { return }
-                                            if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
-                                                revealHandler(preservedURL)
+                                            // R42 F-06: Relocate/stream preserved copy off-main so slow or
+                                            // cross-volume copies never block AppKit in the panel callback.
+                                            PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
+                                                if case .failure = result {
+                                                    revealHandler(preservedURL)
+                                                }
                                             }
                                         }
                                         return
@@ -644,15 +648,18 @@ final class DiagramExportBridge {
                                     chosenURL = (panel.runModal() == .OK) ? panel.url : nil
                                 }
                                 guard let target = chosenURL else { return }
-                                if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
-                                    revealHandler(preservedURL)
+                                PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
+                                    if case .failure = result {
+                                        revealHandler(preservedURL)
+                                    }
                                 }
                             }
                             return (title, guidance, action)
                         }
 
                         func presentDetachedWriteFailure(_ writeError: Error, preparedData: Data) {
-                            let incident = ErrorFeedback.capture(.diagramExport, error: writeError, scope: originalScope, stage: "export-diagram")
+                            // R42 F-07: Capture from cached preferences so error UI never stalls on main.
+                            let incident = ErrorFeedback.capture(.diagramExport, error: writeError, scope: originalScope, stage: "export-diagram", useCachedPreferences: true)
                             if let pubErr = writeError as? DestinationPublicationError,
                                let preservedURL = pubErr.preservedConflictFileURL {
                                 let recovery = makePreservedConflictAction(
@@ -817,7 +824,8 @@ final class DiagramExportBridge {
             }
             emitReply("failed")
             guard let targetView = weakNoticeContainer ?? view, isCurrent(), self.scope == generation else { return }
-            let incident = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), useCachedPreferences: quickLook)
+            // R42 F-07: Always capture from cached preferences on main-thread diagram failure presentation.
+            let incident = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), useCachedPreferences: true)
             if let pubErr = error as? DestinationPublicationError,
                let preservedURL = pubErr.preservedConflictFileURL {
                 let isHidden = pubErr.isPreservedConflictHidden
@@ -831,6 +839,7 @@ final class DiagramExportBridge {
                 let destProvider = self.saveDestinationProviderForTesting
                 let exportExt = request.action
                 weak var weakWindow = view?.window
+                weak var mountedNotice: IncidentNotice?
                 let recoverAction: () -> Void = {
                     if !isHidden {
                         revealHandler(preservedURL)
@@ -846,8 +855,14 @@ final class DiagramExportBridge {
                         if let w = weakWindow, w.isVisible {
                             panel.beginSheetModal(for: w) { response in
                                 guard response == .OK, let target = panel.url else { return }
-                                if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
-                                    revealHandler(preservedURL)
+                                // R42 F-06: Relocate/stream preserved copy off-main; keep retry action until success.
+                                PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
+                                    switch result {
+                                    case .success:
+                                        mountedNotice?.removeFromSuperview()
+                                    case .failure:
+                                        revealHandler(preservedURL)
+                                    }
                                 }
                             }
                             return
@@ -855,8 +870,13 @@ final class DiagramExportBridge {
                         chosenURL = (panel.runModal() == .OK) ? panel.url : nil
                     }
                     guard let target = chosenURL else { return }
-                    if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
-                        revealHandler(preservedURL)
+                    PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
+                        switch result {
+                        case .success:
+                            mountedNotice?.removeFromSuperview()
+                        case .failure:
+                            revealHandler(preservedURL)
+                        }
                     }
                 }
                 self.preservedConflictObserverForTesting?(preservedURL, isHidden, title, recoverAction)
@@ -870,6 +890,7 @@ final class DiagramExportBridge {
                     attemptSequence: initialSequence,
                     noticeGroupKey: "diagram-export"
                 )
+                mountedNotice = attached
                 notice = attached
                 self.trackNotice(attached)
                 return

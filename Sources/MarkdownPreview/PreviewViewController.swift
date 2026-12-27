@@ -134,6 +134,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var documentGeneration = 0
     private var webViewEpoch = 0
     private var loadNavigationGeneration: UInt64 = 0
+    /// R42 F-12: Tracks a navigation generation that already expired on handshake timeout so
+    /// late `didFinish` / `didStartProvisionalNavigation` callbacks cannot re-arm its deadline.
+    private var timedOutNavigationGeneration: UInt64?
     private weak var activeRendererNavigation: WKNavigation?
     private var activeCopyGeneration: String = ""
     private var pendingZoomToApplyAfterHandshake: CGFloat? = nil
@@ -149,7 +152,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var lastCommittedPreviewContent: String? = nil
     private var lastCommittedWindowStartByte: UInt64 = 0
     private var rendererNeedsReload = false
-    private var currentURLOriginallySymlink = false
+    /// R42 F-03: Unknown (`nil`) until `isSymbolicLink` has been sampled for this document so a
+    /// pre-metadata prepare timeout does not treat an originally selected symlink as a regular file.
+    private var currentURLOriginallySymlink: Bool? = nil
     /// Test-injectable default preference provider used during initialization (defaults to `AppearancePreference.shared`).
     internal static var defaultAppearancePreferencesProvider: () -> AppearancePreference = { .shared }
     /// Test-injectable localization bootstrapper so XCTests never write `AppleLanguages` into `UserDefaults.standard` (B5-36).
@@ -1014,8 +1019,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var reloadContentRecoveryRetryRemaining = 0
     private var consecutiveReloadTimeouts = 0
     private var reloadStallBackoffUntil: Date?
-    /// R41 F-08: Preserve automatic recovery retry intent alongside `force` when coalescing behind a busy physical read slot.
-    private var coalescedReloadPendingForPath: (pathKey: String, force: Bool, isAutomaticRecoveryRetry: Bool)?
+    /// R41 F-08, R42 F-04, R42 F-08: Bind coalesced reloads and slot waiters to their owning
+    /// document, Follow session, and unstable-resample attempt so cancelled/suspended Follow
+    /// sessions cannot restart disk updates and slot contention never resets resample counts.
+    private struct QueuedPhysicalReloadIntent {
+        let docGen: Int
+        let url: URL
+        let pathKey: String
+        let force: Bool
+        let isAutomaticRecoveryRetry: Bool
+        let unstableResampleAttempt: Int
+        let following: Bool
+        let followSession: UUID?
+    }
+    private var coalescedReloadPendingForPath: QueuedPhysicalReloadIntent?
     /// Tracks physical reload reads detached by this controller (e.g. `stopFollowing()`) and any
     /// bounded, cancellable waiter for a busy physical slot so a brief prior read on the same path
     /// or global pool does not immediately fail a fresh Follow or Reload request (Q20-03, Q21-03).
@@ -1024,7 +1041,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var pendingRetiringPhysicalReadCompletions: [(QuickLookReloadOutcome) -> Void] = []
     private var pendingPhysicalSlotWaiterID: UUID?
     private var pendingPhysicalSlotWaitTracker: PhysicalReloadSlotTracker?
-    private var pendingPhysicalSlotWaitIntent: (docGen: Int, url: URL, pathKey: String, following: Bool, followSession: UUID?)?
+    private var pendingPhysicalSlotWaitIntent: QueuedPhysicalReloadIntent?
     /// Captures an image-read incident that occurred while a higher-priority notice was mounted so
     /// dismissing the transient notice immediately reveals working image recovery and reporting (Q21-06).
     private var pendingDeferredImageIncident: (docGen: Int, imageGen: Int, incident: ErrorIncident)?
@@ -1389,12 +1406,51 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if let waiterID = pendingPhysicalSlotWaiterID {
             pendingPhysicalSlotWaitTracker?.removeCapacityWaiter(id: waiterID)
         }
+        if let intent = pendingPhysicalSlotWaitIntent,
+           let pending = coalescedReloadPendingForPath,
+           pending.pathKey == intent.pathKey,
+           pending.docGen == intent.docGen,
+           pending.following == intent.following,
+           (!intent.following || pending.followSession == intent.followSession) {
+            coalescedReloadPendingForPath = nil
+        }
         pendingPhysicalSlotWaiterID = nil
         pendingPhysicalSlotWaitTracker = nil
         pendingPhysicalSlotWaitIntent = nil
         let callbacks = pendingRetiringPhysicalReadCompletions
         pendingRetiringPhysicalReadCompletions.removeAll()
         return callbacks
+    }
+
+    /// True whenever routine disk polling is paused or suspended (paused/waiting Follow OR
+    /// status-probe suspension), so `.stable` size observations may be stale and handoffs must
+    /// revalidate live size on disk before rejecting or launching the host app (Q28-04, Q34-04, R42 F-10).
+    private var requiresLiveSizeRecheckForHandoff: Bool {
+        (followState.enabled && (followState.paused || followState.linesWaiting))
+            || followSuspendedByStatusProbeFailure
+    }
+
+    /// Resolves `rejectSymlink` off-main when initial prepare timed out or was cancelled before
+    /// `currentURLOriginallySymlink` was sampled, while preserving `rejectSymlink = true` once a
+    /// document has been confirmed as a regular file (Q13-16, R42 F-03).
+    private func resolveRejectSymlinkOffMain(
+        knownOriginallySymlink: Bool?,
+        url: URL,
+        capturedDocGen: Int,
+        metadataLookup: ((URL) -> (isSymlink: Bool, canonicalPath: String))?
+    ) -> Bool {
+        if let knownOriginallySymlink {
+            return !knownOriginallySymlink
+        }
+        let sampledIsSymlink = metadataLookup?(url).isSymlink ?? PreviewFileReader.isSymbolicLink(at: url)
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.documentGeneration == capturedDocGen,
+                  self.currentURL == url,
+                  self.currentURLOriginallySymlink == nil else { return }
+            self.currentURLOriginallySymlink = sampledIsSymlink
+        }
+        return !sampledIsSymlink
     }
 
     private func cancelRetiringPhysicalReadWait(outcome: QuickLookReloadOutcome) {
@@ -1709,10 +1765,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
             }
         }
-        let isPausedFollow = followState.enabled && (followState.paused || followState.linesWaiting)
-        // Q34-04: Do not reject paused/waiting Follow previews using an obsolete >32 MiB size;
-        // check the live file size on disk first so rotated/shrunk files can open in FluxMarkdown.
-        if isObservedBeyondAppLimit && !isPausedFollow {
+        let requiresLiveSizeRecheck = requiresLiveSizeRecheckForHandoff
+        // Q34-04, R42 F-10: Do not reject paused/waiting or status-probe-suspended previews using
+        // an obsolete >32 MiB size; check live size on disk first so rotated/shrunk files can open.
+        if isObservedBeyondAppLimit && !requiresLiveSizeRecheck {
             handleOversized()
             return
         }
@@ -1721,9 +1777,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         case .unstable, .unknown, .failed:
             needsFreshSizeRecheck = true
         case .stable:
-            // Paused/waiting Follow previews keep the displayed revision's `.stable` size; recheck
-            // current size before launching the host app so files that grew past 32 MiB route to Finder (Q28-04).
-            needsFreshSizeRecheck = isPausedFollow
+            // Paused/waiting or status-probe-suspended previews keep the displayed revision's
+            // `.stable` size; recheck current size before launching the host app (Q28-04, R42 F-10).
+            needsFreshSizeRecheck = requiresLiveSizeRecheck
         }
         if needsFreshSizeRecheck {
             let pathKey = url.standardizedFileURL.path
@@ -1741,7 +1797,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             activeReadingLimitRecheckNoticeAttempt = noticeAttemptID
             let capturedReadEpoch = previewReadEpoch
             let capturedSizeEpoch = previewSizeObservationEpoch
-            let rejectSymlink = !currentURLOriginallySymlink
+            let knownOriginallySymlink = currentURLOriginallySymlink
+            let metadataLookup = metadataLookupForTesting
             let revLookup = readingLimitRecheckForTesting
             let timeoutSeconds = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
             var settled = false
@@ -1894,6 +1951,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if let revLookup {
                         return try revLookup(url)
                     }
+                    let rejectSymlink = self?.resolveRejectSymlinkOffMain(
+                        knownOriginallySymlink: knownOriginallySymlink,
+                        url: url,
+                        capturedDocGen: capturedDocGen,
+                        metadataLookup: metadataLookup
+                    ) ?? !(knownOriginallySymlink ?? false)
                     return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
                 }
                 if let self {
@@ -1925,7 +1988,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         deadlineUptime: TimeInterval? = nil,
         completion: @escaping (DiagramOpenPreflightOutcome) -> Void
     ) {
-        if isObservedBeyondAppLimit && !(followState.enabled && (followState.paused || followState.linesWaiting)) {
+        if isObservedBeyondAppLimit && !requiresLiveSizeRecheckForHandoff {
             completion(.oversized)
             return
         }
@@ -1940,7 +2003,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         let pathKey = url.standardizedFileURL.path
-        let rejectSymlink = !currentURLOriginallySymlink
+        let knownOriginallySymlink = currentURLOriginallySymlink
+        let metadataLookup = metadataLookupForTesting
         let revLookup = readingLimitRecheckForTesting
         let capturedReadEpoch = previewReadEpoch
         let capturedSizeEpoch = previewSizeObservationEpoch
@@ -2037,6 +2101,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 if let revLookup {
                     return try revLookup(url)
                 }
+                let rejectSymlink = self?.resolveRejectSymlinkOffMain(
+                    knownOriginallySymlink: knownOriginallySymlink,
+                    url: url,
+                    capturedDocGen: capturedDocGen,
+                    metadataLookup: metadataLookup
+                ) ?? !(knownOriginallySymlink ?? false)
                 return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
             }
             if let self {
@@ -2527,7 +2597,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let shown = previewRevision
         let session = followState.session
         let capturedDocGen = documentGeneration
-        let rejectSymlink = !currentURLOriginallySymlink
+        let knownOriginallySymlink = currentURLOriginallySymlink
+        let metadataLookup = metadataLookupForTesting
         waitingLinesProbeTokenCounter &+= 1
         let probeToken = waitingLinesProbeTokenCounter
         activeWaitingLinesProbeToken = probeToken
@@ -2548,6 +2619,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             if let revisionProvider {
                 latest = try? revisionProvider(url)
             } else {
+                let rejectSymlink = self?.resolveRejectSymlinkOffMain(
+                    knownOriginallySymlink: knownOriginallySymlink,
+                    url: url,
+                    capturedDocGen: capturedDocGen,
+                    metadataLookup: metadataLookup
+                ) ?? !(knownOriginallySymlink ?? false)
                 latest = try? PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink)
             }
             if let self {
@@ -2609,6 +2686,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func restoreCommittedDisplayStateAfterCancelledUpdate() {
         previewRevision = lastCommittedPreviewRevision
         lastTailSnapshot = lastCommittedTailSnapshot
+        // R42 F-02: Drop any uncommitted retargeted canonical path and restore the committed
+        // document path so switching modes immediately cannot commit retained text under a
+        // cancelled Follow update's proposed path.
+        pendingRenderCanonicalPath = nil
+        if let committedPath = committedDocumentCanonicalPath {
+            currentDocumentCanonicalPath = committedPath
+        }
         guard hasCommittedUsableRenderForCurrentDocument else { return }
         if let committedContent = lastCommittedPreviewContent {
             pendingMarkdown = committedContent
@@ -2647,6 +2731,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if pendingPhysicalSlotWaitIntent?.following == true {
             cancelRetiringPhysicalReadWait(outcome: .cancelled)
+        }
+        // R42 F-04: Clear Follow-owned coalesced reload intents (and ALL coalesced intents when
+        // status-probe suspension pauses disk updates) so a retiring read cannot drain stale work.
+        if preserveStatusProbeSuspension || coalescedReloadPendingForPath?.following == true {
+            coalescedReloadPendingForPath = nil
         }
         // Q27-03, Q28-03: Retire ANY uncommitted Follow-owned tail render — both forced Start/Resume
         // tails and automatic polls, whether still analyzing images or already submitted to WebKit —
@@ -2829,12 +2918,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 return
             }
             let capturedDocGen = self.documentGeneration
-            let isPausedFollow = self.followState.enabled && (self.followState.paused || self.followState.linesWaiting)
+            let requiresLiveRecheck = self.requiresLiveSizeRecheckForHandoff
             // Apply the shared host size limit (`isObservedBeyondAppLimit`, plus unstable in-range
-            // recheck) BEFORE attempting a reading handoff; for paused/waiting Follow previews,
-            // always route through `launchReadingDocumentAfterLimitCheck` so shrunk files can open
-            // in FluxMarkdown instead of being stuck on Finder (Q9-10, Q17-05, Q34-04).
-            if !isPausedFollow,
+            // recheck) BEFORE attempting a reading handoff; for paused/waiting or status-probe-suspended
+            // previews, always route through `launchReadingDocumentAfterLimitCheck` so shrunk files can
+            // open in FluxMarkdown instead of being stuck on Finder (Q9-10, Q17-05, Q34-04, R42 F-10).
+            if !requiresLiveRecheck,
                PreviewLimitNotice.recovery(for: incident.kind, followAvailable: false, isBeyondAppLimit: self.isObservedBeyondAppLimit) == .revealInFinder {
                 self.fileRevealer(url)
                 return
@@ -2917,6 +3006,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if rendererBundleSchemeHandler != nil {
             let url = RendererBundleSchemeHandler.rendererURL()
             loadNavigationGeneration &+= 1
+            timedOutNavigationGeneration = nil
             let navGen = loadNavigationGeneration
             didReceiveHandshakeForCurrentLoad = false
             isWebViewLoaded = false
@@ -3158,7 +3248,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         // An offset in a tail window, an active Follow session, or an unrendered/failed preview
         // means nothing for the beginning shown next time (Q8-03, Q9-19, Q14-15).
-        if let url = currentURL, hadVisibleCommittedRender, !showsTailWindow, !committedShowsTailWindow, !wasFollowing, !followState.enabled {
+        // R42 F-11: For symbolic-link aliases, key legacy scroll storage strictly by the committed
+        // canonical target path (never the literal symlink path) so retargeting `link.md` from
+        // A to B cannot apply A's legacy scroll offset to B.
+        let legacyScrollKey: String? = (currentURLOriginallySymlink == true)
+            ? (committedDocumentCanonicalPath ?? currentDocumentCanonicalPath)
+            : currentURL?.path
+        if let url = currentURL, let scrollKey = legacyScrollKey, hadVisibleCommittedRender, !showsTailWindow, !committedShowsTailWindow, !wasFollowing, !followState.enabled {
             let log = self.logger
             let preferences = self.appearancePreferences
             let saveGate = self.legacyScrollSaveGate
@@ -3168,7 +3264,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             evalJS("window.scrollY || document.documentElement.scrollTop") { result, error in
                 guard saveGate.isCurrent(saveSeq) else { return }
                 if let scrollY = result as? Double, scrollY >= 0 {
-                    preferences.setScrollPosition(for: url.path, value: scrollY)
+                    preferences.setScrollPosition(for: scrollKey, value: scrollY)
                     os_log("📊 [viewWillDisappear] Saved scroll position: %.0f for %{private}@",
                            log: log, type: .debug, scrollY, url.lastPathComponent)
                 } else if let error = error {
@@ -3212,6 +3308,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     
     private func cleanupWebView() {
         cancelHandshakeTimeout()
+        timedOutNavigationGeneration = nil
         cancelRenderTimeout()
         retireFollowPollingState()
         didReceiveHandshakeForCurrentLoad = false
@@ -4332,7 +4429,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // (EVEN when the last observation was over the 32 MiB limit, because the paused-Follow probe
         // exists specifically to recheck whether the file shrank) OR while an in-range host launch
         // is already in flight (never letting a launch suppress a newer local >32 MiB refusal) (Q16-14, Q22-34, Q26-04).
-        let isPausedFollow = followState.enabled && (followState.paused || followState.linesWaiting)
+        let requiresLiveRecheck = requiresLiveSizeRecheckForHandoff
         if let url = currentURL,
            (activeSearchSizeRecheckToken != nil || (activeSearchLaunchToken != nil && !isObservedBeyondAppLimit)),
            let key = activeSearchLaunchKey,
@@ -4342,7 +4439,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                placement: currentSearchWindowPlacement(),
                revision: previewRevision,
                fileSize: previewFileSize,
-               pausedFollow: isPausedFollow
+               pausedFollow: requiresLiveRecheck
            ) {
             return
         }
@@ -4364,7 +4461,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         startReadEpoch: UInt64,
         startSizeEpoch: UInt64,
         recheckToken: UInt64,
-        rejectSymlink: Bool,
+        knownOriginallySymlink: Bool?,
+        metadataLookup: ((URL) -> (isSymlink: Bool, canonicalPath: String))?,
         timeoutSeconds: TimeInterval,
         sizeProbe: ((URL) throws -> UInt64)?,
         finish: @escaping (Result<UInt64, Error>) -> Void
@@ -4407,6 +4505,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 if let sizeProbe {
                     return try sizeProbe(url)
                 }
+                let rejectSymlink = self?.resolveRejectSymlinkOffMain(
+                    knownOriginallySymlink: knownOriginallySymlink,
+                    url: url,
+                    capturedDocGen: capturedDocGen,
+                    metadataLookup: metadataLookup
+                ) ?? !(knownOriginallySymlink ?? false)
                 return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
             }
             if let self {
@@ -4431,14 +4535,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         guard pendingSearchRequest, let currentURL,
               let url = DocumentOpenRequest.searchURL(for: currentURL, placement: placement) else { return }
 
-        let isPausedFollow = followState.enabled && (followState.paused || followState.linesWaiting)
+        let requiresLiveSizeRecheck = requiresLiveSizeRecheckForHandoff
         let coalesceKey = SearchLaunchCoalesceKey(
             docGen: documentGeneration,
             url: currentURL,
             placement: placement,
             revision: previewRevision,
             fileSize: previewFileSize,
-            pausedFollow: isPausedFollow
+            pausedFollow: requiresLiveSizeRecheck
         )
 
         let fullSearchBudget = max(0.05, fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval)
@@ -4489,11 +4593,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
         }
 
-        // When Follow is paused (or waiting lines arrived while paused), ALWAYS run a bounded
-        // metadata-only size recheck before launching or rejecting Search — even if `previewFileSizeState`
-        // was `.stable` — so growth past 32 MiB or shrinkage back under 32 MiB is reflected without
-        // disturbing the displayed tail revision, scroll position, or selection (Q14-02, Q18-02, Q22-31, Q26-04).
-        if isPausedFollow {
+        // When Follow is paused/waiting OR suspended after status-probe failure, ALWAYS run a
+        // bounded metadata-only size recheck before launching or rejecting Search — even if
+        // `previewFileSizeState` was `.stable` — so growth past 32 MiB or shrinkage back under
+        // 32 MiB is reflected without disturbing the displayed preview (Q14-02, Q26-04, R42 F-10).
+        if requiresLiveSizeRecheck {
             pendingSearchRequest = false
             pendingSearchRequestBoundToDocument = false
             let deadline = ensureSearchRequestDeadline()
@@ -4509,7 +4613,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let capturedReadEpoch = previewReadEpoch
             let capturedSizeEpoch = previewSizeObservationEpoch
             let capturedRevision = previewRevision
-            let rejectSymlink = !currentURLOriginallySymlink
+            let knownOriginallySymlink = currentURLOriginallySymlink
+            let metadataLookup = metadataLookupForTesting
             searchLaunchToken &+= 1
             let recheckToken = searchLaunchToken
             activeSearchSizeRecheckToken = recheckToken
@@ -4581,7 +4686,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 startReadEpoch: capturedReadEpoch,
                 startSizeEpoch: capturedSizeEpoch,
                 recheckToken: recheckToken,
-                rejectSymlink: rejectSymlink,
+                knownOriginallySymlink: knownOriginallySymlink,
+                metadataLookup: metadataLookup,
                 timeoutSeconds: timeoutSeconds,
                 sizeProbe: sizeProbe,
                 finish: finishPausedRecheck
@@ -4612,7 +4718,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 let capturedReadEpoch = previewReadEpoch
                 let capturedSizeEpoch = previewSizeObservationEpoch
                 let capturedRevision = previewRevision
-                let rejectSymlink = !currentURLOriginallySymlink
+                let knownOriginallySymlink = currentURLOriginallySymlink
+                let metadataLookup = metadataLookupForTesting
                 searchLaunchToken &+= 1
                 let recheckToken = searchLaunchToken
                 activeSearchSizeRecheckToken = recheckToken
@@ -4679,7 +4786,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     startReadEpoch: capturedReadEpoch,
                     startSizeEpoch: capturedSizeEpoch,
                     recheckToken: recheckToken,
-                    rejectSymlink: rejectSymlink,
+                    knownOriginallySymlink: knownOriginallySymlink,
+                    metadataLookup: metadataLookup,
                     timeoutSeconds: timeoutSeconds,
                     sizeProbe: sizeProbe,
                     finish: finishSuppressedSizeCheck
@@ -4744,7 +4852,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let capturedReadEpoch = previewReadEpoch
             let capturedSizeEpoch = previewSizeObservationEpoch
             let capturedRevision = previewRevision
-            let rejectSymlink = !currentURLOriginallySymlink
+            let knownOriginallySymlink = currentURLOriginallySymlink
+            let metadataLookup = metadataLookupForTesting
             searchLaunchToken &+= 1
             let recheckToken = searchLaunchToken
             activeSearchSizeRecheckToken = recheckToken
@@ -4815,7 +4924,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 startReadEpoch: capturedReadEpoch,
                 startSizeEpoch: capturedSizeEpoch,
                 recheckToken: recheckToken,
-                rejectSymlink: rejectSymlink,
+                knownOriginallySymlink: knownOriginallySymlink,
+                metadataLookup: metadataLookup,
                 timeoutSeconds: timeoutSeconds,
                 sizeProbe: sizeProbe,
                 finish: finishUnknownRecheck
@@ -4845,7 +4955,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             placement: placement,
             revision: previewRevision,
             fileSize: previewFileSize,
-            pausedFollow: followState.enabled && (followState.paused || followState.linesWaiting)
+            pausedFollow: requiresLiveSizeRecheckForHandoff
         )
         performSearchDocumentOpen(url) { [weak self] outcome in
             guard let self,
@@ -4907,7 +5017,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             os_log("Host did not confirm document search launch in time", log: logger, type: .default)
             if let searchLaunchFailureHandler { searchLaunchFailureHandler(); return }
             let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
-            let incident = errorRegistry.nativeFailure(.search, error: timeoutErr)
+            // R42 F-20: Record timeout phase and distinct `search-open` stage so notice title,
+            // accessibility label, and diagnostic payload announce an unconfirmed launch.
+            let incident = errorRegistry.nativeFailure(.search, phase: .timeout, error: timeoutErr, stage: "search-open")
             let guidance = "FluxMarkdown did not confirm opening search in time. If the window does not appear, double-click the file and press ⌘F."
             let capturedURL = currentURL
             let capturedDocGen = documentGeneration
@@ -5074,7 +5186,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         toastPresenter.dismiss()
         activeSearchToastToken = nil
         pendingFollowReloadAfterPrepare = false
-        currentURLOriginallySymlink = false
+        currentURLOriginallySymlink = nil
         currentDocumentCanonicalPath = nil
         committedDocumentCanonicalPath = nil
         pendingRenderCanonicalPath = nil
@@ -5330,18 +5442,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     let rejectSymlink = !meta.isSymlink
                     // Preserve the initial symlink observation for this document before starting the
                     // potentially slow content read so a read timeout does not make later Reload reject
-                    // an originally selected symbolic link (Q13-16).
+                    // an originally selected symbolic link (Q13-16). Keep canonical path bound strictly
+                    // to the opened snapshot rather than pre-publishing a pre-open symlink target (R42 F-01).
                     DispatchQueue.main.async { [weak self] in
                         guard let self,
                               self.documentGeneration == capturedDocGen,
                               self.currentURL == url else { return }
                         self.currentURLOriginallySymlink = meta.isSymlink
-                        self.currentDocumentCanonicalPath = meta.canonicalPath
                     }
                     // Retry boundedly within the same deadline when the file changes mid-read, using
                     // the sampled symlink policy on the initial open as well as retries (Q22-05), and
                     // REJECTING a final unverified/unstable snapshot instead of publishing torn text (Q22-03).
                     var lastObservedUnstableSize: UInt64?
+                    var resolvedCanonicalPath = meta.canonicalPath
                     let result = Result<PreviewFileReader.Snapshot, Error> {
                         for _ in 0..<3 {
                             if prepareReadCancel.isCancelled { throw CocoaError(.userCancelled) }
@@ -5354,6 +5467,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                 snap = try PreviewFileReader.read(url, limit: limit, rejectSymlink: rejectSymlink, shouldCancel: { prepareReadCancel.isCancelled })
                             }
                             if !snap.changedDuringRead {
+                                // R42 F-01: Bind the canonical path strictly to the opened descriptor
+                                // (`F_GETPATH`), or revalidate after open for synthetic test readers.
+                                if let fdCanonical = snap.canonicalPath {
+                                    resolvedCanonicalPath = fdCanonical
+                                } else {
+                                    resolvedCanonicalPath = metadataLookup?(url).canonicalPath ?? ReadingJourneyStore.path(url)
+                                }
                                 return snap
                             }
                             lastObservedUnstableSize = max(snap.size, snap.observedPostReadSize ?? snap.size)
@@ -5379,7 +5499,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             return
                         }
                         self.currentURLOriginallySymlink = meta.isSymlink
-                        self.currentDocumentCanonicalPath = meta.canonicalPath
+                        self.currentDocumentCanonicalPath = resolvedCanonicalPath
                         switch result {
                         case .success(let snapshot):
                             self.logDiagnosticStage(.fileRead)
@@ -6151,9 +6271,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     self.scrollToTopAfterRender = false
                     currentWebView.evaluateJavaScript("window.scrollTo({ top: 0, behavior: 'auto' });", completionHandler: nil)
                 } else if !self.followState.enabled, let url = self.currentURL,
-                   let savedScrollY = self.appearancePreferences.getScrollPosition(for: url.path),
+                   // R42 F-11: Key legacy scroll restoration by committed canonical path for
+                   // symlink aliases so retargeting `link.md` from A to B never restores A's offset.
+                   let legacyScrollKey: String = (self.currentURLOriginallySymlink == true)
+                        ? (resolvedCanonicalPath ?? self.committedDocumentCanonicalPath ?? self.currentDocumentCanonicalPath)
+                        : url.path,
+                   let savedScrollY = self.appearancePreferences.getScrollPosition(for: legacyScrollKey),
                    savedScrollY > 0,
-                   (self.currentDocumentCanonicalPath.flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) } == nil) {
+                   ((resolvedCanonicalPath ?? self.currentDocumentCanonicalPath).flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) } == nil) {
                     
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak currentWebView] in
                         guard let self, let currentWebView, self.webView === currentWebView,
@@ -6680,6 +6805,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView, !syntheticWebViewLoadedForTesting else { return }
+        // R42 F-12: Ignore late callbacks for a navigation generation that already expired on
+        // handshake timeout until a fresh load/reload explicitly starts.
+        guard timedOutNavigationGeneration != loadNavigationGeneration, !rendererNeedsReload else { return }
         os_log("🔵 WebView didFinish navigation (handshakeReceived=%{public}@)", log: logger, type: .debug, didReceiveHandshakeForCurrentLoad ? "true" : "false")
         // Do not clobber a rendererReady handshake that arrived before didFinish; keep existing load deadline active (S5-04).
         if !didReceiveHandshakeForCurrentLoad {
@@ -6693,6 +6821,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard webView === self.webView, !syntheticWebViewLoadedForTesting else { return }
+        guard timedOutNavigationGeneration != loadNavigationGeneration, !rendererNeedsReload else { return }
         os_log("🔵 WebView didStartProvisionalNavigation (resetting state)", log: logger, type: .debug)
         if let navigation {
             activeRendererNavigation = navigation
@@ -6843,13 +6972,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let generation = errorRegistry.scope.uuidString
             let capturedDocGen = documentGeneration
             let canOpenInHostApp = !isObservedBeyondAppLimit
-            let isPausedFollow = followState.enabled && (followState.paused || followState.linesWaiting)
+            let requiresLiveRecheck = requiresLiveSizeRecheckForHandoff
             let needsFreshPreflight: Bool
             switch previewFileSizeState {
             case .unstable, .unknown, .failed:
                 needsFreshPreflight = true
             case .stable:
-                needsFreshPreflight = isPausedFollow
+                needsFreshPreflight = requiresLiveRecheck
             }
             let preflight: ((URL, @escaping (DiagramOpenPreflightOutcome) -> Void) -> Void)? = needsFreshPreflight
                 ? { [weak self] url, finish in
@@ -6984,7 +7113,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 case .unconfirmedTimeout:
                     os_log("GitHub repository browser handoff: UNCONFIRMED_TIMEOUT", log: self.logger, type: .default)
                     let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
-                    let incident = self.errorRegistry.nativeFailure(.browser, error: timeoutErr, stage: "github-open")
+                    // R42 F-20: Record timeout phase alongside `github-open` so notice title,
+                    // accessibility label, and diagnostic payload announce an unconfirmed launch.
+                    let incident = self.errorRegistry.nativeFailure(.browser, phase: .timeout, error: timeoutErr, stage: "github-open")
                     IncidentNotice.attachCopyLinkFailure(
                         to: self.view,
                         incident: incident,
@@ -7071,15 +7202,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private let toastPresenter = QuickLookToastPresenter()
     
     private func showLinkUnsupportedToast() {
-        let isPausedFollow = followState.enabled && (followState.paused || followState.linesWaiting)
-        // Q34-04: When Follow is paused on a previously >32 MiB file, check the live file size on
-        // disk first so rotated/shrunk files offer Open in FluxMarkdown instead of stale Finder guidance.
-        if isPausedFollow, isObservedBeyondAppLimit, let url = currentURL {
+        let requiresLiveRecheck = requiresLiveSizeRecheckForHandoff
+        // Q34-04, R42 F-10: When Follow is paused or suspended on a previously >32 MiB file, check
+        // the live file size on disk first so rotated/shrunk files offer Open in FluxMarkdown.
+        if requiresLiveRecheck, isObservedBeyondAppLimit, let url = currentURL {
             let capturedDocGen = documentGeneration
             let capturedReadEpoch = previewReadEpoch
             let capturedSizeEpoch = previewSizeObservationEpoch
             let pathKey = url.standardizedFileURL.path
-            let rejectSymlink = !currentURLOriginallySymlink
+            let knownOriginallySymlink = currentURLOriginallySymlink
+            let metadataLookup = metadataLookupForTesting
             let revLookup = readingLimitRecheckForTesting
             let timeoutSeconds = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
             readingLimitRecheckTokenCounter &+= 1
@@ -7148,6 +7280,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if let revLookup {
                         return try revLookup(url)
                     }
+                    let rejectSymlink = self?.resolveRejectSymlinkOffMain(
+                        knownOriginallySymlink: knownOriginallySymlink,
+                        url: url,
+                        capturedDocGen: capturedDocGen,
+                        metadataLookup: metadataLookup
+                    ) ?? !(knownOriginallySymlink ?? false)
                     return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
                 }
                 if let self {
@@ -7197,6 +7335,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if isWebViewLoaded { return }
         let expectedWebView = targetWebView ?? webView
         let expectedNavGen = navigationGeneration ?? loadNavigationGeneration
+        if timedOutNavigationGeneration == expectedNavGen { return }
         let timeoutSeconds = handshakeTimeoutIntervalForTesting ?? handshakeTimeoutInterval
         
         let item = DispatchWorkItem { [weak self, weak expectedWebView] in
@@ -7205,6 +7344,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                   self.loadNavigationGeneration == expectedNavGen,
                   !self.isWebViewLoaded else { return }
             self.handshakeWorkItem = nil
+            self.timedOutNavigationGeneration = expectedNavGen
             self.logDiagnosticStage(.handshakeTimeout)
             os_log("🔴 Renderer Handshake Timeout (%{public}.1fs)! Showing non-destructive error.", log: self.logger, type: .error, timeoutSeconds)
             self.activeRendererNavigation = nil
@@ -7766,20 +7906,47 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         guard slotTracker.tryAcquire(pathKey: physicalKey) else {
             // A previous physical reload read for this path (or the bounded global pool) is still
             // blocked inside the filesystem: coalesce instead of spawning another worker (Q14-04),
-            // preserving automatic failure-recovery retry intent across coalescing (R41 F-08).
-            let existing = coalescedReloadPendingForPath?.pathKey == physicalKey ? coalescedReloadPendingForPath : nil
+            // preserving automatic failure-recovery retry intent, Follow session ownership, and
+            // unstable-resample attempt count across slot contention (R41 F-08, R42 F-04, R42 F-08).
+            let capturedDocGenForWait = documentGeneration
+            let capturedURLForWait = url
+            let capturedFollowingForWait = followState.enabled
+            let capturedFollowSessionForWait = capturedFollowingForWait ? followState.session : nil
+            let existing: QueuedPhysicalReloadIntent? = {
+                guard let candidate = coalescedReloadPendingForPath,
+                      candidate.docGen == capturedDocGenForWait,
+                      candidate.url == capturedURLForWait,
+                      candidate.pathKey == physicalKey,
+                      candidate.following == capturedFollowingForWait,
+                      (!capturedFollowingForWait || candidate.followSession == capturedFollowSessionForWait) else {
+                    return nil
+                }
+                return candidate
+            }()
+            let isFreshUserAction = force && !isAutomaticRecoveryRetry && unstableResampleAttempt == 0
             let mergedForce = force || (existing?.force == true)
+            let mergedUnstableAttempt = isFreshUserAction
+                ? 0
+                : max(unstableResampleAttempt, existing?.unstableResampleAttempt ?? 0)
             let isFailureRecoveryRetry = isAutomaticRecoveryRetry && unstableResampleAttempt == 0
-            let mergedAutoRetry = !mergedForce && (isFailureRecoveryRetry || (existing?.isAutomaticRecoveryRetry == true))
-            coalescedReloadPendingForPath = (pathKey: physicalKey, force: mergedForce, isAutomaticRecoveryRetry: mergedAutoRetry)
+            let mergedAutoRetry = isFreshUserAction
+                ? false
+                : (mergedUnstableAttempt > 0 || (!mergedForce && (isFailureRecoveryRetry || (existing?.isAutomaticRecoveryRetry == true))))
+            let mergedIntent = QueuedPhysicalReloadIntent(
+                docGen: capturedDocGenForWait,
+                url: capturedURLForWait,
+                pathKey: physicalKey,
+                force: mergedForce,
+                isAutomaticRecoveryRetry: mergedAutoRetry,
+                unstableResampleAttempt: mergedUnstableAttempt,
+                following: capturedFollowingForWait,
+                followSession: capturedFollowSessionForWait
+            )
+            coalescedReloadPendingForPath = mergedIntent
             if force {
-                // Register a bounded, cancellable slot waiter bound to this document and Follow
-                // session so brief contention from an earlier head or tail read waits for capacity
-                // instead of immediately failing Follow with a false ETIMEDOUT (Q20-03, Q21-03).
-                let capturedDocGenForWait = documentGeneration
-                let capturedURLForWait = url
-                let capturedFollowingForWait = followState.enabled
-                let capturedFollowSessionForWait = capturedFollowingForWait ? followState.session : nil
+                // Register a bounded, cancellable slot waiter bound to this document, Follow
+                // session, and unstable-resample attempt so brief contention from an earlier read
+                // waits for capacity instead of immediately failing or resetting attempts (Q20-03, R42 F-08).
                 let matchesExistingWaiter = pendingPhysicalSlotWaiterID != nil
                     && pendingPhysicalSlotWaitIntent?.docGen == capturedDocGenForWait
                     && pendingPhysicalSlotWaitIntent?.url == capturedURLForWait
@@ -7788,6 +7955,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     && pendingPhysicalSlotWaitIntent?.followSession == capturedFollowSessionForWait
                 if !matchesExistingWaiter {
                     cancelRetiringPhysicalReadWait(outcome: .cancelled)
+                    // Restore mergedIntent after cancelling an unrelated waiter so the new request survives.
+                    coalescedReloadPendingForPath = mergedIntent
+                } else {
+                    pendingPhysicalSlotWaitIntent = mergedIntent
                 }
                 if let completion {
                     pendingRetiringPhysicalReadCompletions.append(completion)
@@ -7796,13 +7967,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     let waiterID = UUID()
                     pendingPhysicalSlotWaiterID = waiterID
                     pendingPhysicalSlotWaitTracker = slotTracker
-                    pendingPhysicalSlotWaitIntent = (
-                        docGen: capturedDocGenForWait,
-                        url: capturedURLForWait,
-                        pathKey: physicalKey,
-                        following: capturedFollowingForWait,
-                        followSession: capturedFollowSessionForWait
-                    )
+                    pendingPhysicalSlotWaitIntent = mergedIntent
                     let waitTimeout = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
                     let timeoutWork = DispatchWorkItem { [weak self] in
                         guard let self,
@@ -7827,6 +7992,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     slotTracker.addCapacityWaiter(id: waiterID, pathKey: physicalKey) { [weak self] in
                         guard let self,
                               self.pendingPhysicalSlotWaiterID == waiterID else { return }
+                        let wokeIntent = self.pendingPhysicalSlotWaitIntent ?? mergedIntent
                         self.retiringPhysicalReadWaitTimeoutWorkItem?.cancel()
                         self.retiringPhysicalReadWaitTimeoutWorkItem = nil
                         self.pendingPhysicalSlotWaiterID = nil
@@ -7836,8 +8002,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.pendingRetiringPhysicalReadCompletions.removeAll()
                         guard self.documentGeneration == capturedDocGenForWait,
                               self.currentURL == capturedURLForWait,
+                              !self.followSuspendedByStatusProbeFailure,
                               self.followState.enabled == capturedFollowingForWait,
                               (!capturedFollowingForWait || self.followState.session == capturedFollowSessionForWait) else {
+                            if self.coalescedReloadPendingForPath?.pathKey == physicalKey {
+                                self.coalescedReloadPendingForPath = nil
+                            }
                             for cb in queuedCompletions { cb(.cancelled) }
                             return
                         }
@@ -7848,7 +8018,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         let combined: ((QuickLookReloadOutcome) -> Void)? = queuedCompletions.isEmpty ? nil : { outcome in
                             for cb in queuedCompletions { cb(outcome) }
                         }
-                        self.reloadFromDisk(force: true, onlyIfChanged: false, completion: combined)
+                        self.reloadFromDisk(
+                            force: wokeIntent.force,
+                            onlyIfChanged: false,
+                            isAutomaticRecoveryRetry: wokeIntent.isAutomaticRecoveryRetry,
+                            unstableResampleAttempt: wokeIntent.unstableResampleAttempt,
+                            completion: combined
+                        )
                     }
                 }
             } else {
@@ -7873,7 +8049,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let readOwner = ReloadReadOwner(version: version, physicalPathKey: physicalKey, isFollowTailRead: following, followSession: capturedFollowSession, completion: completion)
         activeReloadReadOwner = readOwner
         let readCancel = readOwner.cancellation
-        let rejectSymlink = !currentURLOriginallySymlink
+        let knownOriginallySymlink = currentURLOriginallySymlink
         let limit = MarkdownPreviewPolicy.readLimit(for: url)
         let previousRevision = !following && showsTailWindow ? nil : previewRevision
         // After exhausting the single automatic retry for an unchanged failed revision in this
@@ -7935,6 +8111,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             var openedRevision: PreviewFileRevision?
             let result = Result<PreviewFileReader.Snapshot?, Error> {
                 if readCancel.isCancelled { throw CocoaError(.userCancelled) }
+                let rejectSymlink = self?.resolveRejectSymlinkOffMain(
+                    knownOriginallySymlink: knownOriginallySymlink,
+                    url: url,
+                    capturedDocGen: capturedDocGen,
+                    metadataLookup: metadataLookup
+                ) ?? !(knownOriginallySymlink ?? false)
+                if readCancel.isCancelled { throw CocoaError(.userCancelled) }
                 let snap: PreviewFileReader.Snapshot?
                 if let reloadReader {
                     let effectivePrevRev = skipUnchangedFailedRev ?? previousRevision
@@ -7951,8 +8134,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         ? try PreviewFileReader.readTail(url, window: limit, previous: previousTailSnapshot, rejectSymlink: rejectSymlink, shouldCancel: { readCancel.isCancelled }, onRevisionOpened: { openedRevision = $0 })
                         : try PreviewFileReader.read(url, limit: limit, rejectSymlink: rejectSymlink, shouldCancel: { readCancel.isCancelled }, onRevisionOpened: { openedRevision = $0 })
                 }
-                if snap != nil {
-                    refreshedCanonicalPath = metadataLookup?(url).canonicalPath ?? ReadingJourneyStore.path(url)
+                if let snap {
+                    // R42 F-01: Prefer descriptor-bound canonical path (`F_GETPATH`) from the
+                    // opened snapshot over a racy post-read path lookup.
+                    refreshedCanonicalPath = snap.canonicalPath ?? metadataLookup?(url).canonicalPath ?? ReadingJourneyStore.path(url)
                 }
                 return snap
             }
@@ -7979,12 +8164,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     readOwner.settle(.cancelled)
                     // If a stalled or retiring physical read just returned and a coalesced
                     // transition/retry was queued for the same current document, trigger ONE clean
-                    // successor read honoring the latest Follow mode and completions (Q14-04, Q20-03).
-                    // Bind retirement strictly to the matching document, generation, and path so
-                    // finishing an old tail read for document A can NEVER cancel document B's manual
-                    // reload waiter; `slotTracker.release` owns waking eligible waiters (Q22-12).
+                    // successor read ONLY if its owning Follow session and suspension state remain
+                    // valid, preserving its unstable-resample attempt count (Q14-04, R42 F-04, R42 F-08).
                     if isCurrentDoc,
                        let pending = self.coalescedReloadPendingForPath,
+                       pending.docGen == capturedDocGen,
+                       pending.url == url,
                        pending.pathKey == physicalKey,
                        !self.isFileReadInFlight {
                         self.coalescedReloadPendingForPath = nil
@@ -8005,15 +8190,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         if waiterMatches {
                             self.pendingRetiringPhysicalReadCompletions.removeAll()
                         }
+                        guard !self.followSuspendedByStatusProbeFailure,
+                              self.followState.enabled == pending.following,
+                              (!pending.following || self.followState.session == pending.followSession) else {
+                            for cb in queuedCompletions { cb(.cancelled) }
+                            return
+                        }
                         self.reloadStallBackoffUntil = nil
                         let combined: ((QuickLookReloadOutcome) -> Void)? = queuedCompletions.isEmpty ? nil : { outcome in
                             for cb in queuedCompletions { cb(outcome) }
                         }
-                        let nextOnlyIfChanged = !pending.force && !pending.isAutomaticRecoveryRetry
+                        let nextOnlyIfChanged = !pending.force && !pending.isAutomaticRecoveryRetry && pending.unstableResampleAttempt == 0
                         self.reloadFromDisk(
                             force: pending.force,
                             onlyIfChanged: nextOnlyIfChanged,
                             isAutomaticRecoveryRetry: pending.isAutomaticRecoveryRetry,
+                            unstableResampleAttempt: pending.unstableResampleAttempt,
                             completion: combined
                         )
                     } else if wasRetiringOwnedSlot,
@@ -8190,6 +8382,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             manual: true,
                             fromTail: following,
                             isAutomaticRecoveryRetry: true,
+                            isUnstableResampleExhaustion: true,
                             failedRevision: snapshot.revision
                         )
                         readOwner.settle(.failed)
@@ -8367,6 +8560,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         manual: Bool = false,
         fromTail: Bool = false,
         isAutomaticRecoveryRetry: Bool = false,
+        isUnstableResampleExhaustion: Bool = false,
         failedRevision: PreviewFileRevision? = nil
     ) {
         pendingFollowStatusNoticeResolution = false
@@ -8409,7 +8603,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             showFailure(.reload, error: error)
             return
         }
-        let isSameFailedRevision = (failedRevision != nil && failedRevision == failedContentRevision && failedContentOriginatedFromTail == false)
+        let previousFailedRevision = failedContentRevision
+        let isSameFailedRevision = (failedRevision != nil && failedRevision == previousFailedRevision && failedContentOriginatedFromTail == false)
         let isSameFailedPathError = (failedRevision == nil && lastPresentedReloadFailureSignature == signature)
         hasUnresolvedReloadContentFailure = true
         if let failedRevision {
@@ -8422,9 +8617,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             failedContentOriginatedFromTail = false
         }
         // Grant the single automatic recovery retry only for head reads (never switching a failed
-        // Follow tail read into an automatic head retry) and never replenish on an automatic retry
-        // or an already-recorded unchanged failing revision/path error (Q15-04, Q16-01, Q16-02, Q19-01).
-        if !isAutomaticRecoveryRetry && (manual || (!isSameFailedRevision && !isSameFailedPathError)) {
+        // Follow tail read into an automatic head retry) and never replenish on an already-recorded
+        // unchanged failing revision/path error or exhausted unstable resamples (Q15-04, Q16-01, Q19-01).
+        // R42 F-09: If a replacement revision B was opened for the first time during A's recovery
+        // retry and failed on its initial chunk read, grant B its own single bounded retry.
+        let isFreshOpenedRevisionDuringRetry = isAutomaticRecoveryRetry
+            && !isUnstableResampleExhaustion
+            && failedRevision != nil
+            && !isSameFailedRevision
+        if (!isAutomaticRecoveryRetry && (manual || (!isSameFailedRevision && !isSameFailedPathError)))
+            || isFreshOpenedRevisionDuringRetry {
             reloadContentRecoveryRetryRemaining = 1
         }
         guard followState.failedAttempt(manual: manual, distinctFromSuppressed: isDistinctFromSuppressed) else { return }
@@ -8805,6 +9007,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     ) {
         self.previewRevision = revision ?? self.lastCommittedPreviewRevision
         self.lastTailSnapshot = tailSnapshot ?? self.lastCommittedTailSnapshot
+        // R42 F-02: Clear any uncommitted retargeted canonical path and restore the committed path.
+        self.pendingRenderCanonicalPath = nil
+        if let committedPath = self.committedDocumentCanonicalPath {
+            self.currentDocumentCanonicalPath = committedPath
+        }
         if let committed = self.lastCommittedPreviewContent ?? pendingContent {
             self.pendingMarkdown = committed
         }
@@ -8893,4 +9100,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let incident = errorRegistry.nativeFailure(.link)
         attachFailureNotice(kind: .link, incident: incident, capturedResourceGen: activeImageResourceGeneration)
     }
+    internal var pendingRenderCanonicalPathForTesting: String? { pendingRenderCanonicalPath }
+    internal var isHandshakeTimerArmedForTesting: Bool { handshakeWorkItem != nil }
+    internal var currentURLOriginallySymlinkForTesting: Bool? { currentURLOriginallySymlink }
+    internal var followSuspendedByStatusProbeFailureForTesting: Bool { followSuspendedByStatusProbeFailure }
 }

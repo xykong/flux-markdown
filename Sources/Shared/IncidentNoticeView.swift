@@ -56,7 +56,9 @@ final class IncidentFeedbackControls: NSStackView {
     }
     internal func previewedReviewReportForTesting() -> String {
         draft.prepareDefaultContent()
-        return draft.report
+        // R42 F-21: Preview the exact prepared report header (including Incident ID & attachment
+        // reference) that will be prefilled in GitHub, with diagnostics both on and off.
+        return draft.finalReportText
     }
 
     internal func applyReviewedNotesForTesting(_ value: String) {
@@ -71,7 +73,7 @@ final class IncidentFeedbackControls: NSStackView {
         draft.prepareDefaultContent()
         let alert = NSAlert(); alert.messageText = ErrorFeedback.text("Review Feedback…")
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 520, height: 300))
-        let view = NSTextView(frame: scroll.bounds); view.isEditable = false; view.string = draft.report
+        let view = NSTextView(frame: scroll.bounds); view.isEditable = false; view.string = draft.finalReportText
         view.font = .monospacedSystemFont(ofSize: 11, weight: .regular); scroll.documentView = view; scroll.hasVerticalScroller = true
         let notesScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 520, height: 80))
         let notes = NSTextView(frame: notesScroll.bounds); notes.isRichText = false; notes.string = draft.notes
@@ -154,7 +156,10 @@ final class IncidentNotice: NSView {
     private weak var fallbackSelectableTextView: NSTextView?
     private weak var fallbackActionButton: NSButton?
     private var fallbackActionTitleKey: String?
+    private weak var preservedConflictActionButton: NSButton?
+    private var preservedConflictTitleKey: String?
     internal var fallbackActionTitleKeyForTesting: String? { fallbackActionTitleKey }
+    internal var preservedConflictTitleKeyForTesting: String? { preservedConflictTitleKey }
     private var refreshAdditionalLocalization: (() -> Void)?
     private let contentStack = NSStackView()
     private let outerScrollView = NSScrollView()
@@ -689,6 +694,39 @@ final class IncidentNotice: NSView {
                 }
             }
         }
+        if let pubErr = error as? DestinationPublicationError,
+           let preservedURL = pubErr.preservedConflictFileURL {
+            let recovery = makePreservedConflictRecovery(
+                preservedURL: preservedURL,
+                isHidden: pubErr.isPreservedConflictHidden,
+                defaultFilename: "Preserved-Copy.md",
+                destinationProvider: destinationProvider ?? saveReportDestinationProvider,
+                revealHandler: revealPreservedFileHandlerForTesting,
+                hostWindow: nil
+            )
+            preservedConflictObserverForTesting?(preservedURL, pubErr.isPreservedConflictHidden, recovery.title, recovery.action)
+            if let presenter = detachedPresenterOverride ?? detachedSaveFailurePresenterForTesting {
+                presenter(draft, reportText, destination, error, recovery.action)
+                return
+            }
+            guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
+            let alert = NSAlert()
+            alert.messageText = ErrorFeedback.text("Could not save the report.")
+            alert.informativeText = ErrorFeedback.text(recovery.guidance)
+            alert.addButton(withTitle: ErrorFeedback.text(recovery.title))
+            alert.addButton(withTitle: ErrorFeedback.text("Save Report…"))
+            alert.addButton(withTitle: ErrorFeedback.text("Copy Report"))
+            alert.addButton(withTitle: ErrorFeedback.text("Close"))
+            let resp = alert.runModal()
+            if resp == .alertFirstButtonReturn {
+                recovery.action()
+            } else if resp == .alertSecondButtonReturn {
+                retrySave()
+            } else if resp == .alertThirdButtonReturn {
+                _ = copyWriter(reportText)
+            }
+            return
+        }
         if let presenter = detachedPresenterOverride ?? detachedSaveFailurePresenterForTesting {
             presenter(draft, reportText, destination, error, retrySave)
             return
@@ -723,6 +761,65 @@ final class IncidentNotice: NSView {
                 }
             }
         }
+    }
+
+    /// Optional testing observers for preserved-conflict report save recovery (R42 F-05).
+    static var preservedConflictObserverForTesting: ((URL, Bool, String, @escaping () -> Void) -> Void)?
+    static var revealPreservedFileHandlerForTesting: ((URL) -> Void)?
+
+    /// Builds a Reveal / Save Preserved Copy action backed by non-blocking streaming copy for a
+    /// displaced concurrent file preserved during atomic report replacement (R42 F-05, F-06).
+    static func makePreservedConflictRecovery(
+        preservedURL: URL,
+        isHidden: Bool,
+        defaultFilename: String = "Preserved-Copy.md",
+        destinationProvider: (() -> URL?)? = nil,
+        revealHandler: ((URL) -> Void)? = nil,
+        hostWindow: NSWindow? = nil,
+        onOutcome: ((Result<URL, Error>) -> Void)? = nil
+    ) -> (title: String, guidance: String, action: () -> Void) {
+        let title = isHidden ? "Save Preserved Copy…" : "Reveal Preserved Copy"
+        let guidance = isHidden
+            ? "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it."
+            : "Another save changed the destination during export. The other saved file was preserved alongside it."
+        let reveal = revealHandler ?? revealPreservedFileHandlerForTesting ?? { url in
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+        let action: () -> Void = {
+            if !isHidden {
+                reveal(preservedURL)
+                onOutcome?(.success(preservedURL))
+                return
+            }
+            let chosenURL: URL?
+            if let destinationProvider {
+                chosenURL = destinationProvider()
+            } else {
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = defaultFilename
+                if let hostWindow, hostWindow.isVisible {
+                    panel.beginSheetModal(for: hostWindow) { response in
+                        guard response == .OK, let target = panel.url else { return }
+                        PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
+                            if case .failure = result {
+                                reveal(preservedURL)
+                            }
+                            onOutcome?(result.map { target })
+                        }
+                    }
+                    return
+                }
+                chosenURL = (panel.runModal() == .OK) ? panel.url : nil
+            }
+            guard let target = chosenURL else { return }
+            PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
+                if case .failure = result {
+                    reveal(preservedURL)
+                }
+                onOutcome?(result.map { target })
+            }
+        }
+        return (title, guidance, action)
     }
 
     /// Non-destructive inline notice surfaced when GitHub opened successfully from a one-click
@@ -993,8 +1090,52 @@ final class IncidentNotice: NSView {
                                                 }
                                             case .failure(let writeError):
                                                 if noticeActiveForAttempt {
-                                                    currentStatusKey = "Could not save the report."
-                                                    status?.stringValue = ErrorFeedback.text(currentStatusKey)
+                                                    if let pubErr = writeError as? DestinationPublicationError,
+                                                       let preservedURL = pubErr.preservedConflictFileURL {
+                                                        // R42 F-05: Surface direct recovery for a competing displaced file.
+                                                        let recovery = Self.makePreservedConflictRecovery(
+                                                            preservedURL: preservedURL,
+                                                            isHidden: pubErr.isPreservedConflictHidden,
+                                                            defaultFilename: "Preserved-Copy.md",
+                                                            destinationProvider: destProvider,
+                                                            revealHandler: Self.revealPreservedFileHandlerForTesting,
+                                                            hostWindow: mountedNotice?.window,
+                                                            onOutcome: { [weak mountedNotice, weak status] outcome in
+                                                                guard case .success = outcome, pubErr.isPreservedConflictHidden else { return }
+                                                                if let btn = mountedNotice?.preservedConflictActionButton {
+                                                                    mountedNotice?.buttonStack?.removeArrangedSubview(btn)
+                                                                    btn.removeFromSuperview()
+                                                                    mountedNotice?.preservedConflictActionButton = nil
+                                                                    mountedNotice?.preservedConflictTitleKey = nil
+                                                                }
+                                                                status?.stringValue = ErrorFeedback.text("Report saved.")
+                                                            }
+                                                        )
+                                                        Self.preservedConflictObserverForTesting?(
+                                                            preservedURL,
+                                                            pubErr.isPreservedConflictHidden,
+                                                            recovery.title,
+                                                            recovery.action
+                                                        )
+                                                        currentStatusKey = recovery.guidance
+                                                        status?.stringValue = ErrorFeedback.text(currentStatusKey)
+                                                        let rescueBtn = ErrorActionButton(title: ErrorFeedback.text(recovery.title)) {
+                                                            recovery.action()
+                                                        }
+                                                        rescueBtn.userInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+                                                        if let prevRescue = mountedNotice?.preservedConflictActionButton {
+                                                            mountedNotice?.buttonStack?.removeArrangedSubview(prevRescue)
+                                                            prevRescue.removeFromSuperview()
+                                                        }
+                                                        mountedNotice?.preservedConflictActionButton = rescueBtn
+                                                        mountedNotice?.preservedConflictTitleKey = recovery.title
+                                                        mountedNotice?.buttonStack?.addArrangedSubview(rescueBtn)
+                                                        mountedNotice?.updatePreferredScrollHeight()
+                                                        mountedNotice?.needsLayout = true
+                                                    } else {
+                                                        currentStatusKey = "Could not save the report."
+                                                        status?.stringValue = ErrorFeedback.text(currentStatusKey)
+                                                    }
                                                 } else {
                                                     // Confirmed report save failed after notice dismissal or after starting
                                                     // another Save to a different destination: route to recoverable Copy/Save As (Q14-11).
@@ -1068,6 +1209,12 @@ final class IncidentNotice: NSView {
                     actionBtn.title = ErrorFeedback.text(key)
                 }
             }
+            if let rescueBtn = notice?.preservedConflictActionButton {
+                rescueBtn.userInterfaceLayoutDirection = dir
+                if let key = notice?.preservedConflictTitleKey {
+                    rescueBtn.title = ErrorFeedback.text(key)
+                }
+            }
         }
 
         notice.contentStack.insertArrangedSubview(status, at: 0)
@@ -1135,8 +1282,18 @@ final class IncidentNotice: NSView {
                 prior.isHidden = true
             }
         } else if notice.isFallbackOverlay {
-            for old in existing where old.isFallbackOverlay && !old.isTrackingPendingOverlay {
+            // R42 F-16: Replace only fallbacks belonging to the SAME incident so two concurrent
+            // failed reports keep both copy fallbacks reachable in a bounded LIFO stack (cap 4).
+            for old in existing where old.isFallbackOverlay && !old.isTrackingPendingOverlay && old.draft.incident.id == notice.draft.incident.id {
                 old.removeFromSuperview()
+            }
+            let remainingFallbacks = view.subviews
+                .compactMap { $0 as? IncidentNotice }
+                .filter { $0.isFallbackOverlay && !$0.isTrackingPendingOverlay }
+            if remainingFallbacks.count >= 4 {
+                for excess in remainingFallbacks.prefix(remainingFallbacks.count - 3) {
+                    excess.removeFromSuperview()
+                }
             }
             for prior in view.subviews.compactMap({ $0 as? IncidentNotice }) {
                 prior.isHidden = true

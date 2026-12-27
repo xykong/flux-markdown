@@ -188,7 +188,7 @@ struct ErrorIncident: Codable {
         "export-diagram", "export-image", "export-image-remote", "export-image-embedded", "export-timeout",
         "open-document", "open-link", "open-download-page", "copy-download-link", "copy-link", "finder-copy-path",
         "reveal-finder", "selection-deferred", "preflight-size",
-        "external-editor", "report-copy", "report-browser", "github-open",
+        "external-editor", "report-copy", "report-browser", "github-open", "search-open",
         Stage.reportSave, Stage.archiveSave, Stage.reportSaveRestored, Stage.archiveSaveRestored, Stage.failedSaveSpillCleanup
     ]
 
@@ -297,6 +297,19 @@ struct ErrorIncident: Codable {
         }
         if kind == .usageSettings && stage == "usage-read" {
             return "Usage statistics status could not be read"
+        }
+        // R42 F-20: Distinguish unconfirmed XPC launch timeouts from definitive failures in
+        // notice titles, accessibility labels, and diagnostic summaries.
+        if phase == .timeout {
+            if kind == .fileRead && stage == "open-document" {
+                return "Opening document was not confirmed"
+            }
+            if kind == .search && stage == "search-open" {
+                return "Opening search was not confirmed"
+            }
+            if kind == .browser && stage == "github-open" {
+                return "Opening GitHub was not confirmed"
+            }
         }
         return kind.title
     }

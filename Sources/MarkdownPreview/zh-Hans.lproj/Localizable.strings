@@ -15,6 +15,8 @@
 
 "Could not open GitHub" = "无法打开 GitHub";
 "Opening GitHub was not confirmed" = "未能确认是否已打开 GitHub";
+"Opening document was not confirmed" = "未能确认是否已打开文档";
+"Opening search was not confirmed" = "未能确认是否已打开搜索";
 "GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually." = "未能及时确认是否已打开 GitHub。如果页面未出现，请复制链接以手动打开。";
 "QuickLook preview does not support link navigation" = "QuickLook 预览模式不支持链接跳转";
 "Use Open in FluxMarkdown above to open this document and follow links." = "点击上方的“用 FluxMarkdown 打开”以打开此文档并跟进链接。";

@@ -2355,6 +2355,7 @@ final class RendererErrorRegistry {
         captureSettingsOverrides = nil
         liveSessionBaseFontSize = nil
         liveSessionFinderPaneFontSize = nil
+        cachedSourceLineIndex = nil
         return scope.uuidString
     }
 
@@ -2441,7 +2442,7 @@ final class RendererErrorRegistry {
               renderVersion == nil || renderVersion == pendingVer else {
             return false
         }
-        if let ctx = pendingSameScopeSourceContext { sourceContext = ctx }
+        if let ctx = pendingSameScopeSourceContext { sourceContext = ctx; cachedSourceLineIndex = nil }
         if let offset = pendingSameScopeSourceLineOffset { sourceLineOffset = offset }
         if let wrapper = pendingSameScopeSourceVirtualWrapperLines { sourceVirtualWrapperLines = wrapper }
         if let meta = pendingSameScopeSourceWindowMetadata { sourceWindowMetadata = meta }
@@ -2483,6 +2484,7 @@ final class RendererErrorRegistry {
         evictedOrder.removeAll()
         contexts.removeAll()
         sourceContext = stagedSourceContext
+        cachedSourceLineIndex = nil
         sourceLineOffset = stagedSourceLineOffset
         sourceVirtualWrapperLines = stagedSourceVirtualWrapperLines
         sourceWindowMetadata = stagedSourceWindowMetadata
@@ -2559,6 +2561,23 @@ final class RendererErrorRegistry {
         }
         return incident
     }
+    /// Lazily cached O(1)-lookup line index for the active document snapshot so recording many
+    /// renderer errors near EOF does not rescan the entire document from byte 0 per error (R42 F-17).
+    private var cachedSourceLineIndex: (url: URL?, utf8Count: Int, lineIndex: FeedbackMaterialContext.LineIndex)?
+
+    private func cachedLineIndex(for document: String, url: URL?) -> FeedbackMaterialContext.LineIndex {
+        let count = document.utf8.count
+        if let existing = cachedSourceLineIndex,
+           existing.url == url,
+           existing.utf8Count == count,
+           existing.lineIndex.document == document {
+            return existing.lineIndex
+        }
+        let built = FeedbackMaterialContext.LineIndex(document: document)
+        cachedSourceLineIndex = (url: url, utf8Count: count, lineIndex: built)
+        return built
+    }
+
     private func recordRendererIncident(id: String, kind: FailureKind, reason: IncidentReason?, recoveryAction: RendererRecoveryAction?, lineStart: Int?, lineEnd: Int?) -> ErrorIncident {
         while rendererOrder.count >= 100 {
             let oldest = rendererOrder.removeFirst()
@@ -2589,6 +2608,7 @@ final class RendererErrorRegistry {
             let offset = sourceLineOffset?() ?? 0
             let wrapper = sourceVirtualWrapperLines?() ?? (leading: 0, trailing: 0)
             let meta = sourceWindowMetadata?()
+            let lineIdx = (lineStart != nil && lineEnd != nil) ? cachedLineIndex(for: document, url: url) : nil
             contexts[id] = FeedbackMaterialContext.captured(
                 document: document,
                 url: url,
@@ -2599,7 +2619,8 @@ final class RendererErrorRegistry {
                 virtualWrapperTrailingLines: wrapper.trailing,
                 sourceFormat: meta?.format,
                 windowScope: meta?.scope ?? .full,
-                startLineUnknown: meta?.startLineUnknown ?? false
+                startLineUnknown: meta?.startLineUnknown ?? false,
+                lineIndex: lineIdx
             )
         }
         return incident

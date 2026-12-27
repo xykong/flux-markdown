@@ -254,6 +254,100 @@ final class HostFileMonitor {
     private var activePhysicalPollCount = 0
     private let maxPhysicalPollProbes = 2
     private var unavailableNotifiedInGeneration = false
+    /// Shared bounded admission pool for initial monitor startup (`revisionProvider` + `openDescriptor`)
+    /// so rapidly switching documents on slow storage never stacks unbounded blocked startup threads;
+    /// each monitor keeps at most one replaceable pending startup item (R42 F-14).
+    private final class StartupAdmissionPool {
+        struct PendingStartup {
+            let monitorKey: ObjectIdentifier
+            let cancelToken: GenerationCancelToken
+            let queue: DispatchQueue?
+            let work: () -> Void
+        }
+        static let shared = StartupAdmissionPool(maxConcurrent: 2)
+        private let lock = NSLock()
+        private let maxConcurrent: Int
+        private var activeCount: Int = 0
+        private var pending: [PendingStartup] = []
+        private let defaultQueue = DispatchQueue(
+            label: "com.xykong.Markdown.FileMonitorIO.startup",
+            qos: .utility,
+            attributes: .concurrent
+        )
+
+        init(maxConcurrent: Int) {
+            self.maxConcurrent = max(1, maxConcurrent)
+        }
+
+        func enqueue(
+            monitorKey: ObjectIdentifier,
+            cancelToken: GenerationCancelToken,
+            customQueue: DispatchQueue?,
+            work: @escaping () -> Void
+        ) {
+            var toDispatch: (DispatchQueue, () -> Void)?
+            lock.lock()
+            // Replace any prior pending startup for the same monitor immediately.
+            pending.removeAll { $0.monitorKey == monitorKey || $0.cancelToken.isCancelled }
+            if activeCount < maxConcurrent {
+                activeCount += 1
+                toDispatch = (customQueue ?? defaultQueue, work)
+            } else {
+                pending.append(PendingStartup(
+                    monitorKey: monitorKey,
+                    cancelToken: cancelToken,
+                    queue: customQueue,
+                    work: work
+                ))
+            }
+            lock.unlock()
+            if let (q, fn) = toDispatch {
+                run(on: q, work: fn)
+            }
+        }
+
+        func cancelPending(for monitorKey: ObjectIdentifier) {
+            lock.lock()
+            pending.removeAll { $0.monitorKey == monitorKey || $0.cancelToken.isCancelled }
+            lock.unlock()
+        }
+
+        var metricsForTesting: (active: Int, pending: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (activeCount, pending.count)
+        }
+
+        private func run(on queue: DispatchQueue, work: @escaping () -> Void) {
+            queue.async { [weak self] in
+                work()
+                self?.finishOneAndDrain()
+            }
+        }
+
+        private func finishOneAndDrain() {
+            var nextDispatch: (DispatchQueue, () -> Void)?
+            lock.lock()
+            while !pending.isEmpty {
+                let candidate = pending.removeFirst()
+                if !candidate.cancelToken.isCancelled {
+                    nextDispatch = (candidate.queue ?? defaultQueue, candidate.work)
+                    break
+                }
+            }
+            if nextDispatch == nil {
+                activeCount = max(0, activeCount - 1)
+            }
+            lock.unlock()
+            if let (q, fn) = nextDispatch {
+                run(on: q, work: fn)
+            }
+        }
+    }
+
+    internal static var startupPoolMetricsForTesting: (active: Int, pending: Int) {
+        StartupAdmissionPool.shared.metricsForTesting
+    }
     private(set) var isPollProbeInFlight = false
     private(set) var lastKnownRevision: BoundedFileReader.FileRevisionSnapshot?
     private(set) var lastObservedDiskRevision: BoundedFileReader.FileRevisionSnapshot?
@@ -358,19 +452,13 @@ final class HostFileMonitor {
         stop()
         monitorGeneration += 1
         let capturedGen = monitorGeneration
-        // Give each generation separate startup and concurrent poll queues so a stalled descriptor
-        // open or stalled fallback poll never blocks replacement probes or unrelated documents (Q15-08, Q16-04, Q22-14).
-        let startupQueue = customIOQueue ?? DispatchQueue(
-            label: "com.xykong.Markdown.FileMonitorIO.startup-\(capturedGen)",
-            qos: .utility
-        )
         let pollQueue = DispatchQueue(
             label: "com.xykong.Markdown.FileMonitorIO.poll-\(capturedGen)",
             qos: .utility,
             attributes: .concurrent
         )
         let cancelToken = GenerationCancelToken()
-        activeStartupQueue = startupQueue
+        activeStartupQueue = customIOQueue
         activePollQueue = pollQueue
         activeCancelToken = cancelToken
         startupFallbackActive = false
@@ -379,6 +467,7 @@ final class HostFileMonitor {
         let revProvider = revisionProvider
         let openFD = openDescriptor
         let closeFD = closeDescriptor
+        let monitorKey = ObjectIdentifier(self)
 
         // Fallback timer ensures polling starts independently on the separate poll queue even if
         // initial stat/open stalls past deadline (Q15-08, Q16-04).
@@ -408,7 +497,11 @@ final class HostFileMonitor {
         startupFallbackWorkItem = fallbackWork
         DispatchQueue.main.asyncAfter(deadline: .now() + startupTimeout, execute: fallbackWork)
 
-        startupQueue.async { [weak self] in
+        StartupAdmissionPool.shared.enqueue(
+            monitorKey: monitorKey,
+            cancelToken: cancelToken,
+            customQueue: customIOQueue
+        ) { [weak self] in
             guard !cancelToken.isCancelled else { return }
             let initialRev = revProvider(url)
             guard !cancelToken.isCancelled else { return }
@@ -584,6 +677,7 @@ final class HostFileMonitor {
         monitorGeneration += 1
         activeCancelToken?.cancel()
         activeCancelToken = nil
+        StartupAdmissionPool.shared.cancelPending(for: ObjectIdentifier(self))
         activeStartupQueue = nil
         activePollQueue = nil
         startupFallbackWorkItem?.cancel()

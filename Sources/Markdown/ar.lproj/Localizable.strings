@@ -134,6 +134,8 @@
 "Open GitHub and click Star to support FluxMarkdown." = "افتح GitHub وانقر Star لدعم FluxMarkdown.";
 "Could not open GitHub" = "تعذّر فتح GitHub";
 "Opening GitHub was not confirmed" = "لم يتم تأكيد فتح GitHub";
+"Opening document was not confirmed" = "لم يتم تأكيد فتح المستند";
+"Opening search was not confirmed" = "لم يتم تأكيد فتح البحث";
 "GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually." = "لم يؤكد GitHub الفتح في الوقت المناسب. إذا لم تظهر الصفحة، فانسخ الرابط لفتحه يدويًا.";
 
 /* Optional GitHub support invitations */

@@ -113,6 +113,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var quickLookPayloadSizeViolation: ErrorFeedback.QuickLookPayloadLimitViolation?
     private let hostHandoffRetryButton = NSButton(title: ErrorFeedback.text("Continue in FluxMarkdown"), target: nil, action: nil)
     private var saveReportButton: NSButton?
+    private var preservedConflictRecoveryButton: NSButton?
+    private var preservedConflictActionHandler: (() -> Void)?
+    /// Optional testing seams for preserved-conflict report save recovery (R42 F-05).
+    var preservedConflictObserverForTesting: ((URL, Bool, String, @escaping () -> Void) -> Void)?
+    var revealPreservedFileHandlerForTesting: ((URL) -> Void)?
     private let manualCopyText = NSTextView()
     private var manualCopyBox: FeedbackTextEditorBox?
     internal var hostHandoffRetryButtonForTesting: NSButton { hostHandoffRetryButton }
@@ -4063,8 +4068,49 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 case .failure(let writeError):
                     if windowActiveForAttempt, let self {
                         self.statusErrorRevision &+= 1
-                        self.status.stringValue = ErrorFeedback.text("Could not save the report. You can copy it instead.")
-                        self.syncStatusBannerAppearance(for: self.status.stringValue)
+                        if let pubErr = writeError as? DestinationPublicationError,
+                           let preservedURL = pubErr.preservedConflictFileURL {
+                            // R42 F-05: Preserve direct recovery for a competing displaced file instead
+                            // of reducing it to a generic report save failure.
+                            let recovery = IncidentNotice.makePreservedConflictRecovery(
+                                preservedURL: preservedURL,
+                                isHidden: pubErr.isPreservedConflictHidden,
+                                defaultFilename: "Preserved-Copy.md",
+                                destinationProvider: destProvider,
+                                revealHandler: self.revealPreservedFileHandlerForTesting,
+                                hostWindow: self.window,
+                                onOutcome: { [weak self] outcome in
+                                    guard let self, case .success = outcome, pubErr.isPreservedConflictHidden else { return }
+                                    if let btn = self.preservedConflictRecoveryButton {
+                                        self.failureActions.removeArrangedSubview(btn)
+                                        btn.removeFromSuperview()
+                                        self.preservedConflictRecoveryButton = nil
+                                    }
+                                    self.preservedConflictActionHandler = nil
+                                }
+                            )
+                            self.preservedConflictActionHandler = recovery.action
+                            self.preservedConflictObserverForTesting?(
+                                preservedURL,
+                                pubErr.isPreservedConflictHidden,
+                                recovery.title,
+                                recovery.action
+                            )
+                            self.status.stringValue = ErrorFeedback.text(recovery.guidance)
+                            self.syncStatusBannerAppearance(for: self.status.stringValue)
+                            if let oldBtn = self.preservedConflictRecoveryButton {
+                                self.failureActions.removeArrangedSubview(oldBtn)
+                                oldBtn.removeFromSuperview()
+                            }
+                            let btn = NSButton(title: ErrorFeedback.text(recovery.title), target: self, action: #selector(self.recoverPreservedConflictCopy))
+                            btn.bezelStyle = .rounded
+                            self.preservedConflictRecoveryButton = btn
+                            self.failureActions.addArrangedSubview(btn)
+                            self.failureActions.isHidden = false
+                        } else {
+                            self.status.stringValue = ErrorFeedback.text("Could not save the report. You can copy it instead.")
+                            self.syncStatusBannerAppearance(for: self.status.stringValue)
+                        }
                     } else {
                         // Confirmed Save Report failed after window closure or after another Save to a
                         // different destination started: surface recoverable Copy / Save As for this exact snapshot (Q14-11).
@@ -4084,6 +4130,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             }
         }
     }
+    @objc private func recoverPreservedConflictCopy() {
+        preservedConflictActionHandler?()
+    }
+
     func windowWillClose(_ notification: Notification) {
         isClosed = true
         if let jobsObserver {

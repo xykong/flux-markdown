@@ -47,7 +47,7 @@ struct FeedbackIssue: Codable, Equatable {
 }
 struct FeedbackReply: Codable, Equatable {
     let id: Int64
-    let author: String
+    var author: String
     var body: String
     let createdAt: Date
     var updatedAt: Date? = nil
@@ -173,6 +173,9 @@ struct FeedbackTrackedReport: Codable, Identifiable {
     /// stays disabled until the user explicitly selects a link, preventing any overflowed lower-numbered
     /// exclusion from being auto-associated again.
     var excludedIssueOverflow: Bool? = nil
+    /// R42 F-19: Reply IDs confirmed to belong to the issue author after an earlier unknown-author
+    /// response, ensuring stale disk snapshots cannot resurrect purged self-replies on merge.
+    var purgedSelfReplyIDs: Set<Int64>? = nil
 
     var effectiveExcludedIssueNumbers: Set<Int> { excludedIssueNumbers ?? [] }
     var isAutomaticDiscoveryDisabledByExclusionOverflow: Bool { excludedIssueOverflow == true }
@@ -476,13 +479,26 @@ struct FeedbackFollowUpState: Codable {
                            loadedConflictsFromDisk[sessionReport.incident] != sessionConflict.number {
                             merged.reports[existingIdx].conflictingIssue = sessionConflict
                         }
+                        if let sessionPurged = sessionReport.purgedSelfReplyIDs, !sessionPurged.isEmpty {
+                            var combined = merged.reports[existingIdx].purgedSelfReplyIDs ?? []
+                            combined.formUnion(sessionPurged)
+                            merged.reports[existingIdx].purgedSelfReplyIDs = combined
+                            merged.reports[existingIdx].replies.removeAll { combined.contains($0.id) }
+                        }
                         merged.merge(number: diskIssue.number, replies: sessionReport.replies, preferIncomingOnTie: false, compact: false)
+                        if let diskPurged = merged.reports[existingIdx].purgedSelfReplyIDs, !diskPurged.isEmpty {
+                            merged.reports[existingIdx].replies.removeAll { diskPurged.contains($0.id) }
+                        }
                     } else if loadedPrimariesFromDisk[sessionReport.incident] != sessionIssue.number {
                         // Conflicting NEW local Issue association for the same incident: keep diskIssue intact
-                        // and record the conflict without mixing replies/cursors. If `sessionIssue` was merely
-                        // the stale primary loaded from disk before another session switched Issues, preserve
-                        // disk's chosen primary and conflict slot without resurrecting the resolved pair (S2-09, H6-10, Q12-03).
-                        merged.reports[existingIdx].conflictingIssue = sessionIssue
+                        // and record the conflict ONLY when no distinct unresolved conflict already occupies the
+                        // slot so a third session never silently overwrites an unresolved second candidate (S2-09, H6-10, Q12-03, R42 F-18).
+                        if let existingConflict = merged.reports[existingIdx].conflictingIssue,
+                           existingConflict.number != sessionIssue.number {
+                            // Preserve existing unresolved conflict pair (diskIssue, existingConflict).
+                        } else {
+                            merged.reports[existingIdx].conflictingIssue = sessionIssue
+                        }
                     }
                 } else if diskIssue == nil, sessionIssue == nil {
                     if merged.reports[existingIdx].conflictingIssue == nil,
@@ -740,6 +756,18 @@ struct FeedbackFollowUpState: Codable {
                 }
             }
         }
+        // R42 F-18: Refuse silently overwriting an existing unresolved conflict pair (diskPrimary, diskConflict)
+        // when a third session attempts to introduce a third distinct issue association for the same incident.
+        for localReport in filteredLocal.reports {
+            guard let sessionIssue = localReport.issue,
+                  let diskReport = resolvedDisk.reports.first(where: { $0.incident == localReport.incident }),
+                  let diskIssue = diskReport.issue,
+                  let diskConflict = diskReport.conflictingIssue,
+                  sessionIssue.number != diskIssue.number,
+                  sessionIssue.number != diskConflict.number,
+                  loadedPrimariesFromDisk[localReport.incident] != sessionIssue.number else { continue }
+            throw FeedbackStateError.conflictChanged(incidentID: localReport.incident, latestDiskState: untouchedDisk)
+        }
         filteredLocal.mergeRecoveredDiskHistory(
             resolvedDisk,
             unlinkedIssues: unlinkedIssues,
@@ -833,27 +861,65 @@ struct FeedbackFollowUpState: Codable {
     mutating func merge(number: Int, replies: [FeedbackReply], preferIncomingOnTie: Bool = true, compact: Bool = true) {
         guard let index = reports.firstIndex(where: { $0.issue?.number == number }), let issue = reports[index].issue else { return }
         var known = Dictionary(uniqueKeysWithValues: reports[index].replies.map { ($0.id, $0) })
+        var purgedSelf = reports[index].purgedSelfReplyIDs ?? []
         var latestDate = reports[index].lastReplyDate
-        for reply in replies where reply.id > 0 && !FeedbackAuthorIdentity.isSameKnownAuthor(reply.author, issue.author) && reply.createdAt >= issue.createdAt {
+        // R42 F-19: Reconcile existing reply IDs with newer known authors BEFORE applying the
+        // self-reply filter so correcting a previously unknown author to the issue author removes
+        // the stale self-reply, and correcting it to a known third party updates attribution!
+        for reply in replies where reply.id > 0 && reply.createdAt >= issue.createdAt {
+            let incomingAuthorTrimmed = reply.author.trimmingCharacters(in: .whitespacesAndNewlines)
+            if FeedbackAuthorIdentity.isSameKnownAuthor(reply.author, issue.author) {
+                known.removeValue(forKey: reply.id)
+                purgedSelf.insert(reply.id)
+                continue
+            }
+            if purgedSelf.contains(reply.id) {
+                // Only un-purge if a verified non-self known author arrives; an unknown-author
+                // stale snapshot must not resurrect a confirmed self-reply.
+                guard FeedbackAuthorIdentity.isKnown(incomingAuthorTrimmed) else { continue }
+                purgedSelf.remove(reply.id)
+            }
             if let existing = latestDate { latestDate = max(existing, reply.createdAt) } else { latestDate = reply.createdAt }
             // Already-compacted acknowledged replies never resurface as unread.
             if reports[index].isAcknowledged(reply.id) { continue }
-            if var existing = known[reply.id] {
-                // Separate notification deduplication from reply text updates: preserve createdAt and
-                // unread identity while displaying newer edited bodies (Q8-12).
+            if let existing = known[reply.id] {
+                let existingAuthorTrimmed = existing.author.trimmingCharacters(in: .whitespacesAndNewlines)
                 let incomingRev = reply.effectiveRevisionDate
                 let existingRev = existing.effectiveRevisionDate
+                var updatedExisting = existing
+                var changed = false
+                if FeedbackAuthorIdentity.isKnown(incomingAuthorTrimmed)
+                    && (!FeedbackAuthorIdentity.isKnown(existingAuthorTrimmed)
+                        || incomingRev > existingRev
+                        || (incomingRev == existingRev && preferIncomingOnTie && incomingAuthorTrimmed != existingAuthorTrimmed)) {
+                    updatedExisting.author = reply.author
+                    changed = true
+                }
+                // Separate notification deduplication from reply text updates: preserve createdAt and
+                // unread identity while displaying newer edited bodies (Q8-12).
                 if incomingRev > existingRev || (incomingRev == existingRev && preferIncomingOnTie && reply.body != existing.body) {
-                    existing.body = reply.body
+                    updatedExisting.body = reply.body
                     if let updated = reply.updatedAt {
-                        existing.updatedAt = max(existing.updatedAt ?? updated, updated)
+                        updatedExisting.updatedAt = max(updatedExisting.updatedAt ?? updated, updated)
                     }
-                    known[reply.id] = existing
+                    changed = true
+                }
+                if changed {
+                    known[reply.id] = updatedExisting
                 }
             } else {
                 known[reply.id] = reply
             }
         }
+        // Also prune any pre-existing self-replies whose stored author now matches the issue author.
+        for (rid, rec) in known where FeedbackAuthorIdentity.isSameKnownAuthor(rec.author, issue.author) {
+            known.removeValue(forKey: rid)
+            purgedSelf.insert(rid)
+        }
+        if purgedSelf.count > 256 {
+            purgedSelf = Set(purgedSelf.sorted().suffix(256))
+        }
+        reports[index].purgedSelfReplyIDs = purgedSelf.isEmpty ? nil : purgedSelf
         reports[index].lastReplyDate = latestDate
         reports[index].replies = known.values.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
         if compact {

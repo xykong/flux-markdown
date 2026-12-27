@@ -423,19 +423,134 @@ enum PrivateFileWriter {
         throw DestinationPublicationError.destinationChanged
     }
 
+    /// Optional test hook overriding preserved-conflict relocation/streaming copy (R42 F-06).
+    static var savePreservedConflictHookForTesting: ((URL, URL) throws -> Void)?
+
+    private static let preservedCopyQueue = DispatchQueue(
+        label: "com.xykong.Markdown.PreservedConflictCopy",
+        qos: .userInitiated
+    )
+
     /// Saves a preserved conflict file (visible sibling or hidden staging file) to a user-selected
-    /// visible destination exclusively without deleting `sourceURL` unless relocation succeeded (R41 F-05).
+    /// visible destination exclusively without deleting `sourceURL` unless relocation succeeded,
+    /// streaming chunks on cross-volume copies rather than loading the entire file into RAM (R41 F-05, R42 F-06).
     static func savePreservedConflictFile(from sourceURL: URL, to destinationURL: URL) throws {
+        if let hook = savePreservedConflictHookForTesting {
+            try hook(sourceURL, destinationURL)
+            return
+        }
         do {
             try publishExclusiveMove(from: sourceURL, to: destinationURL)
             return
         } catch let pubErr as DestinationPublicationError {
             throw pubErr
         } catch {
-            // Cross-device or move failure: copy bytes exclusively without mutating the preserved source.
-            let bytes = try Data(contentsOf: sourceURL)
-            _ = try writeAtomicWithExpectation(bytes, to: destinationURL, expectation: .mustNotExist, verifyWrittenBytes: true)
+            // Cross-device or move failure: stream chunks into a sibling temp file exclusively
+            // without loading unbounded bytes into RAM and without mutating `sourceURL`.
+            try streamCopyPreservedConflictExclusively(from: sourceURL, to: destinationURL)
         }
+    }
+
+    /// Asynchronously relocates or streams a preserved conflict copy off the main thread (R42 F-06).
+    static func savePreservedConflictFileAsync(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        preservedCopyQueue.async {
+            let result = Result<Void, Error> {
+                try savePreservedConflictFile(from: sourceURL, to: destinationURL)
+            }
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }
+    }
+
+    private static func streamCopyPreservedConflictExclusively(from sourceURL: URL, to destinationURL: URL) throws {
+        let srcFD: Int32 = sourceURL.withUnsafeFileSystemRepresentation { p in
+            guard let p else { errno = EINVAL; return -1 }
+            return Darwin.open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        }
+        guard srcFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(srcFD) }
+        var srcStat = stat()
+        guard Darwin.fstat(srcFD, &srcStat) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard (srcStat.st_mode & S_IFMT) == S_IFREG else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+
+        let dir = destinationURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tempURL = dir.appendingPathComponent(".flux-tmp-\(UUID().uuidString).tmp")
+        let dstFD: Int32 = tempURL.withUnsafeFileSystemRepresentation { p in
+            guard let p else { errno = EINVAL; return -1 }
+            return Darwin.open(p, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        }
+        guard dstFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var published = false
+        defer {
+            Darwin.close(dstFD)
+            if !published {
+                _ = tempURL.withUnsafeFileSystemRepresentation { p in
+                    guard let p else { return Int32(-1) }
+                    return Darwin.unlink(p)
+                }
+            }
+        }
+
+        var hasher = CC_SHA256_CTX()
+        CC_SHA256_Init(&hasher)
+        let chunkSize = 256 * 1024
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        var totalWritten: UInt64 = 0
+        while true {
+            let nRead = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(srcFD, base, chunkSize)
+            }
+            if nRead < 0 {
+                if errno == EINTR { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            if nRead == 0 { break }
+            buffer.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                CC_SHA256_Update(&hasher, base, CC_LONG(nRead))
+            }
+            var offset = 0
+            while offset < nRead {
+                let nWrite = buffer.withUnsafeBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return Darwin.write(dstFD, base.advanced(by: offset), nRead - offset)
+                }
+                if nWrite < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                offset += nWrite
+            }
+            totalWritten &+= UInt64(nRead)
+        }
+        var expectedDigest = Data(count: Int(CC_SHA256_DIGEST_LENGTH))
+        expectedDigest.withUnsafeMutableBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            CC_SHA256_Final(base, &hasher)
+        }
+        // Verify streamed temp file matches byte count and SHA-256 before publishing exclusively.
+        guard let verified = sha256AndSize(fd: dstFD, maxBytes: totalWritten),
+              verified.size == totalWritten,
+              verified.digest == expectedDigest else {
+            throw NSError(domain: "DiagramExport", code: 4)
+        }
+        try publishExclusiveMove(from: tempURL, to: destinationURL)
+        published = true
     }
 
     private static func publishExclusiveMove(from stagingURL: URL, to destinationURL: URL) throws {
@@ -2337,6 +2452,9 @@ enum PreviewFileReader {
         /// (allowing threshold eligibility checks such as the 32 MiB host limit to see growth immediately
         /// while keeping `revision` at the opening snapshot so the next poll still renders appended bytes; Q17-06).
         var observedPostReadSize: UInt64? = nil
+        /// Descriptor-verified canonical filesystem path of the opened inode (`F_GETPATH`), bound to
+        /// the exact bytes read so symlink retargets never bind one file's text to another's history (R42 F-01).
+        var canonicalPath: String? = nil
     }
     static let previewLimit = 500 * 1024
     /// Default bounded prefix-scan budget for ordinary non-append-only growing files in Follow mode (Q7-09).
@@ -2370,7 +2488,14 @@ enum PreviewFileReader {
         return try PreviewFileRevision(status)
     }
 
-    private static func openRegularFile(_ url: URL, rejectSymlink: Bool = false) throws -> (file: FileHandle, revision: PreviewFileRevision, fileRevision: BoundedFileReader.FileRevisionSnapshot) {
+    private static func canonicalPath(of fd: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard Darwin.fcntl(fd, F_GETPATH, &buffer) == 0 else { return nil }
+        let raw = String(cString: buffer)
+        return raw.isEmpty ? nil : URL(fileURLWithPath: raw).standardizedFileURL.path
+    }
+
+    private static func openRegularFile(_ url: URL, rejectSymlink: Bool = false) throws -> (file: FileHandle, revision: PreviewFileRevision, fileRevision: BoundedFileReader.FileRevisionSnapshot, canonicalPath: String?) {
         let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (rejectSymlink ? O_NOFOLLOW : 0)
         let fd: Int32 = url.withUnsafeFileSystemRepresentation { path -> Int32 in
             guard let path else { errno = EINVAL; return -1 }
@@ -2388,13 +2513,14 @@ enum PreviewFileReader {
             Darwin.close(fd)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
+        let fdPath = canonicalPath(of: fd)
         do {
             // Derive both revision representations from ONE opening fstat so head/tail reads
             // never compare against a second pre-read stat after an intervening resize (Q15-05).
             let revision = try PreviewFileRevision(status)
             let fileRevision = BoundedFileReader.FileRevisionSnapshot(status)
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            return (handle, revision, fileRevision)
+            return (handle, revision, fileRevision, fdPath)
         } catch {
             Darwin.close(fd)
             throw error
@@ -2488,7 +2614,7 @@ enum PreviewFileReader {
         onRevisionOpened: ((PreviewFileRevision) -> Void)? = nil
     ) throws -> (snapshot: Snapshot, fileRevision: BoundedFileReader.FileRevisionSnapshot, changedDuringRead: Bool) {
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
-        let (file, revision, preFileRevision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
+        let (file, revision, preFileRevision, fdCanonicalPath) = try openRegularFile(url, rejectSymlink: rejectSymlink)
         defer { try? file.close() }
         onRevisionOpened?(revision)
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
@@ -2530,7 +2656,8 @@ enum PreviewFileReader {
             trimmedTrailingBytes: decoded.trimmedTrailingBytes,
             rawData: truncated ? nil : prefix,
             changedDuringRead: changedDuringRead,
-            observedPostReadSize: observedMaxSize > preFileRevision.size ? observedMaxSize : nil
+            observedPostReadSize: observedMaxSize > preFileRevision.size ? observedMaxSize : nil,
+            canonicalPath: fdCanonicalPath
         )
         return (snapshot, preFileRevision, changedDuringRead)
     }
@@ -2602,7 +2729,7 @@ enum PreviewFileReader {
         beforePostReadStabilityCheckForTesting: (() -> Void)? = nil
     ) throws -> Snapshot {
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
-        let (file, initialRevision, initialOpenFileRevision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
+        let (file, initialRevision, initialOpenFileRevision, fdCanonicalPath) = try openRegularFile(url, rejectSymlink: rejectSymlink)
         defer { try? file.close() }
         var revision = initialRevision
         var openFileRevision = initialOpenFileRevision
@@ -2619,6 +2746,7 @@ enum PreviewFileReader {
                     url: url,
                     revision: revision,
                     openFileRevision: openFileRevision,
+                    canonicalPath: fdCanonicalPath,
                     cut: cut,
                     info: fixedUTF,
                     rejectSymlink: rejectSymlink,
@@ -3180,7 +3308,8 @@ enum PreviewFileReader {
                 trimmedTrailingBytes: trimmedTrailingBytes,
                 changedDuringRead: tailStability.changedDuringRead,
                 tailTruncatedOrReplaced: tailStability.shrunkOrReplaced,
-                observedPostReadSize: tailStability.observedMaxSize > revision.size ? tailStability.observedMaxSize : nil
+                observedPostReadSize: tailStability.observedMaxSize > revision.size ? tailStability.observedMaxSize : nil,
+                canonicalPath: fdCanonicalPath
             )
         }
         preconditionFailure("Tail decode loop must return within 2 attempts")
@@ -3191,6 +3320,7 @@ enum PreviewFileReader {
         url: URL,
         revision: PreviewFileRevision,
         openFileRevision: BoundedFileReader.FileRevisionSnapshot,
+        canonicalPath: String?,
         cut: UInt64,
         info: DocumentTextDecoder.FixedWidthUTFInfo,
         rejectSymlink: Bool = false,
@@ -3521,7 +3651,8 @@ enum PreviewFileReader {
             trimmedTrailingBytes: decodedRes.trimmedTrailingBytes,
             changedDuringRead: tailStability.changedDuringRead,
             tailTruncatedOrReplaced: tailStability.shrunkOrReplaced,
-            observedPostReadSize: tailStability.observedMaxSize > revision.size ? tailStability.observedMaxSize : nil
+            observedPostReadSize: tailStability.observedMaxSize > revision.size ? tailStability.observedMaxSize : nil,
+            canonicalPath: canonicalPath
         )
     }
 
