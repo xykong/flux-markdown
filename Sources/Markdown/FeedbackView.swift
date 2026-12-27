@@ -70,6 +70,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         /// `storageGeneration` so verified duplicate saves never desynchronize `storageGeneration`
         /// from `committedSpillGeneration` and defeat RAM budget eviction or rescan refreshes.
         var spillAttemptToken: UInt64 = 0
+        /// H28-10 & F-05: Marked `true` when duplicate verification proved the existing disk copy
+        /// missing/corrupted and replacement write failed, preventing RAM eviction from discarding
+        /// the sole surviving in-memory `snapshot` until a subsequent spill/verification commits.
+        var hasUnrepairedBrokenSpill: Bool = false
         var metadataRevision: UInt64 = 0
         var pendingUnindexedSpillURL: URL? = nil
         var pendingUnindexedSpillGeneration: UInt64? = nil
@@ -4038,6 +4042,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         guard total > budget else { return }
         let canEvictRAM: (FailedReportSave) -> Bool = { entry in
             entry.spilledSnapshotURL != nil
+                && !entry.hasUnrepairedBrokenSpill
                 && entry.committedSpillGeneration == entry.storageGeneration
                 && entry.pendingUnindexedSpillURL == nil
                 && !entry.isSpillWriteInFlight
@@ -4500,6 +4505,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                     item.spilledSnapshotURL = finalURL
                                     item.storageGeneration = verifiedGen
                                     item.committedSpillGeneration = verifiedGen
+                                    item.hasUnrepairedBrokenSpill = false
                                     item.pendingUnindexedSpillURL = nil
                                     item.pendingUnindexedSpillGeneration = nil
                                     if item.metadataRevision > (publishedMetadataRevByID[item.id] ?? 0) {
@@ -4509,18 +4515,23 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                     // H28-10: Keep usable incoming snapshot AND generation-matched
                                     // pending URL when replacement write succeeded but index failed!
                                     item.storageGeneration = dupOut.request.replacementStorageGeneration
+                                    item.hasUnrepairedBrokenSpill = false
                                     item.pendingUnindexedSpillURL = finalURL
                                     item.pendingUnindexedSpillGeneration = dupOut.request.replacementStorageGeneration
                                     if item.snapshot.isEmpty {
                                         item.snapshot = dupOut.request.incomingSnapshot
                                     }
-                                } else if item.snapshot.isEmpty {
-                                    item.snapshot = dupOut.request.incomingSnapshot
+                                } else {
+                                    item.hasUnrepairedBrokenSpill = false
+                                    if item.snapshot.isEmpty {
+                                        item.snapshot = dupOut.request.incomingSnapshot
+                                    }
                                 }
                             } else {
-                                // H28-10: Replacement write failed for a broken committed spill file:
-                                // retain the usable incoming snapshot against the active generation so
-                                // immediate copy/retry recovers the exact original report!
+                                // H28-10 & F-05: Replacement write failed for a broken committed spill file:
+                                // retain the usable incoming snapshot and prevent RAM eviction until a
+                                // subsequent spill/verification succeeds!
+                                item.hasUnrepairedBrokenSpill = true
                                 item.snapshot = dupOut.request.incomingSnapshot
                                 item.lastRetryErrorKey = "Could not save recovery metadata for failed reports. Keep this window open and save a copy."
                             }
@@ -4539,6 +4550,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             if payloadOK && indexSaved {
                                 item.spilledSnapshotURL = candidate.targetURL
                                 item.committedSpillGeneration = candidate.storageGeneration
+                                item.hasUnrepairedBrokenSpill = false
                                 item.pendingUnindexedSpillURL = nil
                                 item.pendingUnindexedSpillGeneration = nil
                                 if item.metadataRevision > (publishedMetadataRevByID[item.id] ?? 0) {

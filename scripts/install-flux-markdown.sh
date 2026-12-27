@@ -2912,8 +2912,8 @@ JXA_TXN_RB_FB
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
-        if [ "$clean_rc" -ne 0 ]; then
-            printf 'Owned staging cleanup was not verified during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
+        if [ "$clean_rc" -eq 3 ]; then
+            printf 'Owned staging cleanup failed during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
@@ -3258,8 +3258,8 @@ JXA_RIP_CMP
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
-        if [ "$clean_rc" -ne 0 ]; then
-            printf 'Owned staging cleanup was not verified after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
+        if [ "$clean_rc" -eq 3 ]; then
+            printf 'Owned staging cleanup failed after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
