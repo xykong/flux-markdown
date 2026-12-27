@@ -42,8 +42,24 @@ function setupShell(): HTMLElement {
     return document.getElementById('markdown-preview')!;
 }
 
+const defaultGraphvizDot = (_src: string) => '<svg viewBox="0 0 60 30"><text>a</text></svg>';
+let currentGraphvizDot: (src: string) => string = defaultGraphvizDot;
+let graphvizLoadSpy: jest.SpyInstance | null = null;
+
+beforeAll(() => {
+    graphvizLoadSpy = jest.spyOn(Graphviz, 'load').mockResolvedValue({
+        dot: (src: string) => currentGraphvizDot(src),
+    } as any);
+});
+
+afterAll(() => {
+    graphvizLoadSpy?.mockRestore();
+    graphvizLoadSpy = null;
+});
+
 beforeEach(() => {
     jest.clearAllMocks();
+    currentGraphvizDot = defaultGraphvizDot;
     setupShell();
     delete (window as any).webkit;
 });
@@ -140,9 +156,7 @@ describe('Round 14 web-renderer regressions', () => {
 
     // W14-04: Graphviz SVG IDs are namespaced so `#node1` resolves to `# Node1` heading in TOC and HTML export!
     test('W14-04: Graphviz node IDs are namespaced and never hijack TOC clicks or exported fragment links', async () => {
-        const loadSpy = jest.spyOn(Graphviz, 'load').mockResolvedValue({
-            dot: () => '<svg viewBox="0 0 100 50"><defs><linearGradient id="g1"><stop offset="0%"/></linearGradient></defs><g id="node1" fill="url(#g1)"><text>a</text></g></svg>',
-        } as any);
+        currentGraphvizDot = () => '<svg viewBox="0 0 100 50"><defs><linearGradient id="g1"><stop offset="0%"/></linearGradient></defs><g id="node1" fill="url(#g1)"><text>a</text></g></svg>';
         try {
             await window.renderMarkdown('```dot\ndigraph a { a }\n```\n\n```dot\ndigraph b { b }\n```\n\n# Node1\n\n[Jump](#node1)', {
                 context: 'app', theme: 'light',
@@ -176,7 +190,7 @@ describe('Round 14 web-renderer regressions', () => {
             const exportedDoc = new DOMParser().parseFromString(window.exportHTML(), 'text/html');
             expect(exportedDoc.getElementById('node1')?.tagName).toBe('H1');
         } finally {
-            loadSpy.mockRestore();
+            currentGraphvizDot = defaultGraphvizDot;
         }
     });
 
@@ -248,9 +262,7 @@ describe('Round 14 web-renderer regressions', () => {
 
     // W14-08: Copying a diagram-only quote serializes diagram source and never sends empty string to pasteboard!
     test('W14-08: copying diagram blockquote sends diagram source and empty-text blockquote never calls native copy', async () => {
-        const loadSpy = jest.spyOn(Graphviz, 'load').mockResolvedValue({
-            dot: () => '<svg viewBox="0 0 60 30"><text>a</text></svg>',
-        } as any);
+        currentGraphvizDot = () => '<svg viewBox="0 0 60 30"><text>a</text></svg>';
         try {
             await window.renderMarkdown('> ```dot\n> digraph a { a -> b }\n> ```\n\n> ![](diagram.png)', {
                 context: 'app', showCopyButtons: false,
@@ -273,7 +285,7 @@ describe('Round 14 web-renderer regressions', () => {
             expect(quotes[1].querySelector('.block-copy-tools')?.getAttribute('data-copy-state')).toBe('error');
             ctrl.dispose();
         } finally {
-            loadSpy.mockRestore();
+            currentGraphvizDot = defaultGraphvizDot;
         }
     });
 
