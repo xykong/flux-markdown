@@ -4113,7 +4113,8 @@ final class QuickLookRepairController {
             .quickLook,
             error: result.primaryErrorCode,
             reason: result.failureReason,
-            stage: result.failureStage
+            stage: result.failureStage,
+            useCachedPreferences: true
         )
         if result.failureStage == "repair-ledger-lock-busy" {
             return FailurePresentation(
@@ -4177,7 +4178,7 @@ final class QuickLookRepairController {
             let settingsStage = result.failureStage ?? "extension-election-rollback"
             func openSettings(allowRetry: Bool) {
                 if !openExtensionSettings(extensionSettingsURL) {
-                    let settingsFailure = ErrorFeedback.capture(.quickLook, reason: .operationFailed, stage: settingsStage)
+                    let settingsFailure = ErrorFeedback.capture(.quickLook, reason: .operationFailed, stage: settingsStage, useCachedPreferences: true)
                     if allowRetry {
                         ErrorFeedback.present(
                             settingsFailure,
@@ -4219,7 +4220,7 @@ final class QuickLookRepairController {
                 recoveryTitle: "Download Latest Version",
                 recovery: {
                     if !openDownload(downloadURL) {
-                        ErrorFeedback.present(ErrorFeedback.capture(.browser), recoveryTitle: "Copy Link", recovery: {
+                        ErrorFeedback.present(ErrorFeedback.capture(.browser, useCachedPreferences: true), recoveryTitle: "Copy Link", recovery: {
                             SafePasteboard.copyLinkWithAlertFallback(downloadURL.absoluteString)
                         })
                     }
@@ -4287,7 +4288,8 @@ final class QuickLookRepairController {
             .quickLook,
             error: result.primaryWarningErrorCode,
             reason: .operationFailed,
-            stage: result.warningStage
+            stage: result.warningStage,
+            useCachedPreferences: true
         )
         return SuccessPresentation(
             title: NSLocalizedString("Quick Look registration repaired with warnings", comment: "QuickLook repair warning result"),

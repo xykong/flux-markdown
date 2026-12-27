@@ -5305,6 +5305,31 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private let includeFailureDiagnosticsCheckbox = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
     private let reportFailureButton = NSButton(title: ErrorFeedback.text("Report This Problem"), target: nil, action: nil)
     private let reviewFailureButton = NSButton(title: ErrorFeedback.text("Review Feedback…"), target: nil, action: nil)
+    /// R43 Host F-01: Inline local-only recovery control for a displaced competing file preserved
+    /// on disk during ZIP, plain-text, or report-copy replacement.
+    private let preservedConflictButton = NSButton(title: "", target: nil, action: nil)
+    private var activePreservedConflict: (url: URL, isHidden: Bool, defaultFilename: String, allowedFileTypes: [String]?, recoveryAction: () -> Void)? = nil
+    static var preservedConflictDestinationProviderForTesting: (() -> URL?)?
+    static var preservedConflictRevealHandlerForTesting: ((URL) -> Void)?
+    static var preservedConflictObserverForTesting: ((URL, Bool, String, @escaping () -> Void) -> Void)?
+
+    internal var activePreservedConflictForTesting: (url: URL, isHidden: Bool, buttonTitle: String, isButtonHidden: Bool)? {
+        guard let active = activePreservedConflict else { return nil }
+        return (active.url, active.isHidden, preservedConflictButton.title, preservedConflictButton.isHidden)
+    }
+
+    internal func triggerPreservedConflictRecoveryForTesting() {
+        activatePreservedConflictRecovery()
+    }
+
+    /// R43 Host F-04: Triggers a targeted spill re-probe inside the retained open editor for
+    /// `incidentID` when the user clicks Rescan Saved Drafts on a missing-draft recovery banner.
+    @discardableResult
+    static func retrySpillRestoreIfOpen(for incidentID: UUID) -> Bool {
+        guard let controller = retained[incidentID], !controller.isClosed else { return false }
+        controller.retrySpillRestore()
+        return true
+    }
     private let status = ObservedStatusLabel(wrappingLabelWithString: "")
     private var statusBanner: FeedbackStatusBanner?
     private let files = NSTextField(wrappingLabelWithString: "")
@@ -5555,6 +5580,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         confirmBackingFileDivergenceForTesting = nil
         chooseSpillRestoreVersionForTesting = nil
         reviewPackageAlertPresenterForTesting = nil
+        preservedConflictDestinationProviderForTesting = nil
+        preservedConflictRevealHandlerForTesting = nil
+        preservedConflictObserverForTesting = nil
         spillQueueLock.lock()
         abandonedSpillWorkers.removeAll()
         activeSpillWorker = SpillWorkerQueue(label: "com.xykong.Markdown.FeedbackMaterialSpillIO.reset.\(nextSpillWorkerSerial)")
@@ -5647,6 +5675,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             retryTitleKey = "Try Again"
         }
         retrySpillRestoreButton.title = ErrorFeedback.text(retryTitleKey)
+        if let conflict = activePreservedConflict {
+            let conflictTitle = conflict.isHidden ? "Save Preserved Copy…" : "Reveal Preserved Copy"
+            preservedConflictButton.title = ErrorFeedback.text(conflictTitle)
+        }
         updateSpillFailureDisclosure()
         refreshSpillRecoveryBannerText()
         includeSpillFailureDiagnosticsCheckbox.title = ErrorFeedback.text("Include diagnostics")
@@ -6073,27 +6105,86 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             self.retainedAlternates = preserved.allAlternates
             self.activeModeIndex = preserved.activeModeIndex
             self.hasUserEditedLocalMaterials = true
-            if preserved.diagnosticsEditRevision > draft.diagnosticsEditRevision {
-                draft.includeDiagnostics = preserved.includeDiagnostics
-                draft.diagnosticsEditRevision = preserved.diagnosticsEditRevision
-                draft.explicitDiagnosticsChoice = preserved.explicitDiagnosticsChoice
-            }
-            if preserved.diagnosticsContentRevision > draft.diagnosticsContentRevision {
-                draft.customDiagnostics = preserved.customDiagnostics
-                draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
-                draft.userEditedDiagnostics = preserved.userEditedDiagnostics
-            } else if preserved.userEditedDiagnostics && preserved.diagnosticsContentRevision == draft.diagnosticsContentRevision {
-                draft.userEditedDiagnostics = true
-            }
+
+            // R43 Host F-02 & F-03:
+            // 1. Resolve ownership BEFORE merging notes/diagnostics content so reopening an
+            //    independent alternate (e.g. A with D1 while C owns parent D2) restores A's own
+            //    diagnostic text/revision/edited flag as a unit and merges parent D2 into owner C.
+            // 2. Compare the incoming explicit global diagnostics choice against ALL saved
+            //    revisions (active + every alternate) BEFORE seeding the working copy so a newer
+            //    global opt-out propagates to every older alternate while preserving newer edits.
+            let preRestoreMaxDiagEditRev = max(
+                preserved.diagnosticsEditRevision,
+                preserved.allAlternates.map(\.diagnosticsEditRevision).max() ?? 0
+            )
+            let parentHasNewerGlobalExplicitDiag = draft.explicitDiagnosticsChoice
+                && draft.diagnosticsEditRevision > preRestoreMaxDiagEditRev
             let activeIsIndependentAlternate = !preserved.allAlternates.isEmpty
                 && self.liveParentOwnerSnapshotID != nil
                 && self.liveParentOwnerSnapshotID != self.activeSnapshotID
-            if preserved.textEditRevision > draft.textEditRevision || activeIsIndependentAlternate {
+
+            if activeIsIndependentAlternate {
+                if let ownerID = self.liveParentOwnerSnapshotID,
+                   let ownerIdx = self.retainedAlternates.firstIndex(where: { $0.id == ownerID }) {
+                    var ownerAlt = self.retainedAlternates[ownerIdx]
+                    if draft.textEditRevision > ownerAlt.textEditRevision {
+                        ownerAlt.notes = draft.notes
+                        ownerAlt.textEditRevision = draft.textEditRevision
+                        ownerAlt.notesCopiedFromParent = true
+                    }
+                    if draft.diagnosticsContentRevision > ownerAlt.diagnosticsContentRevision {
+                        ownerAlt.customDiagnostics = draft.customDiagnostics
+                        ownerAlt.diagnosticsContentRevision = draft.diagnosticsContentRevision
+                        ownerAlt.userEditedDiagnostics = draft.userEditedDiagnostics
+                    } else if draft.userEditedDiagnostics && draft.diagnosticsContentRevision >= ownerAlt.diagnosticsContentRevision {
+                        ownerAlt.userEditedDiagnostics = true
+                    }
+                    if draft.diagnosticsEditRevision > ownerAlt.diagnosticsEditRevision {
+                        ownerAlt.includeDiagnostics = draft.includeDiagnostics
+                        ownerAlt.diagnosticsEditRevision = draft.diagnosticsEditRevision
+                        ownerAlt.explicitDiagnosticsChoice = ownerAlt.explicitDiagnosticsChoice || draft.explicitDiagnosticsChoice
+                    }
+                    self.retainedAlternates[ownerIdx] = ownerAlt
+                }
+                draft.customDiagnostics = preserved.customDiagnostics
+                draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
+                draft.userEditedDiagnostics = preserved.userEditedDiagnostics
                 draft.restoreNotes(preserved.notes)
                 draft.textEditRevision = preserved.textEditRevision
                 self.activeNotesCopiedFromParent = preserved.notesCopiedFromParent
             } else {
-                self.activeNotesCopiedFromParent = true
+                if preserved.diagnosticsContentRevision > draft.diagnosticsContentRevision {
+                    draft.customDiagnostics = preserved.customDiagnostics
+                    draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
+                    draft.userEditedDiagnostics = preserved.userEditedDiagnostics
+                } else if preserved.userEditedDiagnostics && preserved.diagnosticsContentRevision == draft.diagnosticsContentRevision {
+                    draft.userEditedDiagnostics = true
+                }
+                if preserved.textEditRevision > draft.textEditRevision {
+                    draft.restoreNotes(preserved.notes)
+                    draft.textEditRevision = preserved.textEditRevision
+                    self.activeNotesCopiedFromParent = preserved.notesCopiedFromParent
+                } else {
+                    self.activeNotesCopiedFromParent = true
+                }
+            }
+
+            if parentHasNewerGlobalExplicitDiag {
+                for idx in self.retainedAlternates.indices where self.retainedAlternates[idx].diagnosticsEditRevision < draft.diagnosticsEditRevision {
+                    self.retainedAlternates[idx].includeDiagnostics = draft.includeDiagnostics
+                    self.retainedAlternates[idx].diagnosticsEditRevision = draft.diagnosticsEditRevision
+                    self.retainedAlternates[idx].explicitDiagnosticsChoice = true
+                }
+                self.sessionDiagnosticsToggleModified = true
+                Self.recordLiveSessionDiagnosticsToggle(
+                    for: id,
+                    includeDiagnostics: draft.includeDiagnostics,
+                    revision: draft.diagnosticsEditRevision
+                )
+            } else if activeIsIndependentAlternate || preserved.diagnosticsEditRevision > draft.diagnosticsEditRevision {
+                draft.includeDiagnostics = preserved.includeDiagnostics
+                draft.diagnosticsEditRevision = preserved.diagnosticsEditRevision
+                draft.explicitDiagnosticsChoice = preserved.explicitDiagnosticsChoice
             }
         } else {
             self.liveParentOwnerSnapshotID = self.activeSnapshotID
@@ -6299,7 +6390,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         FeedbackPanelStyle.styleSecondaryButton(reviewFailureButton, symbolName: "doc.text.magnifyingglass", fallbacks: ["eye"])
         reviewFailureButton.target = self
         reviewFailureButton.action = #selector(reviewLastFailure)
-        let failureButtonsRow = NSStackView(views: [reportFailureButton, reviewFailureButton])
+        FeedbackPanelStyle.stylePrimaryButton(preservedConflictButton)
+        preservedConflictButton.target = self
+        preservedConflictButton.action = #selector(activatePreservedConflictRecovery)
+        preservedConflictButton.isHidden = true
+        let failureButtonsRow = NSStackView(views: [preservedConflictButton, reportFailureButton, reviewFailureButton])
         failureButtonsRow.spacing = 8
         failureControlsStack.addArrangedSubview(failureDisclosureLabel)
         failureControlsStack.addArrangedSubview(includeFailureDiagnosticsCheckbox)
@@ -6483,6 +6578,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             retryTitleKey = "Try Again"
         }
         retrySpillRestoreButton.title = ErrorFeedback.text(retryTitleKey)
+        if let conflict = activePreservedConflict {
+            let conflictTitle = conflict.isHidden ? "Save Preserved Copy…" : "Reveal Preserved Copy"
+            preservedConflictButton.title = ErrorFeedback.text(conflictTitle)
+        }
         let hasIncident = (spillRecoveryIncident != nil)
         spillRecoveryDisclosureLabel.isHidden = !hasIncident
         includeSpillFailureDiagnosticsCheckbox.isHidden = !hasIncident
@@ -7622,7 +7721,25 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         self.hasDirtyOriginFromProtectedDiskSpill = true
                     }
                     self.cancelPendingCloseLeavingWindowOpen()
-                    self.setStatus(.key("Kept your current edits. Previously saved copy remains on disk until discarded."))
+                    let keepCurrentKey = "Kept your current edits. Previously saved copy remains on disk until discarded."
+                    self.setStatus(.key(keepCurrentKey))
+                    // R43 Host F-05: Complete the parent report's pending recovered-draft load
+                    // transition using the retained live owner snapshot (honoring parent local-edit
+                    // guards) while keeping all disk versions protected on disk.
+                    let ownerSnap = self.currentPreservedStateSnapshot().parentOwnerSnapshot()
+                    let keepCurrentDraft = IncidentDraft(self.draft.incident)
+                    keepCurrentDraft.restoreNotes(ownerSnap.notes)
+                    keepCurrentDraft.textEditRevision = ownerSnap.textEditRevision
+                    keepCurrentDraft.includeDiagnostics = ownerSnap.includeDiagnostics
+                    keepCurrentDraft.diagnosticsEditRevision = ownerSnap.diagnosticsEditRevision
+                    keepCurrentDraft.explicitDiagnosticsChoice = ownerSnap.explicitDiagnosticsChoice
+                    keepCurrentDraft.diagnosticsContentRevision = ownerSnap.diagnosticsContentRevision
+                    keepCurrentDraft.userEditedDiagnostics = ownerSnap.userEditedDiagnostics
+                    keepCurrentDraft.customDiagnostics = ownerSnap.customDiagnostics
+                    GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(
+                        from: keepCurrentDraft,
+                        statusKeyOverride: keepCurrentKey
+                    )
                     return
                 }
 
@@ -8539,7 +8656,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         })
     }
 
-    private func recordOperationFailure(_ incident: ErrorIncident) {
+    private func recordOperationFailure(_ incident: ErrorIncident, error: Error? = nil, defaultPreservedFilename: String = "Preserved-Copy.md", allowedFileTypes: [String]? = nil) {
         operationFailureRevision &+= 1
         lastFailureIncident = incident
         let failureDraft = IncidentDraft(incident)
@@ -8548,15 +8665,49 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         failureDraft.materialContext = nil
         failureDraft.includeDiagnostics = (includeFailureDiagnosticsCheckbox.state == .on)
         lastFailureDraft = failureDraft
+        if let pubErr = error as? DestinationPublicationError,
+           let preservedURL = pubErr.preservedConflictFileURL {
+            let isHidden = pubErr.isPreservedConflictHidden
+            let recovery = IncidentNotice.makePreservedConflictRecovery(
+                preservedURL: preservedURL,
+                isHidden: isHidden,
+                defaultFilename: defaultPreservedFilename,
+                allowedFileTypes: allowedFileTypes,
+                destinationProvider: Self.preservedConflictDestinationProviderForTesting,
+                revealHandler: Self.preservedConflictRevealHandlerForTesting,
+                hostWindow: self.window,
+                onOutcome: { [weak self] outcome in
+                    guard let self else { return }
+                    if case .success = outcome, isHidden {
+                        self.activePreservedConflict = nil
+                        self.preservedConflictButton.isHidden = true
+                    }
+                }
+            )
+            activePreservedConflict = (preservedURL, isHidden, defaultPreservedFilename, allowedFileTypes, recovery.action)
+            preservedConflictButton.title = ErrorFeedback.text(recovery.title)
+            preservedConflictButton.isHidden = false
+            setStatus(.key(recovery.guidance, tone: .error))
+            Self.preservedConflictObserverForTesting?(preservedURL, isHidden, recovery.title, recovery.action)
+        } else {
+            activePreservedConflict = nil
+            preservedConflictButton.isHidden = true
+        }
         updateOperationFailureDisclosure()
         failureControlsStack.isHidden = false
         statusBanner?.isHidden = false
         statusBanner?.applyTone(.error)
     }
 
+    @objc private func activatePreservedConflictRecovery() {
+        activePreservedConflict?.recoveryAction()
+    }
+
     private func clearOperationFailure() {
         lastFailureIncident = nil
         lastFailureDraft = nil
+        activePreservedConflict = nil
+        preservedConflictButton.isHidden = true
         failureControlsStack.isHidden = true
         // Never hide the independent `spillRecoveryBanner` when clearing transient failures (H15-15).
         syncStatusBannerTone()
@@ -8746,20 +8897,24 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let previousNotes = draft.notes
         let previousCustomDiagnostics = draft.customDiagnostics
 
-        // F-01: Capture the pre-merge maximum diagnostics edit revision across active AND all
-        // retained alternates BEFORE mutating any snapshot, so a newer explicit parent opt-out
-        // propagates to the active version (invalidating any prepared/in-flight ZIP) and all
-        // future rotations instead of comparing against the already-mutated revision!
+        // F-01 & R43 Host F-02: Capture the pre-merge maximum diagnostics edit revision across
+        // active AND all retained alternates BEFORE mutating any snapshot. When no snapshot holds
+        // a strictly newer revision than an explicit parent choice (`incoming.diagnosticsEditRevision >= preMergeMaxDiagEditRev`),
+        // propagate that choice to EVERY older snapshot (`< incoming.diagnosticsEditRevision`) while
+        // preserving any genuinely newer edits (`> incoming.diagnosticsEditRevision`).
         let preMergeMaxDiagEditRev = max(
             draft.diagnosticsEditRevision,
             retainedAlternates.map(\.diagnosticsEditRevision).max() ?? 0
         )
-        let shouldPropagateGlobalExplicitDiag =
-            incoming.explicitDiagnosticsChoice && incoming.diagnosticsEditRevision > preMergeMaxDiagEditRev
+        let hasStrictlyOlderSnapshot = draft.diagnosticsEditRevision < incoming.diagnosticsEditRevision
+            || retainedAlternates.contains { $0.diagnosticsEditRevision < incoming.diagnosticsEditRevision }
+        let shouldPropagateGlobalExplicitDiag = incoming.explicitDiagnosticsChoice
+            && incoming.diagnosticsEditRevision >= preMergeMaxDiagEditRev
+            && hasStrictlyOlderSnapshot
 
         func propagateGlobalExplicitDiagnosticsAcrossAlternates() {
             guard shouldPropagateGlobalExplicitDiag else { return }
-            for idx in retainedAlternates.indices {
+            for idx in retainedAlternates.indices where retainedAlternates[idx].diagnosticsEditRevision < incoming.diagnosticsEditRevision {
                 if retainedAlternates[idx].includeDiagnostics != incoming.includeDiagnostics
                     || retainedAlternates[idx].diagnosticsEditRevision != incoming.diagnosticsEditRevision
                     || !retainedAlternates[idx].explicitDiagnosticsChoice {
@@ -9458,7 +9613,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
             self.setStatus(.key("Select only files referenced by this document inside its folder, without symbolic links, within the 20 MB limit.", tone: .error))
             let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
-            self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: timeoutErr, reason: .operationFailed, stage: "material-validate"))
+            self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: timeoutErr, reason: .operationFailed, stage: "material-validate", useCachedPreferences: true))
             self.updateActionAvailability()
             completion?(false)
         }
@@ -9545,7 +9700,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         completion?(true)
                     } else {
                         self.setStatus(.key("Select only files referenced by this document inside its folder, without symbolic links, within the 20 MB limit.", tone: .error))
-                        self.recordOperationFailure(ErrorFeedback.capture(.fileRead, reason: .invalidInput, stage: "material-validate"))
+                        self.recordOperationFailure(ErrorFeedback.capture(.fileRead, reason: .invalidInput, stage: "material-validate", useCachedPreferences: true))
                         if self.pendingCloseOwnerValidationRevision == capturedSelectionRev {
                             self.cancelPendingCloseLeavingWindowOpen()
                         }
@@ -9680,7 +9835,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         setStatus(.key("Preparing ZIP…"))
 
         func presentDetachedZIPFailure(_ writeError: Error, destination: URL) {
-            let failureIncident = ErrorFeedback.capture(.general, error: writeError, stage: "material-package")
+            let failureIncident = ErrorFeedback.capture(.general, error: writeError, stage: "material-package", useCachedPreferences: true)
             let retryZIPSave: () -> Void = {
                 let retryURL: URL?
                 if let detachedRetryDestProvider {
@@ -9758,6 +9913,32 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         }
                     }
                 }
+            }
+            if let pubErr = writeError as? DestinationPublicationError,
+               let preservedURL = pubErr.preservedConflictFileURL {
+                let isHidden = pubErr.isPreservedConflictHidden
+                let recovery = IncidentNotice.makePreservedConflictRecovery(
+                    preservedURL: preservedURL,
+                    isHidden: isHidden,
+                    defaultFilename: "Preserved-Copy.zip",
+                    allowedFileTypes: ["zip"],
+                    destinationProvider: Self.preservedConflictDestinationProviderForTesting,
+                    revealHandler: Self.preservedConflictRevealHandlerForTesting
+                )
+                Self.preservedConflictObserverForTesting?(preservedURL, isHidden, recovery.title, recovery.action)
+                if let detachedPresenter {
+                    detachedPresenter(failureIncident, destination, writeError, retryZIPSave)
+                } else {
+                    ErrorFeedback.present(
+                        failureIncident,
+                        guidance: recovery.guidance,
+                        recoveryTitle: recovery.title,
+                        recovery: recovery.action,
+                        secondaryRecoveryTitle: "Choose Another Folder",
+                        secondaryRecovery: retryZIPSave
+                    )
+                }
+                return
             }
             if let detachedPresenter {
                 detachedPresenter(failureIncident, destination, writeError, retryZIPSave)
@@ -9963,7 +10144,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     completion?(.failure(error))
                 case .failure(let error):
                     self.setStatus(.key("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved."))
-                    self.recordOperationFailure(ErrorFeedback.capture(.general, error: error, stage: "material-package"))
+                    self.recordOperationFailure(
+                        ErrorFeedback.capture(.general, error: error, stage: "material-package", useCachedPreferences: true),
+                        error: error,
+                        defaultPreservedFilename: "Preserved-Copy.zip",
+                        allowedFileTypes: ["zip"]
+                    )
                     self.updateActionAvailability()
                     completion?(.failure(error))
                 }
@@ -10030,7 +10216,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         guard acquiredPhysicalSlot else {
             let busyErr = NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))
             setStatus(.key("Other ZIP preparations are already in progress. Wait a moment and retry.", tone: .error))
-            recordOperationFailure(ErrorFeedback.capture(.fileRead, error: busyErr, reason: .operationFailed, stage: "material-package"))
+            recordOperationFailure(ErrorFeedback.capture(.fileRead, error: busyErr, reason: .operationFailed, stage: "material-package", useCachedPreferences: true))
             updateActionAvailability()
             return
         }
@@ -10127,7 +10313,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     break
                 case .failure(let error):
                     self.setStatus(.key("Could not prepare the ZIP. Remove resources, use a smaller sample, or choose another save location. Your report is preserved."))
-                    self.recordOperationFailure(ErrorFeedback.capture(.general, error: error, stage: "material-package"))
+                    self.recordOperationFailure(ErrorFeedback.capture(.general, error: error, stage: "material-package", useCachedPreferences: true))
                 case .success(let package):
                     // Re-sync live parent edits before review so diagnostics removed during prepare are never saved (H10-02).
                     if self.syncFromLiveParent() {
@@ -10209,7 +10395,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.packageSelectionRevision = 0
                     self.revokeDurableCoverage(forDestination: url)
                     self.setStatus(.key("The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it.", tone: .error))
-                    self.recordOperationFailure(ErrorFeedback.capture(.fileRead, reason: .invalidInput, stage: "material-zip-verify"))
+                    self.recordOperationFailure(ErrorFeedback.capture(.fileRead, reason: .invalidInput, stage: "material-zip-verify", useCachedPreferences: true))
                     self.updateActionAvailability()
                 case .readFailed(let error):
                     self.packageURL = nil
@@ -10217,7 +10403,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.packageSelectionRevision = 0
                     self.revokeDurableCoverage(forDestination: url)
                     self.setStatus(.key("Could not read the saved ZIP file. Check permissions or save a new ZIP before revealing it.", tone: .error))
-                    self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: error, stage: "material-zip-verify"))
+                    self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: error, stage: "material-zip-verify", useCachedPreferences: true))
                     self.updateActionAvailability()
                 }
             }
@@ -10525,7 +10711,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 case .failure(let error):
                     if isLatestAttempt {
                         self.setStatus(.key("Could not save the draft text. Choose another save location or keep this window open.", tone: .error))
-                        self.recordOperationFailure(ErrorFeedback.capture(.fileSave, error: error, stage: "material-plain-save"))
+                        self.recordOperationFailure(
+                            ErrorFeedback.capture(.fileSave, error: error, stage: "material-plain-save", useCachedPreferences: true),
+                            error: error,
+                            defaultPreservedFilename: "Preserved-Copy.md",
+                            allowedFileTypes: ["md"]
+                        )
                     }
                     completion?(false)
                 }
@@ -10742,7 +10933,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 case .failure(let error):
                     if isLatestAttempt {
                         self.setStatus(.key("Could not save the report copy. Choose another save location or keep this window open.", tone: .error))
-                        self.recordOperationFailure(ErrorFeedback.capture(.fileSave, error: error, stage: "material-plain-save"))
+                        self.recordOperationFailure(
+                            ErrorFeedback.capture(.fileSave, error: error, stage: "material-plain-save", useCachedPreferences: true),
+                            error: error,
+                            defaultPreservedFilename: "Preserved-Report.md",
+                            allowedFileTypes: ["md"]
+                        )
                     }
                     completion?(false)
                 }

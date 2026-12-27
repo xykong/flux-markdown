@@ -1117,7 +1117,7 @@ final class UsageTelemetrySettingController: ObservableObject {
                 self.loadState = .resolved(state)
                 if case .unavailable = state {
                     if self.unavailableDraft == nil {
-                        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+                        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read", useCachedPreferences: true)
                         let draft = IncidentDraft(incident)
                         draft.includeDiagnostics = self.includeUnavailableDiagnostics
                         self.unavailableDraft = draft
@@ -1135,7 +1135,7 @@ final class UsageTelemetrySettingController: ObservableObject {
             existing.includeDiagnostics = includeUnavailableDiagnostics
             return existing
         }
-        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read", useCachedPreferences: true)
         let draft = IncidentDraft(incident)
         draft.includeDiagnostics = includeUnavailableDiagnostics
         unavailableDraft = draft

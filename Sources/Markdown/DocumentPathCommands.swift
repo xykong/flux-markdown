@@ -38,7 +38,8 @@ struct DocumentPathCommands: Commands {
     static func copyPathWithRecovery(_ url: URL) {
         let writer = copyWriterForTesting ?? { DocumentPathClipboard.copy($0) }
         guard !writer(url) else { return }
-        let incident = ErrorFeedback.capture(.copy)
+        // R43 Host F-10: Use cached preferences on MainActor copy-failure capture.
+        let incident = ErrorFeedback.capture(.copy, useCachedPreferences: true)
         // H-04: Allocate ONE shared IncidentDraft before the initial alert so diagnostics opt-out
         // or notes made on the first alert carry directly into retry, selectable-path fallback,
         // and final reporting without re-enabling diagnostics.

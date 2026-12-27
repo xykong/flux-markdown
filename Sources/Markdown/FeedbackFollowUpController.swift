@@ -5634,7 +5634,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         objectWillChange.send()
         guard let window else { return }
         window.title = ErrorFeedback.text("My Feedback")
-        let lang = ErrorFeedback.preferenceProvider().uiLanguage
+        // R43 Host F-10: Use in-memory cached UI language on MainActor window layout so slow
+        // preference storage never blocks opening or relocalizing My Feedback.
+        let lang = ErrorFeedback.preferenceProvider().cachedUILanguage
         window.contentView?.userInterfaceLayoutDirection = InterfaceLayoutDirection.appKit(for: lang)
     }
 

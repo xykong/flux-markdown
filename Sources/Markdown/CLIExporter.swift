@@ -334,6 +334,19 @@ final class CLIExporter: NSObject {
         stateLock.unlock()
     }
 
+    /// R43 Host F-01: Formats a local-only stderr recovery line when a competing save changed the
+    /// destination during atomic PDF publication and its displaced bytes were preserved on disk.
+    /// Local file paths are emitted strictly on local stderr and NEVER included in sanitized reports.
+    private static func preservedConflictStderrMessage(
+        destinationPath: String,
+        preservedConflict: PDFPublicationArbiter.PreservedConflict
+    ) -> String {
+        if preservedConflict.isHidden {
+            return "Error: Another save changed '\(destinationPath)' during PDF export and rollback failed. The displaced file was preserved locally in a hidden temporary file at: \(preservedConflict.url.path)\nCopy or move that file to a visible location so you do not lose it.\n"
+        }
+        return "Error: Another save changed '\(destinationPath)' during PDF export. The displaced file was preserved locally at: \(preservedConflict.url.path)\nInspect or move that preserved copy as needed.\n"
+    }
+
     private func finishOnce(
         exitCode: Int32,
         message: String? = nil,
@@ -346,7 +359,8 @@ final class CLIExporter: NSObject {
         reason: IncidentReason? = nil,
         renderingBlocker: FailureKind? = nil,
         fromTimeout: Bool = false,
-        fromPrintCompletion: Bool = false
+        fromPrintCompletion: Bool = false,
+        preservedConflict: PDFPublicationArbiter.PreservedConflict? = nil
     ) {
         stateLock.lock()
         guard !finished else {
@@ -363,13 +377,16 @@ final class CLIExporter: NSObject {
         var effectiveError = error
         var effectiveReason = reason
         var effectiveRenderingBlocker = renderingBlocker
+        var effectivePreservedConflict = preservedConflict
         var shouldRunCancelCleanup = (exitCode != 0)
         var formatCompletedSuccessOutPath: String? = nil
+        var formatPreservedConflictOutPath: String? = nil
         // Arbitrate EVERY competing failure (timeout, signals, AND late WebKit/navigation errors) through
         // the shared PDFPublicationArbiter so a live `.committing` file rename is never interrupted,
-        // while an ALREADY `.completed(Bool)` outcome settles cleanly off-main even if main is blocked (H14, H9-19, H12-06).
+        // while an ALREADY `.completed(TerminalResult)` outcome settles cleanly off-main including
+        // any preserved displaced-file recovery path (H14, H9-19, H12-06, R43 Host F-01).
         if !fromPrintCompletion, let arbiter = activePrintArbiter {
-            switch arbiter.resolveExternalInterrupt() {
+            switch arbiter.resolveExternalInterruptWithResult() {
             case .cancelledBeforeCommit:
                 break
             case .commitInProgress:
@@ -392,10 +409,10 @@ final class CLIExporter: NSObject {
             case .alreadyCancelled:
                 stateLock.unlock()
                 return
-            case .alreadyCompleted(let succeeded):
+            case .alreadyCompleted(let terminalResult):
                 shouldRunCancelCleanup = false
                 let outPath = outputURL.path
-                if succeeded {
+                if terminalResult.succeeded {
                     // H33-13: Never perform bundle localization while holding `stateLock` or on a
                     // deadline/signal path; copy the outcome under lock and format from precomputed
                     // memory strings after releasing `stateLock`.
@@ -410,6 +427,23 @@ final class CLIExporter: NSObject {
                     effectiveError = nil
                     effectiveReason = nil
                     effectiveRenderingBlocker = nil
+                    effectivePreservedConflict = nil
+                } else if let conflict = terminalResult.preservedConflict {
+                    effectiveExitCode = 1
+                    effectivePreservedConflict = conflict
+                    formatPreservedConflictOutPath = outPath
+                    effectiveMessage = nil
+                    effectiveCauseKey = nil
+                    effectiveCauseArgs = []
+                    effectiveToStdout = false
+                    effectiveReportKind = .exportPDF
+                    effectiveStage = .printPDF
+                    effectiveError = DestinationPublicationError.destinationChangedPreservingFile(
+                        conflict.url,
+                        isHiddenStaging: conflict.isHidden
+                    )
+                    effectiveReason = .operationFailed
+                    effectiveRenderingBlocker = nil
                 } else {
                     effectiveExitCode = 1
                     effectiveMessage = nil
@@ -421,7 +455,22 @@ final class CLIExporter: NSObject {
                     effectiveError = nil
                     effectiveReason = nil
                     effectiveRenderingBlocker = nil
+                    effectivePreservedConflict = nil
                 }
+            }
+        } else if let conflict = effectivePreservedConflict, effectiveExitCode != 0 {
+            formatPreservedConflictOutPath = outputURL.path
+            effectiveMessage = nil
+            effectiveCauseKey = nil
+            effectiveCauseArgs = []
+            if effectiveError == nil {
+                effectiveError = DestinationPublicationError.destinationChangedPreservingFile(
+                    conflict.url,
+                    isHiddenStaging: conflict.isHidden
+                )
+            }
+            if effectiveReason == nil {
+                effectiveReason = .operationFailed
             }
         }
         finished = true
@@ -442,6 +491,11 @@ final class CLIExporter: NSObject {
         if let outPath = formatCompletedSuccessOutPath {
             let fmt = cachedTimeoutStrings?.pdfExportedSuccessFormat ?? CLIErrorGuidance.pdfExportedSuccessFallbackFormat
             effectiveMessage = String(format: fmt, outPath) + "\n"
+        } else if let conflict = effectivePreservedConflict, let outPath = formatPreservedConflictOutPath {
+            effectiveMessage = Self.preservedConflictStderrMessage(
+                destinationPath: outPath,
+                preservedConflict: conflict
+            )
         }
 
         timer?.cancel()
@@ -851,17 +905,25 @@ final class CLIExporter: NSObject {
             return
         }
         // Check if the commit actually finished right before our watchdog fired!
-        if let settledOutcome = activePrintArbiter?.completedOutcome {
+        if let settledResult = activePrintArbiter?.completedResult {
             let cachedSuccessFormat = precomputedTimeoutStrings?.pdfExportedSuccessFormat
                 ?? CLIErrorGuidance.pdfExportedSuccessFallbackFormat
             let outPath = outputURL.path
             stateLock.unlock()
-            if settledOutcome {
+            if settledResult.succeeded {
                 finishOnce(
                     exitCode: 0,
                     message: String(format: cachedSuccessFormat, outPath) + "\n",
                     toStdout: true,
                     fromPrintCompletion: true
+                )
+            } else if let conflict = settledResult.preservedConflict {
+                finishOnce(
+                    exitCode: 1,
+                    reportKind: .exportPDF,
+                    stage: .printPDF,
+                    fromPrintCompletion: true,
+                    preservedConflict: conflict
                 )
             } else {
                 finishOnce(
@@ -1520,9 +1582,9 @@ final class CLIExporter: NSObject {
         let protectedURLs = [rawInputURL] + (resolvedInputURL.map { [$0] } ?? [])
         let capturedOutputURL = outputURL
         let sharedArbiter = PDFPublicationArbiter()
-        let settlePrintOutcome: (Bool) -> Void = { [weak self] success in
+        let settlePrintResult: (PDFPublicationArbiter.TerminalResult) -> Void = { [weak self] result in
             guard let self else { return }
-            if success {
+            if result.succeeded {
                 self.stateLock.lock()
                 let cachedFmt = self.precomputedTimeoutStrings?.pdfExportedSuccessFormat
                     ?? CLIErrorGuidance.pdfExportedSuccessFallbackFormat
@@ -1532,6 +1594,14 @@ final class CLIExporter: NSObject {
                     message: String(format: cachedFmt, capturedOutputURL.path) + "\n",
                     toStdout: true,
                     fromPrintCompletion: true
+                )
+            } else if let conflict = result.preservedConflict {
+                self.finishOnce(
+                    exitCode: 1,
+                    reportKind: .exportPDF,
+                    stage: .printPDF,
+                    fromPrintCompletion: true,
+                    preservedConflict: conflict
                 )
             } else {
                 self.finishOnce(
@@ -1544,6 +1614,7 @@ final class CLIExporter: NSObject {
                 )
             }
         }
+        var mainPreservedConflict: PDFPublicationArbiter.PreservedConflict? = nil
         _ = WebRendererHost.exportPDF(
             from: webView,
             in: offscreenWindow,
@@ -1569,8 +1640,14 @@ final class CLIExporter: NSObject {
                     cancelPrint {}
                 }
             },
-            onCommitSettledOffMain: settlePrintOutcome,
-            completion: settlePrintOutcome
+            onCommitResultSettledOffMain: settlePrintResult,
+            onPreservedConflict: { url, isHidden in
+                mainPreservedConflict = PDFPublicationArbiter.PreservedConflict(url: url, isHidden: isHidden)
+            },
+            completion: { success in
+                let conflict = success ? nil : (mainPreservedConflict ?? sharedArbiter.completedPreservedConflict)
+                settlePrintResult(PDFPublicationArbiter.TerminalResult(succeeded: success, preservedConflict: conflict))
+            }
         )
     }
 

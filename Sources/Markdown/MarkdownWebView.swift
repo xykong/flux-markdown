@@ -1246,6 +1246,22 @@ struct MarkdownWebView: NSViewRepresentable {
             let themeSeq: UInt64
             let attemptSequence: UInt64
         }
+        /// R43 Host F-09: Configurable timeout bounding uncached origin canonical path lookup
+        /// when clicking an absolute Markdown link so a stalled origin volume never blocks opening
+        /// an already-resolved healthy target.
+        var linkOriginCanonicalTimeoutForTesting: TimeInterval?
+        /// R43 Host F-01 / F-08: Optional test providers for preserved displaced-file recovery.
+        static var preservedConflictDestinationProviderForTesting: (() -> URL?)?
+        static var preservedConflictRevealHandlerForTesting: ((URL) -> Void)?
+        private static let preservedConflictNoticeGroupPrefix = "preserved-conflict-"
+
+        private static func captureConsistentExportPreferences() -> (settings: [String: Any], uiLanguage: String) {
+            let pref = ErrorFeedback.preferenceProvider()
+            let settings = pref.cachedDiagnosticSettings
+            let lang = (settings["uiLanguage"] as? String) ?? pref.cachedUILanguage
+            return (settings, lang)
+        }
+
         private struct PendingHTMLSavePresentation {
             let htmlString: String
             let exportScope: UUID
@@ -1255,6 +1271,7 @@ struct MarkdownWebView: NSViewRepresentable {
             let exportThemeSeq: UInt64
             let attemptSequence: UInt64
             let frozenSettings: [String: Any]
+            let frozenUILanguage: String
             weak var webView: WKWebView?
             weak var window: NSWindow?
             let defaultFilename: String
@@ -1953,6 +1970,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 where notice.failureKind == kind
                     && !notice.isFallbackOverlay
                     && !(notice.noticeGroupKey?.hasPrefix("pdf-commit-") ?? false)
+                    && !(notice.noticeGroupKey?.hasPrefix(Self.preservedConflictNoticeGroupPrefix) ?? false)
                     && notice.attemptSequence <= attemptSequence {
                 notice.removeFromSuperview()
             }
@@ -2712,7 +2730,10 @@ struct MarkdownWebView: NSViewRepresentable {
             let exportReadGen = requestedReadGeneration
             let exportThemeSeq = themeUpdateSequence
             let defaultFilename = defaultExportFilename(extension: "html")
-            let frozenSettings = ErrorFeedback.preferenceProvider().cachedDiagnosticSettings
+            // R43 Host F-11: Capture consistent settings & uiLanguage from the same cached snapshot.
+            let capturedPrefs = Self.captureConsistentExportPreferences()
+            let frozenSettings = capturedPrefs.settings
+            let frozenUILanguage = capturedPrefs.uiLanguage
             let htmlSettleLock = NSLock()
             var htmlSettled = false
             var htmlTimeoutWorkItem: DispatchWorkItem?
@@ -2857,6 +2878,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         exportThemeSeq: exportThemeSeq,
                         attemptSequence: exportAttemptSeq,
                         frozenSettings: frozenSettings,
+                        frozenUILanguage: frozenUILanguage,
                         webView: webView,
                         window: win ?? webView.window,
                         defaultFilename: defaultFilename
@@ -3005,6 +3027,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     frozenScope: presentation.exportScope,
                     frozenFileURL: presentation.exportFileURL,
                     frozenSettings: presentation.frozenSettings,
+                    frozenUILanguage: presentation.frozenUILanguage,
                     attemptSequence: presentation.attemptSequence,
                     originWebView: webView
                 )
@@ -3021,12 +3044,14 @@ struct MarkdownWebView: NSViewRepresentable {
             defaultFilename: String,
             frozenScope: UUID,
             frozenSettings: [String: Any],
+            frozenUILanguage: String? = nil,
             fileWriter: ((String, URL, @escaping (Result<Void, Error>) -> Void) -> Void)? = nil,
             beforeWriteHook: ((URL) -> Void)? = nil,
             savePanelProvider: ((String, @escaping (URL?) -> Void) -> Void)? = nil,
             replaceConfirmationProvider: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)? = nil
         ) {
             let expectedBytes = Data(htmlString.utf8)
+            let resolvedFrozenLanguage = frozenUILanguage ?? (frozenSettings["uiLanguage"] as? String)
             let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
             DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { isSuperseded, expectation, selfPubRev, releaseQueue in
                 if isSuperseded() {
@@ -3045,9 +3070,11 @@ struct MarkdownWebView: NSViewRepresentable {
                                 error: error,
                                 scope: frozenScope,
                                 stage: "write-html",
-                                settingsOverrides: frozenSettings
+                                useCachedPreferences: true,
+                                frozenUILanguage: resolvedFrozenLanguage,
+                                frozenSettings: frozenSettings
                             )
-                            ErrorFeedback.present(retryIncident, recoveryTitle: "Choose Another Folder", recovery: {
+                            let retryOutgoing: () -> Void = {
                                 let chooseRetryURL: (@escaping (URL?) -> Void) -> Void
                                 if let savePanelProvider {
                                     chooseRetryURL = { cb in savePanelProvider(defaultFilename, cb) }
@@ -3069,13 +3096,43 @@ struct MarkdownWebView: NSViewRepresentable {
                                         defaultFilename: defaultFilename,
                                         frozenScope: frozenScope,
                                         frozenSettings: frozenSettings,
+                                        frozenUILanguage: resolvedFrozenLanguage,
                                         fileWriter: fileWriter,
                                         beforeWriteHook: beforeWriteHook,
                                         savePanelProvider: savePanelProvider,
                                         replaceConfirmationProvider: replaceConfirmationProvider
                                     )
                                 }
-                            })
+                            }
+                            if let pubErr = error as? DestinationPublicationError,
+                               let preservedURL = pubErr.preservedConflictFileURL {
+                                // R43 Host F-01: Surface direct Save/Reveal Preserved Copy alongside
+                                // outgoing snapshot retry without leaking local paths into reports.
+                                let recovery = IncidentNotice.makePreservedConflictRecovery(
+                                    preservedURL: preservedURL,
+                                    isHidden: pubErr.isPreservedConflictHidden,
+                                    defaultFilename: "Preserved-\(defaultFilename)",
+                                    allowedFileTypes: ["html"],
+                                    destinationProvider: Self.preservedConflictDestinationProviderForTesting,
+                                    revealHandler: Self.preservedConflictRevealHandlerForTesting
+                                )
+                                IncidentNotice.preservedConflictObserverForTesting?(
+                                    preservedURL,
+                                    pubErr.isPreservedConflictHidden,
+                                    recovery.title,
+                                    recovery.action
+                                )
+                                ErrorFeedback.present(
+                                    retryIncident,
+                                    guidance: recovery.guidance,
+                                    recoveryTitle: recovery.title,
+                                    recovery: recovery.action,
+                                    secondaryRecoveryTitle: "Choose Another Folder",
+                                    secondaryRecovery: retryOutgoing
+                                )
+                                return
+                            }
+                            ErrorFeedback.present(retryIncident, recoveryTitle: "Choose Another Folder", recovery: retryOutgoing)
                         }
                     }
                 }
@@ -3150,6 +3207,7 @@ struct MarkdownWebView: NSViewRepresentable {
             frozenScope: UUID,
             frozenFileURL: URL?,
             frozenSettings: [String: Any],
+            frozenUILanguage: String? = nil,
             attemptSequence: UInt64,
             originWebView: WKWebView?
         ) {
@@ -3158,6 +3216,7 @@ struct MarkdownWebView: NSViewRepresentable {
             let capturedBeforeHook = beforeHTMLWriteHookForTesting
             let capturedSavePanel = htmlSavePanelProviderForTesting
             let capturedReplaceConfirm = htmlReplaceConfirmationProviderForTesting
+            let resolvedFrozenLanguage = frozenUILanguage ?? (frozenSettings["uiLanguage"] as? String)
             weak let hostWindow = originWebView?.window
             let expectedBytes = Data(htmlString.utf8)
             let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
@@ -3187,7 +3246,9 @@ struct MarkdownWebView: NSViewRepresentable {
                                 error: error,
                                 scope: frozenScope,
                                 stage: "write-html",
-                                settingsOverrides: frozenSettings
+                                useCachedPreferences: true,
+                                frozenUILanguage: resolvedFrozenLanguage,
+                                frozenSettings: frozenSettings
                             )
                             // Retry explicitly writes the ALREADY-CAPTURED snapshot A rather than re-exporting B (H8-32, H9-13).
                             let retrySnapshot: () -> Void = { [weak self, weak originWebView] in
@@ -3214,6 +3275,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                             frozenScope: frozenScope,
                                             frozenFileURL: frozenFileURL,
                                             frozenSettings: frozenSettings,
+                                            frozenUILanguage: resolvedFrozenLanguage,
                                             attemptSequence: attemptSequence,
                                             originWebView: originWebView
                                         )
@@ -3224,6 +3286,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                             defaultFilename: defaultFilename,
                                             frozenScope: frozenScope,
                                             frozenSettings: frozenSettings,
+                                            frozenUILanguage: resolvedFrozenLanguage,
                                             fileWriter: capturedFileWriter,
                                             beforeWriteHook: capturedBeforeHook,
                                             savePanelProvider: capturedSavePanel,
@@ -3231,6 +3294,61 @@ struct MarkdownWebView: NSViewRepresentable {
                                         )
                                     }
                                 }
+                            }
+                            if let pubErr = error as? DestinationPublicationError,
+                               let preservedURL = pubErr.preservedConflictFileURL {
+                                // R43 Host F-01 & F-07: Surface direct Save/Reveal Preserved Copy
+                                // with a distinct conflict notice identity alongside outgoing retry.
+                                weak var attachedNotice: IncidentNotice?
+                                let isHidden = pubErr.isPreservedConflictHidden
+                                let recovery = IncidentNotice.makePreservedConflictRecovery(
+                                    preservedURL: preservedURL,
+                                    isHidden: isHidden,
+                                    defaultFilename: "Preserved-\(defaultFilename)",
+                                    allowedFileTypes: ["html"],
+                                    destinationProvider: Self.preservedConflictDestinationProviderForTesting,
+                                    revealHandler: Self.preservedConflictRevealHandlerForTesting,
+                                    hostWindow: hostWindow,
+                                    onOutcome: { outcome in
+                                        if case .success = outcome, isHidden {
+                                            attachedNotice?.removeFromSuperview()
+                                        }
+                                    }
+                                )
+                                IncidentNotice.preservedConflictObserverForTesting?(
+                                    preservedURL,
+                                    isHidden,
+                                    recovery.title,
+                                    recovery.action
+                                )
+                                if let self,
+                                   let view = originWebView,
+                                   self.currentWebView === view,
+                                   self.currentFileURL == frozenFileURL,
+                                   self.errorRegistry.scope == frozenScope {
+                                    let mounted = IncidentNotice.attach(
+                                        to: view,
+                                        incident: frozenIncident,
+                                        guidance: recovery.guidance,
+                                        recoveryTitle: recovery.title,
+                                        recovery: recovery.action,
+                                        dismissesOnRecovery: false,
+                                        attemptSequence: attemptSequence,
+                                        noticeGroupKey: "\(Self.preservedConflictNoticeGroupPrefix)\(UUID().uuidString)"
+                                    )
+                                    attachedNotice = mounted
+                                    mounted.addSecondaryActionButton(titleKey: "Choose Another Folder", action: retrySnapshot)
+                                } else {
+                                    ErrorFeedback.present(
+                                        frozenIncident,
+                                        guidance: recovery.guidance,
+                                        recoveryTitle: recovery.title,
+                                        recovery: recovery.action,
+                                        secondaryRecoveryTitle: "Choose Another Folder",
+                                        secondaryRecovery: retrySnapshot
+                                    )
+                                }
+                                return
                             }
                             if let self,
                                let view = originWebView,
@@ -4559,12 +4677,16 @@ struct MarkdownWebView: NSViewRepresentable {
                                         || ([.exportHTML, .exportPDF].contains(notice.failureKind) && notice.hasRenderingBlocker)) {
                                 notice.removeFromSuperview()
                             }
-                            // H32-05: When a same-file reload promotes a new incident scope while a
-                            // terminal PDF export failure notice remains visible, keep its frozen
-                            // diagnostics intact and update its primary button to "Export Again".
+                            // H32-05 & R43 Host F-07: When a same-file reload promotes a new incident
+                            // scope while an ordinary terminal PDF export retry notice remains visible,
+                            // keep its frozen diagnostics intact and update its primary button to
+                            // "Export Again" — NEVER relabel preserved-copy rescue notices or active
+                            // commit-waiting banners!
                             for notice in webView.subviews.compactMap({ $0 as? IncidentNotice })
                                 where !notice.isFallbackOverlay
                                     && notice.failureKind == .exportPDF
+                                    && !(notice.noticeGroupKey?.hasPrefix(Self.preservedConflictNoticeGroupPrefix) ?? false)
+                                    && !(notice.noticeGroupKey?.hasPrefix("pdf-commit-") ?? false)
                                     && notice.incidentScope != self.errorRegistry.scope {
                                 notice.updateRecoveryTitleKey("Export Again")
                             }
@@ -5430,7 +5552,10 @@ struct MarkdownWebView: NSViewRepresentable {
             let exportReadGen = requestedReadGeneration
             let exportThemeSeq = themeUpdateSequence
             let exportFileURL = currentFileURL
-            let frozenSettings = ErrorFeedback.preferenceProvider().cachedDiagnosticSettings
+            // R43 Host F-11: Capture consistent settings & uiLanguage from the same cached snapshot.
+            let capturedPrefs = Self.captureConsistentExportPreferences()
+            let frozenSettings = capturedPrefs.settings
+            let frozenUILanguage = capturedPrefs.uiLanguage
             let reopenOverride = pdfReopenDocumentForTesting
             let prepareLock = NSLock()
             var prepareSettled = false
@@ -5461,6 +5586,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     expectedFileURL: exportFileURL,
                     exportScope: exportScope,
                     frozenSettings: frozenSettings,
+                    frozenUILanguage: frozenUILanguage,
                     attemptSequence: pdfAttemptSeq,
                     coordinator: nil,
                     stage: "prepare-export",
@@ -5498,6 +5624,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         expectedFileURL: exportFileURL,
                         exportScope: exportScope,
                         frozenSettings: frozenSettings,
+                        frozenUILanguage: frozenUILanguage,
                         attemptSequence: pdfAttemptSeq,
                         coordinator: nil,
                         stage: "prepare-export",
@@ -5521,6 +5648,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         expectedFileURL: exportFileURL,
                         exportScope: exportScope,
                         frozenSettings: frozenSettings,
+                        frozenUILanguage: frozenUILanguage,
                         attemptSequence: pdfAttemptSeq,
                         coordinator: self,
                         captureAttemptID: captureAttemptID,
@@ -5607,6 +5735,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         expectedFileURL: exportFileURL,
                         exportScope: exportScope,
                         frozenSettings: frozenSettings,
+                        frozenUILanguage: frozenUILanguage,
                         attemptSequence: pdfAttemptSeq,
                         captureAttemptID: captureAttemptID,
                         destinationTicket: pdfDestinationTicket
@@ -5683,6 +5812,7 @@ struct MarkdownWebView: NSViewRepresentable {
             expectedFileURL: URL?,
             exportScope: UUID,
             frozenSettings: [String: Any],
+            frozenUILanguage: String? = nil,
             attemptSequence: UInt64,
             coordinator: Coordinator?,
             captureAttemptID: UUID? = nil,
@@ -5701,58 +5831,66 @@ struct MarkdownWebView: NSViewRepresentable {
                 return
             }
             os_log("exportPDF: NSPrintOperation failed", log: OSLog(subsystem: "com.markdownquicklook.app", category: "MarkdownWebView"), type: .error)
+            let resolvedFrozenLanguage = frozenUILanguage ?? (frozenSettings["uiLanguage"] as? String)
             let incident = ErrorFeedback.capture(
                 .exportPDF,
                 scope: exportScope,
                 stage: stage,
-                settingsOverrides: frozenSettings
+                useCachedPreferences: true,
+                frozenUILanguage: resolvedFrozenLanguage,
+                frozenSettings: frozenSettings
             )
             if let conflict = preservedConflict {
-                let title = conflict.isHidden ? "Save Preserved Copy…" : "Reveal Preserved Copy"
-                let guidance = conflict.isHidden
-                    ? "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it."
-                    : "Another save changed the destination during export. The other saved file was preserved alongside it."
+                // R43 Host F-07 & F-08: Use non-blocking async preserved-file recovery with a
+                // unique conflict notice identity so slow storage never blocks AppKit, overlapping
+                // saves are prevented, the exact notice retires on hidden-copy save success, and
+                // later renders/exports cannot relabel or delete an unresolved rescue action.
                 let preservedURL = conflict.url
                 let isHidden = conflict.isHidden
                 weak var weakWindow = coordinator?.currentWebView?.window
-                let recoverAction: () -> Void = {
-                    if !isHidden {
-                        NSWorkspace.shared.activateFileViewerSelecting([preservedURL])
-                        return
-                    }
-                    let panel = NSSavePanel()
-                    panel.nameFieldStringValue = "Preserved-Copy.pdf"
-                    panel.allowedFileTypes = ["pdf"]
-                    if let w = weakWindow, w.isVisible {
-                        panel.beginSheetModal(for: w) { response in
-                            guard response == .OK, let target = panel.url else { return }
-                            if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
-                                NSWorkspace.shared.activateFileViewerSelecting([preservedURL])
-                            }
-                        }
-                        return
-                    }
-                    if panel.runModal() == .OK, let target = panel.url {
-                        if (try? PrivateFileWriter.savePreservedConflictFile(from: preservedURL, to: target)) == nil {
-                            NSWorkspace.shared.activateFileViewerSelecting([preservedURL])
+                weak var attachedNotice: IncidentNotice?
+                let recovery = IncidentNotice.makePreservedConflictRecovery(
+                    preservedURL: preservedURL,
+                    isHidden: isHidden,
+                    defaultFilename: "Preserved-Copy.pdf",
+                    allowedFileTypes: ["pdf"],
+                    destinationProvider: Self.preservedConflictDestinationProviderForTesting,
+                    revealHandler: Self.preservedConflictRevealHandlerForTesting,
+                    hostWindow: weakWindow,
+                    onOutcome: { outcome in
+                        if case .success = outcome, isHidden {
+                            attachedNotice?.removeFromSuperview()
                         }
                     }
-                }
+                )
+                IncidentNotice.preservedConflictObserverForTesting?(
+                    preservedURL,
+                    isHidden,
+                    recovery.title,
+                    recovery.action
+                )
                 if let coordinator,
                    let view = coordinator.currentWebView,
                    coordinator.currentFileURL == expectedFileURL,
                    coordinator.errorRegistry.scope == exportScope {
-                    IncidentNotice.attach(
+                    let mounted = IncidentNotice.attach(
                         to: view,
                         incident: incident,
-                        guidance: guidance,
-                        recoveryTitle: title,
-                        recovery: recoverAction,
+                        guidance: recovery.guidance,
+                        recoveryTitle: recovery.title,
+                        recovery: recovery.action,
                         dismissesOnRecovery: false,
-                        attemptSequence: attemptSequence
+                        attemptSequence: attemptSequence,
+                        noticeGroupKey: "\(Self.preservedConflictNoticeGroupPrefix)\(UUID().uuidString)"
                     )
+                    attachedNotice = mounted
                 } else {
-                    ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: title, recovery: recoverAction)
+                    ErrorFeedback.present(
+                        incident,
+                        guidance: recovery.guidance,
+                        recoveryTitle: recovery.title,
+                        recovery: recovery.action
+                    )
                 }
                 return
             }
@@ -5812,10 +5950,12 @@ struct MarkdownWebView: NSViewRepresentable {
             expectedFileURL: URL?,
             exportScope: UUID,
             frozenSettings: [String: Any],
+            frozenUILanguage: String? = nil,
             attemptSequence: UInt64,
             captureAttemptID: UUID,
             destinationTicket: DestinationPublicationQueue.Ticket
         ) {
+            let resolvedFrozenLanguage = frozenUILanguage ?? (frozenSettings["uiLanguage"] as? String)
             let reopenOverride = pdfReopenDocumentForTesting
             let arbiter = PDFPublicationArbiter()
             let settleLock = NSLock()
@@ -5826,6 +5966,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 weak var notice: IncidentNotice?
             }
             let commitWarningBox = WeakCommitNoticeBox()
+            let commitWaitingGroupKey = "pdf-commit-\(captureAttemptID.uuidString)"
 
             func claimSettlement() -> Bool {
                 settleLock.lock()
@@ -5838,13 +5979,24 @@ struct MarkdownWebView: NSViewRepresentable {
                 return true
             }
 
-            let settleOutcome: (Bool, String, PDFCancelDeliveryMode) -> Void = { [weak self] succeeded, stage, mode in
+            // R43 Host F-06: Route EVERY terminal PDF outcome — normal completion, preserved
+            // conflict, cancel, and timeout `alreadyCompleted(TerminalResult)` — through ONE
+            // settlement path so the matching `pdf-commit-…` waiting notice is always retired
+            // and preserved displaced-file metadata is never dropped on a deadline race.
+            let settleOutcome: (Bool, String, PDFCancelDeliveryMode, PDFPublicationArbiter.PreservedConflict?) -> Void = { [weak self, weak webView] succeeded, stage, mode, preservedConflict in
                 guard claimSettlement() else { return }
+                let conflictTuple = succeeded ? nil : preservedConflict.map { (url: $0.url, isHidden: $0.isHidden) }
                 let deliver: () -> Void = {
                     // Always retire THIS attempt's commit-in-progress warning on terminal settlement,
-                    // even if the window subsequently renamed or switched documents (H16-11).
+                    // even if the window subsequently renamed or switched documents (H16-11, R43 Host F-06).
                     commitWarningBox.notice?.removeFromSuperview()
                     commitWarningBox.notice = nil
+                    if let view = webView ?? self?.currentWebView {
+                        for n in view.subviews.compactMap({ $0 as? IncidentNotice })
+                            where n.noticeGroupKey == commitWaitingGroupKey {
+                            n.removeFromSuperview()
+                        }
+                    }
                     // Only release capture handle / WebView lifecycle if THIS attempt STILL owns
                     // capture; an already-captured attempt A settling later MUST NOT interfere with B (H15-03).
                     if let self, self.activePDFPrintCancel?.id == captureAttemptID {
@@ -5867,9 +6019,11 @@ struct MarkdownWebView: NSViewRepresentable {
                             expectedFileURL: expectedFileURL,
                             exportScope: exportScope,
                             frozenSettings: frozenSettings,
+                            frozenUILanguage: resolvedFrozenLanguage,
                             attemptSequence: attemptSequence,
                             coordinator: nil,
                             stage: stage,
+                            preservedConflict: conflictTuple,
                             reopenOriginalDocument: reopenOverride
                         )
                     case .detachedLiveSwitch:
@@ -5882,9 +6036,11 @@ struct MarkdownWebView: NSViewRepresentable {
                             expectedFileURL: expectedFileURL,
                             exportScope: exportScope,
                             frozenSettings: frozenSettings,
+                            frozenUILanguage: resolvedFrozenLanguage,
                             attemptSequence: attemptSequence,
                             coordinator: nil,
                             stage: stage,
+                            preservedConflict: conflictTuple,
                             reopenOriginalDocument: reopenOverride
                         )
                     case .inline:
@@ -5894,10 +6050,12 @@ struct MarkdownWebView: NSViewRepresentable {
                             expectedFileURL: expectedFileURL,
                             exportScope: exportScope,
                             frozenSettings: frozenSettings,
+                            frozenUILanguage: resolvedFrozenLanguage,
                             attemptSequence: attemptSequence,
                             coordinator: self,
                             captureAttemptID: captureAttemptID,
                             stage: stage,
+                            preservedConflict: conflictTuple,
                             reopenOriginalDocument: reopenOverride
                         )
                     }
@@ -5914,7 +6072,7 @@ struct MarkdownWebView: NSViewRepresentable {
             // destination ticket, clear `isExportingPDF`, and handle teardown vs switch cleanly (H12-05, H13-10, H14-09, H15-03).
             let cancelPrintAttempt: (Bool) -> Void = { [weak self] isTeardown in
                 let mode: PDFCancelDeliveryMode = isTeardown ? .detachedTeardown : .detachedLiveSwitch
-                switch arbiter.resolveExternalInterrupt() {
+                switch arbiter.resolveExternalInterruptWithResult() {
                 case .cancelledBeforeCommit:
                     settleLock.lock()
                     let cancelFn = runnerCancel
@@ -5922,9 +6080,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     settleLock.unlock()
                     cancelFn?(.cancelled)
                     DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: .cancelled)
-                    settleOutcome(false, "print-pdf", mode)
-                case .alreadyCompleted(let ok):
-                    settleOutcome(ok, "print-pdf", mode)
+                    settleOutcome(false, "print-pdf", mode, nil)
+                case .alreadyCompleted(let result):
+                    settleOutcome(result.succeeded, "print-pdf", mode, result.preservedConflict)
                 case .commitInProgress:
                     // Print capture is already immutable; release THIS attempt's WebView capture
                     // ownership so switching documents never freezes behind slow destination I/O (H14-09, H15-03).
@@ -5941,7 +6099,7 @@ struct MarkdownWebView: NSViewRepresentable {
             // `isExportingPDF` or leaks an outstanding destination ticket (H12-05, H14-09, H15-03, H15-12, H16-10, H16-11).
             let timeoutSeconds = pdfPrintTimeoutForTesting ?? 60.0
             let timeoutItem = DispatchWorkItem { [weak self, weak webView] in
-                switch arbiter.resolveExternalInterrupt() {
+                switch arbiter.resolveExternalInterruptWithResult() {
                 case .cancelledBeforeCommit:
                     settleLock.lock()
                     let cancelFn = runnerCancel
@@ -5951,9 +6109,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     // failure for quit accounting instead of `.cancelled` (H16-10).
                     cancelFn?(.failed)
                     DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: .failed)
-                    settleOutcome(false, "export-timeout", .inline)
-                case .alreadyCompleted(let ok):
-                    settleOutcome(ok, "print-pdf", .inline)
+                    settleOutcome(false, "export-timeout", .inline, nil)
+                case .alreadyCompleted(let result):
+                    settleOutcome(result.succeeded, "print-pdf", .inline, result.preservedConflict)
                 case .commitInProgress:
                     // Destination commit itself stalled past the deadline: release THIS attempt's WebView
                     // ownership, recheck settlement + document + view + scope using the frozen export
@@ -5969,7 +6127,9 @@ struct MarkdownWebView: NSViewRepresentable {
                             .exportPDF,
                             scope: exportScope,
                             stage: "commit-pdf",
-                            settingsOverrides: frozenSettings
+                            useCachedPreferences: true,
+                            frozenUILanguage: resolvedFrozenLanguage,
+                            frozenSettings: frozenSettings
                         )
                         if let self,
                            let originatingWebView = webView,
@@ -5996,7 +6156,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                     self.handleExportPDF()
                                 },
                                 attemptSequence: attemptSequence,
-                                noticeGroupKey: "pdf-commit-\(captureAttemptID.uuidString)"
+                                noticeGroupKey: commitWaitingGroupKey
                             )
                             commitWarningBox.notice = attached
                         } else {
@@ -6035,14 +6195,15 @@ struct MarkdownWebView: NSViewRepresentable {
                     _ = arbiter.tryBeginCommit()
                     releaseCaptureOwnership()
                 }) { success in
-                    _ = arbiter.finishCommit(succeeded: success)
-                    settleOutcome(success, "print-pdf", .inline)
+                    let conflict = success ? nil : arbiter.completedPreservedConflict
+                    _ = arbiter.finishCommit(succeeded: success, preservedConflict: conflict)
+                    settleOutcome(success, "print-pdf", .inline, conflict)
                 }
                 return
             }
             if let testRunner = pdfPrintOperationRunnerForTesting {
                 testRunner(destinationURL, destinationTicket) { success in
-                    settleOutcome(success, "print-pdf", .inline)
+                    settleOutcome(success, "print-pdf", .inline, nil)
                 }
                 return
             }
@@ -6058,8 +6219,8 @@ struct MarkdownWebView: NSViewRepresentable {
             }
 
             let protectedURLs = expectedFileURL.map { [$0] } ?? []
-            var preservedConflict: (url: URL, isHidden: Bool)? = nil
-            // Resolve protected input identity off the main thread inside WebRendererHost.exportPDF (H8-06, H11-03, H12-05, H14-09, H16-10, H28-04, R41 F-05).
+            var preservedConflict: PDFPublicationArbiter.PreservedConflict? = nil
+            // Resolve protected input identity off the main thread inside WebRendererHost.exportPDF (H8-06, H11-03, H12-05, H14-09, H16-10, H28-04, R41 F-05, R43 Host F-06).
             _ = WebRendererHost.exportPDF(
                 from: webView,
                 in: window,
@@ -6086,7 +6247,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     releaseCaptureOwnership()
                 },
                 onPreservedConflict: { url, isHidden in
-                    preservedConflict = (url, isHidden)
+                    preservedConflict = PDFPublicationArbiter.PreservedConflict(url: url, isHidden: isHidden)
                 },
                 onCancelled: { [weak self] in
                     guard claimSettlement() else { return }
@@ -6095,32 +6256,13 @@ struct MarkdownWebView: NSViewRepresentable {
                     printTimeoutWorkItem = nil
                     settleLock.unlock()
                     timeoutWork?.cancel()
+                    commitWarningBox.notice?.removeFromSuperview()
+                    commitWarningBox.notice = nil
                     self?.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                 }
             ) { success in
-                if !success, let conflict = preservedConflict {
-                    guard claimSettlement() else { return }
-                    settleLock.lock()
-                    let timeoutWork = printTimeoutWorkItem
-                    printTimeoutWorkItem = nil
-                    settleLock.unlock()
-                    timeoutWork?.cancel()
-                    Self.deliverTerminalPDFOutcome(
-                        succeeded: false,
-                        destinationName: destinationURL.lastPathComponent,
-                        expectedFileURL: expectedFileURL,
-                        exportScope: exportScope,
-                        frozenSettings: frozenSettings,
-                        attemptSequence: attemptSequence,
-                        coordinator: self,
-                        captureAttemptID: captureAttemptID,
-                        stage: "print-pdf",
-                        preservedConflict: conflict,
-                        reopenOriginalDocument: reopenOverride
-                    )
-                    return
-                }
-                settleOutcome(success, "print-pdf", .inline)
+                let conflict = success ? nil : (preservedConflict ?? arbiter.completedPreservedConflict)
+                settleOutcome(success, "print-pdf", .inline, conflict)
             }
         }
 
@@ -6652,7 +6794,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                     onFinished: finishClickTrack
                                 )
                             case .success(let resolved):
-                                let openWithOriginCanonical: (String) -> Void = { [weak self] originCanonical in
+                                let openWithOriginCanonical: (String?) -> Void = { [weak self] originCanonical in
                                     guard let self,
                                           self.errorRegistry.scope == expectedScope,
                                           self.currentFileURL == fileURL else {
@@ -6666,10 +6808,10 @@ struct MarkdownWebView: NSViewRepresentable {
                                         finishClickTrack()
                                         return
                                     }
-                                    if self.currentCanonicalFilePath == nil {
+                                    if let originCanonical, self.currentCanonicalFilePath == nil {
                                         self.currentCanonicalFilePath = originCanonical
                                     }
-                                    let originState = ReadingJourneyStore.shared.state(canonicalPath: originCanonical) ?? .initial
+                                    let originState = originCanonical.flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) } ?? .initial
                                     let targetCanonical = resolved.canonicalPath
                                     // H27-12 & H-08: Sequence local link opens through the SAME
                                     // 3-store arrival helper WITH `requestedPath` so omitted older
@@ -6730,6 +6872,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                                     return
                                                 }
                                                 if let self,
+                                                   let originCanonical,
                                                    self.errorRegistry.scope == expectedScope,
                                                    self.currentFileURL == fileURL {
                                                     ReadingJourneyStore.shared.followedLink(
@@ -6756,14 +6899,53 @@ struct MarkdownWebView: NSViewRepresentable {
                                         }
                                     }
                                 }
-                                if let cachedOriginCanonical {
-                                    openWithOriginCanonical(cachedOriginCanonical)
+                                // R43 Host F-09: Re-check live cache and otherwise reuse the
+                                // coalesced canonical lookup under a bounded deadline so a stalled
+                                // origin volume opens the healthy resolved target on expiry without
+                                // leaking click tracking or blocking `positionResolutionIOQueue`.
+                                if let liveOriginCanonical = self.currentCanonicalFilePath ?? cachedOriginCanonical {
+                                    openWithOriginCanonical(liveOriginCanonical)
                                 } else {
-                                    self.positionResolutionIOQueue.async {
-                                        let originCanon = DocumentOpenSupport.canonicalPhysicalPath(for: fileURL)
-                                        DispatchQueue.main.async {
-                                            openWithOriginCanonical(originCanon)
+                                    let capturedOriginIdentityGen = self.documentURLIdentityGeneration
+                                    let originTimeout = max(0.05, self.linkOriginCanonicalTimeoutForTesting ?? 0.75)
+                                    let originResolver = self.canonicalPathResolverForTesting ?? { DocumentOpenSupport.canonicalPhysicalPath(for: $0) }
+                                    var originSettled = false
+                                    var originWaiterID: UUID? = nil
+                                    var originTimeoutWork: DispatchWorkItem? = nil
+                                    let settleOriginOnce: (String?) -> Void = { [weak self] resolvedOrigin in
+                                        guard !originSettled else { return }
+                                        originSettled = true
+                                        originTimeoutWork?.cancel()
+                                        originTimeoutWork = nil
+                                        if let wid = originWaiterID {
+                                            originWaiterID = nil
+                                            self?.cancelCanonicalLookupWaiter(wid, for: fileURL, identityGeneration: capturedOriginIdentityGen)
                                         }
+                                        openWithOriginCanonical(resolvedOrigin)
+                                    }
+                                    let timerWork = DispatchWorkItem {
+                                        settleOriginOnce(nil)
+                                    }
+                                    originTimeoutWork = timerWork
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + originTimeout, execute: timerWork)
+                                    originWaiterID = self.requestCoalescedCanonicalPathLookup(
+                                        for: fileURL,
+                                        identityGeneration: capturedOriginIdentityGen,
+                                        onCancel: {
+                                            DispatchQueue.main.async {
+                                                settleOriginOnce(nil)
+                                            }
+                                        },
+                                        resolver: originResolver
+                                    ) { resolvedOrigin in
+                                        DispatchQueue.main.async {
+                                            settleOriginOnce(resolvedOrigin)
+                                        }
+                                    }
+                                    if originWaiterID == nil {
+                                        // Canonical lookup pool is saturated by a stalled volume:
+                                        // proceed immediately with the already-resolved target!
+                                        settleOriginOnce(nil)
                                     }
                                 }
                             }

@@ -2114,17 +2114,57 @@ enum ErrorFeedback {
     static var alertPresenterForTesting: ((ErrorIncident, String?, String?, (() -> Void)?) -> Void)?
     /// Optional draft-aware test hook preserving exact `IncidentDraft` identity across retries (H-04).
     static var alertDraftPresenterForTesting: ((IncidentDraft, String?, String?, (() -> Void)?) -> Void)?
+    /// Optional test observer capturing any secondary recovery action passed to `present(...)` (R43 Host F-01).
+    static var secondaryRecoveryObserverForTesting: ((ErrorIncident, String, @escaping () -> Void) -> Void)?
 
-    static func present(_ incident: ErrorIncident, title: String? = nil, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
+    static func present(
+        _ incident: ErrorIncident,
+        title: String? = nil,
+        guidance: String? = nil,
+        recoveryTitle: String? = nil,
+        recovery: (() -> Void)? = nil,
+        secondaryRecoveryTitle: String? = nil,
+        secondaryRecovery: (() -> Void)? = nil
+    ) {
         let draft = cachedDraft(for: incident.id) ?? IncidentDraft(incident)
-        present(draft, title: title, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery)
+        present(
+            draft,
+            title: title,
+            guidance: guidance,
+            recoveryTitle: recoveryTitle,
+            recovery: recovery,
+            secondaryRecoveryTitle: secondaryRecoveryTitle,
+            secondaryRecovery: secondaryRecovery
+        )
     }
 
-    static func present(_ draft: IncidentDraft, title: String? = nil, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil) {
+    static func present(
+        _ draft: IncidentDraft,
+        title: String? = nil,
+        guidance: String? = nil,
+        recoveryTitle: String? = nil,
+        recovery: (() -> Void)? = nil,
+        secondaryRecoveryTitle: String? = nil,
+        secondaryRecovery: (() -> Void)? = nil
+    ) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { present(draft, title: title, guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery) }; return
+            DispatchQueue.main.async {
+                present(
+                    draft,
+                    title: title,
+                    guidance: guidance,
+                    recoveryTitle: recoveryTitle,
+                    recovery: recovery,
+                    secondaryRecoveryTitle: secondaryRecoveryTitle,
+                    secondaryRecovery: secondaryRecovery
+                )
+            }
+            return
         }
         let incident = draft.incident
+        if let secondaryRecoveryTitle, let secondaryRecovery {
+            secondaryRecoveryObserverForTesting?(incident, secondaryRecoveryTitle, secondaryRecovery)
+        }
         if let draftHook = alertDraftPresenterForTesting {
             draftHook(draft, guidance, recoveryTitle, recovery)
             return
@@ -2136,7 +2176,10 @@ enum ErrorFeedback {
         let alert = NSAlert()
         alert.messageText = text(title ?? incident.displayTitle)
         alert.informativeText = text(guidance ?? incident.guidance)
+        let hasPrimary = (recoveryTitle != nil && recovery != nil)
+        let hasSecondary = (secondaryRecoveryTitle != nil && secondaryRecovery != nil)
         if let recoveryTitle, recovery != nil { alert.addButton(withTitle: text(recoveryTitle)) }
+        if let secondaryRecoveryTitle, secondaryRecovery != nil { alert.addButton(withTitle: text(secondaryRecoveryTitle)) }
         alert.addButton(withTitle: text("Report This Problem"))
         alert.addButton(withTitle: text("Close"))
         // QS-09: Prepare default summary notes BEFORE showing review controls so users see the
@@ -2144,8 +2187,10 @@ enum ErrorFeedback {
         draft.prepareDefaultContent()
         alert.accessoryView = IncidentFeedbackControls(draft: draft)
         let response = alert.runModal()
-        let reportIndex = recovery == nil || recoveryTitle == nil ? 0 : 1
         let selected = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        let primaryIndex: Int? = hasPrimary ? 0 : nil
+        let secondaryIndex: Int? = hasSecondary ? (hasPrimary ? 1 : 0) : nil
+        let reportIndex = (hasPrimary ? 1 : 0) + (hasSecondary ? 1 : 0)
         // Complete the original modal before presenting an editor or browser handoff.
         if selected == reportIndex {
             // Q30-04 & Q30-16: Freeze default notes BEFORE the first broker dispatch so an untouched
@@ -2166,8 +2211,11 @@ enum ErrorFeedback {
                     showDraft(pendingDraft, failed: false, trackingPending: true)
                 }
             )
+        } else if let primaryIndex, selected == primaryIndex {
+            recovery?()
+        } else if let secondaryIndex, selected == secondaryIndex {
+            secondaryRecovery?()
         }
-        else if selected == 0 && reportIndex == 1 { recovery?() }
     }
 
     static func showDraft(

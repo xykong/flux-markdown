@@ -25,7 +25,19 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     private let pollStateLock = NSLock()
     private var activeGeneration = UUID()
     private var pendingPollWorkItem: DispatchWorkItem?
-    private var completion: ((Outcome) -> Void)?
+    /// R43 Host F-13: Immutable terminal snapshot freezing outcome and query failure status
+    /// together at completion so a subsequent run starting during async cleanup cannot overwrite
+    /// the prior run's error code.
+    struct RunResult: Equatable {
+        let outcome: Outcome
+        let queryFailureStatus: Int32?
+    }
+
+    private var completion: ((RunResult) -> Void)?
+    /// R43 Host F-13: Serialized deferred presentations for completed runs whose cleanup finished
+    /// while a subsequent run is already active, preventing an earlier run's alert from interrupting
+    /// the active run while still guaranteeing delivery once idle.
+    private var deferredPresentations: [() -> Void] = []
     private var attempts = 0
     private var completedQueryCount = 0
     private var lastQueryCompleted = false
@@ -71,11 +83,17 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func startWithOutcome(probeToken: UUID = UUID(), completion: @escaping (Outcome) -> Void) {
+        startWithResult(probeToken: probeToken) { result in
+            completion(result.outcome)
+        }
+    }
+
+    func startWithResult(probeToken: UUID = UUID(), completion: @escaping (RunResult) -> Void) {
         // Distinguish an already-running self-test from a failure so re-triggering brings the
         // active test window forward instead of presenting a false failure alert (H5-32).
         guard self.completion == nil else {
             _ = bringToFrontIfRunning()
-            completion(.alreadyRunning)
+            completion(RunResult(outcome: .alreadyRunning, queryFailureStatus: nil))
             return
         }
         isRunning = true
@@ -246,9 +264,21 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         pending?.cancel()
     }
 
-    private func cleanupDirectoryOffMainAndComplete(_ dirToRemove: URL?, completion: ((Outcome) -> Void)?, outcome: Outcome) {
+    private func flushDeferredPresentationsIfIdle() {
+        while !isRunning, !deferredPresentations.isEmpty {
+            let next = deferredPresentations.removeFirst()
+            next()
+        }
+    }
+
+    private func cleanupDirectoryOffMainAndComplete(
+        _ dirToRemove: URL?,
+        completion: ((RunResult) -> Void)?,
+        result: RunResult
+    ) {
         guard let dirToRemove else {
-            completion?(outcome)
+            completion?(result)
+            flushDeferredPresentationsIfIdle()
             return
         }
         let removeDir = removeDirectoryForTesting ?? { url in
@@ -267,17 +297,19 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             }
         }
         let once = CleanupOnceBox()
-        let deadlineItem = DispatchWorkItem {
+        let deadlineItem = DispatchWorkItem { [weak self] in
             guard once.claim() else { return }
-            completion?(outcome)
+            completion?(result)
+            self?.flushDeferredPresentationsIfIdle()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + cleanupTimeout, execute: deadlineItem)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             try? removeDir(dirToRemove)
             guard once.claim() else { return }
             deadlineItem.cancel()
             DispatchQueue.main.async {
-                completion?(outcome)
+                completion?(result)
+                self?.flushDeferredPresentationsIfIdle()
             }
         }
     }
@@ -299,7 +331,11 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         let dirToRemove = directory
         directory = nil
         preparedExtensionInfo = nil
-        cleanupDirectoryOffMainAndComplete(dirToRemove, completion: completion, outcome: .cancelled)
+        cleanupDirectoryOffMainAndComplete(
+            dirToRemove,
+            completion: completion,
+            result: RunResult(outcome: .cancelled, queryFailureStatus: nil)
+        )
     }
 
     private func poll() {
@@ -386,6 +422,9 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
 
     private func finish(_ outcome: Outcome) {
         let completion = self.completion; self.completion = nil
+        // R43 Host F-13: Freeze the query failure status alongside outcome BEFORE resetting
+        // `isRunning` so a second run starting during async cleanup cannot mutate Run A's result.
+        let frozenResult = RunResult(outcome: outcome, queryFailureStatus: self.lastQueryFailureStatus)
         isRunning = false
         invalidateActiveGenerationAndCancelScheduledPoll()
         preview?.close(); preview = nil
@@ -431,7 +470,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         case .alreadyRunning, .cancelled:
             break
         }
-        cleanupDirectoryOffMainAndComplete(dirToRemove, completion: completion, outcome: outcome)
+        cleanupDirectoryOffMainAndComplete(dirToRemove, completion: completion, result: frozenResult)
     }
 
     /// Test hook to simulate an active run without launching QLPreviewView or writing UserDefaults.
@@ -442,49 +481,64 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
 
     func show(presentFailure: ((ErrorIncident) -> Void)? = nil) {
         if bringToFrontIfRunning() { return }
-        startWithOutcome { outcome in
-            switch outcome {
+        startWithResult { [weak self] result in
+            guard let self else { return }
+            switch result.outcome {
             case .alreadyRunning, .cancelled:
                 return
-            case .setupFailed:
-                let incident = ErrorFeedback.capture(.quickLook, reason: .resourceUnavailable, stage: "self-test-setup", useCachedPreferences: true)
-                let guidance = NSLocalizedString(
-                    "The Quick Look self-test could not create its fixture or preview window. Verify FluxMarkdown is installed in Applications and try again.",
-                    comment: "QuickLook self-test setup failure guidance"
-                )
-                if let presentFailure {
-                    presentFailure(incident)
-                } else {
-                    ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: "Try Again", recovery: { self.show() })
+            case .setupFailed, .evidenceUnavailable, .unconfirmed, .passed:
+                break
+            }
+            let deliverPresentation: () -> Void = { [weak self] in
+                guard let self else { return }
+                switch result.outcome {
+                case .alreadyRunning, .cancelled:
+                    return
+                case .setupFailed:
+                    let incident = ErrorFeedback.capture(.quickLook, reason: .resourceUnavailable, stage: "self-test-setup", useCachedPreferences: true)
+                    let guidance = NSLocalizedString(
+                        "The Quick Look self-test could not create its fixture or preview window. Verify FluxMarkdown is installed in Applications and try again.",
+                        comment: "QuickLook self-test setup failure guidance"
+                    )
+                    if let presentFailure {
+                        presentFailure(incident)
+                    } else {
+                        ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: "Try Again", recovery: { self.show() })
+                    }
+                case .evidenceUnavailable:
+                    let queryError: Error? = result.queryFailureStatus.map { code in
+                        if code == -15 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
+                        if code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
+                        return NSError(domain: "other", code: Int(code))
+                    }
+                    let incident = ErrorFeedback.capture(.quickLook, error: queryError, reason: .operationFailed, stage: "self-test-log-unavailable", useCachedPreferences: true)
+                    let guidance = NSLocalizedString(
+                        "FluxMarkdown could not query macOS Quick Look logs to verify rendering. Test Quick Look manually by selecting a Markdown file in Finder and pressing Space.",
+                        comment: "QuickLook self-test evidence unavailable guidance"
+                    )
+                    if let presentFailure {
+                        presentFailure(incident)
+                    } else {
+                        ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: "Try Again", recovery: { self.show() })
+                    }
+                case .unconfirmed:
+                    let incident = ErrorFeedback.capture(.quickLook, stage: "self-test-unconfirmed", useCachedPreferences: true)
+                    if let presentFailure {
+                        presentFailure(incident)
+                    } else {
+                        ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: { self.show() })
+                    }
+                case .passed:
+                    let alert = NSAlert()
+                    alert.messageText = NSLocalizedString("Quick Look preview verified", comment: "QuickLook probe result")
+                    alert.informativeText = NSLocalizedString("The installed extension rendered the test document.", comment: "QuickLook probe guidance")
+                    alert.runModal()
                 }
-            case .evidenceUnavailable:
-                let queryError: Error? = self.lastQueryFailureStatus.map { code in
-                    if code == -15 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
-                    if code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
-                    return NSError(domain: "other", code: Int(code))
-                }
-                let incident = ErrorFeedback.capture(.quickLook, error: queryError, reason: .operationFailed, stage: "self-test-log-unavailable", useCachedPreferences: true)
-                let guidance = NSLocalizedString(
-                    "FluxMarkdown could not query macOS Quick Look logs to verify rendering. Test Quick Look manually by selecting a Markdown file in Finder and pressing Space.",
-                    comment: "QuickLook self-test evidence unavailable guidance"
-                )
-                if let presentFailure {
-                    presentFailure(incident)
-                } else {
-                    ErrorFeedback.present(incident, guidance: guidance, recoveryTitle: "Try Again", recovery: { self.show() })
-                }
-            case .unconfirmed:
-                let incident = ErrorFeedback.capture(.quickLook, stage: "self-test-unconfirmed", useCachedPreferences: true)
-                if let presentFailure {
-                    presentFailure(incident)
-                } else {
-                    ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: { self.show() })
-                }
-            case .passed:
-                let alert = NSAlert()
-                alert.messageText = NSLocalizedString("Quick Look preview verified", comment: "QuickLook probe result")
-                alert.informativeText = NSLocalizedString("The installed extension rendered the test document.", comment: "QuickLook probe guidance")
-                alert.runModal()
+            }
+            if self.isRunning {
+                self.deferredPresentations.append(deliverPresentation)
+            } else {
+                deliverPresentation()
             }
         }
     }

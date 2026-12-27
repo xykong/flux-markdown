@@ -56,12 +56,24 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     /// Per-attempt frozen report save failure with bounded memory / private spill overflow,
     /// deduplication, and frozen contextual feedback draft captured at failure time (H18-14, H19-04, H19-12, H20-05, H20-06, H22-45, H22-46).
+    /// R43 Host F-01: Local-only recovery action for a displaced competing file preserved on disk
+    /// when atomic replacement detects a post-approval destination change and rollback fails.
+    struct PreservedConflictRecovery: Identifiable, Equatable {
+        let id: UUID
+        let preservedURL: URL
+        let isHidden: Bool
+        let defaultFilename: String
+        let titleKey: String
+        let guidanceKey: String
+        var isSaving: Bool = false
+    }
+
     struct FailedReportSave: Identifiable {
         let id: UUID
         let originIncidentID: UUID
-        let originNotesRevision: UInt64
-        let originDiagnosticsRevision: UInt64
-        let originDiagnosticsContentRevision: UInt64
+        var originNotesRevision: UInt64
+        var originDiagnosticsRevision: UInt64
+        var originDiagnosticsContentRevision: UInt64
         var originSaveRequestID: UInt64
         var snapshot: String
         let snapshotDigestSHA256: String
@@ -750,6 +762,100 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     @Published var status = ""
     @Published private(set) var statusKey: String? = nil
     @Published private(set) var settingsHistoryClearFailure: IncidentDraft? = nil
+    @Published private(set) var preservedConflictRecoveries: [PreservedConflictRecovery] = []
+    /// R43 Host F-01: Test hooks for preserved displaced-file recovery actions in FeedbackView.
+    static var preservedConflictDestinationProviderForTesting: (() -> URL?)?
+    static var preservedConflictRevealHandlerForTesting: ((URL) -> Void)?
+
+    /// Records a local-only Save/Reveal Preserved Copy recovery action when atomic report
+    /// publication throws `DestinationPublicationError.destinationChangedPreservingFile` (R43 Host F-01).
+    func recordPreservedConflictIfNeeded(from error: Error?, defaultFilename: String) {
+        guard let pubErr = error as? DestinationPublicationError,
+              let preservedURL = pubErr.preservedConflictFileURL else { return }
+        let isHidden = pubErr.isPreservedConflictHidden
+        let normalized = preservedURL.standardizedFileURL
+        let titleKey = isHidden ? "Save Preserved Copy…" : "Reveal Preserved Copy"
+        let guidanceKey = isHidden
+            ? "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it."
+            : "Another save changed the destination during export. The other saved file was preserved alongside it."
+        if let existingIdx = preservedConflictRecoveries.firstIndex(where: { $0.preservedURL.standardizedFileURL == normalized }) {
+            let wasSaving = preservedConflictRecoveries[existingIdx].isSaving
+            preservedConflictRecoveries[existingIdx] = PreservedConflictRecovery(
+                id: preservedConflictRecoveries[existingIdx].id,
+                preservedURL: preservedURL,
+                isHidden: isHidden,
+                defaultFilename: "Preserved-\(defaultFilename)",
+                titleKey: titleKey,
+                guidanceKey: guidanceKey,
+                isSaving: wasSaving
+            )
+            return
+        }
+        preservedConflictRecoveries.insert(
+            PreservedConflictRecovery(
+                id: UUID(),
+                preservedURL: preservedURL,
+                isHidden: isHidden,
+                defaultFilename: "Preserved-\(defaultFilename)",
+                titleKey: titleKey,
+                guidanceKey: guidanceKey
+            ),
+            at: 0
+        )
+    }
+
+    func performPreservedConflictRecovery(
+        _ id: UUID,
+        destinationProvider: (() -> URL?)? = nil,
+        revealHandler: ((URL) -> Void)? = nil,
+        completion: ((Result<URL, Error>) -> Void)? = nil
+    ) {
+        guard let idx = preservedConflictRecoveries.firstIndex(where: { $0.id == id }) else { return }
+        let entry = preservedConflictRecoveries[idx]
+        guard !entry.isSaving else { return }
+        let reveal = revealHandler ?? Self.preservedConflictRevealHandlerForTesting ?? { url in
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+        if !entry.isHidden {
+            reveal(entry.preservedURL)
+            completion?(.success(entry.preservedURL))
+            return
+        }
+        let chosenURL: URL?
+        if let provider = destinationProvider ?? Self.preservedConflictDestinationProviderForTesting {
+            chosenURL = provider()
+        } else {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = entry.defaultFilename
+            panel.allowedFileTypes = ["md"]
+            chosenURL = (panel.runModal() == .OK) ? panel.url : nil
+        }
+        guard let target = chosenURL else { return }
+        preservedConflictRecoveries[idx].isSaving = true
+        let preservedURL = entry.preservedURL
+        PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion?(result.map { target })
+                    return
+                }
+                if let currentIdx = self.preservedConflictRecoveries.firstIndex(where: { $0.id == id }) {
+                    self.preservedConflictRecoveries[currentIdx].isSaving = false
+                    switch result {
+                    case .success:
+                        self.preservedConflictRecoveries.remove(at: currentIdx)
+                    case .failure:
+                        reveal(preservedURL)
+                    }
+                }
+                completion?(result.map { target })
+            }
+        }
+    }
+
+    func dismissPreservedConflictRecovery(_ id: UUID) {
+        preservedConflictRecoveries.removeAll { $0.id == id }
+    }
     @Published var includeClearFailureDiagnostics = true {
         didSet {
             settingsHistoryClearFailure?.includeDiagnostics = includeClearFailureDiagnostics
@@ -2025,6 +2131,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     }
                     completion?(true)
                 } else {
+                    self.recordPreservedConflictIfNeeded(from: writeError, defaultFilename: defaultFilename)
                     self.appendFailedReportSave(
                         FailedReportSave(
                             id: UUID(),
@@ -2061,7 +2168,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     private func recordFailedSpillCleanupFailure(url: URL, error: Error) {
         if !failedSpillCleanupFailures.contains(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) {
-            let incident = ErrorFeedback.capture(.fileSave, error: error, reason: .operationFailed, stage: ErrorIncident.Stage.failedSaveSpillCleanup)
+            let incident = ErrorFeedback.capture(.fileSave, error: error, reason: .operationFailed, stage: ErrorIncident.Stage.failedSaveSpillCleanup, useCachedPreferences: true)
             let draft = IncidentDraft(incident)
             draft.includeDocument = false
             draft.materialContext = nil
@@ -4172,13 +4279,37 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         )
     }
 
+    /// R43 Host F-04: Rescans saved drafts while explicitly re-probing the active missing
+    /// recovered draft ID (inside its retained materials editor if open, or via bounded targeted
+    /// read with local-edit guards) while keeping the general inventory exclusion rule intact.
+    func rescanMissingRecoveredDraft(for incidentID: UUID? = nil, completion: ((Bool) -> Void)? = nil) {
+        let targetID = incidentID ?? trackingIncident.id
+        reconcileRecoveredUnsentMaterialDraftsOnLaunch()
+        if FeedbackMaterialWindow.retrySpillRestoreIfOpen(for: targetID) {
+            if recoveredDraftLoadFailures[targetID] != nil {
+                recoveredDraftFailureIncludeDiagnosticsByID[targetID] = recoveredDraftLoadFailures[targetID]?.includeDiagnostics
+                recoveredDraftLoadFailures.removeValue(forKey: targetID)
+                loadingRecoveredDraftIDs.insert(targetID)
+                if trackingIncident.id == targetID {
+                    setManagedStatusKey("Restoring saved draft…")
+                }
+            }
+            completion?(true)
+            return
+        }
+        retryLoadingRecoveredDraft(for: targetID, completion: completion)
+    }
+
     /// Adopts recovered notes/diagnostics metadata loaded from a spilled `FeedbackMaterialWindow`
     /// back into the parent store — updating EITHER the active draft OR a matching archived draft
     /// when the user switched reports before recovery finished, gating discard checks strictly on
     /// the target incident and rebasing locally edited fields above loaded disk revisions
-    /// (`H32-02`, `H-05`, `H-06`, `R41 F-16`, `R42 Host F-01`, `R42 Host F-06`).
+    /// (`H32-02`, `H-05`, `H-06`, `R41 F-16`, `R42 Host F-01`, `R42 Host F-06`, `R43 Host F-05`).
     @discardableResult
-    func adoptRecoveredMaterialMetadataIfUnedited(from recoveredDraft: IncidentDraft) -> Bool {
+    func adoptRecoveredMaterialMetadataIfUnedited(
+        from recoveredDraft: IncidentDraft,
+        statusKeyOverride: String? = nil
+    ) -> Bool {
         let targetID = recoveredDraft.incident.id
         guard !(isDiscardingDraft && discardingIncidentID == targetID) else { return false }
         let maxRev = max(
@@ -4240,7 +4371,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             isApplyingGeneratedDiagnostics = false
             isRestoringOrResetting = false
             if wasLoadingRecovered {
-                setManagedStatusKey("Previous draft restored.")
+                setManagedStatusKey(statusKeyOverride ?? "Previous draft restored.")
             }
             if rebasedLocalField {
                 notifyOpenMaterialsWindow()
@@ -5545,11 +5676,18 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
         var duplicateVerifyReq: DuplicateSpillVerifyRequest? = nil
         if let existingIdx = failedReportSaves.firstIndex(where: matchesSamePayload) {
-            // H33-17: Deduplicate stored body while updating row metadata atomically to the latest
-            // destination, request ID, and failure incident (preserving user's diagnostics choice).
+            // H33-17 & R43 Host F-12: Deduplicate stored body while updating row metadata and
+            // origin revisions atomically to the latest superseding attempt so retrying an
+            // identical A -> B -> A failure clears the parent failure status on success while
+            // never letting an out-of-order older failure rewind newer revisions.
             let preservedIncludeDiag = failedReportSaves[existingIdx].includeFailureDiagnostics
             failedReportSaves[existingIdx].defaultFilename = entry.defaultFilename
-            failedReportSaves[existingIdx].originSaveRequestID = entry.originSaveRequestID
+            if entry.originSaveRequestID >= failedReportSaves[existingIdx].originSaveRequestID {
+                failedReportSaves[existingIdx].originNotesRevision = entry.originNotesRevision
+                failedReportSaves[existingIdx].originDiagnosticsRevision = entry.originDiagnosticsRevision
+                failedReportSaves[existingIdx].originDiagnosticsContentRevision = entry.originDiagnosticsContentRevision
+                failedReportSaves[existingIdx].originSaveRequestID = entry.originSaveRequestID
+            }
             failedReportSaves[existingIdx].error = entry.error
             entry.failureDraft.includeDiagnostics = preservedIncludeDiag
             failedReportSaves[existingIdx].failureDraft = entry.failureDraft
@@ -5603,10 +5741,16 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
         if let overflowIdx = overflowFailedReportSaves.firstIndex(where: matchesSamePayload) {
             var existing = overflowFailedReportSaves.remove(at: overflowIdx)
-            // H33-17: Update promoted overflow duplicate atomically to the latest destination & error.
+            // H33-17 & R43 Host F-12: Update promoted overflow duplicate atomically to the latest
+            // origin revisions, destination & error without rewinding newer attempts.
             let preservedIncludeDiag = existing.includeFailureDiagnostics
             existing.defaultFilename = entry.defaultFilename
-            existing.originSaveRequestID = entry.originSaveRequestID
+            if entry.originSaveRequestID >= existing.originSaveRequestID {
+                existing.originNotesRevision = entry.originNotesRevision
+                existing.originDiagnosticsRevision = entry.originDiagnosticsRevision
+                existing.originDiagnosticsContentRevision = entry.originDiagnosticsContentRevision
+                existing.originSaveRequestID = entry.originSaveRequestID
+            }
             existing.error = entry.error
             entry.failureDraft.includeDiagnostics = preservedIncludeDiag
             existing.failureDraft = entry.failureDraft
@@ -5811,9 +5955,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         )
     }
 
+    /// R43 Host F-14: Shared page size for overflowed failed report saves so the button count
+    /// matches the exact number of rows revealed per click.
+    static let olderFailedReportSavesPageSize = 8
+
+    var nextOlderFailedReportSavesRevealCount: Int {
+        min(overflowFailedReportSaves.count, Self.olderFailedReportSavesPageSize)
+    }
+
     /// Surfaces at most `pageSize` (default 8) overflowed older failed report saves per activation
-    /// so large failure queues stay paged and responsive (H20-06, H22-46).
-    func revealOlderFailedReportSaves(pageSize: Int = 8) {
+    /// so large failure queues stay paged and responsive (H20-06, H22-46, R43 Host F-14).
+    func revealOlderFailedReportSaves(pageSize: Int = GeneralFeedbackDraftStore.olderFailedReportSavesPageSize) {
         guard !overflowFailedReportSaves.isEmpty else { return }
         let countToReveal = min(max(1, pageSize), overflowFailedReportSaves.count)
         let startIndex = overflowFailedReportSaves.count - countToReveal
@@ -6232,18 +6384,27 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     }
                 }
                 let ok: Bool
+                let writeError: Error?
                 let savedRev: BoundedFileReader.FileRevisionSnapshot?
                 switch writeResult {
                 case .success(let rev):
                     ok = true
+                    writeError = nil
                     savedRev = rev
-                case .failure:
+                case .failure(let err):
                     ok = false
+                    writeError = err
                     savedRev = nil
                 }
                 releaseQueue(ok ? .succeeded : .failed, savedRev)
                 Task { @MainActor [weak self] in
                     guard let self else { finishRetry(false); return }
+                    if !ok {
+                        self.recordPreservedConflictIfNeeded(
+                            from: writeError,
+                            defaultFilename: url.lastPathComponent.isEmpty ? liveEntry.defaultFilename : url.lastPathComponent
+                        )
+                    }
                     // H34-03: Only the latest retry request for `id` may retire the recovery row
                     // or update its status; an earlier slow write to A must never remove the row
                     // and silently cancel a newer confirmed Save Elsewhere to B.
@@ -7042,8 +7203,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
             return true
         } else {
-            // H22-45: Freeze incident context & snapshot immediately at copy failure!
-            let incident = ErrorFeedback.capture(.copy, reason: .operationFailed, stage: "report-copy")
+            // H22-45 & R43 Host F-10: Freeze incident context & snapshot immediately using cached preferences.
+            let incident = ErrorFeedback.capture(.copy, reason: .operationFailed, stage: "report-copy", useCachedPreferences: true)
             let failureDraft = IncidentDraft(incident)
             failureDraft.includeDocument = false
             failureDraft.materialContext = nil
@@ -7091,7 +7252,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 : "GitHub opened. Review the form and submit when ready.")
             return true
         } else {
-            let incident = ErrorFeedback.capture(.browser, reason: .operationFailed, stage: "report-browser")
+            let incident = ErrorFeedback.capture(.browser, reason: .operationFailed, stage: "report-browser", useCachedPreferences: true)
             let failureDraft = IncidentDraft(incident)
             failureDraft.includeDocument = false
             failureDraft.materialContext = nil
@@ -7269,6 +7430,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 if !ok {
                     // Preserve per-attempt failure with frozen snapshot and frozen incident
                     // context even after switching drafts or starting another save; spill off-main (H18-14, H22-45, H24-20).
+                    self.recordPreservedConflictIfNeeded(from: writeError, defaultFilename: defaultFilename)
                     let finalDraftUnchanged = draftUnchanged
                     self.appendFailedReportSave(
                         FailedReportSave(
@@ -7713,6 +7875,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             }
                         } else {
                             // Keep frozen oldest-draft snapshot recoverable with Save Elsewhere / Copy This Snapshot / Report (H18-14, H22-45, H24-20).
+                            self.recordPreservedConflictIfNeeded(from: writeError, defaultFilename: defaultFilename)
                             self.setManagedStatusKey("Could not save the report. You can copy it instead.")
                             self.appendFailedReportSave(
                                 FailedReportSave(
@@ -8390,10 +8553,30 @@ struct FeedbackView: View {
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
                     if !draft.overflowFailedReportSaves.isEmpty {
-                        Button(String(format: feedbackText("Show %d Older Unsaved Reports"), draft.overflowFailedReportSaves.count)) {
-                            draft.revealOlderFailedReportSaves()
+                        Button(String(format: feedbackText("Show %d Older Unsaved Reports"), draft.nextOlderFailedReportSavesRevealCount)) {
+                            draft.revealOlderFailedReportSaves(pageSize: GeneralFeedbackDraftStore.olderFailedReportSavesPageSize)
                         }
                         .controlSize(.small)
+                    }
+                    ForEach(draft.preservedConflictRecoveries) { conflict in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(feedbackText(conflict.guidanceKey))
+                                .font(.caption)
+                                .foregroundColor(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 8) {
+                                Button(feedbackText(conflict.titleKey)) {
+                                    draft.performPreservedConflictRecovery(conflict.id)
+                                }
+                                .disabled(conflict.isSaving)
+                                Button(feedbackText("Dismiss")) {
+                                    draft.dismissPreservedConflictRecovery(conflict.id)
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
                     ForEach($draft.failedSpillCleanupFailures) { $spillCleanup in
                         VStack(alignment: .leading, spacing: 6) {
@@ -8582,7 +8765,7 @@ struct FeedbackView: View {
                             HStack(spacing: 8) {
                                 if loadFailure.isMissingDraft {
                                     Button(feedbackText("Rescan Saved Drafts")) {
-                                        draft.reconcileRecoveredUnsentMaterialDraftsOnLaunch()
+                                        draft.rescanMissingRecoveredDraft()
                                     }
                                     .controlSize(.small)
                                 } else {

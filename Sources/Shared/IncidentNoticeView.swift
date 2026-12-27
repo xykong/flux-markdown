@@ -796,11 +796,13 @@ final class IncidentNotice: NSView {
     static var revealPreservedFileHandlerForTesting: ((URL) -> Void)?
 
     /// Builds a Reveal / Save Preserved Copy action backed by non-blocking streaming copy for a
-    /// displaced concurrent file preserved during atomic report replacement (R42 F-05, F-06).
+    /// displaced concurrent file preserved during atomic replacement (R42 F-05, F-06, R43 Host F-01, F-08).
+    /// Prevents overlapping saves and refuses re-consuming a hidden source already moved on success.
     static func makePreservedConflictRecovery(
         preservedURL: URL,
         isHidden: Bool,
         defaultFilename: String = "Preserved-Copy.md",
+        allowedFileTypes: [String]? = nil,
         destinationProvider: (() -> URL?)? = nil,
         revealHandler: ((URL) -> Void)? = nil,
         hostWindow: NSWindow? = nil,
@@ -813,39 +815,60 @@ final class IncidentNotice: NSView {
         let reveal = revealHandler ?? revealPreservedFileHandlerForTesting ?? { url in
             NSWorkspace.shared.activateFileViewerSelecting([url])
         }
+        final class RecoveryGate {
+            var isInFlight = false
+            var consumedHiddenCopy = false
+        }
+        let gate = RecoveryGate()
         let action: () -> Void = {
             if !isHidden {
                 reveal(preservedURL)
                 onOutcome?(.success(preservedURL))
                 return
             }
-            let chosenURL: URL?
-            if let destinationProvider {
-                chosenURL = destinationProvider()
-            } else {
-                let panel = NSSavePanel()
-                panel.nameFieldStringValue = defaultFilename
-                if let hostWindow, hostWindow.isVisible {
-                    panel.beginSheetModal(for: hostWindow) { response in
-                        guard response == .OK, let target = panel.url else { return }
-                        PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
-                            if case .failure = result {
-                                reveal(preservedURL)
-                            }
-                            onOutcome?(result.map { target })
-                        }
+            guard !gate.isInFlight, !gate.consumedHiddenCopy else { return }
+            gate.isInFlight = true
+            let runAsyncSave: (URL) -> Void = { target in
+                PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
+                    gate.isInFlight = false
+                    switch result {
+                    case .success:
+                        gate.consumedHiddenCopy = true
+                        onOutcome?(.success(target))
+                    case .failure(let error):
+                        reveal(preservedURL)
+                        onOutcome?(.failure(error))
                     }
+                }
+            }
+            if let destinationProvider {
+                guard let target = destinationProvider() else {
+                    gate.isInFlight = false
                     return
                 }
-                chosenURL = (panel.runModal() == .OK) ? panel.url : nil
+                runAsyncSave(target)
+                return
             }
-            guard let target = chosenURL else { return }
-            PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
-                if case .failure = result {
-                    reveal(preservedURL)
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = defaultFilename
+            if let allowedFileTypes, !allowedFileTypes.isEmpty {
+                panel.allowedFileTypes = allowedFileTypes
+            }
+            if let hostWindow, hostWindow.isVisible {
+                panel.beginSheetModal(for: hostWindow) { response in
+                    guard response == .OK, let target = panel.url else {
+                        gate.isInFlight = false
+                        return
+                    }
+                    runAsyncSave(target)
                 }
-                onOutcome?(result.map { target })
+                return
             }
+            guard panel.runModal() == .OK, let target = panel.url else {
+                gate.isInFlight = false
+                return
+            }
+            runAsyncSave(target)
         }
         return (title, guidance, action)
     }
