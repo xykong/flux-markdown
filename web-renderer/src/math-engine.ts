@@ -22,6 +22,7 @@ export interface MathEngineResult {
         sourceId: string;
         code: 'syntax' | 'output' | 'unresolved-reference' | 'input-limit' | 'unsupported-resource';
     }>;
+    errorDetails?: Record<string, string>;
     limitKinds?: Record<string, MathLimitKind>;
     css: string;
 }
@@ -114,8 +115,21 @@ export async function renderMathSources(sources: readonly MathSource[], namespac
             }
         }
         const errors: MathEngineResult['errors'] = [];
+        const errorDetails: Record<string, string> = {};
         nodes.forEach((node, index) => {
-            if (failed.has(node)) errors.push({ sourceId: sources[index].id, code: blockedInputs.has(node) ? 'unsupported-resource' : outputFailed.has(node) ? 'output' : 'syntax' });
+            if (failed.has(node)) {
+                const code = blockedInputs.has(node) ? 'unsupported-resource' : outputFailed.has(node) ? 'output' : 'syntax';
+                const merrorEl = node.querySelector('merror[data-mjx-error], [data-mml-node="merror"]');
+                const rawDetail = (
+                    merrorEl?.getAttribute('data-mjx-error')
+                    || merrorEl?.getAttribute('title')
+                    || merrorEl?.textContent
+                    || node.querySelector('.mjx-output-error')?.textContent
+                    || ''
+                ).trim();
+                errors.push({ sourceId: sources[index].id, code });
+                if (rawDetail) errorDetails[sources[index].id] = rawDetail;
+            }
             let unresolved = false;
             const references: Array<{href:string;label:string}> = [];
             const referenceLabels = new Map<string, string>();
@@ -199,6 +213,7 @@ export async function renderMathSources(sources: readonly MathSource[], namespac
                 return {id:sources[index].id,html:item.html};
             }),
             errors,
+            ...(Object.keys(errorDetails).length > 0 ? { errorDetails } : {}),
             css: adaptor.textContent(svg.styleSheet(doc)),
         };
     } finally {

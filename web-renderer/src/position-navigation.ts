@@ -16,13 +16,20 @@ export function findSourceLineTarget(
     const nodes = Array.from(root.querySelectorAll<HTMLElement>('[data-source-line]'))
         .filter(node => Number.isFinite(Number(node.dataset.sourceLine)));
     if (nodes.length === 0) return null;
+    const endLineOf = (el: HTMLElement): number => {
+        const navEnd = Number(el.dataset.navLineEnd);
+        if (Number.isFinite(navEnd)) return navEnd;
+        const sourceEnd = Number(el.dataset.sourceLineEnd);
+        if (Number.isFinite(sourceEnd)) return sourceEnd;
+        return Number(el.dataset.sourceLine);
+    };
     const covering = nodes.filter(node => {
         const start = Number(node.dataset.sourceLine);
-        return start <= line && Number(node.dataset.sourceLineEnd || start) >= line;
+        return start <= line && endLineOf(node) >= line;
     });
     // Prefer smaller ranges and then deeper nested blocks.
     covering.sort((a,b) => {
-        const range = (el:HTMLElement) => Number(el.dataset.sourceLineEnd || el.dataset.sourceLine) - Number(el.dataset.sourceLine);
+        const range = (el:HTMLElement) => endLineOf(el) - Number(el.dataset.sourceLine);
         return range(a) - range(b) || (a.contains(b) ? 1 : b.contains(a) ? -1 : 0);
     });
     if (covering.length) return covering[0];

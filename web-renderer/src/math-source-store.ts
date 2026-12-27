@@ -1,12 +1,19 @@
 /** Source is kept out of rendered HTML and diagnostic payloads. */
 const sourceByElement = new WeakMap<Element, string>();
+const nestedSourceByElement = new WeakMap<Element, string>();
 const sourceRangeByElement = new WeakMap<Element, { firstLine: number; lastLine: number }>();
 export function rememberMathSource(
     element: Element,
     source: string,
-    lineRange?: { firstLine: number; lastLine: number }
+    lineRange?: { firstLine: number; lastLine: number },
+    nestedSource?: string
 ): void {
     sourceByElement.set(element, source);
+    if (nestedSource !== undefined) {
+        nestedSourceByElement.set(element, nestedSource);
+    } else {
+        nestedSourceByElement.delete(element);
+    }
     if (
         lineRange &&
         Number.isInteger(lineRange.firstLine) &&
@@ -19,6 +26,9 @@ export function rememberMathSource(
 }
 export function originalMathSource(element: Element): string | undefined {
     return sourceByElement.get(element);
+}
+export function originalNestedMathSource(element: Element): string | undefined {
+    return nestedSourceByElement.get(element);
 }
 export function originalMathSourceRange(element: Element): { firstLine: number; lastLine: number } | undefined {
     return sourceRangeByElement.get(element);

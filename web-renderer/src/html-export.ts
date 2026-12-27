@@ -6,6 +6,7 @@ import { escapeHtml, MAX_EXPORT_FRONTMATTER_YAML_CHARS } from './frontmatter';
 import { FrontMatterTruncatedExportError } from './export-readiness';
 import { createUnambiguousAnchorResolver } from './anchor-navigation';
 import { parseSrcset, preservedSVGFragment, relativeImageSource, splitLocalImageSuffix } from './image-source';
+import { originalDiagramSource } from './diagram-source-store';
 import { cloneWithOriginMap, isRendererOwned } from './renderer-owned';
 import { rendererLabelsForLanguage } from './renderer-strings';
 import { createTSVSourceNotice } from './tsv';
@@ -665,8 +666,13 @@ function buildCleanPreviewCloneDom(
     }
 
     // Normalize Mermaid SVGs in static HTML exports so a diagram that was hidden inside a
-    // collapsed blockquote or closed <details> never exports with a degenerate 1px width (W17).
-    clone.querySelectorAll<SVGSVGElement>('.mermaid svg').forEach(svg => {
+    // collapsed blockquote or closed <details> never exports with a degenerate 1px width (W17),
+    // restricting strictly to registered Mermaid hosts via their live origin (WR-06).
+    clone.querySelectorAll<HTMLElement>('.mermaid').forEach(host => {
+        const origHost = origins.get(host);
+        if (!origHost || originalDiagramSource(origHost)?.language !== 'mermaid') return;
+        const svg = host.querySelector<SVGSVGElement>(':scope > svg, :scope > .mermaid-viewport > svg');
+        if (!svg) return;
         const vb = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
         if (vb.length === 4 && vb.every(Number.isFinite) && vb[2] > 0 && vb[3] > 0) {
             const currentW = parseFloat(svg.style.width || '');

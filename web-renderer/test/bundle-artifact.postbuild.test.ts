@@ -1,7 +1,9 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { TextDecoder, TextEncoder } from 'util';
 import vm from 'vm';
+import ts from 'typescript';
 
 function sha256(buf: Buffer): string {
     return crypto.createHash('sha256').update(buf).digest('hex');
@@ -178,9 +180,107 @@ export async function verifyPackagedTypstArtifacts(
         }
     );
 
-    // WR-14: Resolve dynamic import specifiers against the real emitted assets directory, verify
-    // the target file exists and exports `TypstSnippet` (directly or via a Rollup Module namespace),
-    // and reject unexpected/missing/mismatched specifiers instead of fabricating a stub unconditionally.
+    // WR-14 & WR-04: Resolve dynamic import specifiers against the real emitted assets directory,
+    // actually transpile and evaluate the target ESM module in an isolated sandbox, and verify
+    // that the resolved `TypstSnippet` binding (direct or on a Rollup Module namespace) is a real
+    // constructible function exposing the required static and instance methods BEFORE substituting
+    // `StubTypstSnippet` for resource-binding instrumentation.
+    const isValidTypstSnippetCtor = (candidate: unknown): boolean => {
+        if (typeof candidate !== 'function') return false;
+        const fn = candidate as unknown as Record<string, unknown> & { prototype?: Record<string, unknown> };
+        const proto = fn.prototype;
+        if (!proto || typeof proto !== 'object') return false;
+        const hasStaticMethods =
+            typeof fn.disableDefaultFontAssets === 'function'
+            && typeof fn.preloadFonts === 'function';
+        const hasProtoMethods =
+            typeof proto.use === 'function'
+            && typeof proto.setCompilerInitOptions === 'function'
+            && typeof proto.setRendererInitOptions === 'function'
+            && typeof proto.svg === 'function';
+        if (!hasStaticMethods || !hasProtoMethods) return false;
+        try {
+            const probe = Reflect.construct(candidate as new (...args: unknown[]) => unknown, []);
+            return probe !== null && typeof probe === 'object';
+        } catch {
+            return false;
+        }
+    };
+
+    const evaluatedDepCache = new Map<string, Record<string, unknown>>();
+    const evaluateEmittedAssetModule = (relName: string): Record<string, unknown> => {
+        const cached = evaluatedDepCache.get(relName);
+        if (cached) return cached;
+        const targetPath = path.join(assetsDir, relName);
+        if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+            throw new Error(`Dynamic import target does not exist in emitted assets: ${relName}`);
+        }
+        const targetSource = fs.readFileSync(targetPath, 'utf8');
+        const moduleUrl = `https://bundle.test/assets/${relName}`;
+        const prepped = targetSource.replace(/\bimport\.meta\.url\b/g, JSON.stringify(moduleUrl));
+        const transpiled = ts.transpileModule(prepped, {
+            compilerOptions: {
+                module: ts.ModuleKind.CommonJS,
+                target: ts.ScriptTarget.ES2022,
+                allowJs: true,
+                esModuleInterop: false,
+            },
+            fileName: relName,
+        }).outputText;
+        const moduleExports: Record<string, unknown> = {};
+        const moduleObj = { exports: moduleExports };
+        evaluatedDepCache.set(relName, moduleExports);
+        const localRequire = (reqSpec: string): Record<string, unknown> => {
+            const parsed = new URL(reqSpec, moduleUrl);
+            if (parsed.origin !== 'https://bundle.test' || !parsed.pathname.startsWith('/assets/')) {
+                throw new Error(`Unexpected dependency import in ${relName}: ${reqSpec}`);
+            }
+            const depRel = parsed.pathname.slice('/assets/'.length);
+            const depPath = path.join(assetsDir, depRel);
+            if (fs.existsSync(depPath) && fs.statSync(depPath).isFile()) {
+                return evaluateEmittedAssetModule(depRel);
+            }
+            // Minimal Vite preload helper fallback for synthetic single-file test fixtures.
+            return { _: async (fn: () => Promise<unknown>) => await fn() };
+        };
+        const depSandbox: Record<string, unknown> = {
+            exports: moduleExports,
+            module: moduleObj,
+            require: localRequire,
+            URL,
+            Promise,
+            Error,
+            TypeError,
+            Number,
+            String,
+            Array,
+            Object,
+            Map,
+            Set,
+            Symbol,
+            Reflect,
+            Uint8Array,
+            ArrayBuffer,
+            TextEncoder,
+            TextDecoder,
+            AbortController,
+            console,
+            setTimeout,
+            clearTimeout,
+            window: {},
+            self: {},
+            globalThis: undefined,
+            fetch: () => Promise.reject(new Error('Unexpected fetch during static export check')),
+        };
+        depSandbox.globalThis = depSandbox;
+        vm.runInNewContext(transpiled, depSandbox, { timeout: 2000, filename: relName });
+        const finalExports = (moduleObj.exports && typeof moduleObj.exports === 'object')
+            ? (moduleObj.exports as Record<string, unknown>)
+            : moduleExports;
+        evaluatedDepCache.set(relName, finalExports);
+        return finalExports;
+    };
+
     const resolveDynamicImport = async (specifier: unknown): Promise<Record<string, unknown>> => {
         if (typeof specifier !== 'string' || !specifier.trim()) {
             throw new Error(`Invalid dynamic import specifier: ${String(specifier)}`);
@@ -199,39 +299,26 @@ export async function verifyPackagedTypstArtifacts(
         if (!relName || relName.includes('/') || relName.includes('\\') || relName === '.' || relName === '..') {
             throw new Error(`Unexpected dynamic import target: ${specifier}`);
         }
-        const targetPath = path.join(assetsDir, relName);
-        if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
-            throw new Error(`Dynamic import target does not exist in emitted assets: ${relName}`);
-        }
-        const targetSource = fs.readFileSync(targetPath, 'utf8');
-        const exportedBindings = new Map<string, string>();
-        const exportBlockRe = /\bexport\s*\{([^}]*)\}/g;
-        let match: RegExpExecArray | null;
-        while ((match = exportBlockRe.exec(targetSource)) !== null) {
-            for (const rawSpec of match[1].split(',')) {
-                const spec = rawSpec.trim();
-                if (!spec) continue;
-                const parts = spec.split(/\s+as\s+/);
-                const localName = parts[0].trim();
-                const exportedName = (parts[1] ?? parts[0]).trim();
-                exportedBindings.set(exportedName, localName);
-            }
-        }
+        const evaluated = evaluateEmittedAssetModule(relName);
         const mod: Record<string, unknown> = {};
-        if (
-            exportedBindings.has('TypstSnippet')
-            || /\bexport\s+(?:class|function|const|let|var)\s+TypstSnippet\b/.test(targetSource)
-        ) {
+        if (Object.prototype.hasOwnProperty.call(evaluated, 'TypstSnippet')) {
+            if (!isValidTypstSnippetCtor(evaluated.TypstSnippet)) {
+                throw new Error(`Dynamic import target ${relName} exported an unusable TypstSnippet binding`);
+            }
             mod.TypstSnippet = StubTypstSnippet;
         }
-        // Rollup emits `const ee = Object.freeze(Object.defineProperty({__proto__:null,...,TypstSnippet:...},Symbol.toStringTag,{value:"Module"})); export{..., ee as s};`.
-        const nsVarMatch = /\b([A-Za-z_$][\w$]*)\s*=\s*Object\.freeze\(\s*Object\.defineProperty\(\s*\{[^}]*\bTypstSnippet\s*:/.exec(targetSource);
-        if (nsVarMatch) {
-            const nsLocal = nsVarMatch[1];
-            for (const [exportedName, localName] of exportedBindings.entries()) {
-                if (localName === nsLocal) {
-                    mod[exportedName] = { TypstSnippet: StubTypstSnippet };
+        for (const [exportedName, exportedValue] of Object.entries(evaluated)) {
+            if (exportedName === 'TypstSnippet') continue;
+            if (
+                exportedValue
+                && typeof exportedValue === 'object'
+                && Object.prototype.hasOwnProperty.call(exportedValue, 'TypstSnippet')
+            ) {
+                const nsCandidate = (exportedValue as Record<string, unknown>).TypstSnippet;
+                if (!isValidTypstSnippetCtor(nsCandidate)) {
+                    throw new Error(`Dynamic import target ${relName} namespace ${exportedName} exported an unusable TypstSnippet binding`);
                 }
+                mod[exportedName] = { ...(exportedValue as Record<string, unknown>), TypstSnippet: StubTypstSnippet };
             }
         }
         if (Object.keys(mod).length === 0) {
@@ -643,6 +730,90 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 ].join(''),
             });
             await expect(verifyPackagedTypstArtifacts(wrongImportDir, expectedSources)).rejects.toThrow(/does not export TypstSnippet/i);
+
+            // WR-04 negative control 1: commented-out `// export class TypstSnippet {}` MUST fail!
+            const commentOnlyDir = path.join(tmpDir, 'commented-export');
+            writeCase(commentOnlyDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'comment-dep.js': 'export class Other {}\n// export class TypstSnippet {}\n',
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                    'async function renderTypstViaNative(){',
+                    'const {TypstSnippet}=await import("./comment-dep.js");',
+                    'const inst=new TypstSnippet();',
+                    'inst.use(TypstSnippet.disableDefaultFontAssets(),TypstSnippet.preloadFonts([A,D]));',
+                    'inst.setCompilerInitOptions({getModule:()=>U});',
+                    'inst.setRendererInitOptions({getModule:()=>$});',
+                    'return await inst.svg();',
+                    '}',
+                    'export {renderTypstViaNative};',
+                ].join(''),
+            });
+            await expect(verifyPackagedTypstArtifacts(commentOnlyDir, expectedSources)).rejects.toThrow(/does not export TypstSnippet/i);
+
+            // WR-04 negative control 2: `export const TypstSnippet = undefined` MUST fail!
+            const undefinedExportDir = path.join(tmpDir, 'undefined-export');
+            writeCase(undefinedExportDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'undef-dep.js': 'export const TypstSnippet = undefined;\n',
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                    'async function renderTypstViaNative(){',
+                    'const {TypstSnippet}=await import("./undef-dep.js");',
+                    'const inst=new TypstSnippet();',
+                    'inst.use(TypstSnippet.disableDefaultFontAssets(),TypstSnippet.preloadFonts([A,D]));',
+                    'inst.setCompilerInitOptions({getModule:()=>U});',
+                    'inst.setRendererInitOptions({getModule:()=>$});',
+                    'return await inst.svg();',
+                    '}',
+                    'export {renderTypstViaNative};',
+                ].join(''),
+            });
+            await expect(verifyPackagedTypstArtifacts(undefinedExportDir, expectedSources)).rejects.toThrow(/unusable TypstSnippet/i);
+
+            // WR-04 positive control: real constructible direct export passes!
+            const validDirectDir = path.join(tmpDir, 'valid-direct-export');
+            writeCase(validDirectDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'real-dep.js': [
+                    'export class TypstSnippet {',
+                    '  static disableDefaultFontAssets(){ return {}; }',
+                    '  static preloadFonts(a){ return a; }',
+                    '  use(){} setCompilerInitOptions(){} setRendererInitOptions(){} async svg(){ return "<svg></svg>"; }',
+                    '}',
+                ].join('\n'),
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                    'async function renderTypstViaNative(){',
+                    'const {TypstSnippet}=await import("./real-dep.js");',
+                    'const inst=new TypstSnippet();',
+                    'inst.use(TypstSnippet.disableDefaultFontAssets(),TypstSnippet.preloadFonts([A,D]));',
+                    'inst.setCompilerInitOptions({getModule:()=>U});',
+                    'inst.setRendererInitOptions({getModule:()=>$});',
+                    'return await inst.svg();',
+                    '}',
+                    'export {renderTypstViaNative};',
+                ].join(''),
+            });
+            await expect(verifyPackagedTypstArtifacts(validDirectDir, expectedSources)).resolves.toBeUndefined();
 
             // WR-14 negative control 2: throwing after `await svg()` MUST fail verification rather
             // than being silently swallowed.

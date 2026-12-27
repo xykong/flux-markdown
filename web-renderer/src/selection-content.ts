@@ -1,7 +1,7 @@
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
 import { blockPlainText, directTableRows, preOriginalSnapshot, soleCodeChild } from './block-copy';
-import { originalMathSource } from './math-source-store';
+import { originalMathSource, originalNestedMathSource } from './math-source-store';
 import { originalDiagramSource } from './diagram-source-store';
 import { relativeImageSource } from './image-source';
 import { isRendererOwned, ownedGitHubAlertType } from './renderer-owned';
@@ -418,6 +418,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         if (cached !== undefined) return cached === null ? undefined : cached;
         const compute = (): string | undefined => {
             if (!lines || !rendered || node.matches('tr,thead,tbody,tfoot,th,td')) return undefined;
+            if (node.hasAttribute('data-nav-only-source-line')) return undefined;
             const start = Number(node.getAttribute('data-source-line')), end = Number(node.getAttribute('data-source-line-end'));
             if (!Number.isInteger(start) || !Number.isInteger(end) || start <= rendered.firstLine || end < start || end - rendered.firstLine > lines.length) return undefined;
             // If multiple sibling top-level elements share the same source range (e.g. a multi-root HTML block),
@@ -802,17 +803,24 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         if (math !== undefined) {
             if (!source && isVisibilityHidden(node)) return null;
             if (wholly(node)) {
-                // When copying display math inside a partially selected blockquote, strip the
-                // enclosing blockquote's leading `> ` prefixes so Turndown does not double-quote it (W13-10).
+                // When copying display math inside a partially selected list item or blockquote
+                // (or when a parent list/quote bypassed blockSource due to reference links),
+                // prefer the container-relative math source so Turndown never duplicates outer
+                // list markers (`-   - $$`, `1.  1. $$`) or blockquote prefixes (`> > $$`) (W13-10, WR-09).
                 let mathForClone = math;
                 if (nested) {
                     let quoteDepth = 0;
+                    let insideListItem = false;
                     let ancestor = node.parentElement;
                     while (ancestor && ancestor !== root) {
                         if (ancestor.tagName === 'BLOCKQUOTE') quoteDepth++;
+                        if (ancestor.tagName === 'LI') insideListItem = true;
                         ancestor = ancestor.parentElement;
                     }
-                    if (quoteDepth > 0) {
+                    const nestedMath = (insideListItem || quoteDepth > 0) ? originalNestedMathSource(node) : undefined;
+                    if (nestedMath !== undefined) {
+                        mathForClone = nestedMath;
+                    } else if (quoteDepth > 0) {
                         mathForClone = mathForClone
                             .split(/\r\n|\r|\n/)
                             .map(line => {
@@ -951,6 +959,27 @@ converter.addRule('selection-math', {
 converter.addRule('selection-raw', {
     filter: node => node.hasAttribute('data-selection-raw'),
     replacement: (_content, node) => (node as HTMLElement).dataset.selectionRaw || '',
+});
+function escapeGfmTableCellContent(content: string): string {
+    // WR-02: Escape unescaped `|` characters (preceded by an even number of backslashes) so
+    // literal pipes in text and inline code spans never split GFM table columns on paste while
+    // preserving already-escaped `\|` (including in raw math cells). Collapse raw newlines so
+    // cell content stays on a single GFM row.
+    return content
+        .replace(/^\n+|\n+$/g, '')
+        .replace(/\r?\n/g, ' ')
+        .replace(/(\\*)(\|)/g, (_match, slashes: string, pipe: string) =>
+            slashes.length % 2 === 0 ? `${slashes}\\${pipe}` : `${slashes}${pipe}`
+        );
+}
+converter.addRule('gfm-table-cell-escaped', {
+    filter: ['th', 'td'],
+    replacement: (content, node) => {
+        const parent = node.parentNode;
+        const index = parent ? Array.prototype.indexOf.call(parent.childNodes, node) : 0;
+        const prefix = index === 0 ? '| ' : ' ';
+        return prefix + escapeGfmTableCellContent(content) + ' |';
+    },
 });
 converter.addRule('partial-selection-table', {
     filter: node => node.tagName === 'TABLE' && (!node.querySelector('tr > th') || !!node.querySelector('[data-selection-partial]')),

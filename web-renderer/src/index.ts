@@ -103,7 +103,7 @@ import { readAnchorHref, sanitizeDocumentFragment } from './safe-html';
 import { createTSVSourceNotice, renderTSVTable } from './tsv';
 import { installMathSyntax } from './math-syntax';
 import { rememberMathSource, uniqueMathTargets } from './math-source-store';
-import { rememberDiagramSource } from './diagram-source-store';
+import { originalDiagramSource, rememberDiagramSource } from './diagram-source-store';
 import { prepareMathPrint } from './math-print';
 import { separateMathLinks } from './math-reference-links';
 import { installMathLayout } from './math-layout';
@@ -639,6 +639,168 @@ interface MathMLBlockEntry {
     raw: string;
     firstLine: number;
     lastLine: number;
+    isInline?: boolean;
+}
+
+/**
+ * WR-11: Annotates multi-root HTML blocks with navigation-only source line mappings (`data-nav-only-source-line="true"`)
+ * so jumping to any sibling line works without attributing whole multi-root source text to a single
+ * sibling during Copy as Markdown. Returns `null` for unclosed wrapper fragments (e.g. `<div>\n`)
+ * that wrap subsequent Markdown blocks.
+ */
+function annotateMultiRootHtmlBlock(html: string, startLine: number, endLine: number): string | null {
+    const trimmed = html.trim();
+    if (!trimmed.startsWith('<') && !/<[a-z]/i.test(trimmed)) return null;
+    const len = html.length;
+    const segments: Array<{
+        start: number;
+        end: number;
+        tagOpenEnd: number;
+        startLine: number;
+        endLine: number;
+        hasClosingOrVoid: boolean;
+    }> = [];
+    let currentLine = startLine;
+    let i = 0;
+    let depth = 0;
+    let currentTopTag = '';
+    let topStart = -1;
+    let topOpenEnd = -1;
+    let topStartLine = startLine;
+    let sawLeadingNonSpaceText = false;
+    let sawInterleavedText = false;
+
+    const advanceTo = (target: number) => {
+        for (let p = i; p < target; p++) {
+            if (html[p] === '\n') currentLine++;
+        }
+        i = target;
+    };
+
+    while (i < len) {
+        if (html[i] !== '<') {
+            if (depth === 0 && /\S/.test(html[i])) {
+                if (segments.length === 0) sawLeadingNonSpaceText = true;
+                else sawInterleavedText = true;
+            }
+            if (html[i] === '\n') currentLine++;
+            i++;
+            continue;
+        }
+        if (html.startsWith('<!--', i)) {
+            const endComment = html.indexOf('-->', i + 4);
+            if (endComment < 0) return null;
+            advanceTo(endComment + 3);
+            continue;
+        }
+        let j = i + 1;
+        const isClosing = j < len && html[j] === '/';
+        if (isClosing) j++;
+        const nameStart = j;
+        while (j < len && /[A-Za-z0-9-]/.test(html[j])) j++;
+        const tagName = html.slice(nameStart, j).toLowerCase();
+        if (!tagName || (j < len && !/[\s/>]/.test(html[j]))) {
+            if (depth === 0) sawInterleavedText = true;
+            i++;
+            continue;
+        }
+        let quote: '"' | "'" | null = null;
+        let k = j;
+        while (k < len) {
+            const ch = html[k];
+            if (quote) {
+                if (ch === quote) quote = null;
+            } else if (ch === '"' || ch === "'") {
+                quote = ch;
+            } else if (ch === '>') {
+                break;
+            }
+            k++;
+        }
+        if (k >= len) return null;
+        let tail = k - 1;
+        while (tail >= j && /\s/.test(html[tail])) tail--;
+        const selfClosing = !isClosing && tail >= j && html[tail] === '/';
+        const isVoid = !isClosing && HTML_VOID_ELEMENTS.has(tagName);
+        if (depth === 0) {
+            if (isClosing) {
+                // Closing tag without matching opener inside this block (belongs to an earlier block).
+                return null;
+            }
+            if (selfClosing || isVoid) {
+                const segStartLine = currentLine;
+                const openStart = i;
+                advanceTo(k + 1);
+                segments.push({
+                    start: openStart,
+                    end: k + 1,
+                    tagOpenEnd: j,
+                    startLine: segStartLine,
+                    endLine: currentLine,
+                    hasClosingOrVoid: true,
+                });
+            } else {
+                currentTopTag = tagName;
+                topStart = i;
+                topOpenEnd = j;
+                topStartLine = currentLine;
+                depth = 1;
+                advanceTo(k + 1);
+            }
+        } else {
+            if (tagName === currentTopTag) {
+                if (isClosing) {
+                    depth--;
+                    advanceTo(k + 1);
+                    if (depth === 0) {
+                        segments.push({
+                            start: topStart,
+                            end: k + 1,
+                            tagOpenEnd: topOpenEnd,
+                            startLine: topStartLine,
+                            endLine: currentLine,
+                            hasClosingOrVoid: true,
+                        });
+                        currentTopTag = '';
+                        topStart = -1;
+                    }
+                } else if (!selfClosing && !isVoid) {
+                    depth++;
+                    advanceTo(k + 1);
+                } else {
+                    advanceTo(k + 1);
+                }
+            } else {
+                advanceTo(k + 1);
+            }
+        }
+    }
+
+    // Unclosed top-level tag (e.g. `<div>\n` wrapping subsequent Markdown blocks): do not annotate.
+    if (depth !== 0 || segments.length === 0) return null;
+
+    const cleanTopLevelSiblings = !sawLeadingNonSpaceText && !sawInterleavedText;
+    if (cleanTopLevelSiblings) {
+        let out = '';
+        let cursor = 0;
+        for (const seg of segments) {
+            const insertAt = seg.tagOpenEnd;
+            const sLine = Math.min(endLine, Math.max(startLine, seg.startLine));
+            const eLine = Math.min(endLine, Math.max(sLine, seg.endLine));
+            out += html.slice(cursor, insertAt);
+            out += ` data-source-line="${sLine}" data-source-line-end="${eLine}" data-nav-only-source-line="true"`;
+            cursor = insertAt;
+        }
+        out += html.slice(cursor);
+        return out;
+    }
+
+    // Inseparable multi-root fragment with mixed text: anchor the block's full navigable range
+    // onto the first surviving top-level element without exposing it to blockSource copy.
+    const first = segments[0];
+    return html.slice(0, first.tagOpenEnd)
+        + ` data-source-line="${startLine}" data-source-line-end="${endLine}" data-nav-only-source-line="true"`
+        + html.slice(first.tagOpenEnd);
 }
 
 const sourceWrappedRules = new WeakSet<object>();
@@ -651,7 +813,10 @@ function installSourceRuleWrappers(instance: MarkdownIt): void {
             const token = tokens[index];
             if (!token.block || !token.map || token.nesting < 0 || name === 'inline' || /^[ \t]*<[a-z][\w-]*[^>]*data-source-line=/i.test(html)) return html;
             if (name === 'html_block') {
-                if (!isSingleRootHtmlBlock(html)) return html;
+                if (!isSingleRootHtmlBlock(html)) {
+                    const annotated = annotateMultiRootHtmlBlock(html, token.map[0] + 1, Math.max(token.map[0] + 1, token.map[1]));
+                    return annotated ?? html;
+                }
                 // Keep standalone `<math>` blocks free of renderer `data-source-line` attributes
                 // so copied Markdown preserves exact author markup and full line ranges (W6-21).
                 if (/^<math(?=[\s>])/i.test(html.trimStart())) {
@@ -662,6 +827,7 @@ function installSourceRuleWrappers(instance: MarkdownIt): void {
                         raw: token.content.replace(/(?:\r\n|\r|\n)$/, ''),
                         firstLine: token.map[0] + 1,
                         lastLine: token.map[1],
+                        isInline: false,
                     });
                     return `<div data-flux-mathml-idx="${idx}" data-source-line="${token.map[0] + 1}" data-source-line-end="${token.map[1]}">${html}</div>`;
                 }
@@ -1067,11 +1233,35 @@ function buildMd(
         };
     }
 
+    const LIST_NAV_TRIM_TOKENS = new Set([
+        'bullet_list_open',
+        'ordered_list_open',
+        'list_item_open',
+        'dl_open',
+        'dt_open',
+        'dd_open',
+    ]);
     instance.core.ruler.push('original-source-lines', state => {
         const offset = Number((state.env as { sourceLineOffset?: number }).sourceLineOffset || 0);
-        if (offset === 0) return;
+        const srcLines = state.src.split(/\r\n|\r|\n/);
         for (const token of state.tokens) {
-            if (token.map) token.map = [token.map[0] + offset, token.map[1] + offset];
+            if (!token.map || token.map.length < 2) continue;
+            // WR-10: Exclude trailing blank separator lines from navigable extents of list
+            // containers and items while keeping parser structural `token.map` intact (and never
+            // touching significant blank lines inside fenced/indented code blocks).
+            if (LIST_NAV_TRIM_TOKENS.has(token.type)) {
+                const start0 = token.map[0];
+                let trimmedEnd0 = token.map[1];
+                while (trimmedEnd0 > start0 + 1 && !(srcLines[trimmedEnd0 - 1] ?? '').trim()) {
+                    trimmedEnd0--;
+                }
+                if (trimmedEnd0 < token.map[1]) {
+                    token.meta = Object.assign({}, token.meta, { navEndLine: trimmedEnd0 + offset });
+                }
+            }
+            if (offset !== 0) {
+                token.map = [token.map[0] + offset, token.map[1] + offset];
+            }
         }
     });
 
@@ -1083,6 +1273,10 @@ function buildMd(
             const endLine = Math.max(startLine, token.map[1]);
             token.attrSet('data-source-line', String(startLine));
             token.attrSet('data-source-line-end', String(endLine));
+            const navEnd = (token.meta as { navEndLine?: number } | null)?.navEndLine;
+            if (typeof navEnd === 'number' && Number.isInteger(navEnd) && navEnd >= startLine && navEnd < endLine) {
+                token.attrSet('data-nav-line-end', String(navEnd));
+            }
         }
         return defaultRenderToken(tokens, idx, options);
     };
@@ -3954,7 +4148,7 @@ async function renderMarkdownImpl(
                 const raw = recorded ? recorded.raw : math.outerHTML;
                 const payload = math.outerHTML;
                 const display = math.getAttribute('display') === 'block';
-                const sourceBlock = mathmlHost ?? math.closest('[data-source-line]');
+                const sourceBlock = (mathmlHost && !recorded?.isInline) ? mathmlHost : math.closest('[data-source-line]');
                 const firstLine = recorded ? recorded.firstLine : Number(sourceBlock?.getAttribute('data-source-line') || 1);
                 const lastLine = recorded
                     ? recorded.lastLine
@@ -3965,8 +4159,10 @@ async function renderMarkdownImpl(
                 holder.className = 'flux-math-source';
                 holder.dataset.mathId = id;
                 if (mathmlHost) {
-                    holder.setAttribute('data-source-line', String(firstLine));
-                    holder.setAttribute('data-source-line-end', String(lastLine));
+                    if (!recorded?.isInline) {
+                        holder.setAttribute('data-source-line', String(firstLine));
+                        holder.setAttribute('data-source-line-end', String(lastLine));
+                    }
                     mathmlHost.replaceWith(holder);
                 } else {
                     math.replaceWith(holder);
@@ -3990,9 +4186,12 @@ async function renderMarkdownImpl(
             // they neither consume equation numbers nor satisfy body `\eqref` links, and surface
             // ambiguous multi-match placeholders as explicit errors (W7-03).
             const placeholderCounts = new Map<string, HTMLElement[]>();
+            const domOrderById = new Map<string, number>();
+            let domOrderCounter = 0;
             for (const el of Array.from(tempDiv.querySelectorAll<HTMLElement>('[data-math-id]'))) {
                 const mid = el.dataset.mathId;
                 if (!mid) continue;
+                if (!domOrderById.has(mid)) domOrderById.set(mid, domOrderCounter++);
                 const list = placeholderCounts.get(mid) ?? [];
                 list.push(el);
                 placeholderCounts.set(mid, list);
@@ -4019,6 +4218,16 @@ async function renderMarkdownImpl(
                 placeholders.set(source.id, matches[0]);
                 activeMathSources.push(source);
             }
+            // WR-08: Merge accepted TeX and MathML nodes strictly by original source line order
+            // (with DOM document order tie-breaker for same-line items and unknown-line fallback)
+            // BEFORE budget partitioning so earlier MathML or relocated footnotes are never
+            // displaced by later TeX expressions.
+            activeMathSources.sort((a, b) => {
+                const aLine = a.firstLine > 0 ? a.firstLine : Number.MAX_SAFE_INTEGER;
+                const bLine = b.firstLine > 0 ? b.firstLine : Number.MAX_SAFE_INTEGER;
+                if (aLine !== bLine) return aLine - bLine;
+                return (domOrderById.get(a.id) ?? 0) - (domOrderById.get(b.id) ?? 0);
+            });
             const sourceById = new Map(activeMathSources.map(source => [source.id, source]));
             if (activeMathSources.length > 0) {
                 try {
@@ -4041,6 +4250,10 @@ async function renderMarkdownImpl(
                             target.classList.add('math-error');
                             markRendererOwned(target, 'error-node');
                             target.setAttribute('data-math-failure', failure.code);
+                            const diagDetail = result.errorDetails?.[item.id];
+                            if (diagDetail) {
+                                target.setAttribute('data-math-diagnostic', diagDetail);
+                            }
                             const failedSource = sourceById.get(item.id);
                             if (failedSource && !unknownLineOffset && failedSource.firstLine > 0 && failedSource.lastLine >= failedSource.firstLine) {
                                 target.setAttribute('data-math-first', String(failedSource.firstLine));
@@ -4421,7 +4634,7 @@ async function renderMarkdownImpl(
                 const range = (!unknownLineOffset && source.firstLine > 0 && source.lastLine >= source.firstLine)
                     ? { firstLine: source.firstLine, lastLine: source.lastLine }
                     : undefined;
-                rememberMathSource(target, source.raw, range);
+                rememberMathSource(target, source.raw, range, source.nestedRaw);
             }
         }
         disposeMathLayout = mathSources.length ? installMathLayout(outputDiv) : undefined;
@@ -4630,8 +4843,8 @@ async function renderMarkdownImpl(
         }
         if (previous && disposeMermaidLayout) {
             disposeMermaidLayout.sync();
-        } else if (outputDiv.querySelector('.mermaid')) {
-            disposeMermaidLayout = installMermaidLayout(outputDiv);
+        } else if (Array.from(outputDiv.querySelectorAll('.mermaid')).some(el => originalDiagramSource(el)?.language === 'mermaid')) {
+            disposeMermaidLayout = installMermaidLayout(outputDiv, { onlyRegisteredHosts: true });
         }
 
         if (!isCurrent()) return;

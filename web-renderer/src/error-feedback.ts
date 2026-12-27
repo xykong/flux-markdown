@@ -879,6 +879,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
     function syncMathHint(element: Element, entry: ControlEntry): void {
         let hintText: string | null = null;
         let moduleNoticeTitle: string | null = null;
+        let diagnosticDetails: string | null = null;
         const lbl = rendererLabels();
         if (entry.kind === 'math') {
             if (element.classList.contains('math-resource-unsupported')) {
@@ -894,6 +895,25 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             } else if (entry.reason === 'mathReference' || element.getAttribute('data-math-failure') === 'unresolved-reference') {
                 // W31-09: Explain unresolved equation/label references alongside the preserved TeX source.
                 hintText = lbl.mathUnresolvedReference;
+            } else if (entry.reason === 'mathSyntax' || element.getAttribute('data-math-failure') === 'syntax') {
+                // WR-03: Provide localized syntax guidance and keep any raw MathJax diagnostic under disclosure.
+                moduleNoticeTitle = lbl.mathSyntaxError;
+                hintText = lbl.mathSyntaxGuidance;
+                const rawDiag = element.getAttribute('data-math-diagnostic')
+                    || element.querySelector('merror[data-mjx-error]')?.getAttribute('data-mjx-error')
+                    || element.querySelector('[data-mml-node="merror"]')?.getAttribute('title')
+                    || '';
+                if (rawDiag.trim()) {
+                    diagnosticDetails = rawDiag.trim();
+                }
+            } else if (entry.reason === 'mathOutput' || element.getAttribute('data-math-failure') === 'output') {
+                // WR-03: Provide localized output-failure guidance explaining how to unblock export.
+                moduleNoticeTitle = lbl.mathOutputError;
+                hintText = lbl.mathOutputGuidance;
+                const rawDiag = element.getAttribute('data-math-diagnostic') || '';
+                if (rawDiag.trim()) {
+                    diagnosticDetails = rawDiag.trim();
+                }
             }
         } else if (entry.reason === 'moduleUnavailable') {
             // W30-14: Explain module-load failures (Mermaid init, Vega/Vega-Lite, GraphViz) with a
@@ -928,6 +948,17 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 guidanceEl.className = 'error-feedback-module-guidance';
                 guidanceEl.textContent = hintText;
                 hintEl.append(titleEl, ' ', guidanceEl);
+                if (diagnosticDetails) {
+                    const detailsEl = document.createElement('details');
+                    detailsEl.className = 'error-feedback-details';
+                    const summaryEl = document.createElement('summary');
+                    summaryEl.textContent = lbl.technicalDetails;
+                    const preEl = document.createElement('pre');
+                    preEl.className = 'error-feedback-diagnostic';
+                    preEl.textContent = diagnosticDetails;
+                    detailsEl.append(summaryEl, preEl);
+                    hintEl.append(' ', detailsEl);
+                }
             } else {
                 hintEl.classList.remove('error-feedback-module-notice');
                 hintEl.textContent = hintText;
@@ -1039,6 +1070,8 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         return false;
     }
 
+    const elementDecisionIDs = new WeakMap<Element, Map<string, { generation: string; id: string; shareIncident: boolean }>>();
+
     function processElement(element: Element, kind: ErrorKind): void {
         if (!generation || renderCommitPending || isElementHidden(element)) return;
         if (requireOwned && !isRendererOwned(element, 'error-node')) return;
@@ -1047,20 +1080,17 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         const language = currentRendererLanguage();
         const { recoveryAction } = resolveRecoveryDecision(element, kind, reason, language);
         const existing = externalControls.get(element);
-        // Re-evaluate failure classification AND recovery decision before reusing controls so a
-        // <picture> candidate switch or folder-recovery eligibility change allocates a fresh incident (W13-05, WR-02).
-        // Preserve in-place promotion/reversion between local remote-retry (`undefined`) and
-        // `chooseImageFolder` on a shared multi-image `<svg>` without duplicate `record` posts (W22).
-        const recoveryActionCompatible = existing?.recoveryAction === recoveryAction
-            || (existing?.recoveryAction === undefined && recoveryAction === 'chooseImageFolder')
-            || (existing?.recoveryAction === 'chooseImageFolder' && recoveryAction === undefined);
+        // Re-evaluate failure classification AND exact native recovery action before reusing
+        // controls so a <picture> candidate switch or multi-image <svg> promotion between remote
+        // retry (`undefined`) and `chooseImageFolder` always keeps recorded and posted actions
+        // identical while deduplicating equal decisions and prior decisions on revert (W13-05, WR-02, WR-05).
         if (
             attached.get(element) === generation
             && existing
             && existing.controls.isConnected
             && existing.kind === kind
             && existing.reason === reason
-            && recoveryActionCompatible
+            && existing.recoveryAction === recoveryAction
         ) {
             syncControlLanguage(element, existing);
             return;
@@ -1093,12 +1123,32 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         // so the 101st failure remains actionable instead of silently becoming a dead button.
         // Positioned module failures each get their own ID within the limit so clicking the 2nd
         // failed Vega/Mermaid block opens its own source lines instead of the 1st block's (W5-12).
-        const { id, isFirstAllocationForID, shareIncident } = allocateIncidentID(
-            kind,
-            reason,
-            kind === 'math' || sourceRange.lineStart !== undefined,
-            recoveryAction
-        );
+        const decisionKey = `${kind}:${reason}:${recoveryAction ?? ''}`;
+        let perElementDecisions = elementDecisionIDs.get(element);
+        if (!perElementDecisions) {
+            perElementDecisions = new Map();
+            elementDecisionIDs.set(element, perElementDecisions);
+        }
+        const rememberedDecision = perElementDecisions.get(decisionKey);
+        let id: string;
+        let isFirstAllocationForID: boolean;
+        let shareIncident: boolean;
+        if (rememberedDecision && rememberedDecision.generation === eventGeneration) {
+            id = rememberedDecision.id;
+            isFirstAllocationForID = false;
+            shareIncident = rememberedDecision.shareIncident;
+        } else {
+            const allocated = allocateIncidentID(
+                kind,
+                reason,
+                kind === 'math' || sourceRange.lineStart !== undefined,
+                recoveryAction
+            );
+            id = allocated.id;
+            isFirstAllocationForID = allocated.isFirstAllocationForID;
+            shareIncident = allocated.shareIncident;
+            perElementDecisions.set(decisionKey, { generation: eventGeneration, id, shareIncident });
+        }
 
         // Shared incidents never attach a single block's line range so they cannot misattribute source.
         const effectiveRange = shareIncident ? {} : sourceRange;

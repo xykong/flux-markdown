@@ -326,9 +326,22 @@ function transpilePreparedTypst(cleaned: string): string {
         }
         if (/[A-Za-z]/.test(ch)) {
             const prevCh = i > 0 ? cleaned[i - 1] : '';
-            // WR-05: In Typst math, `_` is the subscript attachment operator (not an identifier char),
-            // so `x_norm(y)` must recognize `norm(y)` as the subscript operand while `xnorm(y)` stays an identifier.
-            const identBoundaryOk = !prevCh || !/[A-Za-z0-9.\\]/.test(prevCh);
+            // WR-05 & WR-01: In Typst math, `_` is the subscript attachment operator (not an
+            // identifier char), and a standalone numeric coefficient (`2norm(x)`, `1.5abs(x)`,
+            // `x^2norm(y)`) ends before a letter, while an alphanumeric identifier (`xnorm(y)`,
+            // `x2norm(y)`) continues through digits.
+            let isNumericAtomBoundary = false;
+            if (prevCh && /[0-9]/.test(prevCh)) {
+                let p = i - 1;
+                while (p >= 0 && /[0-9]/.test(cleaned[p])) p--;
+                if (p >= 0 && cleaned[p] === '.' && p > 0 && /[0-9]/.test(cleaned[p - 1])) {
+                    p--;
+                    while (p >= 0 && /[0-9]/.test(cleaned[p])) p--;
+                }
+                const beforeNum = p >= 0 ? cleaned[p] : '';
+                isNumericAtomBoundary = !beforeNum || !/[A-Za-z.\\]/.test(beforeNum);
+            }
+            const identBoundaryOk = !prevCh || !/[A-Za-z0-9.\\]/.test(prevCh) || isNumericAtomBoundary;
             if (identBoundaryOk) {
                 if (cleaned.startsWith('sym.', i)) {
                     let symEnd = i + 4;

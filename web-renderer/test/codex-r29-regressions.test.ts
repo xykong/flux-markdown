@@ -3,6 +3,8 @@
  * (W29-15 is verified in bundle-artifact.postbuild.test.ts.)
  */
 import { TextDecoder, TextEncoder } from 'util';
+import { installMermaidLayout } from '../src/mermaid-layout';
+import { rememberDiagramSource } from '../src/diagram-source-store';
 
 const mermaidRenderMock = jest.fn(async (id: string, _code?: string) => ({
     svg: `<svg id="${id}" xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><rect width="120" height="60"/></svg>`,
@@ -552,7 +554,10 @@ describe('Round 29 Codex audit regressions (W29-01..W29-18)', () => {
             documentGeneration: 'g1',
         });
         const host1 = preview.querySelector<HTMLElement>('.mermaid')!;
+        rememberDiagramSource(host1, 'mermaid', 'graph TD; A-->B');
+        const dispose1 = installMermaidLayout(preview, { onlyRegisteredHosts: true });
         const xml1 = diagramSVG(host1);
+        dispose1();
         const doc1 = new DOMParser().parseFromString(xml1, 'image/svg+xml');
         expect(doc1.querySelector('parsererror')).toBeNull();
         expect((xml1.match(/\bxmlns=/g) || []).length).toBe(1);
@@ -564,7 +569,10 @@ describe('Round 29 Codex audit regressions (W29-01..W29-18)', () => {
             documentGeneration: 'g2',
         });
         const host2 = preview.querySelector<HTMLElement>('.mermaid')!;
+        rememberDiagramSource(host2, 'mermaid', 'graph TD; C-->D');
+        const dispose2 = installMermaidLayout(preview, { onlyRegisteredHosts: true });
         const xml2 = diagramSVG(host2);
+        dispose2();
         const doc2 = new DOMParser().parseFromString(xml2, 'image/svg+xml');
         expect(doc2.querySelector('parsererror')).toBeNull();
         expect((xml2.match(/\bxmlns=/g) || []).length).toBe(1);

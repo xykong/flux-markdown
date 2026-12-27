@@ -1,5 +1,6 @@
 import { createDiagramZoomControls, registerDiagramZoom } from './diagram-zoom-controls';
 import { diagramExportUnavailableReason } from './diagram-actions';
+import { originalDiagramSource } from './diagram-source-store';
 /** Diagram sizing uses SVG user units, never the engine's width="100%" default. */
 export function diagramScale(width: number, available: number, bodyFont: number, labelFont: number): number {
     return Math.min(1, bodyFont / labelFont, available > 0 ? available / width : 1);
@@ -90,7 +91,11 @@ export type MermaidLayoutHandle = (() => void) & {
     sync: () => void;
 };
 
-export function installMermaidLayout(root: HTMLElement): MermaidLayoutHandle {
+export function installMermaidLayout(
+    root: HTMLElement,
+    options?: { onlyRegisteredHosts?: boolean }
+): MermaidLayoutHandle {
+    const onlyRegisteredHosts = options?.onlyRegisteredHosts === true;
     const entries: MermaidEntry[] = [];
     // Batch all geometry reads before applying any SVG width writes (W14-17).
     function layout(): void {
@@ -119,6 +124,11 @@ export function installMermaidLayout(root: HTMLElement): MermaidLayoutHandle {
     const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
     const attachHost = (host: HTMLElement, options?: { deferLayout?: boolean }): void => {
         if (activeEntriesByHost.has(host)) return;
+        // WR-06: When invoked from the Markdown render pipeline (`onlyRegisteredHosts: true`),
+        // only attach Mermaid layout/zoom controls to genuine renderer-registered Mermaid fence
+        // hosts so authored `<div class="mermaid">` blocks containing MathJax or user SVGs are
+        // never wrapped or resized as Mermaid diagrams.
+        if (onlyRegisteredHosts && originalDiagramSource(host)?.language !== 'mermaid') return;
         const svg = host.querySelector('svg');
         if (!svg) return;
         const measured = measureMermaidSVG(svg);

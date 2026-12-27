@@ -4,12 +4,23 @@ export interface MathSource {
     kind?: 'tex' | 'mathml';
     id: string;
     raw: string;
+    /** Container-relative raw text (without enclosing list markers or quote prefixes) for nested Markdown copy (WR-09). */
+    nestedRaw?: string;
     payload: string;
     display: boolean;
     firstLine: number;
     lastLine: number;
 }
-interface MathMeta { raw: string; payload: string; display: boolean; localLine?: number; localOffset?: number; source?: MathSource }
+interface MathMeta {
+    raw: string;
+    nestedRaw?: string;
+    payload: string;
+    display: boolean;
+    localLine?: number;
+    localOffset?: number;
+    source?: MathSource;
+    mathmlIdx?: number;
+}
 
 function escaped(source: string, position: number): boolean {
     let slashes = 0;
@@ -1523,13 +1534,106 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         }
         if (silent) return true;
         if (environment) payload = state.getLines(start, last + 1, state.blkIndent, false);
+        const containerRelativeRaw = state.getLines(start, last + 1, state.blkIndent, false).replace(/(?:\r\n|\r|\n)$/, '');
         const token = state.push('flux_math_block', 'math', 0);
         token.block = true;
         token.map = [start, last + 1];
-        token.meta = { payload, raw: state.getLines(start, last + 1, state.blkIndent, false), display: true } satisfies MathMeta;
+        token.meta = { payload, raw: containerRelativeRaw, nestedRaw: containerRelativeRaw, display: true } satisfies MathMeta;
         state.line = last + 1;
         return true;
     }, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
+
+    // WR-07: Capture inline `<math>...</math>` before `html_inline` / `entity` splits or normalizes
+    // quotes and character entities so original spelling and exact line ranges survive for Find,
+    // Copy, fallback, and error feedback.
+    md.inline.ruler.before('html_inline', 'flux_mathml_inline', (state, silent) => {
+        if (!state.md.options.html) return false;
+        const src = state.src;
+        const start = state.pos;
+        if (src.charCodeAt(start) !== 0x3c /* < */) return false;
+        const tail = src.slice(start);
+        if (!/^<math(?=[\s/>])/i.test(tail)) return false;
+
+        // Quote- and comment-aware balanced `<math>...</math>` scanner.
+        const len = src.length;
+        let depth = 0;
+        let pos = start;
+        let end = -1;
+        let openTagEnd = -1;
+        while (pos < len) {
+            if (src.charCodeAt(pos) !== 0x3c /* < */) {
+                pos++;
+                continue;
+            }
+            if (src.startsWith('<!--', pos)) {
+                const closeComment = src.indexOf('-->', pos + 4);
+                pos = closeComment >= 0 ? closeComment + 3 : len;
+                continue;
+            }
+            let j = pos + 1;
+            const isClosing = j < len && src[j] === '/';
+            if (isClosing) j++;
+            const nameStart = j;
+            while (j < len && /[A-Za-z0-9:-]/.test(src[j])) j++;
+            const tagName = src.slice(nameStart, j).toLowerCase();
+            let quote: '"' | "'" | null = null;
+            let k = j;
+            while (k < len) {
+                const c = src[k];
+                if (quote) {
+                    if (c === quote) quote = null;
+                } else if (c === '"' || c === "'") {
+                    quote = c;
+                } else if (c === '>') {
+                    break;
+                }
+                k++;
+            }
+            if (k >= len) return false;
+            if (tagName === 'math' && (j === k || /[\s/>]/.test(src[j]))) {
+                if (isClosing) {
+                    depth--;
+                    if (depth === 0) {
+                        end = k + 1;
+                        break;
+                    }
+                    if (depth < 0) return false;
+                } else {
+                    let t = k - 1;
+                    while (t >= j && /\s/.test(src[t])) t--;
+                    const selfClosing = t >= j && src[t] === '/';
+                    if (openTagEnd < 0) openTagEnd = k + 1;
+                    if (selfClosing) {
+                        if (depth === 0) {
+                            end = k + 1;
+                            break;
+                        }
+                    } else {
+                        depth++;
+                    }
+                }
+            }
+            pos = k + 1;
+        }
+        if (end <= start) return false;
+        const raw = src.slice(start, end);
+        const openTag = openTagEnd > start ? src.slice(start, openTagEnd) : raw;
+        const display = /\bdisplay\s*=\s*(?:"block"|'block'|block(?=[\s/>]))/i.test(openTag);
+        if (!silent) {
+            const token = state.push('flux_mathml_inline', '', 0);
+            token.content = raw;
+            token.meta = {
+                raw,
+                payload: raw,
+                display,
+                localOffset: start,
+                localLine: countNewlinesIncremental(state, start),
+            } satisfies MathMeta;
+        }
+        recordConsumedOpaqueSpan(state, start, end, silent);
+        state.pos = end;
+        return true;
+    });
 
     // Wrap markdown-it-footnote's `footnote_inline` rule AND markdown-it's `html_inline` / `autolink`
     // rules so we record exact footnote line offsets (W16-07, W27-07) and exact opaque inline HTML /
@@ -1599,6 +1703,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         let table: { original: string; normalized: string; offsets: number[]; cursor: number } | null = null;
         const visitedInlineFootnotes = new Set<number>();
 
+        const restoreLineEndings = (text: string, startLineIdx: number): string => {
+            if (!text.includes('\n')) return text;
+            const split = text.split('\n');
+            return split.map((line, index) => line + (index === split.length - 1 ? '' :
+                originalLines[startLineIdx + index]?.match(/(\r\n|\r|\n)$/)?.[0] || '\n')).join('');
+        };
+
         const registerMathToken = (
             child: (typeof state.tokens)[number],
             parentToken: (typeof state.tokens)[number],
@@ -1609,22 +1720,26 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             lineUnknown = false
         ) => {
             const meta = child.meta as MathMeta | undefined;
-            if (!meta || meta.source) return;
+            if (!meta || meta.source || meta.mathmlIdx !== undefined) return;
             if (activeTable && tableStart >= 0 && meta.localOffset !== undefined) {
                 const first = activeTable.offsets[tableStart + meta.localOffset];
                 const last = activeTable.offsets[tableStart + meta.localOffset + meta.raw.length - 1];
                 if (first !== undefined && last !== undefined) meta.raw = activeTable.original.slice(first, last + 1);
             }
             const effectiveLocalLine = (meta.localLine || 0) + extraLineOffset;
-            if (meta.display && parentToken.map) {
+            if (meta.display && parentToken.map && child.type !== 'flux_mathml_inline') {
+                // WR-09: Keep container-relative `nestedRaw` (with original CRLF endings) separate
+                // from full-line `raw` so standalone formula copy keeps exact lines while copying
+                // inside a list item or blockquote never duplicates outer list/quote markers.
+                if (meta.nestedRaw !== undefined) {
+                    meta.nestedRaw = restoreLineEndings(meta.nestedRaw, parentToken.map[0]);
+                }
                 // Markdown-it normalizes CRLF before parsing. Recover the
                 // exact original block for copy/fallback from its source map.
                 meta.raw = originalLines.slice(parentToken.map[0], parentToken.map[1]).join('').replace(/(?:\r\n|\r|\n)$/, '');
             } else if (!lineUnknown && meta.raw.includes('\n') && parentToken.map) {
                 const first = parentToken.map[0] + effectiveLocalLine;
-                const lines = meta.raw.split('\n');
-                meta.raw = lines.map((line, index) => line + (index === lines.length - 1 ? '' :
-                    originalLines[first + index]?.match(/(\r\n|\r|\n)$/)?.[0] || '\n')).join('');
+                meta.raw = restoreLineEndings(meta.raw, first);
             }
             const firstLine = lineUnknown
                 ? 0
@@ -1632,8 +1747,18 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             const lastLine = lineUnknown
                 ? 0
                 : firstLine + meta.raw.split(/\r\n|\r|\n/).length - 1;
+            if (child.type === 'flux_mathml_inline') {
+                const mathmlEnv = state.env as { mathmlBlocks?: Array<{ raw: string; firstLine: number; lastLine: number; isInline?: boolean }> };
+                const blocks = mathmlEnv.mathmlBlocks ?? (mathmlEnv.mathmlBlocks = []);
+                const idx = blocks.length;
+                blocks.push({ raw: meta.raw, firstLine, lastLine, isInline: true });
+                meta.mathmlIdx = idx;
+                return;
+            }
             const source: MathSource = {
-                id: `${namespace}-${sources.length}`, raw: meta.raw, payload: meta.payload,
+                id: `${namespace}-${sources.length}`, raw: meta.raw,
+                ...(meta.nestedRaw !== undefined ? { nestedRaw: meta.nestedRaw } : {}),
+                payload: meta.payload,
                 display: meta.display, firstLine, lastLine
             };
             meta.source = source;
@@ -1652,7 +1777,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             lineUnknown = false
         ) => {
             for (const child of children) {
-                if (child.type.startsWith('flux_math_')) {
+                if (child.type.startsWith('flux_math_') || child.type === 'flux_mathml_inline') {
                     registerMathToken(child, parentToken, sourceRange, activeTable, tableStart, extraLineOffset, lineUnknown);
                 } else if (child.type === 'footnote_ref' && child.meta && child.meta.label === undefined) {
                     // Inline footnotes (`^[foo $a$]`) are deferred to `footnote_tail` by markdown-it-footnote.
@@ -1710,7 +1835,10 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 const raw = range
                     ? originalLines.slice(range[0], range[1]).join('').replace(/(?:\r\n|\r|\n)$/, '')
                     : token.content;
-                token.meta = { payload: token.content, raw, display: true } satisfies MathMeta;
+                const fenceMark = token.markup || '```';
+                const fenceBody = token.content.endsWith('\n') ? token.content : (token.content ? `${token.content}\n` : '');
+                const nestedRaw = `${fenceMark}${token.info}\n${fenceBody}${fenceMark}`;
+                token.meta = { payload: token.content, raw, nestedRaw, display: true } satisfies MathMeta;
             }
             if (token.type === 'inline') {
                 collectInlineChildren(token.children || [], token, sourceRange, table, tableStart, token.content, 0);
@@ -1734,5 +1862,14 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
     };
     md.renderer.rules.flux_math_inline = render;
     md.renderer.rules.flux_math_block = render;
+    md.renderer.rules.flux_mathml_inline = (tokens, index) => {
+        const token = tokens[index];
+        const meta = token.meta as MathMeta | undefined;
+        const raw = meta?.raw ?? token.content ?? '';
+        if (meta?.mathmlIdx !== undefined) {
+            return `<span data-flux-mathml-idx="${meta.mathmlIdx}">${raw}</span>`;
+        }
+        return raw;
+    };
     return sources;
 }

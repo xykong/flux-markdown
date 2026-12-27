@@ -62,6 +62,13 @@ export function extractVisibleHeadingText(heading: Element): string {
             if (!vis.visibilityHidden) parts.push(math);
             return;
         }
+        if (node.tagName === 'BR') {
+            // WR-14: Emit one collapsible space for a visible `<br>` so multi-line headings
+            // keep word boundaries in Contents and ReadingStatus without adding extra spaces
+            // between adjacent inline formatting spans.
+            if (!vis.visibilityHidden) parts.push(' ');
+            return;
+        }
         if (node.tagName === 'IMG') {
             if (vis.visibilityHidden) return;
             const alt = (node.getAttribute('alt') || '').trim();

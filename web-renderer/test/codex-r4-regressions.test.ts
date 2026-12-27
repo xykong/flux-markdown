@@ -679,19 +679,31 @@ describe('Codex Round 4 Web Renderer Regressions (W01-W30)', () => {
         const recordCountAfterFirst = feedback.mock.calls.filter(c => c[0]?.action === 'record').length;
         expect(recordCountAfterFirst).toBe(1);
 
-        // 2. Local fails second -> switches in-place to Choose Image Folder without duplicate record.
+        // 2. Local fails second -> switches to Choose Image Folder AND binds native recoveryAction
+        // so activating the promoted button posts `recoveryAction: "chooseImageFolder"` (WR-05).
         local.dispatchEvent(new Event('error'));
         await new Promise(r => setTimeout(r, 10));
         expect(outer.getAttribute('data-choose-image-folder')).toBe('true');
-        expect(outer.closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]')?.dataset.recoveryMode).toBe('native');
-        expect(feedback.mock.calls.filter(c => c[0]?.action === 'record').length).toBe(1);
+        const promotedBtn = outer.closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]')!;
+        expect(promotedBtn.dataset.recoveryMode).toBe('native');
+        expect(outer.closest('.error-feedback-region')?.querySelectorAll('.error-feedback-controls')).toHaveLength(1);
+        promotedBtn.click();
+        const recoverCalls = feedback.mock.calls.filter(c => c[0]?.action === 'recover');
+        expect(recoverCalls).toHaveLength(1);
+        expect(recoverCalls[0][0]).toEqual(expect.objectContaining({
+            action: 'recover',
+            kind: 'images',
+            recoveryAction: 'chooseImageFolder',
+        }));
 
-        // 3. Local recovers while remote still failed -> reverts in-place to remote retry, Feedback stays.
+        // 3. Local recovers while remote still failed -> reverts to remote retry without duplicate record, Feedback stays.
+        const recordsBeforeRevert = feedback.mock.calls.filter(c => c[0]?.action === 'record').length;
         local.dispatchEvent(new Event('load'));
         await new Promise(r => setTimeout(r, 10));
         expect(outer.getAttribute('data-choose-image-folder')).toBeNull();
         expect(outer.closest('.error-feedback-region')?.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]')?.dataset.recoveryMode).toBe('retry-remote');
         expect(outer.closest('.error-feedback-region')?.querySelector('[data-feedback-action="inspect"]')).not.toBeNull();
+        expect(feedback.mock.calls.filter(c => c[0]?.action === 'record').length).toBe(recordsBeforeRevert);
     });
 
     test('W24: pressing Escape in Help closes only Help and preserves background search query and match counter', async () => {

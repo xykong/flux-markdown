@@ -48,6 +48,10 @@ export type RendererLabels = {
     mathExpressionLimit: string;
     mathDocumentLimit: string;
     mathUnresolvedReference: string;
+    mathSyntaxError: string;
+    mathSyntaxGuidance: string;
+    mathOutputError: string;
+    mathOutputGuidance: string;
     mathModuleUnavailable: string;
     mathModuleUnavailableGuidance: string;
     diffDeleted: string;
@@ -103,6 +107,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathExpressionLimit: 'This formula exceeds the 64 KB size limit. Simplify or split it into smaller formulas.',
         mathDocumentLimit: 'This document reached the math rendering limit. Split the document or reduce the number of formulas.',
         mathUnresolvedReference: 'This formula references a label that is not defined in this document. Check the equation label or \\eqref target.',
+        mathSyntaxError: '⚠️ Math syntax error',
+        mathSyntaxGuidance: 'This formula could not be parsed and blocks export. Check the TeX or MathML syntax in the source.',
+        mathOutputError: '⚠️ Formula could not be rendered',
+        mathOutputGuidance: 'This formula could not be rendered and blocks export. Check for unclosed delimiters or unsupported markup in the source.',
         mathModuleUnavailable: '⚠️ Math renderer unavailable',
         mathModuleUnavailableGuidance: 'Could not initialize the math renderer. Try again or reload the preview; export is unavailable until this formula renders.',
         diffDeleted: 'deleted',
@@ -156,6 +164,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathExpressionLimit: '此公式超过 64 KB 大小限制。请简化或拆分为更小的公式。',
         mathDocumentLimit: '此文档已达到数学公式渲染上限。请拆分文档或减少公式数量。',
         mathUnresolvedReference: '此公式引用了文档中未定义的标签。请检查公式标签或 \\eqref 引用目标。',
+        mathSyntaxError: '⚠️ 数学公式语法错误',
+        mathSyntaxGuidance: '无法解析此数学公式，且当前会阻止导出。请检查源码中的 TeX 或 MathML 语法。',
+        mathOutputError: '⚠️ 无法渲染此数学公式',
+        mathOutputGuidance: '无法完成此数学公式的渲染，且当前会阻止导出。请检查源码中是否存在未闭合的分隔符或不受支持的标记。',
         mathModuleUnavailable: '⚠️ 数学公式渲染模块不可用',
         mathModuleUnavailableGuidance: '无法初始化数学公式渲染模块。请重试或重新加载预览；在该公式成功渲染前暂无法导出。',
         diffDeleted: '已删除',
@@ -209,6 +221,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathExpressionLimit: 'Diese Formel überschreitet das Größenlimit von 64 KB. Vereinfache oder teile sie in kleinere Formeln auf.',
         mathDocumentLimit: 'Dieses Dokument hat das Limit für das Rendern von Formeln erreicht. Teile das Dokument auf oder reduziere die Anzahl der Formeln.',
         mathUnresolvedReference: 'Diese Formel verweist auf eine im Dokument nicht definierte Marke. Prüfe das Gleichungslabel oder das \\eqref-Ziel.',
+        mathSyntaxError: '⚠️ Formel-Syntaxfehler',
+        mathSyntaxGuidance: 'Diese Formel konnte nicht geparst werden und blockiert den Export. Prüfe die TeX- oder MathML-Syntax in der Quelle.',
+        mathOutputError: '⚠️ Formel konnte nicht gerendert werden',
+        mathOutputGuidance: 'Diese Formel konnte nicht gerendert werden und blockiert den Export. Prüfe die Quelle auf nicht geschlossene Begrenzer oder nicht unterstütztes Markup.',
         mathModuleUnavailable: '⚠️ Formel-Renderer nicht verfügbar',
         mathModuleUnavailableGuidance: 'Der Formel-Renderer konnte nicht initialisiert werden. Versuche es erneut oder lade die Vorschau neu; der Export ist erst nach dem Rendern verfügbar.',
         diffDeleted: 'gelöscht',
@@ -262,6 +278,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathExpressionLimit: 'Cette formule dépasse la limite de 64 Ko. Simplifiez-la ou divisez-la en formules plus courtes.',
         mathDocumentLimit: 'Ce document a atteint la limite de rendu mathématique. Divisez le document ou réduisez le nombre de formules.',
         mathUnresolvedReference: 'Cette formule référence une étiquette introuvable dans ce document. Vérifiez l’étiquette d’équation ou la cible \\eqref.',
+        mathSyntaxError: '⚠️ Erreur de syntaxe mathématique',
+        mathSyntaxGuidance: 'Impossible d’analyser cette formule ; l’exportation est bloquée. Vérifiez la syntaxe TeX ou MathML dans la source.',
+        mathOutputError: '⚠️ Impossible d’afficher cette formule',
+        mathOutputGuidance: 'Impossible de rendre cette formule ; l’exportation est bloquée. Vérifiez les délimiteurs non fermés ou le balisage non pris en charge dans la source.',
         mathModuleUnavailable: '⚠️ Module de rendu mathématique indisponible',
         mathModuleUnavailableGuidance: 'Impossible d’initialiser le moteur de rendu mathématique. Réessayez ou rechargez l’aperçu ; l’exportation est indisponible tant que cette formule n’est pas affichée.',
         diffDeleted: 'supprimé',
@@ -315,6 +335,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathExpressionLimit: 'Esta fórmula supera el límite de 64 KB. Simplifícala o divídela en fórmulas más pequeñas.',
         mathDocumentLimit: 'Este documento alcanzó el límite de renderizado matemático. Divide el documento o reduce la cantidad de fórmulas.',
         mathUnresolvedReference: 'Esta fórmula hace referencia a una etiqueta que no está definida en este documento. Revisa la etiqueta de la ecuación o el destino de \\eqref.',
+        mathSyntaxError: '⚠️ Error de sintaxis matemática',
+        mathSyntaxGuidance: 'No se pudo analizar esta fórmula y bloquea la exportación. Revisa la sintaxis TeX o MathML en el origen.',
+        mathOutputError: '⚠️ No se pudo renderizar esta fórmula',
+        mathOutputGuidance: 'No se pudo renderizar esta fórmula y bloquea la exportación. Revisa si hay delimitadores sin cerrar o marcado no compatible en el origen.',
         mathModuleUnavailable: '⚠️ Renderizador matemático no disponible',
         mathModuleUnavailableGuidance: 'No se pudo inicializar el renderizador matemático. Inténtalo de nuevo o recarga la vista previa; la exportación no estará disponible hasta que esta fórmula se renderice.',
         diffDeleted: 'eliminado',
@@ -368,6 +392,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathExpressionLimit: 'تتجاوز هذه الصيغة حد الحجم البالغ 64 كيلوبايت. بسّطها أو قسّمها إلى صيغ أصغر.',
         mathDocumentLimit: 'بلغ هذا المستند الحد الأقصى لعرض الصيغ الرياضية. قسّم المستند أو قلّل عدد الصيغ.',
         mathUnresolvedReference: 'تشير هذه الصيغة إلى تسمية غير معرّفة في هذا المستند. راجع تسمية المعادلة أو هدف \\eqref.',
+        mathSyntaxError: '⚠️ خطأ في صياغة المعادلة',
+        mathSyntaxGuidance: 'تعذر تحليل هذه الصيغة مما يمنع التصدير. راجع صياغة TeX أو MathML في المصدر.',
+        mathOutputError: '⚠️ تعذر عرض هذه الصيغة',
+        mathOutputGuidance: 'تعذر عرض هذه الصيغة مما يمنع التصدير. تحقق من عدم وجود محددات غير مغلقة أو ترميز غير مدعوم في المصدر.',
         mathModuleUnavailable: '⚠️ وحدة عرض الصيغ الرياضية غير متاحة',
         mathModuleUnavailableGuidance: 'تعذر تهيئة وحدة عرض الصيغ الرياضية. أعد المحاولة أو أعد تحميل المعاينة؛ التصدير غير متاح حتى يكتمل عرض هذه الصيغة.',
         diffDeleted: 'محذوف',

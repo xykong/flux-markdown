@@ -225,6 +225,16 @@ export function blockPlainText(element: Element): string {
         }
         if (node.tagName === 'TABLE') {
             const visibleRows: string[] = [];
+            // WR-12: Serialize a visible direct `<caption>` once on its own line before rows,
+            // honoring the same exclusion/visibility rules as cells and never stealing captions
+            // from nested tables.
+            const directCaption = Array.from(node.children).find(child => child.tagName === 'CAPTION');
+            if (directCaption && !isCopySubtreeExcluded(directCaption, element)) {
+                const captionText = read(directCaption).trim();
+                if (!(isCopyVisibilityHidden(directCaption, element) && captionText.length === 0) && captionText.length > 0) {
+                    visibleRows.push(captionText);
+                }
+            }
             for (const row of directTableRows(node)) {
                 // Exclude rows whose `<tr>` or `<thead>`/`<tbody>`/`<tfoot>` ancestor is hidden/display:none (W23-13).
                 if (isAncestorExcludedWithin(row, node, element)) continue;
