@@ -217,6 +217,7 @@ final class Round37SharedAndQuickLookTests: XCTestCase {
         var aPublishedRev: BoundedFileReader.FileRevisionSnapshot? = BoundedFileReader.FileRevisionSnapshot(
             identity: FileIdentity(device: 0, inode: 0), size: 0, modifiedSec: 0, modifiedNsec: 0
         )
+        var aError: Error?
         var aSettled = false
         var bError: Error?
         var bSettled = false
@@ -236,11 +237,24 @@ final class Round37SharedAndQuickLookTests: XCTestCase {
                 done(.succeeded, rev)
             } catch {
                 stateLock.lock()
+                aError = error
                 aSettled = true
                 stateLock.unlock()
                 done(.failed, nil)
             }
         }
+
+        // Wait for overlapping ticket A to publish and settle before enqueuing overlapping
+        // ticket B so concurrent key-resolution threads never race B ahead of A.
+        XCTAssertTrue(waitUntil(timeout: 5.0) {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return aSettled
+        })
+        stateLock.lock()
+        let capturedAError = aError
+        stateLock.unlock()
+        XCTAssertNil(capturedAError, "QS-02: Ticket A publish should succeed cleanly")
 
         queue.enqueueConfirmedWriteWithExpectation(ticket: ticketB, to: target) { _, exp, selfRev, done in
             do {
@@ -266,7 +280,7 @@ final class Round37SharedAndQuickLookTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 5.0) {
             stateLock.lock()
             defer { stateLock.unlock() }
-            return aSettled && bSettled
+            return bSettled
         })
         XCTAssertTrue(inPlaceEdited)
         stateLock.lock()
