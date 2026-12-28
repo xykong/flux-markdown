@@ -635,11 +635,16 @@ final class DiagramExportBridge {
                                     if let hostWindow, hostWindow.isVisible {
                                         panel.beginSheetModal(for: hostWindow) { response in
                                             guard response == .OK, let target = panel.url else { return }
-                                            // R42 F-06: Relocate/stream preserved copy off-main so slow or
-                                            // cross-volume copies never block AppKit in the panel callback.
+                                            // R42 F-06 & R45 Host F-08: Relocate/stream preserved copy off-main
+                                            // and register with the quit gate so quitting waits for completion.
+                                            let writeTicket = DestinationPublicationQueue.shared.beginExternalConfirmedWrite()
                                             PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
-                                                if case .failure = result {
+                                                switch result {
+                                                case .success:
+                                                    DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: true)
+                                                case .failure:
                                                     revealHandler(preservedURL)
+                                                    DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: false)
                                                 }
                                             }
                                         }
@@ -648,9 +653,14 @@ final class DiagramExportBridge {
                                     chosenURL = (panel.runModal() == .OK) ? panel.url : nil
                                 }
                                 guard let target = chosenURL else { return }
+                                let writeTicket = DestinationPublicationQueue.shared.beginExternalConfirmedWrite()
                                 PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
-                                    if case .failure = result {
+                                    switch result {
+                                    case .success:
+                                        DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: true)
+                                    case .failure:
                                         revealHandler(preservedURL)
+                                        DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: false)
                                     }
                                 }
                             }
@@ -855,13 +865,17 @@ final class DiagramExportBridge {
                         if let w = weakWindow, w.isVisible {
                             panel.beginSheetModal(for: w) { response in
                                 guard response == .OK, let target = panel.url else { return }
-                                // R42 F-06: Relocate/stream preserved copy off-main; keep retry action until success.
+                                // R42 F-06 & R45 Host F-08: Relocate/stream preserved copy off-main
+                                // and register with the quit gate; keep retry action until success.
+                                let writeTicket = DestinationPublicationQueue.shared.beginExternalConfirmedWrite()
                                 PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
                                     switch result {
                                     case .success:
                                         mountedNotice?.removeFromSuperview()
+                                        DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: true)
                                     case .failure:
                                         revealHandler(preservedURL)
+                                        DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: false)
                                     }
                                 }
                             }
@@ -870,12 +884,15 @@ final class DiagramExportBridge {
                         chosenURL = (panel.runModal() == .OK) ? panel.url : nil
                     }
                     guard let target = chosenURL else { return }
+                    let writeTicket = DestinationPublicationQueue.shared.beginExternalConfirmedWrite()
                     PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
                         switch result {
                         case .success:
                             mountedNotice?.removeFromSuperview()
+                            DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: true)
                         case .failure:
                             revealHandler(preservedURL)
+                            DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: false)
                         }
                     }
                 }

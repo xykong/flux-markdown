@@ -1531,26 +1531,43 @@ struct MarkdownWebView: NSViewRepresentable {
         }
 
         @MainActor
-        private func promotePendingPreservedConflictsToDetached() {
-            guard !pendingPreservedConflicts.isEmpty else { return }
-            let promoted = pendingPreservedConflicts
-            pendingPreservedConflicts.removeAll()
+        private static func presentDetachedPreservedConflicts(_ promoted: [PendingExportPreservedConflict]) {
+            guard !promoted.isEmpty else { return }
             for record in promoted {
-                Self.detachedPreservedConflicts.removeAll { $0.id == record.id }
-                Self.detachedPreservedConflicts.append(record)
-                if let testPresenter = Self.detachedPreservedConflictPresenterForTesting {
+                detachedPreservedConflicts.removeAll { $0.id == record.id }
+                detachedPreservedConflicts.append(record)
+                if let testPresenter = detachedPreservedConflictPresenterForTesting {
                     testPresenter(record)
-                } else if !FeedbackPanelStyle.isRunningUnderXCTest {
+                } else if !FeedbackPanelStyle.isRunningUnderXCTest
+                    || ErrorFeedback.alertPresenterForTesting != nil
+                    || ErrorFeedback.alertDraftPresenterForTesting != nil {
+                    // R45 Host F-07: Present detached preserved conflicts through the production
+                    // ErrorFeedback surface and retire the detached entry on explicit dismissal
+                    // (as well as on successful recovery) so frozen HTML retries are never leaked.
+                    let recordID = record.id
                     ErrorFeedback.present(
                         record.incident,
                         guidance: record.guidance,
                         recoveryTitle: record.recoveryTitle,
                         recovery: record.recoveryAction,
                         secondaryRecoveryTitle: record.secondaryRecoveryTitle,
-                        secondaryRecovery: record.secondaryRecoveryAction
+                        secondaryRecovery: record.secondaryRecoveryAction,
+                        onDismiss: {
+                            Task { @MainActor in
+                                Coordinator.detachedPreservedConflicts.removeAll { $0.id == recordID }
+                            }
+                        }
                     )
                 }
             }
+        }
+
+        @MainActor
+        private func promotePendingPreservedConflictsToDetached() {
+            guard !pendingPreservedConflicts.isEmpty else { return }
+            let promoted = pendingPreservedConflicts
+            pendingPreservedConflicts.removeAll()
+            Self.presentDetachedPreservedConflicts(promoted)
         }
 
         /// R44 Host F-12: Queues Back/Forward command intent when the fresh DOM has not yet
@@ -1561,14 +1578,11 @@ struct MarkdownWebView: NSViewRepresentable {
             NotificationCenter.default.removeObserver(self)
             stopFileMonitoring()
             let remaining = pendingPreservedConflicts
+            pendingPreservedConflicts.removeAll()
             if !remaining.isEmpty {
                 DispatchQueue.main.async {
-                    for record in remaining {
-                        Coordinator.detachedPreservedConflicts.removeAll { $0.id == record.id }
-                        Coordinator.detachedPreservedConflicts.append(record)
-                        if let testPresenter = Coordinator.detachedPreservedConflictPresenterForTesting {
-                            testPresenter(record)
-                        }
+                    Task { @MainActor in
+                        Coordinator.presentDetachedPreservedConflicts(remaining)
                     }
                 }
             }
@@ -3343,13 +3357,23 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                 } else {
                     beforeWriteHook?(url)
+                    // R45 Host F-06: Require verified publication revision or bounded exact-byte
+                    // readback before treating detached HTML export as successful.
                     finishWrite(Result {
-                        try PrivateFileWriter.writeAtomicWithExpectation(
+                        let rawRev = try PrivateFileWriter.writeAtomicWithExpectation(
                             expectedBytes,
                             to: url,
                             expectation: resolvedExp,
                             selfPublishedRevision: selfPubRev
                         )
+                        guard let verifiedRev = PrivateFileWriter.verifyPublishedBytesAndRevision(
+                            at: url,
+                            expectedData: expectedBytes,
+                            returnedRevision: rawRev
+                        ) else {
+                            throw DestinationPublicationError.destinationChanged
+                        }
+                        return verifiedRev
                     })
                 }
             }
@@ -3625,13 +3649,23 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                 } else {
                     capturedBeforeHook?(url)
+                    // R45 Host F-06: Require verified publication revision or bounded exact-byte
+                    // readback before retiring HTML failure notices or marking the ticket succeeded.
                     finishWrite(Result {
-                        try PrivateFileWriter.writeAtomicWithExpectation(
+                        let rawRev = try PrivateFileWriter.writeAtomicWithExpectation(
                             expectedBytes,
                             to: url,
                             expectation: resolvedExp,
                             selfPublishedRevision: selfPubRev
                         )
+                        guard let verifiedRev = PrivateFileWriter.verifyPublishedBytesAndRevision(
+                            at: url,
+                            expectedData: expectedBytes,
+                            returnedRevision: rawRev
+                        ) else {
+                            throw DestinationPublicationError.destinationChanged
+                        }
+                        return verifiedRev
                     })
                 }
             }
@@ -3812,6 +3846,17 @@ struct MarkdownWebView: NSViewRepresentable {
         }
 
         func teardown(webView: WKWebView) {
+            // R45 Host F-07: Promote any unresolved preserved HTML/PDF conflict records before
+            // dismantling the web view so closing the document transfers recovery once on main.
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    promotePendingPreservedConflictsToDetached()
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.promotePendingPreservedConflictsToDetached()
+                }
+            }
             // Advance renderVersion and cancel in-flight detached image analysis so closing a
             // document cancels scanning at the very next checkpoint and releases retained data (H7-09, H11-08, H22-08).
             invalidateInFlightRendererWork(retireStagedScope: true, invalidateMountedDOM: true)

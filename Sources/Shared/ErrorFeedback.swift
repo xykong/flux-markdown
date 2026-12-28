@@ -2156,7 +2156,8 @@ enum ErrorFeedback {
         recoveryTitle: String? = nil,
         recovery: (() -> Void)? = nil,
         secondaryRecoveryTitle: String? = nil,
-        secondaryRecovery: (() -> Void)? = nil
+        secondaryRecovery: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
     ) {
         let draft = cachedDraft(for: incident.id) ?? IncidentDraft(incident)
         present(
@@ -2166,7 +2167,8 @@ enum ErrorFeedback {
             recoveryTitle: recoveryTitle,
             recovery: recovery,
             secondaryRecoveryTitle: secondaryRecoveryTitle,
-            secondaryRecovery: secondaryRecovery
+            secondaryRecovery: secondaryRecovery,
+            onDismiss: onDismiss
         )
     }
 
@@ -2177,7 +2179,8 @@ enum ErrorFeedback {
         recoveryTitle: String? = nil,
         recovery: (() -> Void)? = nil,
         secondaryRecoveryTitle: String? = nil,
-        secondaryRecovery: (() -> Void)? = nil
+        secondaryRecovery: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
     ) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
@@ -2188,7 +2191,8 @@ enum ErrorFeedback {
                     recoveryTitle: recoveryTitle,
                     recovery: recovery,
                     secondaryRecoveryTitle: secondaryRecoveryTitle,
-                    secondaryRecovery: secondaryRecovery
+                    secondaryRecovery: secondaryRecovery,
+                    onDismiss: onDismiss
                 )
             }
             return
@@ -2247,6 +2251,8 @@ enum ErrorFeedback {
             recovery?()
         } else if let secondaryIndex, selected == secondaryIndex {
             secondaryRecovery?()
+        } else {
+            onDismiss?()
         }
     }
 

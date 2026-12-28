@@ -61,6 +61,9 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     /// R43 Host F-13 & R44 Host F-14: Deferred presentations ordered by run sequence so completed
     /// runs present chronologically without interrupting an active run.
     private var deferredPresentations: [(runSequence: UInt64, deliver: () -> Void)] = []
+    /// R45 Host F-13: Highest run sequence already presented in UI so a delayed cleanup completion
+    /// from an older run A can never present after a newer run B has already been shown.
+    private var latestPresentedRunSequence: UInt64 = 0
     private var attempts = 0
     private var completedQueryCount = 0
     private var lastQueryCompleted = false
@@ -294,6 +297,10 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         deferredPresentations.sort { $0.runSequence < $1.runSequence }
         while !isRunning, !deferredPresentations.isEmpty {
             let next = deferredPresentations.removeFirst()
+            // R45 Host F-13: Suppress obsolete presentations from runs older than a run that has
+            // already presented, while still delivering earlier runs that arrived before B presented.
+            guard next.runSequence > latestPresentedRunSequence else { continue }
+            latestPresentedRunSequence = next.runSequence
             next.deliver()
         }
     }
@@ -598,9 +605,17 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                     }
                 }
             }
+            // R45 Host F-13: Suppress obsolete delayed presentations when a newer run B has
+            // already presented (e.g. run A delayed in fixture cleanup finishing after run B
+            // already failed and presented). Callers of `startWithResult` still receive their
+            // exact one completion callback, and runs queued before B presents still flush in order.
+            guard result.runSequence > self.latestPresentedRunSequence else {
+                return
+            }
             if self.isRunning {
                 self.deferredPresentations.append((runSequence: result.runSequence, deliver: deliverPresentation))
             } else {
+                self.latestPresentedRunSequence = result.runSequence
                 deliverPresentation()
             }
         }

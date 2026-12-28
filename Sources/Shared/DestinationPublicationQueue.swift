@@ -794,6 +794,19 @@ final class DestinationPublicationQueue {
         notifyDrainedWaiters(waiters)
     }
 
+    /// Registers an already-confirmed standalone destination write (such as `Save Preserved Copy…`)
+    /// with the quit-time flush gate before dispatching async I/O so quitting waits for completion
+    /// (R45 Host F-08).
+    func beginExternalConfirmedWrite() -> Ticket {
+        reserveTicket(expectation: .mustNotExist)
+    }
+
+    /// Settles a standalone confirmed write registered via `beginExternalConfirmedWrite()`, recording
+    /// `.succeeded` or `.failed` for quit-time flush summaries and waking drain waiters once idle.
+    func finishExternalConfirmedWrite(_ ticket: Ticket, succeeded: Bool) {
+        cancelTicket(ticket, outcome: succeeded ? .succeeded : .failed)
+    }
+
     /// Enqueues a confirmed destination write ordered by `ticket`, providing the captured
     /// `DestinationExpectation` and any self-published revision from an earlier ticket on the
     /// same destination key so external sentinel files are never silently overwritten (Q22-01, Q22-02).

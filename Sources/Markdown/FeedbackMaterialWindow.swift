@@ -306,6 +306,24 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             return active
         }
 
+        /// Normalized parent-owner slot index (`nil` when active snapshot owns parent; otherwise
+        /// the 0-based index inside `allAlternates`) for value-based equivalence checks (R45 Host F-05).
+        func normalizedParentOwnerAlternateIndex() -> Int? {
+            guard let ownerID = liveParentOwnerSnapshotID else { return nil }
+            if let activeID = activeSnapshotID, ownerID == activeID { return nil }
+            return allAlternates.firstIndex(where: { $0.id == ownerID })
+        }
+
+        /// Unified value-based equivalence comparing primary content, ordered alternates, AND
+        /// normalized parent-owner slot mapping across picker grouping, duplicate cleanup,
+        /// window-close backing checks, and termination rereads (R45 Host F-05).
+        func matchesContentAndParentOwner(of other: PreservedMaterialState) -> Bool {
+            normalizedParentOwnerAlternateIndex() == other.normalizedParentOwnerAlternateIndex()
+                && asConflictSnapshot().matchesContent(of: other.asConflictSnapshot())
+                && allAlternates.count == other.allAlternates.count
+                && zip(allAlternates, other.allAlternates).allSatisfy { $0.matchesContent(of: $1) }
+        }
+
         var approximateByteSize: Int {
             sampleSlot.text.utf8.count
                 + (documentSlot?.text.utf8.count ?? 0)
@@ -4137,10 +4155,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     activeDiscardRecoveryByIncident.removeValue(forKey: incidentID)
                 }
                 if cancelledBeforeMutation {
-                    // H25-02: Cancelled before mutating disk — preserve ALL post-unwind replacement
-                    // drafts, recovery banners, and tracking state completely untouched!
-                    completion(false, finalError)
+                    // H25-02 & R45 Host F-10: Install the attempt failure marker BEFORE invoking
+                    // completion so the UI captures this exact attempt's cleanup token.
                     finishTrackedSpillSave(cleanupToken, incidentID: incidentID, durableForLatestRevision: false)
+                    completion(false, finalError)
                     return
                 }
                 if let finalError {
@@ -4190,13 +4208,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         && !mutatedDisk
                         && !incompleteRollback
                         && (((finalError as NSError?)?.userInfo["inventoryChanged"] as? Bool) == true)
-                    completion(false, finalError)
+                    // R45 Host F-10: Install this attempt's failure marker BEFORE invoking completion
+                    // so the UI callback reads the current attempt token (never the previous one).
                     finishTrackedSpillSave(
                         cleanupToken,
                         incidentID: incidentID,
                         durableForLatestRevision: false,
                         preMutationInventoryMismatch: isPreMutationInventoryMismatch
                     )
+                    completion(false, finalError)
                 } else {
                     if wasUnwound {
                         // H24-15, H25-02 & H26-17: Discard already unwound on timeout/quit-cancel.
@@ -4919,7 +4939,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         try writer(data, target)
                         writtenFileRevision = PrivateFileWriter.lstatRevision(at: target)
                     } else {
-                        writtenFileRevision = try PrivateFileWriter.writeAtomicWithExpectation(data, to: target, expectation: .mustNotExist)
+                        let rawRev = try PrivateFileWriter.writeAtomicWithExpectation(data, to: target, expectation: .mustNotExist)
+                        // R45 Host F-02: Require verified publication revision or bounded exact-byte
+                        // readback with stable identity before committing or retiring predecessors.
+                        guard let verifiedRev = PrivateFileWriter.verifyPublishedBytesAndRevision(
+                            at: target,
+                            expectedData: data,
+                            returnedRevision: rawRev
+                        ) else {
+                            // Protect destination (do not unlink `target`!) and keep predecessors intact.
+                            return .ioFailed(DestinationPublicationError.destinationChanged)
+                        }
+                        writtenFileRevision = verifiedRev
                     }
                     // H24-01 & H26-20: Make the decision to adopt `target` and retire predecessors
                     // IRREVOCABLE BEFORE touching ANY predecessor, publishing `writtenFileRevision`
@@ -4961,11 +4992,23 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             return .superseded
                         }
                         do {
-                            writtenFileRevision = try PrivateFileWriter.writeAtomicWithExpectation(
+                            let rawRev = try PrivateFileWriter.writeAtomicWithExpectation(
                                 data,
                                 to: target,
                                 expectation: .replaceExisting(expectedPredecessorRev)
                             )
+                            // R45 Host F-02: Same byte+identity verification for in-place commits!
+                            guard let verifiedRev = PrivateFileWriter.verifyPublishedBytesAndRevision(
+                                at: target,
+                                expectedData: data,
+                                returnedRevision: rawRev
+                            ) else {
+                                if let commitArbiter {
+                                    Self.abortInPlaceCommit(commitArbiter)
+                                }
+                                return .ioFailed(DestinationPublicationError.destinationChanged)
+                            }
+                            writtenFileRevision = verifiedRev
                         } catch {
                             if let commitArbiter {
                                 Self.abortInPlaceCommit(commitArbiter)
@@ -5725,10 +5768,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         switchAlternateSnapshotButton.title = ErrorFeedback.text("Switch Saved Draft")
         let hasPendingCleanup = !Self.pendingSiblingCleanupItems(for: draft.incident.id).isEmpty
         let retryTitleKey: String
-        if hasProtectedUnreadableSpill {
-            retryTitleKey = "Try Again"
-        } else if hasSpillConflict {
+        // R45 Host F-04: When readable drafts exist that require conflict resolution (`hasSpillConflict`),
+        // prioritize "Resolve Drafts…" even when a separate damaged sibling is also protected on disk.
+        if hasSpillConflict {
             retryTitleKey = "Resolve Drafts…"
+        } else if hasProtectedUnreadableSpill {
+            retryTitleKey = "Try Again"
         } else if hasPendingCleanup {
             retryTitleKey = "Retry Cleanup"
         } else {
@@ -6660,10 +6705,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         spillRecoveryBanner?.isHidden = !visible
         retrySpillRestoreButton.isHidden = !visible
         let retryTitleKey: String
-        if hasProtectedUnreadableSpill {
-            retryTitleKey = "Try Again"
-        } else if hasSpillConflict {
+        // R45 Host F-04: When readable drafts exist that require conflict resolution (`hasSpillConflict`),
+        // prioritize "Resolve Drafts…" even when a separate damaged sibling is also protected on disk.
+        if hasSpillConflict {
             retryTitleKey = "Resolve Drafts…"
+        } else if hasProtectedUnreadableSpill {
+            retryTitleKey = "Try Again"
         } else if hasPendingCleanup {
             retryTitleKey = "Retry Cleanup"
         } else {
@@ -7315,6 +7362,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     let unreadableNames = Set(unreadableItems.map { $0.url.lastPathComponent })
                     protect(filenames: unreadableNames, error: unreadableItems.first?.error)
                     self.hasProtectedUnreadableSpill = true
+                    var settledParentViaAdopt = false
                     if restoredItems.count == 1 && !initialHadMemoryState && !userEditedTextOrResourcesDuringProbe {
                         let single = restoredItems[0]
                         self.adoptLoadedSpillState(
@@ -7323,6 +7371,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             preserveLiveDiagContent: userEditedDiagContentDuringProbe,
                             preserveLiveNotes: userEditedNotesDuringProbe
                         )
+                        settledParentViaAdopt = true
                         if let v = single.state.stateVersion {
                             Self.activeEditorAdoptedSlotVersions[id] = [single.url.lastPathComponent: v]
                         } else {
@@ -7340,10 +7389,23 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     } else if !restoredItems.isEmpty {
                         protect(filenames: Set(restoredItems.map { $0.url.lastPathComponent }), error: nil)
                         self.protectedDiskSnapshotsOnOpen = restoredItems.map { ($0.url.lastPathComponent, $0.state) }
+                        self.maxScannedRevisionAtProvisionalConflict = restoredItems.map { Self.maxPersistedEditRevision(in: $0.state) }.max() ?? 0
                         self.hasSpillConflict = true
                         self.hasDirtyOriginFromProtectedDiskSpill = true
                         self.pendingPrimarySpillConflictState = restoredItems.first?.state
-                        self.pendingSecondarySpillConflictState = restoredItems.dropFirst().first?.state
+                        self.pendingSecondarySpillConflictState = restoredItems.last?.state
+                        // R45 Host F-04: Provisionally hydrate from readable versions (when live editor
+                        // is still unedited) and always settle the parent load so one damaged sibling
+                        // never permanently disables parent actions or blocks selecting readable drafts.
+                        if !initialHadMemoryState && !userEditedTextOrResourcesDuringProbe {
+                            self.adoptLoadedSpillState(
+                                restoredItems.last!.state,
+                                preserveLiveDiagToggle: userEditedDiagToggleDuringProbe,
+                                preserveLiveDiagContent: userEditedDiagContentDuringProbe,
+                                preserveLiveNotes: userEditedNotesDuringProbe,
+                                markAsProvisional: true
+                            )
+                        }
                     } else if initialHadMemoryState || userEditedDuringProbe {
                         self.hasDirtyOriginFromProtectedDiskSpill = true
                         self.hasLocalEditsDuringUnreadableOrConflict = true
@@ -7355,6 +7417,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.presentUnreadableSpillRecovery(error: unreadableItems.first?.error, isScanFailure: false)
                     if restoredItems.isEmpty {
                         GeneralFeedbackDraftStore.shared.recordRecoveredDraftLoadFailure(for: id, error: unreadableItems.first?.error)
+                    } else if !settledParentViaAdopt {
+                        GeneralFeedbackDraftStore.shared.markRecoveredDraftLoadCompleted(for: id, wasEmpty: false)
                     }
                     self.cancelPendingCloseLeavingWindowOpen()
                     self.updateActionAvailability()
@@ -7742,20 +7806,24 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     return
                 }
 
+                // R45 Host F-04: Separate unreadable-file protection from selection of valid readable
+                // candidates. Only abort early when ZERO readable drafts exist; otherwise keep damaged
+                // files protected on disk while offering the readable drafts for resolution!
+                let unreadableNames = Set(unreadableItems.map { $0.url.lastPathComponent })
+                let firstUnreadableError = unreadableItems.first?.error
                 if let firstUnreadable = unreadableItems.first {
                     var rec = Self.spillProtectionByIncident[id] ?? SpillProtectionRecord()
-                    rec.protectedFilenames.formUnion(unreadableItems.map { $0.url.lastPathComponent })
-                    rec.protectedFilenames.formUnion(restoredItems.map { $0.url.lastPathComponent })
+                    rec.protectedFilenames.formUnion(unreadableNames)
                     rec.lastError = firstUnreadable.error
                     Self.spillProtectionByIncident[id] = rec
                     Self.incidentsWithSpillFiles.insert(id)
                     self.hasProtectedUnreadableSpill = true
-                    self.presentUnreadableSpillRecovery(error: firstUnreadable.error, isScanFailure: false)
                     if restoredItems.isEmpty {
+                        self.presentUnreadableSpillRecovery(error: firstUnreadable.error, isScanFailure: false)
                         GeneralFeedbackDraftStore.shared.recordRecoveredDraftLoadFailure(for: id, error: firstUnreadable.error)
+                        self.cancelPendingCloseLeavingWindowOpen()
+                        return
                     }
-                    self.cancelPendingCloseLeavingWindowOpen()
-                    return
                 }
 
                 // H24-09, H35-13 & R41 F-03: Compare the actual live snapshot against the recovered
@@ -8068,8 +8136,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         }
                         self.retainedAlternates = reconciledAlternates
                         self.include.state = self.draft.includeDiagnostics ? .on : .off
-                        self.hasProtectedUnreadableSpill = false
-                        self.hadPriorUnreadableSpillFailure = false
+                        self.hasProtectedUnreadableSpill = !unreadableNames.isEmpty
+                        if unreadableNames.isEmpty {
+                            self.hadPriorUnreadableSpillFailure = false
+                        }
                         self.materialEditFingerprintAtConflictOrUnreadable = nil
                         self.hasLocalEditsDuringUnreadableOrConflict = false
                         self.hasSpillConflict = false
@@ -8080,16 +8150,36 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         self.spillRecoveryMessageKey = nil
                         self.spillConflictBannerState = nil
                         self.protectedDiskSnapshotsOnOpen = []
-                        Self.spillProtectionByIncident.removeValue(forKey: id)
+                        if unreadableNames.isEmpty {
+                            Self.spillProtectionByIncident.removeValue(forKey: id)
+                        } else {
+                            var rec = Self.spillProtectionByIncident[id] ?? SpillProtectionRecord()
+                            rec.protectedFilenames = unreadableNames
+                            rec.lastError = firstUnreadableError ?? rec.lastError
+                            Self.spillProtectionByIncident[id] = rec
+                            Self.incidentsWithSpillFiles.insert(id)
+                            self.presentUnreadableSpillRecovery(error: firstUnreadableError, isScanFailure: false)
+                        }
                         self.resourceSelectionRevision &+= 1
                         self.invalidatePendingZIP(clearStatusMessage: false)
                         self.updateFiles()
                         self.updateActionAvailability()
                         self.syncSpillRecoveryVisibility()
-                        // H-05: Deliver the final adopted Keep Both fields back to the parent store
-                        // via the revision-checked adoption path (preserving concurrent parent edits)
-                        // for BOTH normal and watchdog-confirmed commits!
-                        GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(from: self.draft)
+                        // H-05 & R45 Host F-01: Build the parent general-report update from the
+                        // reconciled `parentOwnerSnapshot()` (NOT `self.draft`!) so when a retained
+                        // alternate owns the parent report, Keep Both never overwrites that alternate's
+                        // notes with the displayed slot's higher-revision notes on quit!
+                        let ownerSnap = self.currentPreservedStateSnapshot().parentOwnerSnapshot()
+                        let parentSyncDraft = IncidentDraft(self.draft.incident)
+                        parentSyncDraft.restoreNotes(ownerSnap.notes)
+                        parentSyncDraft.textEditRevision = ownerSnap.textEditRevision
+                        parentSyncDraft.includeDiagnostics = ownerSnap.includeDiagnostics
+                        parentSyncDraft.diagnosticsEditRevision = ownerSnap.diagnosticsEditRevision
+                        parentSyncDraft.explicitDiagnosticsChoice = ownerSnap.explicitDiagnosticsChoice
+                        parentSyncDraft.diagnosticsContentRevision = ownerSnap.diagnosticsContentRevision
+                        parentSyncDraft.userEditedDiagnostics = ownerSnap.userEditedDiagnostics
+                        parentSyncDraft.customDiagnostics = ownerSnap.customDiagnostics
+                        GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(from: parentSyncDraft)
                         return localEditsChanged
                     }
 
@@ -8433,17 +8523,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 var distinctRestored: [(url: URL, state: PreservedMaterialState, fileRevision: BoundedFileReader.FileRevisionSnapshot?)] = []
                 var duplicateCandidatesByDistinctIndex: [[RestoredDuplicateCandidate]] = []
                 for item in restoredItems {
-                    let snap = item.state.asConflictSnapshot()
                     let candidate = RestoredDuplicateCandidate(
                         url: item.url,
                         stateVersion: item.state.stateVersion,
                         fileRevision: item.fileRevision,
                         approximateByteSize: item.state.approximateByteSize
                     )
+                    // R45 Host F-05: Use unified value equivalence including normalized parent-owner
+                    // slot so files with identical content/alternates but different report-notes
+                    // owners remain distinct choices and are never deleted as duplicates!
                     if let existingIdx = distinctRestored.firstIndex(where: { existing in
-                        existing.state.asConflictSnapshot().matchesContent(of: snap)
-                            && existing.state.allAlternates.count == item.state.allAlternates.count
-                            && zip(existing.state.allAlternates, item.state.allAlternates).allSatisfy { $0.matchesContent(of: $1) }
+                        existing.state.matchesContentAndParentOwner(of: item.state)
                     }) {
                         duplicateCandidatesByDistinctIndex[existingIdx].append(candidate)
                     } else {
@@ -8454,17 +8544,34 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
                 let chosenIndex: Int
                 if distinctRestored.count >= 2 {
-                    let choices: [SpillRestoreVersionChoice] = distinctRestored.enumerated().map { idx, item in
+                    let baseSnippets: [String] = distinctRestored.map { item in
                         let samplePreview = item.state.sampleSlot.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         let docPreview = item.state.documentSlot?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         let rawSnippet = !samplePreview.isEmpty ? samplePreview : docPreview
-                        let snippet = rawSnippet.isEmpty
+                        return rawSnippet.isEmpty
                             ? item.url.lastPathComponent
                             : String(rawSnippet.prefix(48)).replacingOccurrences(of: "\n", with: " ")
+                    }
+                    let hasDuplicateSnippets = Set(baseSnippets).count < baseSnippets.count
+                    let choices: [SpillRestoreVersionChoice] = distinctRestored.enumerated().map { idx, item in
+                        let snippet = baseSnippets[idx]
                         let sizeLabel = Self.formattedByteCount(item.state.approximateByteSize)
+                        var previewText = "#\(idx + 1) · \(sizeLabel) · \(snippet)"
+                        // R45 Host F-05: Disambiguate choices that share identical content previews
+                        // by showing which version supplies the report notes.
+                        if hasDuplicateSnippets {
+                            let ownerNotes = item.state.parentOwnerSnapshot().notes
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                .replacingOccurrences(of: "\n", with: " ")
+                            if !ownerNotes.isEmpty {
+                                previewText += " · \(String(ownerNotes.prefix(32)))"
+                            } else if let ownerAltIdx = item.state.normalizedParentOwnerAlternateIndex() {
+                                previewText += " · #\(ownerAltIdx + 2)"
+                            }
+                        }
                         return SpillRestoreVersionChoice(
                             filename: item.url.lastPathComponent,
-                            preview: "#\(idx + 1) · \(sizeLabel) · \(snippet)",
+                            preview: previewText,
                             sampleText: item.state.sampleSlot.text,
                             documentText: item.state.documentSlot?.text,
                             approximateByteSize: item.state.approximateByteSize
@@ -8524,8 +8631,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 } else {
                     Self.activeEditorAdoptedSlotVersions.removeValue(forKey: id)
                 }
-                self.hasProtectedUnreadableSpill = false
-                self.hadPriorUnreadableSpillFailure = false
+                self.hasProtectedUnreadableSpill = !unreadableNames.isEmpty
+                if unreadableNames.isEmpty {
+                    self.hadPriorUnreadableSpillFailure = false
+                }
                 self.materialEditFingerprintAtConflictOrUnreadable = nil
                 self.hasLocalEditsDuringUnreadableOrConflict = false
                 self.spillRecoveryIncident = nil
@@ -8685,18 +8794,31 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.spillRecoveryMessageKey = nil
                     self.spillConflictBannerState = nil
                     self.protectedDiskSnapshotsOnOpen = []
-                    Self.spillProtectionByIncident.removeValue(forKey: id)
+                    if unreadableNames.isEmpty {
+                        Self.spillProtectionByIncident.removeValue(forKey: id)
+                    } else {
+                        var rec = Self.spillProtectionByIncident[id] ?? SpillProtectionRecord()
+                        rec.protectedFilenames = unreadableNames
+                        rec.lastError = firstUnreadableError ?? rec.lastError
+                        Self.spillProtectionByIncident[id] = rec
+                        Self.incidentsWithSpillFiles.insert(id)
+                        self.presentUnreadableSpillRecovery(error: firstUnreadableError, isScanFailure: false)
+                    }
                     Self.recordSpillSummary(Self.spillSummary(for: chosenItem.state), for: id, mergeWithExisting: false)
                     self.presentPendingSiblingCleanupRecoveryIfNeeded()
                     self.syncSpillRecoveryVisibility()
                     self.setStatus(.key("Restored previous draft notes.", tone: .success))
                     scheduleVerifiedDuplicateCleanup()
-                    self.resumePendingCloseIfReady()
+                    if unreadableNames.isEmpty {
+                        self.resumePendingCloseIfReady()
+                    } else {
+                        self.cancelPendingCloseLeavingWindowOpen()
+                    }
                 } else {
-                    let remainingNames = Set(remainingDistinct.map { $0.url.lastPathComponent })
+                    let remainingNames = Set(remainingDistinct.map { $0.url.lastPathComponent }).union(unreadableNames)
                     Self.spillProtectionByIncident[id] = SpillProtectionRecord(
                         protectedFilenames: remainingNames,
-                        lastError: nil
+                        lastError: firstUnreadableError
                     )
                     Self.recordSpillSummary(Self.spillSummary(for: chosenItem.state), for: id, mergeWithExisting: true)
                     self.protectedDiskSnapshotsOnOpen = remainingDistinct.map { ($0.url.lastPathComponent, $0.state) }
@@ -10908,14 +11030,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     return PrivateFileWriter.lstatRevision(at: url)
                 }
             } else {
-                // H24-05 & H25-04: Bind saved bytes directly to the committed file identity and
-                // enforce the confirmation-time destination expectation atomically!
+                // H24-05, H25-04 & R45 Host F-06: Bind saved bytes directly to the committed file
+                // identity and require bounded exact-byte verification if publication revision is nil.
                 writeResult = Result {
-                    try PrivateFileWriter.writeAtomicWithExpectation(
+                    let rawRev = try PrivateFileWriter.writeAtomicWithExpectation(
                         expectedData,
                         to: url,
                         expectation: effectiveExpectation
                     )
+                    guard let verifiedRev = PrivateFileWriter.verifyPublishedBytesAndRevision(
+                        at: url,
+                        expectedData: expectedData,
+                        returnedRevision: rawRev
+                    ) else {
+                        throw DestinationPublicationError.destinationChanged
+                    }
+                    return verifiedRev
                 }
             }
             let savedFileRevision: BoundedFileReader.FileRevisionSnapshot?
@@ -11166,12 +11296,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     return PrivateFileWriter.lstatRevision(at: url)
                 }
             } else {
+                // R45 Host F-06: Require verified publication revision or bounded exact-byte
+                // readback before treating manual Save Report… as successful.
                 writeResult = Result {
-                    try PrivateFileWriter.writeAtomicWithExpectation(
+                    let rawRev = try PrivateFileWriter.writeAtomicWithExpectation(
                         expectedData,
                         to: url,
                         expectation: effectiveExpectation
                     )
+                    guard let verifiedRev = PrivateFileWriter.verifyPublishedBytesAndRevision(
+                        at: url,
+                        expectedData: expectedData,
+                        returnedRevision: rawRev
+                    ) else {
+                        throw DestinationPublicationError.destinationChanged
+                    }
+                    return verifiedRev
                 }
             }
             switch writeResult {
@@ -11512,16 +11652,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     private func matchesBackingState(_ state: PreservedMaterialState, backing: PreservedMaterialState) -> Bool {
-        func normalizedOwnerAlternateIndex(_ s: PreservedMaterialState) -> Int? {
-            guard let ownerID = s.liveParentOwnerSnapshotID else { return nil }
-            if let activeID = s.activeSnapshotID, ownerID == activeID { return nil }
-            return s.allAlternates.firstIndex(where: { $0.id == ownerID })
-        }
-        let currentSnap = state.asConflictSnapshot()
-        return normalizedOwnerAlternateIndex(backing) == normalizedOwnerAlternateIndex(state)
-            && backing.asConflictSnapshot().matchesContent(of: currentSnap)
-            && backing.allAlternates.count == state.allAlternates.count
-            && zip(backing.allAlternates, state.allAlternates).allSatisfy { $0.matchesContent(of: $1) }
+        state.matchesContentAndParentOwner(of: backing)
     }
 
     /// Initiates a tracked asynchronous spill save or off-main verification on app termination:
@@ -11658,10 +11789,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 let backingURL = dir.appendingPathComponent(backing.filename)
                 switch Self.loadSpillStateOnWorker(at: backingURL, maxTotalBytes: maxTotal, reader: reader) {
                 case .restored(let diskState, _, _):
-                    let samePrimary = backing.expectedState.asConflictSnapshot().matchesContent(of: diskState.asConflictSnapshot())
-                    let sameAlts = backing.expectedState.allAlternates.count == diskState.allAlternates.count
-                        && zip(backing.expectedState.allAlternates, diskState.allAlternates).allSatisfy { $0.matchesContent(of: $1) }
-                    if samePrimary && sameAlts {
+                    // R45 Host F-05: Compare normalized parent-owner slot alongside primary and
+                    // alternate content so a backing replaced with a different owner mapping is not
+                    // falsely accepted as durable at quit.
+                    if backing.expectedState.matchesContentAndParentOwner(of: diskState) {
                         DispatchQueue.main.async {
                             guard let self else {
                                 Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: true)

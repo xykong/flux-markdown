@@ -833,14 +833,19 @@ final class IncidentNotice: NSView {
             guard !gate.isInFlight, !gate.consumedHiddenCopy else { return }
             gate.isInFlight = true
             let runAsyncSave: (URL) -> Void = { target in
+                // R45 Host F-08: Register confirmed preserved-copy write with the quit gate before
+                // dispatching async I/O so quitting waits for relocation/streaming to settle.
+                let writeTicket = DestinationPublicationQueue.shared.beginExternalConfirmedWrite()
                 PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { result in
                     gate.isInFlight = false
                     switch result {
                     case .success:
                         gate.consumedHiddenCopy = true
+                        DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: true)
                         onOutcome?(.success(target))
                     case .failure(let error):
                         reveal(preservedURL)
+                        DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: false)
                         onOutcome?(.failure(error))
                     }
                 }

@@ -833,9 +833,22 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         guard let target = chosenURL else { return }
         preservedConflictRecoveries[idx].isSaving = true
         let preservedURL = entry.preservedURL
+        // R45 Host F-08: Register confirmed preserved-copy write with the quit gate before
+        // dispatching async I/O so quitting waits for relocation/streaming to settle.
+        let writeTicket = DestinationPublicationQueue.shared.beginExternalConfirmedWrite()
         PrivateFileWriter.savePreservedConflictFileAsync(from: preservedURL, to: target) { [weak self] result in
+            let succeeded: Bool = {
+                if case .success = result { return true }
+                return false
+            }()
             Task { @MainActor [weak self] in
+                defer {
+                    DestinationPublicationQueue.shared.finishExternalConfirmedWrite(writeTicket, succeeded: succeeded)
+                }
                 guard let self else {
+                    if case .failure = result {
+                        reveal(preservedURL)
+                    }
                     completion?(result.map { target })
                     return
                 }
@@ -847,6 +860,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     case .failure:
                         reveal(preservedURL)
                     }
+                } else if case .failure = result {
+                    // R45 Host F-09: Even if the row disappeared for any reason before completion,
+                    // still deliver the reveal fallback using the captured preserved URL.
+                    reveal(preservedURL)
                 }
                 completion?(result.map { target })
             }
@@ -854,7 +871,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     func dismissPreservedConflictRecovery(_ id: UUID) {
-        preservedConflictRecoveries.removeAll { $0.id == id }
+        // R45 Host F-09: Never allow dismissing a preserved-conflict row while its copy is in flight.
+        guard let idx = preservedConflictRecoveries.firstIndex(where: { $0.id == id }),
+              !preservedConflictRecoveries[idx].isSaving else {
+            return
+        }
+        preservedConflictRecoveries.remove(at: idx)
     }
     @Published var includeClearFailureDiagnostics = true {
         didSet {
@@ -2332,7 +2354,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         spilledFilename: String,
         storageGenerationOverride: UInt64? = nil,
         isOverflow: Bool,
-        stripOversizedParentNotes: Bool
+        stripOversizedParentNotes: Bool,
+        snapshotCorruptedOverride: Bool? = nil
     ) -> PersistedFailedSaveRecord {
         let boundedNotes: String? = {
             guard let raw = entry.parentNotesAtFailure else { return nil }
@@ -2341,6 +2364,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
             return raw
         }()
+        let resolvedCorrupted = snapshotCorruptedOverride ?? entry.snapshotCorrupted
+        let resolvedLastRetryErrorKey: String? = (snapshotCorruptedOverride == false && entry.snapshotCorrupted)
+            ? nil
+            : entry.lastRetryErrorKey
         return PersistedFailedSaveRecord(
             id: entry.id,
             originIncidentID: entry.originIncidentID,
@@ -2363,8 +2390,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             parentIncludeDiagnosticsAtFailure: entry.parentIncludeDiagnosticsAtFailure,
             materialsDriftDetected: entry.materialsDriftDetected,
             materialReadFailed: entry.materialReadFailed,
-            snapshotCorrupted: entry.snapshotCorrupted,
-            lastRetryErrorKey: entry.lastRetryErrorKey,
+            snapshotCorrupted: resolvedCorrupted,
+            lastRetryErrorKey: resolvedLastRetryErrorKey,
             includeFailureDiagnostics: entry.includeFailureDiagnostics,
             isOverflow: isOverflow,
             persistedIncident: entry.failureDraft.incident
@@ -5229,6 +5256,47 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
                 beforeIndexPublish?(indexURL)
 
+                // R45 Host F-03: Verify every freshly written candidate and repaired duplicate
+                // payload STILL exists with exact expected filename, length, and SHA-256 right
+                // before publishing the index, so a vanished snapshot is never indexed as durable!
+                var unverifiedFreshIDs = Set<UUID>()
+                for candidate in candidates where payloadSucceededByEntryID[candidate.entryID] == true {
+                    let stillValid = Self.verifySpillPayloadOnWorker(
+                        at: candidate.targetURL,
+                        expectedByteSize: candidate.record.snapshotByteSize,
+                        expectedDigest: candidate.record.snapshotDigestSHA256,
+                        reader: customReader
+                    )
+                    if !stillValid {
+                        payloadSucceededByEntryID[candidate.entryID] = false
+                        extraRecordsByID.removeValue(forKey: candidate.entryID)
+                        extraStrippedByID.removeValue(forKey: candidate.entryID)
+                        newlyWrittenUnindexed.removeValue(forKey: candidate.entryID)
+                        unverifiedFreshIDs.insert(candidate.entryID)
+                        if let oldURL = candidate.obsoleteURL {
+                            obsoleteToRemoveAfterCommit.removeAll { $0.standardizedFileURL == oldURL.standardizedFileURL }
+                            supersededRetirementsByFilename.removeValue(forKey: oldURL.lastPathComponent)
+                        }
+                    }
+                }
+                if let dupOut = duplicateOutcome, dupOut.payloadSucceeded, let finalURL = dupOut.finalURL {
+                    let dupStillValid = Self.verifySpillPayloadOnWorker(
+                        at: finalURL,
+                        expectedByteSize: dupOut.request.expectedByteSize,
+                        expectedDigest: dupOut.request.expectedDigest,
+                        reader: customReader
+                    )
+                    if !dupStillValid {
+                        duplicateOutcome = (dupOut.request, nil, false, false)
+                        extraRecordsByID.removeValue(forKey: dupOut.request.entryID)
+                        extraStrippedByID.removeValue(forKey: dupOut.request.entryID)
+                        newlyWrittenUnindexed.removeValue(forKey: dupOut.request.entryID)
+                        unverifiedFreshIDs.insert(dupOut.request.entryID)
+                        obsoleteToRemoveAfterCommit.removeAll { $0.standardizedFileURL == dupOut.request.existingURL.standardizedFileURL }
+                        supersededRetirementsByFilename.removeValue(forKey: dupOut.request.existingURL.lastPathComponent)
+                    }
+                }
+
                 func applyExtras(_ base: [PersistedFailedSaveRecord], extras: [UUID: PersistedFailedSaveRecord]) -> [PersistedFailedSaveRecord] {
                     var result: [PersistedFailedSaveRecord] = []
                     var seen = Set<UUID>()
@@ -5336,8 +5404,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 }
                 let effectiveBudgetRetiredRecords = Array(allRetiredForBudgetByName.values).sorted { $0.spilledFilename < $1.spilledFilename }
 
-                let combinedLocal = applyExtras(existingLocalRecords.filter { !unverifiedIDs.contains($0.id) }, extras: extraRecordsByID)
-                let combinedStripped = applyExtras(existingStrippedLocalRecords.filter { !unverifiedIDs.contains($0.id) }, extras: extraStrippedByID)
+                let combinedLocal = applyExtras(existingLocalRecords.filter { !unverifiedIDs.contains($0.id) && !unverifiedFreshIDs.contains($0.id) }, extras: extraRecordsByID)
+                let combinedStripped = applyExtras(existingStrippedLocalRecords.filter { !unverifiedIDs.contains($0.id) && !unverifiedFreshIDs.contains($0.id) }, extras: extraStrippedByID)
                 let committedEntries = try Self.mergeAndPublishIndexLocked(
                     localRecords: combinedLocal,
                     strippedLocalRecords: combinedStripped,
@@ -5354,7 +5422,59 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     customIndexWriter: customIndexWriter
                 )
                 indexSaved = true
-                for rec in committedEntries {
+                // R45 Host F-03: Re-verify committed ID, generation, filename, length, and digest
+                // for every fresh candidate and duplicate repair AFTER index publication before
+                // removing pending markers, permitting RAM eviction, or settling recovery tokens!
+                let committedByID = Dictionary(committedEntries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                for candidate in candidates where payloadSucceededByEntryID[candidate.entryID] == true {
+                    let expectedFilename = candidate.targetURL.lastPathComponent
+                    guard let committed = committedByID[candidate.entryID],
+                          committed.effectiveStorageGeneration == candidate.storageGeneration,
+                          committed.spilledFilename == expectedFilename,
+                          committed.snapshotByteSize == candidate.record.snapshotByteSize,
+                          committed.snapshotDigestSHA256 == candidate.record.snapshotDigestSHA256,
+                          Self.verifySpillPayloadOnWorker(
+                            at: spillDir.appendingPathComponent(committed.spilledFilename),
+                            expectedByteSize: committed.snapshotByteSize,
+                            expectedDigest: committed.snapshotDigestSHA256,
+                            reader: customReader
+                          ) else {
+                        payloadSucceededByEntryID[candidate.entryID] = false
+                        unverifiedFreshIDs.insert(candidate.entryID)
+                        if let oldURL = candidate.obsoleteURL {
+                            obsoleteToRemoveAfterCommit.removeAll { $0.standardizedFileURL == oldURL.standardizedFileURL }
+                        }
+                        continue
+                    }
+                }
+                if let dupOut = duplicateOutcome, dupOut.payloadSucceeded, let finalURL = dupOut.finalURL {
+                    let expectedGen = dupOut.repaired
+                        ? dupOut.request.replacementStorageGeneration
+                        : dupOut.request.existingStorageGeneration
+                    let expectedFilename = finalURL.lastPathComponent
+                    let dupCommittedValid: Bool = {
+                        guard let committed = committedByID[dupOut.request.entryID],
+                              committed.effectiveStorageGeneration == expectedGen,
+                              committed.spilledFilename == expectedFilename,
+                              committed.snapshotByteSize == dupOut.request.expectedByteSize,
+                              committed.snapshotDigestSHA256 == dupOut.request.expectedDigest,
+                              Self.verifySpillPayloadOnWorker(
+                                at: spillDir.appendingPathComponent(committed.spilledFilename),
+                                expectedByteSize: committed.snapshotByteSize,
+                                expectedDigest: committed.snapshotDigestSHA256,
+                                reader: customReader
+                              ) else {
+                            return false
+                        }
+                        return true
+                    }()
+                    if !dupCommittedValid {
+                        duplicateOutcome = (dupOut.request, nil, false, false)
+                        unverifiedFreshIDs.insert(dupOut.request.entryID)
+                        obsoleteToRemoveAfterCommit.removeAll { $0.standardizedFileURL == dupOut.request.existingURL.standardizedFileURL }
+                    }
+                }
+                for rec in committedEntries where !unverifiedFreshIDs.contains(rec.id) && !unverifiedIDs.contains(rec.id) {
                     publishedMetadataRevByID[rec.id] = rec.effectiveMetadataRevision
                     Self.removePendingMarkersLocked(for: rec.id, upToGeneration: rec.effectiveStorageGeneration, in: spillDir)
                 }
@@ -5363,7 +5483,6 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 }
                 // H29-05: Verify committed pending payloads OUTSIDE `spillCoordinatorLock`, then
                 // briefly reacquire ONLY to retire matching generations!
-                let committedByID = Dictionary(committedEntries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
                 var verifiedToRetire: [UUID: (url: URL, generation: UInt64)] = [:]
                 for (pendingID, pendingVal) in pendingSnapshot where !removedIDs.contains(pendingID) {
                     if verifiedPendingByID[pendingID] != nil,
@@ -5545,6 +5664,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                     item.storageGeneration = verifiedGen
                                     item.committedSpillGeneration = verifiedGen
                                     item.hasUnrepairedBrokenSpill = false
+                                    // R45 Host F-11: Once replacement (or verified existing) bytes match
+                                    // the exact expected generation and SHA-256 in the committed index,
+                                    // clear quarantine so normal Copy/Save actions resume immediately.
+                                    if item.snapshotCorrupted {
+                                        item.snapshotCorrupted = false
+                                        item.lastRetryErrorKey = nil
+                                    }
                                     item.pendingUnindexedSpillURL = nil
                                     item.pendingUnindexedSpillGeneration = nil
                                     if item.metadataRevision > (publishedMetadataRevByID[item.id] ?? 0) {
@@ -5600,6 +5726,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 // until an index commit references it or the row is dismissed.
                                 item.pendingUnindexedSpillURL = candidate.targetURL
                                 item.pendingUnindexedSpillGeneration = candidate.storageGeneration
+                            } else {
+                                // R45 Host F-03: Payload disappeared or failed post-commit verification;
+                                // keep the retryable in-memory snapshot non-evictable until a verified write succeeds.
+                                item.hasUnrepairedBrokenSpill = true
+                                if item.snapshot.isEmpty {
+                                    item.snapshot = candidate.snapshot
+                                }
                             }
                         }
                     } else if payloadOK {
@@ -5608,6 +5741,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         self.scheduleRemoveSpillFile(at: candidate.targetURL, verifyUnreferencedInIndex: true)
                     }
                 }
+                // R45 Host F-11: Recompute aggregate corrupted-snapshot warning immediately after repair.
+                self.hasCorruptedFailedSaveWarning = self.allFailedReportSaves.contains { $0.snapshotCorrupted }
                 self.trimFailedSaveInMemoryCacheToBudget()
                 for (failedURL, err) in cleanupErrors {
                     self.recordFailedSpillCleanupFailure(url: failedURL, error: err)
@@ -5765,8 +5900,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     expectedByteSize: existingRow.snapshotByteSize,
                     expectedDigest: existingRow.snapshotDigestSHA256,
                     isOverflow: false,
-                    replacementRecord: makePersistedRecord(for: existingRow, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: replacementGen, isOverflow: false, stripOversizedParentNotes: false),
-                    strippedReplacementRecord: makePersistedRecord(for: existingRow, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: replacementGen, isOverflow: false, stripOversizedParentNotes: true)
+                    replacementRecord: makePersistedRecord(for: existingRow, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: replacementGen, isOverflow: false, stripOversizedParentNotes: false, snapshotCorruptedOverride: false),
+                    strippedReplacementRecord: makePersistedRecord(for: existingRow, spilledFilename: replacementURL.lastPathComponent, storageGenerationOverride: replacementGen, isOverflow: false, stripOversizedParentNotes: true, snapshotCorruptedOverride: false)
                 )
             } else if failedReportSaves[existingIdx].isSpillWriteInFlight {
                 // H29-08: Coalesce identical duplicate while generation `g` is already spilling
@@ -8644,6 +8779,7 @@ struct FeedbackView: View {
                                 Button(feedbackText("Dismiss")) {
                                     draft.dismissPreservedConflictRecovery(conflict.id)
                                 }
+                                .disabled(conflict.isSaving)
                             }
                         }
                         .padding(8)

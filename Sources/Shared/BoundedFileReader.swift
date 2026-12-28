@@ -93,6 +93,27 @@ enum PrivateFileWriter {
     /// restore the displaced independent save directly to `destinationURL` (QS-01).
     static var lastPreservedConflictURLForTesting: URL?
 
+    /// Verifies that an atomic publication actually left the exact expected bytes at `url` when
+    /// `writeAtomicWithExpectation` returned a `nil` revision (e.g. another writer replaced or
+    /// modified the destination before post-publication verification). Returns a verified stable
+    /// file revision, or `nil` if the destination is missing, unreadable, mismatched, or shifting
+    /// (R44 Host F-02, R45 Host F-02/F-06).
+    static func verifyPublishedBytesAndRevision(
+        at url: URL,
+        expectedData: Data,
+        returnedRevision: BoundedFileReader.FileRevisionSnapshot?
+    ) -> BoundedFileReader.FileRevisionSnapshot? {
+        if let returnedRevision { return returnedRevision }
+        guard let revBefore = lstatRevision(at: url),
+              let actual = try? BoundedFileReader.read(url, maxBytes: max(1, expectedData.count), rejectSymlink: true),
+              actual == expectedData,
+              let revAfter = lstatRevision(at: url),
+              revBefore == revAfter else {
+            return nil
+        }
+        return revAfter
+    }
+
     static func lstatRevision(at url: URL) -> BoundedFileReader.FileRevisionSnapshot? {
         if let provider = lstatRevisionProviderForTesting {
             return provider(url)

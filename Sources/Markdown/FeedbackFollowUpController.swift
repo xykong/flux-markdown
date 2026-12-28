@@ -5196,8 +5196,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             let capturedSyncError = lastSyncError
             // Submit reply notifications ONLY when history persistence succeeded so failed disk saves
             // never emit dead notifications recorded in UserDefaults dedup log (H10-37).
+            // R45 Host F-12: Even if disk save fails, still reconcile already-delivered notifications
+            // against the accepted in-memory unread set so purged self-replies never stay stale.
             if saved {
                 self.notifyNewReplies()
+            } else {
+                self.reconcileDeliveredNotificationsWithUnread()
             }
             if hadError {
                 await self.github.markRefreshBackoff()
@@ -5460,8 +5464,31 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         )
     }
 
+    /// R45 Host F-12: Reconciles delivered Notification Center owners against the current unread set
+    /// so any issue whose previously notified reply was purged (e.g. a corrected self-reply whose
+    /// delivery callback had already succeeded) has its stale notification retired immediately while
+    /// retaining alerts still owned by an active unread reply.
+    private func reconcileDeliveredNotificationsWithUnread() {
+        guard !activeNotificationOwnerByIssue.isEmpty else { return }
+        let liveUnreadByIssue = Dictionary(grouping: state.unread, by: { $0.issue.number })
+        let orphanedIssues: [Int] = activeNotificationOwnerByIssue.compactMap { issueNumber, owner in
+            if !effectiveEnabled {
+                return issueNumber
+            }
+            guard let items = liveUnreadByIssue[issueNumber],
+                  items.contains(where: { $0.id == owner.replyID }) else {
+                return issueNumber
+            }
+            return nil
+        }
+        for issueNumber in orphanedIssues {
+            retireIssueNotification(issueNumber: issueNumber)
+        }
+    }
+
     func notifyNewReplies() {
         pruneFailedNotificationAttempts()
+        reconcileDeliveredNotificationsWithUnread()
         guard (systemNotificationsAvailable || notificationAdder != nil), effectiveEnabled else { return }
         let grouped = Dictionary(grouping: state.unread, by: { $0.issue.number })
         let sentSet = Set(notifiedLog)

@@ -131,8 +131,8 @@ case .quickLookSelfTest(let probeToken):
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     DispatchQueue.main.async {
-        QuickLookSelfTest.shared.startWithOutcome(probeToken: probeToken) { outcome in
-            let formatted = CLIErrorGuidance.formatQuickLookSelfTestResult(outcome: outcome, languagePreference: lang)
+        QuickLookSelfTest.shared.startWithResult(probeToken: probeToken) { result in
+            let formatted = CLIErrorGuidance.formatQuickLookSelfTestResult(result: result, languagePreference: lang)
             let exitCode = CLITerminalIO.deliverMandatoryStdoutResult(
                 operationExitCode: formatted.exitCode,
                 stdout: Data(formatted.stdout.utf8),

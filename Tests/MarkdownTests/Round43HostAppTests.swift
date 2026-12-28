@@ -1099,11 +1099,18 @@ final class Round43HostAppTests: XCTestCase {
         var runAIncidents: [ErrorIncident] = []
         var runBIncidents: [ErrorIncident] = []
 
-        selfTest.show { inc in runAIncidents.append(inc) }
+        // Verify `startWithResult` delivers exactly one completion per caller with frozen incident
+        // codes even when Run B starts and completes before Run A's delayed cleanup finishes
+        // (while `show` suppresses obsolete UI presentation after a newer run already presented, R45 F-13).
+        selfTest.startWithResult { res in
+            if let inc = res.capturedIncident { runAIncidents.append(inc) }
+        }
         XCTAssertTrue(waitUntil(timeout: 5.0) { lock.withLock { runACleanupEntered } })
 
         lock.withLock { currentQueryStatus = -1 }
-        selfTest.show { inc in runBIncidents.append(inc) }
+        selfTest.startWithResult { res in
+            if let inc = res.capturedIncident { runBIncidents.append(inc) }
+        }
         XCTAssertTrue(waitUntil(timeout: 5.0) { runBIncidents.count == 1 })
 
         releaseRunACleanup.signal()

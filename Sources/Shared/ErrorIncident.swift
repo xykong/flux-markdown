@@ -245,6 +245,53 @@ struct ErrorIncident: Codable {
         return ErrorIncident(copying: base, id: id, scope: id)
     }
 
+    /// Re-tags an already-captured incident for CLI output while preserving its original identity,
+    /// sanitized error code chain, and diagnostic context (R45 Host F-14).
+    func withCLIContext(
+        environment: [String: String],
+        stage fallbackStage: String,
+        reason fallbackReason: IncidentReason
+    ) -> ErrorIncident {
+        let cleanedEnv = Self.cleanEnvironment(environment)
+        let resolvedStage = self.stage ?? (Self.allowedStages.contains(fallbackStage) ? fallbackStage : nil)
+        return ErrorIncident(
+            copying: self,
+            source: .cli,
+            environment: cleanedEnv,
+            stage: resolvedStage,
+            reason: self.reason ?? fallbackReason
+        )
+    }
+
+    private init(
+        copying other: ErrorIncident,
+        source: IncidentSource,
+        environment: [String: String],
+        stage: String?,
+        reason: IncidentReason?
+    ) {
+        self.schema = other.schema
+        self.id = other.id
+        self.scope = other.scope
+        self.date = other.date
+        self.kind = other.kind
+        self.source = source
+        self.phase = other.phase
+        self.codes = other.codes
+        self.environment = environment
+        self.settings = other.settings
+        self.steps = other.steps
+        self.settingChanges = other.settingChanges
+        self.previewTest = other.previewTest
+        self.historyUnavailable = other.historyUnavailable
+        self.reason = reason
+        self.recoveryAction = other.recoveryAction
+        self.renderingBlocker = other.renderingBlocker
+        self.stage = stage
+        self.quickLookCheck = other.quickLookCheck
+        self.updateSession = other.updateSession
+    }
+
     private static func matches(_ value: String, _ pattern: String) -> Bool {
         value.utf8.count <= 128 && value.range(of: pattern, options: .regularExpression) != nil
     }

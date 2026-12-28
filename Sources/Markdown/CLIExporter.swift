@@ -2382,16 +2382,50 @@ enum CLIErrorGuidance {
         """
     }
 
-    /// Formats actionable next steps and a prefilled contextual feedback URL when CLI Quick Look self-test
-    /// returns `quicklook_preview=unconfirmed` without misclassifying it as bundle corruption (H6-14, H9-44).
-    static func formatQuickLookSelfTestUnconfirmed(languagePreference: String? = nil) -> String {
+    private static func resolvedQuickLookCLIIncident(
+        capturedIncident: ErrorIncident?,
+        queryFailureStatus: Int32? = nil,
+        stage: String,
+        reason: IncidentReason,
+        languagePreference: String?
+    ) -> ErrorIncident {
+        let env = DiagnosticEnvironment.current(languagePreference: languagePreference)
+        if let capturedIncident {
+            return capturedIncident.withCLIContext(environment: env, stage: stage, reason: reason)
+        }
+        let fallbackError: Error? = {
+            guard let status = queryFailureStatus else { return nil }
+            if status == -15 {
+                return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+            }
+            if status == -1 {
+                return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))
+            }
+            return NSError(domain: "QuickLookSelfTest", code: Int(status))
+        }()
         var incident = ErrorIncident(
             kind: .quickLook,
             source: .cli,
-            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
-            stage: "self-test-unconfirmed"
+            error: fallbackError,
+            environment: env,
+            stage: stage
         )
-        incident.reason = .operationFailed
+        incident.reason = reason
+        return incident
+    }
+
+    /// Formats actionable next steps and a prefilled contextual feedback URL when CLI Quick Look self-test
+    /// returns `quicklook_preview=unconfirmed` without misclassifying it as bundle corruption (H6-14, H9-44).
+    static func formatQuickLookSelfTestUnconfirmed(
+        capturedIncident: ErrorIncident? = nil,
+        languagePreference: String? = nil
+    ) -> String {
+        let incident = resolvedQuickLookCLIIncident(
+            capturedIncident: capturedIncident,
+            stage: "self-test-unconfirmed",
+            reason: .operationFailed,
+            languagePreference: languagePreference
+        )
         let nextStep = localized(
             "Quick Look did not confirm rendering the probe fixture (another preview extension may have handled it, or Finder's Quick Look cache needs refresh). Run `FluxMarkdown --quicklook-diagnostics` or `FluxMarkdown --repair-quicklook`, then select a Markdown file in Finder and press Space.",
             languagePreference: languagePreference
@@ -2409,15 +2443,19 @@ enum CLIErrorGuidance {
         """
     }
 
-    /// Formats actionable next steps when CLI Quick Look self-test could not query macOS logs (H9-42, H9-44).
-    static func formatQuickLookSelfTestEvidenceUnavailable(languagePreference: String? = nil) -> String {
-        var incident = ErrorIncident(
-            kind: .quickLook,
-            source: .cli,
-            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
-            stage: "self-test-log-unavailable"
+    /// Formats actionable next steps when CLI Quick Look self-test could not query macOS logs (H9-42, H9-44, R45 Host F-14).
+    static func formatQuickLookSelfTestEvidenceUnavailable(
+        capturedIncident: ErrorIncident? = nil,
+        queryFailureStatus: Int32? = nil,
+        languagePreference: String? = nil
+    ) -> String {
+        let incident = resolvedQuickLookCLIIncident(
+            capturedIncident: capturedIncident,
+            queryFailureStatus: queryFailureStatus,
+            stage: "self-test-log-unavailable",
+            reason: .operationFailed,
+            languagePreference: languagePreference
         )
-        incident.reason = .operationFailed
         let nextStep = localized(
             "FluxMarkdown could not query macOS Quick Look logs to verify rendering. Test Quick Look manually by selecting a Markdown file in Finder and pressing Space.",
             languagePreference: languagePreference
@@ -2435,15 +2473,17 @@ enum CLIErrorGuidance {
         """
     }
 
-    /// Formats actionable next steps when CLI Quick Look self-test fails before previewing (H8-13, H9-44).
-    static func formatQuickLookSelfTestSetupFailed(languagePreference: String? = nil) -> String {
-        var incident = ErrorIncident(
-            kind: .quickLook,
-            source: .cli,
-            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
-            stage: "self-test-setup"
+    /// Formats actionable next steps when CLI Quick Look self-test fails before previewing (H8-13, H9-44, R45 Host F-14).
+    static func formatQuickLookSelfTestSetupFailed(
+        capturedIncident: ErrorIncident? = nil,
+        languagePreference: String? = nil
+    ) -> String {
+        let incident = resolvedQuickLookCLIIncident(
+            capturedIncident: capturedIncident,
+            stage: "self-test-setup",
+            reason: .resourceUnavailable,
+            languagePreference: languagePreference
         )
-        incident.reason = .resourceUnavailable
         let nextStep = localized(
             "The Quick Look self-test could not create its fixture or preview window. Verify the installed FluxMarkdown.app bundle is intact and retry `FluxMarkdown --quicklook-self-test`.",
             languagePreference: languagePreference
@@ -2461,21 +2501,43 @@ enum CLIErrorGuidance {
         """
     }
 
-    /// Maps every `QuickLookSelfTest.Outcome` to distinct CLI machine-readable stdout, stderr guidance,
-    /// and exit code so setup failures, log query failures, and cancellations never masquerade as `unconfirmed` (H8-13, H9-42, H9-44).
+    /// Maps a full `QuickLookSelfTest.RunResult` to CLI stdout, stderr guidance, and exit code,
+    /// preserving the captured incident identity and sanitized query error chain (R45 Host F-14).
     static func formatQuickLookSelfTestResult(
-        outcome: QuickLookSelfTest.Outcome,
+        result: QuickLookSelfTest.RunResult,
         languagePreference: String? = nil
     ) -> (stdout: String, stderr: String, exitCode: Int32) {
-        switch outcome {
+        switch result.outcome {
         case .passed:
             return ("quicklook_preview=rendered\n", "", 0)
         case .unconfirmed:
-            return ("quicklook_preview=unconfirmed\n", formatQuickLookSelfTestUnconfirmed(languagePreference: languagePreference), 1)
+            return (
+                "quicklook_preview=unconfirmed\n",
+                formatQuickLookSelfTestUnconfirmed(
+                    capturedIncident: result.capturedIncident,
+                    languagePreference: languagePreference
+                ),
+                1
+            )
         case .evidenceUnavailable:
-            return ("quicklook_preview=evidence_unavailable\n", formatQuickLookSelfTestEvidenceUnavailable(languagePreference: languagePreference), 1)
+            return (
+                "quicklook_preview=evidence_unavailable\n",
+                formatQuickLookSelfTestEvidenceUnavailable(
+                    capturedIncident: result.capturedIncident,
+                    queryFailureStatus: result.queryFailureStatus,
+                    languagePreference: languagePreference
+                ),
+                1
+            )
         case .setupFailed:
-            return ("quicklook_preview=setup_failed\n", formatQuickLookSelfTestSetupFailed(languagePreference: languagePreference), 1)
+            return (
+                "quicklook_preview=setup_failed\n",
+                formatQuickLookSelfTestSetupFailed(
+                    capturedIncident: result.capturedIncident,
+                    languagePreference: languagePreference
+                ),
+                1
+            )
         case .cancelled:
             let msg = localized("Quick Look self-test was cancelled before confirmation.", languagePreference: languagePreference) + "\n"
             return ("quicklook_preview=cancelled\n", msg, 1)
@@ -2483,6 +2545,18 @@ enum CLIErrorGuidance {
             let msg = localized("Quick Look self-test is already running.", languagePreference: languagePreference) + "\n"
             return ("quicklook_preview=already_running\n", msg, 1)
         }
+    }
+
+    /// Maps every `QuickLookSelfTest.Outcome` to distinct CLI machine-readable stdout, stderr guidance,
+    /// and exit code so setup failures, log query failures, and cancellations never masquerade as `unconfirmed` (H8-13, H9-42, H9-44).
+    static func formatQuickLookSelfTestResult(
+        outcome: QuickLookSelfTest.Outcome,
+        languagePreference: String? = nil
+    ) -> (stdout: String, stderr: String, exitCode: Int32) {
+        formatQuickLookSelfTestResult(
+            result: QuickLookSelfTest.RunResult(outcome: outcome, queryFailureStatus: nil, capturedIncident: nil),
+            languagePreference: languagePreference
+        )
     }
 }
 
