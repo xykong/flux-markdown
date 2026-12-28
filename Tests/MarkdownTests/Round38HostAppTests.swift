@@ -225,6 +225,7 @@ final class Round38HostAppTests: XCTestCase {
         // Close and reopen in a clean window to inspect persisted versions after prior file retirement.
         win.window?.isReleasedWhenClosed = false
         win.window?.close()
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !FeedbackMaterialWindow.hasPendingSpillSaves })
         FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
 
         let survivingFiles = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)

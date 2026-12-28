@@ -509,8 +509,11 @@ final class Round24HostAppTests: XCTestCase {
 
         var finishCapture: ((Bool) -> Void)?
         coord.pdfPrepareEvaluatorForTesting = { cb in cb(.success(["status": "ready"])) }
-        coord.pdfPrintOperationRunnerForTesting = { _, _, done in
-            finishCapture = done
+        coord.pdfPrintOperationRunnerForTesting = { _, ticket, done in
+            finishCapture = { ok in
+                DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: ok ? .succeeded : .failed)
+                done(ok)
+            }
         }
         let pdfOut = isolation.rootDirectory.appendingPathComponent("h24-06.pdf")
         coord.pdfSavePanelProviderForTesting = { _, fontSize, cb in cb(pdfOut, fontSize) }
@@ -1816,9 +1819,12 @@ final class Round24HostAppTests: XCTestCase {
         // Start PDF export A, release WebView capture early while holding destination commit!
         var finishPrintA: ((Bool) -> Void)?
         coord.pdfPrepareEvaluatorForTesting = { cb in cb(.success(["status": "ready"])) }
-        coord.pdfPrintOperationRunnerWithCaptureHookForTesting = { _, _, onCaptureDone, done in
+        coord.pdfPrintOperationRunnerWithCaptureHookForTesting = { _, ticket, onCaptureDone, done in
             onCaptureDone()
-            finishPrintA = done
+            finishPrintA = { ok in
+                DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: ok ? .succeeded : .failed)
+                done(ok)
+            }
         }
         let pdfOutA = isolation.rootDirectory.appendingPathComponent("h24-31-a.pdf")
         coord.pdfSavePanelProviderForTesting = { _, fontSize, cb in cb(pdfOutA, fontSize) }

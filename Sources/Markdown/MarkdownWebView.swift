@@ -6511,12 +6511,14 @@ struct MarkdownWebView: NSViewRepresentable {
                 }) { success in
                     let conflict = success ? nil : arbiter.completedPreservedConflict
                     _ = arbiter.finishCommit(succeeded: success, preservedConflict: conflict)
+                    DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: success ? .succeeded : .failed)
                     settleOutcome(success, "print-pdf", .inline, conflict)
                 }
                 return
             }
             if let testRunner = pdfPrintOperationRunnerForTesting {
                 testRunner(destinationURL, destinationTicket) { success in
+                    DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: success ? .succeeded : .failed)
                     settleOutcome(success, "print-pdf", .inline, nil)
                 }
                 return

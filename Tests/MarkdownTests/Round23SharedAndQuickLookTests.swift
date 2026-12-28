@@ -570,9 +570,10 @@ final class Round23SharedAndQuickLookTests: XCTestCase {
         vc.deliverRendererReadyHandshakeForTesting()
         XCTAssertTrue(waitUntil { vc.hasCommittedPreviewForTesting })
 
-        for _ in 0..<3 {
+        for expected in 1...3 {
             vc.triggerFollowPollTickForTesting()
-            spinMainRunLoop(seconds: 0.02)
+            XCTAssertTrue(waitUntil(timeout: 2.0) { statusPolls >= expected },
+                          "Follow status poll #\(expected) should complete before firing next tick")
         }
         XCTAssertEqual(statusPolls, 3)
         XCTAssertFalse(vc.isFollowEnabledForTesting, "Three consecutive bad replies after readiness must suspend Follow")

@@ -941,7 +941,7 @@ final class Round37HostAppTests: XCTestCase {
         var semaphores: [DispatchSemaphore] = []
         var blockNext = false
 
-        FeedbackFollowUpController.defaultAttachmentScanTimeoutForTesting = 0.04
+        FeedbackFollowUpController.defaultAttachmentScanTimeoutForTesting = 0.08
         let controller = FeedbackFollowUpController(
             file: followUpFile,
             openURL: { _ in true },
@@ -962,7 +962,7 @@ final class Round37HostAppTests: XCTestCase {
                 return FeedbackAttachmentMetadataScanResult(jobs: [], unreadableIncidentIDs: [], corruptIncidentIDs: [], rootError: nil)
             }
         )
-        controller.attachmentScanTimeoutForTesting = 0.04
+        controller.attachmentScanTimeoutForTesting = 0.08
         // Wait for init's initial non-blocking attachment scan to settle cleanly.
         XCTAssertTrue(waitUntil(timeout: 2.0) {
             controller.activePhysicalAttachmentScanWorkerCountForTesting == 0 && !controller.isLoadingInitialAttachments
@@ -973,7 +973,7 @@ final class Round37HostAppTests: XCTestCase {
         for _ in 0..<4 {
             var done = false
             controller.reloadAttachmentJobs(explicitRefresh: true) { done = true }
-            XCTAssertTrue(waitUntil(timeout: 2.0) { done })
+            XCTAssertTrue(waitUntil(timeout: 2.0) { done && lock.withLock { !semaphores.isEmpty } })
             let sems: [DispatchSemaphore] = lock.withLock {
                 let copy = semaphores
                 semaphores.removeAll()
@@ -985,10 +985,10 @@ final class Round37HostAppTests: XCTestCase {
         }
 
         // 2. Now stall 4 workers simultaneously to saturate capacity, then fire 5 rapid retries!
-        for _ in 0..<4 {
+        for expectedStalled in 1...4 {
             var done = false
             controller.reloadAttachmentJobs(explicitRefresh: true) { done = true }
-            XCTAssertTrue(waitUntil(timeout: 2.0) { done })
+            XCTAssertTrue(waitUntil(timeout: 2.0) { done && lock.withLock { semaphores.count >= expectedStalled } })
         }
         XCTAssertEqual(controller.activePhysicalAttachmentScanWorkerCountForTesting, 4)
         let callsAtSaturation = lock.withLock { scanCalls }
