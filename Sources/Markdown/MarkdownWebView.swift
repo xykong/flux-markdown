@@ -562,7 +562,9 @@ struct MarkdownWebView: NSViewRepresentable {
         private var pendingUnverifiedWriteWhileReading = false
         weak var currentWebView: NativeMagnifyingWebView?
         var rendererBundleSchemeHandler: RendererBundleSchemeHandler?
-        var currentFileURL: URL?
+        var currentFileURL: URL? {
+            didSet { syncActiveDocumentCanonicalLookupKey() }
+        }
         var pendingAnchor: String?
 
         private func allocateRenderRequestSequence() -> UInt64 {
@@ -767,7 +769,19 @@ struct MarkdownWebView: NSViewRepresentable {
         private var inFlightCanonicalLookupsByKey: [CanonicalLookupKey: CanonicalLookupFlight] = [:]
         private var pendingCanonicalLookupQueue: [CanonicalLookupKey: PendingCanonicalLookupRequest] = [:]
         private var pendingCanonicalLookupOrder: [CanonicalLookupKey] = []
+        /// Protected canonical lookup key for the currently mounted document so a burst of
+        /// unrelated or stale lookups cannot evict the active document from the bounded queue (R48 Host F-03).
+        private var activeDocumentCanonicalLookupKey: CanonicalLookupKey?
         internal var tsvCanonicalGraceSecondsForTesting: TimeInterval?
+
+        private func syncActiveDocumentCanonicalLookupKey() {
+            let nextKey = currentFileURL.map {
+                CanonicalLookupKey(path: $0.standardizedFileURL.path, identityGeneration: documentURLIdentityGeneration)
+            }
+            canonicalLookupStateLock.lock()
+            activeDocumentCanonicalLookupKey = nextKey
+            canonicalLookupStateLock.unlock()
+        }
         internal var activeCanonicalLookupWorkerCountForTesting: Int { canonicalLookupLimiter.activeCountForTesting }
         internal var retainedCanonicalLookupWaiterCountForTesting: Int {
             canonicalLookupStateLock.lock()
@@ -884,13 +898,25 @@ struct MarkdownWebView: NSViewRepresentable {
                 launchCanonicalLookupWorker(key: key, url: url, workerToken: workerToken, resolver: resolver)
                 return waiterID
             }
-            // R47 Host F-03: Limiter is currently saturated by older storage lookups; queue a
-            // bounded pending lookup so the current render binds its canonical path as soon as
-            // any worker releases its permit instead of remaining permanently unbound.
+            // R47 Host F-03 & R48 Host F-03: Limiter is currently saturated by older storage lookups;
+            // queue a bounded pending lookup so the current render binds its canonical path as soon
+            // as any worker releases its permit. Never evict the currently mounted document's own
+            // canonical lookup in favor of unrelated/stale lookups.
             pendingCanonicalLookupQueue[key] = PendingCanonicalLookupRequest(url: url, resolver: resolver, waiters: [entry])
             pendingCanonicalLookupOrder.append(key)
             while pendingCanonicalLookupOrder.count > Self.maxPendingCanonicalLookupKeys {
-                let evictedKey = pendingCanonicalLookupOrder.removeFirst()
+                let protectedKey = activeDocumentCanonicalLookupKey
+                let evictIndex: Int
+                if let staleIdx = pendingCanonicalLookupOrder.firstIndex(where: { candidate in
+                    candidate != protectedKey && (protectedKey == nil || candidate.identityGeneration != protectedKey?.identityGeneration)
+                }) {
+                    evictIndex = staleIdx
+                } else if let nonProtectedIdx = pendingCanonicalLookupOrder.firstIndex(where: { $0 != protectedKey }) {
+                    evictIndex = nonProtectedIdx
+                } else {
+                    evictIndex = 0
+                }
+                let evictedKey = pendingCanonicalLookupOrder.remove(at: evictIndex)
                 if let evicted = pendingCanonicalLookupQueue.removeValue(forKey: evictedKey) {
                     for w in evicted.waiters {
                         if let cancel = w.onCancel { replacedCancellations.append(cancel) }
@@ -2177,11 +2203,10 @@ struct MarkdownWebView: NSViewRepresentable {
                     showSearchExplicitly(in: webView, retiringMissingTargetGroupKey: pendingFind.missingTargetNoticeGroupKey)
                 }
             }
-            // H12-23, H27-13 & H-16: Route position/search canonical fallback through the shared
-            // coalescer with a replaceable per-identity position slot, and skip spawning extra path
-            // resolvers when storage analysis workers are already saturated (e.g. stalled volume).
+            // H12-23, H27-13, H-16 & R48 Host F-03: Route position/search canonical fallback through
+            // the independent coalescing/queueing canonical lookup limiter (never gated on unrelated
+            // image-analysis worker saturation).
             if !matchedAny, resolvedCanonical == nil,
-               self.analysisWorkerLimiter.hasAvailableCapacity,
                (DocumentPositionStore.shared.hasPendingRequests
                 || DocumentPositionStore.searchRequests.hasPendingRequests
                 || DocumentWindowPlacementStore.shared.hasPendingPlacements) {
@@ -3495,7 +3520,9 @@ struct MarkdownWebView: NSViewRepresentable {
         /// Optional test observer for deferred canonical reading-identity binding on uncached source renders (H28-06).
         internal var bindReadingIdentityEvaluatorForTesting: ((String, String, [String: Any]?) -> Void)?
         internal var isDOMMountedForTesting: Bool { isDOMMountedForCurrentURL }
-        private var documentURLIdentityGeneration: UInt64 = 0
+        private var documentURLIdentityGeneration: UInt64 = 0 {
+            didSet { syncActiveDocumentCanonicalLookupKey() }
+        }
 
         /// Writes an already-validated HTML snapshot with frozen scope, settings, and snapshot-bound
         /// retry so a delayed write failure after reload, file switch, or teardown never attributes
@@ -4132,8 +4159,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                         matchedSearch = true
                     }
-                    if ((hasPos && !matchedPos) || (hasSearch && !matchedSearch)),
-                       self.analysisWorkerLimiter.hasAvailableCapacity {
+                    if (hasPos && !matchedPos) || (hasSearch && !matchedSearch) {
                         let lookupGen = canonicalLookupGeneration
                         let capturedURLIdentityGen = documentURLIdentityGeneration
                         let resolver = canonicalPathResolverForTesting ?? { DocumentOpenSupport.canonicalPhysicalPath(for: $0) }
@@ -4531,10 +4557,11 @@ struct MarkdownWebView: NSViewRepresentable {
                     resolvedCanonicalPath = cachedCanonicalPathOnMain
                 } else if viewMode == .source {
                     resolvedCanonicalPath = nil
-                    // H27-13, H34-07 & H-24: Only start an optional background canonical lookup for
-                    // View Source when storage analysis workers are NOT saturated, coalescing per path
-                    // AND replacing any obsolete render waiter slot so retained closures stay bounded.
-                    if let url = fileURL, let self, self.analysisWorkerLimiter.hasAvailableCapacity {
+                    // H27-13, H34-07, H-24 & R48 Host F-03: Always schedule the bounded coalescing
+                    // canonical lookup on its own independent limiter (never skipped when unrelated
+                    // preview image-analysis workers are saturated) so Source renders reliably bind
+                    // reading history, saved position, and deferred navigation.
+                    if let url = fileURL, let self {
                         let slotKey = "late-bind:\(capturedURLIdentityGen)"
                         _ = self.requestCoalescedCanonicalPathLookup(for: url, identityGeneration: capturedURLIdentityGen, slotKey: slotKey, resolver: canonicalPathResolver) { [weak self] resolved in
                             Task { @MainActor [weak self] in
@@ -4616,8 +4643,39 @@ struct MarkdownWebView: NSViewRepresentable {
                     } else {
                         resolvedCanonicalPath = nil
                     }
+                } else if let url = fileURL, let self {
+                    // H27-13 & R48 Host F-03: Account synchronous preview canonical path lookups
+                    // against `canonicalLookupLimiter` so stalled path lookups saturate the
+                    // canonical pool (preventing View Source from spawning a 3rd blocked resolver)
+                    // while unrelated image-analysis saturation never skips canonical lookups.
+                    if self.canonicalLookupLimiter.tryAcquire() {
+                        defer {
+                            self.canonicalLookupLimiter.release()
+                            self.drainPendingCanonicalLookups()
+                        }
+                        resolvedCanonicalPath = canonicalPathResolver(url)
+                    } else {
+                        resolvedCanonicalPath = nil
+                        let lateSlotKey = "late-bind:\(capturedURLIdentityGen)"
+                        _ = self.requestCoalescedCanonicalPathLookup(for: url, identityGeneration: capturedURLIdentityGen, slotKey: lateSlotKey, resolver: canonicalPathResolver) { [weak self] resolved in
+                            Task { @MainActor [weak self] in
+                                guard let self,
+                                      self.currentFileURL == url,
+                                      self.documentURLIdentityGeneration == capturedURLIdentityGen else { return }
+                                if self.currentCanonicalFilePath == nil {
+                                    self.currentCanonicalFilePath = resolved
+                                }
+                                if let liveWebView = self.currentWebView,
+                                   self.committedDOMFileURL == url,
+                                   self.committedDOMCanonicalPath == nil,
+                                   self.isDOMMountedForCurrentURL {
+                                    self.bindResolvedCanonicalPathToCurrentRender(resolved, for: url, in: liveWebView)
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    resolvedCanonicalPath = fileURL.map { canonicalPathResolver($0) }
+                    resolvedCanonicalPath = nil
                 }
 
                 let imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
@@ -7016,8 +7074,7 @@ struct MarkdownWebView: NSViewRepresentable {
                             let activeIdentityGen = self.documentURLIdentityGeneration
                             if self.currentCanonicalFilePath == nil,
                                self.isDOMMountedForCurrentURL,
-                               !self.hasInFlightCanonicalLookup(for: url, identityGeneration: activeIdentityGen),
-                               self.analysisWorkerLimiter.hasAvailableCapacity {
+                               !self.hasInFlightCanonicalLookup(for: url, identityGeneration: activeIdentityGen) {
                                 let resolver = self.canonicalPathResolverForTesting ?? { ReadingJourneyStore.path($0) }
                                 let lateSlotKey = "late-bind:\(activeIdentityGen)"
                                 _ = self.requestCoalescedCanonicalPathLookup(

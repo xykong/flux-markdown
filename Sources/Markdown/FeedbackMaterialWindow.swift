@@ -6957,7 +6957,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         preserveLiveDiagContent: Bool = false,
         preserveLiveNotes: Bool = false,
         replaceProvisionalMetadata: Bool = false,
-        markAsProvisional: Bool = false
+        markAsProvisional: Bool = false,
+        deferCompletionForDamagedSibling: Bool = false
     ) {
         let id = draft.incident.id
         ErrorFeedback.rebaseEditRevision(for: id, atLeast: Self.maxPersistedEditRevision(in: preserved))
@@ -7155,7 +7156,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             } else {
                 parentSyncDraft = draft
             }
-            GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(from: parentSyncDraft)
+            GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(
+                from: parentSyncDraft,
+                deferCompletionForDamagedSibling: deferCompletionForDamagedSibling
+            )
         }
     }
 
@@ -7406,16 +7410,20 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     let unreadableNames = Set(unreadableItems.map { $0.url.lastPathComponent })
                     protect(filenames: unreadableNames, error: unreadableItems.first?.error)
                     self.hasProtectedUnreadableSpill = true
-                    var settledParentViaAdopt = false
+                    var adoptedSingleReadable = false
                     if restoredItems.count == 1 && !initialHadMemoryState && !userEditedTextOrResourcesDuringProbe {
                         let single = restoredItems[0]
+                        // R48 Host F-02: Hydrate readable notes/diagnostics into the live parent
+                        // WITHOUT clearing the parent recovery gate while a damaged sibling exists
+                        // on disk, then mark the parent explicitly awaiting damaged-sibling resolution.
                         self.adoptLoadedSpillState(
                             single.state,
                             preserveLiveDiagToggle: userEditedDiagToggleDuringProbe,
                             preserveLiveDiagContent: userEditedDiagContentDuringProbe,
-                            preserveLiveNotes: userEditedNotesDuringProbe
+                            preserveLiveNotes: userEditedNotesDuringProbe,
+                            deferCompletionForDamagedSibling: true
                         )
-                        settledParentViaAdopt = true
+                        adoptedSingleReadable = true
                         if let v = single.state.stateVersion {
                             Self.activeEditorAdoptedSlotVersions[id] = [single.url.lastPathComponent: v]
                         } else {
@@ -7461,13 +7469,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.presentUnreadableSpillRecovery(error: unreadableItems.first?.error, isScanFailure: false)
                     if restoredItems.isEmpty {
                         GeneralFeedbackDraftStore.shared.recordRecoveredDraftLoadFailure(for: id, error: unreadableItems.first?.error)
-                    } else if !settledParentViaAdopt {
-                        // R46 Host F-02: Multiple readable versions (or local edits conflicting with a
-                        // readable file) beside a damaged sibling must keep the parent report explicitly
-                        // awaiting a version choice instead of claiming "Previous draft restored."
+                    } else {
+                        // R46 Host F-02 & R48 Host F-02: Both single-readable and multi-readable
+                        // probes beside a damaged sibling MUST keep the parent report explicitly
+                        // awaiting damaged-sibling resolution (gating Copy/Save/Continue) instead
+                        // of reporting "Previous draft restored."
                         GeneralFeedbackDraftStore.shared.markRecoveredDraftRequiresVersionChoice(
                             for: id,
-                            versionCount: max(2, restoredItems.count),
+                            versionCount: adoptedSingleReadable ? 1 : max(2, restoredItems.count),
                             hasDamagedSibling: true
                         )
                     }
@@ -8716,14 +8725,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     .filter { $0.offset != chosenIndex }
                     .map { $0.element }
 
-                // H26-12 & H28-11: Preserve explicit session diagnostics opt-out across EVERY
-                // restore selection, while replacing provisional metadata loaded by the initial
-                // multi-file probe with the explicitly chosen version's matching notes & diagnostics!
+                // H26-12, H28-11 & R48 Host F-02: Preserve explicit session diagnostics opt-out
+                // across EVERY restore selection, replace provisional metadata with the chosen
+                // version's matching notes & diagnostics, and keep the parent recovery gate active
+                // when retry auto-adopts a sole readable copy while a damaged sibling still remains
+                // unreadable on disk (without locking explicit user selection among 2+ versions).
                 let preserveSessionDiagToggle = self.sessionDiagnosticsToggleModified
+                let deferForSingleReadableWithDamagedSibling = remainingDistinct.isEmpty && !unreadableNames.isEmpty
                 self.adoptLoadedSpillState(
                     chosenItem.state,
                     preserveLiveDiagToggle: preserveSessionDiagToggle,
-                    replaceProvisionalMetadata: true
+                    replaceProvisionalMetadata: true,
+                    deferCompletionForDamagedSibling: deferForSingleReadableWithDamagedSibling
                 )
                 self.hasUnresolvedLocalSnapshotFromOpen = false
                 // H28-01: Replace (never accumulate!) adopted version mapping on full selection
@@ -8905,11 +8918,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         Self.spillProtectionByIncident[id] = rec
                         Self.incidentsWithSpillFiles.insert(id)
                         self.presentUnreadableSpillRecovery(error: firstUnreadableError, isScanFailure: false)
+                        // R48 Host F-02: Keep parent report gated with partial-recovery warning until
+                        // the remaining damaged sibling is successfully read or explicitly discarded.
+                        GeneralFeedbackDraftStore.shared.markRecoveredDraftRequiresVersionChoice(
+                            for: id,
+                            versionCount: 1,
+                            hasDamagedSibling: true
+                        )
                     }
                     Self.recordSpillSummary(Self.spillSummary(for: chosenItem.state), for: id, mergeWithExisting: false)
                     self.presentPendingSiblingCleanupRecoveryIfNeeded()
                     self.syncSpillRecoveryVisibility()
-                    self.setStatus(.key("Restored previous draft notes.", tone: .success))
+                    if unreadableNames.isEmpty {
+                        self.setStatus(.key("Restored previous draft notes.", tone: .success))
+                    } else {
+                        self.setStatus(.key("A saved copy of this draft was loaded, but another saved copy on disk could not be read. Resolve the damaged copy before sending or exporting.", tone: .warning))
+                    }
                     scheduleVerifiedDuplicateCleanup()
                     if unreadableNames.isEmpty {
                         self.resumePendingCloseIfReady()
@@ -10268,8 +10292,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         updateActionAvailability()
         setStatus(.key("Preparing ZIP…"))
 
-        func presentDetachedZIPFailure(_ writeError: Error, destination: URL) {
-            let failureIncident = ErrorFeedback.capture(.general, error: writeError, stage: "material-package", useCachedPreferences: true)
+        func presentDetachedZIPFailure(
+            _ writeError: Error,
+            destination: URL,
+            stage: String = "material-package"
+        ) {
+            let failureIncident = ErrorFeedback.capture(.general, error: writeError, stage: stage, useCachedPreferences: true)
             let retryZIPSave: () -> Void = {
                 let retryURL: URL?
                 if let provider = Self.detachedZIPRetryDestinationProviderForTesting ?? detachedRetryDestProvider {
@@ -10397,9 +10425,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             if let detachedPresenter {
                 detachedPresenter(failureIncident, destination, writeError, retryZIPSave)
             } else if !FeedbackPanelStyle.isRunningUnderXCTest {
+                let guidance = (stage == "material-zip-verify")
+                    ? "The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it."
+                    : "Could not save the reproduction ZIP. Choose another folder to retry saving this package."
                 ErrorFeedback.present(
                     failureIncident,
-                    guidance: "Could not save the reproduction ZIP. Choose another folder to retry saving this package.",
+                    guidance: guidance,
                     recoveryTitle: "Choose Another Folder",
                     recovery: retryZIPSave
                 )
@@ -10488,29 +10519,74 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
                 return (url, stagedDigest, publishedRevision)
             }
+            let postReleaseVerifyTicket: DestinationPublicationQueue.Ticket?
             switch result {
             case .success(let saved):
+                // R48 Host F-01: Reserve an application-level publication verification token BEFORE
+                // releasing the destination write queue so quit-time drain waits for post-release
+                // readback verification even if the materials window closes or deallocates in flight.
+                let needsPostReleaseCheck = (customWriter == nil && customWriterWithDigest == nil) || saved.publishedRevision != nil
+                postReleaseVerifyTicket = needsPostReleaseCheck
+                    ? DestinationPublicationQueue.shared.beginExternalConfirmedWrite()
+                    : nil
                 releaseQueue(.succeeded, saved.publishedRevision)
                 afterReleaseHook?(url)
             case .failure(is DestinationSupersededError):
+                postReleaseVerifyTicket = nil
                 releaseQueue(.superseded, nil)
             case .failure(is CancellationError):
+                postReleaseVerifyTicket = nil
                 releaseQueue(.cancelled, nil)
             case .failure:
+                postReleaseVerifyTicket = nil
                 releaseQueue(.failed, nil)
+            }
+            let runDetachedPostReleaseVerification: ((url: URL, digest: String, publishedRevision: BoundedFileReader.FileRevisionSnapshot?), DestinationPublicationQueue.Ticket, (() -> Void)?) -> Void = { saved, verifyTicket, onVerifiedOnMain in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    beforePostReleaseVerify?(saved.url)
+                    let verified = Self.verifyPublishedZIPBytes(
+                        at: saved.url,
+                        expectedDigest: saved.digest,
+                        publishedRevision: saved.publishedRevision
+                    )
+                    DispatchQueue.main.async {
+                        defer {
+                            DestinationPublicationQueue.shared.finishExternalConfirmedWrite(
+                                verifyTicket,
+                                succeeded: verified
+                            )
+                        }
+                        if verified {
+                            onVerifiedOnMain?()
+                            completion?(.success(saved.url))
+                        } else {
+                            let corruptErr = CocoaError(.fileReadCorruptFile)
+                            presentDetachedZIPFailure(corruptErr, destination: saved.url, stage: "material-zip-verify")
+                            completion?(.failure(corruptErr))
+                        }
+                    }
+                }
             }
             DispatchQueue.main.async {
                 guard let self else {
                     // Window closed after destination confirmation: keep confirmed write alive and
                     // surface any real I/O or post-publish verification failure through a surviving
-                    // recoverable owner (H14-13, R46 Host F-01).
+                    // recoverable owner (H14-13, R46 Host F-01, R48 Host F-01).
+                    if case .success(let saved) = result, let verifyTicket = postReleaseVerifyTicket {
+                        runDetachedPostReleaseVerification(saved, verifyTicket, nil)
+                        return
+                    }
+                    if let verifyTicket = postReleaseVerifyTicket {
+                        DestinationPublicationQueue.shared.finishExternalConfirmedWrite(verifyTicket, succeeded: false)
+                    }
                     if case .failure(let writeError) = result,
                        !(writeError is CancellationError),
                        !(writeError is DestinationSupersededError) {
                         let reportedError: Error = (writeError is ZIPPostPublishVerificationError)
                             ? CocoaError(.fileReadCorruptFile)
                             : writeError
-                        presentDetachedZIPFailure(reportedError, destination: url)
+                        let stage = (writeError is ZIPPostPublishVerificationError) ? "material-zip-verify" : "material-package"
+                        presentDetachedZIPFailure(reportedError, destination: url, stage: stage)
                         completion?(.failure(reportedError))
                         return
                     }
@@ -10523,6 +10599,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     && self.zipOperationRevision == capturedOpRev
                     && self.resourceSelectionRevision == targetSelectionRev
                 if userCancelledReplace {
+                    if let verifyTicket = postReleaseVerifyTicket {
+                        DestinationPublicationQueue.shared.finishExternalConfirmedWrite(verifyTicket, succeeded: false)
+                    }
                     if !self.isClosed && self.currentStatusKind == .key("Preparing ZIP…") {
                         self.setStatus(.none)
                     }
@@ -10532,22 +10611,39 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
                 if !stillCurrent {
                     // If the confirmed write finished after close or selection edit, surface real
-                    // failures through a surviving owner and report committed saves accurately (H10-48, H11-02, H14-13).
+                    // failures (including post-release verification failures) through a surviving
+                    // owner and report committed saves accurately (H10-48, H11-02, H14-13, R48 Host F-01).
                     switch result {
                     case .success(let saved):
+                        if let verifyTicket = postReleaseVerifyTicket {
+                            self.updateActionAvailability()
+                            runDetachedPostReleaseVerification(saved, verifyTicket) { [weak self] in
+                                guard let self, !self.isClosed, self.packageURL == nil else { return }
+                                self.setStatus(.key("Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection."))
+                                self.updateActionAvailability()
+                            }
+                            return
+                        }
                         if !self.isClosed && self.packageURL == nil {
                             self.setStatus(.key("Previous ZIP write finished before cancellation. Save a new ZIP for your updated selection."))
                         }
                         self.updateActionAvailability()
                         completion?(.success(saved.url))
                     case .failure(let writeError) where !(writeError is CancellationError) && !(writeError is DestinationSupersededError):
+                        if let verifyTicket = postReleaseVerifyTicket {
+                            DestinationPublicationQueue.shared.finishExternalConfirmedWrite(verifyTicket, succeeded: false)
+                        }
                         let reportedError: Error = (writeError is ZIPPostPublishVerificationError)
                             ? CocoaError(.fileReadCorruptFile)
                             : writeError
+                        let stage = (writeError is ZIPPostPublishVerificationError) ? "material-zip-verify" : "material-package"
                         self.updateActionAvailability()
-                        presentDetachedZIPFailure(reportedError, destination: url)
+                        presentDetachedZIPFailure(reportedError, destination: url, stage: stage)
                         completion?(.failure(reportedError))
                     default:
+                        if let verifyTicket = postReleaseVerifyTicket {
+                            DestinationPublicationQueue.shared.finishExternalConfirmedWrite(verifyTicket, succeeded: false)
+                        }
                         self.updateActionAvailability()
                         completion?(.failure(CancellationError()))
                     }
@@ -10555,11 +10651,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
                 switch result {
                 case .success(let saved):
-                    // H23-04, R44 Host F-10 & R46 Host F-04: Keep this attempt in a verifying state
-                    // (with `packageURL` cleared and Show ZIP disabled) until off-main readback
-                    // confirms both file revision and exact staged archive SHA-256, and bind the UI
-                    // update to verification ID, save attempt revision, failure revision, and
-                    // selection revision so an earlier ZIP can never clear a later save failure.
+                    // H23-04, R44 Host F-10, R46 Host F-04 & R48 Host F-01: Keep this attempt in a
+                    // verifying state (with `packageURL` cleared and Show ZIP disabled) until off-main
+                    // readback confirms both file revision and exact staged archive SHA-256; keep
+                    // the verification token active in termination drain until settled, and surface
+                    // any false readback through `presentDetachedZIPFailure` even if the materials
+                    // window closes, deallocates, or moves to a later operation while verifying.
                     self.zipVerificationOperationID &+= 1
                     let capturedVerifyID = self.zipVerificationOperationID
                     let capturedFailureRev = self.operationFailureRevision
@@ -10567,8 +10664,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     let expectedRev = saved.publishedRevision
                     let expectedDigest = saved.digest
                     let savedURL = saved.url
-                    let needsCheck = (customWriter == nil && customWriterWithDigest == nil) || expectedRev != nil
-                    if !needsCheck {
+                    guard let verifyTicket = postReleaseVerifyTicket else {
                         self.packageURL = savedURL
                         self.packageDigestSHA256 = expectedDigest
                         self.packageSelectionRevision = targetSelectionRev
@@ -10601,7 +10697,20 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             publishedRevision: expectedRev
                         )
                         DispatchQueue.main.async {
+                            defer {
+                                DestinationPublicationQueue.shared.finishExternalConfirmedWrite(
+                                    verifyTicket,
+                                    succeeded: verified
+                                )
+                            }
                             guard let self else {
+                                if !verified {
+                                    presentDetachedZIPFailure(
+                                        CocoaError(.fileReadCorruptFile),
+                                        destination: savedURL,
+                                        stage: "material-zip-verify"
+                                    )
+                                }
                                 completion?(verified ? .success(savedURL) : .failure(CocoaError(.fileReadCorruptFile)))
                                 return
                             }
@@ -10610,6 +10719,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                                   self.zipOperationRevision == capturedOpRev,
                                   self.operationFailureRevision == capturedFailureRev,
                                   self.resourceSelectionRevision == targetSelectionRev else {
+                                if !verified {
+                                    self.revokeDurableCoverage(forDestination: savedURL)
+                                    presentDetachedZIPFailure(
+                                        CocoaError(.fileReadCorruptFile),
+                                        destination: savedURL,
+                                        stage: "material-zip-verify"
+                                    )
+                                }
                                 completion?(verified ? .success(savedURL) : .failure(CocoaError(.fileReadCorruptFile)))
                                 return
                             }
