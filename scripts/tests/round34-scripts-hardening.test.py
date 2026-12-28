@@ -938,6 +938,10 @@ class Round34ScriptsHardeningTests(unittest.TestCase):
             # B-18: --clear-pending-intent refuses damaged by_identity map where key A contains commit B's record!
             proj18 = root / "proj18"
             (proj18 / "build/artifacts").mkdir(parents=True)
+            run_cmd(["git", "init", "-q"], cwd=proj18)
+            (proj18 / "scripts").mkdir(parents=True)
+            for fn in ("build-release-remotely.sh", "release-repo-guard.sh"):
+                shutil.copy2(ROOT / "scripts" / fn, proj18 / "scripts" / fn)
             st_file = proj18 / "build/artifacts/remote-build-run-v1.70.1000.json"
             commit_a = "a" * 40
             commit_b = "b" * 40
@@ -960,7 +964,7 @@ class Round34ScriptsHardeningTests(unittest.TestCase):
             st_file.write_text(damaged_payload, encoding="utf-8")
             r_b18 = run_cmd(
                 [
-                    "bash", str(ROOT / "scripts/build-release-remotely.sh"),
+                    "bash", str(proj18 / "scripts/build-release-remotely.sh"),
                     "--clear-pending-intent", "1.70.1000", commit_a, "tok-b", "xykong/flux-markdown",
                 ],
                 cwd=proj18,

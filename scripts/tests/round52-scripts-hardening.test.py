@@ -179,7 +179,7 @@ class Round52ScriptsHardeningTests(unittest.TestCase):
 
             res = subprocess.run(["bash", str(harness)], env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("Cold Runs (Swift/JS): 4 / 4", res.stdout)
+            self.assertIn("Cold Runs (JS/Swift/QL): 4 / 4 / 4", res.stdout)
 
             forwarded = json.loads(args_log.read_text(encoding="utf-8"))
             self.assertEqual(

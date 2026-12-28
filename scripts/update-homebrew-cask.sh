@@ -843,6 +843,7 @@ PY_READ_PENDING
             exit 1
         fi
         python3 - "$TAP_DIR/$CASK_REL" "$TAP_DIR/$OFFICIAL_REL" "$RESUME_EXPECTED_DMG_SHA" <<'PY_RECONCILE_CASK_SHA'
+from __future__ import annotations
 import pathlib, re, sys
 
 def parse_top_level_sha256(content: str) -> list[str]:

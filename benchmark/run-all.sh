@@ -27,7 +27,7 @@ COLD_RUNS=$((10#$COLD_RUNS))
 echo "═══════════════════════════════════════════════════════════"
 echo "  FluxMarkdown Full Benchmark Suite"
 echo "═══════════════════════════════════════════════════════════"
-echo "  Warmup: $WARMUP  Warm Iterations: $ITERATIONS  Cold Runs (Swift/JS): $COLD_RUNS / $COLD_RUNS"
+echo "  Warmup: $WARMUP  Warm Iterations: $ITERATIONS  Cold Runs (JS/Swift/QL): $COLD_RUNS / $COLD_RUNS / $COLD_RUNS"
 echo ""
 
 build_renderer() {
@@ -77,8 +77,12 @@ run_swift_bench() {
 
 run_ql_bench() {
     echo ""
-    echo "── Layer 3: QuickLook system benchmark"
-    bash "$SCRIPT_DIR/ql-bench/ql-bench.sh" --warmup "$WARMUP" --iterations "$ITERATIONS"
+    echo "── Layer 3: QuickLook system benchmark (warmup=$WARMUP, warm=$ITERATIONS, cold_warmup=$WARMUP, cold=$COLD_RUNS)"
+    bash "$SCRIPT_DIR/ql-bench/ql-bench.sh" \
+        --warmup "$WARMUP" \
+        --iterations "$ITERATIONS" \
+        --cold-warmup "$WARMUP" \
+        --cold-iterations "$COLD_RUNS"
 }
 
 print_summary() {

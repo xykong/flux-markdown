@@ -6,10 +6,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/release-repo-guard.sh
 source "$SCRIPT_DIR/release-repo-guard.sh"
 
-# B33-16: Support locked per-identity removal of a confirmed-absent unresolved dispatch token
-# without deleting sibling commits' run IDs stored in the same version's partitioned state file!
+# B33-16 & R53 F-02: Support locked per-identity removal of a confirmed-absent unresolved dispatch
+# token bound to the verified physical checkout root (never `$PWD`), rejecting redirected Git
+# environments, cross-checkout invocations, and non-default Git index overrides before touching state.
 if [ "${1:-}" = "--clear-pending-intent" ]; then
-    require_unredirected_git_env "remote release build cleanup"
+    require_unredirected_release_checkout_or_subdir "$SCRIPT_DIR/.." "remote release build cleanup"
+    VERIFIED_CHECKOUT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
     shift
     if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
         echo "Usage: build-release-remotely.sh --clear-pending-intent VERSION COMMIT DISPATCH_TOKEN [REPO]" >&2
@@ -19,11 +21,15 @@ if [ "${1:-}" = "--clear-pending-intent" ]; then
     clr_commit="$2"
     clr_token="$3"
     clr_repo="${4:-}"
+    if ! [[ "$clr_version" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$clr_version" == *".."* ]]; then
+        echo "❌ Invalid version argument '$clr_version' for --clear-pending-intent." >&2
+        exit 2
+    fi
     if [ -z "$clr_repo" ]; then
         resolve_canonical_release_repo
         clr_repo="$TARGET_REPO"
     fi
-    clr_state_file="$PWD/build/artifacts/remote-build-run-v${clr_version}.json"
+    clr_state_file="$VERIFIED_CHECKOUT_ROOT/build/artifacts/remote-build-run-v${clr_version}.json"
     exec python3 - "$clr_state_file" "$clr_repo" "$clr_version" "$clr_commit" "$clr_token" <<'PY_CLEAR_PENDING'
 import errno, fcntl, json, os, sys, tempfile, time
 from pathlib import Path

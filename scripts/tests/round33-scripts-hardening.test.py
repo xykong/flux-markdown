@@ -101,6 +101,10 @@ class Round33ScriptsHardeningTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="r33-b01-") as td:
             root = Path(td)
+            run_cmd(["git", "init", "-q"], cwd=root)
+            (root / "scripts").mkdir(parents=True)
+            for fn in ("build-release-remotely.sh", "release-repo-guard.sh"):
+                shutil.copy2(ROOT / "scripts" / fn, root / "scripts" / fn)
             art_dir = root / "build" / "artifacts"
             art_dir.mkdir(parents=True)
             state_file = art_dir / "remote-build-run-v1.70.1000.json"
@@ -132,7 +136,7 @@ class Round33ScriptsHardeningTests(unittest.TestCase):
             res = run_cmd(
                 [
                     "bash",
-                    str(ROOT / "scripts/build-release-remotely.sh"),
+                    str(root / "scripts/build-release-remotely.sh"),
                     "--clear-pending-intent",
                     "1.70.1000",
                     commit_a,
@@ -155,7 +159,7 @@ class Round33ScriptsHardeningTests(unittest.TestCase):
             res_has_run = run_cmd(
                 [
                     "bash",
-                    str(ROOT / "scripts/build-release-remotely.sh"),
+                    str(root / "scripts/build-release-remotely.sh"),
                     "--clear-pending-intent",
                     "1.70.1000",
                     commit_b,

@@ -125,6 +125,7 @@ if [ "$PUBLISH_MODE" = "finalize-homebrew" ]; then
     acquire_release_operation_lock "xykong/flux-markdown" "$FINALIZE_HOMEBREW_VERSION"
     trap 'release_release_operation_lock' EXIT
     python3 - "$REPO_ROOT/build/artifacts" "$FINALIZE_HOMEBREW_VERSION" "$FINALIZE_TAP_DIR" "$CANONICAL_HOMEBREW_TAP_REPO" <<'PY_FINALIZE_HB'
+from __future__ import annotations
 import fcntl, hashlib, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 

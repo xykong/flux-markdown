@@ -251,6 +251,21 @@ def _resolve_portfile_commit_for_feed_only(tag_commit: str, feed_base_commit: st
     return feed_base_commit
 
 
+def _require_regular_non_symlink_file(path: Path, label: str) -> None:
+    """R53 F-04: Reject symlinks (including repo-relative symlink ancestors) and non-regular files
+    before hashing or writing release manifest evidence."""
+    if not path.is_absolute():
+        cur = Path('.')
+        for part in path.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                sys.exit(f'Refusing symlinked {label} path ({path}; symlink component: {cur})')
+    if path.is_symlink():
+        sys.exit(f'Refusing symlinked {label} path: {path}')
+    if not path.is_file():
+        sys.exit(f'Missing required {label}: {path}')
+
+
 def build_manifest(
     version: str,
     require_prep: bool = False,
@@ -280,18 +295,24 @@ def build_manifest(
                 f'Refusing non-canonical DMG basename {Path(dmg_path).name!r} ({dmg_path}); '
                 'public release downloads, Sparkle appcast, and Homebrew cask require basename FluxMarkdown.dmg'
             )
-        if not Path(dmg_path).is_file() or Path(dmg_path).is_symlink():
-            sys.exit(f'Required pinned DMG path missing or invalid: {dmg_path}')
-    elif Path(versioned_dmg_path).is_file():
-        dmg_path = versioned_dmg_path
+        _require_regular_non_symlink_file(Path(dmg_path), 'pinned DMG')
     else:
-        dmg_path = shared_dmg_path
+        v_dmg = Path(versioned_dmg_path)
+        if v_dmg.is_symlink():
+            sys.exit(f'Refusing symlinked versioned DMG path: {versioned_dmg_path}')
+        if v_dmg.is_file():
+            dmg_path = versioned_dmg_path
+        else:
+            dmg_path = shared_dmg_path
+        _require_regular_non_symlink_file(Path(dmg_path), 'DMG')
     if Path(dmg_path).name != 'FluxMarkdown.dmg':
         sys.exit(
             f'Refusing non-canonical DMG basename {Path(dmg_path).name!r} ({dmg_path}); '
             'public release downloads require basename FluxMarkdown.dmg'
         )
     notes_path = 'release_notes_tmp.md'
+    _require_regular_non_symlink_file(Path(tarball_path), 'MacPorts tarball')
+    _require_regular_non_symlink_file(Path(notes_path), 'release notes')
 
     # Read each artifact ONCE into memory and reuse its exact digest everywhere so concurrent
     # replacements between Portfile verification and manifest hashing can never mix inputs (B7-01, B10-04, B23-01).
@@ -332,8 +353,7 @@ def build_manifest(
                     )
     else:
         portfile = Path('macports/Portfile')
-        if not portfile.is_file():
-            sys.exit('Missing required macports/Portfile; refusing publication manifest')
+        _require_regular_non_symlink_file(portfile, 'macports/Portfile')
         pf_bytes = portfile.read_bytes()
     pf_active = strip_tcl_comments(pf_bytes.decode('utf-8'))
     ver_matches = re.findall(r'^\s*github\.setup\s+xykong\s+flux-markdown\s+(\S+)\s+v\b', pf_active, re.M)
@@ -376,9 +396,12 @@ def build_manifest(
         manifest['portfile_commit'] = resolved_pf_commit
 
     prep_file = Path(f'build/artifacts/prep-v{version}.json')
+    if prep_file.is_symlink():
+        sys.exit(f'Refusing symlinked preparation evidence {prep_file}')
     if require_prep and not prep_file.is_file():
         sys.exit(f'Missing required preparation evidence {prep_file}; refusing to create release manifest without frozen prep record')
     if prep_file.is_file():
+        _require_regular_non_symlink_file(prep_file, 'preparation evidence')
         prep = json.loads(prep_file.read_text(encoding='utf-8'))
         if prep.get('version') != version or prep.get('tag') != tag or prep.get('commit') != commit:
             sys.exit(f'Preparation metadata mismatch in {prep_file}')
@@ -391,8 +414,7 @@ def build_manifest(
         versioned_notes_path = prep.get('notes_path')
         if versioned_notes_path:
             vp = Path(versioned_notes_path)
-            if not vp.is_file():
-                sys.exit(f'Missing versioned release notes recorded in {prep_file}: {vp}')
+            _require_regular_non_symlink_file(vp, 'versioned release notes')
             if hashlib.sha256(vp.read_bytes()).hexdigest() != prep.get('notes_sha256'):
                 sys.exit(f'Versioned release notes {vp} digest differs from frozen preparation metadata in {prep_file}')
         manifest['prep_notes_sha256'] = prep['notes_sha256']
@@ -405,8 +427,7 @@ def build_manifest(
 def verify_portfile_blob(commit_oid: str, version: str, expected_portfile_sha256: str | None = None, tag_commit: str | None = None) -> None:
     """Validate committed macports/Portfile blob at commit_oid against independent tag derivation, tarball, and optional frozen digest (B12-14, B14-02)."""
     tarball_path = Path(f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz')
-    if not tarball_path.is_file():
-        sys.exit(f'Missing MacPorts tarball {tarball_path} while validating committed Portfile')
+    _require_regular_non_symlink_file(tarball_path, 'MacPorts tarball')
     tarball_bytes = tarball_path.read_bytes()
     tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
     tarball_rmd160 = compute_rmd160(tarball_bytes)

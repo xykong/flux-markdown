@@ -10,8 +10,8 @@
 # Higher variance than JS/Swift layers due to system scheduling; run on idle machine.
 #
 # Usage:
-#   ./ql-bench.sh [--iterations N] [--warmup N] [--fixture PATTERN]
-#   ./ql-bench.sh --iterations 10 --warmup 3
+#   ./ql-bench.sh [--iterations N] [--warmup N] [--cold-iterations N] [--cold-warmup N] [--fixture PATTERN]
+#   ./ql-bench.sh --iterations 10 --warmup 3 --cold-iterations 3 --cold-warmup 3
 #   ./ql-bench.sh --fixture 03-medium-code
 
 set -euo pipefail
@@ -27,9 +27,16 @@ THUMBNAIL_SIZE=800
 
 WARMUP_RUNS=3
 BENCH_RUNS=10
+COLD_WARMUP_RUNS=3
+COLD_BENCH_RUNS=""
 FIXTURE_FILTER=""
 
 parse_args() {
+    local seen_iterations=0
+    local seen_warmup=0
+    local seen_cold_iterations=0
+    local seen_cold_warmup=0
+    local seen_fixture=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --iterations)
@@ -37,6 +44,11 @@ parse_args() {
                     echo "ERROR: Missing value for --iterations" >&2
                     exit 2
                 fi
+                if (( seen_iterations )); then
+                    echo "ERROR: Duplicate option --iterations" >&2
+                    exit 2
+                fi
+                seen_iterations=1
                 BENCH_RUNS="$2"
                 shift 2
                 ;;
@@ -45,7 +57,38 @@ parse_args() {
                     echo "ERROR: Missing value for --warmup" >&2
                     exit 2
                 fi
+                if (( seen_warmup )); then
+                    echo "ERROR: Duplicate option --warmup" >&2
+                    exit 2
+                fi
+                seen_warmup=1
                 WARMUP_RUNS="$2"
+                shift 2
+                ;;
+            --cold-iterations)
+                if [[ $# -lt 2 ]] || [[ "$2" == --* ]]; then
+                    echo "ERROR: Missing value for --cold-iterations" >&2
+                    exit 2
+                fi
+                if (( seen_cold_iterations )); then
+                    echo "ERROR: Duplicate option --cold-iterations" >&2
+                    exit 2
+                fi
+                seen_cold_iterations=1
+                COLD_BENCH_RUNS="$2"
+                shift 2
+                ;;
+            --cold-warmup)
+                if [[ $# -lt 2 ]] || [[ "$2" == --* ]]; then
+                    echo "ERROR: Missing value for --cold-warmup" >&2
+                    exit 2
+                fi
+                if (( seen_cold_warmup )); then
+                    echo "ERROR: Duplicate option --cold-warmup" >&2
+                    exit 2
+                fi
+                seen_cold_warmup=1
+                COLD_WARMUP_RUNS="$2"
                 shift 2
                 ;;
             --fixture)
@@ -53,6 +96,11 @@ parse_args() {
                     echo "ERROR: Missing value for --fixture" >&2
                     exit 2
                 fi
+                if (( seen_fixture )); then
+                    echo "ERROR: Duplicate option --fixture" >&2
+                    exit 2
+                fi
+                seen_fixture=1
                 FIXTURE_FILTER="$2"
                 shift 2
                 ;;
@@ -75,6 +123,20 @@ if ! [[ "$BENCH_RUNS" =~ ^[0-9]{1,6}$ ]] || (( 10#$BENCH_RUNS < 1 )); then
     exit 1
 fi
 BENCH_RUNS=$((10#$BENCH_RUNS))
+if ! [[ "$COLD_WARMUP_RUNS" =~ ^[0-9]{1,6}$ ]]; then
+    echo "ERROR: --cold-warmup must be a non-negative integer (got '$COLD_WARMUP_RUNS')" >&2
+    exit 1
+fi
+COLD_WARMUP_RUNS=$((10#$COLD_WARMUP_RUNS))
+if [[ -z "$COLD_BENCH_RUNS" ]]; then
+    COLD_BENCH_RUNS="$BENCH_RUNS"
+else
+    if ! [[ "$COLD_BENCH_RUNS" =~ ^[0-9]{1,6}$ ]] || (( 10#$COLD_BENCH_RUNS < 1 )); then
+        echo "ERROR: --cold-iterations must be a positive integer >= 1 (got '$COLD_BENCH_RUNS')" >&2
+        exit 1
+    fi
+    COLD_BENCH_RUNS=$((10#$COLD_BENCH_RUNS))
+fi
 
 # ─── Dependencies ─────────────────────────────────────────────────────────────
 command -v "$QLMANAGE_BIN" &>/dev/null || { echo "ERROR: qlmanage not found ($QLMANAGE_BIN)" >&2; exit 1; }
@@ -902,9 +964,9 @@ benchmark_fixture() {
     local ms_file="$TEMP_DIR/.last-sample-ms"
     mkdir -p "$cold_out"
 
-    local cold_warmup=3
-    log "     Cold runs ($cold_warmup warmup + $BENCH_RUNS measured)..."
-    for ((i=0; i < cold_warmup + BENCH_RUNS; i++)); do
+    local cold_warmup=$COLD_WARMUP_RUNS
+    log "     Cold runs ($cold_warmup warmup + $COLD_BENCH_RUNS measured)..."
+    for ((i=0; i < cold_warmup + COLD_BENCH_RUNS; i++)); do
         reset_ql_cache || return $?
         local ms=""
         measure_one "$filepath" "$cold_out" "$ms_file" || return $?
@@ -922,7 +984,7 @@ benchmark_fixture() {
             log "     [cold-${idx}] ${ms}ms"
             printf '%s\n' "$ms" >> "$cold_samples_file"
             cold_count=$((cold_count + 1))
-            if ((idx + 1 >= BENCH_RUNS)); then break; fi
+            if ((idx + 1 >= COLD_BENCH_RUNS)); then break; fi
         fi
     done
 
@@ -956,8 +1018,8 @@ benchmark_fixture() {
         warm_count=$((warm_count + 1))
     done
 
-    if (( cold_count != BENCH_RUNS || warm_count != BENCH_RUNS )); then
-        log "ERROR: Sample count mismatch for $fixture_name (cold=${cold_count}, warm=${warm_count}, expected=$BENCH_RUNS)"
+    if (( cold_count != COLD_BENCH_RUNS || warm_count != BENCH_RUNS )); then
+        log "ERROR: Sample count mismatch for $fixture_name (cold=${cold_count}/${COLD_BENCH_RUNS}, warm=${warm_count}/${BENCH_RUNS})"
         return 1
     fi
 
@@ -987,10 +1049,12 @@ PY_ROW_JSON
 echo "═══════════════════════════════════════════════════════════"
 echo "  FluxMarkdown QuickLook System Benchmark (Layer 3)"
 echo "═══════════════════════════════════════════════════════════"
-echo "  Fixtures:   $FIXTURES_DIR"
-echo "  Warmup:     $WARMUP_RUNS runs"
-echo "  Bench runs: $BENCH_RUNS runs"
-echo "  QL reset:   qlmanage -r (before each cold run)"
+echo "  Fixtures:    $FIXTURES_DIR"
+echo "  Warmup:      $WARMUP_RUNS runs"
+echo "  Bench runs:  $BENCH_RUNS runs"
+echo "  Cold warmup: $COLD_WARMUP_RUNS runs"
+echo "  Cold runs:   $COLD_BENCH_RUNS runs"
+echo "  QL reset:    qlmanage -r (before each cold run)"
 echo ""
 
 # B18: Finish fixture discovery and sorting with checked exit status (NUL-safe, compatible with
@@ -1082,15 +1146,18 @@ PY_PRINT_SUMMARY
 TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
 LATEST_FILE="$RESULTS_DIR/ql-bench-latest.json"
 
-OUT_FILE=$(python3 - "$RESULTS_DIR" "$TIMESTAMP" "$LATEST_FILE" "$BENCH_RUNS" "${fixture_row_files[@]}" <<'PYEOF'
+OUT_FILE=$(python3 - "$RESULTS_DIR" "$TIMESTAMP" "$LATEST_FILE" "$WARMUP_RUNS" "$BENCH_RUNS" "$COLD_WARMUP_RUNS" "$COLD_BENCH_RUNS" "${fixture_row_files[@]}" <<'PYEOF'
 import datetime, errno, json, os, secrets, sys, tempfile
 from pathlib import Path
 
 results_dir = Path(sys.argv[1])
 ts = sys.argv[2]
 latest_file = Path(sys.argv[3])
-expected_runs = int(sys.argv[4])
-row_files = sys.argv[5:]
+warmup_runs = int(sys.argv[4])
+expected_warm_runs = int(sys.argv[5])
+cold_warmup_runs = int(sys.argv[6])
+expected_cold_runs = int(sys.argv[7])
+row_files = sys.argv[8:]
 results = []
 seen_fixtures = set()
 for rf in row_files:
@@ -1106,10 +1173,10 @@ for rf in row_files:
     seen_fixtures.add(fname)
     if not isinstance(cold, dict) or not isinstance(warm, dict) or not cold or not warm:
         raise SystemExit(f"ERROR: missing stats for fixture {fname}")
-    if cold.get('n') != expected_runs or warm.get('n') != expected_runs:
+    if cold.get('n') != expected_cold_runs or warm.get('n') != expected_warm_runs:
         raise SystemExit(
             f"ERROR: incomplete sample counts for {fname} "
-            f"(cold.n={cold.get('n')}, warm.n={warm.get('n')}, expected={expected_runs})"
+            f"(cold.n={cold.get('n')}/{expected_cold_runs}, warm.n={warm.get('n')}/{expected_warm_runs})"
         )
     results.append({
         'fixture': fname,
@@ -1126,6 +1193,10 @@ report = {
         'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z'),
         'tool': 'qlmanage -t',
         'thumbnail_size': 800,
+        'warmup_runs': warmup_runs,
+        'bench_runs': expected_warm_runs,
+        'cold_warmup_runs': cold_warmup_runs,
+        'cold_bench_runs': expected_cold_runs,
     },
     'results': results,
 }

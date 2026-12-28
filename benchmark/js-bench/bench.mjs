@@ -105,35 +105,6 @@ export function startDistServer(rootDir) {
 }
 
 // ─── CLI args ────────────────────────────────────────────────────────────────
-const args = process.argv.slice(2);
-const getArg = (name, defaultVal) => {
-  const idx = args.indexOf(name);
-  return idx >= 0 ? args[idx + 1] : defaultVal;
-};
-export function parseFixtureFilterArg(argv) {
-  let found = false;
-  let value = null;
-  for (let i = 0; i < argv.length; i++) {
-    const tok = argv[i];
-    if (tok === '--fixture') {
-      if (i + 1 >= argv.length) {
-        throw new Error('Invalid --fixture: missing fixture filter value');
-      }
-      found = true;
-      value = argv[i + 1];
-      i += 1;
-    } else if (tok.startsWith('--fixture=')) {
-      found = true;
-      value = tok.slice('--fixture='.length);
-    }
-  }
-  if (!found) return null;
-  const trimmed = String(value ?? '').trim();
-  if (!trimmed || trimmed.startsWith('-')) {
-    throw new Error(`Invalid --fixture: expected a non-empty fixture name or substring, got ${JSON.stringify(value)}`);
-  }
-  return trimmed;
-}
 // R44 F-23: Signed 32-bit timer ceiling for Node `setTimeout` (`2^31 - 1` ms). Values above this
 // overflow Node timers to ~1ms, causing false immediate timeouts on slow fixtures.
 export const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -161,6 +132,97 @@ export function validateTimerTimeoutMs(name, raw, fallback) {
   return raw;
 }
 
+const CLI_INT_MIN_BOUNDS = new Map([
+  ['--warmup', 0],
+  ['--iterations', 1],
+  ['--cold-warmup', 0],
+  ['--cold-iterations', 1],
+]);
+
+const ALLOWED_CLI_OPTIONS = new Set([
+  ...CLI_INT_MIN_BOUNDS.keys(),
+  '--fixture',
+]);
+
+export function parseCliArgs(argv) {
+  const seen = new Map();
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    let opt = null;
+    let val = null;
+    const eqIdx = tok.indexOf('=');
+    if (eqIdx > 0 && tok.startsWith('--')) {
+      opt = tok.slice(0, eqIdx);
+      val = tok.slice(eqIdx + 1);
+      if (!ALLOWED_CLI_OPTIONS.has(opt)) {
+        throw new Error(`Unknown option: ${opt}`);
+      }
+      if (!val.trim() || val.trim().startsWith('-')) {
+        throw new Error(`Invalid ${opt}: missing or flag-like value ${JSON.stringify(val)}`);
+      }
+    } else if (ALLOWED_CLI_OPTIONS.has(tok)) {
+      opt = tok;
+      if (i + 1 >= argv.length) {
+        throw new Error(`Missing value for ${opt}`);
+      }
+      val = argv[i + 1];
+      if (!String(val ?? '').trim() || String(val).trim().startsWith('-')) {
+        throw new Error(`Invalid ${opt}: missing or flag-like value ${JSON.stringify(val)}`);
+      }
+      i += 1;
+    } else {
+      throw new Error(`Unknown argument: ${tok}`);
+    }
+    if (seen.has(opt)) {
+      throw new Error(`Duplicate option: ${opt}`);
+    }
+    if (CLI_INT_MIN_BOUNDS.has(opt)) {
+      parseStrictIntArg(opt, val, CLI_INT_MIN_BOUNDS.get(opt));
+    }
+    seen.set(opt, val);
+  }
+  return seen;
+}
+
+export function parseFixtureFilterArg(argv) {
+  let found = false;
+  let value = null;
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (tok === '--fixture') {
+      if (i + 1 >= argv.length) {
+        throw new Error('Invalid --fixture: missing fixture filter value');
+      }
+      found = true;
+      value = argv[i + 1];
+      i += 1;
+    } else if (tok.startsWith('--fixture=')) {
+      found = true;
+      value = tok.slice('--fixture='.length);
+    }
+  }
+  if (!found) return null;
+  const trimmed = String(value ?? '').trim();
+  if (!trimmed || trimmed.startsWith('-')) {
+    throw new Error(`Invalid --fixture: expected a non-empty fixture name or substring, got ${JSON.stringify(value)}`);
+  }
+  return trimmed;
+}
+
+const isDirectEntrypoint = Boolean(
+  process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+);
+const args = isDirectEntrypoint ? process.argv.slice(2) : [];
+const parseCliOrExit = (fn) => {
+  try {
+    return fn();
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+};
+const parsedCliArgs = parseCliOrExit(() => parseCliArgs(args));
+const getArg = (name, defaultVal) => (parsedCliArgs.has(name) ? parsedCliArgs.get(name) : defaultVal);
 const WARMUP_RUNS = parseStrictIntArg('--warmup', getArg('--warmup', '3'), 0);
 const BENCH_RUNS = parseStrictIntArg('--iterations', getArg('--iterations', '10'), 1);
 const COLD_WARMUP_RUNS = parseStrictIntArg('--cold-warmup', getArg('--cold-warmup', '3'), 0);
