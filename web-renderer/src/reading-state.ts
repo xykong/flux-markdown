@@ -757,15 +757,26 @@ export function beginReadingRender(
     const nextLocalId = nextId || options?.localIdentity || '';
     const sameNativeDoc = !!nextId && nextId === documentId;
     const sameLocalDoc = !!nextLocalId && nextLocalId === localDocumentIdentity;
+    // R53 W-03: Treat either a matching canonical ID or a matching valid provisional local
+    // identity as the same document so provisional reloads preserve reading anchors while
+    // distinct local or anonymous documents reset pending state, history, and scroll cleanly.
+    const sameDocument = sameNativeDoc || sameLocalDoc;
+    const hadPriorDocument = !!documentId || !!localDocumentIdentity;
     // A superseded render has only a partial tree. Carry the last completed
     // reading anchor through it instead of replacing durable state with its top.
-    if (!sameNativeDoc) {
+    if (!sameDocument) {
         cancelPendingReadingFrames();
         cancelPendingReadingZoom();
         renderAnchor = undefined;
         renderStartZoomRev = getReadingZoomRevision();
         renderStartHadQueuedZoom = false;
         renderStartNavigationRev = readingNavigationRevision;
+        history = []; cursor = -1;
+        localHistoryFallback = false;
+        if ((nextId || hadPriorDocument) && !options?.preserveScroll) {
+            window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
+        }
+        if (!nativeHistory) updateNavigation();
     } else if (!rendering) {
         if (!options?.preserveScroll && blocks().length) {
             renderAnchor = captureReadingState();
@@ -774,19 +785,11 @@ export function beginReadingRender(
         renderStartHadQueuedZoom = hasQueuedDocumentZoom();
         renderStartNavigationRev = readingNavigationRevision;
     }
-    if (!sameLocalDoc) {
-        history = []; cursor = -1;
-        localHistoryFallback = false;
-        if (nextId && !options?.preserveScroll) {
-            window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
-        }
-        if (!nativeHistory) updateNavigation();
-    }
     documentId = nextId || '';
     localDocumentIdentity = nextLocalId;
     rendering = true;
     renderDomCommitted = false;
-    preCommitSameDoc = (sameNativeDoc || sameLocalDoc) && !options?.preserveScroll;
+    preCommitSameDoc = sameDocument && !options?.preserveScroll;
     preCommitSameDocScrollMoved = false;
     renderStartScrollY = window.scrollY;
     renderStartScrollX = window.scrollX;

@@ -4009,9 +4009,12 @@ function preflightFollowAppend(
     }
     const effectiveContext: 'quicklook' | 'app' | 'finder' = options.context ?? currentContext ?? 'app';
     const followCapable = effectiveContext === 'quicklook' && options.followFile === true && options.format !== 'tsv';
-    const documentIdentity = options.documentId || options.documentGeneration || `${effectiveContext}:${options.baseUrl || ''}/${options.filename || ''}`;
-    const sameDocument = renderedDocumentIdentity !== undefined && renderedDocumentIdentity === documentIdentity && renderedViewMode === 'preview';
     const outputRoot = shellElementById('markdown-preview');
+    const documentIdentity = resolveRenderDocumentIdentity(effectiveContext, options, outputRoot, {
+        allowFollowSessionReuse: true,
+        allocateNew: false,
+    });
+    const sameDocument = !!documentIdentity && renderedDocumentIdentity !== undefined && renderedDocumentIdentity === documentIdentity && renderedViewMode === 'preview';
     const base = followSnapshot;
     if (!followCapable || !sameDocument || renderStatus !== 'completed' || isFeedbackCommitPending() ||
         (outputRoot && followFile && !followFile.owns(outputRoot)) ||
@@ -4033,6 +4036,48 @@ function preflightFollowAppend(
     };
 }
 
+let nextAnonymousDocumentIdentitySeq = 0;
+
+/**
+ * Computes a document identity for same-document comparison and local reading state.
+ * When neither native identity (`documentId` / `documentGeneration`) nor file location
+ * (`baseUrl` / `filename`) is supplied, allocates a unique per-render epoch so distinct
+ * metadata-less renders never alias onto a shared `app:/` identity (R53 W-03).
+ */
+function resolveRenderDocumentIdentity(
+    effectiveContext: 'quicklook' | 'app' | 'finder',
+    options: RenderOptions,
+    outputRoot: HTMLElement | null,
+    mode: { allowFollowSessionReuse: boolean; allocateNew: boolean }
+): string {
+    if (options.documentId) return options.documentId;
+    if (options.documentGeneration) return options.documentGeneration;
+    const baseUrl = (options.baseUrl || '').trim();
+    const filename = (options.filename || '').trim();
+    if (baseUrl || filename) {
+        return `${effectiveContext}:${baseUrl}/${filename}`;
+    }
+    if (
+        mode.allowFollowSessionReuse
+        && effectiveContext === 'quicklook'
+        && options.followFile === true
+        && options.format !== 'tsv'
+        && renderedViewMode === 'preview'
+        && !!outputRoot
+        && followFile?.owns(outputRoot) === true
+        && renderedDocumentIdentity?.startsWith('quicklook:follow-session:')
+    ) {
+        return renderedDocumentIdentity;
+    }
+    if (!mode.allocateNew) {
+        return '';
+    }
+    if (effectiveContext === 'quicklook' && options.followFile === true && options.format !== 'tsv') {
+        return `quicklook:follow-session:${++nextAnonymousDocumentIdentitySeq}`;
+    }
+    return `${effectiveContext}:anonymous:${++nextAnonymousDocumentIdentitySeq}`;
+}
+
 async function renderMarkdownImpl(
     text: string,
     options: RenderOptions = {},
@@ -4042,14 +4087,17 @@ async function renderMarkdownImpl(
     // Resolve effective context once before preflight/mode/selection/engine decisions (W22-04).
     const effectiveContext: 'quicklook' | 'app' | 'finder' = options.context ?? currentContext ?? 'app';
     const followCapable = effectiveContext === 'quicklook' && options.followFile === true && options.format !== 'tsv';
-    const documentIdentity = options.documentId || options.documentGeneration || `${effectiveContext}:${options.baseUrl || ''}/${options.filename || ''}`;
+    const outputRoot = shellElementById('markdown-preview');
+    const documentIdentity = resolveRenderDocumentIdentity(effectiveContext, options, outputRoot, {
+        allowFollowSessionReuse: true,
+        allocateNew: true,
+    });
     const sameDocument = renderedDocumentIdentity !== undefined && renderedDocumentIdentity === documentIdentity && renderedViewMode === 'preview';
     const protectSelection = effectiveContext === 'quicklook' && currentContext === 'quicklook' &&
         sameDocument && options.format !== 'tsv';
     if (!protectSelection) {
         document.documentElement.dataset.followControl = String(followCapable);
     }
-    const outputRoot = shellElementById('markdown-preview');
     const startFeedbackEpoch = feedbackEpoch;
     const inheritedActiveRender = (
         activePendingDeferredRender
@@ -5808,7 +5856,11 @@ window.renderMarkdown = (text, options = {}) => {
 
 window.renderSource = function (text: string, theme: string, prevContent?: string, options: RenderOptions = {}): void | Promise<void> {
     const effectiveContext: 'quicklook' | 'app' | 'finder' = options.context ?? currentContext ?? 'app';
-    const sourceDocIdentity = options.documentId || options.documentGeneration || `${effectiveContext}:${options.baseUrl || ''}/${options.filename || ''}`;
+    const outputDivAtStart = shellElementById('markdown-preview');
+    const sourceDocIdentity = resolveRenderDocumentIdentity(effectiveContext, options, outputDivAtStart, {
+        allowFollowSessionReuse: false,
+        allocateNew: true,
+    });
     const docFormat = options.format === 'tsv' ? 'tsv' : 'markdown';
     const sameSourceDocument = renderedDocumentIdentity !== undefined
         && renderedDocumentIdentity === sourceDocIdentity
@@ -5818,7 +5870,6 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         && sameSourceDocument
         && docFormat !== 'tsv'
         && options.deferForSelection !== false;
-    const outputDivAtStart = shellElementById('markdown-preview');
     const willDeferSource = protectSourceSelection
         && !!outputDivAtStart
         && (documentSelection(outputDivAtStart) || copyPending(outputDivAtStart));

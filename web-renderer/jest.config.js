@@ -7,6 +7,7 @@ module.exports = {
   ],
   moduleNameMapper: {
     '^\\./math-font-loader$': '<rootDir>/test/mathFontLoaderMock.js',
+    '^\\./graphviz-worker\\?worker$': '<rootDir>/test/graphvizWorkerMock.js',
     '^#default-font/(.*)$': '<rootDir>/node_modules/@mathjax/mathjax-newcm-font/cjs/$1',
     '^@mathjax/src/mjs/(.*)$': '<rootDir>/node_modules/@mathjax/src/cjs/$1',
     '^@myriaddreamin/typst-ts-web-compiler/wasm\\?url$': '<rootDir>/test/typstCompilerWasmMock.js',

@@ -1937,19 +1937,22 @@ function formatTypstError(typstCode: string, err: unknown): string {
 export async function renderTypstViaTranspilation(
     typstCode: string,
     host?: HTMLElement,
-    isCurrent: () => boolean = () => true
+    isCurrent: () => boolean = () => true,
+    signal?: AbortSignal
 ): Promise<string> {
+    const isStillActive = () => isCurrent() && !signal?.aborted;
+    if (!isStillActive()) return '';
     const latex = transpileTypstToLatex(typstCode);
     const { renderMathSources } = await import('./math-engine');
-    if (!isCurrent()) return '';
+    if (!isStillActive()) return '';
     const id = `typst-transpile-${++typstTranspileCounter}`;
     const result = await renderMathSources(
         [{ id, kind: 'tex', raw: typstCode, payload: latex, display: true, firstLine: 1, lastLine: 1 }],
         `typst-${typstTranspileCounter}`,
         host,
-        isCurrent
+        isStillActive
     );
-    if (!isCurrent()) return '';
+    if (!isStillActive()) return '';
     ensureMathStylesheet(result.css, false);
     if (result.errors.length > 0) {
         throw new Error(`MathJax failed to render transpiled Typst (${result.errors[0].code})`);
@@ -1986,14 +1989,15 @@ export async function renderTypstBlock(
     isCurrent: () => boolean = () => true,
     signal?: AbortSignal
 ): Promise<string> {
-    if (!isCurrent() || signal?.aborted) return '';
+    const isStillActive = () => isCurrent() && !signal?.aborted;
+    if (!isStillActive()) return '';
     if (context === 'app') {
         try {
-            const nativeHtml = await renderTypstViaNative(typstCode, isCurrent, signal);
-            if (!isCurrent() || signal?.aborted) return '';
+            const nativeHtml = await renderTypstViaNative(typstCode, isStillActive, signal);
+            if (!isStillActive()) return '';
             return nativeHtml;
         } catch (err) {
-            if (!isCurrent() || signal?.aborted) return '';
+            if (!isStillActive()) return '';
             if (err instanceof Error && err.name === 'TypstCompileError') {
                 return formatTypstError(typstCode, err);
             }
@@ -2004,13 +2008,13 @@ export async function renderTypstBlock(
             } catch { /* ignore */ }
         }
     }
-    if (!isCurrent() || signal?.aborted) return '';
+    if (!isStillActive()) return '';
     try {
-        const html = await renderTypstViaTranspilation(typstCode, host, isCurrent);
-        if (!isCurrent()) return '';
+        const html = await renderTypstViaTranspilation(typstCode, host, isStillActive, signal);
+        if (!isStillActive()) return '';
         return `<div class="typst-math-block typst-transpiled">${html}</div>`;
     } catch (err) {
-        if (!isCurrent()) return '';
+        if (!isStillActive()) return '';
         return formatTypstError(typstCode, err);
     }
 }

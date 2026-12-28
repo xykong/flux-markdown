@@ -82,6 +82,13 @@ declare module '*?url' {
     export default url;
 }
 
+declare module '*?worker' {
+    class ViteWorker extends Worker {
+        constructor(options?: { name?: string });
+    }
+    export default ViteWorker;
+}
+
 declare module '*.css';
 
 interface WebkitMessageHandlers {

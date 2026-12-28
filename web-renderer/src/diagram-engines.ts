@@ -1,3 +1,4 @@
+import { createDefaultGraphvizWorker, type GraphvizWorkerLike } from './graphviz-worker-factory';
 import { queryRoots, waitForSafeTargetsCommit } from './follow-file';
 import { escapeHtml } from './frontmatter';
 import { preloadBundledWebFonts } from './html-export';
@@ -2321,14 +2322,39 @@ export const GRAPHVIZ_BUDGET = {
     defaultTimeoutMs: 8_000,
 } as const;
 
+// Tighter pre-layout budget applied ONLY when Web Workers are unavailable and Graphviz must fall
+// back to synchronous main-thread WASM execution (R53 W-01).
+export const GRAPHVIZ_SYNC_FALLBACK_BUDGET = {
+    maxSourceChars: 16_384,
+    maxEdgeOps: 80,
+    maxStatements: 160,
+    maxBraceDepth: 8,
+    maxRecordNesting: 6,
+    maxHtmlLabelTags: 80,
+    maxBlocksPerRender: 8,
+    defaultTimeoutMs: 8_000,
+} as const;
+
+export interface GraphvizComplexityBudget {
+    maxSourceChars: number;
+    maxEdgeOps: number;
+    maxStatements: number;
+    maxBraceDepth: number;
+    maxRecordNesting: number;
+    maxHtmlLabelTags: number;
+}
+
 /**
- * R52 W-03: Enforces a conservative DOT complexity/work budget BEFORE calling synchronous
+ * R52 W-03: Enforces a conservative DOT complexity/work budget BEFORE calling
  * Graphviz WASM layout so dense graphs, deep record nesting, or oversized DOT inputs surface
- * an owned Graphviz error instead of wedging the WebKit main thread.
+ * an owned Graphviz error instead of wedging layout execution.
  */
-export function validateGraphvizDotBudget(src: string): string | null {
-    if (src.length > GRAPHVIZ_BUDGET.maxSourceChars) {
-        return `Graphviz source exceeds ${GRAPHVIZ_BUDGET.maxSourceChars} character layout budget (${src.length} chars).`;
+export function validateGraphvizDotBudget(
+    src: string,
+    budget: GraphvizComplexityBudget = GRAPHVIZ_BUDGET
+): string | null {
+    if (src.length > budget.maxSourceChars) {
+        return `Graphviz source exceeds ${budget.maxSourceChars} character layout budget (${src.length} chars).`;
     }
     let braceDepth = 0;
     let maxBraceDepth = 0;
@@ -2378,8 +2404,8 @@ export function validateGraphvizDotBudget(src: string): string | null {
             if (ch === '<') {
                 htmlDepth++;
                 htmlTagCount++;
-                if (htmlTagCount > GRAPHVIZ_BUDGET.maxHtmlLabelTags) {
-                    return `Graphviz HTML label exceeds ${GRAPHVIZ_BUDGET.maxHtmlLabelTags} tag layout budget.`;
+                if (htmlTagCount > budget.maxHtmlLabelTags) {
+                    return `Graphviz HTML label exceeds ${budget.maxHtmlLabelTags} tag layout budget.`;
                 }
             } else if (ch === '>') {
                 htmlDepth--;
@@ -2416,8 +2442,8 @@ export function validateGraphvizDotBudget(src: string): string | null {
         if (ch === '{') {
             braceDepth++;
             if (braceDepth > maxBraceDepth) maxBraceDepth = braceDepth;
-            if (maxBraceDepth > GRAPHVIZ_BUDGET.maxBraceDepth) {
-                return `Graphviz subgraph nesting exceeds ${GRAPHVIZ_BUDGET.maxBraceDepth} levels.`;
+            if (maxBraceDepth > budget.maxBraceDepth) {
+                return `Graphviz subgraph nesting exceeds ${budget.maxBraceDepth} levels.`;
             }
             statementHasToken = false;
             continue;
@@ -2432,8 +2458,8 @@ export function validateGraphvizDotBudget(src: string): string | null {
         }
         if (ch === '-' && (next === '>' || next === '-')) {
             edgeOps++;
-            if (edgeOps > GRAPHVIZ_BUDGET.maxEdgeOps) {
-                return `Graphviz diagram exceeds ${GRAPHVIZ_BUDGET.maxEdgeOps} edges layout budget.`;
+            if (edgeOps > budget.maxEdgeOps) {
+                return `Graphviz diagram exceeds ${budget.maxEdgeOps} edges layout budget.`;
             }
             statementHasToken = true;
             i++;
@@ -2443,8 +2469,8 @@ export function validateGraphvizDotBudget(src: string): string | null {
             if (statementHasToken) {
                 statements++;
                 statementHasToken = false;
-                if (statements > GRAPHVIZ_BUDGET.maxStatements) {
-                    return `Graphviz diagram exceeds ${GRAPHVIZ_BUDGET.maxStatements} statements layout budget.`;
+                if (statements > budget.maxStatements) {
+                    return `Graphviz diagram exceeds ${budget.maxStatements} statements layout budget.`;
                 }
             }
             continue;
@@ -2454,11 +2480,11 @@ export function validateGraphvizDotBudget(src: string): string | null {
         }
     }
     if (statementHasToken) statements++;
-    if (maxRecordNesting > GRAPHVIZ_BUDGET.maxRecordNesting) {
-        return `Graphviz record label nesting exceeds ${GRAPHVIZ_BUDGET.maxRecordNesting} levels.`;
+    if (maxRecordNesting > budget.maxRecordNesting) {
+        return `Graphviz record label nesting exceeds ${budget.maxRecordNesting} levels.`;
     }
-    if (statements > GRAPHVIZ_BUDGET.maxStatements) {
-        return `Graphviz diagram exceeds ${GRAPHVIZ_BUDGET.maxStatements} statements layout budget.`;
+    if (statements > budget.maxStatements) {
+        return `Graphviz diagram exceeds ${budget.maxStatements} statements layout budget.`;
     }
     return null;
 }
@@ -2468,6 +2494,173 @@ class GraphvizCancelledError extends Error {
         super('Graphviz layout cancelled');
         this.name = 'GraphvizCancelledError';
     }
+}
+
+let activeGraphvizWorker: GraphvizWorkerLike | null = null;
+let graphvizWorkerBusy = false;
+let graphvizWorkerReqId = 0;
+
+/** Test helper to terminate and clear any cached Graphviz worker between test cases. */
+export function resetGraphvizWorkerForTesting(): void {
+    if (activeGraphvizWorker) {
+        try {
+            activeGraphvizWorker.terminate();
+        } catch { /* ignore */ }
+        activeGraphvizWorker = null;
+    }
+    graphvizWorkerBusy = false;
+}
+
+/**
+ * Executes a Graphviz layout inside a dedicated Web Worker so synchronous WASM execution never
+ * blocks WebKit's main thread and can be forcibly interrupted via `worker.terminate()` the
+ * instant the layout deadline expires or the render is aborted/superseded (R53 W-01).
+ */
+async function executeGraphvizInWorker(
+    src: string,
+    dotOptions: GraphvizDotOptions | undefined,
+    isCurrent: () => boolean,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    workerFactory?: () => GraphvizWorkerLike | null | Promise<GraphvizWorkerLike | null>
+): Promise<{ usedWorker: true; svg: string } | { usedWorker: false }> {
+    if (!isCurrent() || signal?.aborted) {
+        throw new GraphvizCancelledError();
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        throw new Error('Graphviz layout timed out');
+    }
+
+    let worker: GraphvizWorkerLike | null = null;
+    let isSharedReusable = false;
+    if (!workerFactory && activeGraphvizWorker && !graphvizWorkerBusy) {
+        worker = activeGraphvizWorker;
+        isSharedReusable = true;
+    } else {
+        try {
+            worker = workerFactory
+                ? await workerFactory()
+                : await createDefaultGraphvizWorker();
+        } catch {
+            worker = null;
+        }
+        if (!worker) {
+            return { usedWorker: false };
+        }
+        if (!workerFactory && !activeGraphvizWorker) {
+            activeGraphvizWorker = worker;
+            isSharedReusable = true;
+        }
+    }
+
+    if (!isCurrent() || signal?.aborted) {
+        if (!isSharedReusable) {
+            try { worker.terminate(); } catch { /* ignore */ }
+        }
+        throw new GraphvizCancelledError();
+    }
+
+    if (isSharedReusable) {
+        graphvizWorkerBusy = true;
+    }
+
+    const reqId = ++graphvizWorkerReqId;
+    return await new Promise<{ usedWorker: true; svg: string }>((resolve, reject) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let livenessPoll: ReturnType<typeof setInterval> | undefined;
+
+        const terminateWorker = () => {
+            if (activeGraphvizWorker === worker) {
+                activeGraphvizWorker = null;
+                graphvizWorkerBusy = false;
+            }
+            try {
+                worker!.terminate();
+            } catch { /* ignore */ }
+        };
+
+        const cleanup = (keepWorker: boolean) => {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+                timer = undefined;
+            }
+            if (livenessPoll !== undefined) {
+                clearInterval(livenessPoll);
+                livenessPoll = undefined;
+            }
+            signal?.removeEventListener('abort', onAbort);
+            worker!.removeEventListener('message', onMessage);
+            worker!.removeEventListener('error', onError);
+            if (!keepWorker) {
+                terminateWorker();
+            } else if (isSharedReusable) {
+                graphvizWorkerBusy = false;
+            } else {
+                try { worker!.terminate(); } catch { /* ignore */ }
+            }
+        };
+
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup(false);
+            reject(new GraphvizCancelledError());
+        };
+
+        const onMessage: EventListener = (evt: Event) => {
+            if (settled) return;
+            const data = (evt as MessageEvent<{ id?: number; ok?: boolean; svg?: string; error?: string }>).data;
+            if (!data || data.id !== reqId) return;
+            settled = true;
+            const stillLive = isCurrent() && !signal?.aborted;
+            cleanup(stillLive);
+            if (!stillLive) {
+                reject(new GraphvizCancelledError());
+                return;
+            }
+            if (data.ok && typeof data.svg === 'string') {
+                resolve({ usedWorker: true, svg: data.svg });
+            } else {
+                reject(new Error(data.error || 'Graphviz worker layout failed'));
+            }
+        };
+
+        const onError: EventListener = (evt: Event) => {
+            if (settled) return;
+            settled = true;
+            cleanup(false);
+            const msg = (evt as ErrorEvent).message || 'Graphviz worker error';
+            reject(new Error(msg));
+        };
+
+        worker!.addEventListener('message', onMessage);
+        worker!.addEventListener('error', onError);
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup(false);
+            reject(new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`));
+        }, timeoutMs);
+        livenessPoll = setInterval(() => {
+            if (!settled && (!isCurrent() || signal?.aborted)) {
+                onAbort();
+            }
+        }, 25);
+
+        try {
+            worker!.postMessage({ id: reqId, src, format: 'svg', dotOptions });
+        } catch (err) {
+            if (!settled) {
+                settled = true;
+                cleanup(false);
+                reject(err instanceof Error ? err : new Error(String(err)));
+            }
+        }
+    });
 }
 
 function raceWithGraphvizDeadline<T>(
@@ -2562,6 +2755,7 @@ export async function renderGraphvizDiagrams(
         resolveImage?: (source: string) => { resolved: string; isSupported: boolean };
         signal?: AbortSignal;
         timeoutMs?: number;
+        workerFactory?: () => GraphvizWorkerLike | null | Promise<GraphvizWorkerLike | null>;
         dotExecutor?: (
             src: string,
             format?: string,
@@ -2579,6 +2773,7 @@ export async function renderGraphvizDiagrams(
     const totalBudgetMs = options?.timeoutMs ?? GRAPHVIZ_BUDGET.defaultTimeoutMs;
     const renderDeadline = Date.now() + Math.max(1, totalBudgetMs);
     const isStillActive = () => isCurrent() && !signal?.aborted;
+    const canUseWorker = !options?.dotExecutor && (typeof options?.workerFactory === 'function' || typeof Worker === 'function');
 
     const mountGraphvizError = async (pre: HTMLElement, detailMessage: string): Promise<boolean> => {
         if (!isStillActive()) return false;
@@ -2598,7 +2793,8 @@ export async function renderGraphvizDiagrams(
         return true;
     };
 
-    if (!options?.dotExecutor && !graphvizInstance) {
+    const ensureMainThreadGraphvizLoaded = async (): Promise<boolean> => {
+        if (graphvizInstance) return true;
         try {
             const remainingLoadMs = Math.max(1, renderDeadline - Date.now());
             const loaded = await raceWithGraphvizDeadline(
@@ -2613,9 +2809,9 @@ export async function renderGraphvizDiagrams(
                 remainingLoadMs
             );
             graphvizInstance = loaded;
-            if (!isStillActive()) return;
+            return isStillActive();
         } catch (err: unknown) {
-            if (err instanceof GraphvizCancelledError || !isStillActive()) return;
+            if (err instanceof GraphvizCancelledError || !isStillActive()) return false;
             logToSwift('[Graphviz] Failed to load module');
             if (isStillActive()) {
                 dotBlocks.forEach(block => {
@@ -2625,8 +2821,12 @@ export async function renderGraphvizDiagrams(
                     }
                 });
             }
-            return;
+            return false;
         }
+    };
+
+    if (!options?.dotExecutor && !canUseWorker) {
+        if (!(await ensureMainThreadGraphvizLoaded())) return;
     }
 
     const reservedGraphvizIds = collectReservedDocumentIds(outputDiv ? [outputDiv] : roots);
@@ -2646,12 +2846,18 @@ export async function renderGraphvizDiagrams(
             if (!(await mountGraphvizError(pre, lbl.emptyGraphvizSource))) return;
             continue;
         }
-        if (blockIdx >= GRAPHVIZ_BUDGET.maxBlocksPerRender) {
+        const activeBlockCap = (options?.dotExecutor || canUseWorker)
+            ? GRAPHVIZ_BUDGET.maxBlocksPerRender
+            : GRAPHVIZ_SYNC_FALLBACK_BUDGET.maxBlocksPerRender;
+        if (blockIdx >= activeBlockCap) {
             logToSwift('[Graphviz] Block count budget exceeded');
-            if (!(await mountGraphvizError(pre, `Graphviz diagram exceeds ${GRAPHVIZ_BUDGET.maxBlocksPerRender} diagrams per document budget.`))) return;
+            if (!(await mountGraphvizError(pre, `Graphviz diagram exceeds ${activeBlockCap} diagrams per document budget.`))) return;
             continue;
         }
-        const budgetViolation = validateGraphvizDotBudget(src);
+        const activeComplexityBudget = (options?.dotExecutor || canUseWorker)
+            ? GRAPHVIZ_BUDGET
+            : GRAPHVIZ_SYNC_FALLBACK_BUDGET;
+        const budgetViolation = validateGraphvizDotBudget(src, activeComplexityBudget);
         if (budgetViolation) {
             logToSwift('[Graphviz] Layout complexity budget exceeded');
             if (!(await mountGraphvizError(pre, budgetViolation))) return;
@@ -2689,25 +2895,46 @@ export async function renderGraphvizDiagrams(
                 }
             }
             const dotOpts = dotImages && dotImages.length > 0 ? { images: dotImages } : undefined;
-            const svgStr = await raceWithGraphvizDeadline(
-                async () => {
-                    if (options?.dotExecutor) {
-                        return await options.dotExecutor(src, 'svg', dotOpts, {
-                            signal,
-                            timeoutMs: Math.max(1, renderDeadline - Date.now()),
-                        });
+            let svgStr: string;
+            if (options?.dotExecutor) {
+                svgStr = await raceWithGraphvizDeadline(
+                    async () => await options.dotExecutor!(src, 'svg', dotOpts, {
+                        signal,
+                        timeoutMs: Math.max(1, renderDeadline - Date.now()),
+                    }),
+                    isStillActive,
+                    signal,
+                    remainingMs
+                );
+            } else {
+                const workerOutcome = canUseWorker
+                    ? await executeGraphvizInWorker(
+                        src,
+                        dotOpts,
+                        isStillActive,
+                        signal,
+                        remainingMs,
+                        options?.workerFactory
+                    )
+                    : { usedWorker: false as const };
+                if (workerOutcome.usedWorker) {
+                    svgStr = workerOutcome.svg;
+                } else {
+                    // Synchronous fallback when Web Workers are unavailable (e.g. non-worker hosts):
+                    // enforce tighter pre-layout structural limits before calling WASM synchronously.
+                    const syncBudgetViolation = validateGraphvizDotBudget(src, GRAPHVIZ_SYNC_FALLBACK_BUDGET);
+                    if (syncBudgetViolation) {
+                        throw new Error(syncBudgetViolation);
                     }
+                    if (!(await ensureMainThreadGraphvizLoaded())) return;
                     if (!graphvizInstance) {
                         throw new Error('Graphviz runtime unavailable');
                     }
-                    return dotOpts
+                    svgStr = dotOpts
                         ? graphvizInstance.dot(src, 'svg', dotOpts)
                         : graphvizInstance.dot(src);
-                },
-                isStillActive,
-                signal,
-                remainingMs
-            );
+                }
+            }
             if (!isStillActive()) return;
             if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isStillActive)) return;
             if (!isStillActive()) return;
@@ -2795,11 +3022,15 @@ export async function renderTypstDiagrams(
         return { found: false, source: '' };
     };
 
+    const signal = options?.signal;
+    const isStillActive = () => isCurrent() && !signal?.aborted;
+    if (!isStillActive()) return;
+
     try {
         const { renderTypstBlock } = await import('./typst-renderer');
-        if (!isCurrent()) return;
+        if (!isStillActive()) return;
         for (const placeholder of typstPlaceholders) {
-            if (!isCurrent()) return;
+            if (!isStillActive()) return;
             const resolved = resolvePlaceholderSource(placeholder);
             const lang = placeholder.getAttribute('data-typst-lang') || 'typst';
             const getTypstTarget = (): HTMLElement[] => {
@@ -2807,8 +3038,8 @@ export async function renderTypstDiagrams(
                 return host.isConnected ? [host] : [];
             };
             if (!resolved.found) {
-                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isCurrent)) return;
-                if (!isCurrent() || !placeholder.isConnected) continue;
+                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isStillActive)) return;
+                if (!isStillActive() || !placeholder.isConnected) continue;
                 logToSwift('JS Typst source entry missing');
                 const errWrap = document.createElement('div');
                 errWrap.className = 'typst-math-block typst-error';
@@ -2823,11 +3054,14 @@ export async function renderTypstDiagrams(
             }
             const source = resolved.source;
             try {
-                const rendered = await renderTypstBlock(source, context, outputDiv, isCurrent, options?.signal);
-                if (!isCurrent()) return;
+                const rendered = await renderTypstBlock(source, context, outputDiv, isStillActive, signal);
+                // R53 W-02: Treat `signal.aborted` as a strict publication fence and never replace
+                // a live placeholder with empty or canceled Typst output.
+                if (!isStillActive()) return;
+                if (!rendered.trim()) continue;
                 const block = document.createElement('div');
-                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isCurrent)) return;
-                if (!isCurrent() || !placeholder.isConnected) continue;
+                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isStillActive)) return;
+                if (!isStillActive() || !placeholder.isConnected) continue;
                 // WR-17: Reserve document and previously mounted IDs before inserting native Typst
                 // SVGs so shared glyph definitions (e.g. `g6TFdZA4L`) never collide across multiple
                 // Typst blocks or authored document anchors.
@@ -2855,9 +3089,9 @@ export async function renderTypstDiagrams(
                 }
                 onDiagramMounted?.(block);
             } catch {
-                if (!isCurrent()) return;
-                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isCurrent)) return;
-                if (!isCurrent() || !placeholder.isConnected) continue;
+                if (!isStillActive()) return;
+                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isStillActive)) return;
+                if (!isStillActive() || !placeholder.isConnected) continue;
                 logToSwift('JS Typst render error');
                 const lbl = rendererLabels();
                 placeholder.innerHTML = `<div class="typst-math-block typst-error">
@@ -2874,8 +3108,8 @@ export async function renderTypstDiagrams(
             }
         }
     } catch {
+        if (!isStillActive()) return;
         logToSwift('JS Error loading typst-renderer');
-        if (!isCurrent()) return;
         const getRemainingTargets = (): HTMLElement[] => {
             const set = new Set<HTMLElement>();
             for (const block of [...typstPlaceholders, ...Array.from(outputDiv.querySelectorAll('.typst-placeholder')).filter(isAdmittedPlaceholder)]) {
@@ -2884,8 +3118,8 @@ export async function renderTypstDiagrams(
             }
             return Array.from(set);
         };
-        if (protectSelection && !await waitForSafeTargetsCommit(getRemainingTargets, isCurrent)) return;
-        if (isCurrent()) {
+        if (protectSelection && !await waitForSafeTargetsCommit(getRemainingTargets, isStillActive)) return;
+        if (isStillActive()) {
             const labels = rendererLabels();
             const remaining = new Set<Element>([
                 ...typstPlaceholders,
