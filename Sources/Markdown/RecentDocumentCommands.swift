@@ -1,6 +1,34 @@
 import SwiftUI
 import AppKit
 
+/// Serializes Open Recent activation tokens so a slow earlier selection can never open,
+/// overwrite recent history, or present its failure over a newer Open Recent selection (R52 F-02).
+final class RecentDocumentOpenSequencer {
+    static let shared = RecentDocumentOpenSequencer()
+
+    private let lock = NSLock()
+    private var latestActivationSequence: UInt64 = 0
+
+    func nextActivationSequence() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        latestActivationSequence &+= 1
+        return latestActivationSequence
+    }
+
+    func isActivationCurrent(_ sequence: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sequence == latestActivationSequence
+    }
+
+    func resetForTesting() {
+        lock.lock()
+        defer { lock.unlock() }
+        latestActivationSequence = 0
+    }
+}
+
 /// SwiftUI owns its document controller. Keep durable history in the app menu
 /// rather than replacing SwiftUI's private controller and breaking DocumentGroup.
 struct RecentDocumentCommands: Commands {
@@ -74,27 +102,86 @@ struct RecentDocumentCommands: Commands {
     }
 
     private func open(_ url: URL) {
-        DocumentOpenSupport.resolveForOpeningAsync(url) { result in
+        Self.openURL(url, history: history)
+    }
+
+    /// Executes an Open Recent selection with monotonic activation and requested-path arrival
+    /// sequencing checked at every async boundary (before opening, before history recording,
+    /// before failure capture, and immediately before presenting recovery) so slow resolutions
+    /// or completions never overtake a newer user selection (R52 Host F-02).
+    static func openURL(
+        _ url: URL,
+        history: RecentDocumentHistory = .shared,
+        sequencer: RecentDocumentOpenSequencer = .shared,
+        resolve: @escaping (URL, @escaping (Result<URL, Error>) -> Void) -> Void = { target, completion in
+            DocumentOpenSupport.resolveForOpeningAsync(target, completion: completion)
+        },
+        openDocument: @escaping (URL, @escaping (NSDocument?, Bool, Error?) -> Void) -> Void = { resolvedURL, completion in
+            NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true, completionHandler: completion)
+        },
+        recordHistory: ((URL, URL?) -> Void)? = nil,
+        captureFailure: @escaping (Error, URL, @escaping (ErrorIncident) -> Void) -> Void = { error, target, completion in
+            DocumentOpenSupport.captureOpenFailureAsync(error, for: target, completion: completion)
+        },
+        presentFailure: ((ErrorIncident, URL) -> Void)? = nil,
+        onSuperseded: (() -> Void)? = nil
+    ) {
+        let activationSeq = sequencer.nextActivationSequence()
+        let arrivalSeq = DocumentPositionStore.nextArrivalSequence()
+        let requestedPath = url.standardizedFileURL.path
+        AppDelegate.recordRequestedURLArrival(arrivalSeq, for: requestedPath)
+
+        func isCurrent() -> Bool {
+            sequencer.isActivationCurrent(activationSeq)
+                && AppDelegate.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath)
+        }
+
+        let presentRecovery: (ErrorIncident, URL) -> Void = presentFailure ?? { incident, targetURL in
+            let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: targetURL) {
+                NSDocumentController.shared.openDocument(nil)
+            }
+            ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+        }
+
+        let commitHistory: (URL, URL?) -> Void = recordHistory ?? { resolvedURL, replacedURL in
+            history.record(resolvedURL, replacing: replacedURL)
+        }
+
+        resolve(url) { result in
             switch result {
             case .failure(let error):
-                DocumentOpenSupport.captureOpenFailureAsync(error, for: url) { incident in
-                    let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: url) {
-                        NSDocumentController.shared.openDocument(nil)
+                guard isCurrent() else {
+                    onSuperseded?()
+                    return
+                }
+                captureFailure(error, url) { incident in
+                    guard isCurrent() else {
+                        onSuperseded?()
+                        return
                     }
-                    ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                    presentRecovery(incident, url)
                 }
             case .success(let resolvedURL):
-                NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                guard isCurrent() else {
+                    onSuperseded?()
+                    return
+                }
+                openDocument(resolvedURL) { _, _, error in
                     DispatchQueue.main.async {
+                        guard isCurrent() else {
+                            onSuperseded?()
+                            return
+                        }
                         if let error {
-                            DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
-                                let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) {
-                                    NSDocumentController.shared.openDocument(nil)
+                            captureFailure(error, resolvedURL) { incident in
+                                guard isCurrent() else {
+                                    onSuperseded?()
+                                    return
                                 }
-                                ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                                presentRecovery(incident, resolvedURL)
                             }
                         } else {
-                            history.record(resolvedURL, replacing: resolvedURL != url ? url : nil)
+                            commitHistory(resolvedURL, resolvedURL != url ? url : nil)
                         }
                     }
                 }

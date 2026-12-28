@@ -73,7 +73,7 @@
 /* === Welcome View === */
 "Open a Markdown file or drop it here to start." = "Open a Markdown file or drop it here to start.";
 "Open Markdown File…" = "Open Markdown File…";
-"Drag & drop .md/.mdx/.txt here" = "Drag & drop .md/.mdx/.txt here";
+"Drag & drop .md/.mdx/.tsv here" = "Drag & drop .md/.mdx/.tsv here";
 "QuickLook" = "QuickLook";
 "In Finder, select a file and press Space." = "In Finder, select a file and press Space.";
 "Open with App" = "Open with App";

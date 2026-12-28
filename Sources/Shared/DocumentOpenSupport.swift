@@ -59,15 +59,17 @@ enum DocumentContentTypes {
         return true
     }
 
-    /// Content types accepted by SwiftUI's `PlatformDocumentController` and `NSOpenPanel`.
-    /// Includes all declared UTIs plus every regular-file LaunchServices/dynamic UTI mapped
-    /// to a supported extension — even when a third-party app (e.g., Microsoft Word's
-    /// `public.markdown`) omits `public.plain-text` conformance — plus `.plainText`.
-    static var readableContentTypes: [UTType] {
+    /// Content types advertised by `WelcomeView`'s open panel, aligned strictly with
+    /// `CFBundleDocumentTypes` (Markdown and TSV extensions) without claiming generic `.txt`
+    /// plain-text files that Launch Services does not register for FluxMarkdown (R52 Host F-04).
+    static var openPanelContentTypes: [UTType] {
         var result: [UTType] = []
         var seen = Set<String>()
         func append(_ type: UTType?) {
-            guard let type, isReadableCandidate(type), seen.insert(type.identifier).inserted else { return }
+            guard let type,
+                  type != .plainText,
+                  isReadableCandidate(type),
+                  seen.insert(type.identifier).inserted else { return }
             result.append(type)
         }
 
@@ -83,7 +85,19 @@ enum DocumentContentTypes {
             }
             append(UTType(filenameExtension: ext))
         }
-        append(.plainText)
+        return result
+    }
+
+    /// Content types accepted by SwiftUI's `PlatformDocumentController` and `MarkdownDocument`.
+    /// Includes all declared UTIs plus every regular-file LaunchServices/dynamic UTI mapped
+    /// to a supported extension — even when a third-party app (e.g., Microsoft Word's
+    /// `public.markdown`) omits `public.plain-text` conformance — plus `.plainText`.
+    static var readableContentTypes: [UTType] {
+        var result = openPanelContentTypes
+        var seen = Set(result.map(\.identifier))
+        if seen.insert(UTType.plainText.identifier).inserted {
+            result.append(.plainText)
+        }
         return result
     }
 

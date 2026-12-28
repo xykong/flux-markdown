@@ -57,6 +57,8 @@ final class StarReminderStore: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.isInitialLoadPending = false
+                    self.hasExplicitLocalStopOrReenable = false
+                    self.localReadingDatesBeforeHydration.removeAll()
                 }
             }
             settleLock.lock()
@@ -67,7 +69,10 @@ final class StarReminderStore: ObservableObject {
             queue.async { [weak self] in
                 let raw = loader()
                 let decoded = raw.flatMap { try? JSONDecoder().decode(StarReminderState.self, from: $0) }
-                let didSettle = claim()
+                // R52 Host F-01: Discard late loader completions after the watchdog deadline so a
+                // stale persisted snapshot can never overwrite post-timeout opt-outs, re-enables,
+                // cooldowns, or reading progress, nor write stale state back to UserDefaults.
+                guard claim() else { return }
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.isInitialLoadPending = false
@@ -84,9 +89,10 @@ final class StarReminderStore: ObservableObject {
                         if self.hasExplicitLocalStopOrReenable || !self.localReadingDatesBeforeHydration.isEmpty {
                             self.save()
                         }
-                    } else if didSettle {
+                    } else {
                         self.save()
                     }
+                    self.hasExplicitLocalStopOrReenable = false
                     self.localReadingDatesBeforeHydration.removeAll()
                 }
             }

@@ -11,7 +11,7 @@ struct WelcomeView: View {
     private let settingsWindowManager = SettingsWindowManager.shared
 
     private var allowedContentTypes: [UTType] {
-        DocumentContentTypes.readableContentTypes
+        DocumentContentTypes.openPanelContentTypes
     }
 
     var body: some View {
@@ -97,7 +97,7 @@ struct WelcomeView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.primary)
 
-                        Text(NSLocalizedString("Drag & drop .md/.mdx/.txt here", comment: "Drop hint"))
+                        Text(NSLocalizedString("Drag & drop .md/.mdx/.tsv here", comment: "Drop hint"))
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
 

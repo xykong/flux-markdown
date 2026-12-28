@@ -73,7 +73,7 @@
 /* === Welcome View === */
 "Open a Markdown file or drop it here to start." = "打开 Markdown 文件或拖放至此处以开始。";
 "Open Markdown File…" = "打开 Markdown 文件…";
-"Drag & drop .md/.mdx/.txt here" = "将 .md/.mdx/.txt 拖放至此";
+"Drag & drop .md/.mdx/.tsv here" = "将 .md/.mdx/.tsv 拖放至此";
 "QuickLook" = "快速查看";
 "In Finder, select a file and press Space." = "在访达中选择文件并按空格键。";
 "Open with App" = "用应用打开";

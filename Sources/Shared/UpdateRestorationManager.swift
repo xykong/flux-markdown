@@ -20,7 +20,7 @@ public class UpdateRestorationManager {
     private let store: UserDefaults
     private let lock = NSLock()
     private var restorationGeneration: UInt64 = 0
-    private static let ioQueue = DispatchQueue(label: "com.xykong.Markdown.UpdateRestoration", qos: .utility)
+    private let pendingIOQueue = DispatchQueue(label: "com.xykong.Markdown.UpdateRestoration", qos: .utility)
     private static let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "UpdateRestoration")
 
     init(store: UserDefaults = .standard) {
@@ -122,18 +122,6 @@ public class UpdateRestorationManager {
         clearUpdatePending()
         guard LaunchDocumentRestoration.isEnabled(in: store) else { return nil }
         return getLastOpenedFile()
-    }
-
-    private func takePendingRestorationSnapshot() -> (path: String, generation: UInt64)? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard isUpdatePending() else { return nil }
-        clearUpdatePending()
-        guard LaunchDocumentRestoration.isEnabled(in: store),
-              let path = store.string(forKey: lastOpenedFileKey),
-              !path.isEmpty else { return nil }
-        let generation = restorationGeneration
-        return (path, generation)
     }
 
     private func isGenerationCurrent(_ expected: UInt64) -> Bool {
@@ -529,18 +517,118 @@ public class UpdateRestorationManager {
         }
     }
 
-    func restoreLastOpenedFile(controller: DocumentOpening = NSDocumentController.shared, delay: TimeInterval = 0.5) {
-        guard let snapshot = takePendingRestorationSnapshot() else { return }
+    /// Optional test hooks for bounded off-main pending-marker consumption during GUI launch (R52 Host F-03).
+    enum PendingConsumptionOutcome: Equatable {
+        case notPending
+        case timedOut
+        case syncFailed
+        case skipped
+        case scheduled(String)
+    }
+    var pendingConsumptionTimeoutForTesting: TimeInterval?
+    var pendingSynchronizeForTesting: (() -> Bool)?
+    var pendingConsumptionOutcomeForTesting: ((PendingConsumptionOutcome) -> Void)?
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self,
-                  self.isGenerationCurrent(snapshot.generation),
-                  LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-            self.attemptRestoreUnavailableTarget(
-                path: snapshot.path,
-                generation: snapshot.generation,
-                controller: controller
-            )
+    private func consumePendingRestorationSnapshotAsync(
+        expectedGeneration: UInt64,
+        completion: @escaping (PendingConsumptionOutcome) -> Void
+    ) {
+        let timeout = max(0.05, pendingConsumptionTimeoutForTesting ?? 1.5)
+        let settleLock = NSLock()
+        var settled = false
+        var timeoutItem: DispatchWorkItem?
+
+        func claim() -> Bool {
+            settleLock.lock()
+            defer { settleLock.unlock() }
+            guard !settled else { return false }
+            settled = true
+            let item = timeoutItem
+            timeoutItem = nil
+            item?.cancel()
+            return true
+        }
+
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard claim() else { return }
+            os_log("Timed out reading pending update restoration marker; preserving marker", log: Self.logger, type: .error)
+            DispatchQueue.main.async {
+                guard self != nil else { return }
+                completion(.timedOut)
+            }
+        }
+        settleLock.lock()
+        timeoutItem = watchdog
+        settleLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
+
+        let customSync = pendingSynchronizeForTesting
+        pendingIOQueue.async { [weak self] in
+            guard let self else {
+                _ = claim()
+                return
+            }
+            guard self.store.bool(forKey: self.pendingUpdateKey) else {
+                guard claim() else { return }
+                DispatchQueue.main.async { completion(.notPending) }
+                return
+            }
+
+            // Read restoration fields and verify preference-daemon durability BEFORE clearing
+            // `pendingUpdateKey` so a timeout or failed sync leaves the marker intact (R52 F-03).
+            let enabled = LaunchDocumentRestoration.isEnabled(in: self.store)
+            let path = self.store.string(forKey: self.lastOpenedFileKey)
+            let syncOK = customSync?() ?? self.store.synchronize()
+            guard syncOK else {
+                guard claim() else { return }
+                os_log("Failed synchronizing preferences while consuming update marker; preserving marker", log: Self.logger, type: .error)
+                DispatchQueue.main.async { completion(.syncFailed) }
+                return
+            }
+
+            // Atomically claim the deadline BEFORE removing the marker; if the watchdog already
+            // fired while preferences were stalled, preserve `pendingUpdateKey` untouched.
+            guard claim() else { return }
+
+            self.store.removeObject(forKey: self.pendingUpdateKey)
+            if customSync == nil {
+                _ = self.store.synchronize()
+            }
+
+            let outcome: PendingConsumptionOutcome
+            if enabled, let path, !path.isEmpty, self.isGenerationCurrent(expectedGeneration) {
+                outcome = .scheduled(path)
+            } else {
+                outcome = .skipped
+            }
+            DispatchQueue.main.async { completion(outcome) }
+        }
+    }
+
+    func restoreLastOpenedFile(controller: DocumentOpening = NSDocumentController.shared, delay: TimeInterval = 0.5) {
+        // R52 Host F-03: Capture only the in-memory generation on the launch thread and consume
+        // the pending update marker / synchronize UserDefaults on a bounded background queue so
+        // stalled preferences never freeze GUI startup.
+        let expectedGeneration: UInt64 = {
+            lock.lock()
+            defer { lock.unlock() }
+            return restorationGeneration
+        }()
+
+        consumePendingRestorationSnapshotAsync(expectedGeneration: expectedGeneration) { [weak self] outcome in
+            guard let self else { return }
+            self.pendingConsumptionOutcomeForTesting?(outcome)
+            guard case .scheduled(let path) = outcome else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self,
+                      self.isGenerationCurrent(expectedGeneration),
+                      LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+                self.attemptRestoreUnavailableTarget(
+                    path: path,
+                    generation: expectedGeneration,
+                    controller: controller
+                )
+            }
         }
     }
 }
