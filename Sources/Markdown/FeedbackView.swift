@@ -8429,8 +8429,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         isRestoringOrResetting = false
         // R41 F-15 & R46 Host F-06: Regenerate untouched diagnostics when cleared or when a
         // notes-only recovered draft finished restoring while archived, honoring opt-out and
-        // deliberately edited empty text.
-        if (target.needsDiagnosticsRegeneration || !hasInitializedDiagnostics)
+        // deliberately edited empty text (never mutating non-recovered in-memory drafts).
+        if target.needsDiagnosticsRegeneration
             && includeDiagnostics
             && !userEditedDiagnostics
             && diagnostics.isEmpty

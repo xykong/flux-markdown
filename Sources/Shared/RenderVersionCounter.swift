@@ -1,6 +1,6 @@
 import Foundation
 
-final class RenderVersionCounter {
+final class RenderVersionCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var version: Int = 0
 

@@ -731,6 +731,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var imageAnalysisOutcomeSettlement: ((QuickLookReloadOutcome) -> Void)?
     private var activeImageAnalysisCancelToken: ReadCancellationToken?
     private var activeImageAnalysisWaiterID: UUID?
+    private var activeImageAnalysisSlotTracker: ImageAnalysisSlotTracker?
     // Q31-04: Bound physical off-main image analysis workers globally and per document path so
     // repeated timeouts against a stalled volume cannot accumulate unbounded blocked workers,
     // while allowing healthy overlapping reloads (or retries right after an unblocked scan exits)
@@ -843,20 +844,58 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
 
-    private final class ActiveSlotTokenBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var token: UUID?
-
-        func set(_ newToken: UUID?) {
-            lock.lock()
-            token = newToken
-            lock.unlock()
+    private final class ImageAnalysisSlotTracker: @unchecked Sendable {
+        enum WaitRegistration {
+            case registered
+            case alreadyGranted
+            case cancelled
         }
 
-        func get() -> UUID? {
+        private let lock = NSLock()
+        private var waiterID: UUID?
+        private var grantedToken: UUID?
+        private var cancelled = false
+
+        func recordWaiting(_ id: UUID) -> WaitRegistration {
             lock.lock()
             defer { lock.unlock() }
-            return token
+            if cancelled { return .cancelled }
+            if grantedToken != nil { return .alreadyGranted }
+            waiterID = id
+            return .registered
+        }
+
+        func isWaiting(_ id: UUID) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return !cancelled && grantedToken == nil && waiterID == id
+        }
+
+        func markGranted(_ token: UUID) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { return false }
+            waiterID = nil
+            grantedToken = token
+            return true
+        }
+
+        func cancelAndTakeWaiter() -> UUID? {
+            lock.lock()
+            defer { lock.unlock() }
+            cancelled = true
+            let current = waiterID
+            waiterID = nil
+            return current
+        }
+
+        func timeOutAndTakeState() -> (waiterID: UUID?, runningToken: UUID?) {
+            lock.lock()
+            defer { lock.unlock() }
+            cancelled = true
+            let current = waiterID
+            waiterID = nil
+            return (current, grantedToken)
         }
     }
     internal static var maxPhysicalImageAnalysesGlobalForTesting: Int? {
@@ -1330,6 +1369,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             activeImageAnalysisWaiterID = nil
             PhysicalImageAnalysisLimiter.shared.cancelWaiter(waiterID)
         }
+        if let trackedWaiterID = activeImageAnalysisSlotTracker?.cancelAndTakeWaiter() {
+            PhysicalImageAnalysisLimiter.shared.cancelWaiter(trackedWaiterID)
+        }
+        activeImageAnalysisSlotTracker = nil
         activeImageAnalysisCancelToken?.cancel()
         activeImageAnalysisCancelToken = nil
         let settle = imageAnalysisOutcomeSettlement
@@ -6692,7 +6735,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // wait on blocked physical slots AND deeply nested image descriptions never stall the UI thread.
         let needsFilesystemCanonicalLookup = (capturedURL != nil && capturedCanonicalPath == nil)
         let isTSVForScan = capturedURL?.pathExtension.lowercased() == "tsv"
-        let activeSlotBox = ActiveSlotTokenBox()
+        let slotTracker = ImageAnalysisSlotTracker()
+        self.activeImageAnalysisSlotTracker = slotTracker
         let analysisStartUptime = ProcessInfo.processInfo.systemUptime
 
         let makeAnalysisDeadlineWork: (UUID?) -> DispatchWorkItem = { waiterID in
@@ -6704,13 +6748,23 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.currentURL == capturedURL else { return }
                 self.imageAnalysisTimeoutWorkItem = nil
                 self.imageAnalysisOutcomeSettlement = nil
+                let (trackedWaiter, runningToken) = slotTracker.timeOutAndTakeState()
+                if self.activeImageAnalysisSlotTracker === slotTracker {
+                    self.activeImageAnalysisSlotTracker = nil
+                }
                 if let waiterID {
                     if self.activeImageAnalysisWaiterID == waiterID {
                         self.activeImageAnalysisWaiterID = nil
                     }
                     PhysicalImageAnalysisLimiter.shared.cancelWaiter(waiterID)
                 }
-                if let runningToken = activeSlotBox.get() {
+                if let trackedWaiter, trackedWaiter != waiterID {
+                    if self.activeImageAnalysisWaiterID == trackedWaiter {
+                        self.activeImageAnalysisWaiterID = nil
+                    }
+                    PhysicalImageAnalysisLimiter.shared.cancelWaiter(trackedWaiter)
+                }
+                if let runningToken {
                     PhysicalImageAnalysisLimiter.shared.markTimedOut(runningToken)
                 }
                 analysisCancelToken.cancel()
@@ -6862,19 +6916,66 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
         }
 
-        let beginPhysicalScanOrDirectAnalysis: @MainActor () -> Void = { [weak self] in
-            guard let self,
-                  !analysisCancelToken.isCancelled,
-                  self.documentGeneration == capturedDocGen,
-                  self.webViewEpoch == capturedWebViewEpoch,
-                  self.renderVersion.isCurrent(capturedRenderVersion),
-                  self.currentURL == capturedURL else { return }
+        // R46 F-07: Acquire physical image slots directly off-main right after classification so
+        // no unnecessary main-actor hop delays starting image analysis or blocks main-thread waiters.
+        let beginPhysicalScanOrDirectAnalysisOffMain: @Sendable () -> Void = { [weak self] in
+            if self == nil || analysisCancelToken.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion) {
+                return
+            }
             let remainingBudget = max(0.01, analysisTimeout - (ProcessInfo.processInfo.systemUptime - analysisStartUptime))
             let needsPhysicalImageScan = capturedURL != nil
                 && !isTSVForScan
                 && (classificationBox.get() != .none || customImageAnalysisRunner != nil || needsFilesystemCanonicalLookup)
             if needsPhysicalImageScan {
                 let acquireResult = PhysicalImageAnalysisLimiter.shared.acquireOrWait(pathKey: analysisPathKey) { [weak self] grantedToken in
+                    guard !analysisCancelToken.isCancelled,
+                          renderVersionCounter.isCurrent(capturedRenderVersion),
+                          slotTracker.markGranted(grantedToken) else {
+                        PhysicalImageAnalysisLimiter.shared.release(grantedToken)
+                        return
+                    }
+                    DispatchQueue.main.async {
+                        guard let self,
+                              !analysisCancelToken.isCancelled,
+                              self.documentGeneration == capturedDocGen,
+                              self.webViewEpoch == capturedWebViewEpoch,
+                              self.renderVersion.isCurrent(capturedRenderVersion),
+                              self.currentURL == capturedURL else { return }
+                        self.activeImageAnalysisWaiterID = nil
+                        self.imageAnalysisTimeoutWorkItem?.cancel()
+                        let scanDeadline = makeAnalysisDeadlineWork(nil)
+                        self.imageAnalysisTimeoutWorkItem = scanDeadline
+                        let scanRemaining = max(0.01, analysisTimeout - (ProcessInfo.processInfo.systemUptime - analysisStartUptime))
+                        DispatchQueue.main.asyncAfter(deadline: .now() + scanRemaining, execute: scanDeadline)
+                    }
+                    startDetachedAnalysis(grantedToken)
+                }
+                switch acquireResult {
+                case .acquired(let token):
+                    guard !analysisCancelToken.isCancelled,
+                          renderVersionCounter.isCurrent(capturedRenderVersion),
+                          slotTracker.markGranted(token) else {
+                        PhysicalImageAnalysisLimiter.shared.release(token)
+                        return
+                    }
+                    startDetachedAnalysis(token)
+                case .waiting(let waiterID, let hasTimedOutBlocker):
+                    switch slotTracker.recordWaiting(waiterID) {
+                    case .cancelled:
+                        PhysicalImageAnalysisLimiter.shared.cancelWaiter(waiterID)
+                        return
+                    case .alreadyGranted:
+                        return
+                    case .registered:
+                        break
+                    }
+                    if analysisCancelToken.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion) {
+                        if let w = slotTracker.cancelAndTakeWaiter() {
+                            PhysicalImageAnalysisLimiter.shared.cancelWaiter(w)
+                        }
+                        return
+                    }
+                    let waitDeadline = hasTimedOutBlocker ? min(remainingBudget, 0.25) : remainingBudget
                     DispatchQueue.main.async {
                         guard let self,
                               !analysisCancelToken.isCancelled,
@@ -6882,44 +6983,28 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                               self.webViewEpoch == capturedWebViewEpoch,
                               self.renderVersion.isCurrent(capturedRenderVersion),
                               self.currentURL == capturedURL else {
-                            PhysicalImageAnalysisLimiter.shared.release(grantedToken)
+                            if let w = slotTracker.cancelAndTakeWaiter() {
+                                PhysicalImageAnalysisLimiter.shared.cancelWaiter(w)
+                            }
                             return
                         }
-                        self.activeImageAnalysisWaiterID = nil
-                        activeSlotBox.set(grantedToken)
+                        guard slotTracker.isWaiting(waiterID) else { return }
+                        self.activeImageAnalysisWaiterID = waiterID
                         self.imageAnalysisTimeoutWorkItem?.cancel()
-                        let scanDeadline = makeAnalysisDeadlineWork(nil)
-                        self.imageAnalysisTimeoutWorkItem = scanDeadline
-                        let scanRemaining = max(0.01, analysisTimeout - (ProcessInfo.processInfo.systemUptime - analysisStartUptime))
-                        DispatchQueue.main.asyncAfter(deadline: .now() + scanRemaining, execute: scanDeadline)
-                        startDetachedAnalysis(grantedToken)
+                        let analysisDeadlineWork = makeAnalysisDeadlineWork(waiterID)
+                        self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
+                        DispatchQueue.main.asyncAfter(deadline: .now() + waitDeadline, execute: analysisDeadlineWork)
                     }
-                }
-                switch acquireResult {
-                case .acquired(let token):
-                    activeSlotBox.set(token)
-                    self.imageAnalysisTimeoutWorkItem?.cancel()
-                    let analysisDeadlineWork = makeAnalysisDeadlineWork(nil)
-                    self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
-                    DispatchQueue.main.asyncAfter(deadline: .now() + remainingBudget, execute: analysisDeadlineWork)
-                    startDetachedAnalysis(token)
-                case .waiting(let waiterID, let hasTimedOutBlocker):
-                    self.activeImageAnalysisWaiterID = waiterID
-                    let waitDeadline = hasTimedOutBlocker ? min(remainingBudget, 0.25) : remainingBudget
-                    self.imageAnalysisTimeoutWorkItem?.cancel()
-                    let analysisDeadlineWork = makeAnalysisDeadlineWork(waiterID)
-                    self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
-                    DispatchQueue.main.asyncAfter(deadline: .now() + waitDeadline, execute: analysisDeadlineWork)
                 }
             } else {
                 startDetachedAnalysis(nil)
             }
         }
 
+        let initialDeadlineWork = makeAnalysisDeadlineWork(nil)
+        self.imageAnalysisTimeoutWorkItem = initialDeadlineWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: initialDeadlineWork)
         if hasImageMarkupHint && !isTSVForScan {
-            let initialDeadlineWork = makeAnalysisDeadlineWork(nil)
-            self.imageAnalysisTimeoutWorkItem = initialDeadlineWork
-            DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: initialDeadlineWork)
             Task.detached(priority: .userInitiated) {
                 let isObsolete: () -> Bool = {
                     analysisCancelToken.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion)
@@ -6933,15 +7018,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 )
                 guard !isObsolete() else { return }
                 classificationBox.set(classified)
-                await MainActor.run {
-                    beginPhysicalScanOrDirectAnalysis()
-                }
+                beginPhysicalScanOrDirectAnalysisOffMain()
             }
         } else {
-            let analysisDeadlineWork = makeAnalysisDeadlineWork(nil)
-            self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
-            DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: analysisDeadlineWork)
-            beginPhysicalScanOrDirectAnalysis()
+            beginPhysicalScanOrDirectAnalysisOffMain()
         }
     }
 

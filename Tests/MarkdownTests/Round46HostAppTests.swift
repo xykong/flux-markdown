@@ -722,7 +722,7 @@ final class Round46HostAppTests: XCTestCase {
         try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true)
         GeneralFeedbackDraftStore.failedSaveSpillDirectoryForTesting = spillDir
 
-        let store = GeneralFeedbackDraftStore.shared
+        let store = GeneralFeedbackDraftStore(languagePreferenceProvider: { "en" })
         store.notes = "Out-of-order save test notes"
         store.includeDiagnostics = false
 
