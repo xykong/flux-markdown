@@ -256,19 +256,21 @@ final class HostFileMonitor {
     private lazy var pollAdmission = BoundedProbeAdmission(maxActive: maxPhysicalPollProbes, maxStalledTotal: maxPhysicalPollProbes * 4)
     private var unavailableNotifiedInGeneration = false
     /// Shared bounded admission pool for initial monitor startup (`revisionProvider` + `openDescriptor`)
-    /// so rapidly switching documents on slow storage never stacks unbounded blocked startup threads;
-    /// each monitor keeps at most one replaceable pending startup item (R42 F-14).
+    /// with stalled-worker quarantine and a serialized healthy reserve lane so timed-out startup
+    /// probes on stalled volumes never block event-driven monitor installation for unrelated healthy
+    /// documents (R42 F-14, R53 Q-09).
     private final class StartupAdmissionPool {
         struct PendingStartup {
             let monitorKey: ObjectIdentifier
+            let pathKey: String
             let cancelToken: GenerationCancelToken
             let queue: DispatchQueue?
+            let onTicketAcquired: (BoundedProbeAdmission.Ticket) -> Void
             let work: () -> Void
         }
-        static let shared = StartupAdmissionPool(maxConcurrent: 2)
+        static let shared = StartupAdmissionPool(maxConcurrent: 2, maxStalledTotal: 8)
         private let lock = NSLock()
-        private let maxConcurrent: Int
-        private var activeCount: Int = 0
+        private let admission: BoundedProbeAdmission
         private var pending: [PendingStartup] = []
         private let defaultQueue = DispatchQueue(
             label: "com.xykong.Markdown.FileMonitorIO.startup",
@@ -276,35 +278,44 @@ final class HostFileMonitor {
             attributes: .concurrent
         )
 
-        init(maxConcurrent: Int) {
-            self.maxConcurrent = max(1, maxConcurrent)
+        init(maxConcurrent: Int, maxStalledTotal: Int? = nil) {
+            self.admission = BoundedProbeAdmission(maxActive: maxConcurrent, maxStalledTotal: maxStalledTotal)
         }
 
         func enqueue(
             monitorKey: ObjectIdentifier,
+            pathKey: String,
             cancelToken: GenerationCancelToken,
             customQueue: DispatchQueue?,
+            onTicketAcquired: @escaping (BoundedProbeAdmission.Ticket) -> Void,
             work: @escaping () -> Void
         ) {
-            var toDispatch: (DispatchQueue, () -> Void)?
+            var toDispatch: (DispatchQueue, BoundedProbeAdmission.Ticket, (BoundedProbeAdmission.Ticket) -> Void, () -> Void)?
             lock.lock()
             // Replace any prior pending startup for the same monitor immediately.
             pending.removeAll { $0.monitorKey == monitorKey || $0.cancelToken.isCancelled }
-            if activeCount < maxConcurrent {
-                activeCount += 1
-                toDispatch = (customQueue ?? defaultQueue, work)
+            if let ticket = admission.tryAcquire(pathKey: pathKey) {
+                toDispatch = (customQueue ?? defaultQueue, ticket, onTicketAcquired, work)
             } else {
                 pending.append(PendingStartup(
                     monitorKey: monitorKey,
+                    pathKey: pathKey,
                     cancelToken: cancelToken,
                     queue: customQueue,
+                    onTicketAcquired: onTicketAcquired,
                     work: work
                 ))
             }
             lock.unlock()
-            if let (q, fn) = toDispatch {
-                run(on: q, work: fn)
+            if let (q, ticket, attach, fn) = toDispatch {
+                attach(ticket)
+                run(on: q, ticket: ticket, work: fn)
             }
+        }
+
+        func markTimedOut(_ ticket: BoundedProbeAdmission.Ticket) {
+            ticket.markTimedOut()
+            drainPending()
         }
 
         func cancelPending(for monitorKey: ObjectIdentifier) {
@@ -314,34 +325,52 @@ final class HostFileMonitor {
         }
 
         var metricsForTesting: (active: Int, pending: Int) {
+            let c = admission.counts
             lock.lock()
-            defer { lock.unlock() }
-            return (activeCount, pending.count)
+            let p = pending.count
+            lock.unlock()
+            return (c.active, p)
         }
 
-        private func run(on queue: DispatchQueue, work: @escaping () -> Void) {
+        var countsForTesting: (active: Int, stalled: Int, pending: Int) {
+            let c = admission.counts
+            lock.lock()
+            let p = pending.count
+            lock.unlock()
+            return (c.active, c.stalled, p)
+        }
+
+        private func run(on queue: DispatchQueue, ticket: BoundedProbeAdmission.Ticket, work: @escaping () -> Void) {
             queue.async { [weak self] in
+                defer {
+                    ticket.finishPhysicalWork()
+                    self?.drainPending()
+                }
                 work()
-                self?.finishOneAndDrain()
             }
         }
 
-        private func finishOneAndDrain() {
-            var nextDispatch: (DispatchQueue, () -> Void)?
+        private func drainPending() {
+            var ready: [(DispatchQueue, BoundedProbeAdmission.Ticket, (BoundedProbeAdmission.Ticket) -> Void, () -> Void)] = []
             lock.lock()
-            while !pending.isEmpty {
-                let candidate = pending.removeFirst()
-                if !candidate.cancelToken.isCancelled {
-                    nextDispatch = (candidate.queue ?? defaultQueue, candidate.work)
-                    break
+            var idx = 0
+            while idx < pending.count {
+                let candidate = pending[idx]
+                if candidate.cancelToken.isCancelled {
+                    pending.remove(at: idx)
+                    continue
+                }
+                if let ticket = admission.tryAcquire(pathKey: candidate.pathKey) {
+                    pending.remove(at: idx)
+                    ready.append((candidate.queue ?? defaultQueue, ticket, candidate.onTicketAcquired, candidate.work))
+                } else {
+                    idx += 1
                 }
             }
-            if nextDispatch == nil {
-                activeCount = max(0, activeCount - 1)
-            }
             lock.unlock()
-            if let (q, fn) = nextDispatch {
-                run(on: q, work: fn)
+            for (q, ticket, attach, fn) in ready {
+                attach(ticket)
+                run(on: q, ticket: ticket, work: fn)
             }
         }
     }
@@ -349,6 +378,11 @@ final class HostFileMonitor {
     internal static var startupPoolMetricsForTesting: (active: Int, pending: Int) {
         StartupAdmissionPool.shared.metricsForTesting
     }
+    internal static var startupPoolCountsForTesting: (active: Int, stalled: Int, pending: Int) {
+        StartupAdmissionPool.shared.countsForTesting
+    }
+    private let startupTicketLock = NSLock()
+    private var activeStartupTicket: BoundedProbeAdmission.Ticket?
     private(set) var isPollProbeInFlight = false
     private(set) var lastKnownRevision: BoundedFileReader.FileRevisionSnapshot?
     private(set) var lastObservedDiskRevision: BoundedFileReader.FileRevisionSnapshot?
@@ -482,8 +516,9 @@ final class HostFileMonitor {
         let closeFD = closeDescriptor
         let monitorKey = ObjectIdentifier(self)
 
-        // Fallback timer ensures polling starts independently on the separate poll queue even if
-        // initial stat/open stalls past deadline (Q15-08, Q16-04).
+        // Fallback timer ensures polling starts independently on the separate poll queue AND
+        // retires the blocked startup worker into stalled quarantine so unrelated healthy monitors
+        // still obtain event-driven startup capacity immediately (Q15-08, Q16-04, R53 Q-09).
         let fallbackWork = DispatchWorkItem { [weak self] in
             guard let self,
                   self.monitorGeneration == capturedGen,
@@ -491,6 +526,12 @@ final class HostFileMonitor {
                   isStillActive() else { return }
             self.startupFallbackWorkItem = nil
             self.startupFallbackActive = true
+            self.startupTicketLock.lock()
+            let stalledTicket = self.activeStartupTicket
+            self.startupTicketLock.unlock()
+            if let stalledTicket {
+                StartupAdmissionPool.shared.markTimedOut(stalledTicket)
+            }
             self.ensurePollingTimerInstalled(
                 url: url,
                 pollingInterval: pollingInterval,
@@ -512,10 +553,23 @@ final class HostFileMonitor {
         startupFallbackWorkItem = fallbackWork
         DispatchQueue.main.asyncAfter(deadline: .now() + startupTimeout, execute: fallbackWork)
 
+        let pathKey = url.standardizedFileURL.path
         StartupAdmissionPool.shared.enqueue(
             monitorKey: monitorKey,
+            pathKey: pathKey,
             cancelToken: cancelToken,
-            customQueue: customIOQueue
+            customQueue: customIOQueue,
+            onTicketAcquired: { [weak self] ticket in
+                guard let self else { return }
+                self.startupTicketLock.lock()
+                if cancelToken.isCancelled {
+                    self.startupTicketLock.unlock()
+                    StartupAdmissionPool.shared.markTimedOut(ticket)
+                } else {
+                    self.activeStartupTicket = ticket
+                    self.startupTicketLock.unlock()
+                }
+            }
         ) { [weak self] in
             guard !cancelToken.isCancelled else { return }
             let initialRev = revProvider(url)
@@ -710,6 +764,13 @@ final class HostFileMonitor {
         activeCancelToken?.cancel()
         activeCancelToken = nil
         StartupAdmissionPool.shared.cancelPending(for: ObjectIdentifier(self))
+        startupTicketLock.lock()
+        let retiredStartup = activeStartupTicket
+        activeStartupTicket = nil
+        startupTicketLock.unlock()
+        if let retiredStartup {
+            StartupAdmissionPool.shared.markTimedOut(retiredStartup)
+        }
         activeStartupQueue = nil
         activePollQueue = nil
         startupFallbackWorkItem?.cancel()

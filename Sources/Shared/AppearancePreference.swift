@@ -361,6 +361,12 @@ public class AppearancePreference: ObservableObject {
     private var userEditedAppearanceDuringBootstrap = false
     private var userEditedLanguageDuringBootstrap = false
     private var appliedInitialBootstrapSnapshot = false
+    /// R53 Q-03: Bounded transient retry tracking so temporary startup preference outages
+    /// recover into a normal startup session rather than permanently recording unavailable.
+    private var bootstrapTransientRetryAttempt = 0
+    private var bootstrapRetryWorkItem: DispatchWorkItem?
+    internal var maxBootstrapTransientRetriesForTesting: Int?
+    internal var bootstrapTransientRetryDelayForTesting: TimeInterval?
     /// R46 F-12: Startup environment deferred until the initial authoritative disk preference load
     /// settles so cold launch never feeds temporary default values into `SettingsHistoryStore`.
     private var pendingStartupSessionEnvironment: [String: String]?
@@ -551,6 +557,93 @@ public class AppearancePreference: ObservableObject {
     /// R44 Host F-08: Loads persisted preferences and runs optional App Group migration on the
     /// storage worker, delivering one versioned snapshot on MainActor without clobbering any
     /// intervening user edits made before bootstrap finished.
+    private func applyAuthoritativeBootstrapOrFinalize(
+        effectiveSnapshot: [String: Any],
+        effectiveRevision: UInt64,
+        allowTransientRetry: Bool,
+        migrateFromAppGroup: Bool = false,
+        legacyDefaults: UserDefaults? = nil,
+        lockTimeout: TimeInterval? = 0.25,
+        completion: (() -> Void)? = nil
+    ) {
+        if !self.userEditedAppearanceDuringBootstrap {
+            let raw = (effectiveSnapshot[self.key] as? String) ?? AppearanceMode.system.rawValue
+            let resolvedMode = AppearanceMode(rawValue: raw) ?? .system
+            if self._currentMode != resolvedMode {
+                self._currentMode = resolvedMode
+            }
+        }
+        let isAuthoritative = self.sharedStore.hasAuthoritativeDiskSnapshot
+        let isTransient = !isAuthoritative && self.sharedStore.isTransientlyUnavailable
+        let maxRetries = max(0, self.maxBootstrapTransientRetriesForTesting ?? 3)
+
+        if isTransient && allowTransientRetry && self.bootstrapTransientRetryAttempt < maxRetries {
+            // R53 Q-03: Keep initial bootstrap and pending startup environment open across
+            // transient/unstable reads and retry via the bounded refresh path instead of
+            // permanently locking the process into an unavailable startup session.
+            self.bootstrapTransientRetryAttempt += 1
+            if !self.userEditedLanguageDuringBootstrap && !self.appliedInitialBootstrapSnapshot {
+                self.lastObservedLanguage = LocalizationManager.persistedLaunchPreference()
+            }
+            let retryDelay = self.bootstrapTransientRetryDelayForTesting ?? (0.5 * Double(self.bootstrapTransientRetryAttempt))
+            self.bootstrapRetryWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.appliedInitialBootstrapSnapshot else { return }
+                self.bootstrapRetryWorkItem = nil
+                self.startAsyncHostBootstrap(
+                    migrateFromAppGroup: migrateFromAppGroup,
+                    legacyDefaults: legacyDefaults,
+                    lockTimeout: lockTimeout,
+                    completion: completion
+                )
+            }
+            self.bootstrapRetryWorkItem = work
+            self.objectWillChange.send()
+            self.onAsyncHostBootstrapAppliedForTesting?(effectiveSnapshot, effectiveRevision)
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, retryDelay), execute: work)
+            return
+        }
+
+        self.bootstrapRetryWorkItem?.cancel()
+        self.bootstrapRetryWorkItem = nil
+        if !self.userEditedLanguageDuringBootstrap && !self.appliedInitialBootstrapSnapshot {
+            if isAuthoritative {
+                let resolvedLanguage = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
+                self.lastObservedLanguage = resolvedLanguage
+                // R46 F-11: Reconcile both live runtime bundle AND persisted `AppleLanguages`
+                // once an authoritative disk snapshot arrives without clobbering intervening
+                // Settings edits or erasing `AppleLanguages` during an unavailable read.
+                self.applyLocalLanguage(resolvedLanguage)
+            } else {
+                // R50 F-01: When the shared plist is damaged, oversized, or remains unreadable
+                // after retries, preserve the persisted `AppleLanguages` override and live
+                // runtime bundle instead of resetting the process to `"system"`.
+                self.lastObservedLanguage = LocalizationManager.persistedLaunchPreference()
+            }
+        }
+        self.appliedInitialBootstrapSnapshot = true
+        let effectiveDiagSettings = Self.diagnosticSettings(from: effectiveSnapshot)
+        self.lastObservedSettings = effectiveDiagSettings.mapValues { String(describing: $0) }
+        if let pendingEnv = self.pendingStartupSessionEnvironment {
+            self.pendingStartupSessionEnvironment = nil
+            if isAuthoritative {
+                var updatedEnv = pendingEnv
+                updatedEnv["languagePreference"] = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
+                updatedEnv["activeLanguage"] = LocalizationManager.activeLanguage ?? "system"
+                self.history?.startSession(
+                    settings: effectiveDiagSettings,
+                    environment: updatedEnv,
+                    locallyEditedKeys: self.locallyEditedKeysBeforeBootstrap
+                )
+            } else {
+                self.history?.recordUnavailableStartup(environment: pendingEnv)
+            }
+        }
+        self.objectWillChange.send()
+        self.onAsyncHostBootstrapAppliedForTesting?(effectiveSnapshot, effectiveRevision)
+        completion?()
+    }
+
     func startAsyncHostBootstrap(
         migrateFromAppGroup: Bool,
         legacyDefaults: UserDefaults? = nil,
@@ -581,49 +674,15 @@ public class AppearancePreference: ObservableObject {
                 let (latestCached, latestRevision) = self.sharedStore.cachedSnapshotWithRevision()
                 let effectiveSnapshot = latestRevision > revision ? latestCached : snapshot
                 let effectiveRevision = max(latestRevision, revision)
-                if !self.userEditedAppearanceDuringBootstrap {
-                    let raw = (effectiveSnapshot[self.key] as? String) ?? AppearanceMode.system.rawValue
-                    let resolvedMode = AppearanceMode(rawValue: raw) ?? .system
-                    if self._currentMode != resolvedMode {
-                        self._currentMode = resolvedMode
-                    }
-                }
-                if !self.userEditedLanguageDuringBootstrap && !self.appliedInitialBootstrapSnapshot {
-                    if self.sharedStore.hasAuthoritativeDiskSnapshot {
-                        let resolvedLanguage = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
-                        self.lastObservedLanguage = resolvedLanguage
-                        // R46 F-11: Reconcile both live runtime bundle AND persisted `AppleLanguages`
-                        // once an authoritative disk snapshot arrives without clobbering intervening
-                        // Settings edits or erasing `AppleLanguages` during an unavailable read.
-                        self.applyLocalLanguage(resolvedLanguage)
-                    } else {
-                        // R50 F-01: When the shared plist is damaged, oversized, or transiently
-                        // unreadable, preserve the persisted `AppleLanguages` override and live
-                        // runtime bundle instead of resetting the process to `"system"`.
-                        self.lastObservedLanguage = LocalizationManager.persistedLaunchPreference()
-                    }
-                }
-                self.appliedInitialBootstrapSnapshot = true
-                let effectiveDiagSettings = Self.diagnosticSettings(from: effectiveSnapshot)
-                self.lastObservedSettings = effectiveDiagSettings.mapValues { String(describing: $0) }
-                if let pendingEnv = self.pendingStartupSessionEnvironment {
-                    self.pendingStartupSessionEnvironment = nil
-                    if self.sharedStore.hasAuthoritativeDiskSnapshot {
-                        var updatedEnv = pendingEnv
-                        updatedEnv["languagePreference"] = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
-                        updatedEnv["activeLanguage"] = LocalizationManager.activeLanguage ?? "system"
-                        self.history?.startSession(
-                            settings: effectiveDiagSettings,
-                            environment: updatedEnv,
-                            locallyEditedKeys: self.locallyEditedKeysBeforeBootstrap
-                        )
-                    } else {
-                        self.history?.recordUnavailableStartup(environment: pendingEnv)
-                    }
-                }
-                self.objectWillChange.send()
-                self.onAsyncHostBootstrapAppliedForTesting?(effectiveSnapshot, effectiveRevision)
-                completion?()
+                self.applyAuthoritativeBootstrapOrFinalize(
+                    effectiveSnapshot: effectiveSnapshot,
+                    effectiveRevision: effectiveRevision,
+                    allowTransientRetry: true,
+                    migrateFromAppGroup: migrateFromAppGroup,
+                    legacyDefaults: legacyDefaults,
+                    lockTimeout: lockTimeout,
+                    completion: completion
+                )
             }
         )
     }
@@ -1037,6 +1096,13 @@ public class AppearancePreference: ObservableObject {
                 effectiveSnap = refreshedSnap
                 effectiveRev = refreshedRev
                 supersededByNewer = false
+            }
+            if !self.appliedInitialBootstrapSnapshot && self.sharedStore.hasAuthoritativeDiskSnapshot {
+                self.applyAuthoritativeBootstrapOrFinalize(
+                    effectiveSnapshot: effectiveSnap,
+                    effectiveRevision: effectiveRev,
+                    allowTransientRetry: false
+                )
             }
             let appliedChange = self.applyObservedSnapshot(effectiveSnap)
             if (changed && !supersededByNewer) || appliedChange {

@@ -488,41 +488,111 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
 
-    /// Tracks physical in-flight reload reads independently of logical UI timeouts so a stalled
-    /// volume can occupy at most 1 worker per path and 4 workers total, keeping capacity open for
-    /// unrelated documents (Q14-04).
+    /// Tracks physical in-flight reload/prepare reads independently of logical UI timeouts with
+    /// active/stalled quarantine and a serialized healthy reserve lane so timed-out reads on
+    /// stalled volumes can never starve unrelated healthy documents (Q14-04, R53 Q-06).
     internal final class PhysicalReloadSlotTracker {
+        final class SlotToken: @unchecked Sendable {
+            fileprivate enum State { case active, retiredStalled, released }
+            fileprivate let pathKey: String
+            fileprivate let isReserve: Bool
+            fileprivate var state: State = .active
+            fileprivate init(pathKey: String, isReserve: Bool) {
+                self.pathKey = pathKey
+                self.isReserve = isReserve
+            }
+        }
+
         static let shared = PhysicalReloadSlotTracker()
         static let sharedPrepare = PhysicalReloadSlotTracker(maxTotalSlots: 4, maxPerPathSlots: 1)
         private let lock = NSLock()
         private let maxTotalSlots: Int
         private let maxPerPathSlots: Int
+        private let maxStalledTotal: Int
         private var totalActive = 0
+        private var reserveActive = 0
+        private var totalStalled = 0
         private var activeByPath: [String: Int] = [:]
+        private var stalledByPath: [String: Int] = [:]
+        private var legacyTokensByPath: [String: [SlotToken]] = [:]
         private var capacityWaiters: [(id: UUID, pathKey: String, handler: () -> Void)] = []
 
-        init(maxTotalSlots: Int = 4, maxPerPathSlots: Int = 1) {
-            self.maxTotalSlots = maxTotalSlots
-            self.maxPerPathSlots = maxPerPathSlots
+        init(maxTotalSlots: Int = 4, maxPerPathSlots: Int = 1, maxStalledTotal: Int? = nil) {
+            self.maxTotalSlots = max(1, maxTotalSlots)
+            self.maxPerPathSlots = max(1, maxPerPathSlots)
+            self.maxStalledTotal = max(self.maxTotalSlots, maxStalledTotal ?? (self.maxTotalSlots * 4))
+        }
+
+        private func canAcquireLocked(pathKey: String) -> (canAcquire: Bool, isReserve: Bool) {
+            let pathInUse = (activeByPath[pathKey] ?? 0) + (stalledByPath[pathKey] ?? 0)
+            guard pathInUse < maxPerPathSlots else { return (false, false) }
+            if totalActive < maxTotalSlots && totalStalled < maxStalledTotal {
+                return (true, false)
+            }
+            // R53 Q-06: Even if the stalled quarantine is saturated, reserve one serialized
+            // healthy lane for unrelated paths that have no active or stalled worker.
+            if totalStalled >= maxStalledTotal && reserveActive == 0 {
+                return (true, true)
+            }
+            return (false, false)
+        }
+
+        func tryAcquireToken(pathKey: String) -> SlotToken? {
+            lock.lock()
+            defer { lock.unlock() }
+            let check = canAcquireLocked(pathKey: pathKey)
+            guard check.canAcquire else { return nil }
+            if check.isReserve {
+                reserveActive += 1
+            } else {
+                totalActive += 1
+            }
+            activeByPath[pathKey, default: 0] += 1
+            return SlotToken(pathKey: pathKey, isReserve: check.isReserve)
         }
 
         func tryAcquire(pathKey: String) -> Bool {
+            guard let token = tryAcquireToken(pathKey: pathKey) else { return false }
             lock.lock()
-            defer { lock.unlock() }
-            guard totalActive < maxTotalSlots,
-                  (activeByPath[pathKey] ?? 0) < maxPerPathSlots else {
-                return false
-            }
-            totalActive += 1
-            activeByPath[pathKey, default: 0] += 1
+            legacyTokensByPath[pathKey, default: []].append(token)
+            lock.unlock()
             return true
+        }
+
+        /// Moves a timed-out physical read from active admission into stalled quarantine (at most
+        /// once), keeping `stalledByPath[pathKey]` occupied to coalesce retries for the hung path
+        /// while immediately freeing active capacity and notifying waiters for healthy paths.
+        func markTimedOut(_ token: SlotToken) {
+            var toNotify: [() -> Void] = []
+            lock.lock()
+            if token.state == .active {
+                token.state = .retiredStalled
+                if token.isReserve {
+                    reserveActive = max(0, reserveActive - 1)
+                } else {
+                    totalActive = max(0, totalActive - 1)
+                }
+                let rem = (activeByPath[token.pathKey] ?? 1) - 1
+                if rem <= 0 {
+                    activeByPath.removeValue(forKey: token.pathKey)
+                } else {
+                    activeByPath[token.pathKey] = rem
+                }
+                totalStalled += 1
+                stalledByPath[token.pathKey, default: 0] += 1
+                toNotify = popEligibleWaitersLocked()
+            }
+            lock.unlock()
+            for handler in toNotify {
+                DispatchQueue.main.async(execute: handler)
+            }
         }
 
         /// Registers a cancellable waiter notified on the main queue once capacity is available
         /// for `pathKey` (Q21-03).
         func addCapacityWaiter(id: UUID, pathKey: String, handler: @escaping () -> Void) {
             lock.lock()
-            let availableNow = totalActive < maxTotalSlots && (activeByPath[pathKey] ?? 0) < maxPerPathSlots
+            let availableNow = canAcquireLocked(pathKey: pathKey).canAcquire
             if !availableNow {
                 capacityWaiters.append((id: id, pathKey: pathKey, handler: handler))
             }
@@ -538,26 +608,36 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             lock.unlock()
         }
 
-        func release(pathKey: String) {
-            lock.lock()
-            totalActive = max(0, totalActive - 1)
-            let remaining = (activeByPath[pathKey] ?? 1) - 1
-            if remaining <= 0 {
-                activeByPath.removeValue(forKey: pathKey)
-            } else {
-                activeByPath[pathKey] = remaining
-            }
+        func release(_ token: SlotToken) {
             var toNotify: [() -> Void] = []
-            if totalActive < maxTotalSlots && !capacityWaiters.isEmpty {
-                var remainingWaiters: [(id: UUID, pathKey: String, handler: () -> Void)] = []
-                for waiter in capacityWaiters {
-                    if (activeByPath[waiter.pathKey] ?? 0) < maxPerPathSlots {
-                        toNotify.append(waiter.handler)
-                    } else {
-                        remainingWaiters.append(waiter)
-                    }
+            lock.lock()
+            switch token.state {
+            case .active:
+                token.state = .released
+                if token.isReserve {
+                    reserveActive = max(0, reserveActive - 1)
+                } else {
+                    totalActive = max(0, totalActive - 1)
                 }
-                capacityWaiters = remainingWaiters
+                let rem = (activeByPath[token.pathKey] ?? 1) - 1
+                if rem <= 0 {
+                    activeByPath.removeValue(forKey: token.pathKey)
+                } else {
+                    activeByPath[token.pathKey] = rem
+                }
+                toNotify = popEligibleWaitersLocked()
+            case .retiredStalled:
+                token.state = .released
+                totalStalled = max(0, totalStalled - 1)
+                let rem = (stalledByPath[token.pathKey] ?? 1) - 1
+                if rem <= 0 {
+                    stalledByPath.removeValue(forKey: token.pathKey)
+                } else {
+                    stalledByPath[token.pathKey] = rem
+                }
+                toNotify = popEligibleWaitersLocked()
+            case .released:
+                break
             }
             lock.unlock()
             for handler in toNotify {
@@ -565,14 +645,49 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
         }
 
+        func release(pathKey: String) {
+            lock.lock()
+            var legacy = legacyTokensByPath[pathKey] ?? []
+            let token = legacy.isEmpty ? nil : legacy.removeFirst()
+            if legacy.isEmpty {
+                legacyTokensByPath.removeValue(forKey: pathKey)
+            } else {
+                legacyTokensByPath[pathKey] = legacy
+            }
+            lock.unlock()
+            if let token {
+                release(token)
+            }
+        }
+
+        private func popEligibleWaitersLocked() -> [() -> Void] {
+            guard !capacityWaiters.isEmpty else { return [] }
+            var toNotify: [() -> Void] = []
+            var remainingWaiters: [(id: UUID, pathKey: String, handler: () -> Void)] = []
+            for waiter in capacityWaiters {
+                if canAcquireLocked(pathKey: waiter.pathKey).canAcquire {
+                    toNotify.append(waiter.handler)
+                } else {
+                    remainingWaiters.append(waiter)
+                }
+            }
+            capacityWaiters = remainingWaiters
+            return toNotify
+        }
+
         func activeCount(for pathKey: String) -> Int {
             lock.lock(); defer { lock.unlock() }
-            return activeByPath[pathKey] ?? 0
+            return (activeByPath[pathKey] ?? 0) + (stalledByPath[pathKey] ?? 0)
         }
 
         var totalActiveCount: Int {
             lock.lock(); defer { lock.unlock() }
-            return totalActive
+            return totalActive + reserveActive + totalStalled
+        }
+
+        var countsForTesting: (active: Int, stalled: Int, reserve: Int) {
+            lock.lock(); defer { lock.unlock() }
+            return (totalActive, totalStalled, reserveActive)
         }
     }
 
@@ -742,7 +857,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         private struct ActiveSlot {
             let token: UUID
             let pathKey: String
-            var timedOut: Bool = false
+            let isReserve: Bool
         }
 
         private struct Waiter {
@@ -758,10 +873,52 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         private let lock = NSLock()
         private var activeSlots: [UUID: ActiveSlot] = [:]
+        private var reserveSlot: ActiveSlot?
+        private var stalledSlots: [UUID: ActiveSlot] = [:]
         private var activeByPath: [String: Int] = [:]
+        private var stalledByPath: [String: Int] = [:]
         private var waiters: [Waiter] = []
         var maxGlobalOverrideForTesting: Int?
         var maxPerPathOverrideForTesting: Int?
+        var maxStalledOverrideForTesting: Int?
+
+        private func tryAcquireLocked(pathKey: String) -> UUID? {
+            let maxGlobal = max(1, maxGlobalOverrideForTesting ?? 4)
+            let maxPerPath = max(1, maxPerPathOverrideForTesting ?? 1)
+            let maxStalled = max(maxGlobal, maxStalledOverrideForTesting ?? (maxGlobal * 4))
+            let curPath = activeByPath[pathKey, default: 0] + stalledByPath[pathKey, default: 0]
+            guard curPath < maxPerPath else { return nil }
+            if activeSlots.count < maxGlobal && stalledSlots.count < maxStalled {
+                let token = UUID()
+                activeSlots[token] = ActiveSlot(token: token, pathKey: pathKey, isReserve: false)
+                activeByPath[pathKey, default: 0] += 1
+                return token
+            }
+            // R53 Q-07: Keep one serialized healthy reserve lane open for unrelated paths even
+            // when the stalled quarantine is saturated so timed-out scans never block healthy docs.
+            if stalledSlots.count >= maxStalled && reserveSlot == nil {
+                let token = UUID()
+                reserveSlot = ActiveSlot(token: token, pathKey: pathKey, isReserve: true)
+                activeByPath[pathKey, default: 0] += 1
+                return token
+            }
+            return nil
+        }
+
+        private func drainWaitersLocked() -> [(UUID, @Sendable (UUID) -> Void)] {
+            var granted: [(UUID, @Sendable (UUID) -> Void)] = []
+            var idx = 0
+            while idx < waiters.count {
+                let w = waiters[idx]
+                if let newToken = tryAcquireLocked(pathKey: w.pathKey) {
+                    waiters.remove(at: idx)
+                    granted.append((newToken, w.onAcquired))
+                } else {
+                    idx += 1
+                }
+            }
+            return granted
+        }
 
         func acquireOrWait(
             pathKey: String,
@@ -769,20 +926,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         ) -> AcquireResult {
             lock.lock()
             defer { lock.unlock() }
-            let maxGlobal = max(1, maxGlobalOverrideForTesting ?? 4)
-            let maxPerPath = max(1, maxPerPathOverrideForTesting ?? 1)
-            let curPath = activeByPath[pathKey, default: 0]
-            if activeSlots.count < maxGlobal && curPath < maxPerPath {
-                let token = UUID()
-                activeSlots[token] = ActiveSlot(token: token, pathKey: pathKey, timedOut: false)
-                activeByPath[pathKey] = curPath + 1
+            if let token = tryAcquireLocked(pathKey: pathKey) {
                 return .acquired(token)
             }
             let hasTimedOutBlocker: Bool
-            if curPath >= maxPerPath {
-                hasTimedOutBlocker = activeSlots.values.contains { $0.pathKey == pathKey && $0.timedOut }
+            if stalledByPath[pathKey, default: 0] > 0 {
+                hasTimedOutBlocker = true
             } else {
-                hasTimedOutBlocker = activeSlots.values.contains { $0.timedOut }
+                hasTimedOutBlocker = !stalledSlots.isEmpty
             }
             let waiterID = UUID()
             waiters.append(Waiter(id: waiterID, pathKey: pathKey, onAcquired: onAcquired))
@@ -790,12 +941,30 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
 
         func markTimedOut(_ token: UUID) {
+            var granted: [(UUID, @Sendable (UUID) -> Void)] = []
             lock.lock()
-            if var slot = activeSlots[token] {
-                slot.timedOut = true
-                activeSlots[token] = slot
+            var retiredSlot: ActiveSlot?
+            if let slot = activeSlots.removeValue(forKey: token) {
+                retiredSlot = slot
+            } else if let r = reserveSlot, r.token == token {
+                reserveSlot = nil
+                retiredSlot = r
+            }
+            if let slot = retiredSlot {
+                let rem = activeByPath[slot.pathKey, default: 0] - 1
+                if rem <= 0 {
+                    activeByPath.removeValue(forKey: slot.pathKey)
+                } else {
+                    activeByPath[slot.pathKey] = rem
+                }
+                stalledSlots[token] = slot
+                stalledByPath[slot.pathKey, default: 0] += 1
+                granted = drainWaitersLocked()
             }
             lock.unlock()
+            for (newToken, callback) in granted {
+                callback(newToken)
+            }
         }
 
         func cancelWaiter(_ waiterID: UUID) {
@@ -814,22 +983,24 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 } else {
                     activeByPath[slot.pathKey] = rem
                 }
-                let maxGlobal = max(1, maxGlobalOverrideForTesting ?? 4)
-                let maxPerPath = max(1, maxPerPathOverrideForTesting ?? 1)
-                var idx = 0
-                while idx < waiters.count && activeSlots.count < maxGlobal {
-                    let w = waiters[idx]
-                    let curPath = activeByPath[w.pathKey, default: 0]
-                    if curPath < maxPerPath {
-                        waiters.remove(at: idx)
-                        let newToken = UUID()
-                        activeSlots[newToken] = ActiveSlot(token: newToken, pathKey: w.pathKey, timedOut: false)
-                        activeByPath[w.pathKey] = curPath + 1
-                        granted.append((newToken, w.onAcquired))
-                    } else {
-                        idx += 1
-                    }
+                granted = drainWaitersLocked()
+            } else if let r = reserveSlot, r.token == token {
+                reserveSlot = nil
+                let rem = activeByPath[r.pathKey, default: 0] - 1
+                if rem <= 0 {
+                    activeByPath.removeValue(forKey: r.pathKey)
+                } else {
+                    activeByPath[r.pathKey] = rem
                 }
+                granted = drainWaitersLocked()
+            } else if let slot = stalledSlots.removeValue(forKey: token) {
+                let rem = stalledByPath[slot.pathKey, default: 0] - 1
+                if rem <= 0 {
+                    stalledByPath.removeValue(forKey: slot.pathKey)
+                } else {
+                    stalledByPath[slot.pathKey] = rem
+                }
+                granted = drainWaitersLocked()
             }
             lock.unlock()
             for (newToken, callback) in granted {
@@ -840,7 +1011,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         var activeCount: Int {
             lock.lock()
             defer { lock.unlock() }
-            return activeSlots.count
+            return activeSlots.count + (reserveSlot != nil ? 1 : 0) + stalledSlots.count
+        }
+
+        var bucketCounts: (active: Int, stalled: Int, reserve: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (activeSlots.count, stalledSlots.count, reserveSlot != nil ? 1 : 0)
         }
     }
 
@@ -912,6 +1089,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
     internal static var activePhysicalImageAnalysesCountForTesting: Int {
         PhysicalImageAnalysisLimiter.shared.activeCount
+    }
+    internal static var maxPhysicalImageAnalysesStalledForTesting: Int? {
+        get { PhysicalImageAnalysisLimiter.shared.maxStalledOverrideForTesting }
+        set { PhysicalImageAnalysisLimiter.shared.maxStalledOverrideForTesting = newValue }
+    }
+    internal static var imageAnalysisPoolCountsForTesting: (active: Int, stalled: Int, reserve: Int) {
+        PhysicalImageAnalysisLimiter.shared.bucketCounts
     }
     internal var hasPendingDeferredImageIncidentForTesting: Bool { pendingDeferredImageIncident != nil }
     internal var imageAnalysisRunnerForTesting: ((URL, String, @escaping () -> Bool) -> MarkdownImageDataCollector.AnalysisResult)?
@@ -5737,6 +5921,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             // so a disconnected volume after handshake cannot hang preparation indefinitely (Q12-04).
             self.cancelPrepareReadTimeout()
             self.cancelPendingPrepareSlotWait()
+            let prepareSlotKey = url.standardizedFileURL.path
+            let prepareTracker = self.physicalPrepareTracker
+            var activePrepareSlotToken: PhysicalReloadSlotTracker.SlotToken?
+
             let prepareTimeout = self.fileReadTimeoutIntervalForTesting ?? self.fileReadTimeoutInterval
             let timeoutItem = DispatchWorkItem { [weak self] in
                 guard let self,
@@ -5745,6 +5933,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.currentURL == url else { return }
                 self.prepareReadTimeoutWorkItem = nil
                 self.cancelPendingPrepareSlotWait()
+                if let token = activePrepareSlotToken {
+                    prepareTracker.markTimedOut(token)
+                }
                 prepareReadCancel.cancel()
                 if self.activePrepareReadCancellation === prepareReadCancel {
                     self.activePrepareReadCancellation = nil
@@ -5767,19 +5958,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.prepareReadTimeoutWorkItem = timeoutItem
             DispatchQueue.main.asyncAfter(deadline: .now() + prepareTimeout, execute: timeoutItem)
 
-            let prepareSlotKey = url.standardizedFileURL.path
-            let prepareTracker = self.physicalPrepareTracker
-
-            func runBoundedPrepareWork() {
+            func runBoundedPrepareWork(slotToken: PhysicalReloadSlotTracker.SlotToken) {
                 guard !prepareReadCancel.isCancelled,
                       self.documentGeneration == capturedDocGen,
                       self.prepareVersion.isCurrent(capturedPrepareVersion),
                       self.currentURL == url else {
-                    prepareTracker.release(pathKey: prepareSlotKey)
+                    prepareTracker.release(slotToken)
                     return
                 }
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    defer { prepareTracker.release(pathKey: prepareSlotKey) }
+                    defer { prepareTracker.release(slotToken) }
                     // Check cancellation BEFORE each metadata/file operation so superseded Finder
                     // selections never pile up stalled lstat/realpath/read workers (Q22-11).
                     if prepareReadCancel.isCancelled { return }
@@ -5964,8 +6152,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.documentGeneration == capturedDocGen,
                       self.prepareVersion.isCurrent(capturedPrepareVersion),
                       self.currentURL == url else { return }
-                if prepareTracker.tryAcquire(pathKey: prepareSlotKey) {
-                    runBoundedPrepareWork()
+                if let token = prepareTracker.tryAcquireToken(pathKey: prepareSlotKey) {
+                    activePrepareSlotToken = token
+                    runBoundedPrepareWork(slotToken: token)
                     return
                 }
                 // Bounded admission with repeated re-registration on slot contention until
@@ -8634,7 +8823,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         let physicalKey = currentDocumentCanonicalPath ?? url.standardizedFileURL.path
         let slotTracker = physicalReloadTracker
-        guard slotTracker.tryAcquire(pathKey: physicalKey) else {
+        guard let reloadSlotToken = slotTracker.tryAcquireToken(pathKey: physicalKey) else {
             // A previous physical reload read for this path (or the bounded global pool) is still
             // blocked inside the filesystem: coalesce instead of spawning another worker (Q14-04),
             // preserving automatic failure-recovery retry intent, Follow session ownership, and
@@ -8767,7 +8956,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             guard hasUnresolvedReloadContentFailure
                     && !lastReloadFailureOriginatedFromTail
                     && reloadContentRecoveryRetryRemaining > 0 else {
-                slotTracker.release(pathKey: physicalKey)
+                slotTracker.release(reloadSlotToken)
                 completion?(.cancelled)
                 return
             }
@@ -8807,6 +8996,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                   self.documentGeneration == capturedDocGen,
                   self.currentURL == url else { return }
             self.activeReloadReadOwner = nil
+            // R53 Q-06: Retire the timed-out physical reload slot into stalled quarantine so
+            // unrelated healthy documents are never starved while the hung volume recovers.
+            slotTracker.markTimedOut(reloadSlotToken)
             readOwner.cancellation.cancel()
             _ = self.fileReadVersion.next()
             self.consecutiveReloadTimeouts = min(self.consecutiveReloadTimeouts + 1, 6)
@@ -8895,7 +9087,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             // actually returned (independent of any earlier UI timeout) (Q14-04).
             // Never synthesize `openedRevision` via a post-failure path lookup when `open` failed,
             // so a replacement file appearing after ENOENT is never marked failed unread (Q19-01).
-            slotTracker.release(pathKey: physicalKey)
+            slotTracker.release(reloadSlotToken)
             DispatchQueue.main.async {
                 guard let self else {
                     readOwner.settle(.cancelled)

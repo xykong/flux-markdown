@@ -15,30 +15,104 @@ enum LaunchDocumentRestoration {
 public class UpdateRestorationManager {
     public static let shared = UpdateRestorationManager()
 
+    private enum CachedSlot<T> {
+        case uncached
+        case absent
+        case value(T)
+    }
+
     private let lastOpenedFileKey = "lastOpenedFilePath"
     private let pendingUpdateKey = "pendingUpdate"
     private let store: UserDefaults
     private let lock = NSLock()
     private var restorationGeneration: UInt64 = 0
+    private var cachedLastOpenedPath: CachedSlot<String> = .uncached
+    private var cachedPendingUpdate: CachedSlot<Bool> = .uncached
+    private var persistenceSequence: UInt64 = 0
     private let pendingIOQueue = DispatchQueue(label: "com.xykong.Markdown.UpdateRestoration", qos: .utility)
     private static let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "UpdateRestoration")
+
+    /// Optional test seams for off-main persistence synchronization and bounded Sparkle handoff (R53 Q-01).
+    var persistenceSynchronizeForTesting: (() -> Bool)?
+    var handoffCommitTimeoutForTesting: TimeInterval?
 
     init(store: UserDefaults = .standard) {
         // Main-app-only storage — no need for cross-process sharing.
         self.store = store
     }
 
+    private func enqueuePersistenceLocked(
+        pathUpdate: CachedSlot<String>?,
+        pendingUpdate: CachedSlot<Bool>?,
+        synchronizeAfterWrite: Bool = true,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        persistenceSequence &+= 1
+        let capturedSeq = persistenceSequence
+        let customSync = persistenceSynchronizeForTesting
+        pendingIOQueue.async { [weak self] in
+            guard let self else {
+                completion?(false)
+                return
+            }
+            // Write ONLY the fields requested by this operation (preserving logical ordering across
+            // the serial `pendingIOQueue`) without holding `lock` across UserDefaults / cfprefsd I/O.
+            if let pathUpdate {
+                switch pathUpdate {
+                case .value(let path):
+                    self.store.set(path, forKey: self.lastOpenedFileKey)
+                case .absent:
+                    self.store.removeObject(forKey: self.lastOpenedFileKey)
+                case .uncached:
+                    break
+                }
+            }
+            if let pendingUpdate {
+                switch pendingUpdate {
+                case .value(let pending):
+                    if pending {
+                        self.store.set(true, forKey: self.pendingUpdateKey)
+                    } else {
+                        self.store.removeObject(forKey: self.pendingUpdateKey)
+                    }
+                case .absent:
+                    self.store.removeObject(forKey: self.pendingUpdateKey)
+                case .uncached:
+                    break
+                }
+            }
+            let synced: Bool
+            if synchronizeAfterWrite {
+                // Skip redundant intermediate synchronize() if a newer write is already queued
+                // unless the caller requested an explicit completion outcome.
+                let isLatest: Bool = {
+                    self.lock.lock()
+                    defer { self.lock.unlock() }
+                    return self.persistenceSequence == capturedSeq
+                }()
+                if isLatest || completion != nil {
+                    synced = customSync?() ?? self.store.synchronize()
+                } else {
+                    synced = true
+                }
+            } else {
+                synced = true
+            }
+            completion?(synced)
+        }
+    }
+
     public func saveLastOpenedFile(url: URL) {
         lock.lock()
         restorationGeneration &+= 1
-        store.set(url.path, forKey: lastOpenedFileKey)
-        store.synchronize()
+        cachedLastOpenedPath = .value(url.path)
+        enqueuePersistenceLocked(pathUpdate: .value(url.path), pendingUpdate: nil)
         lock.unlock()
     }
 
     /// Updates the persisted restoration target when a mounted document scene's URL changes
     /// (rename A -> B or untitled first save nil -> B) atomically under `lock` without letting an
-    /// unrelated or stale background rename overwrite a newer active restoration choice (H8-33, Q22-50).
+    /// unrelated or stale background rename overwrite a newer active restoration choice (H8-33, Q22-50, R53 Q-01).
     func handleMountedDocumentURLChange(
         from oldURL: URL?,
         to newURL: URL?,
@@ -46,20 +120,70 @@ public class UpdateRestorationManager {
     ) {
         guard let newURL, newURL.isFileURL else { return }
         lock.lock()
-        defer { lock.unlock() }
         if isActiveWindow {
             restorationGeneration &+= 1
-            store.set(newURL.path, forKey: lastOpenedFileKey)
-            store.synchronize()
-        } else if let oldURL, store.string(forKey: lastOpenedFileKey) == oldURL.path {
-            restorationGeneration &+= 1
-            store.set(newURL.path, forKey: lastOpenedFileKey)
-            store.synchronize()
+            cachedLastOpenedPath = .value(newURL.path)
+            enqueuePersistenceLocked(pathUpdate: .value(newURL.path), pendingUpdate: nil)
+            lock.unlock()
+            return
+        }
+        guard let oldURL else {
+            lock.unlock()
+            return
+        }
+        switch cachedLastOpenedPath {
+        case .value(let currentPath):
+            if currentPath == oldURL.path {
+                restorationGeneration &+= 1
+                cachedLastOpenedPath = .value(newURL.path)
+                enqueuePersistenceLocked(pathUpdate: .value(newURL.path), pendingUpdate: nil)
+            }
+            lock.unlock()
+        case .absent:
+            lock.unlock()
+        case .uncached:
+            let expectedGen = restorationGeneration
+            let customSync = persistenceSynchronizeForTesting
+            lock.unlock()
+            pendingIOQueue.async { [weak self] in
+                guard let self else { return }
+                let stored = self.store.string(forKey: self.lastOpenedFileKey)
+                self.lock.lock()
+                guard self.restorationGeneration == expectedGen,
+                      case .uncached = self.cachedLastOpenedPath else {
+                    self.lock.unlock()
+                    return
+                }
+                guard stored == oldURL.path else {
+                    self.cachedLastOpenedPath = stored.map { .value($0) } ?? .absent
+                    self.lock.unlock()
+                    return
+                }
+                self.restorationGeneration &+= 1
+                self.cachedLastOpenedPath = .value(newURL.path)
+                self.lock.unlock()
+                self.store.set(newURL.path, forKey: self.lastOpenedFileKey)
+                _ = customSync?() ?? self.store.synchronize()
+            }
+        }
+    }
+
+    private func currentLastOpenedPath() -> String? {
+        lock.lock()
+        let cached = cachedLastOpenedPath
+        lock.unlock()
+        switch cached {
+        case .value(let path):
+            return path
+        case .absent:
+            return nil
+        case .uncached:
+            return store.string(forKey: lastOpenedFileKey)
         }
     }
 
     public func getLastOpenedFile() -> URL? {
-        guard let path = store.string(forKey: lastOpenedFileKey) else { return nil }
+        guard let path = currentLastOpenedPath() else { return nil }
         guard FileManager.default.fileExists(atPath: path) else {
             clearLastOpenedFile(ifMatchingPath: path)
             return nil
@@ -71,8 +195,8 @@ public class UpdateRestorationManager {
         // Explicit target clear invalidates any pending delayed restoration attempt (Q9-25).
         lock.lock()
         restorationGeneration &+= 1
-        store.removeObject(forKey: lastOpenedFileKey)
-        store.synchronize()
+        cachedLastOpenedPath = .absent
+        enqueuePersistenceLocked(pathUpdate: .absent, pendingUpdate: nil)
         lock.unlock()
         detachAvailabilityProbeWaiters(matchingPath: nil)
     }
@@ -82,38 +206,147 @@ public class UpdateRestorationManager {
     /// internal failure recovery cleanup separate (`clearStoredPathWithoutInvalidatingGeneration`).
     func clearLastOpenedFile(ifMatchingPath expectedPath: String) {
         lock.lock()
-        guard store.string(forKey: lastOpenedFileKey) == expectedPath else {
+        let shouldClear: Bool
+        switch cachedLastOpenedPath {
+        case .value(let current):
+            shouldClear = (current == expectedPath)
+        case .absent:
+            shouldClear = false
+        case .uncached:
+            shouldClear = (store.string(forKey: lastOpenedFileKey) == expectedPath)
+        }
+        guard shouldClear else {
             lock.unlock()
             return
         }
         restorationGeneration &+= 1
-        store.removeObject(forKey: lastOpenedFileKey)
-        store.synchronize()
+        cachedLastOpenedPath = .absent
+        enqueuePersistenceLocked(pathUpdate: .absent, pendingUpdate: nil)
         lock.unlock()
         detachAvailabilityProbeWaiters(matchingPath: expectedPath)
     }
 
     private func clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath expectedPath: String) {
         lock.lock()
-        if store.string(forKey: lastOpenedFileKey) == expectedPath {
-            store.removeObject(forKey: lastOpenedFileKey)
-            store.synchronize()
+        let matches: Bool
+        switch cachedLastOpenedPath {
+        case .value(let current):
+            matches = (current == expectedPath)
+        case .absent:
+            matches = false
+        case .uncached:
+            matches = (store.string(forKey: lastOpenedFileKey) == expectedPath)
+        }
+        if matches {
+            cachedLastOpenedPath = .absent
+            enqueuePersistenceLocked(pathUpdate: .absent, pendingUpdate: nil)
         }
         lock.unlock()
     }
 
     public func markUpdatePending() {
-        store.set(true, forKey: pendingUpdateKey)
-        store.synchronize()
+        lock.lock()
+        cachedPendingUpdate = .value(true)
+        enqueuePersistenceLocked(pathUpdate: nil, pendingUpdate: .value(true))
+        lock.unlock()
     }
 
     public func isUpdatePending() -> Bool {
-        store.bool(forKey: pendingUpdateKey)
+        lock.lock()
+        let cached = cachedPendingUpdate
+        lock.unlock()
+        switch cached {
+        case .value(let pending):
+            return pending
+        case .absent:
+            return false
+        case .uncached:
+            return store.bool(forKey: pendingUpdateKey)
+        }
     }
 
     public func clearUpdatePending() {
-        store.removeObject(forKey: pendingUpdateKey)
-        store.synchronize()
+        lock.lock()
+        cachedPendingUpdate = .value(false)
+        enqueuePersistenceLocked(pathUpdate: nil, pendingUpdate: .absent)
+        lock.unlock()
+    }
+
+    /// Commits the `(lastOpenedFilePath, pendingUpdate)` pair as ONE logically ordered off-main
+    /// operation on `pendingIOQueue` under a bounded deadline for Sparkle install handoff,
+    /// returning `true` only when persistence completes within `timeout` (R53 Q-01).
+    @discardableResult
+    func commitUpdateHandoff(activeURL: URL?, timeout: TimeInterval? = nil) -> Bool {
+        let boundedTimeout = max(0.05, timeout ?? handoffCommitTimeoutForTesting ?? 0.5)
+        let done = DispatchSemaphore(value: 0)
+        let resultLock = NSLock()
+        var succeeded = false
+
+        lock.lock()
+        restorationGeneration &+= 1
+        let pathSlot: CachedSlot<String>
+        let pendingSlot: CachedSlot<Bool>
+        if let activeURL, activeURL.isFileURL {
+            pathSlot = .value(activeURL.path)
+            pendingSlot = .value(true)
+            cachedLastOpenedPath = pathSlot
+            cachedPendingUpdate = pendingSlot
+        } else {
+            pathSlot = .absent
+            pendingSlot = .absent
+            cachedLastOpenedPath = .absent
+            cachedPendingUpdate = .value(false)
+        }
+        enqueuePersistenceLocked(pathUpdate: pathSlot, pendingUpdate: pendingSlot) { ok in
+            resultLock.lock()
+            succeeded = ok
+            resultLock.unlock()
+            done.signal()
+        }
+        lock.unlock()
+
+        if activeURL == nil {
+            detachAvailabilityProbeWaiters(matchingPath: nil)
+        }
+
+        let waitResult = done.wait(timeout: .now() + boundedTimeout)
+        if waitResult != .success {
+            os_log("Timed out committing update restoration handoff within %{public}.2fs", log: Self.logger, type: .error, boundedTimeout)
+            return false
+        }
+        resultLock.lock()
+        defer { resultLock.unlock() }
+        return succeeded
+    }
+
+    /// Bounded off-main clear of `pendingUpdate` for Sparkle cancellation/pre-handoff aborts (R53 Q-01).
+    @discardableResult
+    func clearUpdatePendingBounded(timeout: TimeInterval? = nil) -> Bool {
+        let boundedTimeout = max(0.05, timeout ?? handoffCommitTimeoutForTesting ?? 0.25)
+        let done = DispatchSemaphore(value: 0)
+        let resultLock = NSLock()
+        var succeeded = false
+
+        lock.lock()
+        cachedPendingUpdate = .value(false)
+        enqueuePersistenceLocked(pathUpdate: nil, pendingUpdate: .absent) { ok in
+            resultLock.lock()
+            succeeded = ok
+            resultLock.unlock()
+            done.signal()
+        }
+        lock.unlock()
+
+        guard done.wait(timeout: .now() + boundedTimeout) == .success else { return false }
+        resultLock.lock()
+        defer { resultLock.unlock() }
+        return succeeded
+    }
+
+    internal func waitForPendingPersistenceForTesting(timeout: TimeInterval = 2.0) -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        pendingIOQueue.async { sem.signal() }
+        return sem.wait(timeout: .now() + timeout) == .success
     }
 
     /// Consume the update marker even if the user opted out or the file is gone.
@@ -527,6 +760,8 @@ public class UpdateRestorationManager {
     }
     var pendingConsumptionTimeoutForTesting: TimeInterval?
     var pendingSynchronizeForTesting: (() -> Bool)?
+    /// Optional test seam for the post-removal durability sync (R53 Q-02).
+    var pendingPostRemovalSynchronizeForTesting: (() -> Bool)?
     var pendingConsumptionOutcomeForTesting: ((PendingConsumptionOutcome) -> Void)?
 
     private func consumePendingRestorationSnapshotAsync(
@@ -537,6 +772,12 @@ public class UpdateRestorationManager {
         let settleLock = NSLock()
         var settled = false
         var timeoutItem: DispatchWorkItem?
+
+        func isAlreadySettled() -> Bool {
+            settleLock.lock()
+            defer { settleLock.unlock() }
+            return settled
+        }
 
         func claim() -> Bool {
             settleLock.lock()
@@ -563,13 +804,18 @@ public class UpdateRestorationManager {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
 
         let customSync = pendingSynchronizeForTesting
+        let customPostSync = pendingPostRemovalSynchronizeForTesting
         pendingIOQueue.async { [weak self] in
             guard let self else {
                 _ = claim()
                 return
             }
+            guard !isAlreadySettled() else { return }
             guard self.store.bool(forKey: self.pendingUpdateKey) else {
                 guard claim() else { return }
+                self.lock.lock()
+                self.cachedPendingUpdate = .value(false)
+                self.lock.unlock()
                 DispatchQueue.main.async { completion(.notPending) }
                 return
             }
@@ -586,14 +832,45 @@ public class UpdateRestorationManager {
                 return
             }
 
-            // Atomically claim the deadline BEFORE removing the marker; if the watchdog already
-            // fired while preferences were stalled, preserve `pendingUpdateKey` untouched.
-            guard claim() else { return }
+            guard !isAlreadySettled() else { return }
 
+            // R53 Q-02: Remove `pendingUpdateKey` AND verify final post-removal durability BEFORE
+            // claiming completion and reporting `.scheduled` / `.skipped`. If the post-removal sync
+            // fails or misses the deadline, restore `pendingUpdateKey` and never double-consume.
             self.store.removeObject(forKey: self.pendingUpdateKey)
-            if customSync == nil {
-                _ = self.store.synchronize()
+            let postRemovalSyncOK: Bool
+            if let customPostSync {
+                postRemovalSyncOK = customPostSync()
+            } else if customSync == nil {
+                postRemovalSyncOK = self.store.synchronize()
+            } else {
+                postRemovalSyncOK = true
             }
+
+            guard postRemovalSyncOK else {
+                self.store.set(true, forKey: self.pendingUpdateKey)
+                self.lock.lock()
+                self.cachedPendingUpdate = .value(true)
+                self.lock.unlock()
+                guard claim() else { return }
+                os_log("Failed confirming durable removal of pending update marker; preserving marker", log: Self.logger, type: .error)
+                DispatchQueue.main.async { completion(.syncFailed) }
+                return
+            }
+
+            guard claim() else {
+                // Deadline expired while post-removal sync was blocked: restore the marker so
+                // the caller's `.timedOut` outcome matches durable state.
+                self.store.set(true, forKey: self.pendingUpdateKey)
+                self.lock.lock()
+                self.cachedPendingUpdate = .value(true)
+                self.lock.unlock()
+                return
+            }
+
+            self.lock.lock()
+            self.cachedPendingUpdate = .value(false)
+            self.lock.unlock()
 
             let outcome: PendingConsumptionOutcome
             if enabled, let path, !path.isEmpty, self.isGenerationCurrent(expectedGeneration) {

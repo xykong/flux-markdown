@@ -198,14 +198,18 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// Preserves the last reviewed per-resource digests across description edits so changed on-disk
     /// resource bytes cannot bypass renewed confirmation when the ZIP is rebuilt (H01).
     private var reviewedResourceDigests: [String: String]?
-    /// Concurrent bounded metadata-inspection pool so a stalled journal inspection on one incident
-    /// never deadlocks editing or blocks unrelated report windows (Q22-43).
+    /// Concurrent bounded metadata-inspection pool with stalled-worker quarantine and a serialized
+    /// healthy reserve lane so timed-out inspections on stalled volumes never starve unrelated
+    /// healthy report windows (Q22-43, R53 Q-08).
     private static let attachmentIOQueue = DispatchQueue(
         label: "com.xykong.Markdown.FeedbackAttachmentIO",
         qos: .userInitiated,
         attributes: .concurrent
     )
-    private static let attachmentInspectionGate = DispatchSemaphore(value: 4)
+    private static let attachmentInspectionAdmission = BoundedProbeAdmission(maxActive: 4, maxStalledTotal: 16)
+    internal static var attachmentInspectionCountsForTesting: (active: Int, stalled: Int) {
+        attachmentInspectionAdmission.counts
+    }
     /// Configurable deadline for off-main attachment metadata reads (Q22-43).
     var metadataInspectionTimeoutForTesting: TimeInterval?
     static var defaultMetadataInspectionTimeoutForTesting: TimeInterval?
@@ -1131,6 +1135,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// Inspects persisted attachment metadata off the main thread under a bounded deadline and
     /// bounded physical concurrency, coalescing concurrent notifications and ignoring late stale
     /// results so a stalled journal read can never lock the editor or other windows (Q11-15, Q22-43).
+    internal func refreshAttachmentMetadataForTesting() {
+        scheduleMetadataRefresh(forceRebindDeleteTarget: false)
+    }
+
     private func scheduleMetadataRefresh(
         forceRebindDeleteTarget: Bool = false,
         completion: ((FeedbackAttachmentMetadataInspection) -> Void)? = nil
@@ -1204,7 +1212,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             }
         }
 
+        let ticketLock = NSLock()
+        var activeTicket: BoundedProbeAdmission.Ticket?
+
         let workItem = DispatchWorkItem {
+            ticketLock.lock()
+            let t = activeTicket
+            ticketLock.unlock()
+            t?.markTimedOut()
             finishRefresh(.transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
         }
         settleLock.lock()
@@ -1212,12 +1227,27 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         settleLock.unlock()
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout, execute: workItem)
         Self.attachmentIOQueue.async {
-            let acquired = Self.attachmentInspectionGate.wait(timeout: .now() + timeout) == .success
-            guard acquired else {
+            let isSettled: () -> Bool = {
+                settleLock.lock()
+                defer { settleLock.unlock() }
+                return settled
+            }
+            guard let ticket = Self.attachmentInspectionAdmission.acquire(
+                until: .now() + timeout,
+                pathKey: incidentID.uuidString,
+                isCancelled: isSettled
+            ) else {
                 finishRefresh(.transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
-            defer { Self.attachmentInspectionGate.signal() }
+            defer { ticket.finishPhysicalWork() }
+            ticketLock.lock()
+            activeTicket = ticket
+            ticketLock.unlock()
+            if isSettled() {
+                ticket.markTimedOut()
+                return
+            }
             threadHook?(Thread.isMainThread)
             let inspection = inspector(incidentID)
             finishRefresh(inspection)
@@ -1232,6 +1262,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         return await withCheckedContinuation { continuation in
             let lock = NSLock()
             var resumed = false
+            var activeTicket: BoundedProbeAdmission.Ticket?
             func resumeOnce(_ result: FeedbackAttachmentMetadataInspection) {
                 lock.lock()
                 guard !resumed else { lock.unlock(); return }
@@ -1239,16 +1270,35 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 lock.unlock()
                 continuation.resume(returning: result)
             }
+            let isResumed: () -> Bool = {
+                lock.lock()
+                defer { lock.unlock() }
+                return resumed
+            }
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
+                lock.lock()
+                let t = activeTicket
+                lock.unlock()
+                t?.markTimedOut()
                 resumeOnce(.transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
             }
             Self.attachmentIOQueue.async {
-                let acquired = Self.attachmentInspectionGate.wait(timeout: .now() + timeout) == .success
-                guard acquired else {
+                guard let ticket = Self.attachmentInspectionAdmission.acquire(
+                    until: .now() + timeout,
+                    pathKey: incidentID.uuidString,
+                    isCancelled: isResumed
+                ) else {
                     resumeOnce(.transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                     return
                 }
-                defer { Self.attachmentInspectionGate.signal() }
+                defer { ticket.finishPhysicalWork() }
+                lock.lock()
+                activeTicket = ticket
+                lock.unlock()
+                if isResumed() {
+                    ticket.markTimedOut()
+                    return
+                }
                 threadHook?(Thread.isMainThread)
                 resumeOnce(inspector(incidentID))
             }

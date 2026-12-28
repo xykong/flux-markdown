@@ -736,6 +736,15 @@ public class SharedPreferenceStore {
 
     /// Returns the validated in-memory snapshot immediately with ZERO filesystem I/O so UI and
     /// Quick Look preparation paths never block behind a stalled preferences directory or bad plist (Q22-15).
+    /// True when the last disk read hit a transient I/O or concurrent-write instability error
+    /// rather than confirming a valid, absent, permanently invalid, or oversized file (R53 Q-03).
+    public var isTransientlyUnavailable: Bool {
+        queue.sync {
+            if case .uninitialized = snapshotState { return true }
+            return false
+        }
+    }
+
     public func cachedSnapshot() -> [String: Any] {
         queue.sync { cache }
     }

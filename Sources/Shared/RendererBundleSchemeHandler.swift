@@ -11,21 +11,21 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "RendererBundleSchemeHandler")
     private let rootDirectory: URL
     private let taskLock = NSLock()
-    private var activeTasks: [ObjectIdentifier: UUID] = [:]
+    private var activeTasks: [ObjectIdentifier: (token: UUID, timeoutWork: DispatchWorkItem?, ticket: BoundedProbeAdmission.Ticket?)] = [:]
     /// Shared bounded admission pool across all handler instances (including WebView rebuilds)
-    /// so stopped tasks are cancelled and released BEFORE occupying a physical worker thread and
-    /// concurrent physical bundle reads remain capped at 4 globally (R42 F-13).
-    private final class BundleReadAdmissionPool {
+    /// with active/stalled quarantine and a serialized healthy reserve lane so stalled bundle
+    /// volumes cannot permanently starve healthy renderer loads (R42 F-13, R53 Q-04).
+    internal final class BundleReadAdmissionPool {
         struct PendingRead {
             let key: ObjectIdentifier
             let token: UUID
+            let pathKey: String
             weak var handler: RendererBundleSchemeHandler?
-            let work: () -> Void
+            let work: (BoundedProbeAdmission.Ticket) -> Void
         }
-        static let shared = BundleReadAdmissionPool(maxConcurrent: 4)
+        static let shared = BundleReadAdmissionPool(maxConcurrent: 4, maxStalledTotal: 16)
         private let lock = NSLock()
-        private let maxConcurrent: Int
-        private var activeCount: Int = 0
+        private let admission: BoundedProbeAdmission
         private var pending: [PendingRead] = []
         private let ioQueue = DispatchQueue(
             label: "com.xykong.Markdown.RendererBundleScheme.IO",
@@ -33,23 +33,33 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             attributes: .concurrent
         )
 
-        init(maxConcurrent: Int) {
-            self.maxConcurrent = max(1, maxConcurrent)
+        init(maxConcurrent: Int, maxStalledTotal: Int? = nil) {
+            self.admission = BoundedProbeAdmission(maxActive: maxConcurrent, maxStalledTotal: maxStalledTotal)
         }
 
-        func enqueue(key: ObjectIdentifier, token: UUID, handler: RendererBundleSchemeHandler, work: @escaping () -> Void) {
-            var toRun: (() -> Void)?
+        func enqueue(
+            key: ObjectIdentifier,
+            token: UUID,
+            pathKey: String,
+            handler: RendererBundleSchemeHandler,
+            work: @escaping (BoundedProbeAdmission.Ticket) -> Void
+        ) {
+            var immediate: (BoundedProbeAdmission.Ticket, (BoundedProbeAdmission.Ticket) -> Void)?
             lock.lock()
-            if activeCount < maxConcurrent {
-                activeCount += 1
-                toRun = work
+            if let ticket = admission.tryAcquire(pathKey: pathKey) {
+                immediate = (ticket, work)
             } else {
-                pending.append(PendingRead(key: key, token: token, handler: handler, work: work))
+                pending.append(PendingRead(key: key, token: token, pathKey: pathKey, handler: handler, work: work))
             }
             lock.unlock()
-            if let toRun {
-                dispatchWork(toRun)
+            if let (ticket, fn) = immediate {
+                dispatchWork(ticket: ticket, work: fn)
             }
+        }
+
+        func markTimedOut(_ ticket: BoundedProbeAdmission.Ticket) {
+            ticket.markTimedOut()
+            drainPending()
         }
 
         func cancelPending(key: ObjectIdentifier, handler: RendererBundleSchemeHandler) {
@@ -61,34 +71,51 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         var metricsForTesting: (active: Int, pending: Int) {
+            let c = admission.counts
             lock.lock()
-            defer { lock.unlock() }
-            return (activeCount, pending.count)
+            let p = pending.count
+            lock.unlock()
+            return (c.active, p)
         }
 
-        private func dispatchWork(_ work: @escaping () -> Void) {
+        var countsForTesting: (active: Int, stalled: Int, pending: Int) {
+            let c = admission.counts
+            lock.lock()
+            let p = pending.count
+            lock.unlock()
+            return (c.active, c.stalled, p)
+        }
+
+        private func dispatchWork(ticket: BoundedProbeAdmission.Ticket, work: @escaping (BoundedProbeAdmission.Ticket) -> Void) {
             ioQueue.async { [weak self] in
-                work()
-                self?.finishOneAndDrain()
+                defer {
+                    ticket.finishPhysicalWork()
+                    self?.drainPending()
+                }
+                work(ticket)
             }
         }
 
-        private func finishOneAndDrain() {
-            var nextWork: (() -> Void)?
+        private func drainPending() {
+            var toDispatch: [(BoundedProbeAdmission.Ticket, (BoundedProbeAdmission.Ticket) -> Void)] = []
             lock.lock()
-            while !pending.isEmpty {
-                let candidate = pending.removeFirst()
-                if let h = candidate.handler, h.isTaskActive(candidate.key, token: candidate.token) {
-                    nextWork = candidate.work
-                    break
+            var idx = 0
+            while idx < pending.count {
+                let candidate = pending[idx]
+                guard let h = candidate.handler, h.isTaskActive(candidate.key, token: candidate.token) else {
+                    pending.remove(at: idx)
+                    continue
+                }
+                if let ticket = admission.tryAcquire(pathKey: candidate.pathKey) {
+                    pending.remove(at: idx)
+                    toDispatch.append((ticket, candidate.work))
+                } else {
+                    idx += 1
                 }
             }
-            if nextWork == nil {
-                activeCount = max(0, activeCount - 1)
-            }
             lock.unlock()
-            if let nextWork {
-                dispatchWork(nextWork)
+            for (ticket, fn) in toDispatch {
+                dispatchWork(ticket: ticket, work: fn)
             }
         }
     }
@@ -96,6 +123,14 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
     internal static var poolMetricsForTesting: (active: Int, pending: Int) {
         BundleReadAdmissionPool.shared.metricsForTesting
     }
+    internal static var poolCountsForTesting: (active: Int, stalled: Int, pending: Int) {
+        BundleReadAdmissionPool.shared.countsForTesting
+    }
+    /// Injectable admission pool for isolated concurrency/quarantine testing (defaults to `.shared`).
+    internal var admissionPoolForTesting: BundleReadAdmissionPool = .shared
+    /// Configurable logical read deadline for bundle asset reads (R53 Q-04).
+    internal var readTimeoutForTesting: TimeInterval?
+    private let defaultReadTimeoutSeconds: TimeInterval = 10.0
     /// Optional testing seam replacing disk file reading to verify non-blocking main-queue delivery
     /// and cancellation between chunks (Q22-25).
     var fileReaderForTesting: ((URL, _ isActive: @escaping () -> Bool) throws -> Data)?
@@ -115,15 +150,25 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
     private func isTaskActive(_ key: ObjectIdentifier, token: UUID) -> Bool {
         taskLock.lock()
         defer { taskLock.unlock() }
-        return activeTasks[key] == token
+        return activeTasks[key]?.token == token
     }
 
-    private func claimTerminalDelivery(_ key: ObjectIdentifier, token: UUID) -> Bool {
+    private func attachTicket(_ ticket: BoundedProbeAdmission.Ticket, for key: ObjectIdentifier, token: UUID) -> Bool {
         taskLock.lock()
         defer { taskLock.unlock() }
-        guard activeTasks[key] == token else { return false }
-        activeTasks.removeValue(forKey: key)
+        guard var entry = activeTasks[key], entry.token == token else { return false }
+        entry.ticket = ticket
+        activeTasks[key] = entry
         return true
+    }
+
+    private func claimTerminalDelivery(_ key: ObjectIdentifier, token: UUID) -> (claimed: Bool, ticket: BoundedProbeAdmission.Ticket?) {
+        taskLock.lock()
+        defer { taskLock.unlock() }
+        guard let entry = activeTasks[key], entry.token == token else { return (false, nil) }
+        activeTasks.removeValue(forKey: key)
+        entry.timeoutWork?.cancel()
+        return (true, entry.ticket)
     }
 
     private static func readBoundedResource(at fileURL: URL, isActive: () -> Bool) throws -> Data {
@@ -177,24 +222,41 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         let key = ObjectIdentifier(urlSchemeTask)
         let token = UUID()
-        taskLock.lock()
-        activeTasks[key] = token
-        taskLock.unlock()
+        let pool = admissionPoolForTesting
 
         guard let url = urlSchemeTask.request.url else {
-            if claimTerminalDelivery(key, token: token) {
-                urlSchemeTask.didFailWithError(NSError(
-                    domain: "RendererBundleSchemeHandler",
-                    code: -1,
-                    userInfo: [NSLocalizedDescriptionKey: "Renderer resource not found or outside bundle"]
-                ))
-            }
+            urlSchemeTask.didFailWithError(NSError(
+                domain: "RendererBundleSchemeHandler",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Renderer resource not found or outside bundle"]
+            ))
             return
         }
 
-        let testReader = fileReaderForTesting
-        BundleReadAdmissionPool.shared.enqueue(key: key, token: token, handler: self) { [weak self] in
+        let pathKey = "\(rootDirectory.path)/\(normalizedResourcePath(from: url))"
+        let timeoutSeconds = max(0.05, readTimeoutForTesting ?? defaultReadTimeoutSeconds)
+        let timeoutWork = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            let outcome = self.claimTerminalDelivery(key, token: token)
+            guard outcome.claimed else { return }
+            pool.cancelPending(key: key, handler: self)
+            if let ticket = outcome.ticket {
+                pool.markTimedOut(ticket)
+            }
+            urlSchemeTask.didFailWithError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+        }
+
+        taskLock.lock()
+        activeTasks[key] = (token: token, timeoutWork: timeoutWork, ticket: nil)
+        taskLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutWork)
+
+        let testReader = fileReaderForTesting
+        let capturedRoot = rootDirectory
+        let capturedLogger = logger
+        pool.enqueue(key: key, token: token, pathKey: pathKey, handler: self) { [weak self] ticket in
+            guard let self else { return }
+            guard self.attachTicket(ticket, for: key, token: token) else { return }
 
             let checkActive: () -> Bool = { [weak self] in
                 self?.isTaskActive(key, token: token) ?? false
@@ -202,28 +264,30 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             guard checkActive() else { return }
 
             guard let fileURL = self.resolveContainedFileURL(from: url) else {
-                DispatchQueue.main.async {
-                    if self.claimTerminalDelivery(key, token: token) {
-                        urlSchemeTask.didFailWithError(NSError(
-                            domain: "RendererBundleSchemeHandler",
-                            code: -1,
-                            userInfo: [NSLocalizedDescriptionKey: "Renderer resource not found or outside bundle"]
-                        ))
-                    }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.claimTerminalDelivery(key, token: token).claimed else { return }
+                    urlSchemeTask.didFailWithError(NSError(
+                        domain: "RendererBundleSchemeHandler",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "Renderer resource not found or outside bundle"]
+                    ))
                 }
                 return
             }
 
-            let readResult = Result<Data, Error> {
-                if let testReader {
-                    return try testReader(fileURL, checkActive)
-                }
-                return try Self.readBoundedResource(at: fileURL, isActive: checkActive)
-            }
+            // Perform potentially blocking filesystem I/O without retaining `self` strongly across
+            // the blocking read so torn-down handlers release immediately even on stalled volumes.
+            let readResult = Self.executeBoundedReadOffMain(
+                fileURL: fileURL,
+                rootDirectory: capturedRoot,
+                testReader: testReader,
+                checkActive: checkActive
+            )
 
             guard checkActive() else { return }
 
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
                 switch readResult {
                 case .success(let data):
                     let response = self.buildResponse(for: url, fileURL: fileURL, data: data)
@@ -233,14 +297,14 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
                     urlSchemeTask.didReceive(response)
                     guard self.isTaskActive(key, token: token) else { return }
                     urlSchemeTask.didReceive(data)
-                    guard self.claimTerminalDelivery(key, token: token) else { return }
+                    guard self.claimTerminalDelivery(key, token: token).claimed else { return }
                     urlSchemeTask.didFinish()
                 case .failure(let error):
                     let nsError = error as NSError
                     if !(nsError.domain == NSCocoaErrorDomain && nsError.code == CocoaError.userCancelled.rawValue) {
-                        os_log("Failed to load renderer resource %{private}@ (domain=%{public}@ code=%ld)", log: self.logger, type: .error, fileURL.lastPathComponent, nsError.domain, nsError.code)
+                        os_log("Failed to load renderer resource %{private}@ (domain=%{public}@ code=%ld)", log: capturedLogger, type: .error, fileURL.lastPathComponent, nsError.domain, nsError.code)
                     }
-                    if self.claimTerminalDelivery(key, token: token) {
+                    if self.claimTerminalDelivery(key, token: token).claimed {
                         urlSchemeTask.didFailWithError(error)
                     }
                 }
@@ -248,12 +312,31 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
+    private static func executeBoundedReadOffMain(
+        fileURL: URL,
+        rootDirectory _: URL,
+        testReader: ((URL, _ isActive: @escaping () -> Bool) throws -> Data)?,
+        checkActive: @escaping () -> Bool
+    ) -> Result<Data, Error> {
+        Result<Data, Error> {
+            if let testReader {
+                return try testReader(fileURL, checkActive)
+            }
+            return try readBoundedResource(at: fileURL, isActive: checkActive)
+        }
+    }
+
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
         let key = ObjectIdentifier(urlSchemeTask)
+        let pool = admissionPoolForTesting
         taskLock.lock()
-        activeTasks.removeValue(forKey: key)
+        let removed = activeTasks.removeValue(forKey: key)
         taskLock.unlock()
-        BundleReadAdmissionPool.shared.cancelPending(key: key, handler: self)
+        removed?.timeoutWork?.cancel()
+        pool.cancelPending(key: key, handler: self)
+        if let ticket = removed?.ticket {
+            pool.markTimedOut(ticket)
+        }
         os_log("Stopped renderer resource load: %{private}@", log: logger, type: .debug, urlSchemeTask.request.url?.path ?? "unknown")
     }
 

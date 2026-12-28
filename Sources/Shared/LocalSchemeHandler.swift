@@ -1,36 +1,228 @@
 import WebKit
 import os.log
 
-class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
-    private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "LocalSchemeHandler")
-    private let stateLock = NSLock()
-    private var authorizedResourcesByPath: [String: AuthorizedLocalResource] = [:]
-    private var prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
-    private var activeLimits: MarkdownImageDataCollector.Limits = .default
-    /// Per-generation concurrent worker queue paired with a bounded physical read pool and FIFO
-    /// pending queue so one stalled image cannot head-of-line block healthy sibling images in the
-    /// same generation, while retiring a generation isolates stalled reads from replacements (Q13-10, Q17-08).
-    private var currentGenerationQueue = DispatchQueue(label: "com.xykong.Markdown.images.gen.0", qos: .userInitiated, attributes: .concurrent)
-    private var activePhysicalReadCount = 0
-    private var stalledPhysicalReadCount = 0
-    private var activePhysicalReadsByGeneration: [Int: Int] = [:]
-    private let maxConcurrentPhysicalReads = 4
-    private let maxStalledPhysicalReads = 16
-    private enum PhysicalReadSlotState { case active, retiredStalled, finished }
-    private final class PhysicalReadSlotToken {
+/// Global bounded physical read pool shared across ALL `LocalSchemeHandler` instances
+/// (including WebView teardown/rebuilds) so stalled volumes cannot accumulate unbounded blocked
+/// workers across handler instances while preserving a serialized healthy reserve lane for
+/// unrelated paths (R53 Q-05).
+final class LocalSchemePhysicalReadPool {
+    struct HandlerGenerationKey: Hashable {
+        let handlerID: UUID
         let generation: Int
-        var state: PhysicalReadSlotState = .active
-        init(generation: Int) { self.generation = generation }
     }
-    private var physicalReadSlotTokensByGroup: [UUID: PhysicalReadSlotToken] = [:]
-    private struct PendingPhysicalRead {
+
+    private enum SlotState { case active, retiredStalled, finished }
+
+    private final class SlotToken {
+        let handlerGenKey: HandlerGenerationKey
+        let canonicalPath: String
+        var state: SlotState = .active
+        init(handlerGenKey: HandlerGenerationKey, canonicalPath: String) {
+            self.handlerGenKey = handlerGenKey
+            self.canonicalPath = canonicalPath
+        }
+    }
+
+    struct PendingRead {
+        let handlerID: UUID
         let generation: Int
         let canonicalPath: String
         let groupID: UUID
         let queue: DispatchQueue
+        weak var handler: LocalSchemeHandler?
+        let isLive: () -> Bool
         let execute: () -> Void
     }
-    private var pendingPhysicalReads: [PendingPhysicalRead] = []
+
+    static let shared = LocalSchemePhysicalReadPool(maxConcurrent: 4, maxStalledTotal: 16)
+
+    private let lock = NSLock()
+    private let maxConcurrent: Int
+    private let maxStalledTotal: Int
+    private var activeCount = 0
+    private var stalledCount = 0
+    private var activeByHandlerGen: [HandlerGenerationKey: Int] = [:]
+    private var stalledByPath: [String: Int] = [:]
+    private var tokensByGroup: [UUID: SlotToken] = [:]
+    private var pending: [PendingRead] = []
+
+    init(maxConcurrent: Int = 4, maxStalledTotal: Int = 16) {
+        self.maxConcurrent = max(1, maxConcurrent)
+        self.maxStalledTotal = max(self.maxConcurrent, maxStalledTotal)
+    }
+
+    private func tryAcquireLocked(handlerGenKey: HandlerGenerationKey, canonicalPath: String, groupID: UUID) -> Bool {
+        if stalledCount < maxStalledTotal && activeCount < maxConcurrent {
+            activeCount += 1
+            activeByHandlerGen[handlerGenKey, default: 0] += 1
+            tokensByGroup[groupID] = SlotToken(handlerGenKey: handlerGenKey, canonicalPath: canonicalPath)
+            return true
+        }
+        // Keep one reserve lane (active ceiling = maxConcurrent + 1 = 5) for a handler/generation
+        // with no currently active read, rejecting already-stalled paths once quarantine is full
+        // so rebuilt handlers against a hung volume cannot accumulate unbounded workers while
+        // healthy unrelated documents continue loading immediately (R45 F-05, R52 Q-02, R53 Q-05).
+        let absoluteCeiling = maxConcurrent + 1
+        if (activeByHandlerGen[handlerGenKey] ?? 0) == 0 && activeCount < absoluteCeiling {
+            if stalledCount >= maxStalledTotal && (stalledByPath[canonicalPath] ?? 0) > 0 {
+                return false
+            }
+            activeCount += 1
+            activeByHandlerGen[handlerGenKey, default: 0] += 1
+            tokensByGroup[groupID] = SlotToken(handlerGenKey: handlerGenKey, canonicalPath: canonicalPath)
+            return true
+        }
+        return false
+    }
+
+    func acquireOrEnqueue(_ item: PendingRead) -> Bool {
+        let key = HandlerGenerationKey(handlerID: item.handlerID, generation: item.generation)
+        lock.lock()
+        let acquired = tryAcquireLocked(handlerGenKey: key, canonicalPath: item.canonicalPath, groupID: item.groupID)
+        if !acquired {
+            pending.append(item)
+        }
+        lock.unlock()
+        return acquired
+    }
+
+    func retireActiveToStalled(groupID: UUID) {
+        let ready: [PendingRead]
+        lock.lock()
+        retireActiveToStalledLocked(groupID: groupID)
+        ready = drainEligiblePendingLocked()
+        lock.unlock()
+        for item in ready {
+            item.queue.async(execute: item.execute)
+        }
+    }
+
+    func retireActiveForHandler(handlerID: UUID, matchingGeneration targetGeneration: Int?) {
+        let ready: [PendingRead]
+        lock.lock()
+        for (groupID, token) in tokensByGroup where token.handlerGenKey.handlerID == handlerID
+            && (targetGeneration == nil || token.handlerGenKey.generation == targetGeneration) {
+            retireActiveToStalledLocked(groupID: groupID)
+        }
+        pending.removeAll { item in
+            item.handler == nil || (item.handlerID == handlerID && (targetGeneration == nil || item.generation == targetGeneration))
+        }
+        ready = drainEligiblePendingLocked()
+        lock.unlock()
+        for item in ready {
+            item.queue.async(execute: item.execute)
+        }
+    }
+
+    func removePending(handlerID: UUID, generation: Int, canonicalPath: String, groupID: UUID) {
+        lock.lock()
+        pending.removeAll { item in
+            item.handler == nil || (
+                item.handlerID == handlerID
+                && item.generation == generation
+                && item.canonicalPath == canonicalPath
+                && item.groupID == groupID
+            )
+        }
+        lock.unlock()
+    }
+
+    func finishPhysicalRead(groupID: UUID) {
+        let ready: [PendingRead]
+        lock.lock()
+        if let token = tokensByGroup.removeValue(forKey: groupID) {
+            switch token.state {
+            case .active:
+                token.state = .finished
+                activeCount = max(0, activeCount - 1)
+                let rem = (activeByHandlerGen[token.handlerGenKey] ?? 1) - 1
+                if rem <= 0 {
+                    activeByHandlerGen.removeValue(forKey: token.handlerGenKey)
+                } else {
+                    activeByHandlerGen[token.handlerGenKey] = rem
+                }
+            case .retiredStalled:
+                token.state = .finished
+                stalledCount = max(0, stalledCount - 1)
+                let rem = (stalledByPath[token.canonicalPath] ?? 1) - 1
+                if rem <= 0 {
+                    stalledByPath.removeValue(forKey: token.canonicalPath)
+                } else {
+                    stalledByPath[token.canonicalPath] = rem
+                }
+            case .finished:
+                break
+            }
+        }
+        ready = drainEligiblePendingLocked()
+        lock.unlock()
+        for item in ready {
+            item.queue.async(execute: item.execute)
+        }
+    }
+
+    func pendingCount(for handlerID: UUID) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending.reduce(0) { $0 + ($1.handlerID == handlerID ? 1 : 0) }
+    }
+
+    var counts: (active: Int, stalled: Int, pending: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (activeCount, stalledCount, pending.count)
+    }
+
+    private func retireActiveToStalledLocked(groupID: UUID) {
+        guard let token = tokensByGroup[groupID], token.state == .active else { return }
+        token.state = .retiredStalled
+        activeCount = max(0, activeCount - 1)
+        let rem = (activeByHandlerGen[token.handlerGenKey] ?? 1) - 1
+        if rem <= 0 {
+            activeByHandlerGen.removeValue(forKey: token.handlerGenKey)
+        } else {
+            activeByHandlerGen[token.handlerGenKey] = rem
+        }
+        stalledCount += 1
+        stalledByPath[token.canonicalPath, default: 0] += 1
+    }
+
+    private func drainEligiblePendingLocked() -> [PendingRead] {
+        var ready: [PendingRead] = []
+        var idx = 0
+        while idx < pending.count {
+            let candidate = pending[idx]
+            guard candidate.handler != nil, candidate.isLive() else {
+                pending.remove(at: idx)
+                continue
+            }
+            let key = HandlerGenerationKey(handlerID: candidate.handlerID, generation: candidate.generation)
+            if tryAcquireLocked(handlerGenKey: key, canonicalPath: candidate.canonicalPath, groupID: candidate.groupID) {
+                ready.append(pending.remove(at: idx))
+            } else {
+                idx += 1
+            }
+        }
+        return ready
+    }
+}
+
+class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "LocalSchemeHandler")
+    private let handlerID = UUID()
+    private let stateLock = NSLock()
+    private var authorizedResourcesByPath: [String: AuthorizedLocalResource] = [:]
+    private var prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
+    private var activeLimits: MarkdownImageDataCollector.Limits = .default
+    /// Per-generation concurrent worker queue backed by a global bounded physical read pool so
+    /// stalled images never head-of-line block healthy images AND WebView rebuilds never accumulate
+    /// unbounded blocked workers across handler instances (Q13-10, Q17-08, R53 Q-05).
+    private var currentGenerationQueue = DispatchQueue(label: "com.xykong.Markdown.images.gen.0", qos: .userInitiated, attributes: .concurrent)
+    /// Injectable global physical pool for isolated multi-handler rebuild tests (defaults to `.shared`).
+    internal var physicalPoolForTesting: LocalSchemePhysicalReadPool = .shared
+    internal static var globalPhysicalPoolCountsForTesting: (active: Int, stalled: Int, pending: Int) {
+        LocalSchemePhysicalReadPool.shared.counts
+    }
     var readTimeoutForTesting: TimeInterval?
     private let defaultReadTimeoutSeconds: TimeInterval = 15.0
     private struct InFlightWaiter {
@@ -84,9 +276,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     var pendingPhysicalReadCountForTesting: Int {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return pendingPhysicalReads.count
+        physicalPoolForTesting.pendingCount(for: handlerID)
     }
 
     private func retireInFlightGroupsLocked(matchingGeneration targetGeneration: Int? = nil) -> [(key: ObjectIdentifier, token: UUID, task: WKURLSchemeTask)] {
@@ -121,11 +311,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         if let targetGeneration {
             committedBytesByKey = committedBytesByKey.filter { $0.key.generation != targetGeneration }
             reservedBytesByKey = reservedBytesByKey.filter { $0.key.generation != targetGeneration }
-            pendingPhysicalReads.removeAll { $0.generation == targetGeneration }
         } else {
             committedBytesByKey.removeAll()
             reservedBytesByKey.removeAll()
-            pendingPhysicalReads.removeAll()
         }
         return retired
     }
@@ -175,7 +363,6 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     private func rotateGenerationQueueLocked() {
-        pendingPhysicalReads.removeAll()
         currentGenerationQueue = DispatchQueue(
             label: "com.xykong.Markdown.images.gen.\(resourceGeneration)",
             qos: .userInitiated,
@@ -183,107 +370,17 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         )
     }
 
-    private func tryAcquirePhysicalReadSlotLocked(for generation: Int, groupID: UUID) -> Bool {
-        guard isGenerationLiveLocked(generation) else { return false }
-        // Allow up to `maxConcurrentPhysicalReads` (4) concurrent physical reads globally while
-        // the stalled quarantine has headroom, PLUS a per-generation healthy reserve slot (hard
-        // active ceiling = maxConcurrentPhysicalReads + 1 = 5) that remains available even when
-        // `stalledPhysicalReadCount >= maxStalledPhysicalReads` so a saturated hung volume never
-        // globally starves healthy images in a live or newly rotated generation (Q13-10, Q17-08, R51 Q-01, R52 Q-02).
-        if stalledPhysicalReadCount < maxStalledPhysicalReads && activePhysicalReadCount < maxConcurrentPhysicalReads {
-            activePhysicalReadCount += 1
-            activePhysicalReadsByGeneration[generation, default: 0] += 1
-            physicalReadSlotTokensByGroup[groupID] = PhysicalReadSlotToken(generation: generation)
-            return true
+    private func isGroupLive(generation: Int, canonicalPath: String, groupID: UUID) -> Bool {
+        let key = GenerationPathKey(generation: generation, canonicalPath: canonicalPath)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard isGenerationLiveLocked(generation),
+              let group = inFlightTasksByKey[key],
+              group.id == groupID,
+              !group.waiters.isEmpty else {
+            return false
         }
-        let absolutePhysicalCeiling = maxConcurrentPhysicalReads + 1
-        if (activePhysicalReadsByGeneration[generation] ?? 0) == 0 && activePhysicalReadCount < absolutePhysicalCeiling {
-            activePhysicalReadCount += 1
-            activePhysicalReadsByGeneration[generation, default: 0] += 1
-            physicalReadSlotTokensByGroup[groupID] = PhysicalReadSlotToken(generation: generation)
-            return true
-        }
-        return false
-    }
-
-    private func retireActivePhysicalReadToStalledLocked(groupID: UUID) {
-        guard let token = physicalReadSlotTokensByGroup[groupID], token.state == .active else { return }
-        token.state = .retiredStalled
-        activePhysicalReadCount = max(0, activePhysicalReadCount - 1)
-        let rem = (activePhysicalReadsByGeneration[token.generation] ?? 1) - 1
-        if rem <= 0 {
-            activePhysicalReadsByGeneration.removeValue(forKey: token.generation)
-        } else {
-            activePhysicalReadsByGeneration[token.generation] = rem
-        }
-        stalledPhysicalReadCount += 1
-    }
-
-    private func finishPhysicalReadSlotLocked(groupID: UUID, generation: Int) {
-        if let token = physicalReadSlotTokensByGroup.removeValue(forKey: groupID) {
-            switch token.state {
-            case .active:
-                token.state = .finished
-                activePhysicalReadCount = max(0, activePhysicalReadCount - 1)
-                let rem = (activePhysicalReadsByGeneration[token.generation] ?? 1) - 1
-                if rem <= 0 {
-                    activePhysicalReadsByGeneration.removeValue(forKey: token.generation)
-                } else {
-                    activePhysicalReadsByGeneration[token.generation] = rem
-                }
-            case .retiredStalled:
-                token.state = .finished
-                stalledPhysicalReadCount = max(0, stalledPhysicalReadCount - 1)
-            case .finished:
-                break
-            }
-        } else {
-            activePhysicalReadCount = max(0, activePhysicalReadCount - 1)
-            let rem = (activePhysicalReadsByGeneration[generation] ?? 1) - 1
-            if rem <= 0 {
-                activePhysicalReadsByGeneration.removeValue(forKey: generation)
-            } else {
-                activePhysicalReadsByGeneration[generation] = rem
-            }
-        }
-    }
-
-    private func dequeueNextLivePendingReadLocked() -> PendingPhysicalRead? {
-        // R45 F-05: Select the earliest live pending request eligible for an available slot (normal
-        // or per-generation reserve) while preserving FIFO ordering among equally eligible entries
-        // so an ineligible front entry (e.g. a 5th request for a saturated older generation) never
-        // starves a newer generation's queued request eligible for the reserve slot.
-        var index = 0
-        while index < pendingPhysicalReads.count {
-            let candidate = pendingPhysicalReads[index]
-            let key = GenerationPathKey(generation: candidate.generation, canonicalPath: candidate.canonicalPath)
-            guard isGenerationLiveLocked(candidate.generation),
-                  let group = inFlightTasksByKey[key],
-                  group.id == candidate.groupID,
-                  !group.waiters.isEmpty else {
-                pendingPhysicalReads.remove(at: index)
-                continue
-            }
-            if tryAcquirePhysicalReadSlotLocked(for: candidate.generation, groupID: candidate.groupID) {
-                return pendingPhysicalReads.remove(at: index)
-            }
-            index += 1
-        }
-        return nil
-    }
-
-    private func drainEligiblePendingReadsLocked() -> [PendingPhysicalRead] {
-        var ready: [PendingPhysicalRead] = []
-        while let next = dequeueNextLivePendingReadLocked() {
-            ready.append(next)
-        }
-        return ready
-    }
-
-    private func dispatchPendingReads(_ pending: [PendingPhysicalRead]) {
-        for item in pending {
-            item.queue.async(execute: item.execute)
-        }
+        return true
     }
 
     var baseDirectory: URL? {
@@ -315,6 +412,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     /// Immediately revokes all current image authorizations and advances the resource generation
     /// so any queued or in-flight scheme reads for the previous document abort without firing callbacks.
     func invalidateResources() {
+        let pool = physicalPoolForTesting
         stateLock.lock()
         resourceGeneration = max(resourceGeneration, nextStagedGeneration) + 1
         nextStagedGeneration = resourceGeneration
@@ -326,6 +424,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         prefixAliases.removeAll()
         _baseDirectory = nil
         stateLock.unlock()
+        pool.retireActiveForHandler(handlerID: handlerID, matchingGeneration: nil)
         settleGenerationCancelledTasks(retired)
     }
 
@@ -374,9 +473,10 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             queue: stagedQueue
         )
         let retired = supersededStagedGen.map { retireInFlightGroupsLocked(matchingGeneration: $0) } ?? []
-        let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
-        dispatchPendingReads(readyPending)
+        if let supersededStagedGen {
+            physicalPoolForTesting.retireActiveForHandler(handlerID: handlerID, matchingGeneration: supersededStagedGen)
+        }
         settleGenerationCancelledTasks(retired)
         return assigned
     }
@@ -400,9 +500,8 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         _baseDirectory = staged.baseDirectory
         authorizedResourcesByPath = staged.resourcesByPath
         self.prefixAliases = staged.prefixAliases
-        let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
-        dispatchPendingReads(readyPending)
+        physicalPoolForTesting.retireActiveForHandler(handlerID: handlerID, matchingGeneration: replacedGeneration)
         settleGenerationCancelledTasks(retired)
         return true
     }
@@ -425,9 +524,10 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             stagedResources = nil
         }
         let retired = discardedGeneration.map { retireInFlightGroupsLocked(matchingGeneration: $0) } ?? []
-        let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
-        dispatchPendingReads(readyPending)
+        if let discardedGeneration {
+            physicalPoolForTesting.retireActiveForHandler(handlerID: handlerID, matchingGeneration: discardedGeneration)
+        }
         settleGenerationCancelledTasks(retired)
     }
 
@@ -457,6 +557,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         authorizedResourcesByPath = map
         self.prefixAliases = prefixAliases
         stateLock.unlock()
+        physicalPoolForTesting.retireActiveForHandler(handlerID: handlerID, matchingGeneration: nil)
         settleGenerationCancelledTasks(retired)
         return assigned
     }
@@ -807,61 +908,53 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: timeoutWorkItem)
 
         let readOverride = self.readResourceOverride
+        let pool = self.physicalPoolForTesting
+        let capturedHandlerID = self.handlerID
 
         let runPhysicalRead: () -> Void = { [weak self] in
-            guard let self else { return }
+            // Release physical pool ownership strictly when the filesystem read returns, even if
+            // the owning `LocalSchemeHandler` was already torn down and deallocated (R53 Q-05).
             defer {
-                self.stateLock.lock()
-                self.finishPhysicalReadSlotLocked(groupID: groupID, generation: generation)
-                let nextPending = self.dequeueNextLivePendingReadLocked()
-                self.stateLock.unlock()
-                if let nextPending {
-                    nextPending.queue.async(execute: nextPending.execute)
-                }
+                pool.finishPhysicalRead(groupID: groupID)
             }
 
             let isCancelled: () -> Bool = { [weak self] in
                 guard let self else { return true }
-                self.stateLock.lock()
-                defer { self.stateLock.unlock() }
-                guard self.isGenerationLiveLocked(generation),
-                      let group = self.inFlightTasksByKey[groupKey],
-                      group.id == groupID,
-                      !group.waiters.isEmpty else {
-                    return true
-                }
-                return false
+                return !self.isGroupLive(generation: generation, canonicalPath: canonicalPath, groupID: groupID)
             }
 
             if isCancelled() {
-                DispatchQueue.main.async {
-                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
+                DispatchQueue.main.async { [weak self] in
+                    self?.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
                 }
                 return
             }
 
-            self.stateLock.lock()
-            let stillCurrent = self.isGenerationLiveLocked(generation) && self.inFlightTasksByKey[groupKey]?.id == groupID
-            let currentUsage = self.aggregateUsageLocked(for: generation, excluding: canonicalPath)
-            let currentLimits = self.activeLimits
-            let currentReserved = self.reservedBytesByKey[groupKey] ?? reserved
-            self.stateLock.unlock()
-
-            guard stillCurrent else {
-                DispatchQueue.main.async {
-                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
-                }
-                return
-            }
-
-            let curTotalLimit = Int(min(currentLimits.maxTotalBytes, UInt64(Int.max)))
-            let curPerImageLimit = Int(min(currentLimits.maxImageBytes, UInt64(Int.max)))
+            // Compute read budget without keeping a strong reference to `self` across the
+            // potentially blocking filesystem read so WebView rebuilds release old handlers immediately.
             let effectiveMaxBytes: Int
-            if currentUsage.distinctCount >= currentLimits.maxImageCount || currentUsage.totalBytes > curTotalLimit {
-                effectiveMaxBytes = -1
-            } else {
-                let remainingBudget = max(0, curTotalLimit - currentUsage.totalBytes)
-                effectiveMaxBytes = min(currentReserved, min(maxReadBytes, min(curPerImageLimit, remainingBudget)))
+            do {
+                guard let handler = self else { return }
+                handler.stateLock.lock()
+                let stillCurrent = handler.isGenerationLiveLocked(generation) && handler.inFlightTasksByKey[groupKey]?.id == groupID
+                let currentUsage = handler.aggregateUsageLocked(for: generation, excluding: canonicalPath)
+                let currentLimits = handler.activeLimits
+                let currentReserved = handler.reservedBytesByKey[groupKey] ?? reserved
+                handler.stateLock.unlock()
+                guard stillCurrent else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
+                    }
+                    return
+                }
+                let curTotalLimit = Int(min(currentLimits.maxTotalBytes, UInt64(Int.max)))
+                let curPerImageLimit = Int(min(currentLimits.maxImageBytes, UInt64(Int.max)))
+                if currentUsage.distinctCount >= currentLimits.maxImageCount || currentUsage.totalBytes > curTotalLimit {
+                    effectiveMaxBytes = -1
+                } else {
+                    let remainingBudget = max(0, curTotalLimit - currentUsage.totalBytes)
+                    effectiveMaxBytes = min(currentReserved, min(maxReadBytes, min(curPerImageLimit, remainingBudget)))
+                }
             }
 
             let result: Result<Data, Error>
@@ -878,33 +971,34 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
             // Immediately drop data buffer if all waiters were cancelled before hopping to main queue.
             if isCancelled() {
-                DispatchQueue.main.async {
-                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
+                DispatchQueue.main.async { [weak self] in
+                    self?.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
                 }
                 return
             }
 
+            guard let handler = self else { return }
             // Store payload inside the group's cancellable holder under `stateLock` so a stop() or
             // generation change immediately releases `Data` BEFORE freeing the budget (S2-10).
-            self.stateLock.lock()
-            guard self.isGenerationLiveLocked(generation),
-                  let liveGroup = self.inFlightTasksByKey[groupKey],
+            handler.stateLock.lock()
+            guard handler.isGenerationLiveLocked(generation),
+                  let liveGroup = handler.inFlightTasksByKey[groupKey],
                   liveGroup.id == groupID,
                   !liveGroup.waiters.isEmpty else {
-                self.stateLock.unlock()
-                DispatchQueue.main.async {
-                    self.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
+                handler.stateLock.unlock()
+                DispatchQueue.main.async { [weak self] in
+                    self?.releaseInFlightIfCancelled(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
                 }
                 return
             }
             if case .success(let data) = result {
-                self.reservedBytesByKey[groupKey] = max(self.reservedBytesByKey[groupKey] ?? 0, data.count)
+                handler.reservedBytesByKey[groupKey] = max(handler.reservedBytesByKey[groupKey] ?? 0, data.count)
             }
             payloadHolder.result = result
-            self.stateLock.unlock()
+            handler.stateLock.unlock()
 
-            DispatchQueue.main.async {
-                self.completeInFlight(
+            DispatchQueue.main.async { [weak self] in
+                self?.completeInFlight(
                     canonicalPath: canonicalPath,
                     generation: generation,
                     groupID: groupID,
@@ -914,28 +1008,25 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             }
         }
 
-        // Schedule immediately if a worker slot is available; otherwise queue in bounded FIFO order
-        // so the 5th+ healthy image waits for a slot instead of immediately failing ETIMEDOUT (Q17-08).
-        // Recheck group liveness under `stateLock` before acquiring/enqueueing (Q20-09).
-        stateLock.lock()
-        guard isGenerationLiveLocked(generation),
-              let liveGroup = inFlightTasksByKey[groupKey],
-              liveGroup.id == groupID,
-              !liveGroup.waiters.isEmpty else {
-            stateLock.unlock()
+        // Schedule immediately if a global worker slot is available; otherwise queue in bounded FIFO order
+        // so the 5th+ healthy image waits for a slot instead of immediately failing ETIMEDOUT (Q17-08, R53 Q-05).
+        // Recheck group liveness before acquiring/enqueueing (Q20-09).
+        guard isGroupLive(generation: generation, canonicalPath: canonicalPath, groupID: groupID) else {
             return
         }
-        let startImmediately = tryAcquirePhysicalReadSlotLocked(for: generation, groupID: groupID)
-        if !startImmediately {
-            pendingPhysicalReads.append(PendingPhysicalRead(
-                generation: generation,
-                canonicalPath: canonicalPath,
-                groupID: groupID,
-                queue: workerQueue,
-                execute: runPhysicalRead
-            ))
-        }
-        stateLock.unlock()
+        let pendingItem = LocalSchemePhysicalReadPool.PendingRead(
+            handlerID: capturedHandlerID,
+            generation: generation,
+            canonicalPath: canonicalPath,
+            groupID: groupID,
+            queue: workerQueue,
+            handler: self,
+            isLive: { [weak self] in
+                self?.isGroupLive(generation: generation, canonicalPath: canonicalPath, groupID: groupID) ?? false
+            },
+            execute: runPhysicalRead
+        )
+        let startImmediately = pool.acquireOrEnqueue(pendingItem)
         if startImmediately {
             workerQueue.async(execute: runPhysicalRead)
         }
@@ -943,6 +1034,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private func timeoutInFlightGroup(canonicalPath: String, generation: Int, groupID: UUID) {
         let groupKey = GenerationPathKey(generation: generation, canonicalPath: canonicalPath)
+        let pool = physicalPoolForTesting
         stateLock.lock()
         guard isGenerationLiveLocked(generation),
               let group = inFlightTasksByKey[groupKey],
@@ -954,18 +1046,13 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         group.payloadHolder.clear()
         inFlightTasksByKey.removeValue(forKey: groupKey)
         reservedBytesByKey.removeValue(forKey: groupKey)
-        // Evict any queued pending entry for this expired group immediately so canceled/expired
-        // reads never accumulate in `pendingPhysicalReads` during a worker stall (Q20-09).
-        pendingPhysicalReads.removeAll {
-            $0.generation == generation && $0.canonicalPath == canonicalPath && $0.groupID == groupID
-        }
-        // R51 Q-01: Retire a stalled in-flight physical read to the bounded stalled quarantine so
-        // queued and subsequent healthy image reads are never starved by a hung volume!
-        retireActivePhysicalReadToStalledLocked(groupID: groupID)
         let waiters = group.waiters
-        let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
-        dispatchPendingReads(readyPending)
+
+        pool.removePending(handlerID: handlerID, generation: generation, canonicalPath: canonicalPath, groupID: groupID)
+        // R51 Q-01 & R53 Q-05: Retire a stalled in-flight physical read to the global bounded
+        // stalled quarantine so queued and subsequent healthy image reads are never starved!
+        pool.retireActiveToStalled(groupID: groupID)
 
         let timeoutError = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
         if !waiters.isEmpty {
@@ -989,6 +1076,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private func releaseInFlightIfCancelled(canonicalPath: String, generation: Int, groupID: UUID) {
         let groupKey = GenerationPathKey(generation: generation, canonicalPath: canonicalPath)
+        let pool = physicalPoolForTesting
         stateLock.lock()
         guard isGenerationLiveLocked(generation),
               let group = inFlightTasksByKey[groupKey],
@@ -1000,16 +1088,11 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         group.payloadHolder.clear()
         inFlightTasksByKey.removeValue(forKey: groupKey)
         reservedBytesByKey.removeValue(forKey: groupKey)
-        pendingPhysicalReads.removeAll {
-            $0.generation == generation && $0.canonicalPath == canonicalPath && $0.groupID == groupID
-        }
-        // R51 Q-01: Retire a stalled in-flight physical read to the bounded stalled quarantine so
-        // queued and subsequent healthy image reads are never starved by a hung volume!
-        retireActivePhysicalReadToStalledLocked(groupID: groupID)
         let waiters = group.waiters
-        let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
-        dispatchPendingReads(readyPending)
+
+        pool.removePending(handlerID: handlerID, generation: generation, canonicalPath: canonicalPath, groupID: groupID)
+        pool.retireActiveToStalled(groupID: groupID)
 
         for entry in waiters {
             stateLock.lock()
@@ -1151,6 +1234,8 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
         let key = ObjectIdentifier(urlSchemeTask)
+        let pool = physicalPoolForTesting
+        var retiredGroup: (generation: Int, canonicalPath: String, groupID: UUID)?
         stateLock.lock()
         pendingGenerationCancelledTasks.removeValue(forKey: key)
         deliveringWaiters.removeValue(forKey: key)
@@ -1164,16 +1249,22 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                     group.payloadHolder.clear()
                     inFlightTasksByKey.removeValue(forKey: groupKey)
                     reservedBytesByKey.removeValue(forKey: groupKey)
-                    // Evict any queued pending entry for this stopped group immediately (Q20-09).
-                    pendingPhysicalReads.removeAll {
-                        $0.generation == stopped.generation && $0.canonicalPath == stopped.canonicalPath && $0.groupID == stopped.groupID
-                    }
+                    retiredGroup = (stopped.generation, stopped.canonicalPath, stopped.groupID)
                 } else {
                     inFlightTasksByKey[groupKey] = group
                 }
             }
         }
         stateLock.unlock()
+        if let retiredGroup {
+            pool.removePending(
+                handlerID: handlerID,
+                generation: retiredGroup.generation,
+                canonicalPath: retiredGroup.canonicalPath,
+                groupID: retiredGroup.groupID
+            )
+            pool.retireActiveToStalled(groupID: retiredGroup.groupID)
+        }
     }
 
     func resolveFilePath(from url: URL) -> String {

@@ -26,7 +26,7 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
         self.diagnostics = diagnostics
         self.restorationManager = restorationManager
         self.activeDocumentURLProvider = activeDocumentURLProvider
-        self.clearPending = clearPending ?? { restorationManager.clearUpdatePending() }
+        self.clearPending = clearPending ?? { _ = restorationManager.clearUpdatePendingBounded() }
         super.init()
     }
 
@@ -52,18 +52,20 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
         handleInstallHandoff()
     }
 
-    internal func handleInstallHandoff() {
+    @discardableResult
+    internal func handleInstallHandoff() -> Bool {
         diagnostics.event(.installHandoff)
-        // Capture one eligible currently open document at install handoff; if no document is open,
-        // clear stale targets and skip pending restoration so a previously failed open is never retried (H9-15).
+        // Capture one eligible currently open document at install handoff and commit the
+        // `(lastOpenedFilePath, pendingUpdate)` pair as one bounded off-main operation so a
+        // stalled preferences daemon never freezes Sparkle handoff (H9-15, R53 Q-01).
         if let activeURL = activeDocumentURLProvider(), activeURL.isFileURL {
-            restorationManager.saveLastOpenedFile(url: activeURL)
-            restorationManager.markUpdatePending()
-            hasReachedInstallHandoff = true
+            let committed = restorationManager.commitUpdateHandoff(activeURL: activeURL)
+            hasReachedInstallHandoff = committed
+            return committed
         } else {
-            restorationManager.clearLastOpenedFile()
-            restorationManager.clearUpdatePending()
+            let cleared = restorationManager.commitUpdateHandoff(activeURL: nil)
             hasReachedInstallHandoff = false
+            return cleared
         }
     }
 
