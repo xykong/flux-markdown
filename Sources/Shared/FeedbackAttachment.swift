@@ -2360,19 +2360,42 @@ actor FeedbackAttachmentCoordinator {
         Self.incrementRevocationGeneration(for: incident)
     }
 
-    private func acquire(_ incident: UUID) async {
+    /// Cancellation-aware per-incident serialization wait so closing a window or cancelling a
+    /// queued revocation/discard/upload/association immediately unregisters its waiter and throws
+    /// `CancellationError` instead of executing destructive work after a prior operation finishes (R48 F-02).
+    private func acquireCancellable(_ incident: UUID) async throws {
+        try Task.checkCancellation()
         if !busyIncidents.contains(incident) {
             busyIncidents.insert(incident)
             return
         }
         let waiterID = UUID()
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            activeQueues[incident, default: []].append(AcquireWaiter(
-                id: waiterID,
-                resumeSuccess: { cont.resume() },
-                resumeFailure: { _ in cont.resume() }
-            ))
-            onAcquireWaiterQueuedForTesting?(incident)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                if !self.busyIncidents.contains(incident) {
+                    self.busyIncidents.insert(incident)
+                    cont.resume(returning: ())
+                    return
+                }
+                self.activeQueues[incident, default: []].append(AcquireWaiter(
+                    id: waiterID,
+                    resumeSuccess: { cont.resume(returning: ()) },
+                    resumeFailure: { cont.resume(throwing: $0) }
+                ))
+                self.onAcquireWaiterQueuedForTesting?(incident)
+            }
+        } onCancel: {
+            Task {
+                await self.cancelQueuedWaiter(incident: incident, waiterID: waiterID, error: CancellationError())
+            }
+        }
+        if Task.isCancelled {
+            release(incident)
+            throw CancellationError()
         }
     }
 
@@ -2426,6 +2449,10 @@ actor FeedbackAttachmentCoordinator {
             Task {
                 await self.cancelQueuedWaiter(incident: incident, waiterID: waiterID, error: CancellationError())
             }
+        }
+        if Task.isCancelled {
+            release(incident)
+            throw CancellationError()
         }
     }
 
@@ -2631,9 +2658,11 @@ actor FeedbackAttachmentCoordinator {
     /// OR any temporarily unreadable (permission/I/O error) folder that still holds the only remote
     /// deletion capability (H6-06, H10-01).
     func discardCorruptLocalJob(incident: UUID) async throws -> FeedbackAttachmentRevokeOutcome {
+        try Task.checkCancellation()
         advanceRevocationGeneration(for: incident)
-        await acquire(incident)
+        try await acquireCancellable(incident)
         defer { release(incident) }
+        try Task.checkCancellation()
 
         enum DiscardInspectOutcome {
             case removed
@@ -2678,7 +2707,7 @@ actor FeedbackAttachmentCoordinator {
         allowReplacementUpload: Bool = false,
         now: @escaping () -> Date = Date.init
     ) async throws -> FeedbackAttachmentReceipt {
-        await acquire(incident)
+        try await acquireCancellable(incident)
         defer { release(incident) }
 
         try Task.checkCancellation()
@@ -2943,13 +2972,15 @@ actor FeedbackAttachmentCoordinator {
         client: FeedbackAttachmentClient,
         now: () -> Date = Date.init
     ) async throws -> FeedbackAttachmentRevokeOutcome {
+        try Task.checkCancellation()
         // Advance revocation generation immediately when Delete begins so any concurrent
         // background resource verification in an open review window aborts before staging (H03).
         advanceRevocationGeneration(for: incident)
-        await acquire(incident)
+        try await acquireCancellable(incident)
         defer { release(incident) }
 
         for _ in 0..<4 {
+            try Task.checkCancellation()
             // Read capability metadata ONLY so corrupt/unreadable document.txt NEVER blocks deletion!
             guard let job = try FeedbackAttachmentJob.loadMetadataIfPresent(incident) else {
                 advanceRevocationGeneration(for: incident)
@@ -2967,6 +2998,7 @@ actor FeedbackAttachmentCoordinator {
                 if let hook = beforeStagedRemoveHook {
                     await hook()
                 }
+                try Task.checkCancellation()
                 if try FeedbackAttachmentJob.removeStagedFolderIfMatching(
                     incident: incident,
                     expectedKey: key,
@@ -2986,9 +3018,11 @@ actor FeedbackAttachmentCoordinator {
                 receipt = saved
                 receiptCameFromJournal = true
             } else if let bytes = try? job.readVerifiedZIP() {
+                try Task.checkCancellation()
                 receipt = try await client.lookup(bytes, key: key)
                 receiptCameFromJournal = false
             } else if let size = job.zipSize, let sha = job.zipSHA256 {
+                try Task.checkCancellation()
                 receipt = try await client.lookup(size: size, sha256: sha, key: key)
                 receiptCameFromJournal = false
             } else {
@@ -2996,6 +3030,7 @@ actor FeedbackAttachmentCoordinator {
             }
 
             if let receipt {
+                try Task.checkCancellation()
                 let deleteStatus = try await client.deleteDetailed(receipt)
                 // R40 F-02: When DELETE returns 404 (the locally cached receipt ID was already gone),
                 // recheck the upload key on the server before marking the job revoked and deleting
@@ -3103,6 +3138,7 @@ actor FeedbackAttachmentCoordinator {
             // Lookup returned 404 for an `.uncertain` / `.uploading` job.
             // Do NOT finalize deletion on a single miss while a previously transmitted POST may still commit,
             // OR while ANY process currently holds the per-job send lease (QS-02)!
+            try Task.checkCancellation()
             let currentNow = now()
             let referenceTime = observedAttemptAt ?? job.created
             let withinCommitWindow = currentNow.timeIntervalSince(referenceTime) < FeedbackAttachmentJob.uncertainCommitGraceSeconds
@@ -3179,10 +3215,16 @@ actor FeedbackAttachmentCoordinator {
     }
 
     func markOpened(incident: UUID, expectedKey: String? = nil) async {
-        await acquire(incident)
+        guard !Task.isCancelled else { return }
+        do {
+            try await acquireCancellable(incident)
+        } catch {
+            return
+        }
         defer { release(incident) }
 
         for _ in 0..<3 {
+            guard !Task.isCancelled else { return }
             guard let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident) else { return }
             if let expectedKey, job.key != expectedKey { return }
             guard !job.opened else { return }
@@ -3210,9 +3252,14 @@ actor FeedbackAttachmentCoordinator {
     }
 
     func associate(incident: UUID, issue: Int, client: FeedbackAttachmentClient = FeedbackAttachmentClient()) async {
-        guard issue > 0 else { return }
-        await acquire(incident)
+        guard issue > 0, !Task.isCancelled else { return }
+        do {
+            try await acquireCancellable(incident)
+        } catch {
+            return
+        }
         defer { release(incident) }
+        guard !Task.isCancelled else { return }
 
         guard let initialJob = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident),
               initialJob.effectiveUploadState == .uploaded,
@@ -3238,6 +3285,7 @@ actor FeedbackAttachmentCoordinator {
             return
         }
         defer { lease.release() }
+        guard !Task.isCancelled else { return }
 
         guard let job = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident),
               job.effectiveUploadState == .uploaded,

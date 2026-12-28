@@ -732,8 +732,11 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
         let groupID = UUID()
         let payloadHolder = DeliveryPayloadHolder()
-        let maxReadBytes = min(perImageLimit, totalLimit - usageWithoutPath.totalBytes)
         let reserved = max(estimatedBytes, committedBytesByKey[groupKey] ?? 0)
+        // R48 F-03: Cap each worker's read allocation to its own locked byte reservation so
+        // concurrent files that grow in place after authorization can never multiply memory usage
+        // above `totalLimit` before post-read revision rejection fires.
+        let maxReadBytes = min(reserved, min(perImageLimit, totalLimit - usageWithoutPath.totalBytes))
         let timeoutSeconds = readTimeoutForTesting ?? defaultReadTimeoutSeconds
         let timeoutWorkItem = DispatchWorkItem { [weak self] in
             self?.timeoutInFlightGroup(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
@@ -793,6 +796,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             let stillCurrent = self.isGenerationLiveLocked(generation) && self.inFlightTasksByKey[groupKey]?.id == groupID
             let currentUsage = self.aggregateUsageLocked(for: generation, excluding: canonicalPath)
             let currentLimits = self.activeLimits
+            let currentReserved = self.reservedBytesByKey[groupKey] ?? reserved
             self.stateLock.unlock()
 
             guard stillCurrent else {
@@ -808,7 +812,8 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             if currentUsage.distinctCount >= currentLimits.maxImageCount || currentUsage.totalBytes > curTotalLimit {
                 effectiveMaxBytes = -1
             } else {
-                effectiveMaxBytes = min(maxReadBytes, min(curPerImageLimit, curTotalLimit - currentUsage.totalBytes))
+                let remainingBudget = max(0, curTotalLimit - currentUsage.totalBytes)
+                effectiveMaxBytes = min(currentReserved, min(maxReadBytes, min(curPerImageLimit, remainingBudget)))
             }
 
             let result: Result<Data, Error>

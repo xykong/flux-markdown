@@ -68,14 +68,27 @@ struct AuthorizedLocalResource: Equatable, Hashable, Sendable {
         verifyRevision: Bool = true,
         shouldCancel: (() -> Bool)? = nil
     ) throws -> Data {
-        let result = try BoundedFileReader.readSecure(
-            relativeTo: trustedRootURL,
-            relativeComponents: relativeComponents,
-            maxBytes: maxBytes,
-            expectedIdentity: identity,
-            expectedRootIdentity: rootIdentity,
-            shouldCancel: shouldCancel
-        )
+        guard maxBytes >= 0 else { throw CocoaError(.fileReadTooLarge) }
+        if verifyRevision && size > UInt64(maxBytes) {
+            throw CocoaError(.fileReadTooLarge)
+        }
+        // R48 F-03: Never allocate beyond the authorized metadata size when revision verification
+        // is active, so files that grow in place after authorization are rejected without reading
+        // up to the caller's full aggregate budget.
+        let boundedReadLimit = verifyRevision ? min(maxBytes, Int(min(size, UInt64(Int.max)))) : maxBytes
+        let result: (data: Data, identity: FileIdentity, stat: stat, postStat: stat)
+        do {
+            result = try BoundedFileReader.readSecure(
+                relativeTo: trustedRootURL,
+                relativeComponents: relativeComponents,
+                maxBytes: boundedReadLimit,
+                expectedIdentity: identity,
+                expectedRootIdentity: rootIdentity,
+                shouldCancel: shouldCancel
+            )
+        } catch let error as CocoaError where error.code == .fileReadTooLarge && verifyRevision && size <= UInt64(maxBytes) {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         // Always require in-read pre/post stability and complete byte count so torn or
         // concurrently rewritten images can never be published from a mixed revision (Q22-26).
         let preSize = result.stat.st_size >= 0 ? UInt64(result.stat.st_size) : UInt64.max

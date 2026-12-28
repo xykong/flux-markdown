@@ -3230,6 +3230,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.setDeleteActionableStatusError(ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly."))
                     self.updateSubmitAvailability()
                 }
+            } catch is CancellationError {
+                guard !self.isClosed else { return }
+                let fresh = await self.inspectMetadataOffMain(incidentID)
+                guard !self.isClosed else { return }
+                self.cachedMetadataInspection = fresh
+                self.applyDeleteJobBinding(from: fresh, forceRebind: false)
+                self.refreshAttachmentInfoFromPersistedState()
             } catch FeedbackAttachmentError.transientReadError {
                 let fresh = await self.inspectMetadataOffMain(incidentID)
                 guard !self.isClosed else { return }

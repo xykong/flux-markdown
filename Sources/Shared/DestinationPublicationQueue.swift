@@ -196,6 +196,21 @@ final class DestinationPublicationQueue {
             self.uptimeProvider = uptimeProvider
         }
 
+        func cancel() {
+            lock.lock()
+            guard resolved == nil else {
+                lock.unlock()
+                return
+            }
+            resolved = .some(nil)
+            let toSignal = waiters
+            waiters = 0
+            lock.unlock()
+            for _ in 0..<toSignal {
+                semaphore.signal()
+            }
+        }
+
         func fulfill(_ value: String?, enforceDeadline: Bool = true) {
             lock.lock()
             guard resolved == nil else {
@@ -387,6 +402,7 @@ final class DestinationPublicationQueue {
     )
     private var nextSequence: UInt64 = 0
     private var inFlightTickets = Set<UInt64>()
+    private var activeKeyBoxByTicket: [UInt64: KeyBox] = [:]
     private var queuesByKey: [String: DispatchQueue] = [:]
     private var pendingCountByKey: [String: Int] = [:]
     private var highWaterByKey: [String: UInt64] = [:]
@@ -911,12 +927,14 @@ final class DestinationPublicationQueue {
     func cancelTicket(_ ticket: Ticket, outcome: PublicationOutcome = .cancelled) {
         ticket.expectationBox.cancel()
         lock.lock()
+        let activeKeyBox = activeKeyBoxByTicket.removeValue(forKey: ticket.sequence)
         if inFlightTickets.remove(ticket.sequence) != nil {
             recordOutcomeLocked(outcome)
         }
         pruneHighWaterLocked()
         let waiters = takeDrainWaitersIfIdleLocked()
         lock.unlock()
+        activeKeyBox?.cancel()
         notifyDrainedWaiters(waiters)
     }
 
@@ -951,6 +969,10 @@ final class DestinationPublicationQueue {
         let mySeq = ticket.sequence
         let rawPathKey = url.standardizedFileURL.path
         lock.lock()
+        if ticket.expectationBox.isCancelled || !inFlightTickets.contains(mySeq) {
+            lock.unlock()
+            return ticket
+        }
         let alreadySupersededAtEnqueue = mySeq < (enqueuedHighWaterByRawPath[rawPathKey] ?? 0)
         if mySeq > (enqueuedHighWaterByRawPath[rawPathKey] ?? 0) {
             enqueuedHighWaterByRawPath[rawPathKey] = mySeq
@@ -975,10 +997,23 @@ final class DestinationPublicationQueue {
 
         resolveQueue.async { [weak self] in
             guard let self else {
-                execute({ true }, expectationBox.immediateValue ?? .captureTimedOut, nil, { _, _ in })
+                if !expectationBox.isCancelled {
+                    execute({ true }, expectationBox.immediateValue ?? .captureTimedOut, nil, { _, _ in })
+                }
                 return
             }
+            let isTicketCancelled: () -> Bool = {
+                self.lock.lock()
+                let cancelled = expectationBox.isCancelled || !self.inFlightTickets.contains(mySeq)
+                self.lock.unlock()
+                return cancelled
+            }
             let settleTimedOutTicket: () -> Void = {
+                // R48 F-01: Never invoke `execute` or record a timeout failure for a ticket that
+                // was already retired via `cancelTicket(_:)`.
+                if isTicketCancelled() {
+                    return
+                }
                 // H26-01, Q29-24 & QS-03: Wait for the caller's once-only `done` cleanup completion
                 // (even when `execute` dispatches asynchronously onto `ioQueue`) BEFORE retiring
                 // the ticket and waking drain waiters so flush never reports drained while a
@@ -992,14 +1027,19 @@ final class DestinationPublicationQueue {
                     finishLock.unlock()
                     guard let self else { return }
                     self.lock.lock()
-                    self.inFlightTickets.remove(mySeq)
-                    self.recordOutcomeLocked(.failed)
+                    if self.inFlightTickets.remove(mySeq) != nil {
+                        self.recordOutcomeLocked(.failed)
+                    }
                     self.pruneHighWaterLocked()
                     let waiters = self.takeDrainWaitersIfIdleLocked()
                     self.lock.unlock()
                     self.notifyDrainedWaiters(waiters)
                 }
                 execute({ false }, .captureTimedOut, nil, finishOnce)
+            }
+
+            if isTicketCancelled() {
+                return
             }
 
             let expRemaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
@@ -1010,6 +1050,9 @@ final class DestinationPublicationQueue {
                 ticketExpectation = .captureTimedOut
             } else {
                 ticketExpectation = expectationBox.awaitResult(timeout: expRemaining)
+            }
+            if isTicketCancelled() {
+                return
             }
             if ticketExpectation == .captureTimedOut {
                 settleTimedOutTicket()
@@ -1038,6 +1081,17 @@ final class DestinationPublicationQueue {
                 return
             }
             let keyBox = KeyBox(deadlineUptime: deadlineUptime)
+            self.lock.lock()
+            if expectationBox.isCancelled || !self.inFlightTickets.contains(mySeq) {
+                self.lock.unlock()
+                self.keyLookupCapLock.lock()
+                self.activePhysicalKeyLookups = max(0, self.activePhysicalKeyLookups - 1)
+                self.keyLookupCapLock.unlock()
+                return
+            }
+            self.activeKeyBoxByTicket[mySeq] = keyBox
+            self.lock.unlock()
+
             self.keyResolveQueue.async { [weak self] in
                 let computed = resolver?(url) ?? Self.canonicalDestinationKey(for: url, volumeCaseSensitiveOverride: caseOverride)
                 if let self {
@@ -1047,12 +1101,22 @@ final class DestinationPublicationQueue {
                 }
                 keyBox.fulfill(computed, enforceDeadline: true)
             }
-            guard let destKey = keyBox.awaitResult(timeout: keyRemaining) else {
+            let resolvedDestKey = keyBox.awaitResult(timeout: keyRemaining)
+
+            self.lock.lock()
+            self.activeKeyBoxByTicket.removeValue(forKey: mySeq)
+            // R48 F-01: Recheck BOTH `expectationBox.isCancelled` and `inFlightTickets` membership
+            // under `self.lock` AFTER key resolution returns so a ticket cancelled during a slow
+            // canonical lookup can never update high-water/pending counts or execute a late write.
+            if expectationBox.isCancelled || !self.inFlightTickets.contains(mySeq) {
+                self.lock.unlock()
+                return
+            }
+            guard let destKey = resolvedDestKey else {
+                self.lock.unlock()
                 settleTimedOutTicket()
                 return
             }
-
-            self.lock.lock()
             let existingHigh = self.highWaterByKey[destKey] ?? 0
             if alreadySupersededAtEnqueue || mySeq < existingHigh {
                 self.lock.unlock()
@@ -1067,8 +1131,9 @@ final class DestinationPublicationQueue {
                     finished = true
                     finishLock.unlock()
                     self.lock.lock()
-                    self.inFlightTickets.remove(mySeq)
-                    self.recordOutcomeLocked(.superseded)
+                    if self.inFlightTickets.remove(mySeq) != nil {
+                        self.recordOutcomeLocked(.superseded)
+                    }
                     self.pruneHighWaterLocked()
                     let waiters = self.takeDrainWaitersIfIdleLocked()
                     self.lock.unlock()
@@ -1099,10 +1164,26 @@ final class DestinationPublicationQueue {
 
             destQueue.async { [weak self] in
                 guard let self else {
-                    execute({ true }, ticketExpectation, nil, { _, _ in })
+                    if !expectationBox.isCancelled {
+                        execute({ true }, ticketExpectation, nil, { _, _ in })
+                    }
                     return
                 }
                 self.lock.lock()
+                if expectationBox.isCancelled || !self.inFlightTickets.contains(mySeq) {
+                    let remaining = (self.pendingCountByKey[destKey] ?? 1) - 1
+                    if remaining <= 0 {
+                        self.pendingCountByKey.removeValue(forKey: destKey)
+                        self.queuesByKey.removeValue(forKey: destKey)
+                    } else {
+                        self.pendingCountByKey[destKey] = remaining
+                    }
+                    self.pruneHighWaterLocked()
+                    let waiters = self.takeDrainWaitersIfIdleLocked()
+                    self.lock.unlock()
+                    self.notifyDrainedWaiters(waiters)
+                    return
+                }
                 let priorSelfPublished = self.lastPublishedRevisionByKey[destKey].flatMap { entry in
                     mySeq <= entry.validThroughSequence ? entry.revision : nil
                 }
@@ -1146,8 +1227,9 @@ final class DestinationPublicationQueue {
                 } else {
                     self.pendingCountByKey[destKey] = remaining
                 }
-                self.inFlightTickets.remove(mySeq)
-                self.recordOutcomeLocked(reportedOutcome)
+                if self.inFlightTickets.remove(mySeq) != nil {
+                    self.recordOutcomeLocked(reportedOutcome)
+                }
                 self.pruneHighWaterLocked()
                 let waiters = self.takeDrainWaitersIfIdleLocked()
                 self.lock.unlock()
