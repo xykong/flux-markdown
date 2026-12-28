@@ -1,10 +1,25 @@
 import Darwin
 import Foundation
 
-// R44 F-28: Report ordinary assertion, unzip timeout, and fixture failures as structured errors
-// so defer cleanup always executes and the process exits cleanly with non-zero status (no trap).
+// R44 F-28 & R48 F-03: Report ordinary assertion, unzip timeout, interruption, and unresolved
+// process-group failures as structured errors so defer cleanup runs and exit codes distinguish
+// unresolved ownership (125) from clean failures (1) or quiesced signal exits (128+sig).
 private struct FollowUpTestFailure: Error {
     let message: String
+    let exitCode: Int32
+    let unresolvedOwnership: Bool
+
+    init(message: String, exitCode: Int32 = 1, unresolvedOwnership: Bool = false) {
+        self.message = message
+        self.exitCode = exitCode
+        self.unresolvedOwnership = unresolvedOwnership
+    }
+}
+
+private var gFollowUpInterruptedSignal: sig_atomic_t = 0
+
+private func followUpSignalHandler(_ sig: Int32) {
+    gFollowUpInterruptedSignal = sig
 }
 
 private func check(_ value: @autoclosure () throws -> Bool, _ message: String) throws {
@@ -20,9 +35,9 @@ private func requireURL(_ raw: String, _ label: String) throws -> URL {
     return url
 }
 
-// B23-37 & B26-37: Verify ZIP via monotonic posix_spawn process-group supervisor with bounded
-// TERM/KILL/reap, computing the absolute monotonic deadline BEFORE launch and checking elapsed
-// time on the successful reap path too so a late successful exit still returns (124, timedOut=true)!
+// B23-37, B26-37 & R48 F-03: Verify ZIP via monotonic posix_spawn process-group supervisor with
+// bounded TERM/KILL/reap, observing latched termination signals so interruption always drives the
+// group reap routine and surfaces unresolved ownership (125, unresolved=true) when draining fails!
 private func waitForBoundedProcess(
     deadlineNanos mainDl: UInt64,
     nowNanos: () -> UInt64,
@@ -30,7 +45,8 @@ private func waitForBoundedProcess(
     pollReap: () -> (reaped: Bool, statusValid: Bool, rawStatus: Int32),
     groupAlive: () -> Bool,
     sendTerm: () -> Void,
-    sendKill: () -> Void
+    sendKill: () -> Void,
+    isInterrupted: () -> Int32 = { 0 }
 ) -> (status: Int32, timedOut: Bool, unresolved: Bool) {
     func offsetDeadline(_ sec: TimeInterval) -> UInt64 {
         let (dl, ovf) = nowNanos().addingReportingOverflow(UInt64(max(0.05, sec) * 1_000_000_000.0))
@@ -40,6 +56,7 @@ private func waitForBoundedProcess(
     var reapedStatusValid = false
     var rawStatus: Int32 = 0
     var timedOut = false
+    var interruptedSig: Int32 = 0
 
     func pollOnce() -> Bool {
         if reaped { return true }
@@ -54,6 +71,11 @@ private func waitForBoundedProcess(
     }
 
     while true {
+        let sig = isInterrupted()
+        if sig != 0 {
+            interruptedSig = sig
+            break
+        }
         if pollOnce() {
             if nowNanos() > mainDl {
                 timedOut = true
@@ -83,6 +105,9 @@ private func waitForBoundedProcess(
     }
     if !reaped || groupAlive() {
         return (125, timedOut, true)
+    }
+    if interruptedSig != 0 {
+        return (128 + interruptedSig, false, false)
     }
     if timedOut || nowNanos() > mainDl {
         return (124, true, false)
@@ -153,6 +178,25 @@ private func runBoundedUnzipVerify(
     defer { for p in envp { if let p { free(p) } } }
 
     var pid: pid_t = 0
+    gFollowUpInterruptedSignal = 0
+    let handledSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP]
+    var previousActions: [(Int32, sigaction)] = []
+    for sig in handledSignals {
+        var newAct = sigaction()
+        newAct.__sigaction_u.__sa_handler = followUpSignalHandler
+        sigemptyset(&newAct.sa_mask)
+        newAct.sa_flags = 0 // No SA_RESTART so blocking syscalls return EINTR promptly.
+        var oldAct = sigaction()
+        if sigaction(sig, &newAct, &oldAct) == 0 {
+            previousActions.append((sig, oldAct))
+        }
+    }
+    defer {
+        for (sig, var oldAct) in previousActions {
+            _ = sigaction(sig, &oldAct, nil)
+        }
+    }
+
     try check(posix_spawn(&pid, unzipPath, &fa, &attr, &argv, &envp) == 0 && pid > 0, "posix_spawn unzip failed")
     return waitForBoundedProcess(
         deadlineNanos: resolvedDl,
@@ -172,7 +216,8 @@ private func runBoundedUnzipVerify(
         },
         groupAlive: { kill(-pid, 0) == 0 || errno == EPERM },
         sendTerm: { _ = kill(-pid, SIGTERM) },
-        sendKill: { _ = kill(-pid, SIGKILL) }
+        sendKill: { _ = kill(-pid, SIGKILL) },
+        isInterrupted: { Int32(gFollowUpInterruptedSignal) }
     )
 }
 
@@ -315,11 +360,55 @@ private func runFeedbackFollowUpChecks() throws {
         try check(lateRes.status == 124 && lateRes.timedOut && !lateRes.unresolved, "late successful reap after deadline must report 124 and timedOut=true")
     }
 
+    // R48 F-03 self-test: interruption latches signal and drives TERM -> KILL -> reap (and reports unresolved=true on failed drain).
+    do {
+        var fakeClock: UInt64 = 1_000_000_000
+        let deadline: UInt64 = fakeClock + 5_000_000_000
+        var termCount = 0
+        var killCount = 0
+        var killed = false
+        let intRes = waitForBoundedProcess(
+            deadlineNanos: deadline,
+            nowNanos: { fakeClock },
+            sleepStep: { fakeClock += UInt64($0 * 1_000_000_000.0) },
+            pollReap: { killed ? (true, true, SIGKILL) : (false, false, 0) },
+            groupAlive: { !killed },
+            sendTerm: { termCount += 1; fakeClock += 1_100_000_000 },
+            sendKill: { killCount += 1; killed = true },
+            isInterrupted: { SIGINT }
+        )
+        try check(termCount == 1 && killCount == 1 && intRes.status == 128 + SIGINT && !intRes.unresolved, "interrupted wait must drive TERM -> KILL and return 128+sig when reaped")
+
+        var unresolvedClock: UInt64 = 1_000_000_000
+        let stuckRes = waitForBoundedProcess(
+            deadlineNanos: unresolvedClock + 5_000_000_000,
+            nowNanos: { unresolvedClock },
+            sleepStep: { unresolvedClock += UInt64($0 * 1_000_000_000.0) },
+            pollReap: { (false, false, 0) },
+            groupAlive: { true },
+            sendTerm: { unresolvedClock += 1_100_000_000 },
+            sendKill: { unresolvedClock += 1_600_000_000 },
+            isInterrupted: { SIGTERM }
+        )
+        try check(stuckRes.status == 125 && stuckRes.unresolved, "unreapable interrupted group must return status=125 unresolved=true")
+    }
+
     let unzipBin = env["FLUX_TEST_FEEDBACK_FOLLOWUP_UNZIP_BIN"].flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/bin/unzip"
     let unzipRes = try runBoundedUnzipVerify(zipPath: zip.path, unzipPath: unzipBin, timeout: unzipTimeout)
     if unzipRes.unresolved {
         preserveRoot = true
-        throw FollowUpTestFailure(message: "unzip -t left unresolved process group; preserved \(root.path)")
+        throw FollowUpTestFailure(
+            message: "unzip -t left unresolved process group; preserved \(root.path)",
+            exitCode: 125,
+            unresolvedOwnership: true
+        )
+    }
+    if unzipRes.status >= 128 {
+        throw FollowUpTestFailure(
+            message: "unzip -t interrupted by signal \(unzipRes.status - 128) (process group reaped cleanly)",
+            exitCode: unzipRes.status,
+            unresolvedOwnership: false
+        )
     }
     try check(!unzipRes.timedOut, "unzip -t timed out")
     try check(unzipRes.status == 0, "ZIP passes system unzip CRC and directory verification")
@@ -355,13 +444,24 @@ private func runFeedbackFollowUpChecks() throws {
     try check(unchanged == snapshot.source, "original not modified")
 }
 
+private func markFollowUpProbeQuiescedIfRequested() {
+    guard let markerPath = ProcessInfo.processInfo.environment["FLUX_TEST_FEEDBACK_FOLLOWUP_QUIESCED_MARKER"],
+          !markerPath.isEmpty else { return }
+    try? "quiesced\n".write(toFile: markerPath, atomically: true, encoding: .utf8)
+}
+
 do {
     try runFeedbackFollowUpChecks()
+    markFollowUpProbeQuiescedIfRequested()
     print("PASS feedback association, durable click-only unread, exact links, bounded ZIP and resource selection")
 } catch let err as FollowUpTestFailure {
+    if !err.unresolvedOwnership {
+        markFollowUpProbeQuiescedIfRequested()
+    }
     fputs("FAIL feedback follow-up: \(err.message)\n", stderr)
-    exit(1)
+    exit(err.exitCode)
 } catch {
+    markFollowUpProbeQuiescedIfRequested()
     fputs("FAIL feedback follow-up: \(error)\n", stderr)
     exit(1)
 }

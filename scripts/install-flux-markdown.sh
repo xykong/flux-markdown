@@ -1780,6 +1780,85 @@ cleanup_verified_vendor_stage_dir() {
     ' -- "$sdir" "$sdir_id" "$target_app" "$owner_uid" "$staged_id" "$bak_id" "$allow_prev_backup"
 }
 
+# R48 F-01: Write a durable 0600 retained-staging audit record (outside the `.flux-install.*` glob)
+# whenever terminal journal retirement preserves a verified staging directory due to ambiguous or
+# foreign entries (rc=2). Fails closed if the record cannot be durably persisted.
+record_retained_stage_audit_vendor() {
+    local txn_path="$1"
+    local sdir="$2"
+    local sdir_id="${3:-}"
+    local target_app="${4:-$target}"
+    local retired_phase="${5:-rollback}"
+    local clean_rc="${6:-2}"
+    local owner_uid="${7:-}"
+    local tx_id="${8:-}"
+    local staged_id="${9:-}"
+    local bak_id="${10:-}"
+    if [ "${FLUX_TEST_FAIL_RETAINED_STAGE_RECORD:-0}" = "1" ]; then
+        printf 'Injected failure writing retained-staging audit record for %s.\n' "$sdir" >&2
+        return 1
+    fi
+    /usr/bin/perl -MJSON::PP -MFile::Basename -MFcntl=:DEFAULT -e '
+        use strict;
+        use warnings;
+        my ($txn_path, $sdir, $sdir_id, $target_app, $phase, $clean_rc, $owner_uid, $tx_id, $staged_id, $bak_id) = @ARGV;
+        my $dir = dirname($txn_path);
+        my $base = basename($sdir || "stage");
+        $base =~ s/[^A-Za-z0-9._-]+/_/g;
+        $base =~ s/^\.+//;
+        $base = "stage" if $base eq "";
+        my $record_path = "$dir/.flux-retained-stage-$base.json";
+        my $tmp_path = "$dir/.flux-retained-stage-$base.tmp.$$";
+        if (-l $record_path || (-e $record_path && !-f $record_path)) {
+            warn "Refusing to overwrite non-regular retained-stage audit path $record_path.\n";
+            exit 1;
+        }
+        my $payload = encode_json({
+            schema_version => 1,
+            writer => "vendor",
+            retained_stage_dir => $sdir,
+            retained_stage_dir_id => $sdir_id,
+            reason => "ambiguous_or_unverified_stage_entries",
+            cleanup_exit_code => int($clean_rc),
+            retired_phase => $phase,
+            target_app => $target_app,
+            tx_id => $tx_id,
+            owner_uid => $owner_uid,
+            staged_id => $staged_id,
+            backup_id => $bak_id,
+            retired_at_epoch => time(),
+        }) . "\n";
+        sysopen(my $fh, $tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0600) or do {
+            warn "Could not create temp retained-stage audit record $tmp_path ($!).\n";
+            exit 1;
+        };
+        my $written = syswrite($fh, $payload);
+        if (!defined($written) || $written != length($payload)) {
+            close($fh);
+            unlink($tmp_path);
+            warn "Short write persisting retained-stage audit record $tmp_path.\n";
+            exit 1;
+        }
+        eval { require IO::Handle; $fh->sync(); };
+        close($fh) or do {
+            unlink($tmp_path);
+            warn "Close failed persisting retained-stage audit record $tmp_path ($!).\n";
+            exit 1;
+        };
+        if (!rename($tmp_path, $record_path)) {
+            unlink($tmp_path);
+            warn "Could not publish retained-stage audit record $record_path ($!).\n";
+            exit 1;
+        }
+        if (opendir(my $dh, $dir)) {
+            eval { require IO::Handle; my $dfd = fileno($dh); if (defined $dfd) { open(my $dfh, "<&=", $dfd); $dfh->sync() if $dfh; close($dfh) if $dfh; } };
+            closedir($dh);
+        }
+        warn "Recorded retained staging directory audit trail at $record_path (stage=$sdir, rc=$clean_rc).\n";
+        exit 0;
+    ' -- "$txn_path" "$sdir" "$sdir_id" "$target_app" "$retired_phase" "$clean_rc" "$owner_uid" "$tx_id" "$staged_id" "$bak_id"
+}
+
 restore_ql_election_if_changed() {
     local active_work="${1:-$work}"
     local ledger_file="${2:-$active_work/ql-changes.json}"
@@ -2754,6 +2833,11 @@ JXA_TXN
         elif [ "$clean_rc" -ne 0 ] && [ -n "$rec_stage_dir" ] && { [ -e "$rec_stage_dir/previous.app" ] || [ -L "$rec_stage_dir/previous.app" ]; }; then
             printf 'Committed staging directory %s still holds previous.app and could not be verified clean (rc=%s); retaining %s and cleanup journal %s.\n' "$rec_stage_dir" "$clean_rc" "$rec_stage_dir" "$txn_file" >&2
             return 1
+        elif [ "$clean_rc" -ne 0 ]; then
+            if ! record_retained_stage_audit_vendor "$txn_file" "$rec_stage_dir" "$rec_stage_dir_id" "$target" "committed" "$clean_rc" "$rec_uid" "$rec_tx_id" "$rec_staged_id" "$rec_backup_id"; then
+                printf 'Failed to persist retained-staging audit record for committed transaction %s (rc=%s); retaining cleanup journal.\n' "$txn_file" "$clean_rc" >&2
+                return 1
+            fi
         fi
         if ! rm -f "$txn_file"; then
             printf 'Could not retire committed transaction journal %s.\n' "$txn_file" >&2
@@ -3144,6 +3228,11 @@ JXA_TXN_RB_FB
         if [ "$clean_rc" -eq 3 ] || [ "$clean_rc" -eq 4 ]; then
             printf 'Owned staging cleanup failed or stage identity mismatched during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
+        elif [ "$clean_rc" -ne 0 ]; then
+            if ! record_retained_stage_audit_vendor "$txn_file" "$rec_stage_dir" "$rec_stage_dir_id" "$target" "rollback" "$clean_rc" "$rec_uid" "$rec_tx_id" "$rec_staged_id" "$rec_backup_id"; then
+                printf 'Failed to persist retained-staging audit record during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
+                return 1
+            fi
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
             kill -KILL $$
@@ -3936,6 +4025,11 @@ JXA_RIP_CMP
         if [ "$clean_rc" -eq 3 ] || [ "$clean_rc" -eq 4 ]; then
             printf 'Owned staging cleanup failed or stage identity mismatched after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
+        elif [ "$clean_rc" -ne 0 ]; then
+            if ! record_retained_stage_audit_vendor "$txn_file" "$rec_stage_dir" "$rec_stage_dir_id" "$target" "rollback" "$clean_rc" "$rec_uid" "$rec_tx_id" "$rec_staged_id" "$rec_backup_id"; then
+                printf 'Failed to persist retained-staging audit record after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
+                return 1
+            fi
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
             kill -KILL $$

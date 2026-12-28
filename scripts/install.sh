@@ -1665,22 +1665,22 @@ except OSError as exc:
     raise SystemExit(3)
 if os.path.islink(stage_dir) or not os.path.isdir(stage_dir):
     sys.stderr.write(f"⚠️  Staging path {stage_dir} is not a private directory; retaining untouched.\n")
-    raise SystemExit(2)
+    raise SystemExit(4)
 if os.path.realpath(os.path.dirname(os.path.abspath(stage_dir))) != os.path.realpath(os.path.dirname(os.path.abspath(target_app))):
     sys.stderr.write(f"⚠️  Staging directory {stage_dir} lies outside target parent; retaining untouched.\n")
-    raise SystemExit(2)
+    raise SystemExit(4)
 if not os.path.basename(stage_dir).startswith(".flux-dev-install."):
     sys.stderr.write(f"⚠️  Staging directory {stage_dir} has unexpected prefix; retaining untouched.\n")
-    raise SystemExit(2)
+    raise SystemExit(4)
 if stage_dir_id and f"{st.st_dev}:{st.st_ino}" != stage_dir_id:
     sys.stderr.write(
         f"⚠️  Staging directory {stage_dir} changed identity ({st.st_dev}:{st.st_ino} != {stage_dir_id}); retaining replacement untouched.\n"
     )
-    raise SystemExit(2)
+    raise SystemExit(4)
 cur_uid = os.getuid()
 if st.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != st.st_uid):
     sys.stderr.write(f"⚠️  Staging directory {stage_dir} ownership mismatch (uid={st.st_uid}); retaining untouched.\n")
-    raise SystemExit(2)
+    raise SystemExit(4)
 def dev_ino(p: str) -> str:
     try:
         s = os.lstat(p)
@@ -1813,6 +1813,75 @@ if os.path.lexists(stage_dir):
 sys.stderr.write(f"ℹ️  Cleaned verified staging directory {stage_dir}.\n")
 raise SystemExit(0)
 PY_DEV_STAGE_CLEAN
+}
+
+# R48 F-01: Write a durable 0600 retained-staging audit record (outside the `.flux-dev-install.*` glob)
+# whenever terminal journal retirement preserves a verified staging directory due to ambiguous or
+# foreign entries (rc=2). Fails closed if the record cannot be durably persisted.
+record_retained_stage_audit_dev() {
+    local txn_path="$1"
+    local sdir="$2"
+    local sdir_id="${3:-}"
+    local target_app="${4:-$TARGET_APP}"
+    local retired_phase="${5:-rollback}"
+    local clean_rc="${6:-2}"
+    local owner_uid="${7:-}"
+    local tx_id="${8:-}"
+    local staged_id="${9:-}"
+    local bak_id="${10:-}"
+    if [ "${FLUX_TEST_FAIL_RETAINED_STAGE_RECORD:-0}" = "1" ]; then
+        echo "❌ Injected failure writing retained-staging audit record for $sdir." >&2
+        return 1
+    fi
+    python3 - "$txn_path" "$sdir" "$sdir_id" "$target_app" "$retired_phase" "$clean_rc" "$owner_uid" "$tx_id" "$staged_id" "$bak_id" <<'PY_DEV_RETAINED_AUDIT'
+import json, os, re, sys, tempfile, time
+txn_path, sdir, sdir_id, target_app, phase, clean_rc, owner_uid, tx_id, staged_id, bak_id = sys.argv[1:11]
+parent_dir = os.path.dirname(os.path.abspath(txn_path))
+base = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(sdir or "stage")).lstrip(".") or "stage"
+record_path = os.path.join(parent_dir, f".flux-retained-stage-{base}.json")
+if os.path.islink(record_path) or (os.path.exists(record_path) and not os.path.isfile(record_path)):
+    sys.stderr.write(f"❌ Refusing to overwrite non-regular retained-stage audit path {record_path}.\n")
+    raise SystemExit(1)
+payload = {
+    "schema_version": 1,
+    "writer": "dev",
+    "retained_stage_dir": sdir,
+    "retained_stage_dir_id": sdir_id,
+    "reason": "ambiguous_or_unverified_stage_entries",
+    "cleanup_exit_code": int(clean_rc),
+    "retired_phase": phase,
+    "target_app": target_app,
+    "tx_id": tx_id,
+    "owner_uid": owner_uid,
+    "staged_id": staged_id,
+    "backup_id": bak_id,
+    "retired_at_epoch": int(time.time()),
+}
+fd, tmp_path = tempfile.mkstemp(prefix=f".flux-retained-stage-{base}.", suffix=".tmp", dir=parent_dir)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, record_path)
+    try:
+        dfd = os.open(parent_dir, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+except BaseException as exc:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    sys.stderr.write(f"❌ Failed to persist retained-stage audit record {record_path}: {exc}\n")
+    raise SystemExit(1)
+sys.stderr.write(f"ℹ️  Recorded retained staging directory audit trail at {record_path} (stage={sdir}, rc={clean_rc}).\n")
+PY_DEV_RETAINED_AUDIT
 }
 
 restore_ql_election() {
@@ -2952,7 +3021,7 @@ reconcile_interrupted_install_txn() {
     fi
     local rec_exports=""
     if ! rec_exports=$(python3 - "$TXN_FILE" "$TARGET_APP" "$QL_USER_COMMIT_STATE_FILE" "$QUARANTINE_JOURNAL_FILE" <<'PY_TXN_REC'
-import ctypes, fcntl, json, os, plistlib, re, shutil, shlex, signal, stat, sys, tempfile
+import ctypes, fcntl, json, os, plistlib, re, shutil, shlex, signal, stat, sys, tempfile, time
 from pathlib import Path
 
 txn_path, target_app, commit_state_path = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
@@ -3096,24 +3165,24 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
         return 3
     if os.path.islink(stage_dir) or not os.path.isdir(stage_dir):
         sys.stderr.write(f"⚠️  Prior staging path {stage_dir} is not a private directory; retaining untouched.\n")
-        return 2
+        return 4
     if os.path.realpath(os.path.dirname(os.path.abspath(stage_dir))) != os.path.realpath(os.path.dirname(os.path.abspath(target_app))):
         sys.stderr.write(f"⚠️  Prior staging directory {stage_dir} lies outside target parent; retaining untouched.\n")
-        return 2
+        return 4
     if not os.path.basename(stage_dir).startswith(".flux-dev-install."):
         sys.stderr.write(f"⚠️  Prior staging directory {stage_dir} has unexpected prefix; retaining untouched.\n")
-        return 2
+        return 4
     if stage_dir_id and f"{st.st_dev}:{st.st_ino}" != stage_dir_id:
         sys.stderr.write(
             f"⚠️  Prior staging directory {stage_dir} changed identity ({st.st_dev}:{st.st_ino} != {stage_dir_id}); retaining untouched.\n"
         )
-        return 2
+        return 4
     cur_uid = os.getuid()
     if st.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != st.st_uid):
         sys.stderr.write(
             f"⚠️  Prior staging directory {stage_dir} ownership mismatch (uid={st.st_uid}); retaining untouched.\n"
         )
-        return 2
+        return 4
     known_files = {
         "FluxMarkdown.app",
         "ql-prefs-snapshot.json",
@@ -3452,9 +3521,60 @@ if phase == "committed":
                     except OSError:
                         pass
                     raise
+    def _record_retained_stage_audit(retired_phase: str, clean_code: int) -> None:
+        if os.environ.get("FLUX_TEST_FAIL_RETAINED_STAGE_RECORD") == "1":
+            sys.exit(f"❌ Injected failure writing retained-staging audit record for {stage_dir}; retaining {txn_path}.")
+        parent_dir = os.path.dirname(os.path.abspath(str(txn_path)))
+        base = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(stage_dir or "stage")).lstrip(".") or "stage"
+        record_path = os.path.join(parent_dir, f".flux-retained-stage-{base}.json")
+        if os.path.islink(record_path) or (os.path.exists(record_path) and not os.path.isfile(record_path)):
+            sys.exit(f"❌ Refusing to overwrite non-regular retained-stage audit path {record_path}; retaining {txn_path}.")
+        payload = {
+            "schema_version": 1,
+            "writer": "dev",
+            "retained_stage_dir": stage_dir,
+            "retained_stage_dir_id": stage_dir_id,
+            "reason": "ambiguous_or_unverified_stage_entries",
+            "cleanup_exit_code": int(clean_code),
+            "retired_phase": retired_phase,
+            "target_app": target_app,
+            "tx_id": rec_tx_id,
+            "owner_uid": owner_uid_str,
+            "staged_id": staged_id,
+            "backup_id": bak_id,
+            "retired_at_epoch": int(time.time()),
+        }
+        fd_r, tmp_r = tempfile.mkstemp(prefix=f".flux-retained-stage-{base}.", suffix=".tmp", dir=parent_dir)
+        try:
+            os.fchmod(fd_r, 0o600)
+            with os.fdopen(fd_r, "w", encoding="utf-8") as fh_r:
+                fh_r.write(json.dumps(payload, sort_keys=True) + "\n")
+                fh_r.flush()
+                os.fsync(fh_r.fileno())
+            os.replace(tmp_r, record_path)
+            try:
+                dfd = os.open(parent_dir, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        except BaseException as exc:
+            try:
+                os.unlink(tmp_r)
+            except OSError:
+                pass
+            sys.exit(f"❌ Failed to persist retained-stage audit record {record_path} ({exc}); retaining {txn_path}.")
+        sys.stderr.write(f"ℹ️  Recorded retained staging directory audit trail at {record_path} (stage={stage_dir}, rc={clean_code}).\n")
+
     clean_rc = cleanup_verified_stage_dir(allow_previous_backup=(init_state == "present" and bool(bak_id)))
-    if clean_rc == 3:
-        sys.exit(f"❌ Owned staging cleanup failed for committed transaction {txn_path}; retaining cleanup journal.")
+    if clean_rc in (3, 4):
+        sys.exit(f"❌ Owned staging cleanup failed or stage identity mismatched for committed transaction {txn_path} (rc={clean_rc}); retaining cleanup journal.")
+    if clean_rc != 0 and stage_dir and os.path.lexists(os.path.join(stage_dir, "previous.app")):
+        sys.exit(f"❌ Committed staging directory {stage_dir} still holds previous.app and could not be verified clean (rc={clean_rc}); retaining {stage_dir} and cleanup journal {txn_path}.")
+    if clean_rc != 0:
+        _record_retained_stage_audit("committed", clean_rc)
     try:
         txn_path.unlink()
     except FileNotFoundError:
@@ -3569,8 +3689,54 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
                 sys.exit(f"❌ Refusing to retire journal {txn_path}: rollback slot {rb_slot_done} failed quarantined removal verification.")
         if cleanup_stage_if_done:
             clean_rc = cleanup_verified_stage_dir(allow_previous_backup=False)
-            if clean_rc == 3:
-                sys.exit(f"❌ Owned staging cleanup failed during rollback retirement; retaining cleanup journal {txn_path}.")
+            if clean_rc in (3, 4):
+                sys.exit(f"❌ Owned staging cleanup failed or stage identity mismatched during rollback retirement (rc={clean_rc}); retaining cleanup journal {txn_path}.")
+            if clean_rc != 0:
+                if os.environ.get("FLUX_TEST_FAIL_RETAINED_STAGE_RECORD") == "1":
+                    sys.exit(f"❌ Injected failure writing retained-staging audit record for {stage_dir}; retaining {txn_path}.")
+                parent_dir = os.path.dirname(os.path.abspath(str(txn_path)))
+                base = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(stage_dir or "stage")).lstrip(".") or "stage"
+                record_path = os.path.join(parent_dir, f".flux-retained-stage-{base}.json")
+                if os.path.islink(record_path) or (os.path.exists(record_path) and not os.path.isfile(record_path)):
+                    sys.exit(f"❌ Refusing to overwrite non-regular retained-stage audit path {record_path}; retaining {txn_path}.")
+                payload = {
+                    "schema_version": 1,
+                    "writer": "dev",
+                    "retained_stage_dir": stage_dir,
+                    "retained_stage_dir_id": stage_dir_id,
+                    "reason": "ambiguous_or_unverified_stage_entries",
+                    "cleanup_exit_code": int(clean_rc),
+                    "retired_phase": "rollback",
+                    "target_app": target_app,
+                    "tx_id": rec_tx_id,
+                    "owner_uid": owner_uid_str,
+                    "staged_id": staged_id,
+                    "backup_id": bak_id,
+                    "retired_at_epoch": int(time.time()),
+                }
+                fd_r, tmp_r = tempfile.mkstemp(prefix=f".flux-retained-stage-{base}.", suffix=".tmp", dir=parent_dir)
+                try:
+                    os.fchmod(fd_r, 0o600)
+                    with os.fdopen(fd_r, "w", encoding="utf-8") as fh_r:
+                        fh_r.write(json.dumps(payload, sort_keys=True) + "\n")
+                        fh_r.flush()
+                        os.fsync(fh_r.fileno())
+                    os.replace(tmp_r, record_path)
+                    try:
+                        dfd = os.open(parent_dir, os.O_RDONLY)
+                        try:
+                            os.fsync(dfd)
+                        finally:
+                            os.close(dfd)
+                    except OSError:
+                        pass
+                except BaseException as exc:
+                    try:
+                        os.unlink(tmp_r)
+                    except OSError:
+                        pass
+                    sys.exit(f"❌ Failed to persist retained-stage audit record {record_path} ({exc}); retaining {txn_path}.")
+                sys.stderr.write(f"ℹ️  Recorded retained staging directory audit trail at {record_path} (stage={stage_dir}, rc={clean_rc}).\n")
         if os.environ.get("FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP") == "1":
             os._exit(137)
         if os.environ.get("FLUX_TEST_FAIL_TXN_UNLINK") == "1":
@@ -4570,12 +4736,19 @@ PY_PERSIST_SUP_ROLES
             echo "❌ Failed to persist terminal rollback completion record $TXN_FILE; retaining $TXN_STAGE_DIR and replay inputs." >&2
             return 1
         fi
-        # B22-01 & B22-11: Use ONE shared ownership/identity/contents-verified stage cleanup helper!
+        # B22-01, B22-11 & R48 F-01: Use ONE shared ownership/identity/contents-verified stage
+        # cleanup helper, retain the journal on failure or identity mismatch (rc=3/4), and record
+        # a durable retained-staging audit trail before retiring the journal on rc=2!
         local post_stage_rc=0
         cleanup_verified_dev_stage_dir "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_OWNER_UID" "$TXN_STAGED_ID" "$TXN_BACKUP_ID" 0 || post_stage_rc=$?
-        if [ "$post_stage_rc" -eq 3 ]; then
-            echo "❌ Owned staging cleanup failed after rollback recovery; retaining cleanup journal $TXN_FILE." >&2
+        if [ "$post_stage_rc" -eq 3 ] || [ "$post_stage_rc" -eq 4 ]; then
+            echo "❌ Owned staging cleanup failed or stage identity mismatched after rollback recovery (rc=$post_stage_rc); retaining cleanup journal $TXN_FILE." >&2
             return 1
+        elif [ "$post_stage_rc" -ne 0 ]; then
+            if ! record_retained_stage_audit_dev "$TXN_FILE" "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TARGET_APP" "rollback" "$post_stage_rc" "$TXN_OWNER_UID" "${TXN_TX_ID:-}" "$TXN_STAGED_ID" "$TXN_BACKUP_ID"; then
+                echo "❌ Failed to persist retained-staging audit record after rollback recovery (rc=$post_stage_rc); retaining cleanup journal $TXN_FILE." >&2
+                return 1
+            fi
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
             kill -KILL $$

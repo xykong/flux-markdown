@@ -3,11 +3,35 @@
 
 import json
 import math
+import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 RESULTS_DIR = Path(__file__).parent / "results"
+_ISO8601_UTC_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def parse_iso8601_utc_timestamp(ts: object, label: str) -> str:
+    """R48 F-05: Strictly validate an ISO-8601 timezone-aware timestamp and return its UTC YYYY-MM-DD date."""
+    if not isinstance(ts, str) or not ts or ts != ts.strip():
+        raise ValueError(f"{label}: missing or non-string 'meta.timestamp'")
+    m = _ISO8601_UTC_RE.fullmatch(ts)
+    if not m:
+        raise ValueError(f"{label}: malformed ISO-8601 'meta.timestamp': {ts!r}")
+    base, frac, tz = m.groups()
+    frac_part = f".{(frac + '000000')[:6]}" if frac else ""
+    tz_part = "+00:00" if tz == "Z" else tz
+    try:
+        parsed = datetime.fromisoformat(f"{base}{frac_part}{tz_part}")
+    except ValueError as exc:
+        raise ValueError(f"{label}: invalid calendar/clock 'meta.timestamp' {ts!r}: {exc}")
+    if parsed.tzinfo is None:
+        raise ValueError(f"{label}: timezone-naive 'meta.timestamp': {ts!r}")
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%d")
 
 
 def load(path: Path) -> dict:
@@ -57,8 +81,7 @@ def validate_and_index_results(payload: object, label: str) -> tuple[str, str, d
     layer = meta.get("layer")
     if not isinstance(layer, str) or not layer.strip():
         raise ValueError(f"{label}: missing or empty 'meta.layer'")
-    ts = meta.get("timestamp")
-    ts_str = ts[:10] if isinstance(ts, str) and len(ts) >= 10 else "unknown"
+    ts_str = parse_iso8601_utc_timestamp(meta.get("timestamp"), label)
     results = payload.get("results")
     if not isinstance(results, list) or len(results) == 0:
         raise ValueError(f"{label}: 'results' must be a non-empty list")

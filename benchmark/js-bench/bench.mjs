@@ -19,8 +19,8 @@
 
 import { createServer } from 'http';
 import { randomBytes } from 'crypto';
-import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, linkSync } from 'fs';
-import { resolve, dirname, extname } from 'path';
+import { readFileSync, readdirSync, realpathSync, statSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, linkSync } from 'fs';
+import { resolve, dirname, extname, relative, isAbsolute, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -43,20 +43,58 @@ const MIME_TYPES = {
   '.png': 'image/png',
 };
 
-function startDistServer(rootDir) {
+function isContainedWithinRoot(realRoot, candidatePath) {
+  const rel = relative(realRoot, candidatePath);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+export function startDistServer(rootDir) {
+  const realRoot = realpathSync(rootDir);
   return new Promise((resolveServer, rejectServer) => {
     const server = createServer((req, res) => {
-      const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+      const rawPath = (req.url || '/').split('?')[0];
+      let urlPath;
+      try {
+        urlPath = decodeURIComponent(rawPath);
+      } catch {
+        res.writeHead(400);
+        res.end('Bad Request');
+        return;
+      }
+      if (urlPath.includes('\0')) {
+        res.writeHead(400);
+        res.end('Bad Request');
+        return;
+      }
       const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
-      const fullPath = resolve(rootDir, rel);
-      if (!fullPath.startsWith(rootDir) || !existsSync(fullPath)) {
+      const candidatePath = resolve(realRoot, rel);
+      if (!isContainedWithinRoot(realRoot, candidatePath)) {
         res.writeHead(404);
         res.end('Not Found');
         return;
       }
-      const mime = MIME_TYPES[extname(fullPath).toLowerCase()] || 'application/octet-stream';
-      res.writeHead(200, { 'Content-Type': mime });
-      res.end(readFileSync(fullPath));
+      let realCandidate;
+      try {
+        realCandidate = realpathSync(candidatePath);
+        if (!isContainedWithinRoot(realRoot, realCandidate) || !statSync(realCandidate).isFile()) {
+          res.writeHead(404);
+          res.end('Not Found');
+          return;
+        }
+      } catch {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      try {
+        const body = readFileSync(realCandidate);
+        const mime = MIME_TYPES[extname(realCandidate).toLowerCase()] || 'application/octet-stream';
+        res.writeHead(200, { 'Content-Type': mime });
+        res.end(body);
+      } catch {
+        res.writeHead(404);
+        res.end('Not Found');
+      }
     });
     server.on('error', rejectServer);
     server.listen(0, '127.0.0.1', () => {

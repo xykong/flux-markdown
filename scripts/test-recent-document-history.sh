@@ -21,8 +21,9 @@ PY_VAL_TO
 WORK=$(umask 077 && mktemp -d)
 ID="com.xykong.history-test.$(uuidgen | tr '[:upper:]' '[:lower:]')"
 PROBE_UNRESOLVED=0
+PROBE_OWNERSHIP_UNCONFIRMED=0
 cleanup() {
-  if [ "$PROBE_UNRESOLVED" -eq 0 ]; then
+  if [ "$PROBE_UNRESOLVED" -eq 0 ] && [ "$PROBE_OWNERSHIP_UNCONFIRMED" -eq 0 ]; then
     defaults delete "$ID" 2>/dev/null || true
     defaults delete "$ID.system" 2>/dev/null || true
     # R47 F-03: Remove only this run's disposable per-bundle-ID sharedfilelist artifacts so
@@ -33,7 +34,7 @@ cleanup() {
     fi
     rm -rf "$WORK"
   else
-    echo "WARN: recent-document probe left unresolved process group; preserving $WORK and test domains ($ID, $ID.system)." >&2
+    echo "WARN: recent-document probe left unresolved or unconfirmed process group; preserving $WORK and test domains ($ID, $ID.system)." >&2
   fi
 }
 trap cleanup EXIT
@@ -60,13 +61,33 @@ run_probe_bounded() {
   else
     mode_args=(--mock-system-store "$WORK/mock-system-recents.json")
   fi
+  local quiesced_marker="$WORK/.probe-quiesced"
+  rm -f "$quiesced_marker"
+  # R48 F-02: Mark probe process-group ownership active BEFORE launch and clear ONLY after
+  # the supervisor affirmatively confirms the launched process group is completely quiesced.
+  PROBE_OWNERSHIP_UNCONFIRMED=1
   local rc=0
-  python3 - "$PROBE_TIMEOUT" "$out_file" "$APP/Contents/MacOS/HistoryProbe" "${mode_args[@]}" "$@" <<'PY_SUP_PROBE' || rc=$?
+  python3 - "$PROBE_TIMEOUT" "$out_file" "$quiesced_marker" "$APP/Contents/MacOS/HistoryProbe" "${mode_args[@]}" "$@" <<'PY_SUP_PROBE' || rc=$?
 import os, signal, subprocess, sys, time
 
 timeout_s = float(sys.argv[1])
 out_path = sys.argv[2]
-cmd = sys.argv[3:]
+quiesced_marker = sys.argv[3]
+cmd = sys.argv[4:]
+
+class _SupervisorInterrupted(BaseException):
+    def __init__(self, signum: int):
+        super().__init__(f"interrupted by signal {signum}")
+        self.signum = signum
+
+def _on_signal(signum, _frame):
+    raise _SupervisorInterrupted(signum)
+
+for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    try:
+        signal.signal(_sig, _on_signal)
+    except (OSError, ValueError):
+        pass
 
 def group_alive(pgid: int) -> bool:
     try:
@@ -80,6 +101,13 @@ def group_alive(pgid: int) -> bool:
         return False
 
 def reap_group(proc: subprocess.Popen, pgid: int) -> bool:
+    # Temporarily ignore repeat SIGINT/SIGTERM/SIGHUP while driving bounded TERM -> KILL reap
+    # so a second signal cannot abort group cleanup mid-flight.
+    for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(_sig, signal.SIG_IGN)
+        except (OSError, ValueError):
+            pass
     for sig, wait_s in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 2.0)):
         try:
             os.killpg(pgid, sig)
@@ -91,6 +119,13 @@ def reap_group(proc: subprocess.Popen, pgid: int) -> bool:
         if proc.poll() is not None and not group_alive(pgid):
             return True
     return proc.poll() is not None and not group_alive(pgid)
+
+def mark_quiesced() -> None:
+    try:
+        with open(quiesced_marker, "w", encoding="utf-8") as fh:
+            fh.write("quiesced\n")
+    except OSError:
+        pass
 
 env = dict(os.environ)
 env["FLUX_RECENT_DOC_PROBE_TIMEOUT_SECONDS"] = str(timeout_s)
@@ -116,7 +151,23 @@ except subprocess.TimeoutExpired:
     if err:
         sys.stderr.write(err)
     sys.stderr.write(f"FAIL recent-document probe timed out after {timeout_s}s (quiesced={quiesced})\n")
-    raise SystemExit(124 if quiesced else 125)
+    if quiesced:
+        mark_quiesced()
+        raise SystemExit(124)
+    raise SystemExit(125)
+except (KeyboardInterrupt, _SupervisorInterrupted) as exc:
+    signum = exc.signum if isinstance(exc, _SupervisorInterrupted) else signal.SIGINT
+    quiesced = reap_group(proc, pgid)
+    sys.stderr.write(f"FAIL recent-document probe interrupted by signal {signum} (quiesced={quiesced})\n")
+    if quiesced:
+        mark_quiesced()
+        raise SystemExit(128 + signum)
+    raise SystemExit(125)
+except BaseException:
+    quiesced = reap_group(proc, pgid)
+    if quiesced:
+        mark_quiesced()
+    raise
 
 if group_alive(pgid):
     grace_end = min(deadline, time.monotonic() + 0.15)
@@ -127,7 +178,12 @@ if group_alive(pgid):
         if err:
             sys.stderr.write(err)
         sys.stderr.write(f"FAIL recent-document probe left lingering process group (quiesced={quiesced})\n")
+        if quiesced:
+            mark_quiesced()
         raise SystemExit(124 if (quiesced and time.monotonic() >= deadline) else 125)
+
+if proc.poll() is not None and not group_alive(pgid):
+    mark_quiesced()
 
 if time.monotonic() > deadline:
     if err:
@@ -141,7 +197,9 @@ with open(out_path, "w", encoding="utf-8") as fh:
     fh.write(out or "")
 raise SystemExit(proc.returncode)
 PY_SUP_PROBE
-  if [ "$rc" -eq 125 ]; then
+  if [ "$rc" -ne 125 ] && [ -f "$quiesced_marker" ]; then
+    PROBE_OWNERSHIP_UNCONFIRMED=0
+  else
     PROBE_UNRESOLVED=1
   fi
   return "$rc"
