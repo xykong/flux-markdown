@@ -96,6 +96,52 @@ function escapeStyleContent(css: string): string {
 
 const WOFF2_URL_RE = /url\((["']?)([^)"']+\.woff2(?:\?[^)"']*)?)\1\)/gi;
 const cachedBundledFontDataURIs = new Map<string, string>();
+let defaultExportResourceTimeoutMs = 8000;
+
+export function setExportResourceTimeoutForTesting(ms: number | null): void {
+    defaultExportResourceTimeoutMs = ms ?? 8000;
+}
+
+export function clearBundledFontCacheForTesting(): void {
+    cachedBundledFontDataURIs.clear();
+}
+
+async function fetchArrayBufferWithDeadline(
+    url: string,
+    deadlineMs: number,
+    timeoutCode: string,
+    httpErrorCode: string
+): Promise<{ ok: true; response: Response; buffer: ArrayBuffer } | { ok: false; error: string }> {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) {
+        return { ok: false, error: timeoutCode };
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+                controller?.abort();
+                reject(new Error(timeoutCode));
+            }, remaining);
+        });
+        const workPromise = (async (): Promise<{ ok: true; response: Response; buffer: ArrayBuffer } | { ok: false; error: string }> => {
+            const response = await fetch(url, controller ? { signal: controller.signal } : undefined);
+            if (!response.ok) {
+                return { ok: false, error: httpErrorCode };
+            }
+            const buffer = await response.arrayBuffer();
+            return { ok: true, response, buffer };
+        })();
+        workPromise.catch(() => {});
+        return await Promise.race([workPromise, timeoutPromise]);
+    } catch (err) {
+        const msg = err instanceof Error && err.message === timeoutCode ? timeoutCode : httpErrorCode;
+        return { ok: false, error: msg };
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
+}
 
 function isBundledWebFontURL(rawUrl: string): URL | null {
     if (!rawUrl || rawUrl.startsWith('data:')) return null;
@@ -313,7 +359,7 @@ function uint8ToBase64(bytes: Uint8Array): string {
  */
 async function inlineBundledWebFonts(
     cssText: string,
-    timeoutMs = 8000
+    timeoutMs = defaultExportResourceTimeoutMs
 ): Promise<{ css: string; ok: boolean; error?: string }> {
     if (typeof fetch !== 'function') return { css: cssText, ok: true };
     const matches = Array.from(cssText.matchAll(WOFF2_URL_RE));
@@ -343,42 +389,26 @@ async function inlineBundledWebFonts(
             continue;
         }
 
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-            return { css: cssText, ok: false, error: 'font-load-timeout' };
+        const fetched = await fetchArrayBufferWithDeadline(
+            resolved.href,
+            deadline,
+            'font-load-timeout',
+            'font-load-failed'
+        );
+        if (!fetched.ok) {
+            return { css: cssText, ok: false, error: fetched.error };
         }
-        const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-            const response = await Promise.race([
-                fetch(resolved.href, controller ? { signal: controller.signal } : undefined),
-                new Promise<never>((_, reject) => {
-                    timer = setTimeout(() => {
-                        controller?.abort();
-                        reject(new Error('font-load-timeout'));
-                    }, remaining);
-                }),
-            ]);
-            if (!response.ok) {
-                return { css: cssText, ok: false, error: 'font-load-failed' };
-            }
-            const buffer = await response.arrayBuffer();
-            if (buffer.byteLength === 0 || buffer.byteLength > maxFontBytes) {
-                return { css: cssText, ok: false, error: 'font-size-invalid' };
-            }
-            if (totalFontBytes + buffer.byteLength > maxTotalFontBytes) {
-                return { css: cssText, ok: false, error: 'font-budget-exceeded' };
-            }
-            totalFontBytes += buffer.byteLength;
-            const dataUri = `data:font/woff2;base64,${uint8ToBase64(new Uint8Array(buffer))}`;
-            cachedBundledFontDataURIs.set(resolved.href, dataUri);
-            replacements.set(rawUrl, dataUri);
-        } catch (err) {
-            const msg = err instanceof Error && err.message === 'font-load-timeout' ? 'font-load-timeout' : 'font-load-failed';
-            return { css: cssText, ok: false, error: msg };
-        } finally {
-            if (timer !== undefined) clearTimeout(timer);
+        const { buffer } = fetched;
+        if (buffer.byteLength === 0 || buffer.byteLength > maxFontBytes) {
+            return { css: cssText, ok: false, error: 'font-size-invalid' };
         }
+        if (totalFontBytes + buffer.byteLength > maxTotalFontBytes) {
+            return { css: cssText, ok: false, error: 'font-budget-exceeded' };
+        }
+        totalFontBytes += buffer.byteLength;
+        const dataUri = `data:font/woff2;base64,${uint8ToBase64(new Uint8Array(buffer))}`;
+        cachedBundledFontDataURIs.set(resolved.href, dataUri);
+        replacements.set(rawUrl, dataUri);
     }
 
     if (!replacements.size) return { css: cssText, ok: true };
@@ -482,7 +512,7 @@ function collectBlobImageRefs(
 
 async function materializeBlobImageRefs(
     refs: BlobImageRef[],
-    timeoutMs = 8000
+    timeoutMs = defaultExportResourceTimeoutMs
 ): Promise<{ ok: boolean; error?: string }> {
     if (refs.length === 0) return { ok: true };
     if (typeof fetch !== 'function') {
@@ -503,49 +533,31 @@ async function materializeBlobImageRefs(
             ref.apply(cached + fragment);
             continue;
         }
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-            return { ok: false, error: 'blob-image-timeout' };
+        const fetched = await fetchArrayBufferWithDeadline(
+            baseUrl,
+            deadline,
+            'blob-image-timeout',
+            'blob-image-unavailable'
+        );
+        if (!fetched.ok) {
+            return { ok: false, error: fetched.error };
         }
-        const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-            const response = await Promise.race([
-                fetch(baseUrl, controller ? { signal: controller.signal } : undefined),
-                new Promise<never>((_, reject) => {
-                    timer = setTimeout(() => {
-                        controller?.abort();
-                        reject(new Error('blob-image-timeout'));
-                    }, remaining);
-                }),
-            ]);
-            if (!response.ok) {
-                return { ok: false, error: 'blob-image-unavailable' };
-            }
-            const buffer = await response.arrayBuffer();
-            if (buffer.byteLength === 0 || buffer.byteLength > maxSingleBytes) {
-                return { ok: false, error: 'blob-image-invalid' };
-            }
-            if (totalBytes + buffer.byteLength > maxTotalBytes) {
-                return { ok: false, error: 'blob-image-budget-exceeded' };
-            }
-            totalBytes += buffer.byteLength;
-            const rawMime = (response.headers?.get('content-type') || '').split(';')[0].trim().toLowerCase();
-            const mime = rawMime.startsWith('image/') ? rawMime : 'application/octet-stream';
-            if (!mime.startsWith('image/')) {
-                return { ok: false, error: 'blob-image-unsupported' };
-            }
-            const dataUri = `data:${mime};base64,${uint8ToBase64(new Uint8Array(buffer))}`;
-            cache.set(baseUrl, dataUri);
-            ref.apply(dataUri + fragment);
-        } catch (err) {
-            const msg = err instanceof Error && err.message === 'blob-image-timeout'
-                ? 'blob-image-timeout'
-                : 'blob-image-unavailable';
-            return { ok: false, error: msg };
-        } finally {
-            if (timer !== undefined) clearTimeout(timer);
+        const { response, buffer } = fetched;
+        if (buffer.byteLength === 0 || buffer.byteLength > maxSingleBytes) {
+            return { ok: false, error: 'blob-image-invalid' };
         }
+        if (totalBytes + buffer.byteLength > maxTotalBytes) {
+            return { ok: false, error: 'blob-image-budget-exceeded' };
+        }
+        totalBytes += buffer.byteLength;
+        const rawMime = (response.headers?.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        const mime = rawMime.startsWith('image/') ? rawMime : 'application/octet-stream';
+        if (!mime.startsWith('image/')) {
+            return { ok: false, error: 'blob-image-unsupported' };
+        }
+        const dataUri = `data:${mime};base64,${uint8ToBase64(new Uint8Array(buffer))}`;
+        cache.set(baseUrl, dataUri);
+        ref.apply(dataUri + fragment);
     }
     return { ok: true };
 }
