@@ -17,6 +17,42 @@ else
         TARGET_REPO="xykong/flux-markdown"
         export TARGET_REPO CANONICAL_TARGET_REPO
     }
+    require_unredirected_git_env() {
+        local context="${1:-appcast generation}"
+        local var_name
+        for var_name in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE; do
+            if [ "${!var_name+x}" = "x" ] && [ -n "${!var_name}" ]; then
+                echo "❌ Error: Redirected Git environment variable ${var_name} is not supported during ${context}; unset ${var_name} and run from the target checkout." >&2
+                return 1
+            fi
+        done
+        unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE
+    }
+    require_unredirected_release_checkout() {
+        local expected_root="$1"
+        local context="${2:-appcast generation}"
+        require_unredirected_git_env "$context" || return 1
+        if [ "${GIT_INDEX_FILE+x}" = "x" ] && [ -n "${GIT_INDEX_FILE}" ]; then
+            echo "❌ Error: Redirected Git environment variable GIT_INDEX_FILE is not supported during ${context}." >&2
+            return 1
+        fi
+        local phys_expected phys_cwd git_top phys_top
+        phys_expected=$(cd "$expected_root" && pwd -P) || return 1
+        phys_cwd=$(pwd -P)
+        if [ "$phys_cwd" != "$phys_expected" ]; then
+            echo "❌ Error: ${context} must run from repository root ${phys_expected} (current working directory is ${phys_cwd})." >&2
+            return 1
+        fi
+        git_top=$(git rev-parse --show-toplevel 2>/dev/null) || {
+            echo "❌ Error: Could not resolve Git repository top-level during ${context}." >&2
+            return 1
+        }
+        phys_top=$(cd "$git_top" && pwd -P) || return 1
+        if [ "$phys_top" != "$phys_expected" ] || [ "$phys_top" != "$phys_cwd" ]; then
+            echo "❌ Error: Git top-level (${phys_top}) disagrees with checkout root (${phys_expected}) during ${context}; refusing cross-checkout operation." >&2
+            return 1
+        fi
+    }
     detach_dmg_mount_verified() {
         local mount_point="$1" attempt=1
         [ -n "$mount_point" ] && [ -d "$mount_point" ] || return 0
@@ -38,6 +74,9 @@ else
 fi
 APPCAST_FILE="$PROJECT_ROOT/appcast.xml"
 EXPECTED_FEED_URL="${EXPECTED_FEED_URL:-https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml}"
+# R51 F-03: Reject inherited Git redirection variables immediately before repository resolution,
+# .version reads, or any appcast/digest writes.
+require_unredirected_git_env "appcast generation"
 resolve_canonical_release_repo
 
 REQUIRE_PACKAGED_KEY="${APPCAST_REQUIRE_PACKAGED_KEY:-0}"
@@ -97,6 +136,23 @@ if [ -z "$DMG_FILE" ]; then
     echo "❌ Error: DMG file not specified" >&2
     echo "Usage: $0 <path-to-dmg>" >&2
     exit 1
+fi
+
+# R51 F-03: Bind physical script root, current directory, and Git top-level (for any Git checkout
+# or `--from-tag` invocation) BEFORE reading `.version`, touching appcast, or writing receipts.
+if [ "$REQUIRE_TAG_CHANGELOG" = "1" ] || git -C "$PROJECT_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    require_unredirected_release_checkout "$PROJECT_ROOT" "appcast generation"
+else
+    if [ "${GIT_INDEX_FILE+x}" = "x" ] && [ -n "${GIT_INDEX_FILE}" ]; then
+        echo "❌ Error: Redirected Git environment variable GIT_INDEX_FILE is not supported during appcast generation." >&2
+        exit 1
+    fi
+    PHYS_PROJECT_ROOT=$(cd "$PROJECT_ROOT" && pwd -P)
+    PHYS_CWD=$(pwd -P)
+    if [ "$PHYS_CWD" != "$PHYS_PROJECT_ROOT" ]; then
+        echo "❌ Error: appcast generation must run from repository root ${PHYS_PROJECT_ROOT} (current working directory is ${PHYS_CWD})." >&2
+        exit 1
+    fi
 fi
 
 if [ ! -f "$DMG_FILE" ]; then

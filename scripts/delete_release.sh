@@ -21,6 +21,10 @@ if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 TAG="v$VERSION"
 
+# R51 F-01: Reject redirected Git environments and cross-checkout invocations BEFORE any repo
+# resolution, remote query, lock acquisition, or deletion journal access.
+require_unredirected_release_checkout_or_subdir "$SCRIPT_DIR/.." "release deletion"
+
 resolve_canonical_release_repo
 
 # B20-03: Resolve and bind to the primary repository checkout root once so running delete_release.sh

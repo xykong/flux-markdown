@@ -2177,13 +2177,13 @@ PY_REQ_DEF_IDX
 require_unredirected_git_env() {
     local context="${1:-release operation}"
     local var_name
-    for var_name in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; do
+    for var_name in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE; do
         if [ "${!var_name+x}" = "x" ] && [ -n "${!var_name}" ]; then
             echo "❌ Error: Redirected Git environment variable ${var_name} is not supported during ${context}; unset ${var_name} and run from the target checkout." >&2
             return 1
         fi
     done
-    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE
 }
 
 # R43 F-01: Reject inherited Git repository-redirection environment variables and bind physical
@@ -2222,4 +2222,37 @@ require_unredirected_release_checkout() {
         return 1
     fi
     require_default_git_index_for_repo "$phys_expected" "$context"
+}
+
+# R51 B-01: Variant for scripts that legitimately support invocation from a nested subdirectory
+# of the same checkout (e.g. `cd scripts && ./delete_release.sh`), while still rejecting ALL
+# inherited Git redirection environment variables and cross-checkout invocations.
+require_unredirected_release_checkout_or_subdir() {
+    local expected_root="$1"
+    local context="${2:-release operation}"
+    require_unredirected_git_env "$context" || return 1
+
+    local phys_expected phys_cwd git_top phys_top
+    phys_expected=$(cd "$expected_root" && pwd -P) || {
+        echo "❌ Error: Could not resolve physical repository root for ${context}: ${expected_root}" >&2
+        return 1
+    }
+    phys_cwd=$(pwd -P)
+    if [ "$phys_cwd" != "$phys_expected" ] && [[ "$phys_cwd" != "$phys_expected/"* ]]; then
+        echo "❌ Error: ${context} must run inside checkout ${phys_expected} (current working directory is ${phys_cwd})." >&2
+        return 1
+    fi
+    require_default_git_index_for_repo "$phys_expected" "$context"
+    git_top=$(git rev-parse --show-toplevel 2>/dev/null) || {
+        echo "❌ Error: Could not resolve Git repository top-level during ${context}." >&2
+        return 1
+    }
+    phys_top=$(cd "$git_top" && pwd -P) || {
+        echo "❌ Error: Could not resolve physical Git top-level (${git_top}) during ${context}." >&2
+        return 1
+    }
+    if [ "$phys_top" != "$phys_expected" ]; then
+        echo "❌ Error: Git top-level (${phys_top}) disagrees with checkout root (${phys_expected}) during ${context}; refusing cross-checkout operation." >&2
+        return 1
+    fi
 }

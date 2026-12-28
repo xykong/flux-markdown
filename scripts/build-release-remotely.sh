@@ -9,6 +9,7 @@ source "$SCRIPT_DIR/release-repo-guard.sh"
 # B33-16: Support locked per-identity removal of a confirmed-absent unresolved dispatch token
 # without deleting sibling commits' run IDs stored in the same version's partitioned state file!
 if [ "${1:-}" = "--clear-pending-intent" ]; then
+    require_unredirected_git_env "remote release build cleanup"
     shift
     if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
         echo "Usage: build-release-remotely.sh --clear-pending-intent VERSION COMMIT DISPATCH_TOKEN [REPO]" >&2
@@ -177,6 +178,11 @@ then
     exit 1
 fi
 
+# R51 F-02: Reject redirected Git environments and bind all ref reads, state files, and
+# output paths to the verified physical checkout root BEFORE repository resolution or dispatch.
+require_unredirected_release_checkout "$SCRIPT_DIR/.." "remote release build"
+VERIFIED_CHECKOUT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+
 resolve_canonical_release_repo
 verify_origin_matches_target_repo
 
@@ -191,14 +197,14 @@ if [ -n "$pinned_commit" ]; then
 fi
 expected_version=$(git show "${expected_commit}:.version" | tr -d '[:space:]')
 
-run_state_file="$PWD/build/artifacts/remote-build-run-v${expected_version}.json"
+run_state_file="$VERIFIED_CHECKOUT_ROOT/build/artifacts/remote-build-run-v${expected_version}.json"
 mkdir -p "$(dirname "$run_state_file")"
 
 # B16-05, B18-08, B18-17: Enforce ONE shared monotonic deadline from GitHub repo access preflight
 # through dispatch/reconciliation, watch, metadata read, download, extraction, plist inspection,
 # and release verification; persist a dispatch intent with a unique token BEFORE dispatching so a
 # lost response reconciles cleanly without duplicate builds!
-exec python3 - "$TARGET_REPO" "$ref" "$expected_commit" "$expected_version" "$run_state_file" "$deadline_seconds" "$SCRIPT_DIR/verify-release-entitlements.sh" "$PWD" <<'PY_REMOTE_BUILD'
+exec python3 - "$TARGET_REPO" "$ref" "$expected_commit" "$expected_version" "$run_state_file" "$deadline_seconds" "$SCRIPT_DIR/verify-release-entitlements.sh" "$VERIFIED_CHECKOUT_ROOT" <<'PY_REMOTE_BUILD'
 from __future__ import annotations
 import contextlib
 import datetime

@@ -32,6 +32,33 @@ def loads_unique_json(text: str, *, context: str = 'release manifest') -> object
         sys.exit(f'Malformed or duplicate-key JSON in {context}: {exc}')
 
 
+def _require_unredirected_git_checkout() -> None:
+    """R51: Reject inherited Git redirection variables and verify git top-level equals cwd."""
+    for var_name in (
+        'GIT_DIR',
+        'GIT_WORK_TREE',
+        'GIT_COMMON_DIR',
+        'GIT_OBJECT_DIRECTORY',
+        'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+        'GIT_GRAFT_FILE',
+    ):
+        if os.environ.get(var_name):
+            sys.exit(
+                f'Redirected Git environment variable {var_name} is not supported during '
+                f'release manifest operations; unset {var_name} and run from the target checkout.'
+            )
+    cwd_phys = Path.cwd().resolve()
+    try:
+        top = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], text=True).strip()
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f'Could not resolve Git repository top-level during release manifest operation: {exc}')
+    if Path(top).resolve() != cwd_phys:
+        sys.exit(
+            f'Git top-level ({Path(top).resolve()}) disagrees with current working directory ({cwd_phys}); '
+            'refusing cross-checkout release manifest operation.'
+        )
+
+
 def git_text(*args: str) -> str:
     return subprocess.check_output(['git', *args], text=True).strip()
 
@@ -417,6 +444,7 @@ def verify_portfile_blob(commit_oid: str, version: str, expected_portfile_sha256
 
 
 def main(argv=None) -> int:
+    _require_unredirected_git_checkout()
     args = sys.argv[1:] if argv is None else argv
     if args and args[0] == 'verify-history':
         prep_only = False

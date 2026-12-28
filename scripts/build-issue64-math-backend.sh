@@ -1,10 +1,41 @@
 #!/usr/bin/env bash
 # Developer comparison/rollback artifact; never installs or replaces an app.
 set -euo pipefail
-PROJECT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+PROJECT_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 if [[ $# -ne 2 || ( "$1" != current && "$1" != legacy ) ]]; then
     printf 'Usage: %s current|legacy NEW_OUTPUT_DIRECTORY\n' "$0" >&2
     exit 2
+fi
+# R51 F-05: Reject inherited Git redirection variables and verify physical checkout root BEFORE
+# creating the output directory or recording sourceCommit/profile provenance.
+if [ -f "$SCRIPT_DIR/release-repo-guard.sh" ]; then
+    # shellcheck source=scripts/release-repo-guard.sh
+    source "$SCRIPT_DIR/release-repo-guard.sh"
+    require_unredirected_release_checkout "$PROJECT_ROOT" "math backend build"
+else
+    for _git_var in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE GIT_INDEX_FILE; do
+        if [ "${!_git_var+x}" = "x" ] && [ -n "${!_git_var}" ]; then
+            echo "❌ Error: Redirected Git environment variable ${_git_var} is not supported during math backend build; unset ${_git_var} and run from the target checkout." >&2
+            exit 1
+        fi
+    done
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE GIT_INDEX_FILE
+    _phys_root=$(cd "$PROJECT_ROOT" && pwd -P)
+    _phys_cwd=$(pwd -P)
+    if [ "$_phys_cwd" != "$_phys_root" ]; then
+        echo "❌ Error: math backend build must run from repository root ${_phys_root} (current working directory is ${_phys_cwd})." >&2
+        exit 1
+    fi
+    _git_top=$(git -C "$_phys_root" rev-parse --show-toplevel 2>/dev/null) || {
+        echo "❌ Error: Could not resolve Git repository top-level during math backend build." >&2
+        exit 1
+    }
+    _phys_top=$(cd "$_git_top" && pwd -P)
+    if [ "$_phys_top" != "$_phys_root" ]; then
+        echo "❌ Error: Git top-level (${_phys_top}) disagrees with checkout root (${_phys_root}) during math backend build." >&2
+        exit 1
+    fi
 fi
 PROFILE="$1"
 ARTIFACT=$(python3 - "$PROJECT_ROOT" "$2" <<'PY'

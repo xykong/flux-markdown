@@ -138,6 +138,24 @@ if [ -d "$DMG_OUTPUT" ]; then
     exit 2
 fi
 
+# R51 F-04: Reject redirected Git environments and verify physical script root, cwd, and Git
+# top-level BEFORE acquiring the checkout lock, reading `--commit`/`.version`, or staging outputs.
+require_unredirected_git_env "DMG packaging"
+PROJECT_ROOT=$(cd "$SCRIPT_DIR/.." && pwd -P)
+if [ -n "$PACKAGE_COMMIT" ] || git -C "$PROJECT_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    require_unredirected_release_checkout "$PROJECT_ROOT" "DMG packaging"
+else
+    if [ "${GIT_INDEX_FILE+x}" = "x" ] && [ -n "${GIT_INDEX_FILE}" ]; then
+        echo "❌ Error: Redirected Git environment variable GIT_INDEX_FILE is not supported during DMG packaging." >&2
+        exit 1
+    fi
+    PHYS_CWD=$(pwd -P)
+    if [ "$PHYS_CWD" != "$PROJECT_ROOT" ]; then
+        echo "❌ Error: DMG packaging must run from repository root ${PROJECT_ROOT} (current working directory is ${PHYS_CWD})." >&2
+        exit 1
+    fi
+fi
+
 # Coordinate standalone DMG packaging with release preparation/publication via the shared checkout
 # lock and refuse overwriting a DMG path already bound by a frozen release manifest (B10-04).
 if [ "$HOLDING_LOCK" != "1" ]; then
