@@ -3140,8 +3140,8 @@ JXA_TXN_RB_FB
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
-        if [ "$clean_rc" -ne 0 ]; then
-            printf 'Owned staging cleanup failed or identity mismatch during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
+        if [ "$clean_rc" -eq 3 ]; then
+            printf 'Owned staging cleanup failed during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
@@ -3932,8 +3932,8 @@ JXA_RIP_CMP
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
-        if [ "$clean_rc" -ne 0 ]; then
-            printf 'Owned staging cleanup failed or identity mismatch after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
+        if [ "$clean_rc" -eq 3 ]; then
+            printf 'Owned staging cleanup failed after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
@@ -4278,13 +4278,19 @@ reconcile_interrupted_editor_state() {
         fi
         local post_ok=false
         if [ "$post_rc" -eq 0 ] && [ -s "$post_out" ]; then
-            if /usr/bin/perl -MB -MJSON::PP -e '
+            if /usr/bin/perl -MJSON::PP -e '
                 use strict; use warnings;
-                my ($base_p, $pre_p, $live_p, $want_roles) = @ARGV;
+                use B ();
+                my ($base_p, $live_p, $want_roles, $pre_p) = @ARGV;
                 open(my $bf, "<:raw", $base_p) or exit 1; local $/ = undef; my $base = eval { JSON::PP->new->utf8->decode(<$bf>) }; close($bf);
-                open(my $pf, "<:raw", $pre_p) or exit 1; my $before = eval { JSON::PP->new->utf8->decode(<$pf>) }; close($pf);
                 open(my $lf, "<:raw", $live_p) or exit 1; my $live = eval { JSON::PP->new->utf8->decode(<$lf>) }; close($lf);
-                exit 1 unless ref($base) eq "HASH" && ref($before) eq "HASH" && ref($live) eq "HASH";
+                my $has_pre = (defined($pre_p) && length($pre_p)) ? 1 : 0;
+                my $before;
+                if ($has_pre) {
+                    open(my $pf, "<:raw", $pre_p) or exit 1; $before = eval { JSON::PP->new->utf8->decode(<$pf>) }; close($pf);
+                    exit 1 unless ref($before) eq "HASH";
+                }
+                exit 1 unless ref($base) eq "HASH" && ref($live) eq "HASH";
                 my $self_id = "com.xykong.markdown";
                 my $is_json_str = sub {
                     my ($v) = @_;
@@ -4302,6 +4308,7 @@ reconcile_interrupted_editor_state() {
                 my $check_pair = sub {
                     my ($sv, $prev, $got) = @_;
                     return 0 unless $is_valid_non_self_bid->($got);
+                    return 1 unless $has_pre;
                     (my $sv_t = $sv) =~ s/^\s+|\s+$//g;
                     (my $got_t = $got) =~ s/^\s+|\s+$//g;
                     if (defined($prev) && $is_valid_non_self_bid->($prev)) {
@@ -4312,7 +4319,8 @@ reconcile_interrupted_editor_state() {
                     return (lc($got_t) eq lc($sv_t)) ? 1 : 0;
                 };
                 if ($want_roles eq "true") {
-                    for my $obj ($before, $live) {
+                    my @check_objs = $has_pre ? ($before, $live) : ($live);
+                    for my $obj (@check_objs) {
                         exit 1 unless $is_json_str->($obj->{format}) && $obj->{format} eq "role-handlers";
                         my $sv_o = $obj->{schemaVersion};
                         exit 1 unless defined($sv_o) && !ref($sv_o) && !JSON::PP::is_bool($sv_o) && !(B::svref_2object(\$sv_o)->FLAGS & B::SVf_POK) && $sv_o == 1;
@@ -4323,7 +4331,7 @@ reconcile_interrupted_editor_state() {
                     }
                     my $saved_roles = exists($base->{preEditorRoles}) ? $base->{preEditorRoles} : $base->{roles};
                     exit 1 unless ref($saved_roles) eq "HASH";
-                    my $before_roles = $before->{roles};
+                    my $before_roles = $has_pre ? $before->{roles} : undef;
                     my $live_roles = $live->{roles};
                     for my $uti (keys %$saved_roles) {
                         my $srm = $saved_roles->{$uti};
@@ -4331,13 +4339,16 @@ reconcile_interrupted_editor_state() {
                         for my $rk (keys %$srm) {
                             my $sv = $srm->{$rk};
                             next unless $is_valid_non_self_bid->($sv);
-                            exit 1 unless exists($before_roles->{$uti}) && ref($before_roles->{$uti}) eq "HASH";
                             exit 1 unless exists($live_roles->{$uti}) && ref($live_roles->{$uti}) eq "HASH";
-                            my $brm = $before_roles->{$uti};
                             my $lrm = $live_roles->{$uti};
                             exit 1 unless exists($lrm->{$rk});
-                            my $pv = exists($brm->{$rk}) ? $brm->{$rk} : undef;
-                            exit 1 if defined($pv) && !$is_json_str->($pv);
+                            my $pv;
+                            if ($has_pre) {
+                                exit 1 unless exists($before_roles->{$uti}) && ref($before_roles->{$uti}) eq "HASH";
+                                my $brm = $before_roles->{$uti};
+                                $pv = exists($brm->{$rk}) ? $brm->{$rk} : undef;
+                                exit 1 if defined($pv) && !$is_json_str->($pv);
+                            }
                             exit 1 unless $check_pair->($sv, $pv, $lrm->{$rk});
                         }
                     }
@@ -4349,13 +4360,16 @@ reconcile_interrupted_editor_state() {
                         my $sv = $saved_flat->{$uti};
                         next unless $is_valid_non_self_bid->($sv);
                         exit 1 unless exists($live->{$uti});
-                        my $pv = exists($before->{$uti}) ? $before->{$uti} : undef;
-                        exit 1 if defined($pv) && !$is_json_str->($pv);
+                        my $pv;
+                        if ($has_pre) {
+                            $pv = exists($before->{$uti}) ? $before->{$uti} : undef;
+                            exit 1 if defined($pv) && !$is_json_str->($pv);
+                        }
                         exit 1 unless $check_pair->($sv, $pv, $live->{$uti});
                     }
                     exit 0;
                 }
-            ' -- "$effective_baseline" "$pre_out" "$post_out" "$want_roles" 2>/dev/null; then
+            ' -- "$effective_baseline" "$post_out" "$want_roles" "$pre_out" 2>/dev/null; then
                 post_ok=true
             fi
         fi

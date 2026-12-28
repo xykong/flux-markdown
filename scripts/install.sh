@@ -4165,7 +4165,7 @@ PY_VAL_SUP_ROLES
             local need_pre_rereg_role_capture=false
             if [ "$ed_sup_rc" -eq 0 ] || [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" = "true" ] || [ "$TXN_EDITOR_RESTORE_PENDING" = "true" ]; then
                 need_pre_rereg_role_capture=true
-            elif [ -n "${TXN_STAGE_DIR:-}" ] && [ -d "$TXN_STAGE_DIR" ] && [ ! -L "$TXN_STAGE_DIR" ]; then
+            elif [ -n "${TXN_STAGE_DIR:-}" ] && [ -d "$TXN_STAGE_DIR" ] && [ ! -L "$TXN_STAGE_DIR" ] && [[ "$(/usr/bin/basename "$TXN_STAGE_DIR")" == .flux-dev-install.* ]]; then
                 local _probe_dev_helper=""
                 _probe_dev_helper=$(resolve_verified_editor_reconcile_helper "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" "$TXN_STAGE_DIR" "$TXN_BACKUP_ID" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || true)
                 if [ -n "$_probe_dev_helper" ] && /usr/bin/perl -e '
