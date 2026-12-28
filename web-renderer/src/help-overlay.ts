@@ -332,6 +332,7 @@ export class HelpOverlay {
     private cmdHoldActive = false;
     private toastTimers: Array<ReturnType<typeof setTimeout>> = [];
     private toastPendingMount = false;
+    private toastSuppressedUntilCommit = false;
     private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
     private keyupHandler: ((e: KeyboardEvent) => void) | null = null;
     private blurHandler: (() => void) | null = null;
@@ -612,8 +613,9 @@ export class HelpOverlay {
 
     private mountToast(): void {
         // Do not mount the first-run tip while Help or Diagram Focus owns modal focus,
-        // or while running in compact Finder mode (W9-26, W12-14).
-        if (this.isVisible || isDiagramFocusOpen() || !this.overlayEl || !this.isToastEligibleContext()) return;
+        // while running in compact Finder mode, or after the document surface has been reset/invalidated
+        // (W9-26, W12-14, R45 F-12).
+        if (this.isVisible || isDiagramFocusOpen() || !this.overlayEl || !this.isToastEligibleContext() || this.toastSuppressedUntilCommit) return;
         try {
             if (localStorage.getItem(FIRST_RUN_KEY)) return;
             localStorage.setItem(FIRST_RUN_KEY, '1');
@@ -831,6 +833,26 @@ export class HelpOverlay {
             document.activeElement.blur();
         }
         document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
+    }
+
+    /**
+     * Cancels pending first-run toast timers, removes any visible hint immediately, and closes
+     * the Help overlay when the document surface is reset/invalidated (R45 F-12).
+     */
+    public resetForDocumentSurface(): void {
+        this.toastSuppressedUntilCommit = true;
+        this.clearToastTimers();
+        if (this.toastEl) {
+            this.toastEl.remove();
+            this.toastEl = null;
+        }
+        this.hide();
+    }
+
+    /** Re-evaluates first-run toast eligibility once a fresh document has committed (R45 F-12). */
+    public scheduleFirstRunToastIfEligible(): void {
+        this.toastSuppressedUntilCommit = false;
+        this.showFirstRunToast();
     }
 
     public toggle(): boolean {

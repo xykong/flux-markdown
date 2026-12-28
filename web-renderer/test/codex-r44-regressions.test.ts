@@ -769,17 +769,35 @@ describe('Round 44 Wave R44-1 web-renderer regressions (F-01..F-18)', () => {
         const firstPBefore = preview.querySelector('p');
 
         const appendedDoc = `${baseDoc}!`;
-        await window.renderMarkdown(appendedDoc, {
+        // R45 F-13: Send the native suffix-only payload with matching `documentGeneration: 'g2'`
+        // and verify incremental reuse actually accepted the append rather than rejecting it.
+        const followResult = await window.renderMarkdown('!', {
             context: 'quicklook',
             followFile: true,
             followAppendBase: baseDoc.length,
             documentId: 'doc-f16',
-            documentGeneration: 'g3',
+            documentGeneration: 'g2',
         });
-        expect(preview.querySelector('p')).toBe(firstPBefore);
+        expect(followResult && 'needsFullRender' in followResult && followResult.needsFullRender).toBeFalsy();
+        expect(followResult && 'paused' in followResult && followResult.paused).toBeFalsy();
+        const paragraphs = preview.querySelectorAll('p');
+        expect(paragraphs).toHaveLength(2);
+        expect(paragraphs[0]).toBe(firstPBefore);
+        expect(paragraphs[1].textContent).toBe('English!');
         expect(preview.getAttribute('dir')).toBe('rtl');
         const pkgFollow = await window.exportHTMLPackage!();
         expect(pkgFollow.status).toBe('ok');
+
+        // Negative control: mismatched generation must reject incremental append without mutating DOM.
+        const mismatchedResult = await window.renderMarkdown('?', {
+            context: 'quicklook',
+            followFile: true,
+            followAppendBase: appendedDoc.length,
+            documentId: 'doc-f16',
+            documentGeneration: 'g3',
+        });
+        expect(mismatchedResult).toEqual({ needsFullRender: true });
+        expect(preview.querySelectorAll('p')[1].textContent).toBe('English!');
 
         // Fresh render of identical final text must match identically.
         window.setQuickLookFollow(false);

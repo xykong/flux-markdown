@@ -22,6 +22,8 @@ function elementAnchorKeys(element: HTMLElement): string[] {
     if (id) keys.push(id);
     const slug = element.getAttribute('data-heading-slug');
     if (slug && slug !== id) keys.push(slug);
+    const unicodeSlug = element.getAttribute('data-heading-unicode-slug');
+    if (unicodeSlug && unicodeSlug !== id && unicodeSlug !== slug) keys.push(unicodeSlug);
     return keys;
 }
 
@@ -66,7 +68,7 @@ export function findElementByAnchorInRoot(
         return ids.size === 1 ? slugMatches[0] : null;
     }
 
-    // Level 1b: exact id match inside scope.
+    // Level 1b: exact id match inside scope (explicit author IDs always take precedence over Unicode aliases).
     if (scope === document || scope === shellElementById('markdown-preview')) {
         const exactMatch = document.getElementById(anchorId);
         if (exactMatch && (scope === document || (exactMatch !== scope && scope.contains(exactMatch)))) {
@@ -76,6 +78,14 @@ export function findElementByAnchorInRoot(
     const idMatches = allElementsWithAnchor.filter(el => el.getAttribute('id') === anchorId);
     if (idMatches.length > 0) {
         return idMatches[0];
+    }
+
+    // Level 1c (R45 F-09): exact full Unicode heading alias match (e.g. `#café` -> `# Café`, `#глава-1` -> `# Глава 1`).
+    const unicodeMatches = allElementsWithAnchor.filter(el => el.getAttribute('data-heading-unicode-slug') === anchorId);
+    if (unicodeMatches.length > 0) {
+        if (!unambiguousOnly) return unicodeMatches[0];
+        const ids = new Set(unicodeMatches.map(el => el.getAttribute('id')).filter((id): id is string => !!id));
+        return ids.size === 1 ? unicodeMatches[0] : null;
     }
 
     // During partial progressive publication, refuse fuzzy hyphen/underscore matching so a
@@ -126,6 +136,7 @@ const AMBIGUOUS_ANCHOR = Symbol('ambiguous-anchor');
 export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: string) => string | null {
     const exactSlug = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
     const exactId = new Map<string, string>();
+    const exactUnicodeSlug = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
     const level2 = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
     const level3 = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
     const level4 = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
@@ -148,6 +159,8 @@ export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: s
         const slug = el.getAttribute('data-heading-slug');
         if (slug) record(exactSlug, slug, id);
         if (id && !exactId.has(id)) exactId.set(id, id);
+        const unicodeSlug = el.getAttribute('data-heading-unicode-slug');
+        if (unicodeSlug) record(exactUnicodeSlug, unicodeSlug, id);
         const keys = elementAnchorKeys(el);
         for (const key of keys) {
             const c = compressMultipleHyphens(key);
@@ -170,6 +183,9 @@ export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: s
             result = slugHit === AMBIGUOUS_ANCHOR ? null : slugHit;
         } else if (exactId.has(anchorId)) {
             result = exactId.get(anchorId)!;
+        } else if (exactUnicodeSlug.has(anchorId)) {
+            const uHit = exactUnicodeSlug.get(anchorId);
+            result = uHit === AMBIGUOUS_ANCHOR ? null : (uHit ?? null);
         } else {
             const c = compressMultipleHyphens(anchorId);
             const h2 = level2.get(c);

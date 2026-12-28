@@ -21,7 +21,8 @@ export type OwnedNodeCategory =
     | 'footnote-item'
     | 'footnote-ref'
     | 'footnote-sep'
-    | 'footnote-backref';
+    | 'footnote-backref'
+    | 'source-range';
 
 const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'search-highlight': new WeakSet(),
@@ -47,6 +48,7 @@ const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'footnote-ref': new WeakSet(),
     'footnote-sep': new WeakSet(),
     'footnote-backref': new WeakSet(),
+    'source-range': new WeakSet(),
 };
 
 export function markRendererOwned(element: Element, category: OwnedNodeCategory): void {

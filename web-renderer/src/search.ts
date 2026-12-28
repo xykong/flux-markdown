@@ -2,12 +2,12 @@ import { originalMathSource } from './math-source-store';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { expandCollapsedQuote, isRendererCollapsedQuote, revealCollapsedAncestors } from './blockquote-collapse';
 import { shellElementById } from './reading-controls';
-import { markCommittedViewportNavigation } from './reading-state';
+import { markCommittedViewportNavigation, recordProgrammaticFindScroll } from './reading-state';
 import { captureRootSelectionRestore } from './selection-preserve';
 
-let activeFindRevealListener: ((target: HTMLElement) => void) | null = null;
-/** Registers a callback notified when user-initiated Find reveals/scrolls to an active match (R44 F-06). */
-export function setActiveFindRevealListener(listener: ((target: HTMLElement) => void) | null): void {
+let activeFindRevealListener: ((target: Element) => void) | null = null;
+/** Registers a callback notified when user-initiated Find reveals/scrolls to an active match (R44 F-06, R45 F-04). */
+export function setActiveFindRevealListener(listener: ((target: Element) => void) | null): void {
     activeFindRevealListener = listener;
 }
 
@@ -1514,6 +1514,10 @@ export class SearchEngine {
         }
 
         if (shouldScroll) {
+            // Record explicit Find navigation and consume its immediate programmatic scroll event
+            // so late progressive blockquote collapse never hides the active Find match (W23-09, R45 F-04).
+            markCommittedViewportNavigation();
+            recordProgrammaticFindScroll();
             if (typeof targets[0].scrollIntoView === 'function') {
                 const reducedMotion = typeof window.matchMedia === 'function'
                     && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1523,9 +1527,7 @@ export class SearchEngine {
                     inline: 'nearest'
                 });
             }
-            // Record explicit Find navigation so a late diagram completion does not snap back (W23-09).
-            markCommittedViewportNavigation();
-            if (revealCollapsed && targets[0] instanceof HTMLElement) {
+            if (revealCollapsed && targets[0] instanceof Element) {
                 activeFindRevealListener?.(targets[0]);
             }
         }

@@ -171,8 +171,8 @@ const documentPolicy = {
     ADD_TAGS: ['use'],
     FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject'],
     FORBID_ATTR: ['srcdoc', 'name', 'autofocus', 'data-flux-ui-control'],
-    ADD_ATTR: ['data-heading-slug'],
-    ADD_URI_SAFE_ATTR: ['data-source-line', 'data-source-line-end', 'data-heading-slug'],
+    ADD_ATTR: ['data-heading-slug', 'data-heading-unicode-slug'],
+    ADD_URI_SAFE_ATTR: ['data-source-line', 'data-source-line-end', 'data-heading-slug', 'data-heading-unicode-slug'],
     // `notes.md:12` is an editor-style line reference, not a scheme. Keep relative
     // references clickable while still rejecting script-capable schemes.
     ALLOWED_URI_REGEXP: ALLOWED_DOCUMENT_URI_RE,

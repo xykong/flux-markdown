@@ -83,6 +83,15 @@ export function headingSlug(text: string): string {
     return legacy || text.toLowerCase().replace(/[^\p{L}\p{N}_]+/gu, '-').replace(/^-+|-+$/g, '') || 'section';
 }
 
+/**
+ * Full Unicode-aware heading slug preserving accented Latin, Cyrillic, Greek, Arabic, and
+ * mixed-script letters (e.g. `# Café` -> `café`, `# Глава 1` -> `глава-1`) for alias resolution
+ * without changing existing DOM heading `id` values (R45 F-09).
+ */
+export function headingUnicodeSlug(text: string): string {
+    return text.toLowerCase().replace(/[^\p{L}\p{N}_]+/gu, '-').replace(/^-+|-+$/g, '');
+}
+
 export interface HeadingNode {
     level: number;        // 1-6 for h1-h6
     text: string;         // Heading text content

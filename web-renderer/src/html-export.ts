@@ -737,6 +737,7 @@ function buildCleanPreviewCloneDom(
             setAnchorHref(rawHref);
         }
     });
+    clone.querySelectorAll('[data-heading-unicode-slug]').forEach(el => el.removeAttribute('data-heading-unicode-slug'));
 
     // Preserve safe relative originals before stripping internal preview metadata attributes.
     const relativeOriginals = new WeakMap<Element, string>();

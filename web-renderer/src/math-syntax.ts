@@ -1106,10 +1106,38 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 const currencyAmount = /^(?:\p{Nd}+(?:,\p{Nd}+)*(?:\.\p{Nd}+)?|\.\p{Nd}+)(?:[kKmMbBtT])?/u.exec(between);
                 if (!currencyAmount) return false;
                 const afterCurrency = between.slice(currencyAmount[0].length);
-                if (!afterCurrency || !/^\/[\p{L}\p{N}]/u.test(afterCurrency)) {
+                if (!afterCurrency) return false;
+                if (/^\/[\p{L}\p{N}]/u.test(afterCurrency)) {
+                    scanStart = start + 1 + currencyAmount[0].length;
+                } else if (afterCurrency[0] === '(' || afterCurrency[0] === '（') {
+                    // R45 F-01: Recognize balanced parenthetical price qualifiers such as
+                    // `$20（含税）` or `$20(USD)` before checking whether `candidateClose`
+                    // lands inside a Markdown link/image destination or autolink.
+                    const openP = afterCurrency[0];
+                    const closeP = openP === '(' ? ')' : '）';
+                    let depth = 1;
+                    let idx = 1;
+                    let validQualifier = true;
+                    while (idx < afterCurrency.length && depth > 0) {
+                        const qc = afterCurrency[idx];
+                        if (qc === '\\') { idx += 2; continue; }
+                        if (qc === '$' || (qc === '\n' && afterCurrency[idx + 1] === '\n')) {
+                            validQualifier = false;
+                            break;
+                        }
+                        if (qc === openP) depth++;
+                        else if (qc === closeP) depth--;
+                        idx++;
+                    }
+                    if (!validQualifier || depth !== 0) return false;
+                    const afterQualifier = afterCurrency.slice(idx);
+                    if (!afterQualifier || !/^[\s,，،;；؛:：.。۔!！?？؟\-–—、\[\]'"”’»」』）\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(afterQualifier)) {
+                        return false;
+                    }
+                    scanStart = start + 1 + currencyAmount[0].length + idx;
+                } else {
                     return false;
                 }
-                scanStart = start + 1 + currencyAmount[0].length;
             }
             // WR-11 & R41 F-01: Binary-search cached sorted linkified URL spans for this inline
             // state so bare URLs containing `$` are protected in O(log k) without re-matching.

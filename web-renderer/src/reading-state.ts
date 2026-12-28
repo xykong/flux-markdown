@@ -39,7 +39,15 @@ let readingEpoch = 0;
 let resyncFrameId: number | null = null;
 let restoreOuterFrameId: number | null = null;
 let restoreInnerFrameId: number | null = null;
-let expectedProgrammaticScroll: { epoch: number; docId: string; top: number; left: number; requestedTop: number; requestedLeft: number } | null = null;
+let expectedProgrammaticScroll: {
+    epoch: number;
+    docId: string;
+    top: number;
+    left: number;
+    requestedTop: number;
+    requestedLeft: number;
+    allowAnyPositionOnce?: boolean;
+} | null = null;
 
 function clearScheduledScrollFrames(): void {
     if (resyncFrameId !== null) { cancelAnimationFrame(resyncFrameId); resyncFrameId = null; }
@@ -506,6 +514,28 @@ export function recordProgrammaticJumpScroll(requestedTop: number, requestedLeft
     }
 }
 
+/**
+ * Marks the immediate next browser `scroll` event as belonging to Find's programmatic
+ * `scrollIntoView()` during a pending progressive render so it updates committed scroll coordinates
+ * without advancing `readingNavigationRevision` a second time, while any subsequent genuine user
+ * scroll still advances navigation revision (R45 F-04).
+ */
+export function recordProgrammaticFindScroll(): void {
+    expectedProgrammaticScroll = {
+        epoch: readingEpoch,
+        docId: documentId,
+        top: window.scrollY,
+        left: window.scrollX,
+        requestedTop: window.scrollY,
+        requestedLeft: window.scrollX,
+        allowAnyPositionOnce: true,
+    };
+    if (renderDomCommitted) {
+        committedScrollY = window.scrollY;
+        committedScrollX = window.scrollX;
+    }
+}
+
 export function getReadingNavigationRevision(): number {
     return readingNavigationRevision;
 }
@@ -579,7 +609,8 @@ const onReadingWindowScroll = () => {
             && expected.epoch === readingEpoch
             && expected.docId === documentId
             && (
-                (Math.abs(window.scrollY - expected.top) <= 0.5 && Math.abs(window.scrollX - expected.left) <= 0.5)
+                expected.allowAnyPositionOnce === true
+                || (Math.abs(window.scrollY - expected.top) <= 0.5 && Math.abs(window.scrollX - expected.left) <= 0.5)
                 || (Math.abs(window.scrollY - expected.requestedTop) <= 0.5 && Math.abs(window.scrollX - expected.requestedLeft) <= 0.5)
             );
         expectedProgrammaticScroll = null;

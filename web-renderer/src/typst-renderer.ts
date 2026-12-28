@@ -340,7 +340,7 @@ function makeUniqueTokenPrefix(source: string, base: string): string {
 }
 
 interface TypstMathToken {
-    kind: 'ws' | 'str' | 'esc' | 'group' | 'atom' | 'op' | 'script' | 'slash' | 'bang';
+    kind: 'ws' | 'str' | 'esc' | 'group' | 'atom' | 'op' | 'script' | 'slash' | 'bang' | 'prime';
     text: string;
     open?: string;
     close?: string;
@@ -352,12 +352,56 @@ function tokenizePreparedTypst(source: string): TypstMathToken[] {
     const len = source.length;
     let i = 0;
     const isAtomLetter = (c: string): boolean => /[\p{L}]/u.test(c);
+    const readCodePoint = (pos: number): { ch: string; step: number } => {
+        const cp = source.codePointAt(pos);
+        if (cp === undefined) return { ch: '', step: 1 };
+        const ch = String.fromCodePoint(cp);
+        return { ch, step: ch.length };
+    };
+    const tryReadPairedDelim = (startPos: number, delim: string): { endPos: number; inner: string } | null => {
+        const dLen = delim.length;
+        let j = startPos + dLen;
+        let depthParen = 0;
+        let depthBracket = 0;
+        let depthBrace = 0;
+        let inStr = false;
+        while (j < len) {
+            const c = source[j];
+            if (inStr) {
+                if (c === '\\') { j += 2; continue; }
+                if (c === '"') inStr = false;
+                j++;
+                continue;
+            }
+            if (c === '"') { inStr = true; j++; continue; }
+            if (c === '\\') { j += 2; continue; }
+            if (c === '(') { depthParen++; j++; continue; }
+            if (c === ')') { if (depthParen > 0) depthParen--; j++; continue; }
+            if (c === '[') { depthBracket++; j++; continue; }
+            if (c === ']') { if (depthBracket > 0) depthBracket--; j++; continue; }
+            if (c === '{') { depthBrace++; j++; continue; }
+            if (c === '}') { if (depthBrace > 0) depthBrace--; j++; continue; }
+            if (depthParen === 0 && depthBracket === 0 && depthBrace === 0 && source.startsWith(delim, j)) {
+                const inner = source.slice(startPos + dLen, j);
+                if (inner.trim().length > 0) {
+                    return { endPos: j + dLen, inner };
+                }
+                return null;
+            }
+            j++;
+        }
+        return null;
+    };
 
     while (i < len) {
-        const ch = source[i];
+        const { ch, step } = readCodePoint(i);
         if (/\s/.test(ch)) {
-            let j = i + 1;
-            while (j < len && /\s/.test(source[j])) j++;
+            let j = i + step;
+            while (j < len) {
+                const next = readCodePoint(j);
+                if (!/\s/.test(next.ch)) break;
+                j += next.step;
+            }
             tokens.push({ kind: 'ws', text: source.slice(i, j) });
             i = j;
             continue;
@@ -374,7 +418,8 @@ function tokenizePreparedTypst(source: string): TypstMathToken[] {
             continue;
         }
         if (ch === '\\') {
-            const end = Math.min(len, i + 2);
+            const afterSlash = i + 1 < len ? readCodePoint(i + 1).step : 0;
+            const end = Math.min(len, i + 1 + afterSlash);
             tokens.push({ kind: 'esc', text: source.slice(i, end) });
             i = end;
             continue;
@@ -406,6 +451,37 @@ function tokenizePreparedTypst(source: string): TypstMathToken[] {
             }
             tokens.push({ kind: 'op', text: ch });
             i++;
+            continue;
+        }
+        // R45 F-03: Recognize paired norm (`||...||`) and absolute-value (`|...|`) delimiters as
+        // grouped expressions so valid scripts like `|x|^2` or `||v||_2` attach to the group.
+        if (ch === '|') {
+            const delim = source.startsWith('||', i) ? '||' : '|';
+            const paired = tryReadPairedDelim(i, delim);
+            if (paired) {
+                tokens.push({
+                    kind: 'group',
+                    text: source.slice(i, paired.endPos),
+                    open: delim,
+                    close: delim,
+                    inner: paired.inner,
+                });
+                i = paired.endPos;
+                continue;
+            }
+            tokens.push({ kind: 'op', text: delim });
+            i += delim.length;
+            continue;
+        }
+        if (ch === '\'' || ch === '\u2032' || ch === '\u2033' || ch === '\u2034') {
+            let j = i + step;
+            while (j < len) {
+                const next = readCodePoint(j);
+                if (next.ch !== '\'' && next.ch !== '\u2032' && next.ch !== '\u2033' && next.ch !== '\u2034') break;
+                j += next.step;
+            }
+            tokens.push({ kind: 'prime', text: source.slice(i, j) });
+            i = j;
             continue;
         }
         if (ch === '^' || ch === '_') {
@@ -445,16 +521,20 @@ function tokenizePreparedTypst(source: string): TypstMathToken[] {
             continue;
         }
         if (isAtomLetter(ch)) {
-            let j = i + 1;
-            while (j < len && (/[A-Za-z0-9]/.test(source[j]) || (source[j] === '.' && j + 1 < len && /[A-Za-z]/.test(source[j + 1])))) {
-                j++;
+            let j = i + step;
+            // Keep ASCII identifiers grouped (e.g. `sin`, `alpha`, `sym.foo`), while leaving
+            // single non-ASCII mathematical letters (e.g. `𝑥`, `α`) intact at code-point boundaries.
+            if (step === 1 && /[A-Za-z]/.test(ch)) {
+                while (j < len && (/[A-Za-z0-9]/.test(source[j]) || (source[j] === '.' && j + 1 < len && /[A-Za-z]/.test(source[j + 1])))) {
+                    j++;
+                }
             }
             tokens.push({ kind: 'atom', text: source.slice(i, j) });
             i = j;
             continue;
         }
         tokens.push({ kind: 'op', text: ch });
-        i++;
+        i += step;
     }
     return tokens;
 }
@@ -492,6 +572,15 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
         return idx;
     };
 
+    const isScriptSymbolOperand = (tok: TypstMathToken | undefined): boolean => {
+        if (!tok) return false;
+        if (tok.kind === 'prime' || tok.kind === 'esc') return true;
+        if (tok.kind !== 'op') return false;
+        // Accept valid single-symbol script operands (`x^+`, `x^-`, `x^*`, `x^∘`, `x^⊥`, `x^⊤`, etc.)
+        // while still rejecting stray closing/separator delimiters and incomplete expressions.
+        return !/^[\])},;&=<>|]$/.test(tok.text);
+    };
+
     const parseBaseAtom = (startIdx: number): { text: string; next: number } | null => {
         const tok = tokens[startIdx];
         if (!isOperandStart(tok)) return null;
@@ -502,12 +591,25 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
             text += tokens[next].text;
             next++;
         }
+        // R45 F-03: Attach postfix primes (`x'`, `f''(x)`, `(a+b)'`) directly to the base expression
+        // so subsequent scripts (`x'_1`, `x'^2`) bind cleanly instead of raising a missing-base error.
+        while (next < tokens.length && tokens[next].kind === 'prime') {
+            text += tokens[next].text;
+            next++;
+            if (next < tokens.length && tokens[next].kind === 'group' && tokens[next].open === '(') {
+                text += tokens[next].text;
+                next++;
+            }
+        }
         return { text, next };
     };
 
     const parseScriptOperand = (startIdx: number, parentOp: string): { text: string; next: number } => {
         const idx = skipWs(startIdx);
-        const base = parseBaseAtom(idx);
+        let base = parseBaseAtom(idx);
+        if (!base && isScriptSymbolOperand(tokens[idx])) {
+            base = { text: tokens[idx].text, next: idx + 1 };
+        }
         if (!base) {
             throw new Error(`Typst syntax error: expected operand after ${parentOp}`);
         }
@@ -784,7 +886,47 @@ function transpilePreparedTypst(cleaned: string): string {
     }
 
     const normalized = normalizeTypstScriptsAndFactorials(out.join(''));
-    let tex = typst2tex(normalized, { blockMathMode: true });
+    // R45 F-03: Protect non-BMP Unicode math letters/symbols (such as `𝑥`, U+1D465) with quoted
+    // placeholders before `typst2tex` runs, since `tex2typst` iterates UTF-16 code units and splits
+    // surrogate pairs into replacement characters.
+    let protectedNormalized = normalized;
+    if (/[\uD800-\uDFFF]/.test(normalized)) {
+        const parts: string[] = [];
+        let inStr = false;
+        for (let p = 0; p < normalized.length;) {
+            const c = normalized[p];
+            if (inStr) {
+                parts.push(c);
+                if (c === '\\' && p + 1 < normalized.length) {
+                    parts.push(normalized[p + 1]);
+                    p += 2;
+                    continue;
+                }
+                if (c === '"') inStr = false;
+                p++;
+                continue;
+            }
+            if (c === '"') {
+                inStr = true;
+                parts.push(c);
+                p++;
+                continue;
+            }
+            const cp = normalized.codePointAt(p)!;
+            const sym = String.fromCodePoint(cp);
+            if (cp > 0xFFFF) {
+                const token = `${callPrefix}U${replacements.size}Z`;
+                replacements.set(token, `{${sym}}`);
+                parts.push(`"${token}"`);
+                p += sym.length;
+                continue;
+            }
+            parts.push(sym);
+            p += sym.length;
+        }
+        protectedNormalized = parts.join('');
+    }
+    let tex = typst2tex(protectedNormalized, { blockMathMode: true });
     if (replacements.size > 0) {
         const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const replacementMap = new Map<string, string>();

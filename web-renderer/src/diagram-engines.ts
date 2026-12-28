@@ -56,6 +56,8 @@ interface VegaBackgroundPolicy {
     needsDarkForegroundDefaults: boolean;
     /** Whether a dark transparent/translucent chart relies on the dark reading surface and needs a dark print backdrop (W22-17). */
     needsDarkPrintBackdrop: boolean;
+    /** True when `background` is a dynamic signal/expr requiring Vega runtime evaluation (R45 F-02). */
+    unresolvedDynamic?: boolean;
 }
 
 interface ParsedRGBA {
@@ -468,16 +470,20 @@ function relativeLuminance(r: number, g: number, b: number): number {
 }
 
 /**
- * Resolves static/constant Vega background declarations (`"#000"`, `{ value: "#000" }`, or
- * `{ signal: "pageBg" }` backed by constant entries in `rawSpec.signals` / `rawSpec.params`)
- * so signal-driven dark backdrops receive readable default foreground colors (R44 F-13).
+ * Resolves static/constant Vega background declarations (`"#000"`, `{ value: "#000" }`,
+ * `{ signal: "pageBg" }`, or Vega-Lite `{ expr: "panel" }` backed by constant entries in
+ * `rawSpec.signals` / `rawSpec.params`) so signal-driven dark backdrops receive readable default
+ * foreground colors (R44 F-13, R45 F-02).
  */
 function resolveVegaDeclaredBackground(declared: unknown, rawSpec: Record<string, unknown>): unknown {
     if (typeof declared === 'string') return declared;
     if (typeof declared !== 'object' || declared === null) return declared;
     const declObj = declared as Record<string, unknown>;
     if (typeof declObj.value === 'string') return declObj.value;
-    if (typeof declObj.signal !== 'string') return declared;
+    const rawExpr = typeof declObj.signal === 'string'
+        ? declObj.signal
+        : (typeof declObj.expr === 'string' ? declObj.expr : null);
+    if (rawExpr === null) return declared;
 
     const signalMap = new Map<string, Record<string, unknown>>();
     const registerEntries = (list: unknown) => {
@@ -501,7 +507,7 @@ function resolveVegaDeclaredBackground(declared: unknown, rawSpec: Record<string
     };
 
     const visited = new Set<string>();
-    let currentExpr = declObj.signal.trim();
+    let currentExpr = rawExpr.trim();
     for (let depth = 0; depth < 8; depth++) {
         const lit = parseStaticStringExpr(currentExpr);
         if (lit !== undefined) return lit;
@@ -529,11 +535,34 @@ function resolveVegaDeclaredBackground(declared: unknown, rawSpec: Record<string
     return declared;
 }
 
+function computeVegaBackgroundPolicyFromColor(colorValue: unknown, isDark: boolean): VegaBackgroundPolicy | null {
+    const parsed = parseCSSColor(colorValue);
+    if (!parsed) return null;
+    const baseR = isDark ? 13 : 255;
+    const baseG = isDark ? 17 : 255;
+    const baseB = isDark ? 23 : 255;
+    const compR = parsed.a * parsed.r + (1 - parsed.a) * baseR;
+    const compG = parsed.a * parsed.g + (1 - parsed.a) * baseG;
+    const compB = parsed.a * parsed.b + (1 - parsed.a) * baseB;
+    const lum = relativeLuminance(compR, compG, compB);
+    // Choose light foreground (#e6edf3) over default black (#000) strictly when light text
+    // provides higher WCAG contrast against the composited backdrop (W14-15, W15-05).
+    const lightFgLum = relativeLuminance(0xe6, 0xed, 0xf3);
+    const contrastWithLight = (Math.max(lightFgLum, lum) + 0.05) / (Math.min(lightFgLum, lum) + 0.05);
+    const contrastWithBlack = (lum + 0.05) / 0.05;
+    const needsDarkForegroundDefaults = contrastWithLight > contrastWithBlack;
+    return {
+        specified: true,
+        needsDarkForegroundDefaults,
+        needsDarkPrintBackdrop: isDark && needsDarkForegroundDefaults && parsed.a < 0.99,
+    };
+}
+
 /**
  * Evaluates effective backdrop brightness after alpha compositing over the dark/light reading
  * surface so nearly-transparent backgrounds (`rgba(255,255,255,0.02)`) and explicit dark surfaces
- * (`#000`, `black`, or constant signal-driven backgrounds) still receive readable light defaults
- * for unspecified foreground colors (W14-15, R44 F-13).
+ * (`#000`, `black`, or constant signal/expr-driven backgrounds) still receive readable light defaults
+ * for unspecified foreground colors (W14-15, R44 F-13, R45 F-02).
  */
 function analyzeVegaAuthorBackground(rawSpec: unknown, isDark: boolean): VegaBackgroundPolicy {
     if (typeof rawSpec !== 'object' || rawSpec === null) {
@@ -553,29 +582,134 @@ function analyzeVegaAuthorBackground(rawSpec: unknown, isDark: boolean): VegaBac
         return { specified: false, needsDarkForegroundDefaults: isDark, needsDarkPrintBackdrop: false };
     }
     const resolvedDeclared = resolveVegaDeclaredBackground(declared, obj);
-    const parsed = parseCSSColor(resolvedDeclared);
-    if (!parsed) {
-        // Unrecognized color format (e.g. CSS variable or custom color space): keep author colors conservatively.
-        return { specified: true, needsDarkForegroundDefaults: false, needsDarkPrintBackdrop: false };
+    const fromColor = computeVegaBackgroundPolicyFromColor(resolvedDeclared, isDark);
+    if (fromColor) {
+        return fromColor;
     }
-    const baseR = isDark ? 13 : 255;
-    const baseG = isDark ? 17 : 255;
-    const baseB = isDark ? 23 : 255;
-    const compR = parsed.a * parsed.r + (1 - parsed.a) * baseR;
-    const compG = parsed.a * parsed.g + (1 - parsed.a) * baseG;
-    const compB = parsed.a * parsed.b + (1 - parsed.a) * baseB;
-    const lum = relativeLuminance(compR, compG, compB);
-    // Choose light foreground (#e6edf3) over default black (#000) strictly when light text
-    // provides higher WCAG contrast against the composited backdrop (W14-15, W15-05).
-    const lightFgLum = relativeLuminance(0xe6, 0xed, 0xf3);
-    const contrastWithLight = (Math.max(lightFgLum, lum) + 0.05) / (Math.min(lightFgLum, lum) + 0.05);
-    const contrastWithBlack = (lum + 0.05) / 0.05;
-    const needsDarkForegroundDefaults = contrastWithLight > contrastWithBlack;
+    const isDynamicExpr = typeof declared === 'object'
+        && declared !== null
+        && (
+            typeof (declared as Record<string, unknown>).signal === 'string'
+            || typeof (declared as Record<string, unknown>).expr === 'string'
+        );
+    // Unrecognized color format (e.g. CSS variable or dynamic signal expression).
     return {
         specified: true,
-        needsDarkForegroundDefaults,
-        needsDarkPrintBackdrop: isDark && needsDarkForegroundDefaults && parsed.a < 0.99,
+        needsDarkForegroundDefaults: false,
+        needsDarkPrintBackdrop: false,
+        unresolvedDynamic: isDynamicExpr,
     };
+}
+
+/**
+ * Evaluates non-trivial expression-backed Vega/Vega-Lite backgrounds (such as
+ * `{ signal: "dark ? 'black' : 'white'" }`) using a bounded headless View before applying theme
+ * foreground defaults so dark dynamic backdrops never emit invisible black text (R45 F-02).
+ */
+async function resolveEffectiveVegaBackgroundPolicy(
+    rawSpec: unknown,
+    isVegaLite: boolean,
+    vegaModule: typeof import('vega'),
+    vegaLiteModule: typeof import('vega-lite') | null,
+    isDark: boolean,
+    signal?: AbortSignal,
+    timeoutMs = defaultVegaTimeoutMs
+): Promise<VegaBackgroundPolicy> {
+    const basePolicy = analyzeVegaAuthorBackground(rawSpec, isDark);
+    if (!basePolicy.unresolvedDynamic) return basePolicy;
+    if (signal?.aborted) throw new VegaAbortedError();
+
+    const probeSpec = isVegaLite && vegaLiteModule
+        ? vegaLiteModule.compile(rawSpec as never).spec
+        : rawSpec;
+    const probeRuntime = vegaModule.parse(probeSpec as never);
+    const localController = typeof AbortController === 'function' ? new AbortController() : null;
+    const logger = {
+        level: () => 0,
+        error: () => {},
+        warn: () => {},
+        info: () => {},
+        debug: () => {},
+    };
+    const vegaLoaderFactory = (vegaModule as unknown as {
+        loader?: (opts?: Record<string, unknown>) => unknown;
+    }).loader;
+    const loader = typeof vegaLoaderFactory === 'function' && localController?.signal
+        ? vegaLoaderFactory({ http: { signal: localController.signal } })
+        : undefined;
+    const viewOptions: Record<string, unknown> = { renderer: 'none', logger };
+    if (loader) viewOptions.loader = loader;
+    const probeView = new vegaModule.View(probeRuntime, viewOptions as never);
+    let finalized = false;
+    const finalizeOnce = () => {
+        if (finalized) return;
+        finalized = true;
+        try { localController?.abort(); } catch { /* ignore */ }
+        try { probeView.finalize(); } catch { /* ignore */ }
+    };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+        const evalPromise = Promise.resolve().then(async () => {
+            if (typeof probeView.runAsync === 'function') {
+                await probeView.runAsync();
+            } else if (typeof probeView.run === 'function') {
+                probeView.run();
+            }
+            const bgFn = (probeView as unknown as { background?: () => unknown }).background;
+            if (typeof bgFn === 'function') {
+                const bg = bgFn.call(probeView);
+                if (typeof bg === 'string' && bg.trim()) return bg;
+            }
+            const sigFn = (probeView as unknown as { signal?: (name: string) => unknown }).signal;
+            if (typeof sigFn === 'function') {
+                try {
+                    const bgSig = sigFn.call(probeView, 'background');
+                    if (typeof bgSig === 'string' && bgSig.trim()) return bgSig;
+                } catch { /* signal may not exist */ }
+            }
+            return null;
+        });
+        evalPromise.catch(() => {});
+
+        const racers: Array<Promise<string | null>> = [evalPromise];
+        if (signal) {
+            racers.push(new Promise<never>((_, reject) => {
+                if (signal.aborted) {
+                    finalizeOnce();
+                    reject(new VegaAbortedError());
+                    return;
+                }
+                onAbort = () => {
+                    finalizeOnce();
+                    reject(new VegaAbortedError());
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+            }));
+        }
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+            racers.push(new Promise<string | null>(resolve => {
+                timer = setTimeout(() => {
+                    finalizeOnce();
+                    resolve(null);
+                }, Math.min(timeoutMs, 2000));
+            }));
+        }
+        const evaluatedBg = await Promise.race(racers);
+        if (signal?.aborted) throw new VegaAbortedError();
+        if (evaluatedBg !== null) {
+            const evaluatedPolicy = computeVegaBackgroundPolicyFromColor(evaluatedBg, isDark);
+            if (evaluatedPolicy) return evaluatedPolicy;
+        }
+    } catch (err) {
+        if (err instanceof VegaAbortedError) throw err;
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+        finalizeOnce();
+    }
+    return basePolicy;
 }
 
 /**
@@ -1141,6 +1275,9 @@ export async function renderMermaidDiagrams(
                     <pre class="mermaid-error-message">${escapeHtml(errorMessage)}</pre>
                     <pre class="mermaid-error-source">${escapeHtml(code)}</pre></details>
                 </div>`;
+                // R45 F-11: Preserve inner authored `<code id="...">` anchor on syntax errors just
+                // like the success and size-limit branches so fragment links still reach the error.
+                syncAuthoredSecondaryAnchor(div);
                 const errNode = div.querySelector('.mermaid-error');
                 if (errNode) {
                     copySourceRange(div, errNode);
@@ -1354,7 +1491,8 @@ export async function renderVegaDiagrams(
         try {
             const rawSpec = JSON.parse(src);
             const isDark = theme === 'dark';
-            const authorBg = analyzeVegaAuthorBackground(rawSpec, isDark);
+            const authorBg = await resolveEffectiveVegaBackgroundPolicy(rawSpec, isVegaLite, vegaModule!, vegaLiteModule, isDark, signal, timeoutMs);
+            if (!isCurrent() || signal?.aborted) return;
             const compiledInput = isVegaLite ? prepareVegaLiteSpecForTheme(rawSpec, isDark, authorBg) : rawSpec;
             const vegaSpec = isVegaLite ? vegaLiteModule!.compile(compiledInput as never).spec : rawSpec;
             applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
@@ -1583,7 +1721,8 @@ export async function refreshThemeDependentDiagrams(
                 const isVL = (stored?.language ?? div.getAttribute('data-vega-kind')) === 'vega-lite';
                 try {
                     const rawSpec = JSON.parse(src);
-                    const authorBg = analyzeVegaAuthorBackground(rawSpec, isDark);
+                    const authorBg = await resolveEffectiveVegaBackgroundPolicy(rawSpec, isVL, vegaModule, vegaLiteModule, isDark, signal, vegaTimeoutMs);
+                    if (!stillActive() || !div.isConnected) return 'stale';
                     const compiledInput = isVL ? prepareVegaLiteSpecForTheme(rawSpec, isDark, authorBg) : rawSpec;
                     const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(compiledInput as never).spec : rawSpec;
                     applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);

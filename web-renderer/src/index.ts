@@ -157,7 +157,7 @@ import {
     resolveTSVSourceLineSpan,
     type DocumentPosition,
 } from './position-navigation';
-import { extractHeadings, buildHeadingTree, headingSlug, isShellReservedId, safeHeadingDomId, type HeadingNode } from './outline';
+import { extractHeadings, buildHeadingTree, headingSlug, headingUnicodeSlug, isShellReservedId, safeHeadingDomId, type HeadingNode } from './outline';
 import { TableOfContents } from './table-of-contents';
 import { ReadingStatus, extractVisibleHeadingText } from './reading-status';
 import {
@@ -825,15 +825,119 @@ function annotateMultiRootHtmlBlock(html: string, startLine: number, endLine: nu
         + html.slice(first.tagOpenEnd);
 }
 
+/**
+ * R45 F-05: Strips imported internal source-line attributes (`data-source-line`,
+ * `data-source-line-end`, `data-nav-only-source-line`, `data-flux-src-token`) from authored raw
+ * HTML tags so the current parser's token map and renderer-owned metadata remain authoritative.
+ */
+function stripImportedSourceLineAttrs(rawHtml: string): string {
+    if (!/data-(?:source-line(?:-end)?|nav-only-source-line|flux-src-token)\b/i.test(rawHtml)) {
+        return rawHtml;
+    }
+    const len = rawHtml.length;
+    let out = '';
+    let i = 0;
+    while (i < len) {
+        const lt = rawHtml.indexOf('<', i);
+        if (lt < 0) {
+            out += rawHtml.slice(i);
+            break;
+        }
+        out += rawHtml.slice(i, lt);
+        if (rawHtml.startsWith('<!--', lt)) {
+            const endComment = rawHtml.indexOf('-->', lt + 4);
+            const next = endComment >= 0 ? endComment + 3 : len;
+            out += rawHtml.slice(lt, next);
+            i = next;
+            continue;
+        }
+        // Only rewrite opening tags `<tag ...>`.
+        if (lt + 1 >= len || !/[A-Za-z]/.test(rawHtml[lt + 1])) {
+            out += '<';
+            i = lt + 1;
+            continue;
+        }
+        let j = lt + 1;
+        while (j < len && /[A-Za-z0-9:-]/.test(rawHtml[j])) j++;
+        let tagOut = rawHtml.slice(lt, j);
+        let k = j;
+        let closed = false;
+        while (k < len) {
+            const wsStart = k;
+            while (k < len && /[\s]/.test(rawHtml[k])) k++;
+            const ws = rawHtml.slice(wsStart, k);
+            if (k >= len) {
+                tagOut += ws;
+                break;
+            }
+            if (rawHtml[k] === '>') {
+                tagOut += ws + '>';
+                k++;
+                closed = true;
+                break;
+            }
+            if (rawHtml[k] === '/' && k + 1 < len && rawHtml[k + 1] === '>') {
+                tagOut += ws + '/>';
+                k += 2;
+                closed = true;
+                break;
+            }
+            const nameStart = k;
+            while (k < len && !/[\s=/>]/.test(rawHtml[k])) k++;
+            const attrName = rawHtml.slice(nameStart, k);
+            if (!attrName) {
+                tagOut += ws + rawHtml[k];
+                k++;
+                continue;
+            }
+            const afterName = k;
+            while (k < len && /[\s]/.test(rawHtml[k])) k++;
+            let valEnd = afterName;
+            if (k < len && rawHtml[k] === '=') {
+                k++;
+                while (k < len && /[\s]/.test(rawHtml[k])) k++;
+                if (k < len && (rawHtml[k] === '"' || rawHtml[k] === '\'')) {
+                    const q = rawHtml[k++];
+                    while (k < len && rawHtml[k] !== q) k++;
+                    if (k < len) k++;
+                } else {
+                    while (k < len && !/[\s>]/.test(rawHtml[k])) k++;
+                }
+                valEnd = k;
+            } else {
+                k = afterName;
+            }
+            const lower = attrName.toLowerCase();
+            if (
+                lower === 'data-source-line'
+                || lower === 'data-source-line-end'
+                || lower === 'data-nav-only-source-line'
+                || lower === 'data-flux-src-token'
+            ) {
+                continue;
+            }
+            tagOut += ws + rawHtml.slice(nameStart, valEnd);
+        }
+        out += closed ? tagOut : rawHtml.slice(lt);
+        i = closed ? k : len;
+    }
+    return out;
+}
+
 const sourceWrappedRules = new WeakSet<object>();
 function installSourceRuleWrappers(instance: MarkdownIt): void {
     for (const name of Object.keys(instance.renderer.rules)) {
         const original = instance.renderer.rules[name];
         if (!original || sourceWrappedRules.has(original)) continue;
         const wrapped: typeof original = (tokens, index, options, env, renderer) => {
-            const html = original(tokens, index, options, env, renderer);
+            const rawHtml = original(tokens, index, options, env, renderer);
+            const html = (name === 'html_block' || name === 'html_inline')
+                ? stripImportedSourceLineAttrs(rawHtml)
+                : rawHtml;
             const token = tokens[index];
             if (!token.block || !token.map || token.nesting < 0 || name === 'inline' || /^[ \t]*<[a-z][\w-]*[^>]*data-source-line=/i.test(html)) return html;
+            const srcToken = (env as { sourceOwnerToken?: string } | undefined)?.sourceOwnerToken;
+            const srcTokenAttr = srcToken ? ` data-flux-src-token="${escapeHtml(srcToken)}"` : '';
             if (name === 'html_block') {
                 if (!isSingleRootHtmlBlock(html)) {
                     const annotated = annotateMultiRootHtmlBlock(html, token.map[0] + 1, Math.max(token.map[0] + 1, token.map[1]));
@@ -852,13 +956,13 @@ function installSourceRuleWrappers(instance: MarkdownIt): void {
                         lastLine: token.map[1],
                         isInline: false,
                     });
-                    return `<div data-flux-mathml-idx="${idx}" data-source-line="${token.map[0] + 1}" data-source-line-end="${token.map[1]}">${html}</div>`;
+                    return `<div data-flux-mathml-idx="${idx}" data-source-line="${token.map[0] + 1}" data-source-line-end="${token.map[1]}"${srcTokenAttr}>${html}</div>`;
                 }
             }
             // Preserve leading indentation (0-3 spaces on CommonMark HTML blocks) while attaching
-            // exact source-line attributes to the single root element (W26-10).
+            // exact source-line attributes and renderer-owned token to the single root element (W26-10, R45 F-05).
             return html.replace(/^([ \t]*)<([a-z][\w-]*)(?=[\s/>])/i,
-                `$1<$2 data-source-line="${token.map[0] + 1}" data-source-line-end="${token.map[1]}"`);
+                `$1<$2 data-source-line="${token.map[0] + 1}" data-source-line-end="${token.map[1]}"${srcTokenAttr}`);
         };
         sourceWrappedRules.add(wrapped);
         instance.renderer.rules[name] = wrapped;
@@ -866,8 +970,23 @@ function installSourceRuleWrappers(instance: MarkdownIt): void {
 }
 
 function extractMathMLAltText(rawMathML: string): string {
-    const openEnd = rawMathML.indexOf('>');
-    const openTag = openEnd > 0 ? rawMathML.slice(0, openEnd + 1) : rawMathML;
+    // R45 F-08: Parse the full MathML fragment via an inert `<template>` first so quoted
+    // comparison operators (`alttext="x > 0"`), named HTML entities (`&ge;`), and lookalike
+    // attributes (`data-alttext="..."`) are all handled accurately by the HTML parser.
+    if (typeof document !== 'undefined') {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = rawMathML;
+        const mathRoot = tpl.content.querySelector('math');
+        if (mathRoot) {
+            const authored = (mathRoot.getAttribute('alttext') || mathRoot.getAttribute('aria-label') || '')
+                .replace(/\s+/g, ' ')
+                .trim();
+            if (authored) return authored;
+        }
+        tpl.content.querySelectorAll('annotation, annotation-xml').forEach(el => el.remove());
+        const visibleText = (tpl.content.textContent || '').replace(/\s+/g, ' ').trim();
+        if (visibleText) return visibleText;
+    }
     const decodeEntities = (value: string): string => value
         .replace(/&lt;/g, '<')
         .replace(/&gt;/g, '>')
@@ -883,17 +1002,23 @@ function extractMathMLAltText(rawMathML: string): string {
         })
         .replace(/&amp;/g, '&');
 
-    const authoredAttr = /\b(?:alttext|aria-label)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(openTag);
+    let openEnd = -1;
+    let quote: '"' | '\'' | null = null;
+    for (let i = 0; i < rawMathML.length; i++) {
+        const c = rawMathML[i];
+        if (quote) {
+            if (c === quote) quote = null;
+        } else if (c === '"' || c === '\'') {
+            quote = c;
+        } else if (c === '>') {
+            openEnd = i;
+            break;
+        }
+    }
+    const openTag = openEnd > 0 ? rawMathML.slice(0, openEnd + 1) : rawMathML;
+    const authoredAttr = /(?:^|[\s<])(?:alttext|aria-label)\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(openTag);
     const authoredText = authoredAttr ? decodeEntities((authoredAttr[1] ?? authoredAttr[2] ?? '')).replace(/\s+/g, ' ').trim() : '';
     if (authoredText) return authoredText;
-
-    if (typeof document !== 'undefined') {
-        const tpl = document.createElement('template');
-        tpl.innerHTML = rawMathML;
-        tpl.content.querySelectorAll('annotation, annotation-xml').forEach(el => el.remove());
-        const visibleText = (tpl.content.textContent || '').replace(/\s+/g, ' ').trim();
-        if (visibleText) return visibleText;
-    }
     return decodeEntities(rawMathML.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
 }
 
@@ -905,7 +1030,8 @@ function buildMd(
     alertTokenPrefix = 'a-',
     footnoteToken?: string,
     imageAltProseIds?: Map<string, string>,
-    imageAltTokenPrefix = 'ialt-'
+    imageAltTokenPrefix = 'ialt-',
+    sourceOwnerToken?: string
 ): MarkdownIt {
     const instance = new MarkdownIt({
         html: true,
@@ -980,12 +1106,14 @@ function buildMd(
         const env = state.env as {
             headingDomIds?: Set<string>;
             headingDomIdCounters?: Map<string, number>;
+            headingUnicodeSlugs?: Set<string>;
             explicitHtmlIds?: Set<string>;
             scannedExplicitIds?: Array<{ line: number; id: string }>;
             suppressedHeadingSlugs?: Map<string, string>;
         };
         const usedDomIds = env.headingDomIds ?? (env.headingDomIds = new Set<string>());
         const domIdCounters = env.headingDomIdCounters ?? (env.headingDomIdCounters = new Map<string, number>());
+        const usedUnicodeSlugs = env.headingUnicodeSlugs ?? (env.headingUnicodeSlugs = new Set<string>());
         const explicitIds = env.explicitHtmlIds ?? (env.explicitHtmlIds = new Set<string>());
         const scannedExplicit: Array<{ line: number; id: string }> = env.scannedExplicitIds ?? (env.scannedExplicitIds = []);
         const suppressedSlugs = env.suppressedHeadingSlugs ?? (env.suppressedHeadingSlugs = new Map<string, string>());
@@ -1036,7 +1164,8 @@ function buildMd(
         for (const id of explicitIds) {
             usedDomIds.add(id);
         }
-        for (const token of state.tokens) {
+        for (let tokIdx = 0; tokIdx < state.tokens.length; tokIdx++) {
+            const token = state.tokens[tokIdx];
             if (token.type !== 'heading_open') continue;
             const rawSlug = token.attrGet('id');
             if (!rawSlug) continue;
@@ -1066,6 +1195,30 @@ function buildMd(
                     suppressedSlugs.set(domId, rawSlug);
                 }
                 token.attrSet('id', domId);
+            }
+            // R45 F-09: Register a unique Unicode-aware heading alias (`#café` -> `# Café`,
+            // `#глава-1` -> `# Глава 1`) whenever accented or mixed-script characters were dropped
+            // by the legacy slug, without changing existing DOM `id` values or overriding author IDs.
+            const inlineTok = state.tokens[tokIdx + 1];
+            if (inlineTok && inlineTok.type === 'inline' && Array.isArray(inlineTok.children)) {
+                const headingText = inlineTok.children
+                    .filter(child => ['text', 'code_inline', 'flux_math_inline'].includes(child.type))
+                    .map(child => child.content)
+                    .join('');
+                const baseUnicode = headingUnicodeSlug(headingText);
+                if (baseUnicode) {
+                    let unicodeAlias = baseUnicode;
+                    if (usedUnicodeSlugs.has(unicodeAlias)) {
+                        let suffix = 1;
+                        while (usedUnicodeSlugs.has(`${baseUnicode}-${suffix}`)) suffix++;
+                        unicodeAlias = `${baseUnicode}-${suffix}`;
+                    }
+                    usedUnicodeSlugs.add(unicodeAlias);
+                    if (unicodeAlias !== domId && unicodeAlias !== rawSlug && !explicitIds.has(unicodeAlias)) {
+                        token.attrSet('data-heading-unicode-slug', unicodeAlias);
+                        token.meta = Object.assign(token.meta || {}, { unicodeHeadingSlug: unicodeAlias });
+                    }
+                }
             }
         }
     });
@@ -1410,6 +1563,9 @@ function buildMd(
             const endLine = Math.max(startLine, token.map[1]);
             token.attrSet('data-source-line', String(startLine));
             token.attrSet('data-source-line-end', String(endLine));
+            if (sourceOwnerToken) {
+                token.attrSet('data-flux-src-token', sourceOwnerToken);
+            }
             const navEnd = (token.meta as { navEndLine?: number } | null)?.navEndLine;
             if (typeof navEnd === 'number' && Number.isInteger(navEnd) && navEnd >= startLine && navEnd < endLine) {
                 token.attrSet('data-nav-line-end', String(navEnd));
@@ -1474,6 +1630,7 @@ let pendingProgressiveNextBatch = 0;
 interface PendingProgressiveAnchorEntry {
     id: string;
     slug?: string;
+    unicodeSlug?: string;
 }
 interface PendingProgressiveAnchorClick {
     targetId: string;
@@ -1489,7 +1646,7 @@ interface PendingProgressiveAnchorClick {
 let pendingProgressiveAnchors: PendingProgressiveAnchorEntry[] = [];
 let pendingProgressiveAnchorClick: PendingProgressiveAnchorClick | null = null;
 let lastRevealedProgressiveAnchorTarget: {
-    target: HTMLElement;
+    target: Element;
     generation: number;
     navRevision: number;
     manualCollapseRevision: number;
@@ -1501,7 +1658,7 @@ function clearProgressiveAnchorState(): void {
     lastRevealedProgressiveAnchorTarget = null;
 }
 
-function recordEarlyJumpRevealTarget(target: HTMLElement): void {
+function recordEarlyJumpRevealTarget(target: Element): void {
     // W30-03 & R44 F-06: Preserve any successful early jump (direct bridge jumps, immediate
     // anchor/TOC clicks, deferred progressive clicks, and explicit Find activations) made before
     // initial blockquote collapse runs for the currently published generation, while respecting
@@ -1531,10 +1688,11 @@ function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLEle
     if (pendingProgressiveDirection === 'none') {
         return { element: findElementByAnchorInRoot(anchorId, root), deferred: false };
     }
-    const mountedAnchors = Array.from(root.querySelectorAll<HTMLElement>('[id], [data-heading-slug]'));
+    const mountedAnchors = Array.from(root.querySelectorAll<HTMLElement>('[id], [data-heading-slug], [data-heading-unicode-slug]'));
     const mountedIdCounts = new Map<string, number>();
     let mountedSlugEl: HTMLElement | null = null;
     let mountedIdEl: HTMLElement | null = null;
+    let mountedUnicodeEl: HTMLElement | null = null;
     for (const el of mountedAnchors) {
         const id = el.getAttribute('id');
         if (id) {
@@ -1544,15 +1702,20 @@ function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLEle
         if (!mountedSlugEl && el.getAttribute('data-heading-slug') === anchorId) {
             mountedSlugEl = el;
         }
+        if (!mountedUnicodeEl && el.getAttribute('data-heading-unicode-slug') === anchorId) {
+            mountedUnicodeEl = el;
+        }
     }
 
     let hasUnmountedSlugMatch = false;
     let hasUnmountedIdMatch = false;
+    let hasUnmountedUnicodeMatch = false;
     const matchedIdSeenCounts = new Map<string, number>();
     for (const entry of pendingProgressiveAnchors) {
         const matchesSlug = entry.slug === anchorId;
         const matchesId = entry.id === anchorId;
-        if (!matchesSlug && !matchesId) continue;
+        const matchesUnicode = entry.unicodeSlug === anchorId;
+        if (!matchesSlug && !matchesId && !matchesUnicode) continue;
         if (entry.id) {
             const seenCount = (matchedIdSeenCounts.get(entry.id) ?? 0) + 1;
             matchedIdSeenCounts.set(entry.id, seenCount);
@@ -1560,7 +1723,8 @@ function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLEle
         }
         if (matchesSlug) hasUnmountedSlugMatch = true;
         if (matchesId) hasUnmountedIdMatch = true;
-        if (hasUnmountedSlugMatch && hasUnmountedIdMatch) break;
+        if (matchesUnicode) hasUnmountedUnicodeMatch = true;
+        if (hasUnmountedSlugMatch && hasUnmountedIdMatch && hasUnmountedUnicodeMatch) break;
     }
 
     if (mountedSlugEl) {
@@ -1577,6 +1741,15 @@ function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLEle
             return { element: null, deferred: true };
         }
         return { element: mountedIdEl, deferred: false };
+    }
+    if (hasUnmountedIdMatch) {
+        return { element: null, deferred: true };
+    }
+    if (mountedUnicodeEl) {
+        if (pendingProgressiveDirection === 'prepend' && hasUnmountedUnicodeMatch) {
+            return { element: null, deferred: true };
+        }
+        return { element: mountedUnicodeEl, deferred: false };
     }
     // No exact mounted match yet while progressive slices are pending: defer fuzzy matching and
     // unmounted targets until subsequent slices mount.
@@ -2889,7 +3062,7 @@ window.resetDocumentSurface = () => {
     hideLinkStatusBar();
     syncDocumentBaseUrl(undefined);
     document.documentElement.removeAttribute('data-file-backed');
-    helpOverlay?.hide();
+    helpOverlay?.resetForDocumentSurface();
     searchUI?.hide();
     searchEngine?.clear();
     followFile?.dispose();
@@ -3727,7 +3900,7 @@ function initializeShell(
     if (currentContext === 'finder') {
         searchUI?.hide({ restoreFocus: false });
         searchEngine?.clear();
-        helpOverlay?.hide();
+        helpOverlay?.resetForDocumentSurface();
     }
 
     if (options.contentsSide !== undefined && (revs?.startContentsSideRev === undefined || contentsSideRevision === revs.startContentsSideRev)) {
@@ -4211,6 +4384,7 @@ async function renderMarkdownImpl(
         const alertTitleIds = new Map<string, { type: string; customTitle?: string }>();
         const alertTokenPrefix = `a-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}-`;
         const footnoteToken = `fn-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}`;
+        const sourceOwnerToken = `src-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}`;
         const imageAltProseIds = new Map<string, string>();
         const imageAltTokenPrefix = `ia-${prepSeq}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}-`;
         const parser = buildMd(
@@ -4221,7 +4395,8 @@ async function renderMarkdownImpl(
             alertTokenPrefix,
             footnoteToken,
             imageAltProseIds,
-            imageAltTokenPrefix
+            imageAltTokenPrefix,
+            sourceOwnerToken
         );
         const largePreview = effectiveContext === 'quicklook' && body.length > LARGE_DOCUMENT_CHARS;
         if (options.enableEmoji !== false) parser.use(largePreview ? largePreviewEmoji : emoji);
@@ -4251,6 +4426,7 @@ async function renderMarkdownImpl(
             imageAliases: options.imageAliases,
             renderVersion: options.renderVersion,
             sourceLineOffset: lineOffset,
+            sourceOwnerToken,
             references: {} as Record<string, unknown>,
             abbreviations: undefined as Record<string, string> | undefined,
             headingSlugs: new Set(seed?.headings.filter(heading => heading.line < lineOffset).map(heading => heading.slug ?? heading.id)),
@@ -4319,15 +4495,23 @@ async function renderMarkdownImpl(
         }
         const headingLines: number[] = [];
         const headingSlugsList: Array<string | undefined> = [];
+        const headingUnicodeSlugsList: Array<string | undefined> = [];
         for (const token of tokens) {
             if (token.type === 'heading_open') {
                 headingLines.push(token.map?.[0] ?? 0);
                 const rawHeadingSlug = (token.meta as { rawHeadingSlug?: string } | null)?.rawHeadingSlug;
+                const unicodeHeadingSlug = (token.meta as { unicodeHeadingSlug?: string } | null)?.unicodeHeadingSlug;
                 headingSlugsList.push(rawHeadingSlug ?? token.attrGet('data-heading-slug') ?? token.attrGet('id') ?? undefined);
+                headingUnicodeSlugsList.push(unicodeHeadingSlug ?? token.attrGet('data-heading-unicode-slug') ?? undefined);
             }
         }
         const parsedHeadings = extractHeadings(tokens).map((heading, index) => ({
-            line: headingLines[index], level: heading.level, text: heading.text, id: heading.id, slug: headingSlugsList[index],
+            line: headingLines[index],
+            level: heading.level,
+            text: heading.text,
+            id: heading.id,
+            slug: headingSlugsList[index],
+            unicodeSlug: headingUnicodeSlugsList[index],
         }));
         const restartLine = previous?.restart.line;
         const headings = previous
@@ -4362,6 +4546,7 @@ async function renderMarkdownImpl(
             const fmWrapper = container.querySelector('div[data-source-line="1"]');
             if (fmWrapper && (fmWrapper.querySelector(':scope > table.yaml-frontmatter') || fmWrapper.querySelector(':scope > pre.hljs'))) {
                 markRendererOwned(fmWrapper, 'frontmatter-card');
+                markRendererOwned(fmWrapper, 'source-range');
             }
             if (!frontMatterRendered.truncated) return;
             const fmPre = container.querySelector('div[data-source-line="1"] > pre[data-frontmatter-truncated="true"]');
@@ -4413,10 +4598,21 @@ async function renderMarkdownImpl(
                 }
             });
         };
+        const markOwnedSourceRanges = (container: ParentNode): void => {
+            container.querySelectorAll<Element>(`[data-flux-src-token="${sourceOwnerToken}"]`).forEach(el => {
+                el.removeAttribute('data-flux-src-token');
+                markRendererOwned(el, 'source-range');
+            });
+            // Strip any stray/forged token attributes left by raw HTML.
+            container.querySelectorAll<Element>('[data-flux-src-token]').forEach(el => {
+                el.removeAttribute('data-flux-src-token');
+            });
+        };
         const renderBatch = (index: number) => {
             const { start, end } = batches[index];
             const html = parser.renderer.render(tokens.slice(start, end), parser.options, environment);
             const frag = sanitizeDocumentFragment((start === 0 ? frontMatterHtml : '') + html);
+            markOwnedSourceRanges(frag);
             markOwnedTypstPlaceholders(frag);
             markOwnedAlertTitles(frag);
             markOwnedFootnotes(frag);
@@ -4432,6 +4628,7 @@ async function renderMarkdownImpl(
         }
         const documentFragment = batches.length ? renderBatch(0) : (() => {
             const frag = sanitizeDocumentFragment((previous ? '' : frontMatterHtml) + parser.renderer.render(tokens, parser.options, environment));
+            markOwnedSourceRanges(frag);
             markOwnedTypstPlaceholders(frag);
             markOwnedAlertTitles(frag);
             markOwnedFootnotes(frag);
@@ -4890,7 +5087,7 @@ async function renderMarkdownImpl(
         document.documentElement.setAttribute('data-line-numbers-relative', unknownLineOffset ? 'true' : 'false');
         lastShowLineNumbers = showLineNumbers;
 
-        rememberRenderedSource(outputDiv, text, windowLine, Object.keys(environment.references).length > 0);
+        rememberRenderedSource(outputDiv, text, windowLine, Object.keys(environment.references).length > 0, true);
         if (keepExistingFeedbackUntilCommit && !protectSelection) {
             pruneDiagramActions(targetFeedbackGen);
         }
@@ -5157,7 +5354,7 @@ async function renderMarkdownImpl(
         pendingProgressiveNextBatch = batchCount > 1 ? 1 : 0;
         pendingProgressiveAnchors = batchCount > 1
             ? [
-                ...headings.map(h => ({ id: h.id, slug: h.slug })),
+                ...headings.map(h => ({ id: h.id, slug: h.slug, unicodeSlug: (h as { unicodeSlug?: string }).unicodeSlug })),
                 ...explicitIds.map(e => ({ id: e.id })),
             ]
             : [];
@@ -5427,6 +5624,7 @@ async function renderMarkdownImpl(
         }
         completedRenderGeneration = callId;
         renderStatus = 'completed';
+        helpOverlay?.scheduleFirstRunToastIfEligible();
         logToSwift(`[renderMarkdown:${callId}] COMPLETE`);
     } catch (e) {
         releaseFollowCommit?.();
@@ -5676,10 +5874,12 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
                 if (token.type !== 'heading_open' || !token.map) continue;
                 const id = token.attrGet('id');
                 const slug = token.attrGet('data-heading-slug');
+                const unicodeSlug = token.attrGet('data-heading-unicode-slug');
                 const row = rowsBySourceLine.get(String(token.map[0] + offset + 1));
                 if (row && id) {
                     row.id = id;
                     if (slug) row.dataset.headingSlug = slug;
+                    if (unicodeSlug) row.dataset.headingUnicodeSlug = unicodeSlug;
                 }
             }
             pendingPreservedSearch = null;

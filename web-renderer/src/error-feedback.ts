@@ -988,29 +988,67 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 entry.controls.insertBefore(hintEl, entry.controls.firstChild);
             }
             if (moduleNoticeTitle) {
-                hintEl.classList.add('error-feedback-module-notice');
-                hintEl.textContent = '';
-                const titleEl = document.createElement('strong');
-                titleEl.className = 'error-feedback-module-title';
-                titleEl.textContent = moduleNoticeTitle;
-                const guidanceEl = document.createElement('span');
-                guidanceEl.className = 'error-feedback-module-guidance';
-                guidanceEl.textContent = hintText;
-                hintEl.append(titleEl, ' ', guidanceEl);
+                // R45 F-10: Update existing title, guidance, and technical-details nodes in place
+                // so overlay rescans (e.g. opening/closing Help) never collapse an open `<details>`
+                // disclosure or detach keyboard focus from its `<summary>`.
+                let titleEl = hintEl.querySelector<HTMLElement>(':scope > .error-feedback-module-title');
+                let guidanceEl = hintEl.querySelector<HTMLElement>(':scope > .error-feedback-module-guidance');
+                let detailsEl = hintEl.querySelector<HTMLDetailsElement>(':scope > details.error-feedback-details');
+                if (!hintEl.classList.contains('error-feedback-module-notice') || !titleEl || !guidanceEl) {
+                    hintEl.classList.add('error-feedback-module-notice');
+                    hintEl.textContent = '';
+                    titleEl = document.createElement('strong');
+                    titleEl.className = 'error-feedback-module-title';
+                    guidanceEl = document.createElement('span');
+                    guidanceEl.className = 'error-feedback-module-guidance';
+                    hintEl.append(titleEl, ' ', guidanceEl);
+                    detailsEl = null;
+                }
+                if (titleEl.textContent !== moduleNoticeTitle) {
+                    titleEl.textContent = moduleNoticeTitle;
+                }
+                if (guidanceEl.textContent !== hintText) {
+                    guidanceEl.textContent = hintText;
+                }
                 if (diagnosticDetails) {
-                    const detailsEl = document.createElement('details');
-                    detailsEl.className = 'error-feedback-details';
-                    const summaryEl = document.createElement('summary');
-                    summaryEl.textContent = lbl.technicalDetails;
-                    const preEl = document.createElement('pre');
-                    preEl.className = 'error-feedback-diagnostic';
-                    preEl.textContent = diagnosticDetails;
-                    detailsEl.append(summaryEl, preEl);
-                    hintEl.append(' ', detailsEl);
+                    if (!detailsEl) {
+                        detailsEl = document.createElement('details');
+                        detailsEl.className = 'error-feedback-details';
+                        const summaryEl = document.createElement('summary');
+                        summaryEl.textContent = lbl.technicalDetails;
+                        const preEl = document.createElement('pre');
+                        preEl.className = 'error-feedback-diagnostic';
+                        preEl.textContent = diagnosticDetails;
+                        detailsEl.append(summaryEl, preEl);
+                        hintEl.append(' ', detailsEl);
+                    } else {
+                        let summaryEl = detailsEl.querySelector<HTMLElement>(':scope > summary');
+                        if (!summaryEl) {
+                            summaryEl = document.createElement('summary');
+                            detailsEl.insertBefore(summaryEl, detailsEl.firstChild);
+                        }
+                        if (summaryEl.textContent !== lbl.technicalDetails) {
+                            summaryEl.textContent = lbl.technicalDetails;
+                        }
+                        let preEl = detailsEl.querySelector<HTMLElement>(':scope > pre.error-feedback-diagnostic');
+                        if (!preEl) {
+                            preEl = document.createElement('pre');
+                            preEl.className = 'error-feedback-diagnostic';
+                            detailsEl.appendChild(preEl);
+                        }
+                        if (preEl.textContent !== diagnosticDetails) {
+                            preEl.textContent = diagnosticDetails;
+                        }
+                    }
+                } else if (detailsEl) {
+                    detailsEl.remove();
                 }
             } else {
+                const wasModuleNotice = hintEl.classList.contains('error-feedback-module-notice');
                 hintEl.classList.remove('error-feedback-module-notice');
-                hintEl.textContent = hintText;
+                if (wasModuleNotice || hintEl.textContent !== hintText) {
+                    hintEl.textContent = hintText;
+                }
             }
         } else if (existingHint) {
             existingHint.remove();

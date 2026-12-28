@@ -32,8 +32,47 @@ const FLUX_MARKDOWN_ESCAPES: ReadonlyArray<readonly [RegExp, string]> = [
     [/~/g, '\\~'],
     [/\^/g, '\\^'],
 ];
+// R45 F-07: Complete default markdown-it-emoji shortcut set (sorted longest-first) plus ZPCc
+// boundary check matching markdown-it-emoji/lib/replace.js so copied literal emoticons never
+// reactivate into emoji when pasted and re-rendered.
+const EMOJI_SHORTCUT_LIST: readonly string[] = [
+    ':,\'-(', '>:-(', ']:-(', ']:-)', 'o:-)', 'O:-)', '0:-)', ':-")',
+    ':\'-(', ':,-(', ':\'-)', ':,-)', ':\'-D', ':,-D', ',:-(', ',:-)',
+    ':,\'(', '>:(', ']:(', ']:)', 'o:)', 'O:)', '0:)', ':")',
+    ':\'(', ':,(', ':\')', ':,)', ':\'D', ':,D', ',:(', ',:)',
+    '</3', '<\\3', ':-/', ':-(', ':-*', 'x-)', 'X-)', ':-|',
+    ':-o', ':-O', ':-@', ':-D', ':-)', ';-(', ':-P', '8-)',
+    'B-)', ':-S', ':-Z', ':-$', ';-)',
+    ':/', ':(', '<3', ':*', ':|', ':o', ':O', ':@', ':D', ':)', ';(', ':P', ':s', ':z', ':$', ';)',
+];
+const EMOJI_SHORTCUT_RE = new RegExp(
+    EMOJI_SHORTCUT_LIST.map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'),
+    'g'
+);
+const EMOJI_BOUNDARY_RE = /[\s\p{P}\p{Cc}]/u;
+const ENTITY_PLACEHOLDER_PREFIX = '\uE000FLUXENT';
+const ENTITY_PLACEHOLDER_SUFFIX = '\uE001';
+
 converter.escape = (text: string): string => {
-    let out = text;
+    // Identify active markdown-it-emoji shortcuts on the raw literal text BEFORE backslash escapes
+    // alter offsets, replacing one trigger punctuation character per match with a temporary
+    // placeholder that becomes a numeric entity after `&` escaping (R45 F-07).
+    const deferredEntities: string[] = [];
+    let staged = text.replace(EMOJI_SHORTCUT_RE, (match, offset: number, src: string) => {
+        if (offset > 0 && !EMOJI_BOUNDARY_RE.test(src[offset - 1])) return match;
+        if (offset + match.length < src.length && !EMOJI_BOUNDARY_RE.test(src[offset + match.length])) return match;
+        let targetIdx = match.indexOf(':');
+        if (targetIdx < 0) targetIdx = match.indexOf(';');
+        if (targetIdx < 0) targetIdx = match.indexOf('-');
+        if (targetIdx < 0) targetIdx = match.indexOf('<');
+        if (targetIdx < 0) return match;
+        const entity = `&#${match.codePointAt(targetIdx)};`;
+        const idx = deferredEntities.length;
+        deferredEntities.push(entity);
+        return `${match.slice(0, targetIdx)}${ENTITY_PLACEHOLDER_PREFIX}${idx}${ENTITY_PLACEHOLDER_SUFFIX}${match.slice(targetIdx + 1)}`;
+    });
+
+    let out = staged;
     for (const [pattern, replacement] of FLUX_MARKDOWN_ESCAPES) {
         out = out.replace(pattern, replacement);
     }
@@ -57,13 +96,25 @@ converter.escape = (text: string): string => {
     out = out.replace(/\.{3,}/g, dots => dots.replace(/\./g, '\\.'));
     out = out.replace(/--+/g, dashes => dashes.replace(/-/g, '\\-'));
     out = out.replace(/\((c|r|tm|p)\)/gi, '&#40;$1&#41;');
+    // R45 F-07: Protect straight double/single quotes in literal text from markdown-it typographer
+    // smart-quote conversion (`"quoted"` -> `“quoted”`, `'quoted'` -> `‘quoted’`) via numeric entities.
+    out = out.replace(/"/g, '&#34;').replace(/'/g, '&#39;');
+    if (deferredEntities.length > 0) {
+        out = out.replace(/\uE000FLUXENT(\d+)\uE001/g, (_m, idxStr: string) => deferredEntities[Number(idxStr)] ?? '');
+    }
     return out;
 };
 
 /** The text each root shows, and the file line just before its first line (non-zero for a tail window). */
-const renderedSource = new WeakMap<Element, { text: string; firstLine: number; hasReferences: boolean }>();
-export function rememberRenderedSource(root: Element, text: string, firstLine: number, hasReferences = false): void {
-    renderedSource.set(root, { text, firstLine, hasReferences });
+const renderedSource = new WeakMap<Element, { text: string; firstLine: number; hasReferences: boolean; requireOwnedSourceRange: boolean }>();
+export function rememberRenderedSource(
+    root: Element,
+    text: string,
+    firstLine: number,
+    hasReferences = false,
+    requireOwnedSourceRange = false
+): void {
+    renderedSource.set(root, { text, firstLine, hasReferences, requireOwnedSourceRange });
 }
 export function clearRenderedSource(root: Element): void {
     renderedSource.delete(root);
@@ -79,6 +130,7 @@ const INTERNAL_SELECTION_ATTRS = [
     'data-selection-code',
     'data-selection-partial',
     'data-selection-footnote',
+    'data-selection-preserve-ol',
     'data-selection-token',
 ] as const;
 
@@ -116,6 +168,9 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
     const rendered = !source && format === 'markdown' ? renderedSource.get(root) : undefined;
     // Match markdown-it line normalization (CRLF, bare CR, and LF) so CR-only files map per line.
     const lines = rendered?.text.split(/\r\n|\r|\n/);
+    // R45 F-05: Track cloned elements whose source-line attributes came from genuine
+    // renderer-owned elements without stamping `data-selection-token` on ordinary wrapper blocks.
+    const ownedSourceClones = new WeakSet<Element>();
     const isIgnoredElement = (el: Element): boolean =>
         el.matches(ignored)
         || isRendererOwned(el, 'ui-control')
@@ -506,6 +561,9 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
         const compute = (): string | undefined => {
             if (!lines || !rendered || node.matches('tr,thead,tbody,tfoot,th,td')) return undefined;
             if (node.hasAttribute('data-nav-only-source-line')) return undefined;
+            // R45 F-05: For rendered documents, trust only renderer-owned source-range metadata so
+            // imported `data-source-line` attributes inside raw HTML can never hijack Copy as Markdown.
+            if (rendered.requireOwnedSourceRange && !isRendererOwned(node, 'source-range')) return undefined;
             const start = Number(node.getAttribute('data-source-line')), end = Number(node.getAttribute('data-source-line-end'));
             if (!Number.isInteger(start) || !Number.isInteger(end) || start <= rendered.firstLine || end < start || end - rendered.firstLine > lines.length) return undefined;
             // If multiple sibling top-level elements share the same source range (e.g. a multi-root HTML block),
@@ -799,10 +857,12 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
             }
         }
         // Blocks inside a partly selected block keep its markers in their lines; they convert instead.
-        const sourceBlock = !nested && node.hasAttribute('data-source-line');
+        const sourceBlock = !nested && node.hasAttribute('data-source-line')
+            && (!rendered?.requireOwnedSourceRange || isRendererOwned(node, 'source-range'));
         const raw = sourceBlock ? blockSource(node) : undefined;
         if (raw !== undefined) {
             const block = document.createElement('div'); block.textContent = raw; block.dataset.selectionSource = raw;
+            ownedSourceClones.add(block);
             stampSelectionNode(block, token);
             block.setAttribute('data-source-line', node.getAttribute('data-source-line')!);
             block.setAttribute('data-source-line-end', node.getAttribute('data-source-line-end')!);
@@ -981,39 +1041,84 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
         }
         const copy = node.cloneNode(false) as Element;
         stripAuthoredSelectionAttrs(copy);
-        // R44 F-04: When copying a partial ordered list as Markdown, compute the effective ordinal
-        // of the first surviving `<li>` in the original `<ol>` (respecting `start`, `reversed`, and
-        // explicit `<li value="...">`) so copied step numbers never shift back to `start` or `1`.
+        if (!nested && rendered?.requireOwnedSourceRange && isRendererOwned(node, 'source-range')) {
+            ownedSourceClones.add(copy);
+        }
+        // R44 F-04 & R45 F-06: When copying a partial ordered list as Markdown, compute exact
+        // ordinals for every direct `<li>` (respecting `start`, `reversed`, and explicit `<li value>`).
+        // Contiguous ascending (+1) slices serialize as plain Markdown with `start`; descending or
+        // non-contiguous (`reversed`, mid-list `value` jump) slices preserve exact ordinals as a
+        // minimal HTML `<ol>` with adjusted `start`, `reversed`, and required `value` attributes.
         let olOrdinals: WeakMap<Element, number> | null = null;
-        let firstSurvivingLiOrdinal: number | null = null;
+        let olWasReversed = false;
+        const survivingLis: Array<{ clonedLi: Element; ordinal: number }> = [];
         if (!source && format === 'markdown' && node.tagName === 'OL') {
             const directLis = Array.from(node.children).filter(child => child.tagName === 'LI');
-            const isReversed = node.hasAttribute('reversed');
+            olWasReversed = node.hasAttribute('reversed');
             const parsedStart = Number.parseInt(node.getAttribute('start') ?? '', 10);
-            let ordinal = Number.isFinite(parsedStart) ? parsedStart : (isReversed ? directLis.length : 1);
+            let ordinal = Number.isFinite(parsedStart) ? parsedStart : (olWasReversed ? directLis.length : 1);
             olOrdinals = new WeakMap<Element, number>();
             for (const li of directLis) {
                 const parsedValue = Number.parseInt(li.getAttribute('value') ?? '', 10);
                 if (Number.isFinite(parsedValue)) ordinal = parsedValue;
                 olOrdinals.set(li, ordinal);
-                ordinal += isReversed ? -1 : 1;
+                ordinal += olWasReversed ? -1 : 1;
             }
         }
         for (const child of Array.from(node.childNodes)) {
             const selected = clone(child, nested || sourceBlock);
             if (selected) {
-                if (olOrdinals && firstSurvivingLiOrdinal === null && child instanceof Element && child.tagName === 'LI') {
+                if (olOrdinals && child instanceof Element && child.tagName === 'LI' && selected instanceof Element && selected.tagName === 'LI') {
                     const ord = olOrdinals.get(child);
-                    if (ord !== undefined) firstSurvivingLiOrdinal = ord;
+                    if (ord !== undefined) survivingLis.push({ clonedLi: selected, ordinal: ord });
                 }
                 copy.append(selected);
             }
         }
-        if (firstSurvivingLiOrdinal !== null && copy.tagName === 'OL') {
-            if (firstSurvivingLiOrdinal === 1) {
-                copy.removeAttribute('start');
+        if (survivingLis.length > 0 && copy.tagName === 'OL') {
+            const firstOrd = survivingLis[0].ordinal;
+            const isContiguousAscending = survivingLis.every((entry, idx) => entry.ordinal === firstOrd + idx);
+            if (isContiguousAscending) {
+                copy.removeAttribute('reversed');
+                if (firstOrd === 1) {
+                    copy.removeAttribute('start');
+                } else {
+                    copy.setAttribute('start', String(firstOrd));
+                }
+                for (const entry of survivingLis) {
+                    entry.clonedLi.removeAttribute('value');
+                }
             } else {
-                copy.setAttribute('start', String(firstSurvivingLiOrdinal));
+                const isContiguousDescending = survivingLis.length >= 2
+                    && survivingLis.every((entry, idx) => entry.ordinal === firstOrd - idx);
+                const useReversed = isContiguousDescending || olWasReversed;
+                if (useReversed) {
+                    copy.setAttribute('reversed', '');
+                    if (firstOrd === survivingLis.length) {
+                        copy.removeAttribute('start');
+                    } else {
+                        copy.setAttribute('start', String(firstOrd));
+                    }
+                } else {
+                    copy.removeAttribute('reversed');
+                    if (firstOrd === 1) {
+                        copy.removeAttribute('start');
+                    } else {
+                        copy.setAttribute('start', String(firstOrd));
+                    }
+                }
+                let expectedOrd = firstOrd;
+                for (const entry of survivingLis) {
+                    if (entry.ordinal !== expectedOrd) {
+                        entry.clonedLi.setAttribute('value', String(entry.ordinal));
+                        expectedOrd = entry.ordinal;
+                    } else {
+                        entry.clonedLi.removeAttribute('value');
+                    }
+                    expectedOrd += useReversed ? -1 : 1;
+                }
+                copy.setAttribute('data-selection-preserve-ol', 'true');
+                stampSelectionNode(copy as HTMLElement, token);
             }
         }
         if (!source && isVisibilityHidden(node) && copy.childNodes.length === 0) return null;
@@ -1060,6 +1165,10 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
             const pieces: Array<{ text: string; start: number; end: number; isFootnote: boolean }> = [];
             let allMapped = true;
             for (const element of topElements) {
+                if (rendered.requireOwnedSourceRange && !ownedSourceClones.has(element)) {
+                    allMapped = false;
+                    break;
+                }
                 const start = Number(element.getAttribute('data-source-line'));
                 const end = Number(element.getAttribute('data-source-line-end'));
                 if (!Number.isInteger(start) || !Number.isInteger(end) || start <= rendered.firstLine || end < start || end - rendered.firstLine > lines.length) {
@@ -1298,6 +1407,31 @@ converter.addRule('selection-math', {
 converter.addRule('selection-raw', {
     filter: node => isOwnedSelectionNode(node) && node.hasAttribute('data-selection-raw'),
     replacement: (_content, node) => (node as HTMLElement).dataset.selectionRaw || '',
+});
+converter.addRule('flux-preserve-ordered-list', {
+    filter: node => isOwnedSelectionNode(node) && node.nodeName === 'OL' && node.hasAttribute('data-selection-preserve-ol'),
+    replacement: (_content, node) => {
+        const ol = node as HTMLElement;
+        const attrs: string[] = [];
+        const startAttr = ol.getAttribute('start');
+        if (startAttr !== null && /^-?\d+$/.test(startAttr)) attrs.push(`start="${startAttr}"`);
+        if (ol.hasAttribute('reversed')) attrs.push('reversed');
+        const itemsHtml = Array.from(ol.children)
+            .filter(child => child.tagName === 'LI')
+            .map(li => {
+                const liClone = document.createElement('div');
+                for (const c of Array.from(li.childNodes)) {
+                    liClone.append(c.cloneNode(true));
+                }
+                const innerMd = converter.turndown(liClone).trim();
+                const valAttr = li.getAttribute('value');
+                const liOpen = valAttr !== null && /^-?\d+$/.test(valAttr) ? `<li value="${valAttr}">` : '<li>';
+                return `${liOpen}${innerMd}</li>`;
+            })
+            .join('');
+        const openTag = attrs.length > 0 ? `<ol ${attrs.join(' ')}>` : '<ol>';
+        return `\n\n${openTag}${itemsHtml}</ol>\n\n`;
+    },
 });
 converter.addRule('flux-inline-code', {
     filter: node => isOwnedSelectionNode(node) && node.nodeName === 'CODE' && node.hasAttribute('data-selection-code') && !node.closest('pre'),
