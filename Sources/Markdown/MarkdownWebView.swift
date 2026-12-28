@@ -758,13 +758,23 @@ struct MarkdownWebView: NSViewRepresentable {
             let workerToken: UUID
             var waiters: [CanonicalLookupWaiterEntry]
         }
+        private struct PendingCanonicalLookupRequest {
+            let url: URL
+            var resolver: (URL) -> String
+            var waiters: [CanonicalLookupWaiterEntry]
+        }
+        private static let maxPendingCanonicalLookupKeys = 8
         private var inFlightCanonicalLookupsByKey: [CanonicalLookupKey: CanonicalLookupFlight] = [:]
+        private var pendingCanonicalLookupQueue: [CanonicalLookupKey: PendingCanonicalLookupRequest] = [:]
+        private var pendingCanonicalLookupOrder: [CanonicalLookupKey] = []
         internal var tsvCanonicalGraceSecondsForTesting: TimeInterval?
         internal var activeCanonicalLookupWorkerCountForTesting: Int { canonicalLookupLimiter.activeCountForTesting }
         internal var retainedCanonicalLookupWaiterCountForTesting: Int {
             canonicalLookupStateLock.lock()
             defer { canonicalLookupStateLock.unlock() }
-            return inFlightCanonicalLookupsByKey.values.reduce(0) { $0 + $1.waiters.count }
+            let active = inFlightCanonicalLookupsByKey.values.reduce(0) { $0 + $1.waiters.count }
+            let pending = pendingCanonicalLookupQueue.values.reduce(0) { $0 + $1.waiters.count }
+            return active + pending
         }
         /// Per-coordinator identity used to atomically claim store-backed position/search requests
         /// before evaluating JavaScript so two windows of the same file never both execute them (H34-05).
@@ -822,8 +832,10 @@ struct MarkdownWebView: NSViewRepresentable {
 
         /// Coalesces physical canonical path lookups per `(standardizedPath, identityGeneration)` under
         /// `canonicalLookupLimiter` so repeated retries on a stalled volume never accumulate blocked
-        /// worker tasks or obsolete waiter closures, and a delayed lookup from an invalidated symlink
-        /// target can never deliver its stale path to or detach a newer generation's lookup (H34-07, H-24, H-09).
+        /// worker tasks or obsolete waiter closures, a delayed lookup from an invalidated symlink
+        /// target can never deliver its stale path to or detach a newer generation's lookup, and
+        /// saturated pools queue a bounded retry that executes as soon as a worker finishes
+        /// (H34-07, H-24, H-09, R47 Host F-03).
         @discardableResult
         private func requestCoalescedCanonicalPathLookup(
             for url: URL,
@@ -851,16 +863,58 @@ struct MarkdownWebView: NSViewRepresentable {
                 for cancel in replacedCancellations { cancel() }
                 return waiterID
             }
-            guard canonicalLookupLimiter.tryAcquire() else {
+            if var pending = pendingCanonicalLookupQueue[key] {
+                if let slotKey {
+                    for existing in pending.waiters where existing.slotKey == slotKey {
+                        if let cancel = existing.onCancel { replacedCancellations.append(cancel) }
+                    }
+                    pending.waiters.removeAll { $0.slotKey == slotKey }
+                }
+                pending.resolver = resolver
+                pending.waiters.append(entry)
+                pendingCanonicalLookupQueue[key] = pending
                 canonicalLookupStateLock.unlock()
-                return nil
+                for cancel in replacedCancellations { cancel() }
+                return waiterID
             }
-            let workerToken = UUID()
-            inFlightCanonicalLookupsByKey[key] = CanonicalLookupFlight(workerToken: workerToken, waiters: [entry])
+            if canonicalLookupLimiter.tryAcquire() {
+                let workerToken = UUID()
+                inFlightCanonicalLookupsByKey[key] = CanonicalLookupFlight(workerToken: workerToken, waiters: [entry])
+                canonicalLookupStateLock.unlock()
+                launchCanonicalLookupWorker(key: key, url: url, workerToken: workerToken, resolver: resolver)
+                return waiterID
+            }
+            // R47 Host F-03: Limiter is currently saturated by older storage lookups; queue a
+            // bounded pending lookup so the current render binds its canonical path as soon as
+            // any worker releases its permit instead of remaining permanently unbound.
+            pendingCanonicalLookupQueue[key] = PendingCanonicalLookupRequest(url: url, resolver: resolver, waiters: [entry])
+            pendingCanonicalLookupOrder.append(key)
+            while pendingCanonicalLookupOrder.count > Self.maxPendingCanonicalLookupKeys {
+                let evictedKey = pendingCanonicalLookupOrder.removeFirst()
+                if let evicted = pendingCanonicalLookupQueue.removeValue(forKey: evictedKey) {
+                    for w in evicted.waiters {
+                        if let cancel = w.onCancel { replacedCancellations.append(cancel) }
+                    }
+                }
+            }
             canonicalLookupStateLock.unlock()
+            for cancel in replacedCancellations { cancel() }
+            return waiterID
+        }
 
+        private func launchCanonicalLookupWorker(
+            key: CanonicalLookupKey,
+            url: URL,
+            workerToken: UUID,
+            resolver: @escaping (URL) -> String
+        ) {
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                defer { self?.canonicalLookupLimiter.release() }
+                defer {
+                    if let self {
+                        self.canonicalLookupLimiter.release()
+                        self.drainPendingCanonicalLookups()
+                    }
+                }
                 let resolved = resolver(url)
                 guard let self else { return }
                 self.canonicalLookupStateLock.lock()
@@ -876,15 +930,48 @@ struct MarkdownWebView: NSViewRepresentable {
                     waiter.handler(resolved)
                 }
             }
-            return waiterID
+        }
+
+        private func drainPendingCanonicalLookups() {
+            while true {
+                var nextLaunch: (CanonicalLookupKey, URL, UUID, (URL) -> String)? = nil
+                canonicalLookupStateLock.lock()
+                while !pendingCanonicalLookupOrder.isEmpty {
+                    let candidateKey = pendingCanonicalLookupOrder.removeFirst()
+                    guard let req = pendingCanonicalLookupQueue.removeValue(forKey: candidateKey),
+                          !req.waiters.isEmpty else {
+                        continue
+                    }
+                    if inFlightCanonicalLookupsByKey[candidateKey] != nil {
+                        continue
+                    }
+                    if canonicalLookupLimiter.tryAcquire() {
+                        let workerToken = UUID()
+                        inFlightCanonicalLookupsByKey[candidateKey] = CanonicalLookupFlight(workerToken: workerToken, waiters: req.waiters)
+                        nextLaunch = (candidateKey, req.url, workerToken, req.resolver)
+                    } else {
+                        pendingCanonicalLookupOrder.insert(candidateKey, at: 0)
+                        pendingCanonicalLookupQueue[candidateKey] = req
+                    }
+                    break
+                }
+                canonicalLookupStateLock.unlock()
+                guard let (key, url, workerToken, resolver) = nextLaunch else { return }
+                launchCanonicalLookupWorker(key: key, url: url, workerToken: workerToken, resolver: resolver)
+            }
         }
 
         private func hasInFlightCanonicalLookup(for url: URL, identityGeneration: UInt64) -> Bool {
             let key = CanonicalLookupKey(path: url.standardizedFileURL.path, identityGeneration: identityGeneration)
             canonicalLookupStateLock.lock()
             defer { canonicalLookupStateLock.unlock() }
-            guard let flight = inFlightCanonicalLookupsByKey[key] else { return false }
-            return !flight.waiters.isEmpty
+            if let flight = inFlightCanonicalLookupsByKey[key], !flight.waiters.isEmpty {
+                return true
+            }
+            if let pending = pendingCanonicalLookupQueue[key], !pending.waiters.isEmpty {
+                return true
+            }
+            return false
         }
 
         private func cancelCanonicalLookupWaiter(_ waiterID: UUID, for url: URL, identityGeneration: UInt64) {
@@ -894,19 +981,36 @@ struct MarkdownWebView: NSViewRepresentable {
                 flight.waiters.removeAll { $0.id == waiterID }
                 inFlightCanonicalLookupsByKey[key] = flight
             }
+            if var pending = pendingCanonicalLookupQueue[key] {
+                pending.waiters.removeAll { $0.id == waiterID }
+                if pending.waiters.isEmpty {
+                    pendingCanonicalLookupQueue.removeValue(forKey: key)
+                    pendingCanonicalLookupOrder.removeAll { $0 == key }
+                } else {
+                    pendingCanonicalLookupQueue[key] = pending
+                }
+            }
             canonicalLookupStateLock.unlock()
         }
 
         private func clearAllCanonicalLookupWaiters() {
             var cancellations: [() -> Void] = []
             canonicalLookupStateLock.lock()
-            // H-09: Detach every old entry completely so a newly started identity generation
-            // never joins an emptied obsolete entry or receives a delayed previous symlink target.
+            // H-09 & R47 Host F-03: Detach every old in-flight and queued entry completely so a
+            // newly started identity generation never joins an obsolete lookup or receives a stale path.
             let oldFlights = inFlightCanonicalLookupsByKey
+            let oldPending = pendingCanonicalLookupQueue
             inFlightCanonicalLookupsByKey.removeAll()
+            pendingCanonicalLookupQueue.removeAll()
+            pendingCanonicalLookupOrder.removeAll()
             canonicalLookupStateLock.unlock()
             for flight in oldFlights.values {
                 for entry in flight.waiters {
+                    if let cancel = entry.onCancel { cancellations.append(cancel) }
+                }
+            }
+            for pending in oldPending.values {
+                for entry in pending.waiters {
                     if let cancel = entry.onCancel { cancellations.append(cancel) }
                 }
             }

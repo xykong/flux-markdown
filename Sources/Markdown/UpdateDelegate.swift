@@ -6,6 +6,10 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
     static let shared = UpdateDelegate()
     private let diagnostics: UpdateDiagnostics
     private(set) var targetVersion: String?
+    /// R47 Host F-01: Tracks whether Sparkle reached `willInstallUpdate` with a saved active
+    /// document during the current update cycle so install/relaunch aborts preserve the pending
+    /// restoration marker while pre-handoff errors and explicit cancellations clear it.
+    private(set) var hasReachedInstallHandoff = false
     private let clearPending: () -> Void
     private let restorationManager: UpdateRestorationManager
     private let activeDocumentURLProvider: () -> URL?
@@ -28,6 +32,7 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
 
     func updater(_: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
         targetVersion = nil
+        hasReachedInstallHandoff = false
         diagnostics.beginSession()
     }
 
@@ -35,7 +40,11 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
     func updater(_: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) { diagnostics.event(.downloadStarted) }
     func updater(_: SPUUpdater, didDownloadUpdate item: SUAppcastItem) { diagnostics.event(.downloadCompleted) }
     func updater(_: SPUUpdater, failedToDownloadUpdate item: SUAppcastItem, error: Error) { diagnostics.event(.downloadFailed) }
-    func userDidCancelDownload(_: SPUUpdater) { diagnostics.event(.cancelled) }
+    func userDidCancelDownload(_: SPUUpdater) {
+        hasReachedInstallHandoff = false
+        clearPending()
+        diagnostics.event(.cancelled)
+    }
     func updater(_: SPUUpdater, willExtractUpdate item: SUAppcastItem) { diagnostics.event(.extractionStarted) }
     func updater(_: SPUUpdater, didExtractUpdate item: SUAppcastItem) { diagnostics.event(.extractionCompleted) }
 
@@ -50,9 +59,11 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
         if let activeURL = activeDocumentURLProvider(), activeURL.isFileURL {
             restorationManager.saveLastOpenedFile(url: activeURL)
             restorationManager.markUpdatePending()
+            hasReachedInstallHandoff = true
         } else {
             restorationManager.clearLastOpenedFile()
             restorationManager.clearUpdatePending()
+            hasReachedInstallHandoff = false
         }
     }
 
@@ -62,12 +73,19 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
     }
 
     func updater(_: SPUUpdater, didAbortWithError error: Error) {
-        clearPending()
         let nsError = error as NSError
         // Sparkle reports these normal outcomes through the same callback.
         guard !(nsError.domain == "SUSparkleErrorDomain" && [1001, 4007].contains(nsError.code)) else {
+            hasReachedInstallHandoff = false
+            clearPending()
             diagnostics.event(nsError.code == 1001 ? .noUpdate : .cancelled)
             return
+        }
+        // R47 Host F-01: Clear the pending restoration marker for pre-handoff failures (appcast,
+        // download, extraction), but preserve it when an abort occurs AFTER install handoff so the
+        // next launch can still restore the user's open document.
+        if !hasReachedInstallHandoff {
+            clearPending()
         }
         diagnostics.freeze(error: error)
         diagnostics.record(error: error,
@@ -79,6 +97,7 @@ class UpdateDelegate: NSObject, SPUUpdaterDelegate {
 
     func updater(_: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
         diagnostics.event(.cycleFinished)
+        hasReachedInstallHandoff = false
         targetVersion = nil
     }
 }

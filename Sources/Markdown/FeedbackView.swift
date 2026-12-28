@@ -4185,10 +4185,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             return
         }
         recoveredDraftLoadFailures.removeValue(forKey: incidentID)
-        let messageKey = "Multiple saved versions of this draft exist on disk. Keep both versions, choose a saved version to restore, or keep what is currently shown."
+        let resolvedVersionCount = (versionCount <= 1 && hasDamagedSibling) ? 1 : max(2, versionCount)
+        let messageKey = (resolvedVersionCount == 1 && hasDamagedSibling)
+            ? "A saved copy of this draft was loaded, but another saved copy on disk could not be read. Resolve the damaged copy before sending or exporting."
+            : "Multiple saved versions of this draft exist on disk. Keep both versions, choose a saved version to restore, or keep what is currently shown."
         recoveredDraftConflictsByID[incidentID] = RecoveredDraftConflict(
             incidentID: incidentID,
-            versionCount: max(2, versionCount),
+            versionCount: resolvedVersionCount,
             hasDamagedSibling: hasDamagedSibling,
             messageKey: messageKey
         )
@@ -4339,15 +4342,28 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 }
                 self.activeRecoveredDraftLoadWatchdogsByID.removeValue(forKey: targetID)?.cancel()
                 switch result {
-                case .loaded(let recoveredState):
+                case .loaded(let recoveredState, let hasDamagedSibling):
                     let applied = self.applyLoadedRecoveredDraftState(
                         recoveredState,
                         for: targetID,
                         restoreBaselineNotesRev: restoreBaselineNotesRev,
                         restoreBaselineDiagToggleRev: restoreBaselineDiagToggleRev,
-                        restoreBaselineUserDiagRev: restoreBaselineUserDiagRev
+                        restoreBaselineUserDiagRev: restoreBaselineUserDiagRev,
+                        deferCompletionForDamagedSibling: hasDamagedSibling
                     )
-                    settleOnce(applied)
+                    if hasDamagedSibling {
+                        // R47 Host F-02: Hydrate the readable copy without reporting a clean
+                        // restore; retain an explicit partial-recovery warning and Resolve/Retry
+                        // actions until the damaged sibling is inspected or discarded.
+                        self.markRecoveredDraftRequiresVersionChoice(
+                            for: targetID,
+                            versionCount: 1,
+                            hasDamagedSibling: true
+                        )
+                        settleOnce(false)
+                    } else {
+                        settleOnce(applied)
+                    }
                 case .multipleCandidates(let count, let hasDamagedSibling):
                     self.markRecoveredDraftRequiresVersionChoice(
                         for: targetID,
@@ -4521,7 +4537,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     @discardableResult
     func adoptRecoveredMaterialMetadataIfUnedited(
         from recoveredDraft: IncidentDraft,
-        statusKeyOverride: String? = nil
+        statusKeyOverride: String? = nil,
+        deferCompletionForDamagedSibling: Bool = false
     ) -> Bool {
         let targetID = recoveredDraft.incident.id
         guard !(isDiscardingDraft && discardingIncidentID == targetID) else { return false }
@@ -4531,9 +4548,15 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         )
         ErrorFeedback.rebaseEditRevision(for: targetID, atLeast: maxRev)
         activeRecoveredDraftLoadWatchdogsByID.removeValue(forKey: targetID)?.cancel()
-        let wasLoadingRecovered = loadingRecoveredDraftIDs.remove(targetID) != nil
-        let hadRecoveredConflict = recoveredDraftConflictsByID.removeValue(forKey: targetID) != nil
-        expectedPersistedRecoveryDraftIDs.remove(targetID)
+        let wasLoadingRecovered = deferCompletionForDamagedSibling
+            ? loadingRecoveredDraftIDs.contains(targetID)
+            : (loadingRecoveredDraftIDs.remove(targetID) != nil)
+        let hadRecoveredConflict = deferCompletionForDamagedSibling
+            ? (recoveredDraftConflictsByID[targetID] != nil)
+            : (recoveredDraftConflictsByID.removeValue(forKey: targetID) != nil)
+        if !deferCompletionForDamagedSibling {
+            expectedPersistedRecoveryDraftIDs.remove(targetID)
+        }
         recoveredDraftLoadFailures.removeValue(forKey: targetID)
         recoveredDraftFailureIncludeDiagnosticsByID.removeValue(forKey: targetID)
         let localEdits = localEditsDuringRecoveryByID.removeValue(forKey: targetID) ?? LocalRecoveredDraftEditFlags()
@@ -4584,7 +4607,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
             isApplyingGeneratedDiagnostics = false
             isRestoringOrResetting = false
-            if wasLoadingRecovered || hadRecoveredConflict {
+            if !deferCompletionForDamagedSibling && (wasLoadingRecovered || hadRecoveredConflict) {
                 setManagedStatusKey(statusKeyOverride ?? "Previous draft restored.")
             }
             if rebasedLocalField {
@@ -4596,7 +4619,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             if includeDiagnostics && !userEditedDiagnostics && diagnostics.isEmpty {
                 regenerateDiagnosticsIfNeededAfterRecovery(for: targetID)
             }
-            settlePendingRecoveredDraftRetryCompletions(for: targetID, succeeded: true)
+            if !deferCompletionForDamagedSibling {
+                settlePendingRecoveredDraftRetryCompletions(for: targetID, succeeded: true)
+            }
             return true
         }
         // H-06 & R42 Host F-01: If the user switched back to another draft (archiving `targetID`)
@@ -4677,7 +4702,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                let syncedDraft = liveMaterialDraft(for: targetID) {
                 FeedbackMaterialWindow.syncLiveParentDraftIfOpen(syncedDraft)
             }
-            settlePendingRecoveredDraftRetryCompletions(for: targetID, succeeded: true)
+            if !deferCompletionForDamagedSibling {
+                settlePendingRecoveredDraftRetryCompletions(for: targetID, succeeded: true)
+            }
             return true
         }
         settlePendingRecoveredDraftRetryCompletions(for: targetID, succeeded: false)
@@ -4837,7 +4864,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         for incidentID: UUID,
         restoreBaselineNotesRev: UInt64,
         restoreBaselineDiagToggleRev: UInt64,
-        restoreBaselineUserDiagRev: UInt64
+        restoreBaselineUserDiagRev: UInt64,
+        deferCompletionForDamagedSibling: Bool = false
     ) -> Bool {
         let targetIncident: ErrorIncident?
         if trackingIncident.id == incidentID {
@@ -4892,7 +4920,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 recoveredDraft.diagnosticsContentRevision = ownerSnap.diagnosticsContentRevision
             }
         }
-        return adoptRecoveredMaterialMetadataIfUnedited(from: recoveredDraft)
+        return adoptRecoveredMaterialMetadataIfUnedited(
+            from: recoveredDraft,
+            deferCompletionForDamagedSibling: deferCompletionForDamagedSibling
+        )
     }
 
     /// Restores an unclaimed persisted general draft while honoring the 10-draft archive limit
@@ -9134,6 +9165,13 @@ struct FeedbackView: View {
                                 }
                                 .controlSize(.small)
                                 .disabled(draft.isDiscardingDraft)
+                                if conflict.hasDamagedSibling {
+                                    Button(feedbackText("Try Again")) {
+                                        draft.retryLoadingRecoveredDraft()
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(draft.isDiscardingDraft)
+                                }
                             }
                         }
                         .padding(8)

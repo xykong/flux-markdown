@@ -183,6 +183,20 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 && diagMatches
                 && notes.utf8.elementsEqual(other.notes.utf8)
         }
+
+        /// R47 Host F-04: Full behavioral and provenance equivalence used for recovery candidate
+        /// deduplication, Keep Both preservation, and duplicate-cleanup verification so states
+        /// with identical visible bytes but different revisions, explicit diagnostics choices,
+        /// user-edit flags, or independent-note provenance are never collapsed or deleted.
+        func matchesRecoveryIdentity(of other: RetainedConflictSnapshot) -> Bool {
+            matchesContent(of: other)
+                && diagnosticsEditRevision == other.diagnosticsEditRevision
+                && diagnosticsContentRevision == other.diagnosticsContentRevision
+                && explicitDiagnosticsChoice == other.explicitDiagnosticsChoice
+                && userEditedDiagnostics == other.userEditedDiagnostics
+                && textEditRevision == other.textEditRevision
+                && notesCopiedFromParent == other.notesCopiedFromParent
+        }
     }
 
     internal struct PreservedMaterialState: Codable {
@@ -315,13 +329,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
 
         /// Unified value-based equivalence comparing primary content, ordered alternates, AND
-        /// normalized parent-owner slot mapping across picker grouping, duplicate cleanup,
-        /// window-close backing checks, and termination rereads (R45 Host F-05).
+        /// normalized parent-owner slot mapping across backing checks and termination rereads (R45 Host F-05).
         func matchesContentAndParentOwner(of other: PreservedMaterialState) -> Bool {
             normalizedParentOwnerAlternateIndex() == other.normalizedParentOwnerAlternateIndex()
                 && asConflictSnapshot().matchesContent(of: other.asConflictSnapshot())
                 && allAlternates.count == other.allAlternates.count
                 && zip(allAlternates, other.allAlternates).allSatisfy { $0.matchesContent(of: $1) }
+        }
+
+        /// R47 Host F-04: Full behavioral, revision, provenance, and parent-owner equivalence for
+        /// recovery candidate deduplication and duplicate-file cleanup eligibility.
+        func matchesRecoveryIdentityAndParentOwner(of other: PreservedMaterialState) -> Bool {
+            normalizedParentOwnerAlternateIndex() == other.normalizedParentOwnerAlternateIndex()
+                && asConflictSnapshot().matchesRecoveryIdentity(of: other.asConflictSnapshot())
+                && allAlternates.count == other.allAlternates.count
+                && zip(allAlternates, other.allAlternates).allSatisfy { $0.matchesRecoveryIdentity(of: $1) }
         }
 
         var approximateByteSize: Int {
@@ -357,7 +379,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         func allDistinctSnapshots() -> [RetainedConflictSnapshot] {
             var list: [RetainedConflictSnapshot] = [asConflictSnapshot()]
             for var alt in allAlternates {
-                if list.contains(where: { $0.matchesContent(of: alt) }) { continue }
+                if list.contains(where: { $0.matchesRecoveryIdentity(of: alt) }) { continue }
                 if list.contains(where: { $0.id == alt.id }) {
                     alt.id = UUID()
                 }
@@ -1881,7 +1903,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         textEditRevision: notesEditRevision,
                         notesCopiedFromParent: true
                     )
-                    if !updatedAlts.contains(where: { $0.matchesContent(of: newAlt) }) {
+                    if !updatedAlts.contains(where: { $0.matchesRecoveryIdentity(of: newAlt) }) {
                         updatedAlts.append(newAlt)
                         target.liveParentOwnerSnapshotID = newOwnerID
                         writeAlternates(updatedAlts)
@@ -2301,7 +2323,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     enum RecoveredDraftReadResult {
-        case loaded(PreservedMaterialState)
+        case loaded(PreservedMaterialState, hasDamagedSibling: Bool)
         case multipleCandidates(count: Int, hasDamagedSibling: Bool)
         case empty
         case failed(Error?)
@@ -2334,7 +2356,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             for url in urls {
                 switch Self.loadSpillStateOnWorker(at: url, maxTotalBytes: maxTotal, reader: reader) {
                 case .restored(let state, _, _):
-                    if !distinctRestored.contains(where: { $0.matchesContentAndParentOwner(of: state) }) {
+                    if !distinctRestored.contains(where: { $0.matchesRecoveryIdentityAndParentOwner(of: state) }) {
                         distinctRestored.append(state)
                     }
                 case .unreadable(let err, _):
@@ -2347,7 +2369,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 if distinctRestored.count >= 2 {
                     completion(.multipleCandidates(count: distinctRestored.count, hasDamagedSibling: firstError != nil))
                 } else if let single = distinctRestored.first {
-                    completion(.loaded(single))
+                    completion(.loaded(single, hasDamagedSibling: firstError != nil))
                 } else if let firstError {
                     completion(.failed(firstError))
                 } else {
@@ -2364,7 +2386,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         completion: @escaping (PreservedMaterialState?) -> Void
     ) {
         readRecoveredDraftStateResultAsync(for: incidentID) { result in
-            if case .loaded(let state) = result {
+            if case .loaded(let state, _) = result {
                 completion(state)
             } else {
                 completion(nil)
@@ -4189,7 +4211,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         if var base = restoredState {
                             var allSnaps = base.allDistinctSnapshots()
                             for snap in recovered.allDistinctSnapshots() {
-                                if !allSnaps.contains(where: { $0.matchesContent(of: snap) }) {
+                                if !allSnaps.contains(where: { $0.matchesRecoveryIdentity(of: snap) }) {
                                     allSnaps.append(snap)
                                 }
                             }
@@ -8041,8 +8063,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     var mergedAlternates: [RetainedConflictSnapshot] = []
                     var requiredDistinctSnapshots: [RetainedConflictSnapshot] = [currentSnap]
                     func appendUnique(_ incoming: RetainedConflictSnapshot) {
-                        if incoming.matchesContent(of: currentSnap) { return }
-                        if mergedAlternates.contains(where: { $0.matchesContent(of: incoming) }) { return }
+                        if incoming.matchesRecoveryIdentity(of: currentSnap) { return }
+                        if mergedAlternates.contains(where: { $0.matchesRecoveryIdentity(of: incoming) }) { return }
                         var candidate = incoming
                         if candidate.id == currentSnap.id || mergedAlternates.contains(where: { $0.id == candidate.id }) {
                             candidate.id = UUID()
@@ -8055,10 +8077,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     }
                     for item in restoredItems {
                         var primarySnap = item.state.asConflictSnapshot()
-                        // R40 F-01: A distinct disk version kept via Keep Both retains independent
-                        // note provenance (`notesCopiedFromParent = false`), while preserving
+                        // R40 F-01 & R47 Host F-04: A distinct disk version kept via Keep Both retains
+                        // independent note provenance (`notesCopiedFromParent = false`), while preserving
                         // auto-copied flags on any nested displaced-document alternates.
-                        if !primarySnap.matchesContent(of: currentSnap) {
+                        if !primarySnap.matchesRecoveryIdentity(of: currentSnap) {
                             primarySnap.notesCopiedFromParent = false
                         }
                         appendUnique(primarySnap)
@@ -8101,7 +8123,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     )
                     let combinedSnapshots = proposedCombined.allDistinctSnapshots()
                     let allDistinctPreserved = requiredDistinctSnapshots.allSatisfy { req in
-                        combinedSnapshots.contains { $0.matchesContent(of: req) }
+                        combinedSnapshots.contains { $0.matchesRecoveryIdentity(of: req) }
                     }
                     guard allDistinctPreserved else {
                         self.cancelPendingCloseLeavingWindowOpen()
@@ -8162,8 +8184,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         let liveAlternatesBeforeAdopt = self.retainedAlternates
                         var reconciledAlternates: [RetainedConflictSnapshot] = []
                         func appendReconciled(_ incoming: RetainedConflictSnapshot) {
-                            if incoming.matchesContent(of: liveActiveSnap) { return }
-                            if reconciledAlternates.contains(where: { $0.matchesContent(of: incoming) }) { return }
+                            if incoming.matchesRecoveryIdentity(of: liveActiveSnap) { return }
+                            if reconciledAlternates.contains(where: { $0.matchesRecoveryIdentity(of: incoming) }) { return }
                             var candidate = incoming
                             if candidate.id == self.activeSnapshotID || reconciledAlternates.contains(where: { $0.id == candidate.id }) {
                                 candidate.id = UUID()
@@ -8571,11 +8593,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         fileRevision: item.fileRevision,
                         approximateByteSize: item.state.approximateByteSize
                     )
-                    // R45 Host F-05: Use unified value equivalence including normalized parent-owner
-                    // slot so files with identical content/alternates but different report-notes
-                    // owners remain distinct choices and are never deleted as duplicates!
+                    // R45 Host F-05 & R47 Host F-04: Use full behavioral, revision, provenance, and
+                    // normalized parent-owner equivalence so files with identical visible bytes but
+                    // distinct revisions, explicit diagnostics choices, or note provenance remain
+                    // distinct choices and are never deleted as duplicates!
                     if let existingIdx = distinctRestored.firstIndex(where: { existing in
-                        existing.state.matchesContentAndParentOwner(of: item.state)
+                        existing.state.matchesRecoveryIdentityAndParentOwner(of: item.state)
                     }) {
                         duplicateCandidatesByDistinctIndex[existingIdx].append(candidate)
                     } else {
