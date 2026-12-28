@@ -11512,8 +11512,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     private func matchesBackingState(_ state: PreservedMaterialState, backing: PreservedMaterialState) -> Bool {
+        func normalizedOwnerAlternateIndex(_ s: PreservedMaterialState) -> Int? {
+            guard let ownerID = s.liveParentOwnerSnapshotID else { return nil }
+            if let activeID = s.activeSnapshotID, ownerID == activeID { return nil }
+            return s.allAlternates.firstIndex(where: { $0.id == ownerID })
+        }
         let currentSnap = state.asConflictSnapshot()
-        return backing.liveParentOwnerSnapshotID == state.liveParentOwnerSnapshotID
+        return normalizedOwnerAlternateIndex(backing) == normalizedOwnerAlternateIndex(state)
             && backing.asConflictSnapshot().matchesContent(of: currentSnap)
             && backing.allAlternates.count == state.allAlternates.count
             && zip(backing.allAlternates, state.allAlternates).allSatisfy { $0.matchesContent(of: $1) }
