@@ -195,22 +195,41 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     private func dequeueNextLivePendingReadLocked() -> PendingPhysicalRead? {
-        while !pendingPhysicalReads.isEmpty {
-            let next = pendingPhysicalReads.removeFirst()
-            let key = GenerationPathKey(generation: next.generation, canonicalPath: next.canonicalPath)
-            guard isGenerationLiveLocked(next.generation),
+        // R45 F-05: Select the earliest live pending request eligible for an available slot (normal
+        // or per-generation reserve) while preserving FIFO ordering among equally eligible entries
+        // so an ineligible front entry (e.g. a 5th request for a saturated older generation) never
+        // starves a newer generation's queued request eligible for the reserve slot.
+        var index = 0
+        while index < pendingPhysicalReads.count {
+            let candidate = pendingPhysicalReads[index]
+            let key = GenerationPathKey(generation: candidate.generation, canonicalPath: candidate.canonicalPath)
+            guard isGenerationLiveLocked(candidate.generation),
                   let group = inFlightTasksByKey[key],
-                  group.id == next.groupID,
+                  group.id == candidate.groupID,
                   !group.waiters.isEmpty else {
+                pendingPhysicalReads.remove(at: index)
                 continue
             }
-            if tryAcquirePhysicalReadSlotLocked(for: next.generation) {
-                return next
+            if tryAcquirePhysicalReadSlotLocked(for: candidate.generation) {
+                return pendingPhysicalReads.remove(at: index)
             }
-            pendingPhysicalReads.insert(next, at: 0)
-            return nil
+            index += 1
         }
         return nil
+    }
+
+    private func drainEligiblePendingReadsLocked() -> [PendingPhysicalRead] {
+        var ready: [PendingPhysicalRead] = []
+        while let next = dequeueNextLivePendingReadLocked() {
+            ready.append(next)
+        }
+        return ready
+    }
+
+    private func dispatchPendingReads(_ pending: [PendingPhysicalRead]) {
+        for item in pending {
+            item.queue.async(execute: item.execute)
+        }
     }
 
     var baseDirectory: URL? {
@@ -301,7 +320,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             queue: stagedQueue
         )
         let retired = supersededStagedGen.map { retireInFlightGroupsLocked(matchingGeneration: $0) } ?? []
+        let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
+        dispatchPendingReads(readyPending)
         settleGenerationCancelledTasks(retired)
         return assigned
     }
@@ -325,7 +346,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         _baseDirectory = staged.baseDirectory
         authorizedResourcesByPath = staged.resourcesByPath
         self.prefixAliases = staged.prefixAliases
+        let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
+        dispatchPendingReads(readyPending)
         settleGenerationCancelledTasks(retired)
         return true
     }
@@ -348,7 +371,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             stagedResources = nil
         }
         let retired = discardedGeneration.map { retireInFlightGroupsLocked(matchingGeneration: $0) } ?? []
+        let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
+        dispatchPendingReads(readyPending)
         settleGenerationCancelledTasks(retired)
     }
 
@@ -882,7 +907,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             $0.generation == generation && $0.canonicalPath == canonicalPath && $0.groupID == groupID
         }
         let waiters = group.waiters
+        let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
+        dispatchPendingReads(readyPending)
 
         let timeoutError = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
         if !waiters.isEmpty {
@@ -917,8 +944,13 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         group.payloadHolder.clear()
         inFlightTasksByKey.removeValue(forKey: groupKey)
         reservedBytesByKey.removeValue(forKey: groupKey)
+        pendingPhysicalReads.removeAll {
+            $0.generation == generation && $0.canonicalPath == canonicalPath && $0.groupID == groupID
+        }
         let waiters = group.waiters
+        let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
+        dispatchPendingReads(readyPending)
 
         for entry in waiters {
             stateLock.lock()

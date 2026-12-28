@@ -91,6 +91,9 @@ public class AppearancePreference: ObservableObject {
     public var currentMode: AppearanceMode {
         get { _currentMode }
         set {
+            // R45 F-08: Mark local appearance mutation so an already-queued async bootstrap
+            // completion can never overwrite a theme choice made via Settings buttons.
+            userEditedAppearanceDuringBootstrap = true
             recordSetting(key: key, newValue: newValue.rawValue, source: .settings)
             _currentMode = newValue
             sharedStore.set(newValue.rawValue, forKey: key)
@@ -518,22 +521,27 @@ public class AppearancePreference: ObservableObject {
                     completion?()
                     return
                 }
+                // R45 F-08: Prefer the freshest cached snapshot/revision when a local Settings edit
+                // landed after the bootstrap worker captured `snapshot` and before MainActor delivery.
+                let (latestCached, latestRevision) = self.sharedStore.cachedSnapshotWithRevision()
+                let effectiveSnapshot = latestRevision > revision ? latestCached : snapshot
+                let effectiveRevision = max(latestRevision, revision)
                 if !self.userEditedAppearanceDuringBootstrap {
-                    let raw = (snapshot[self.key] as? String) ?? AppearanceMode.system.rawValue
+                    let raw = (effectiveSnapshot[self.key] as? String) ?? AppearanceMode.system.rawValue
                     let resolvedMode = AppearanceMode(rawValue: raw) ?? .system
                     if self._currentMode != resolvedMode {
                         self._currentMode = resolvedMode
                     }
                 }
                 if !self.userEditedLanguageDuringBootstrap && !self.appliedInitialBootstrapSnapshot {
-                    let resolvedLanguage = Self.validatedUILanguage(snapshot[self.uiLanguageKey] as? String)
+                    let resolvedLanguage = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
                     self.lastObservedLanguage = resolvedLanguage
                     LocalizationManager.apply(languageCode: resolvedLanguage)
                 }
                 self.appliedInitialBootstrapSnapshot = true
-                self.lastObservedSettings = Self.diagnosticSettings(from: snapshot).mapValues { String(describing: $0) }
+                self.lastObservedSettings = Self.diagnosticSettings(from: effectiveSnapshot).mapValues { String(describing: $0) }
                 self.objectWillChange.send()
-                self.onAsyncHostBootstrapAppliedForTesting?(snapshot, revision)
+                self.onAsyncHostBootstrapAppliedForTesting?(effectiveSnapshot, effectiveRevision)
                 completion?()
             }
         )

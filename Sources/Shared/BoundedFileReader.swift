@@ -425,6 +425,9 @@ enum PrivateFileWriter {
 
     /// Optional test hook overriding preserved-conflict relocation/streaming copy (R42 F-06).
     static var savePreservedConflictHookForTesting: ((URL, URL) throws -> Void)?
+    /// Test-only switch forcing `savePreservedConflictFile` onto the cross-volume streaming path
+    /// on a single APFS volume so torn-source rejection can be verified deterministically (R45 F-06).
+    static var forceCrossVolumePreservedCopyForTesting = false
 
     private static let preservedCopyQueue = DispatchQueue(
         label: "com.xykong.Markdown.PreservedConflictCopy",
@@ -437,6 +440,10 @@ enum PrivateFileWriter {
     static func savePreservedConflictFile(from sourceURL: URL, to destinationURL: URL) throws {
         if let hook = savePreservedConflictHookForTesting {
             try hook(sourceURL, destinationURL)
+            return
+        }
+        if forceCrossVolumePreservedCopyForTesting {
+            try streamCopyPreservedConflictExclusively(from: sourceURL, to: destinationURL)
             return
         }
         do {
@@ -467,6 +474,9 @@ enum PrivateFileWriter {
         }
     }
 
+    /// Test-only hook invoked right after each streamed cross-volume chunk is copied (R45 F-06).
+    static var onPreservedCrossVolumeChunkCopiedForTesting: ((UInt64) -> Void)?
+
     private static func streamCopyPreservedConflictExclusively(from sourceURL: URL, to destinationURL: URL) throws {
         let srcFD: Int32 = sourceURL.withUnsafeFileSystemRepresentation { p in
             guard let p else { errno = EINVAL; return -1 }
@@ -483,6 +493,11 @@ enum PrivateFileWriter {
         guard (srcStat.st_mode & S_IFMT) == S_IFREG else {
             throw CocoaError(.fileReadUnsupportedScheme)
         }
+        // R45 F-06: Capture initial descriptor revision and byte length so concurrent in-place
+        // rewrites, truncation, or growth during cross-volume streaming can never combine two
+        // incompatible versions into the recovered destination.
+        let initialRevision = BoundedFileReader.FileRevisionSnapshot(srcStat)
+        let expectedSize = UInt64(max(0, srcStat.st_size))
 
         let dir = destinationURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -510,16 +525,21 @@ enum PrivateFileWriter {
         let chunkSize = 256 * 1024
         var buffer = [UInt8](repeating: 0, count: chunkSize)
         var totalWritten: UInt64 = 0
-        while true {
+        while totalWritten < expectedSize {
+            let remaining = expectedSize - totalWritten
+            let toRead = Int(min(UInt64(chunkSize), remaining))
             let nRead = buffer.withUnsafeMutableBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
-                return Darwin.read(srcFD, base, chunkSize)
+                return Darwin.read(srcFD, base, toRead)
             }
             if nRead < 0 {
                 if errno == EINTR { continue }
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
-            if nRead == 0 { break }
+            if nRead == 0 {
+                // Early EOF: source was truncated while streaming.
+                throw DestinationPublicationError.destinationChanged
+            }
             buffer.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 CC_SHA256_Update(&hasher, base, CC_LONG(nRead))
@@ -537,14 +557,49 @@ enum PrivateFileWriter {
                 offset += nWrite
             }
             totalWritten &+= UInt64(nRead)
+            onPreservedCrossVolumeChunkCopiedForTesting?(totalWritten)
+        }
+        // Probe 1 byte past `expectedSize` to catch concurrent source growth.
+        var extraByte: UInt8 = 0
+        while true {
+            let probe = withUnsafeMutableBytes(of: &extraByte) { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(srcFD, base, 1)
+            }
+            if probe < 0 {
+                if errno == EINTR { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            if probe > 0 {
+                throw DestinationPublicationError.destinationChanged
+            }
+            break
+        }
+        var finalSrcStat = stat()
+        guard Darwin.fstat(srcFD, &finalSrcStat) == 0,
+              BoundedFileReader.FileRevisionSnapshot(finalSrcStat) == initialRevision else {
+            throw DestinationPublicationError.destinationChanged
         }
         var expectedDigest = Data(count: Int(CC_SHA256_DIGEST_LENGTH))
         expectedDigest.withUnsafeMutableBytes { raw in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             CC_SHA256_Final(base, &hasher)
         }
-        // Verify streamed temp file matches byte count and SHA-256 before publishing exclusively.
-        guard let verified = sha256AndSize(fd: dstFD, maxBytes: totalWritten),
+        // Re-hash open source descriptor and re-check fstat so even coarse-timestamp in-place
+        // rewrites cannot produce a torn combination of two source versions.
+        guard let srcVerified = sha256AndSize(fd: srcFD, maxBytes: expectedSize),
+              srcVerified.size == expectedSize,
+              srcVerified.digest == expectedDigest else {
+            throw DestinationPublicationError.destinationChanged
+        }
+        var postVerifySrcStat = stat()
+        guard Darwin.fstat(srcFD, &postVerifySrcStat) == 0,
+              BoundedFileReader.FileRevisionSnapshot(postVerifySrcStat) == initialRevision else {
+            throw DestinationPublicationError.destinationChanged
+        }
+        // Verify streamed temp file matches exact byte count and SHA-256 before publishing exclusively.
+        guard totalWritten == expectedSize,
+              let verified = sha256AndSize(fd: dstFD, maxBytes: totalWritten),
               verified.size == totalWritten,
               verified.digest == expectedDigest else {
             throw NSError(domain: "DiagramExport", code: 4)

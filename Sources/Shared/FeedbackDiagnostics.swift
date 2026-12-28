@@ -213,12 +213,15 @@ final class SettingsHistoryStore {
         return unreadableExistingFile
     }
 
-    private static func readValidatedHistory(from fileURL: URL) -> DiskReadOutcome {
+    private static func readValidatedHistory(
+        from fileURL: URL,
+        reader: ((URL) throws -> Data)? = nil
+    ) -> DiskReadOutcome {
         // Open ONCE via BoundedFileReader enforcing O_NOFOLLOW, regular-file type, and byte cap
         // on the single open descriptor so concurrent growth/swap cannot bypass limits (Q22-48).
         let data: Data
         do {
-            data = try BoundedFileReader.read(fileURL, maxBytes: Self.byteLimit, rejectSymlink: true)
+            data = try (reader?(fileURL) ?? BoundedFileReader.read(fileURL, maxBytes: Self.byteLimit, rejectSymlink: true))
         } catch {
             let ns = error as NSError
             if (ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.fileReadNoSuchFile.rawValue)
@@ -238,10 +241,51 @@ final class SettingsHistoryStore {
         }
     }
 
-    init(fileURL: URL, appVersion: String = "unknown") {
+    init(
+        fileURL: URL,
+        appVersion: String = "unknown",
+        deferInitialDiskLoad: Bool = false,
+        initialDiskReaderForTesting: ((URL) throws -> Data)? = nil,
+        onDeferredLoadComplete: (() -> Void)? = nil
+    ) {
         self.fileURL = fileURL
         self.appVersion = DiagnosticEnvironment.version(appVersion)
-        switch Self.readValidatedHistory(from: fileURL) {
+        if deferInitialDiskLoad {
+            // R45 F-07: Load persisted settings history on the serial history worker queue so
+            // cold host startup never performs synchronous file I/O on the main thread, merging
+            // any intervening in-memory records/startups cleanly once loaded.
+            queue.async { [weak self] in
+                guard let self else { return }
+                let outcome = Self.readValidatedHistory(from: fileURL, reader: initialDiskReaderForTesting)
+                self.stateLock.lock()
+                switch outcome {
+                case .loaded(let decoded):
+                    let interveningKnown = self.uncommittedKnownSettings
+                    let interveningEvents = self.uncommittedEvents.map(\.event)
+                    let interveningStartups = self.uncommittedStartups.map(\.startup)
+                    var merged = decoded
+                    for (k, entry) in interveningKnown {
+                        merged.knownSettings[k] = entry.value
+                    }
+                    merged.events.append(contentsOf: interveningEvents)
+                    merged.startups.append(contentsOf: interveningStartups)
+                    self.state = merged
+                    self.unreadableExistingFile = false
+                    self.trimBoundsLocked()
+                case .absent:
+                    self.unreadableExistingFile = false
+                case .unreadable:
+                    self.state.warning = "history-unavailable-or-incomplete"
+                    self.unreadableExistingFile = true
+                }
+                self.stateLock.unlock()
+                if let onDeferredLoadComplete {
+                    DispatchQueue.main.async { onDeferredLoadComplete() }
+                }
+            }
+            return
+        }
+        switch Self.readValidatedHistory(from: fileURL, reader: initialDiskReaderForTesting) {
         case .loaded(let decoded):
             state = decoded
             unreadableExistingFile = false
@@ -259,7 +303,11 @@ final class SettingsHistoryStore {
         // Tests and extensions never write to the user's history.
         guard Bundle.main.bundleIdentifier == "com.xykong.Markdown" else { return nil }
         let url = SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("settings-history.json")
-        return SettingsHistoryStore(fileURL: url, appVersion: DisplayVersion.text(in: .main) ?? "unknown")
+        return SettingsHistoryStore(
+            fileURL: url,
+            appVersion: DisplayVersion.text(in: .main) ?? "unknown",
+            deferInitialDiskLoad: true
+        )
     }
 
     func record(key: String, oldValue: Any?, newValue: Any?, source: SettingChangeSource,

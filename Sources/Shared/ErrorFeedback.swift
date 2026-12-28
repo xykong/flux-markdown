@@ -238,8 +238,22 @@ final class IncidentDraft {
     static var attachmentDirectory: URL { attachmentDirectoryOverride ?? FileManager.default.temporaryDirectory.appendingPathComponent("FluxMarkdown-FeedbackAttachments", isDirectory: true) }
     static let maxTemporaryAttachmentBytes: UInt64 = 128 * 1024 * 1024
 
+    /// R45 F-09: Atomically removes a shared incident parent directory ONLY if it is still empty
+    /// at kernel `rmdir(2)` time, tolerating `ENOTEMPTY` so a concurrent newer preparation leaf
+    /// created under the same incident folder is never recursively deleted.
+    private static func removeDirectoryIfEmptyAtomically(_ dirURL: URL) {
+        _ = dirURL.withUnsafeFileSystemRepresentation { p in
+            guard let p else { return Int32(-1) }
+            return Darwin.rmdir(p)
+        }
+    }
+
+    /// Test-only hook invoked right after `retireTemporaryAttachment` deletes the retiring leaf
+    /// directory and before attempting atomic empty-parent `rmdir` (R45 F-09).
+    static var afterRetireLeafBeforeParentCleanupForTesting: ((URL) -> Void)?
+
     /// Removes a superseded temporary preparation directory ONLY if it resides strictly inside
-    /// `attachmentDirectory` (never touching persisted journal directories under Application Support) (Q8-09).
+    /// `attachmentDirectory` (never touching persisted journal directories under Application Support) (Q8-09, R45 F-09).
     static func retireTemporaryAttachment(at zipURL: URL?, in root: URL = IncidentDraft.attachmentDirectory) {
         guard let zipURL else { return }
         let prepDir = zipURL.deletingLastPathComponent().standardizedFileURL
@@ -248,10 +262,9 @@ final class IncidentDraft {
         guard prepDir.path.hasPrefix(rootPrefix), prepDir.path != rootStd else { return }
         try? FileManager.default.removeItem(at: prepDir)
         let incidentDir = prepDir.deletingLastPathComponent().standardizedFileURL
-        if incidentDir.path.hasPrefix(rootPrefix),
-           let remaining = try? FileManager.default.contentsOfDirectory(atPath: incidentDir.path),
-           remaining.isEmpty {
-            try? FileManager.default.removeItem(at: incidentDir)
+        afterRetireLeafBeforeParentCleanupForTesting?(incidentDir)
+        if incidentDir.path.hasPrefix(rootPrefix) {
+            removeDirectoryIfEmptyAtomically(incidentDir)
         }
     }
 
@@ -333,9 +346,9 @@ final class IncidentDraft {
             }
             if !hadValidPrepChild {
                 let mtime = (try? incidentDir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                if mtime < cutoff { try? fm.removeItem(at: incidentDir) }
-            } else if let remaining = try? fm.contentsOfDirectory(atPath: incidentDir.path), remaining.isEmpty {
-                try? fm.removeItem(at: incidentDir)
+                if mtime < cutoff { removeDirectoryIfEmptyAtomically(incidentDir) }
+            } else {
+                removeDirectoryIfEmptyAtomically(incidentDir)
             }
         }
         var total = survivors.reduce(UInt64(0)) { $0 &+ $1.bytes }
@@ -345,9 +358,7 @@ final class IncidentDraft {
                 try? fm.removeItem(at: item.url)
                 total = total >= item.bytes ? total - item.bytes : 0
                 let parent = item.url.deletingLastPathComponent()
-                if let remaining = try? fm.contentsOfDirectory(atPath: parent.path), remaining.isEmpty {
-                    try? fm.removeItem(at: parent)
-                }
+                removeDirectoryIfEmptyAtomically(parent)
             }
         }
     }
@@ -458,7 +469,11 @@ enum ErrorFeedback {
         guard Bundle.main.bundleIdentifier == "com.xykong.Markdown" else { return ErrorIncidentStore() }
         return ErrorIncidentStore(
             fileURL: SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("error-incidents.json"),
-            asyncPersistence: true
+            asyncPersistence: true,
+            deferInitialDiskLoad: true,
+            onDeferredLoadComplete: {
+                ErrorFeedback.notifyHistoryChanged()
+            }
         )
     }()
     static var materialPresenter: ((IncidentDraft) -> Void)?

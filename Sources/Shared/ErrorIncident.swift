@@ -781,12 +781,15 @@ final class ErrorIncidentStore {
 
     var incidents: [ErrorIncident] { lock.lock(); defer { lock.unlock() }; return values }
 
-    private static func loadHistory(from fileURL: URL) -> HistoryLoadOutcome {
+    private static func loadHistory(
+        from fileURL: URL,
+        reader: ((URL) throws -> Data)? = nil
+    ) -> HistoryLoadOutcome {
         // Open ONCE via BoundedFileReader enforcing O_NOFOLLOW, regular-file check, and byte cap on
         // the single open descriptor so concurrent replacement/growth cannot bypass the limit (Q22-48).
         let data: Data
         do {
-            data = try BoundedFileReader.read(fileURL, maxBytes: 65536, rejectSymlink: true)
+            data = try (reader?(fileURL) ?? BoundedFileReader.read(fileURL, maxBytes: 65536, rejectSymlink: true))
         } catch {
             let ns = error as NSError
             if (ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.fileReadNoSuchFile.rawValue)
@@ -803,11 +806,47 @@ final class ErrorIncidentStore {
         return .loaded(decoded)
     }
 
-    init(fileURL: URL? = nil, asyncPersistence: Bool = false) {
+    init(
+        fileURL: URL? = nil,
+        asyncPersistence: Bool = false,
+        deferInitialDiskLoad: Bool = false,
+        initialDiskReaderForTesting: ((URL) throws -> Data)? = nil,
+        onDeferredLoadComplete: (() -> Void)? = nil
+    ) {
         self.fileURL = fileURL
         self.asyncPersistence = asyncPersistence
         guard let fileURL else { return }
-        switch Self.loadHistory(from: fileURL) {
+        if deferInitialDiskLoad {
+            // R45 F-07: Never perform synchronous disk I/O on the main thread during cold host
+            // startup. Load on the serial `persistQueue` so any intervening `record`/`clear` calls
+            // execute strictly after initial load and merge cleanly without losing events.
+            persistQueue.async { [weak self] in
+                guard let self else { return }
+                let outcome = Self.loadHistory(from: fileURL, reader: initialDiskReaderForTesting)
+                self.lock.lock()
+                switch outcome {
+                case .loaded(let decoded):
+                    var merged = decoded
+                    for queued in self.uncommittedAdditions {
+                        merged.removeAll { $0.id == queued.incident.id }
+                        merged.append(queued.incident)
+                    }
+                    while merged.count > 100 { merged.removeFirst() }
+                    self.values = merged
+                case .absent:
+                    break
+                case .unreadableOrInvalid:
+                    self._unavailable = true
+                    self.needsHistoryRecovery = true
+                }
+                self.lock.unlock()
+                if let onDeferredLoadComplete {
+                    DispatchQueue.main.async { onDeferredLoadComplete() }
+                }
+            }
+            return
+        }
+        switch Self.loadHistory(from: fileURL, reader: initialDiskReaderForTesting) {
         case .loaded(let decoded):
             values = decoded
         case .absent:

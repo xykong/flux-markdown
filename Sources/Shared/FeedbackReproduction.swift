@@ -205,7 +205,12 @@ enum FeedbackReproduction {
         guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != ".." }), decoded.utf8.count < 1024 else { return nil }
         let result = parts.joined(separator: "/")
         let normalized = result.precomposedStringWithCanonicalMapping.lowercased()
-        guard !reservedRootNamesLowercased.contains(normalized) else { return nil }
+        // R45 F-10: Also check the normalized first path component against reserved root archive
+        // entries (`diagnostics.txt`, `sample.*`, `document.*`) so a referenced folder like
+        // `diagnostics.txt/plot.png` is rejected up front instead of failing during ZIP staging.
+        let firstComponentNormalized = String(parts[0]).precomposedStringWithCanonicalMapping.lowercased()
+        guard !reservedRootNamesLowercased.contains(normalized),
+              !reservedRootNamesLowercased.contains(firstComponentNormalized) else { return nil }
         return result
     }
 

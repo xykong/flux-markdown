@@ -309,6 +309,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         private var onTimeout: (() -> Void)?
         private var completion: ((QuickLookReloadOutcome) -> Void)?
         private(set) var isSettled = false
+        /// R45 F-01: True once `cancelPendingRender` has been dispatched for this exact submission so
+        /// an arriving async render callback cannot promote B using a page-wide `completed` status
+        /// that may actually describe the restored previous page A.
+        var awaitingCancellationReply = false
+        /// R45 F-03: True when the user dismissed the `selection-deferred` notice for this exact
+        /// candidate revision while a retry was already in flight, suppressing notice reattachment.
+        var dismissedWhileDeferred = false
 
         init(
             renderVersion: Int,
@@ -5040,7 +5047,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 switch res {
                 case .success(let freshSize):
                     self.previewFileSize = freshSize
-                    self.previewFileSizeState = .stable(freshSize)
+                    // R45 F-04: Only cache `.stable(freshSize)` when the file monitor is actively
+                    // running to invalidate subsequent size changes; after an unmonitored initial
+                    // failure, treat this fresh size as valid for THIS launch attempt only so a
+                    // file that later shrinks below 32 MiB (or grows above 32 MiB) is re-probed.
+                    if self.pollingTimer != nil {
+                        self.previewFileSizeState = .stable(freshSize)
+                    } else {
+                        self.previewFileSizeState = .unknown
+                    }
                     self.previewSizeObservationEpoch &+= 1
                     if freshSize > UInt64(BoundedFileReader.documentLimit) {
                         self.activeSearchLaunchKey = nil
@@ -6240,6 +6255,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     renderOwner.settle(.cancelled)
                     return
                 }
+                // R45 F-01: Once cancellation has been requested for this submission, ignore
+                // ordinary async promise completion (whose wrapper reads global `lastRenderStatus()`,
+                // which JS resets to `completed` for the restored prior page A) and let the
+                // matching `handleCancelReply` or `domCommitted` acknowledgement resolve outcome.
+                if renderOwner.awaitingCancellationReply {
+                    return
+                }
                 self.activeRenderOwner = nil
                 self.clearRenderBusy(token: capturedRenderVersion)
                 guard let currentWebView, self.webView === currentWebView,
@@ -6873,6 +6895,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 // Cancel JavaScript's waiting deferred render BEFORE retiring native ownership and
                 // staging so JS can never publish the cancelled candidate after selection clears.
                 // If JS already committed B in the race, reconcile B cleanly as active (Q24-01).
+                // R45 F-01: Mark the submission as awaiting cancellation BEFORE dispatching the
+                // cancel script so an arriving render-promise callback cannot misread restored A's
+                // global `completed` status as a commit for B.
+                owner.awaitingCancellationReply = true
                 var cancelSettled = false
                 owner.armSelectionProbe(timeout: probeTimeoutSeconds) {
                     guard !cancelSettled else { return }
@@ -6931,10 +6957,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     // preference update never becomes the baseline for subsequent font-only updates,
                     // while tracking the suppressed preference revision so unchanged polls do not spin.
                     let baselineRevision = self.lastCommittedPreviewRevision
+                    let wasDismissedForThisRevision = owner.dismissedWhileDeferred
+                        || (deferredCandidateRevision != nil && deferredCandidateRevision == self.dismissedDeferredRevision)
                     if let deferredCandidateRevision, deferredCandidateRevision != baselineRevision {
-                        self.suppressedDeferredRevision = deferredCandidateRevision
-                        self.suppressedDeferredBaselineRevision = baselineRevision
-                        self.dismissedDeferredRevision = nil
+                        if wasDismissedForThisRevision {
+                            self.dismissedDeferredRevision = deferredCandidateRevision
+                            self.suppressedDeferredRevision = nil
+                            self.suppressedDeferredBaselineRevision = nil
+                        } else {
+                            self.suppressedDeferredRevision = deferredCandidateRevision
+                            self.suppressedDeferredBaselineRevision = baselineRevision
+                            self.dismissedDeferredRevision = nil
+                        }
                     }
                     if self.lastCommittedRenderingDocGen == capturedDocGen,
                        let committedPrefs = self.lastCommittedRenderingPreferences {
@@ -6942,14 +6976,27 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.lastSubmittedRenderingPreferenceRevision = self.lastCommittedRenderingPreferenceRevision
                         if deferredCandidatePrefs != committedPrefs
                             || deferredCandidatePrefRevision > self.lastCommittedRenderingPreferenceRevision {
-                            self.suppressedDeferredPreferenceRevision = max(
-                                self.suppressedDeferredPreferenceRevision ?? 0,
-                                deferredCandidatePrefRevision
-                            )
-                            self.dismissedDeferredPreferenceRevision = nil
+                            if wasDismissedForThisRevision {
+                                self.dismissedDeferredPreferenceRevision = max(
+                                    self.dismissedDeferredPreferenceRevision ?? 0,
+                                    deferredCandidatePrefRevision
+                                )
+                                self.suppressedDeferredPreferenceRevision = nil
+                            } else {
+                                self.suppressedDeferredPreferenceRevision = max(
+                                    self.suppressedDeferredPreferenceRevision ?? 0,
+                                    deferredCandidatePrefRevision
+                                )
+                                self.dismissedDeferredPreferenceRevision = nil
+                            }
                         }
                     }
                     self.restoreCommittedDisplayStateAfterCancelledUpdate()
+                    if wasDismissedForThisRevision {
+                        owner.settle(.cancelled)
+                        self.flushPendingPreferenceReRenderIfNeeded(forDocGen: capturedDocGen)
+                        return
+                    }
                     let deferredIncident = self.errorRegistry.nativeFailure(
                         failureKind,
                         error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)),
@@ -6957,6 +7004,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         forGeneration: feedbackGeneration,
                         settingsOverrides: settingsOverrides
                     )
+                    let capturedDeferredRevision = deferredCandidateRevision
+                    let capturedDeferredPrefRevision = deferredCandidatePrefRevision
                     weak var mountedNotice: IncidentNotice?
                     mountedNotice = IncidentNotice.attach(
                         to: self.view,
@@ -6970,10 +7019,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         dismissesOnRecovery: false,
                         onDismiss: { [weak self] in
                             guard let self else { return }
-                            self.dismissedDeferredRevision = self.suppressedDeferredRevision
+                            let dismissedRev = capturedDeferredRevision ?? self.suppressedDeferredRevision
+                            self.dismissedDeferredRevision = dismissedRev
                             self.suppressedDeferredRevision = nil
                             self.suppressedDeferredBaselineRevision = nil
-                            if let supPrefRev = self.suppressedDeferredPreferenceRevision {
+                            if let activeOwner = self.activeRenderOwner,
+                               !activeOwner.isSettled,
+                               let dismissedRev,
+                               self.stagedCommittedSnapshot?.revision == dismissedRev {
+                                activeOwner.dismissedWhileDeferred = true
+                            }
+                            if let supPrefRev = self.suppressedDeferredPreferenceRevision ?? (capturedDeferredPrefRevision > self.lastCommittedRenderingPreferenceRevision ? capturedDeferredPrefRevision : nil) {
                                 self.dismissedDeferredPreferenceRevision = max(
                                     self.dismissedDeferredPreferenceRevision ?? 0,
                                     supPrefRev
@@ -8124,7 +8180,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal weak var lastScheduledUnstableResampleWorkItemForTesting: DispatchWorkItem?
     private static let maxUnstableTailResampleAttempts = 2
 
-    private func reloadFromDisk(force: Bool = false, onlyIfChanged: Bool = false, isAutomaticRecoveryRetry: Bool = false, unstableResampleAttempt: Int = 0, completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
+    private func reloadFromDisk(force: Bool = false, onlyIfChanged: Bool = false, isAutomaticRecoveryRetry: Bool = false, unstableResampleAttempt: Int = 0, selectionCheckedForSuppression: Bool = false, skipSuppressedRevision: PreviewFileRevision? = nil, completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
         guard let url = currentURL else { completion?(.failed); return }
         if !force && !isAutomaticRecoveryRetry && pendingUnstableResampleWorkItem != nil {
             // Never let an ordinary background poll cancel an owned pending resample retry (Q20-05).
@@ -8197,6 +8253,53 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if isRenderBusy && !force {
             completion?(.cancelled)
+            return
+        }
+        // R45 F-03: When a revision is currently suppressed because text was selected, check
+        // selection status BEFORE acquiring a physical read slot so unchanged polls never repeat
+        // full reads or re-submit renders while selection remains active, while automatically
+        // retrying once selection clears or when a newer edit lands on disk.
+        if !force, onlyIfChanged, !selectionCheckedForSuppression,
+           let activeSuppressedRev = suppressedDeferredRevision,
+           dismissedDeferredRevision == nil,
+           let currentWebView = webView,
+           !currentWebView.isHidden,
+           (asyncScriptRunnerForTesting == nil || evalScriptRunnerForTesting != nil) {
+            let capturedDocGen = documentGeneration
+            let probeScript = "(function(){ return typeof window.quickLookFollowStatus === 'function' ? window.quickLookFollowStatus() : null; })();"
+            let proceedAfterSelectionProbe: (Bool) -> Void = { [weak self] selectionStillActive in
+                guard let self,
+                      self.documentGeneration == capturedDocGen,
+                      self.currentURL == url else {
+                    completion?(.cancelled)
+                    return
+                }
+                if !selectionStillActive && self.suppressedDeferredRevision == activeSuppressedRev {
+                    self.suppressedDeferredRevision = nil
+                    self.suppressedDeferredBaselineRevision = nil
+                }
+                self.reloadFromDisk(
+                    force: force,
+                    onlyIfChanged: onlyIfChanged,
+                    isAutomaticRecoveryRetry: isAutomaticRecoveryRetry,
+                    unstableResampleAttempt: unstableResampleAttempt,
+                    selectionCheckedForSuppression: true,
+                    skipSuppressedRevision: selectionStillActive ? activeSuppressedRev : nil,
+                    completion: completion
+                )
+            }
+            let handleSelectionProbe: (Any?, Error?) -> Void = { value, error in
+                if error == nil, let status = QuickLookFollowStatus.decode(value, requirePaused: false) {
+                    proceedAfterSelectionProbe(status.hasSelectionOrCopy)
+                } else {
+                    proceedAfterSelectionProbe(true)
+                }
+            }
+            if let runner = evalScriptRunnerForTesting {
+                runner(probeScript, handleSelectionProbe)
+            } else {
+                currentWebView.evaluateJavaScript(probeScript, completionHandler: handleSelectionProbe)
+            }
             return
         }
         let physicalKey = currentDocumentCanonicalPath ?? url.standardizedFileURL.path
@@ -8353,11 +8456,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // After exhausting the single automatic retry for an unchanged failed revision in this
         // window, poll only metadata until the revision changes or the user requests Reload (Q16-01).
         // Similarly, if the user explicitly dismissed the `selection-deferred` notice for a specific
-        // revision, skip routine unchanged polls for that exact dismissed revision until a newer
-        // edit arrives on disk or the user clicks Reload (Q26-15, Q27-02).
+        // revision, OR that revision is still suppressed while text remains selected, skip routine
+        // unchanged polls for that revision until selection clears, a newer edit arrives on disk,
+        // or the user clicks Reload (Q26-15, Q27-02, R45 F-03).
+        let effectiveSuppressedRev = skipSuppressedRevision ?? (selectionCheckedForSuppression ? nil : suppressedDeferredRevision)
         let skipUnchangedFailedRev: PreviewFileRevision? = (!force && onlyIfChanged && failedContentRevision != nil && reloadContentRecoveryRetryRemaining == 0 && failedContentOriginatedFromTail == following)
             ? failedContentRevision
-            : ((!force && onlyIfChanged) ? dismissedDeferredRevision : nil)
+            : ((!force && onlyIfChanged) ? (dismissedDeferredRevision ?? effectiveSuppressedRev) : nil)
         let previousTailSnapshot = following ? lastTailSnapshot : nil
         let reloadReader = reloadFileReaderForTesting
         let onProductionReadAttempt = onProductionContentReadAttemptForTesting
@@ -9070,6 +9175,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     internal var isWebViewHiddenForTesting: Bool { webView?.isHidden ?? true }
     internal var hasCommittedPreviewForTesting: Bool { lastCommittedPreviewContent != nil }
+    internal var lastCommittedPreviewContentForTesting: String? { lastCommittedPreviewContent }
     internal var lastToastMessageForTesting: String? {
         toastPresenter.currentMessageForTesting
     }

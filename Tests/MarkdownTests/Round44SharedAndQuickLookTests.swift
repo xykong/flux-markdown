@@ -891,13 +891,24 @@ final class Round44SharedAndQuickLookTests: XCTestCase {
         let aheadT = baseT.addingTimeInterval(48 * 3600)
 
         // 1. Offline attempt with wall clock 48 hours ahead writes `nextAttempt = baseT + 49h`.
-        QS44MockURLProtocol.setHandler { _ in .failure(URLError(.notConnectedToInternet)) }
+        let offlineAttempted = expectation(description: "offline upload attempt from store1")
+        let offlineOnceLock = NSLock()
+        var offlineFulfilled = false
+        QS44MockURLProtocol.setHandler { _ in
+            offlineOnceLock.lock()
+            let shouldFulfill = !offlineFulfilled
+            offlineFulfilled = true
+            offlineOnceLock.unlock()
+            if shouldFulfill { offlineAttempted.fulfill() }
+            return .failure(URLError(.notConnectedToInternet))
+        }
         let store1 = UsageTelemetry(directory: dir, configuration: cfg)
         store1.clockForTesting = { aheadT }
         let snap1 = try XCTUnwrap(store1.readSnapshot())
         store1.record(source: "app", seconds: 10, views: 1, installationID: snap1.installationID, now: aheadT, uploadNow: aheadT)
-        store1.drainQueueForTesting()
-
+        wait(for: [offlineAttempted], timeout: 5.0)
+        // Drain store1's serial queue after its URLSession task has invoked the offline handler
+        // so store1 can never deliver a late request to store2's handler.
         let flushAhead = expectation(description: "offline flush at t+48h")
         store1.flush(now: aheadT) { _ in flushAhead.fulfill() }
         wait(for: [flushAhead], timeout: 5.0)

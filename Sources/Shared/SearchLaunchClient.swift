@@ -68,6 +68,89 @@ enum SearchLaunchClient {
         performWithOutcome { $0.openGitHubRepository(reply: $1) } completion: { completion($0) }
     }
 
+    /// R45 F-11: Synchronized one-shot XPC launch state that cancels its deadline timer and
+    /// releases both completion callback captures and the `NSXPCConnection` immediately on settlement
+    /// so completed requests never retain objects or wake the main queue until timeout expires.
+    private final class OneShotLaunchState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var completed = false
+        private var dispatched = false
+        private var connection: NSXPCConnection?
+        private var completion: ((SearchLaunchOutcome) -> Void)?
+        private var timer: DispatchSourceTimer?
+
+        init(connection: NSXPCConnection?, completion: @escaping (SearchLaunchOutcome) -> Void) {
+            self.connection = connection
+            self.completion = completion
+        }
+
+        func markDispatched() {
+            lock.lock()
+            dispatched = true
+            lock.unlock()
+        }
+
+        var wasDispatched: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return dispatched
+        }
+
+        func armTimeout(_ timeout: TimeInterval) {
+            let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            source.schedule(deadline: .now() + max(0.01, timeout))
+            source.setEventHandler { [weak self] in
+                self?.finish(.unconfirmedTimeout)
+            }
+            lock.lock()
+            if completed {
+                lock.unlock()
+                source.cancel()
+                return
+            }
+            timer = source
+            lock.unlock()
+            source.resume()
+        }
+
+        func finish(_ outcome: SearchLaunchOutcome) {
+            lock.lock()
+            guard !completed else {
+                lock.unlock()
+                return
+            }
+            completed = true
+            let cb = completion
+            completion = nil
+            let conn = connection
+            connection = nil
+            let t = timer
+            timer = nil
+            lock.unlock()
+
+            t?.cancel()
+            conn?.interruptionHandler = nil
+            conn?.invalidationHandler = nil
+            conn?.invalidate()
+            if let cb {
+                DispatchQueue.main.async { cb(outcome) }
+            }
+        }
+    }
+
+    internal static func performWithProxyForTesting(
+        _ action: (@escaping (SearchLaunchOutcome) -> Void) -> Void,
+        timeout: TimeInterval = 8,
+        completion: @escaping (SearchLaunchOutcome) -> Void
+    ) {
+        let state = OneShotLaunchState(connection: nil, completion: completion)
+        state.markDispatched()
+        state.armTimeout(timeout)
+        action { outcome in
+            state.finish(outcome)
+        }
+    }
+
     private static func perform(_ action: (SearchLaunchServing, @escaping (Bool) -> Void) -> Void,
                                 timeout: TimeInterval = 8, completion: @escaping (Bool) -> Void) {
         performWithOutcome(action, timeout: timeout) { completion($0 == .confirmed) }
@@ -78,45 +161,33 @@ enum SearchLaunchClient {
                                                  completion: @escaping (SearchLaunchOutcome) -> Void) {
         let connection = NSXPCConnection(serviceName: SearchLaunchPolicy.serviceName)
         connection.remoteObjectInterface = NSXPCInterface(with: SearchLaunchServing.self)
-        let lock = NSLock()
-        var completed = false
-        var dispatched = false
-        func finish(_ outcome: SearchLaunchOutcome) {
-            lock.lock()
-            guard !completed else { lock.unlock(); return }
-            completed = true
-            lock.unlock()
-            connection.interruptionHandler = nil
-            connection.invalidationHandler = nil
-            connection.invalidate()
-            DispatchQueue.main.async { completion(outcome) }
+        let state = OneShotLaunchState(connection: connection, completion: completion)
+        connection.interruptionHandler = { [weak state] in
+            guard let state else { return }
+            state.finish(state.wasDispatched ? .unconfirmedTimeout : .failed)
         }
-        connection.interruptionHandler = {
-            lock.lock(); let wasDispatched = dispatched; lock.unlock()
-            finish(wasDispatched ? .unconfirmedTimeout : .failed)
-        }
-        connection.invalidationHandler = {
-            lock.lock(); let wasDispatched = dispatched; lock.unlock()
-            finish(wasDispatched ? .unconfirmedTimeout : .failed)
+        connection.invalidationHandler = { [weak state] in
+            guard let state else { return }
+            state.finish(state.wasDispatched ? .unconfirmedTimeout : .failed)
         }
         connection.resume()
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-            lock.lock(); let wasDispatched = dispatched; lock.unlock()
-            finish(wasDispatched ? .unconfirmedTimeout : .failed)
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak state] _ in
+            guard let state else { return }
+            state.finish(state.wasDispatched ? .unconfirmedTimeout : .failed)
         }) as? SearchLaunchServing else {
-            finish(.failed); return
+            state.finish(.failed)
+            return
         }
-        lock.lock(); dispatched = true; lock.unlock()
-        action(proxy) { rawStatus in
+        state.markDispatched()
+        state.armTimeout(timeout)
+        action(proxy) { [weak state] rawStatus in
+            guard let state else { return }
             switch BrokerLaunchStatus(rawValue: rawStatus) {
-            case .confirmed: finish(.confirmed)
-            case .confirmedTrackingPending: finish(.confirmedTrackingPending)
-            case .unconfirmed: finish(.unconfirmedTimeout)
-            case .failed, .none: finish(.failed)
+            case .confirmed: state.finish(.confirmed)
+            case .confirmedTrackingPending: state.finish(.confirmedTrackingPending)
+            case .unconfirmed: state.finish(.unconfirmedTimeout)
+            case .failed, .none: state.finish(.failed)
             }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
-            finish(.unconfirmedTimeout)
         }
     }
 
@@ -125,40 +196,27 @@ enum SearchLaunchClient {
                                            completion: @escaping (SearchLaunchOutcome) -> Void) {
         let connection = NSXPCConnection(serviceName: SearchLaunchPolicy.serviceName)
         connection.remoteObjectInterface = NSXPCInterface(with: SearchLaunchServing.self)
-        let lock = NSLock()
-        var completed = false
-        var dispatched = false
-        func finish(_ outcome: SearchLaunchOutcome) {
-            lock.lock()
-            guard !completed else { lock.unlock(); return }
-            completed = true
-            lock.unlock()
-            connection.interruptionHandler = nil
-            connection.invalidationHandler = nil
-            connection.invalidate()
-            DispatchQueue.main.async { completion(outcome) }
+        let state = OneShotLaunchState(connection: connection, completion: completion)
+        connection.interruptionHandler = { [weak state] in
+            guard let state else { return }
+            state.finish(state.wasDispatched ? .unconfirmedTimeout : .failed)
         }
-        connection.interruptionHandler = {
-            lock.lock(); let wasDispatched = dispatched; lock.unlock()
-            finish(wasDispatched ? .unconfirmedTimeout : .failed)
-        }
-        connection.invalidationHandler = {
-            lock.lock(); let wasDispatched = dispatched; lock.unlock()
-            finish(wasDispatched ? .unconfirmedTimeout : .failed)
+        connection.invalidationHandler = { [weak state] in
+            guard let state else { return }
+            state.finish(state.wasDispatched ? .unconfirmedTimeout : .failed)
         }
         connection.resume()
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-            lock.lock(); let wasDispatched = dispatched; lock.unlock()
-            finish(wasDispatched ? .unconfirmedTimeout : .failed)
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak state] _ in
+            guard let state else { return }
+            state.finish(state.wasDispatched ? .unconfirmedTimeout : .failed)
         }) as? SearchLaunchServing else {
-            finish(.failed); return
+            state.finish(.failed)
+            return
         }
-        lock.lock(); dispatched = true; lock.unlock()
-        action(proxy) { ok in
-            finish(ok ? .confirmed : .failed)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
-            finish(.unconfirmedTimeout)
+        state.markDispatched()
+        state.armTimeout(timeout)
+        action(proxy) { [weak state] ok in
+            state?.finish(ok ? .confirmed : .failed)
         }
     }
 }

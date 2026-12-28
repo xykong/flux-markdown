@@ -2408,16 +2408,73 @@ actor FeedbackAttachmentCoordinator {
             }
         }
         let commitGate = PrepareCommitGate()
+        // R45 F-02: Share one synchronized settlement object across cancellation, timeout, and
+        // worker completion so pre-commit task cancellation resumes the continuation immediately
+        // (releasing the per-incident actor queue for `revoke`) even if the worker is blocked in I/O,
+        // and cancellation arriving before continuation registration settles cleanly once.
+        final class PrepareSettlement: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<FeedbackAttachmentJob, Error>?
+            private var pendingResult: Result<FeedbackAttachmentJob, Error>?
+            private var settled = false
+            private var timer: DispatchSourceTimer?
+
+            func attachTimer(_ t: DispatchSourceTimer) {
+                lock.lock()
+                if settled {
+                    lock.unlock()
+                    t.cancel()
+                    return
+                }
+                timer = t
+                lock.unlock()
+            }
+
+            func attachContinuation(_ cont: CheckedContinuation<FeedbackAttachmentJob, Error>) {
+                lock.lock()
+                if let pending = pendingResult {
+                    pendingResult = nil
+                    settled = true
+                    let t = timer
+                    timer = nil
+                    lock.unlock()
+                    t?.cancel()
+                    cont.resume(with: pending)
+                    return
+                }
+                continuation = cont
+                lock.unlock()
+            }
+
+            func resumeOnce(_ result: Result<FeedbackAttachmentJob, Error>) {
+                lock.lock()
+                guard !settled else {
+                    lock.unlock()
+                    return
+                }
+                settled = true
+                let cont = continuation
+                continuation = nil
+                let t = timer
+                timer = nil
+                if cont == nil {
+                    pendingResult = result
+                }
+                lock.unlock()
+                t?.cancel()
+                cont?.resume(with: result)
+            }
+        }
+        let settlement = PrepareSettlement()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let settleLock = NSLock()
-                var settled = false
-                func resumeOnce(_ result: Result<FeedbackAttachmentJob, Error>) {
-                    settleLock.lock()
-                    guard !settled else { settleLock.unlock(); return }
-                    settled = true
-                    settleLock.unlock()
-                    continuation.resume(with: result)
+                settlement.attachContinuation(continuation)
+                if Task.isCancelled {
+                    if commitGate.tryCancel(timedOut: false) {
+                        cancelFlag.cancel()
+                        settlement.resumeOnce(.failure(CancellationError()))
+                    }
+                    return
                 }
                 let remaining = max(0.01, deadline.timeIntervalSinceNow)
                 let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
@@ -2425,16 +2482,16 @@ actor FeedbackAttachmentCoordinator {
                 timer.setEventHandler {
                     if commitGate.tryCancel(timedOut: true) {
                         cancelFlag.cancel()
-                        resumeOnce(.failure(FeedbackAttachmentError.timedOut))
+                        settlement.resumeOnce(.failure(FeedbackAttachmentError.timedOut))
                     }
                 }
+                settlement.attachTimer(timer)
                 timer.resume()
 
                 Self.prepareIOQueue.async {
-                    defer { timer.cancel() }
                     onWorkerThread?(Thread.isMainThread)
                     if cancelFlag.isCancelled {
-                        resumeOnce(.failure(Date() >= deadline ? FeedbackAttachmentError.timedOut : CancellationError()))
+                        settlement.resumeOnce(.failure(Date() >= deadline ? FeedbackAttachmentError.timedOut : CancellationError()))
                         return
                     }
                     do {
@@ -2455,15 +2512,16 @@ actor FeedbackAttachmentCoordinator {
                                 }
                             }
                         )
-                        resumeOnce(.success(job))
+                        settlement.resumeOnce(.success(job))
                     } catch {
-                        resumeOnce(.failure(error))
+                        settlement.resumeOnce(.failure(error))
                     }
                 }
             }
         } onCancel: {
             if commitGate.tryCancel(timedOut: false) {
                 cancelFlag.cancel()
+                settlement.resumeOnce(.failure(CancellationError()))
             }
         }
     }
