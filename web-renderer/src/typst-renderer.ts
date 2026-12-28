@@ -435,45 +435,275 @@ function splitTypstTopLevel(text: string, separator: ',' | ';'): string[] {
     return parts;
 }
 
-function buildTypstLrSizeStrut(rawSize: string): string {
-    const trimmed = rawSize.trim();
+interface EvaluatedTypstRelative {
+    hasPct: boolean;
+    totalPct: number;
+    hasLen: boolean;
+    totalPt: number;
+    singleUnit: string | null;
+    singleUnitTotal: number;
+}
+
+const TYPST_UNIT_TO_PT: Record<string, number> = {
+    pt: 1,
+    in: 72,
+    cm: 72 / 2.54,
+    mm: 72 / 25.4,
+    em: 10,
+    ex: 4.30554,
+};
+
+const TYPST_MAX_BY_UNIT: Record<string, number> = {
+    pt: 180,
+    em: 18,
+    ex: 36,
+    cm: 6,
+    mm: 60,
+    in: 2.5,
+};
+
+function formatTypstTexNumber(n: number): string {
+    const rounded = Number(n.toFixed(3));
+    return Object.is(rounded, -0) ? '0' : rounded.toString();
+}
+
+function evaluateTypstRelativeExpression(rawValue: string, label: string): EvaluatedTypstRelative {
+    const trimmed = rawValue.trim();
     if (!trimmed) {
-        throw new Error('Typst syntax error: empty lr(size: ...) value');
+        throw new Error(`Typst syntax error: empty ${label} value`);
     }
-    const expr = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed;
-    const termRe = /^(\d+(?:\.\d+)?)(pt|em|ex|cm|mm|in|%)(\s*[+-]\s*(\d+(?:\.\d+)?)(pt|em|ex|cm|mm|in|%))*$/;
-    if (!termRe.test(expr)) {
-        throw new Error(`Typst transpilation does not support lr size expression: ${trimmed}`);
+    let expr = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed;
+    if (expr.startsWith('(') && expr.endsWith(')') && isBalancedGrouping(expr.slice(1, -1))) {
+        expr = expr.slice(1, -1).trim();
     }
-    const lenMatch = /(\d+(?:\.\d+)?)(pt|em|ex|cm|mm|in)\b/.exec(expr);
-    if (lenMatch) {
-        const rawVal = parseFloat(lenMatch[1]);
-        const unit = lenMatch[2];
-        if (Number.isFinite(rawVal) && rawVal > 0) {
-            const maxByUnit: Record<string, number> = {
-                pt: 180,
-                em: 18,
-                ex: 36,
-                cm: 6,
-                mm: 60,
-                in: 2.5,
-            };
-            const clamped = Math.min(rawVal, maxByUnit[unit] ?? 180);
-            const fmt = (n: number) => Number(n.toFixed(3)).toString();
-            return `\\vphantom{\\rule[-${fmt(clamped / 2)}${unit}]{0pt}{${fmt(clamped)}${unit}}} `;
+    const fullExprRe = /^[+-]?\s*\d+(?:\.\d+)?(?:pt|em|ex|cm|mm|in|%)(?:\s*[+-]\s*\d+(?:\.\d+)?(?:pt|em|ex|cm|mm|in|%))*$/;
+    if (!fullExprRe.test(expr)) {
+        throw new Error(`Typst transpilation does not support ${label} expression: ${trimmed}`);
+    }
+    let hasPct = false;
+    let totalPct = 0;
+    let hasLen = false;
+    let totalPt = 0;
+    const lenUnits = new Set<string>();
+    let singleUnitTotal = 0;
+
+    const termScanner = /([+-]?)\s*(\d+(?:\.\d+)?)(pt|em|ex|cm|mm|in|%)/g;
+    let m: RegExpExecArray | null;
+    while ((m = termScanner.exec(expr)) !== null) {
+        const sign = m[1] === '-' ? -1 : 1;
+        const val = parseFloat(m[2]);
+        const unit = m[3];
+        if (!Number.isFinite(val)) {
+            throw new Error(`Typst transpilation does not support ${label} expression: ${trimmed}`);
+        }
+        const signed = sign * val;
+        if (unit === '%') {
+            hasPct = true;
+            totalPct += signed;
+        } else {
+            hasLen = true;
+            lenUnits.add(unit);
+            singleUnitTotal += signed;
+            totalPt += signed * TYPST_UNIT_TO_PT[unit];
+        }
+    }
+
+    return {
+        hasPct,
+        totalPct,
+        hasLen,
+        totalPt,
+        singleUnit: lenUnits.size === 1 ? Array.from(lenUnits)[0] : null,
+        singleUnitTotal,
+    };
+}
+
+function buildTypstLrSizeStrut(rawSize: string): string {
+    const evaluated = evaluateTypstRelativeExpression(rawSize, 'lr size');
+    if (evaluated.hasLen && !evaluated.hasPct) {
+        if (evaluated.singleUnit) {
+            const unit = evaluated.singleUnit;
+            const total = evaluated.singleUnitTotal;
+            if (total > 0) {
+                const clamped = Math.min(total, TYPST_MAX_BY_UNIT[unit] ?? 180);
+                return `\\vphantom{\\rule[-${formatTypstTexNumber(clamped / 2)}${unit}]{0pt}{${formatTypstTexNumber(clamped)}${unit}}} `;
+            }
+            return '';
+        }
+        if (evaluated.totalPt > 0) {
+            const clamped = Math.min(evaluated.totalPt, TYPST_MAX_BY_UNIT.pt);
+            return `\\vphantom{\\rule[-${formatTypstTexNumber(clamped / 2)}pt]{0pt}{${formatTypstTexNumber(clamped)}pt}} `;
         }
         return '';
     }
-    const pctMatch = /(\d+(?:\.\d+)?)%/.exec(expr);
-    if (pctMatch) {
-        const pct = parseFloat(pctMatch[1]);
-        if (Number.isFinite(pct) && pct > 100) {
-            const heightEm = Math.min(18, (pct / 100) * 1.2);
-            const fmt = (n: number) => Number(n.toFixed(3)).toString();
-            return `\\vphantom{\\rule[-${fmt(heightEm / 2)}em]{0pt}{${fmt(heightEm)}em}} `;
+    if (evaluated.hasPct && !evaluated.hasLen) {
+        if (evaluated.totalPct > 100) {
+            const heightEm = Math.min(TYPST_MAX_BY_UNIT.em, (evaluated.totalPct / 100) * 1.2);
+            return `\\vphantom{\\rule[-${formatTypstTexNumber(heightEm / 2)}em]{0pt}{${formatTypstTexNumber(heightEm)}em}} `;
         }
+        return '';
+    }
+    // Mixed relative expression (e.g. `100% + 0pt`, `100% + 10pt`, `150% - 6pt`):
+    // `100%` represents natural delimiter height (~1.2em) plus any explicit length offset.
+    if (Math.abs(evaluated.totalPct - 100) < 1e-9 && Math.abs(evaluated.totalPt) < 1e-9) {
+        return '';
+    }
+    const baseEm = Math.max(0, (evaluated.totalPct / 100) * 1.2);
+    const combinedEm = baseEm + (evaluated.totalPt / TYPST_UNIT_TO_PT.em);
+    if (combinedEm > 1.2 + 1e-9) {
+        const clamped = Math.min(TYPST_MAX_BY_UNIT.em, combinedEm);
+        return `\\vphantom{\\rule[-${formatTypstTexNumber(clamped / 2)}em]{0pt}{${formatTypstTexNumber(clamped)}em}} `;
     }
     return '';
+}
+
+interface TypstGapDim {
+    value: number;
+    unit: string;
+}
+
+function resolveTypstGapDimension(rawGap: string, optName: string): TypstGapDim {
+    const evaluated = evaluateTypstRelativeExpression(rawGap, optName);
+    if (evaluated.hasLen && !evaluated.hasPct) {
+        if (evaluated.singleUnit) {
+            if (evaluated.singleUnitTotal < -1e-9) {
+                throw new Error(`Typst transpilation does not support negative ${optName}: ${rawGap.trim()}`);
+            }
+            const clamped = Math.min(
+                Math.max(0, evaluated.singleUnitTotal),
+                TYPST_MAX_BY_UNIT[evaluated.singleUnit] ?? 180
+            );
+            return { value: clamped, unit: evaluated.singleUnit };
+        }
+        if (evaluated.totalPt < -1e-9) {
+            throw new Error(`Typst transpilation does not support negative ${optName}: ${rawGap.trim()}`);
+        }
+        return { value: Math.min(Math.max(0, evaluated.totalPt), TYPST_MAX_BY_UNIT.pt), unit: 'pt' };
+    }
+    const totalEm = (evaluated.totalPct / 100) + (evaluated.totalPt / TYPST_UNIT_TO_PT.em);
+    if (totalEm < -1e-9) {
+        throw new Error(`Typst transpilation does not support negative ${optName}: ${rawGap.trim()}`);
+    }
+    return { value: Math.min(Math.max(0, totalEm), TYPST_MAX_BY_UNIT.em), unit: 'em' };
+}
+
+function resolveTypstMatrixAlign(rawAlign: string): 'l' | 'c' | 'r' {
+    const trimmed = rawAlign.trim();
+    const cleaned = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed;
+    switch (cleaned) {
+        case 'left':
+        case 'start':
+            return 'l';
+        case 'center':
+            return 'c';
+        case 'right':
+        case 'end':
+            return 'r';
+        default:
+            throw new Error(`Typst transpilation does not support matrix align value: ${trimmed}`);
+    }
+}
+
+interface TypstMatrixAugmentSpec {
+    vlines: number[];
+    hlines: number[];
+}
+
+function parseTypstAugmentIndexList(rawVal: string, axisName: string): number[] {
+    const trimmed = rawVal.trim();
+    const cleaned = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed;
+    if (cleaned === 'none') {
+        return [];
+    }
+    if (/^[+-]?\d+$/.test(cleaned)) {
+        return [parseInt(cleaned, 10)];
+    }
+    if (cleaned.startsWith('(') && cleaned.endsWith(')')) {
+        const inner = cleaned.slice(1, -1).trim();
+        if (!inner) return [];
+        const parts = splitTypstTopLevel(inner, ',');
+        const out: number[] = [];
+        for (const p of parts) {
+            const pt = p.trim();
+            if (!pt) continue;
+            const item = pt.startsWith('#') ? pt.slice(1).trim() : pt;
+            if (!/^[+-]?\d+$/.test(item)) {
+                throw new Error(`Typst transpilation does not support mat augment ${axisName} entry: ${pt}`);
+            }
+            out.push(parseInt(item, 10));
+        }
+        return out;
+    }
+    throw new Error(`Typst transpilation does not support mat augment ${axisName} value: ${trimmed}`);
+}
+
+function resolveTypstMatrixAugment(rawAugment: string): TypstMatrixAugmentSpec {
+    const trimmed = rawAugment.trim();
+    const cleaned = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed;
+    if (cleaned === 'none') {
+        return { vlines: [], hlines: [] };
+    }
+    if (/^[+-]?\d+$/.test(cleaned)) {
+        return { vlines: [parseInt(cleaned, 10)], hlines: [] };
+    }
+    if (cleaned.startsWith('(') && cleaned.endsWith(')')) {
+        const inner = cleaned.slice(1, -1).trim();
+        if (!inner) {
+            throw new Error(`Typst transpilation does not support mat augment value: ${trimmed}`);
+        }
+        const entries = splitTypstTopLevel(inner, ',');
+        const vlines: number[] = [];
+        const hlines: number[] = [];
+        let seenValidEntry = false;
+        for (const entry of entries) {
+            const et = entry.trim();
+            if (!et) continue;
+            const kv = /^([A-Za-z][A-Za-z0-9-]*)\s*:\s*([\s\S]+)$/.exec(et);
+            if (!kv) {
+                throw new Error(`Typst transpilation does not support mat augment entry: ${et}`);
+            }
+            const key = kv[1];
+            const val = kv[2].trim();
+            if (key === 'vline') {
+                vlines.push(...parseTypstAugmentIndexList(val, 'vline'));
+                seenValidEntry = true;
+            } else if (key === 'hline') {
+                hlines.push(...parseTypstAugmentIndexList(val, 'hline'));
+                seenValidEntry = true;
+            } else {
+                throw new Error(`Typst transpilation does not support mat augment option: ${key}`);
+            }
+        }
+        if (!seenValidEntry) {
+            throw new Error(`Typst transpilation does not support mat augment value: ${trimmed}`);
+        }
+        return { vlines, hlines };
+    }
+    throw new Error(`Typst transpilation does not support mat augment value: ${trimmed}`);
+}
+
+function resolveTypstMatrixOuterDelims(
+    delimSpec: { env?: string; left?: string; right?: string }
+): { left: string; right: string } | null {
+    if (delimSpec.left !== undefined && delimSpec.right !== undefined) {
+        return { left: delimSpec.left, right: delimSpec.right };
+    }
+    switch (delimSpec.env ?? 'pmatrix') {
+        case 'matrix':
+            return null;
+        case 'pmatrix':
+            return { left: '(', right: ')' };
+        case 'bmatrix':
+            return { left: '[', right: ']' };
+        case 'Bmatrix':
+            return { left: '\\{', right: '\\}' };
+        case 'vmatrix':
+            return { left: '|', right: '|' };
+        case 'Vmatrix':
+            return { left: '\\|', right: '\\|' };
+        default:
+            return { left: '(', right: ')' };
+    }
 }
 
 function resolveTypstMatrixDelim(
@@ -721,7 +951,7 @@ function parseTypstLrBody(
             };
         }
     }
-    if (!lead && !trail && isBalancedGrouping(trimmed)) {
+    if (isBalancedGrouping(trimmed)) {
         return {
             left: '\\left.',
             right: '\\right.',
@@ -1317,19 +1547,21 @@ function transpilePreparedTypst(cleaned: string, ctx?: TypstTranspileLiteralCont
                         throw new Error(`Typst syntax error: empty ${qualified ? 'math.' : ''}${fnName}() argument`);
                     }
                     if (fnName === 'lr') {
-                        // R46 F-11 & R47 F-04/F-05: Handle `lr(...)` explicitly with named `size:`
-                        // and escaped delimiter support while keeping implicit empty delimiters invisible.
+                        // R46 F-11, R47 F-04/F-05, R48 F-01: Handle `lr(...)` explicitly with
+                        // balanced body/delimiter classification, named `size:`, and escaped
+                        // delimiters while never falling through into `tex2typst`'s visible-period output.
                         const parsedLr = parseTypstLrBody(innerRaw, ctx);
-                        if (parsedLr !== null) {
-                            const innerTex = parsedLr.inner.trim()
-                                ? transpilePreparedTypst(parsedLr.inner, ctx).trim()
-                                : '';
-                            const token = `${callPrefix}${replacements.size}Z`;
-                            replacements.set(token, `{${parsedLr.left} ${parsedLr.sizeStrut}${innerTex} ${parsedLr.right}}`);
-                            out.push(`"${token}"`);
-                            i = closeIdx + 1;
-                            continue;
+                        if (parsedLr === null) {
+                            throw new Error(`Typst syntax error: unmatched delimiters in ${qualified ? 'math.' : ''}lr(...)`);
                         }
+                        const innerTex = parsedLr.inner.trim()
+                            ? transpilePreparedTypst(parsedLr.inner, ctx).trim()
+                            : '';
+                        const token = `${callPrefix}${replacements.size}Z`;
+                        replacements.set(token, `{${parsedLr.left} ${parsedLr.sizeStrut}${innerTex} ${parsedLr.right}}`);
+                        out.push(`"${token}"`);
+                        i = closeIdx + 1;
+                        continue;
                     } else if (fnName === 'underbrace' || fnName === 'overbrace') {
                         // R47 F-02: Support 1-arg (`underbrace(x)_text`, `overbrace(x)^text`,
                         // standalone `underbrace(x)`) and 2-arg (`underbrace(x, y)`) brace calls
@@ -1362,10 +1594,15 @@ function transpilePreparedTypst(cleaned: string, ctx?: TypstTranspileLiteralCont
                         i = closeIdx + 1;
                         continue;
                     } else if (fnName === 'mat' || fnName === 'vec') {
-                        // R47 F-03: Handle `mat(...)` and `vec(...)` with literal-placeholder-aware
-                        // `delim:` resolution (including quoted delimiters like `delim: "["`, `"||"`,
-                        // `#none`, and paired tuples) and recursive cell transpilation.
+                        // R47 F-03 & R48 F-03: Handle `mat(...)` and `vec(...)` with literal-placeholder-aware
+                        // `delim:` resolution, recursive cell transpilation, and full translation (or explicit
+                        // rejection) of layout options (`align`, `gap`, `row-gap`, `column-gap`, `augment`).
                         let delimSpec: { env?: string; left?: string; right?: string } = { env: 'pmatrix' };
+                        let colAlign: 'l' | 'c' | 'r' | null = null;
+                        let sharedGap: TypstGapDim | null = null;
+                        let explicitRowGap: TypstGapDim | null = null;
+                        let explicitColGap: TypstGapDim | null = null;
+                        let augmentSpec: TypstMatrixAugmentSpec | null = null;
                         const rows: string[][] = [];
                         const rawRows = fnName === 'mat' ? splitTypstTopLevel(innerRaw, ';') : [innerRaw];
                         for (const rawRow of rawRows) {
@@ -1381,21 +1618,33 @@ function transpilePreparedTypst(cleaned: string, ctx?: TypstTranspileLiteralCont
                                         delimSpec = resolveTypstMatrixDelim(optVal, ctx);
                                         continue;
                                     }
-                                    if (
-                                        optName === 'gap' ||
-                                        optName === 'row-gap' ||
-                                        optName === 'column-gap' ||
-                                        optName === 'align' ||
-                                        optName === 'augment'
-                                    ) {
-                                        // Consume any string literal placeholders inside ignored layout options.
-                                        if (ctx) {
-                                            for (const m of optVal.matchAll(/"([^"]+)"/g)) {
-                                                if (ctx.literals.has(m[1])) {
-                                                    ctx.consumedLiterals.add(m[1]);
-                                                }
-                                            }
+                                    if (optName === 'align') {
+                                        colAlign = resolveTypstMatrixAlign(optVal);
+                                        continue;
+                                    }
+                                    if (optName === 'gap') {
+                                        sharedGap = resolveTypstGapDimension(optVal, 'gap');
+                                        continue;
+                                    }
+                                    if (optName === 'row-gap') {
+                                        if (fnName !== 'mat') {
+                                            throw new Error('Typst syntax error: vec() does not support row-gap option');
                                         }
+                                        explicitRowGap = resolveTypstGapDimension(optVal, 'row-gap');
+                                        continue;
+                                    }
+                                    if (optName === 'column-gap') {
+                                        if (fnName !== 'mat') {
+                                            throw new Error('Typst syntax error: vec() does not support column-gap option');
+                                        }
+                                        explicitColGap = resolveTypstGapDimension(optVal, 'column-gap');
+                                        continue;
+                                    }
+                                    if (optName === 'augment') {
+                                        if (fnName !== 'mat') {
+                                            throw new Error('Typst syntax error: vec() does not support augment option');
+                                        }
+                                        augmentSpec = resolveTypstMatrixAugment(optVal);
                                         continue;
                                     }
                                 }
@@ -1416,14 +1665,109 @@ function transpilePreparedTypst(cleaned: string, ctx?: TypstTranspileLiteralCont
                         if (rows.length === 0) {
                             throw new Error(`Typst syntax error: empty ${qualified ? 'math.' : ''}${fnName}() body`);
                         }
-                        const texRows = rows.map(row =>
-                            row.map(cell => (cell ? transpilePreparedTypst(cell, ctx).trim() : '')).join(' & ')
+                        const texRowCells = rows.map(row =>
+                            row.map(cell => (cell ? transpilePreparedTypst(cell, ctx).trim() : ''))
                         );
-                        const envName = delimSpec.env ?? 'matrix';
-                        const matrixTex = `\\begin{${envName}} ${texRows.join(' \\\\ ')} \\end{${envName}}`;
-                        const finalTex = delimSpec.left !== undefined && delimSpec.right !== undefined
-                            ? `{\\left${delimSpec.left} ${matrixTex} \\right${delimSpec.right}}`
-                            : matrixTex;
+                        const texRows = texRowCells.map(cells => cells.join(' & '));
+
+                        const effectiveRowGap = explicitRowGap ?? sharedGap;
+                        const effectiveColGap = fnName === 'mat' ? (explicitColGap ?? sharedGap) : null;
+                        const hasLayoutOptions =
+                            colAlign !== null ||
+                            effectiveRowGap !== null ||
+                            effectiveColGap !== null ||
+                            augmentSpec !== null;
+
+                        let finalTex: string;
+                        if (!hasLayoutOptions) {
+                            const envName = delimSpec.env ?? 'matrix';
+                            const matrixTex = `\\begin{${envName}} ${texRows.join(' \\\\ ')} \\end{${envName}}`;
+                            finalTex = delimSpec.left !== undefined && delimSpec.right !== undefined
+                                ? `{\\left${delimSpec.left} ${matrixTex} \\right${delimSpec.right}}`
+                                : matrixTex;
+                        } else {
+                            const countRowCols = (rowStr: string): number => {
+                                let count = 1;
+                                let braceDepth = 0;
+                                for (let k = 0; k < rowStr.length; k++) {
+                                    const ch = rowStr[k];
+                                    if (ch === '\\') { k++; continue; }
+                                    if (ch === '{') braceDepth++;
+                                    else if (ch === '}') { if (braceDepth > 0) braceDepth--; }
+                                    else if (ch === '&' && braceDepth === 0) count++;
+                                }
+                                return count;
+                            };
+                            const numCols = Math.max(1, ...texRows.map(countRowCols));
+                            const numRows = texRows.length;
+                            const vlineSet = new Set<number>();
+                            const hlineSet = new Set<number>();
+                            if (augmentSpec) {
+                                for (const rawIdx of augmentSpec.vlines) {
+                                    const resolved = rawIdx < 0 ? numCols + rawIdx : rawIdx;
+                                    if (resolved < 0 || resolved > numCols) {
+                                        throw new Error(`Typst mat augment vline index out of range: ${rawIdx}`);
+                                    }
+                                    vlineSet.add(resolved);
+                                }
+                                for (const rawIdx of augmentSpec.hlines) {
+                                    const resolved = rawIdx < 0 ? numRows + rawIdx : rawIdx;
+                                    if (resolved < 0 || resolved > numRows) {
+                                        throw new Error(`Typst mat augment hline index out of range: ${rawIdx}`);
+                                    }
+                                    hlineSet.add(resolved);
+                                }
+                            }
+                            const alignChar = colAlign ?? 'c';
+                            const colSpecParts: string[] = [];
+                            if (vlineSet.has(0)) colSpecParts.push('|');
+                            for (let c = 0; c < numCols; c++) {
+                                colSpecParts.push(alignChar);
+                                if (c < numCols - 1) {
+                                    const hasVline = vlineSet.has(c + 1);
+                                    if (effectiveColGap !== null) {
+                                        if (hasVline) {
+                                            if (effectiveColGap.value > 0) {
+                                                const half = `${formatTypstTexNumber(effectiveColGap.value / 2)}${effectiveColGap.unit}`;
+                                                colSpecParts.push(`@{\\hspace{${half}}}|@{\\hspace{${half}}}`);
+                                            } else {
+                                                colSpecParts.push('@{}|@{}');
+                                            }
+                                        } else if (effectiveColGap.value > 0) {
+                                            const full = `${formatTypstTexNumber(effectiveColGap.value)}${effectiveColGap.unit}`;
+                                            colSpecParts.push(`@{\\hspace{${full}}}`);
+                                        } else {
+                                            colSpecParts.push('@{}');
+                                        }
+                                    } else if (hasVline) {
+                                        colSpecParts.push('|');
+                                    }
+                                }
+                            }
+                            if (vlineSet.has(numCols)) colSpecParts.push('|');
+
+                            const rowBreak = effectiveRowGap !== null && effectiveRowGap.value > 0
+                                ? `\\\\[${formatTypstTexNumber(effectiveRowGap.value)}${effectiveRowGap.unit}]`
+                                : '\\\\';
+                            const bodyParts: string[] = [];
+                            if (hlineSet.has(0)) bodyParts.push('\\hline ');
+                            for (let r = 0; r < numRows; r++) {
+                                bodyParts.push(texRows[r]);
+                                if (r < numRows - 1) {
+                                    if (hlineSet.has(r + 1)) {
+                                        bodyParts.push(` ${rowBreak} \\hline `);
+                                    } else {
+                                        bodyParts.push(` ${rowBreak} `);
+                                    }
+                                }
+                            }
+                            if (hlineSet.has(numRows)) bodyParts.push(' \\\\ \\hline');
+                            const arrayTex = `\\begin{array}{${colSpecParts.join('')}} ${bodyParts.join('')} \\end{array}`;
+                            const outerDelims = resolveTypstMatrixOuterDelims(delimSpec);
+                            finalTex = outerDelims
+                                ? `{\\left${outerDelims.left} ${arrayTex} \\right${outerDelims.right}}`
+                                : arrayTex;
+                        }
                         const token = `${callPrefix}${replacements.size}Z`;
                         replacements.set(token, finalTex);
                         out.push(`"${token}"`);
