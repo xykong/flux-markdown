@@ -1616,7 +1616,7 @@ reconcile_pending_quarantine_cleanup() {
 
 # B22-01 & B22-11: Single ownership/identity/contents-verified staging directory cleanup helper
 # used across restart recovery, live success, and EXIT cleanup.
-# Exit codes: 0 = absent or verified+removed, 2 = identity/ownership/foreign-entry mismatch (retained untouched), 3 = removal failed.
+# Exit codes: 0 = absent or verified+removed, 2 = verified stage has ambiguous/foreign entry (retained untouched), 3 = removal/lock failed, 4 = stage directory identity/ownership/location mismatch (retained untouched).
 cleanup_verified_vendor_stage_dir() {
     local sdir="$1"
     local sdir_id="${2:-}"
@@ -1624,6 +1624,7 @@ cleanup_verified_vendor_stage_dir() {
     local staged_id="${4:-}"
     local bak_id="${5:-}"
     local allow_prev_backup="${6:-0}"
+    local target_app="${7:-${target:-}}"
     [ -n "$sdir" ] || return 0
     if [ ! -e "$sdir" ] && [ ! -L "$sdir" ]; then
         return 0
@@ -1634,21 +1635,21 @@ cleanup_verified_vendor_stage_dir() {
         if (!@st) { exit 0; }
         if (-l $sdir || !-d _) {
             warn "Staging path $sdir is not a private directory; retaining untouched.\n";
-            exit 2;
+            exit 4;
         }
         my $s_parent = abs_path(dirname($sdir)) // "";
-        my $t_parent = abs_path(dirname($target_app)) // "";
+        my $t_parent = (defined($target_app) && length($target_app)) ? (abs_path(dirname($target_app)) // "") : "";
         if ($s_parent eq "" || $s_parent ne $t_parent || basename($sdir) !~ /^\.flux-install\./) {
             warn "Staging directory $sdir has unexpected location or prefix; retaining untouched.\n";
-            exit 2;
+            exit 4;
         }
         if ($sdir_id ne "" && "$st[0]:$st[1]" ne $sdir_id) {
             warn "Staging directory $sdir changed identity ($st[0]:$st[1] != $sdir_id); retaining replacement untouched.\n";
-            exit 2;
+            exit 4;
         }
         if ($st[4] != $< || ($owner_uid =~ /^\d+$/ && $owner_uid != $st[4])) {
             warn "Staging directory $sdir ownership mismatch (uid=$st[4]); retaining untouched.\n";
-            exit 2;
+            exit 4;
         }
         my %known = map { $_ => 1 } (
             "FluxMarkdown.app",
@@ -1776,7 +1777,7 @@ cleanup_verified_vendor_stage_dir() {
         }
         warn "Cleaned verified staging directory $sdir.\n";
         exit 0;
-    ' -- "$sdir" "$sdir_id" "$target" "$owner_uid" "$staged_id" "$bak_id" "$allow_prev_backup"
+    ' -- "$sdir" "$sdir_id" "$target_app" "$owner_uid" "$staged_id" "$bak_id" "$allow_prev_backup"
 }
 
 restore_ql_election_if_changed() {
@@ -2747,8 +2748,8 @@ JXA_TXN
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir "$allow_commit_prev" || clean_rc=$?
-        if [ "$clean_rc" -eq 3 ]; then
-            printf 'Owned staging cleanup failed for committed transaction %s (rc=3); retaining cleanup journal.\n' "$txn_file" >&2
+        if [ "$clean_rc" -eq 3 ] || [ "$clean_rc" -eq 4 ]; then
+            printf 'Owned staging cleanup failed or stage identity mismatched for committed transaction %s (rc=%s); retaining cleanup journal.\n' "$txn_file" "$clean_rc" >&2
             return 1
         elif [ "$clean_rc" -ne 0 ] && [ -n "$rec_stage_dir" ] && { [ -e "$rec_stage_dir/previous.app" ] || [ -L "$rec_stage_dir/previous.app" ]; }; then
             printf 'Committed staging directory %s still holds previous.app and could not be verified clean (rc=%s); retaining %s and cleanup journal %s.\n' "$rec_stage_dir" "$clean_rc" "$rec_stage_dir" "$txn_file" >&2
@@ -3140,8 +3141,8 @@ JXA_TXN_RB_FB
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
-        if [ "$clean_rc" -eq 3 ]; then
-            printf 'Owned staging cleanup failed during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
+        if [ "$clean_rc" -eq 3 ] || [ "$clean_rc" -eq 4 ]; then
+            printf 'Owned staging cleanup failed or stage identity mismatched during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
@@ -3932,8 +3933,8 @@ JXA_RIP_CMP
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
-        if [ "$clean_rc" -eq 3 ]; then
-            printf 'Owned staging cleanup failed after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
+        if [ "$clean_rc" -eq 3 ] || [ "$clean_rc" -eq 4 ]; then
+            printf 'Owned staging cleanup failed or stage identity mismatched after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then

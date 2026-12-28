@@ -19,12 +19,18 @@ if not math.isfinite(v) or v <= 0.0 or v > 120.0:
 PY_VAL_TO
 
 WORK=$(umask 077 && mktemp -d)
-ID="com.xykong.history-test.$(uuidgen)"
+ID="com.xykong.history-test.$(uuidgen | tr '[:upper:]' '[:lower:]')"
 PROBE_UNRESOLVED=0
 cleanup() {
   if [ "$PROBE_UNRESOLVED" -eq 0 ]; then
     defaults delete "$ID" 2>/dev/null || true
     defaults delete "$ID.system" 2>/dev/null || true
+    # R47 F-03: Remove only this run's disposable per-bundle-ID sharedfilelist artifacts so
+    # repeated CI/local runs leave zero orphaned com.xykong.history-test.*.sfl* entries behind.
+    local sfl_dir="$HOME/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments"
+    if [ -d "$sfl_dir" ] && [[ "$ID" == com.xykong.history-test.* ]]; then
+      rm -f "$sfl_dir/$ID".sfl* "$sfl_dir/$ID.system".sfl* 2>/dev/null || true
+    fi
     rm -rf "$WORK"
   else
     echo "WARN: recent-document probe left unresolved process group; preserving $WORK and test domains ($ID, $ID.system)." >&2
@@ -48,8 +54,14 @@ codesign --force --sign - "$APP" 2>/dev/null
 }
 run_probe_bounded() {
   local out_file="$1"; shift
+  local -a mode_args=()
+  if [ "${FLUX_RECENT_DOC_LIVE_SYSTEM:-0}" = "1" ]; then
+    mode_args=(--live-system)
+  else
+    mode_args=(--mock-system-store "$WORK/mock-system-recents.json")
+  fi
   local rc=0
-  python3 - "$PROBE_TIMEOUT" "$out_file" "$APP/Contents/MacOS/HistoryProbe" "$@" <<'PY_SUP_PROBE' || rc=$?
+  python3 - "$PROBE_TIMEOUT" "$out_file" "$APP/Contents/MacOS/HistoryProbe" "${mode_args[@]}" "$@" <<'PY_SUP_PROBE' || rc=$?
 import os, signal, subprocess, sys, time
 
 timeout_s = float(sys.argv[1])

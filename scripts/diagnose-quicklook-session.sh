@@ -1270,9 +1270,29 @@ drain_unresolved_captures(){
  done
  unresolved_captures=()
 }
+resolve_packaging_timeout_ms(){
+ local raw="${FLUX_PACKAGING_TIMEOUT_MS:-}" fallback=12000 health_out="${1:-}"
+ if [ -z "$raw" ]; then
+  printf '%s' "$fallback"
+  return 0
+ fi
+ if [[ "$raw" =~ ^[0-9]{1,9}$ ]] && [ "$((10#$raw))" -ge 1 ] && [ "$((10#$raw))" -le 600000 ]; then
+  printf '%s' "$((10#$raw))"
+  return 0
+ fi
+ printf 'WARN: invalid FLUX_PACKAGING_TIMEOUT_MS=%s; falling back to %s ms\n' "$raw" "$fallback" >&2
+ if [ -n "$health_out" ]; then
+  printf 'packaging-timeout-invalid=yes fallback-ms=%s\n' "$fallback" >> "$health_out"
+ fi
+ printf '%s' "$fallback"
+}
 verify_shareable_zip(){
  local z=$1 dl_ms=${2:-0} members name step_rc=0
- [ "$dl_ms" -gt 0 ] 2>/dev/null || dl_ms=$(( $(mono_now_ms) + ${FLUX_PACKAGING_TIMEOUT_MS:-12000} ))
+ if ! [[ "$dl_ms" =~ ^[0-9]{1,15}$ ]] || [ "$((10#$dl_ms))" -le 0 ]; then
+  local fallback_budget_ms
+  fallback_budget_ms="$(resolve_packaging_timeout_ms "$safe/collection-health.txt")"
+  dl_ms=$(( $(mono_now_ms) + fallback_budget_ms ))
+ fi
  local members_raw="$raw/zip-members.raw" members_sorted="$raw/zip-members.sorted" extracted="$raw/zip-member.tmp"
  step_rc=0; run_packaging_step_bounded "$dl_ms" "" "${FLUX_ZIP_BIN:-/usr/bin/zip}" -T "$z" || step_rc=$?
  if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=zip-test exit=%s\n' "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 123 ] && printf 'archive-forced-cleanup=yes\n' >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
@@ -1387,7 +1407,8 @@ finish(){
  # are supervised with bounded process-group cleanup under FLUX_PACKAGING_TIMEOUT_MS!
  local zip_tmp="$output/shareable.zip.tmp"
  local pkg_pgid_file="$raw/packaging-unresolved-pgids.txt"
- local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
+ local pkg_budget_ms
+ pkg_budget_ms="$(resolve_packaging_timeout_ms "$safe/collection-health.txt")"
  local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
  local zip_create_rc=0 zip_verify_rc=0 zip_unresolved=0
  /bin/rm -f "$zip_tmp" "$pkg_pgid_file"

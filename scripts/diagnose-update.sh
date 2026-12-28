@@ -1714,10 +1714,19 @@ finalize() {
   fi
   metadata final
   artifacts_and_crashes
-  # R45 F-10: Start the shared finalization deadline & unresolved PGID ledger BEFORE summary
-  # validation/copy/summarization so hanging shims (e.g. FLUX_AWK_BIN, FLUX_CP_BIN, osascript)
-  # are supervised with bounded process-group cleanup under FLUX_PACKAGING_TIMEOUT_MS!
-  local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
+  # R45 F-10 & R47 F-04: Validate FLUX_PACKAGING_TIMEOUT_MS as a bounded positive decimal integer
+  # BEFORE any Bash arithmetic (preventing nounset crashes on non-numeric strings, octal errors,
+  # negative deadlines, and 64-bit integer overflow), then start the shared finalization deadline!
+  local pkg_budget_ms=12000
+  local raw_pkg_ms="${FLUX_PACKAGING_TIMEOUT_MS:-}"
+  if [ -n "$raw_pkg_ms" ]; then
+    if [[ "$raw_pkg_ms" =~ ^[0-9]{1,9}$ ]] && [ "$((10#$raw_pkg_ms))" -ge 1 ] && [ "$((10#$raw_pkg_ms))" -le 600000 ]; then
+      pkg_budget_ms=$((10#$raw_pkg_ms))
+    else
+      printf 'WARN: invalid FLUX_PACKAGING_TIMEOUT_MS=%s; falling back to %s ms\n' "$raw_pkg_ms" "$pkg_budget_ms" >&2
+      printf 'packagingTimeoutInvalid=yes\npackagingTimeoutFallbackMs=%s\n' "$pkg_budget_ms" >> "$safe/session.txt"
+    fi
+  fi
   local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
   local pkg_unresolved=0
   local pkg_pgid_file="$raw/packaging-unresolved-pgids.txt"
