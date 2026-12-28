@@ -35,6 +35,13 @@ export function isAuthorHiddenElement(
     let cur: Element | null = el;
     let resolvedVisibility: 'visible' | 'hidden' | null = null;
 
+    const boundaryComputedVis = boundary && boundary.isConnected && typeof getComputedStyle === 'function'
+        ? (() => {
+            try { return getComputedStyle(boundary).visibility.trim().toLowerCase(); } catch { return ''; }
+        })()
+        : '';
+    const boundaryHidesVisibility = boundaryComputedVis === 'hidden' || boundaryComputedVis === 'collapse';
+
     while (cur && cur !== boundary) {
         if (cur.hasAttribute('hidden')) return true;
         if (includeAriaHidden && cur.getAttribute('aria-hidden') === 'true' && !cur.closest('mjx-container')) {
@@ -62,23 +69,32 @@ export function isAuthorHiddenElement(
         let effectiveDisplay = collapsedQuote
             ? (originalDisplayForCollapsedQuote(cur) ?? '').trim().toLowerCase()
             : inlineDisplay;
-        if (!effectiveDisplay && !collapsedQuote) {
-            effectiveDisplay = getComputed()?.display.trim().toLowerCase() || '';
+        if (!collapsedQuote) {
+            const compDisplay = getComputed()?.display.trim().toLowerCase() || '';
+            if (compDisplay === 'none') return true;
+            if (!effectiveDisplay) {
+                effectiveDisplay = compDisplay;
+            }
         }
         if (effectiveDisplay === 'none') return true;
 
         if (resolvedVisibility === null) {
+            const inSVG = cur.namespaceURI === 'http://www.w3.org/2000/svg' || !!cur.closest('svg');
             let vis = styleObj
                 ? (styleObj.visibility?.trim().toLowerCase() || '')
                 : parseInlineStyleDeclaration(cur.getAttribute('style'), 'visibility');
-            if (!vis && (cur.namespaceURI === 'http://www.w3.org/2000/svg' || !!cur.closest('svg'))) {
+            if (!vis && inSVG) {
                 vis = (cur.getAttribute('visibility') || '').trim().toLowerCase();
             }
-            if (!vis) {
-                const compVis = getComputed()?.visibility.trim().toLowerCase() || '';
-                if (compVis === 'hidden' || compVis === 'collapse') {
+            const compVis = getComputed()?.visibility.trim().toLowerCase() || '';
+            if (!inSVG && compVis) {
+                if (compVis === 'visible') {
+                    vis = 'visible';
+                } else if ((compVis === 'hidden' || compVis === 'collapse') && !boundaryHidesVisibility) {
                     vis = compVis;
                 }
+            } else if (!vis && (compVis === 'hidden' || compVis === 'collapse') && !boundaryHidesVisibility) {
+                vis = compVis;
             }
             if (vis === 'visible') {
                 resolvedVisibility = 'visible';

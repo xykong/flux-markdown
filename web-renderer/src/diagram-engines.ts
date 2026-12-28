@@ -10,6 +10,7 @@ import { soleCodeChild } from './block-copy';
 import { ensureMermaidLayoutHost, rebindMermaidSVG, relayoutMermaidRoot, syncMermaidExportAvailability } from './mermaid-layout';
 import { captureContainerSelectionRestore, captureRootSelectionRestore } from './selection-preserve';
 import { isAuthorHiddenElement } from './authored-visibility';
+import { parseSVGLengthPx } from './svg-image-layout';
 
 let mermaidInstance: typeof import('mermaid')['default'] | null = null;
 let mermaidCurrentTheme: string | null = null;
@@ -615,6 +616,8 @@ function analyzeVegaAuthorBackground(rawSpec: unknown, isDark: boolean): VegaBac
 interface VegaRenderLoaderSession {
     loader: unknown;
     abort: () => void;
+    isAborted: () => boolean;
+    hasPendingLoads: () => boolean;
 }
 
 function createSharedVegaLoaderSession(
@@ -626,7 +629,17 @@ function createSharedVegaLoaderSession(
     }).loader;
     if (typeof vegaLoaderFactory !== 'function') return undefined;
     const localController = typeof AbortController === 'function' ? new AbortController() : null;
+    let aborted = false;
+    const cache = new Map<string, Promise<unknown>>();
+    const pendingKeys = new Set<string>();
     const abort = () => {
+        if (aborted) return;
+        aborted = true;
+        cache.clear();
+        pendingKeys.clear();
+        if (externalSignal) {
+            externalSignal.removeEventListener('abort', abort);
+        }
         try { localController?.abort(); } catch { /* ignore */ }
     };
     if (externalSignal) {
@@ -642,10 +655,14 @@ function createSharedVegaLoaderSession(
         load?: (uri: string, options?: unknown) => Promise<unknown>;
     };
     if (!baseLoader || typeof baseLoader.load !== 'function') {
-        return { loader: baseLoader, abort };
+        return {
+            loader: baseLoader,
+            abort,
+            isAborted: () => aborted,
+            hasPendingLoads: () => false,
+        };
     }
     const originalLoad = baseLoader.load.bind(baseLoader);
-    const cache = new Map<string, Promise<unknown>>();
     const wrappedLoader = Object.create(baseLoader) as typeof baseLoader;
     wrappedLoader.load = (uri: string, options?: unknown): Promise<unknown> => {
         let optKey = '';
@@ -655,11 +672,25 @@ function createSharedVegaLoaderSession(
         const key = `${uri}\u0000${optKey}`;
         const cached = cache.get(key);
         if (cached) return cached;
-        const pending = Promise.resolve().then(() => originalLoad(uri, options));
-        cache.set(key, pending);
+        pendingKeys.add(key);
+        const pending = Promise.resolve()
+            .then(() => originalLoad(uri, options))
+            .finally(() => {
+                pendingKeys.delete(key);
+            });
+        // Prevent unhandled rejections if a timed-out probe aborts while this fetch is still pending.
+        pending.catch(() => {});
+        if (!aborted) {
+            cache.set(key, pending);
+        }
         return pending;
     };
-    return { loader: wrappedLoader, abort };
+    return {
+        loader: wrappedLoader,
+        abort,
+        isAborted: () => aborted,
+        hasPendingLoads: () => pendingKeys.size > 0,
+    };
 }
 
 /**
@@ -758,7 +789,9 @@ async function resolveEffectiveVegaBackgroundPolicy(
         if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
             racers.push(new Promise<string | null>(resolve => {
                 timer = setTimeout(() => {
-                    finalizeOnce(false);
+                    // Abort and invalidate the probe loader session on probe timeout so the final
+                    // chart starts with a fresh bounded loader instead of reusing a stalled promise.
+                    finalizeOnce(true);
                     resolve(null);
                 }, Math.min(timeoutMs, 2000));
             }));
@@ -774,7 +807,7 @@ async function resolveEffectiveVegaBackgroundPolicy(
     } finally {
         if (timer !== undefined) clearTimeout(timer);
         if (onAbort && signal) signal.removeEventListener('abort', onAbort);
-        finalizeOnce(false);
+        finalizeOnce(Boolean(sharedLoader?.hasPendingLoads()));
     }
     return basePolicy;
 }
@@ -1593,7 +1626,7 @@ export async function renderVegaDiagrams(
         try {
             const rawSpec = JSON.parse(src);
             const isDark = theme === 'dark';
-            const sharedLoader = createSharedVegaLoaderSession(vegaModule!, signal);
+            let sharedLoader = createSharedVegaLoaderSession(vegaModule!, signal);
             let authorBg: VegaBackgroundPolicy;
             let svgStr: string;
             try {
@@ -1608,6 +1641,9 @@ export async function renderVegaDiagrams(
                     sharedLoader
                 );
                 if (!isCurrent() || signal?.aborted) return;
+                if (sharedLoader?.isAborted()) {
+                    sharedLoader = createSharedVegaLoaderSession(vegaModule!, signal);
+                }
                 const compiledInput = isVegaLite ? prepareVegaLiteSpecForTheme(rawSpec, isDark, authorBg) : rawSpec;
                 const vegaSpec = isVegaLite ? vegaLiteModule!.compile(compiledInput as never).spec : rawSpec;
                 applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
@@ -1839,7 +1875,7 @@ export async function refreshThemeDependentDiagrams(
                 const isVL = (stored?.language ?? div.getAttribute('data-vega-kind')) === 'vega-lite';
                 try {
                     const rawSpec = JSON.parse(src);
-                    const sharedLoader = createSharedVegaLoaderSession(vegaModule, signal);
+                    let sharedLoader = createSharedVegaLoaderSession(vegaModule, signal);
                     let authorBg: VegaBackgroundPolicy;
                     let svgStr: string;
                     try {
@@ -1854,6 +1890,9 @@ export async function refreshThemeDependentDiagrams(
                             sharedLoader
                         );
                         if (!stillActive() || !div.isConnected) return 'stale';
+                        if (sharedLoader?.isAborted()) {
+                            sharedLoader = createSharedVegaLoaderSession(vegaModule, signal);
+                        }
                         const compiledInput = isVL ? prepareVegaLiteSpecForTheme(rawSpec, isDark, authorBg) : rawSpec;
                         const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(compiledInput as never).spec : rawSpec;
                         applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
@@ -2194,10 +2233,18 @@ function parseDataUriImageDimensions(dataUri: string): { width: string; height: 
                 ? new TextDecoder().decode(decodeBase64PrefixBytes(body, 65536) ?? new Uint8Array())
                 : decodeURIComponent(body);
             const svgTag = /<svg\b[^>]*>/i.exec(decoded)?.[0] ?? '';
-            const wm = /\bwidth\s*=\s*["']\s*([0-9.]+)(px|pt|em|in|cm|mm)?\s*["']/i.exec(svgTag);
-            const hm = /\bheight\s*=\s*["']\s*([0-9.]+)(px|pt|em|in|cm|mm)?\s*["']/i.exec(svgTag);
+            const wm = /\bwidth\s*=\s*["']\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(px|pt|pc|em|in|cm|mm|q)?\s*["']/i.exec(svgTag);
+            const hm = /\bheight\s*=\s*["']\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(px|pt|pc|em|in|cm|mm|q)?\s*["']/i.exec(svgTag);
             if (wm && hm && Number(wm[1]) > 0 && Number(hm[1]) > 0) {
-                return { width: `${wm[1]}${wm[2] || 'px'}`, height: `${hm[1]}${hm[2] || 'px'}` };
+                const formatDim = (rawNum: string, rawUnit?: string): string => {
+                    const unit = rawUnit?.toLowerCase();
+                    if (unit === 'q' || unit === 'pc') {
+                        const px = parseSVGLengthPx(`${rawNum}${unit}`);
+                        if (px !== undefined) return `${px}px`;
+                    }
+                    return `${rawNum}${rawUnit || 'px'}`;
+                };
+                return { width: formatDim(wm[1], wm[2]), height: formatDim(hm[1], hm[2]) };
             }
             const vb = /\bviewBox\s*=\s*["']\s*[0-9.+-]+[\s,]+[0-9.+-]+[\s,]+([0-9.]+)[\s,]+([0-9.]+)\s*["']/i.exec(svgTag);
             if (vb && Number(vb[1]) > 0 && Number(vb[2]) > 0) {

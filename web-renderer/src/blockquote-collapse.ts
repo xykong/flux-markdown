@@ -1,6 +1,7 @@
 import { readingLabels, updateReadingControlsLayout, shellElementById } from './reading-controls';
 import { currentRendererLanguage, type SupportedLanguage } from './renderer-strings';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
+import { isAuthorHiddenElement } from './authored-visibility';
 
 const expandOneLabels: Record<SupportedLanguage, string> = {
     en: 'Expand quote',
@@ -65,32 +66,12 @@ export function originalDisplayForCollapsedQuote(target: Element): string | unde
 
 /**
  * Checks whether an element (or an enclosing ancestor up to `boundary`) is hidden by author
- * markup (`hidden`, `display:none`, or CSS `visibility:hidden`/`collapse` unless overridden by
- * `visibility:visible` on a nearer node), keeping renderer-applied collapse display separate
- * from author visibility (W22-38).
+ * markup (`hidden`, inline or stylesheet `display:none`, or CSS `visibility:hidden`/`collapse`
+ * unless overridden by `visibility:visible` on a nearer node), keeping renderer-applied collapse
+ * display separate from author visibility (W22-38).
  */
 export function isAuthorHiddenQuoteElement(el: Element, boundary?: Element | null): boolean {
-    let cur: Element | null = el;
-    let resolvedVisibility: string | null = null;
-    while (cur && cur !== boundary) {
-        if (cur.hasAttribute('hidden')) return true;
-        const collapsedRecord = cur instanceof HTMLElement ? collapsedByTarget.get(cur) : undefined;
-        const inlineDisplay = (cur as HTMLElement).style?.display?.trim().toLowerCase() || '';
-        const effectiveDisplay = collapsedRecord
-            ? collapsedRecord.prevDisplay.trim().toLowerCase()
-            : inlineDisplay;
-        if (effectiveDisplay === 'none') return true;
-        if (resolvedVisibility === null) {
-            const inlineVis = (cur as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
-            if (inlineVis === 'visible') {
-                resolvedVisibility = 'visible';
-            } else if (inlineVis === 'hidden' || inlineVis === 'collapse') {
-                resolvedVisibility = inlineVis;
-            }
-        }
-        cur = cur.parentElement;
-    }
-    return resolvedVisibility === 'hidden' || resolvedVisibility === 'collapse';
+    return isAuthorHiddenElement(el, boundary, { includeAriaHidden: false });
 }
 
 /**
