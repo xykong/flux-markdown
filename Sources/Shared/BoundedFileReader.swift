@@ -2686,6 +2686,14 @@ enum PreviewFileReader {
         return digest
     }
 
+    /// R46 F-03: Carries observed size and underlying decoding failure when a file was replaced
+    /// or modified concurrently mid-read (`changedDuringRead == true`) so callers retry boundedly
+    /// and keep monitoring alive instead of treating the torn mid-write bytes as a permanent error.
+    struct UnstableDecodeError: Error {
+        let observedSize: UInt64
+        let underlying: Error
+    }
+
     /// Reads at most `limit` bytes on a single open descriptor and verifies pre/post `fstat`
     /// and path revision so concurrent in-place rewrites are detected (H10-12, Q22-04, Q22-05, Q22-06).
     static func readWithRevision(
@@ -2727,7 +2735,15 @@ enum PreviewFileReader {
         let truncated = data.count > limit
             || observedMaxSize > UInt64(limit)
         let prefix = Data(data.prefix(limit))
-        let decoded = try DocumentTextDecoder.decode(prefix, truncated: truncated)
+        let decoded: DocumentTextDecoder.Decoded
+        do {
+            decoded = try DocumentTextDecoder.decode(prefix, truncated: truncated)
+        } catch {
+            if changedDuringRead {
+                throw UnstableDecodeError(observedSize: observedMaxSize, underlying: error)
+            }
+            throw error
+        }
         let snapshot = Snapshot(
             content: decoded.text,
             isTruncated: truncated,

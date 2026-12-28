@@ -431,7 +431,8 @@ final class HostFileMonitor {
         expectedGeneration: Int,
         isStillActive: @escaping () -> Bool,
         onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void,
-        onPollUnavailable: (() -> Void)? = nil
+        onPollUnavailable: (() -> Void)? = nil,
+        onFallbackFirstRevision: ((BoundedFileReader.FileRevisionSnapshot) -> Void)? = nil
     ) {
         guard monitorGeneration == expectedGeneration, pollingTimer == nil else { return }
         pollingTimer = Timer.scheduledTimer(withTimeInterval: pollingInterval, repeats: true) { [weak self] _ in
@@ -440,7 +441,8 @@ final class HostFileMonitor {
                 expectedGeneration: expectedGeneration,
                 isStillActive: isStillActive,
                 onPollRevision: onPollRevision,
-                onPollUnavailable: onPollUnavailable
+                onPollUnavailable: onPollUnavailable,
+                onFallbackFirstRevision: onFallbackFirstRevision
             )
         }
     }
@@ -453,7 +455,8 @@ final class HostFileMonitor {
         onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void,
         onWriteEvent: @escaping () -> Void,
         onRenameOrDelete: @escaping () -> Void,
-        onPollUnavailable: (() -> Void)? = nil
+        onPollUnavailable: (() -> Void)? = nil,
+        onFallbackFirstRevision: ((BoundedFileReader.FileRevisionSnapshot) -> Void)? = nil
     ) {
         stop()
         monitorGeneration += 1
@@ -493,14 +496,16 @@ final class HostFileMonitor {
                 expectedGeneration: capturedGen,
                 isStillActive: isStillActive,
                 onPollRevision: onPollRevision,
-                onPollUnavailable: onPollUnavailable
+                onPollUnavailable: onPollUnavailable,
+                onFallbackFirstRevision: onFallbackFirstRevision
             )
             self.pollOnce(
                 url: url,
                 expectedGeneration: capturedGen,
                 isStillActive: isStillActive,
                 onPollRevision: onPollRevision,
-                onPollUnavailable: onPollUnavailable
+                onPollUnavailable: onPollUnavailable,
+                onFallbackFirstRevision: onFallbackFirstRevision
             )
         }
         startupFallbackWorkItem = fallbackWork
@@ -592,7 +597,8 @@ final class HostFileMonitor {
                     expectedGeneration: capturedGen,
                     isStillActive: isStillActive,
                     onPollRevision: onPollRevision,
-                    onPollUnavailable: onPollUnavailable
+                    onPollUnavailable: onPollUnavailable,
+                    onFallbackFirstRevision: onFallbackFirstRevision
                 )
             }
         }
@@ -603,7 +609,8 @@ final class HostFileMonitor {
         expectedGeneration: Int? = nil,
         isStillActive: @escaping () -> Bool,
         onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void,
-        onPollUnavailable: (() -> Void)? = nil
+        onPollUnavailable: (() -> Void)? = nil,
+        onFallbackFirstRevision: ((BoundedFileReader.FileRevisionSnapshot) -> Void)? = nil
     ) {
         let targetGen = expectedGeneration ?? monitorGeneration
         guard !isPollProbeInFlight, monitorGeneration == targetGen, isStillActive() else { return }
@@ -669,11 +676,18 @@ final class HostFileMonitor {
                     return
                 }
                 self.unavailableNotifiedInGeneration = false
-                if self.startupFallbackActive {
+                let isFirstFallbackObservation = self.startupFallbackActive && !self.didObserveFallbackPollRevision
+                if isFirstFallbackObservation {
                     self.didObserveFallbackPollRevision = true
                 }
                 self.lastObservedDiskRevision = rev
                 self.lastObservedDiskRevisionGeneration = targetGen
+                if isFirstFallbackObservation, let onFallbackFirstRevision {
+                    onFallbackFirstRevision(rev)
+                    guard self.monitorGeneration == targetGen,
+                          !cancelToken.isCancelled,
+                          isStillActive() else { return }
+                }
                 onPollRevision(rev)
             }
         }

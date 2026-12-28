@@ -248,9 +248,18 @@ final class IncidentDraft {
         }
     }
 
+    /// Test-only hook invoked right before `retireTemporaryAttachment` removes a leaf directory (R46 F-14).
+    static var beforeRetireTemporaryAttachmentForTesting: ((URL) -> Void)?
     /// Test-only hook invoked right after `retireTemporaryAttachment` deletes the retiring leaf
     /// directory and before attempting atomic empty-parent `rmdir` (R45 F-09).
     static var afterRetireLeafBeforeParentCleanupForTesting: ((URL) -> Void)?
+
+    /// Dedicated background serial queue for retiring superseded/closed temporary attachment
+    /// directories without blocking the UI thread (R46 F-14).
+    private static let temporaryAttachmentCleanupQueue = DispatchQueue(
+        label: "com.xykong.Markdown.TemporaryAttachmentCleanup",
+        qos: .utility
+    )
 
     /// Removes a superseded temporary preparation directory ONLY if it resides strictly inside
     /// `attachmentDirectory` (never touching persisted journal directories under Application Support) (Q8-09, R45 F-09).
@@ -260,12 +269,55 @@ final class IncidentDraft {
         let rootStd = root.standardizedFileURL.path
         let rootPrefix = rootStd.hasSuffix("/") ? rootStd : rootStd + "/"
         guard prepDir.path.hasPrefix(rootPrefix), prepDir.path != rootStd else { return }
+        beforeRetireTemporaryAttachmentForTesting?(prepDir)
         try? FileManager.default.removeItem(at: prepDir)
         let incidentDir = prepDir.deletingLastPathComponent().standardizedFileURL
         afterRetireLeafBeforeParentCleanupForTesting?(incidentDir)
         if incidentDir.path.hasPrefix(rootPrefix) {
             removeDirectoryIfEmptyAtomically(incidentDir)
         }
+    }
+
+    /// R46 F-14: Off-main retirement of temporary attachment preparation directories.
+    /// When `releaseActiveDirectoryOnClaim` is true, keeps active-directory accounting alive until
+    /// the cleanup worker claims this exact directory; if another active owner still retains the
+    /// directory, decrements the retain count without deleting it.
+    static func retireTemporaryAttachmentAsync(
+        at zipURL: URL?,
+        in root: URL = IncidentDraft.attachmentDirectory,
+        releaseActiveDirectoryOnClaim: Bool = false,
+        completion: (() -> Void)? = nil
+    ) {
+        guard let zipURL else {
+            completion?()
+            return
+        }
+        temporaryAttachmentCleanupQueue.async {
+            if releaseActiveDirectoryOnClaim {
+                let key = normalizedTempPrepDirPath(for: zipURL)
+                activeTempDirLock.lock()
+                let count = activeTempDirCounts[key] ?? 0
+                if count > 1 {
+                    activeTempDirCounts[key] = count - 1
+                    activeTempDirLock.unlock()
+                    completion?()
+                    return
+                }
+                activeTempDirLock.unlock()
+                defer {
+                    releaseActiveTemporaryAttachmentDirectory(for: zipURL)
+                }
+                retireTemporaryAttachment(at: zipURL, in: root)
+                completion?()
+            } else {
+                retireTemporaryAttachment(at: zipURL, in: root)
+                completion?()
+            }
+        }
+    }
+
+    internal static func waitForTemporaryAttachmentCleanupForTesting() {
+        temporaryAttachmentCleanupQueue.sync {}
     }
 
     /// Thread-safe reference count of live temporary preparation directories currently owned by
@@ -1772,7 +1824,9 @@ enum ErrorFeedback {
         }
         guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               items.count == 1, let value = items[0].value else {
-            let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired")
+            // R46 F-13: Use cached in-memory preferences on main-thread handoff-expired fallbacks
+            // so a slow home directory cannot stall the error window and recovery actions.
+            let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired", useCachedPreferences: true)
             let fallbackDraft = IncidentDraft(incident)
             fallbackDraft.handoffMaterialUnavailableNotice = text("The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here.")
             presentHandoffFailure(fallbackDraft)
@@ -1785,7 +1839,7 @@ enum ErrorFeedback {
             // Recognize the URL synchronously and consume the file-backed handoff + optional document
             // transfer on a serial I/O queue so a contending broker writer never blocks AppKit event handling (Q9-16).
             guard let token = UUID(uuidString: value) else {
-                let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired")
+                let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired", useCachedPreferences: true)
                 let fallbackDraft = IncidentDraft(incident)
                 fallbackDraft.handoffMaterialUnavailableNotice = text("The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here.")
                 presentHandoffFailure(fallbackDraft)
@@ -1807,7 +1861,7 @@ enum ErrorFeedback {
                 }
                 DispatchQueue.main.async {
                     guard let request = consumedRequest else {
-                        let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired")
+                        let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired", useCachedPreferences: true)
                         let fallbackDraft = IncidentDraft(incident)
                         fallbackDraft.handoffMaterialUnavailableNotice = text("The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here.")
                         presentHandoffFailure(fallbackDraft)
@@ -1892,7 +1946,7 @@ enum ErrorFeedback {
         guard items[0].name == "payload", value.utf8.count <= 24000,
               let data = Data(base64Encoded: value),
               let request = IncidentFeedbackRequest.decode(data) else {
-            let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired")
+            let incident = capture(.quickLook, reason: .operationFailed, stage: "handoff-expired", useCachedPreferences: true)
             let fallbackDraft = IncidentDraft(incident)
             fallbackDraft.handoffMaterialUnavailableNotice = text("The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here.")
             presentHandoffFailure(fallbackDraft)

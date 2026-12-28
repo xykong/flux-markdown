@@ -639,7 +639,15 @@ final class UsageTelemetry {
                 } else {
                     duration = 0
                 }
-                state.record(source: source, version: version, os: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", at: now, seconds: duration, views: views)
+                state.record(
+                    source: source,
+                    version: version,
+                    os: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
+                    at: now,
+                    transactionNow: effectiveUploadNow,
+                    seconds: duration,
+                    views: views
+                )
             }
             if Bundle.main.bundleURL.pathExtension == "appex" {
                 self.wakeUploadBroker()

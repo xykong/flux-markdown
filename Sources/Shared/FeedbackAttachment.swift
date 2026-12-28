@@ -1709,6 +1709,15 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                     }
                     continue
                 }
+                if (name.hasPrefix(".send-lease-") || name.hasPrefix(".assoc-lease-")), name.hasSuffix(".lock") {
+                    // R46 F-16: Safely sweep any crash-orphaned lease lock files ONLY after
+                    // acquiring a non-blocking exclusive flock and verifying fd/path inode identity,
+                    // so active cross-process locks are never unlinked.
+                    if Self.unlinkIdleLeaseFileIfUnheld(at: child) {
+                        removedAny = true
+                    }
+                    continue
+                }
                 if name.hasPrefix(".repair-") {
                     // R41 F-15: Clean up stale interrupted `.repair-<incidentUUID>-<nonceUUID>`
                     // directories under the journal lock after the grace interval while preserving
@@ -2046,16 +2055,56 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         return removed
     }
 
+    /// R46 F-16: Verifies that `fd` still refers to the exact live inode at `url` (standard POSIX
+    /// lock-file unlink race protocol) so lock acquisition and lock retirement never race across processes.
+    fileprivate static func fileDescriptorMatchesPath(_ fd: Int32, url: URL) -> Bool {
+        var fdStat = stat()
+        guard Darwin.fstat(fd, &fdStat) == 0 else { return false }
+        var pathStat = stat()
+        let ok: Bool = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return false }
+            return Darwin.lstat(path, &pathStat) == 0
+        }
+        guard ok else { return false }
+        return fdStat.st_dev == pathStat.st_dev && fdStat.st_ino == pathStat.st_ino
+    }
+
+    /// R46 F-16: Attempts a non-blocking exclusive flock on an existing lease lock file and unlinks
+    /// it ONLY while holding the verified lock on that exact live inode.
+    fileprivate static func unlinkIdleLeaseFileIfUnheld(at url: URL) -> Bool {
+        let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW
+        let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, flags)
+        }
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { break }
+            if errno == EINTR { continue }
+            return false
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        guard fileDescriptorMatchesPath(fd, url: url) else { return false }
+        return url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return false }
+            return Darwin.unlink(path) == 0
+        }
+    }
+
     /// Cross-process per-incident advisory send lease (`<root>/.send-lease-<UUID>.lock`) held
     /// across POST dispatch and receipt persistence so a suspended sender cannot POST after
     /// another process discards the job, and `revoke` never discards a job while any process
-    /// actively holds a send lease (QS-02).
+    /// actively holds a send lease (QS-02). Uses coordinated lock-verify-unlink retirement so
+    /// released lock files never accumulate in the journal directory (R46 F-16).
     fileprivate final class SendLease {
         private let fd: Int32
+        private let url: URL
         private var released = false
 
-        private init(fd: Int32) {
+        private init(fd: Int32, url: URL) {
             self.fd = fd
+            self.url = url
         }
 
         private static func leaseURL(root: URL, incident: UUID) -> URL {
@@ -2066,25 +2115,44 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let url = leaseURL(root: root, incident: incident)
             let flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW
-            let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
-                guard let path else { return -1 }
-                return Darwin.open(path, flags, mode_t(0o600))
-            }
-            guard fd >= 0 else { return nil }
             let op: Int32 = nonBlocking ? (LOCK_EX | LOCK_NB) : LOCK_EX
-            while true {
-                if flock(fd, op) == 0 {
-                    return SendLease(fd: fd)
+            for _ in 0..<16 {
+                let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+                    guard let path else { return -1 }
+                    return Darwin.open(path, flags, mode_t(0o600))
                 }
-                if errno == EINTR { continue }
+                guard fd >= 0 else { return nil }
+                var locked = false
+                while true {
+                    if flock(fd, op) == 0 {
+                        locked = true
+                        break
+                    }
+                    if errno == EINTR { continue }
+                    break
+                }
+                guard locked else {
+                    Darwin.close(fd)
+                    return nil
+                }
+                if FeedbackAttachmentJob.fileDescriptorMatchesPath(fd, url: url) {
+                    return SendLease(fd: fd, url: url)
+                }
+                _ = flock(fd, LOCK_UN)
                 Darwin.close(fd)
-                return nil
             }
+            return nil
         }
 
         func release() {
             guard !released else { return }
             released = true
+            if FeedbackAttachmentJob.fileDescriptorMatchesPath(fd, url: url) {
+                url.withUnsafeFileSystemRepresentation { path in
+                    guard let path else { return }
+                    _ = Darwin.unlink(path)
+                }
+            }
             _ = flock(fd, LOCK_UN)
             Darwin.close(fd)
         }
@@ -2095,13 +2163,16 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     }
 
     /// Cross-process advisory lock serializing `/objects/<id>/issue` association per receipt across
-    /// multiple running app instances (R40 F-07).
+    /// multiple running app instances (R40 F-07). Uses coordinated lock-verify-unlink retirement so
+    /// released lock files never accumulate in the journal directory (R46 F-16).
     internal final class AssociationLease {
         private let fd: Int32
+        private let url: URL
         private var released = false
 
-        private init(fd: Int32) {
+        private init(fd: Int32, url: URL) {
             self.fd = fd
+            self.url = url
         }
 
         private static func leaseURL(root: URL, receiptID: String) -> URL {
@@ -2120,24 +2191,43 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             }
             try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW
-            let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
-                guard let path else { return -1 }
-                return Darwin.open(path, flags, mode_t(0o600))
-            }
-            guard fd >= 0 else { return nil }
-            while true {
-                if flock(fd, LOCK_EX) == 0 {
-                    return AssociationLease(fd: fd)
+            for _ in 0..<16 {
+                let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+                    guard let path else { return -1 }
+                    return Darwin.open(path, flags, mode_t(0o600))
                 }
-                if errno == EINTR { continue }
+                guard fd >= 0 else { return nil }
+                var locked = false
+                while true {
+                    if flock(fd, LOCK_EX) == 0 {
+                        locked = true
+                        break
+                    }
+                    if errno == EINTR { continue }
+                    break
+                }
+                guard locked else {
+                    Darwin.close(fd)
+                    return nil
+                }
+                if FeedbackAttachmentJob.fileDescriptorMatchesPath(fd, url: url) {
+                    return AssociationLease(fd: fd, url: url)
+                }
+                _ = flock(fd, LOCK_UN)
                 Darwin.close(fd)
-                return nil
             }
+            return nil
         }
 
         func release() {
             guard !released else { return }
             released = true
+            if FeedbackAttachmentJob.fileDescriptorMatchesPath(fd, url: url) {
+                url.withUnsafeFileSystemRepresentation { path in
+                    guard let path else { return }
+                    _ = Darwin.unlink(path)
+                }
+            }
             _ = flock(fd, LOCK_UN)
             Darwin.close(fd)
         }

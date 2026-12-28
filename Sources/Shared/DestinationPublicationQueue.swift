@@ -180,19 +180,35 @@ final class DestinationPublicationQueue {
         }
     }
 
-    fileprivate final class KeyBox: @unchecked Sendable {
+    internal final class KeyBox: @unchecked Sendable {
         private let lock = NSLock()
         private let semaphore = DispatchSemaphore(value: 0)
+        private let deadlineUptime: TimeInterval?
+        private let uptimeProvider: () -> TimeInterval
         private var resolved: String??
         private var waiters: Int = 0
 
-        func fulfill(_ value: String?) {
+        init(
+            deadlineUptime: TimeInterval? = nil,
+            uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        ) {
+            self.deadlineUptime = deadlineUptime
+            self.uptimeProvider = uptimeProvider
+        }
+
+        func fulfill(_ value: String?, enforceDeadline: Bool = true) {
             lock.lock()
             guard resolved == nil else {
                 lock.unlock()
                 return
             }
-            resolved = .some(value)
+            // R46 F-09: Enforce the same monotonic publication deadline as ExpectationBox so a
+            // key resolver finishing after the deadline cannot admit a late destination key.
+            if enforceDeadline, let deadlineUptime, uptimeProvider() >= deadlineUptime {
+                resolved = .some(nil)
+            } else {
+                resolved = .some(value)
+            }
             let toSignal = waiters
             waiters = 0
             lock.unlock()
@@ -201,13 +217,29 @@ final class DestinationPublicationQueue {
             }
         }
 
-        func awaitResult(timeout: TimeInterval) -> String? {
+        func awaitResult(timeout: TimeInterval, afterWaitBeforeRelockHook: (() -> Void)? = nil) -> String? {
             lock.lock()
             if let value = resolved {
                 lock.unlock()
                 return value
             }
-            if timeout <= 0 {
+            if let deadlineUptime, uptimeProvider() >= deadlineUptime {
+                resolved = .some(nil)
+                let toSignal = waiters
+                waiters = 0
+                lock.unlock()
+                for _ in 0..<toSignal {
+                    semaphore.signal()
+                }
+                return nil
+            }
+            let boundedTimeout: TimeInterval
+            if let deadlineUptime {
+                boundedTimeout = min(timeout, max(0, deadlineUptime - uptimeProvider()))
+            } else {
+                boundedTimeout = timeout
+            }
+            if boundedTimeout <= 0 {
                 resolved = .some(nil)
                 let toSignal = waiters
                 waiters = 0
@@ -219,13 +251,14 @@ final class DestinationPublicationQueue {
             }
             waiters += 1
             lock.unlock()
-            let waitResult = semaphore.wait(timeout: .now() + timeout)
+            let waitResult = semaphore.wait(timeout: .now() + boundedTimeout)
+            afterWaitBeforeRelockHook?()
             lock.lock()
             if let value = resolved {
                 lock.unlock()
                 return value
             }
-            if waitResult == .timedOut {
+            if waitResult == .timedOut || (deadlineUptime.map { uptimeProvider() >= $0 } == true) {
                 waiters = max(0, waiters - 1)
                 resolved = .some(nil)
                 let toSignal = waiters
@@ -248,30 +281,45 @@ final class DestinationPublicationQueue {
     final class ConfirmationCancellationToken {
         private let lock = NSLock()
         private var cancelled = false
-        private var handlers: [() -> Void] = []
+        private var handlers: [(id: UUID, handler: () -> Void)] = []
 
         var isCancelled: Bool {
             lock.lock(); defer { lock.unlock() }
             return cancelled
         }
 
-        func onCancel(_ handler: @escaping () -> Void) {
+        @discardableResult
+        func onCancel(_ handler: @escaping () -> Void) -> UUID? {
             lock.lock()
             let alreadyCancelled = cancelled
+            let tokenID: UUID?
             if !alreadyCancelled {
-                handlers.append(handler)
+                let id = UUID()
+                handlers.append((id: id, handler: handler))
+                tokenID = id
+            } else {
+                tokenID = nil
             }
             lock.unlock()
             if alreadyCancelled {
                 handler()
             }
+            return tokenID
+        }
+
+        /// R46 F-10: Retires a prompt-scoped cancellation handler when its modal/sheet finishes so
+        /// a subsequent pre-commit timeout cannot abort an unrelated later modal dialog.
+        func removeCancelHandler(_ id: UUID) {
+            lock.lock()
+            handlers.removeAll { $0.id == id }
+            lock.unlock()
         }
 
         func cancel() {
             lock.lock()
             guard !cancelled else { lock.unlock(); return }
             cancelled = true
-            let toRun = handlers
+            let toRun = handlers.map(\.handler)
             handlers.removeAll()
             lock.unlock()
             for fn in toRun { fn() }
@@ -624,6 +672,10 @@ final class DestinationPublicationQueue {
     /// Receives `(url, observedRevision, reply)` and returns an optional cancellation/dismissal closure.
     var replaceExistingConfirmationAsyncProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot, @escaping (Bool) -> Void) -> (() -> Void)?)?
 
+    /// Test seam exercising the exact production app-modal prompt cancellation lifecycle without
+    /// presenting a visible `NSAlert` under XCTest (R46 F-10).
+    var runModalAlertForTesting: ((_ alertWindow: NSWindow, _ isPromptActive: @escaping () -> Bool, _ abortModal: @escaping () -> Void) -> NSApplication.ModalResponse)?
+
     /// Resolves an `.unconfirmedExisting(observed)` ticket expectation using shared revision-bound
     /// confirmation before publication (Q27-01, Q28-02, H28-04, F-03):
     /// - Non-`.unconfirmedExisting` expectations pass through untouched.
@@ -664,7 +716,16 @@ final class DestinationPublicationQueue {
         }
         replaceConfirmationHostWindowObserverForTesting?(hostWindow)
         if confirmationProvider == nil, let asyncProvider = replaceExistingConfirmationAsyncProviderForTesting {
+            let cancelIDLock = NSLock()
+            var asyncCancelID: UUID?
             let cancelDismiss = asyncProvider(targetURL, observed) { approved in
+                cancelIDLock.lock()
+                let idToRemove = asyncCancelID
+                asyncCancelID = nil
+                cancelIDLock.unlock()
+                if let idToRemove {
+                    cancellationToken?.removeCancelHandler(idToRemove)
+                }
                 if approved {
                     finishOnce(.success(.replaceExisting(observed)))
                 } else {
@@ -674,9 +735,53 @@ final class DestinationPublicationQueue {
                     finishOnce(.failure(err))
                 }
             }
-            cancellationToken?.onCancel {
+            let registeredID = cancellationToken?.onCancel {
                 cancelDismiss?()
                 finishOnce(.failure(CocoaError(.userCancelled)))
+            }
+            cancelIDLock.lock()
+            asyncCancelID = registeredID
+            cancelIDLock.unlock()
+            return
+        }
+        if confirmationProvider == nil, let testModalRunner = runModalAlertForTesting {
+            DispatchQueue.main.async {
+                if cancellationToken?.isCancelled == true {
+                    finishOnce(.failure(CocoaError(.userCancelled)))
+                    return
+                }
+                let syntheticWindow = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 100, height: 60),
+                    styleMask: [.titled],
+                    backing: .buffered,
+                    defer: true
+                )
+                syntheticWindow.isReleasedWhenClosed = false
+                var promptActive = true
+                var abortedCount = 0
+                let abortAction: () -> Void = {
+                    guard promptActive else { return }
+                    abortedCount += 1
+                }
+                let promptCancelID = cancellationToken?.onCancel { [weak syntheticWindow] in
+                    DispatchQueue.main.async {
+                        guard promptActive, syntheticWindow != nil else { return }
+                        abortAction()
+                        finishOnce(.failure(CocoaError(.userCancelled)))
+                    }
+                }
+                let response = testModalRunner(syntheticWindow, { promptActive }, abortAction)
+                promptActive = false
+                if let promptCancelID {
+                    cancellationToken?.removeCancelHandler(promptCancelID)
+                }
+                _ = abortedCount
+                let outcome: Result<DestinationExpectation, Error> = (response == .alertFirstButtonReturn)
+                    ? .success(.replaceExisting(observed))
+                    : .failure(CocoaError(.userCancelled))
+                DispatchQueue.global(qos: .userInitiated).async {
+                    finishOnce(outcome)
+                }
             }
             return
         }
@@ -697,10 +802,13 @@ final class DestinationPublicationQueue {
             finishOnce(.failure(DestinationPublicationError.destinationChanged))
             return
         }
-        cancellationToken?.onCancel {
+        let prePresentCancelID = cancellationToken?.onCancel {
             finishOnce(.failure(CocoaError(.userCancelled)))
         }
         DispatchQueue.main.async {
+            if let prePresentCancelID {
+                cancellationToken?.removeCancelHandler(prePresentCancelID)
+            }
             if cancellationToken?.isCancelled == true {
                 finishOnce(.failure(CocoaError(.userCancelled)))
                 return
@@ -714,7 +822,13 @@ final class DestinationPublicationQueue {
             )
             alert.addButton(withTitle: ErrorFeedback.text("Replace"))
             alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
+            var promptActive = true
+            var promptCancelID: UUID?
             let finish: (NSApplication.ModalResponse) -> Void = { response in
+                promptActive = false
+                if let promptCancelID {
+                    cancellationToken?.removeCancelHandler(promptCancelID)
+                }
                 let outcome: Result<DestinationExpectation, Error> = (response == .alertFirstButtonReturn)
                     ? .success(.replaceExisting(observed))
                     : .failure(CocoaError(.userCancelled))
@@ -723,8 +837,9 @@ final class DestinationPublicationQueue {
                 }
             }
             if let hostWindow, hostWindow.isVisible {
-                cancellationToken?.onCancel { [weak hostWindow, weak alertWindow = alert.window] in
+                promptCancelID = cancellationToken?.onCancel { [weak hostWindow, weak alertWindow = alert.window] in
                     DispatchQueue.main.async {
+                        guard promptActive else { return }
                         if let hostWindow, let alertWindow {
                             hostWindow.endSheet(alertWindow, returnCode: .cancel)
                         }
@@ -733,13 +848,24 @@ final class DestinationPublicationQueue {
                 }
                 alert.beginSheetModal(for: hostWindow, completionHandler: finish)
             } else {
-                cancellationToken?.onCancel {
+                // R46 F-10: Scope modal abort strictly to THIS alert window while THIS prompt is
+                // active and retire the registration immediately when `runModal()` returns.
+                let alertWindow = alert.window
+                promptCancelID = cancellationToken?.onCancel { [weak alertWindow] in
                     DispatchQueue.main.async {
+                        guard promptActive,
+                              let alertWindow,
+                              NSApp.modalWindow === alertWindow else { return }
                         NSApp.abortModal()
                         finishOnce(.failure(CocoaError(.userCancelled)))
                     }
                 }
-                finish(alert.runModal())
+                let response = alert.runModal()
+                promptActive = false
+                if let promptCancelID {
+                    cancellationToken?.removeCancelHandler(promptCancelID)
+                }
+                finish(response)
             }
         }
     }
@@ -911,7 +1037,7 @@ final class DestinationPublicationQueue {
                 settleTimedOutTicket()
                 return
             }
-            let keyBox = KeyBox()
+            let keyBox = KeyBox(deadlineUptime: deadlineUptime)
             self.keyResolveQueue.async { [weak self] in
                 let computed = resolver?(url) ?? Self.canonicalDestinationKey(for: url, volumeCaseSensitiveOverride: caseOverride)
                 if let self {
@@ -919,7 +1045,7 @@ final class DestinationPublicationQueue {
                     self.activePhysicalKeyLookups = max(0, self.activePhysicalKeyLookups - 1)
                     self.keyLookupCapLock.unlock()
                 }
-                keyBox.fulfill(computed)
+                keyBox.fulfill(computed, enforceDeadline: true)
             }
             guard let destKey = keyBox.awaitResult(timeout: keyRemaining) else {
                 settleTimedOutTicket()

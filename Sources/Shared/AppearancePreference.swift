@@ -361,7 +361,47 @@ public class AppearancePreference: ObservableObject {
     private var userEditedAppearanceDuringBootstrap = false
     private var userEditedLanguageDuringBootstrap = false
     private var appliedInitialBootstrapSnapshot = false
+    /// R46 F-12: Startup environment deferred until the initial authoritative disk preference load
+    /// settles so cold launch never feeds temporary default values into `SettingsHistoryStore`.
+    private var pendingStartupSessionEnvironment: [String: String]?
+    /// R46 F-12: Keys explicitly edited locally by the user before initial bootstrap completed.
+    private var locallyEditedKeysBeforeBootstrap: Set<String> = []
     internal var onAsyncHostBootstrapAppliedForTesting: ((_ snapshot: [String: Any], _ revision: UInt64) -> Void)?
+
+    /// True once the backing shared preference store has completed an authoritative disk load.
+    public var hasAuthoritativeDiskSnapshot: Bool {
+        sharedStore.hasAuthoritativeDiskSnapshot
+    }
+
+    /// Early GUI bootstrap language: returns the shared preference when already authoritative,
+    /// or the persisted `AppleLanguages` launch override while the deferred store is uninitialized
+    /// so cold launch preserves the actual menu language (R46 F-11).
+    public var bootstrapUILanguage: String {
+        if sharedStore.hasAuthoritativeDiskSnapshot {
+            return cachedUILanguage
+        }
+        return LocalizationManager.persistedLaunchPreference()
+    }
+
+    /// Starts the diagnostic history session using the first authoritative preference snapshot,
+    /// deferring until async host bootstrap finishes when launched with a deferred store (R46 F-12).
+    func startDiagnosticSession(environment: [String: String]) {
+        guard let history else { return }
+        if sharedStore.hasAuthoritativeDiskSnapshot || appliedInitialBootstrapSnapshot {
+            if sharedStore.hasAuthoritativeDiskSnapshot {
+                history.startSession(
+                    settings: cachedDiagnosticSettings,
+                    environment: environment,
+                    locallyEditedKeys: locallyEditedKeysBeforeBootstrap
+                )
+            } else {
+                history.recordUnavailableStartup(environment: environment)
+            }
+            pendingStartupSessionEnvironment = nil
+        } else {
+            pendingStartupSessionEnvironment = environment
+        }
+    }
 
     public var uiLanguage: String {
         get { Self.validatedUILanguage(sharedStore.object(forKey: uiLanguageKey) as? String) }
@@ -536,10 +576,33 @@ public class AppearancePreference: ObservableObject {
                 if !self.userEditedLanguageDuringBootstrap && !self.appliedInitialBootstrapSnapshot {
                     let resolvedLanguage = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
                     self.lastObservedLanguage = resolvedLanguage
-                    LocalizationManager.apply(languageCode: resolvedLanguage)
+                    if self.sharedStore.hasAuthoritativeDiskSnapshot {
+                        // R46 F-11: Reconcile both live runtime bundle AND persisted `AppleLanguages`
+                        // once an authoritative disk snapshot arrives without clobbering intervening
+                        // Settings edits or erasing `AppleLanguages` during an uninitialized read.
+                        self.applyLocalLanguage(resolvedLanguage)
+                    } else {
+                        self.applyObservedLanguage(resolvedLanguage)
+                    }
                 }
                 self.appliedInitialBootstrapSnapshot = true
-                self.lastObservedSettings = Self.diagnosticSettings(from: effectiveSnapshot).mapValues { String(describing: $0) }
+                let effectiveDiagSettings = Self.diagnosticSettings(from: effectiveSnapshot)
+                self.lastObservedSettings = effectiveDiagSettings.mapValues { String(describing: $0) }
+                if let pendingEnv = self.pendingStartupSessionEnvironment {
+                    self.pendingStartupSessionEnvironment = nil
+                    if self.sharedStore.hasAuthoritativeDiskSnapshot {
+                        var updatedEnv = pendingEnv
+                        updatedEnv["languagePreference"] = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
+                        updatedEnv["activeLanguage"] = LocalizationManager.activeLanguage ?? "system"
+                        self.history?.startSession(
+                            settings: effectiveDiagSettings,
+                            environment: updatedEnv,
+                            locallyEditedKeys: self.locallyEditedKeysBeforeBootstrap
+                        )
+                    } else {
+                        self.history?.recordUnavailableStartup(environment: pendingEnv)
+                    }
+                }
                 self.objectWillChange.send()
                 self.onAsyncHostBootstrapAppliedForTesting?(effectiveSnapshot, effectiveRevision)
                 completion?()
@@ -973,6 +1036,9 @@ public class AppearancePreference: ObservableObject {
     }
 
     private func recordSetting(key: String, newValue: Any, source: SettingChangeSource, beforeSnapshot: [String: Any]? = nil) {
+        if !appliedInitialBootstrapSnapshot {
+            locallyEditedKeysBeforeBootstrap.insert(key)
+        }
         guard let history else { return }
         let snap = beforeSnapshot ?? sharedStore.cachedSnapshot()
         let raw = snap[key]

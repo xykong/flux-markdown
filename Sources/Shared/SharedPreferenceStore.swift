@@ -65,6 +65,16 @@ public class SharedPreferenceStore {
         }
     }
 
+    /// R46 F-11 & F-12: True once the store has completed an authoritative disk read (valid plist,
+    /// confirmed absent file, or recognized invalid/oversized file); false while initial deferred
+    /// disk load has not yet finished or ended in a transient/unstable read error.
+    public var hasAuthoritativeDiskSnapshot: Bool {
+        queue.sync {
+            if case .uninitialized = snapshotState { return false }
+            return true
+        }
+    }
+
     /// Distinguishes an explicitly stored Boolean, a confirmed missing key (loaded plist or
     /// confirmed-absent file), and an unreadable/uninitialized store state so cold Quick Look
     /// startup never mistakes a transient read error for an explicit opt-in (Q26-09).

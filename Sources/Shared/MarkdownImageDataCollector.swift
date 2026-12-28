@@ -2652,22 +2652,49 @@ enum MarkdownImageDataCollector {
 
         // Mask consumed Markdown inline destination/title ranges (preserving line endings & exact
         // source offsets) so literal `<img ...>` inside link/image titles cannot displace real images (Q20-07).
+        // R46 F-07: Sort and merge overlapping/nested intervals first so deeply nested image alt
+        // text (`![![...](a.png)](a.png)`) visits each UTF-16 code unit at most once (strict O(N))
+        // and respects cancellation + operation accounting.
         let htmlUnits: [UInt16]
         if consumedMarkdownInlineParenRanges.isEmpty {
             htmlUnits = units
         } else {
+            let sortedRanges = consumedMarkdownInlineParenRanges.sorted {
+                if $0.lowerBound != $1.lowerBound { return $0.lowerBound < $1.lowerBound }
+                return $0.upperBound < $1.upperBound
+            }
+            var mergedRanges: [Range<Int>] = []
+            mergedRanges.reserveCapacity(sortedRanges.count)
+            for rawRange in sortedRanges {
+                let lo = max(0, rawRange.lowerBound)
+                let hi = min(units.count, rawRange.upperBound)
+                guard lo < hi else { continue }
+                if let last = mergedRanges.last, lo <= last.upperBound {
+                    if hi > last.upperBound {
+                        mergedRanges[mergedRanges.count - 1] = last.lowerBound..<hi
+                    }
+                } else {
+                    mergedRanges.append(lo..<hi)
+                }
+            }
             var masked = units
-            for range in consumedMarkdownInlineParenRanges {
-                let lo = max(0, range.lowerBound)
-                let hi = min(masked.count, range.upperBound)
-                var idx = lo
+            var cancelledDuringMask = false
+            for range in mergedRanges {
+                var idx = range.lowerBound
+                let hi = range.upperBound
                 while idx < hi {
+                    if (ops & 0x3FFF) == 0, shouldCancel?() == true {
+                        cancelledDuringMask = true
+                        break
+                    }
+                    ops += 1
                     let ch = masked[idx]
                     if ch != 0x0A && ch != 0x0D {
                         masked[idx] = 0x20
                     }
                     idx += 1
                 }
+                if cancelledDuringMask { break }
             }
             htmlUnits = masked
         }
@@ -3532,18 +3559,27 @@ enum MarkdownImageDataCollector {
         case inconclusive
     }
 
-    static func classifyLocalImageCandidate(
+    /// Cheap O(N) UI-thread hint check (zero bracket/HTML scanning) indicating whether `content`
+    /// contains any image markup syntax worth classifying off the main thread (R46 F-07).
+    static func hasImageMarkupHint(
         in content: String,
-        isMarkdownSource: Bool = true,
-        stripLeadingFrontMatter: Bool = true
-    ) -> LocalImageCandidateClassification {
-        guard isMarkdownSource, !content.isEmpty else { return .none }
-        let hasMarkupHint = content.contains("![")
+        isMarkdownSource: Bool = true
+    ) -> Bool {
+        guard isMarkdownSource, !content.isEmpty else { return false }
+        return content.contains("![")
             || content.range(of: "<img", options: .caseInsensitive) != nil
             || content.range(of: "<image", options: .caseInsensitive) != nil
             || content.range(of: "<source", options: .caseInsensitive) != nil
             || content.range(of: "<picture", options: .caseInsensitive) != nil
-        guard hasMarkupHint else { return .none }
+    }
+
+    static func classifyLocalImageCandidate(
+        in content: String,
+        isMarkdownSource: Bool = true,
+        stripLeadingFrontMatter: Bool = true,
+        shouldCancel: (() -> Bool)? = nil
+    ) -> LocalImageCandidateClassification {
+        guard hasImageMarkupHint(in: content, isMarkdownSource: isMarkdownSource) else { return .none }
         if content.utf8.count > 512 * 1024 {
             return .inconclusive
         }
@@ -3551,8 +3587,12 @@ enum MarkdownImageDataCollector {
         // return `.none` instead of triggering false local-image warnings when analysis slots stall.
         let destinations = extractDocumentImageDestinations(
             in: content,
-            stripLeadingFrontMatter: stripLeadingFrontMatter
+            stripLeadingFrontMatter: stripLeadingFrontMatter,
+            shouldCancel: shouldCancel
         )
+        if shouldCancel?() == true {
+            return .inconclusive
+        }
         let hasLocalDestination = destinations.contains { raw in
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return false }

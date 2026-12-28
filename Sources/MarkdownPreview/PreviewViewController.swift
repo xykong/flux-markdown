@@ -1598,7 +1598,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         stage: String? = nil,
         guidance: String? = nil,
         forGeneration generation: String? = nil,
-        settingsOverrides: [String: Any]? = nil
+        settingsOverrides: [String: Any]? = nil,
+        isBeyondAppLimitOverride: Bool? = nil
     ) {
         if kind == .images {
             if dismissedImageFailureGeneration == activeImageResourceGeneration && activeImageResourceGeneration > 0 { return }
@@ -1637,10 +1638,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             forGeneration: generation,
             settingsOverrides: settingsOverrides
         )
-        attachFailureNotice(kind: kind, incident: incident, guidanceOverride: guidance, capturedResourceGen: activeImageResourceGeneration)
+        attachFailureNotice(
+            kind: kind,
+            incident: incident,
+            guidanceOverride: guidance,
+            capturedResourceGen: activeImageResourceGeneration,
+            isBeyondAppLimitOverride: isBeyondAppLimitOverride
+        )
     }
 
-    private func attachFailureNotice(kind: FailureKind, incident: ErrorIncident, guidanceOverride: String? = nil, capturedResourceGen: Int) {
+    private func attachFailureNotice(
+        kind: FailureKind,
+        incident: ErrorIncident,
+        guidanceOverride: String? = nil,
+        capturedResourceGen: Int,
+        isBeyondAppLimitOverride: Bool? = nil
+    ) {
         let onDismiss: (() -> Void)?
         if kind == .images {
             pendingDeferredImageIncident = nil
@@ -1674,7 +1687,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let groupKey: String? = (kind == .fileRead) ? "document-read" : nil
         // Apply the known host size limit across ALL incident kinds (not only limit notices) so
         // relative-link or renderer errors on >32 MiB files offer Reveal in Finder instead of Open in FluxMarkdown (Q8-06).
-        let isBeyondAppLimit = isObservedBeyondAppLimit
+        // R46 F-04: Honor an explicit per-notice verdict override when unmonitored probing kept state `.unknown`.
+        let isBeyondAppLimit = isBeyondAppLimitOverride ?? isObservedBeyondAppLimit
         switch PreviewLimitNotice.recovery(for: kind, followAvailable: followEligible, isBeyondAppLimit: isBeyondAppLimit) {
         case .follow:
             weak var mountedNotice: IncidentNotice?
@@ -1978,15 +1992,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
                 switch result {
                 case .success(let freshSize):
-                    // Q34-04: Replace stale size state with the fresh measurement (supporting both
-                    // growth AND shrinkage back under 32 MiB in paused Follow previews).
+                    // Q34-04 & R46 F-04: Replace stale size state with the fresh measurement,
+                    // sharing the same unmonitored caching policy as Search: only cache `.stable` /
+                    // `.unstable` when `pollingTimer != nil` can invalidate subsequent size changes;
+                    // when unmonitored, leave state `.unknown` so later Search/Open re-probes.
                     self.previewFileSize = freshSize
                     self.previewSizeObservationEpoch &+= 1
                     if freshSize > UInt64(BoundedFileReader.documentLimit) {
-                        self.previewFileSizeState = .unstable(lastObserved: freshSize)
+                        self.previewFileSizeState = (self.pollingTimer != nil) ? .unstable(lastObserved: freshSize) : .unknown
                         handleOversized()
                     } else {
-                        self.previewFileSizeState = .stable(freshSize)
+                        self.previewFileSizeState = (self.pollingTimer != nil) ? .stable(freshSize) : .unknown
                         launchHost()
                     }
                 case .failure(let error):
@@ -2589,6 +2605,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var followStatusPollToken: UInt64 = 0
     private var activeFollowStatusPollToken: UInt64?
     private var followStatusPollTimeoutWorkItem: DispatchWorkItem?
+    private var suppressionSelectionProbeToken: UInt64 = 0
+    private var activeSuppressionSelectionProbeToken: UInt64?
+    private var suppressionSelectionProbeTimeoutWorkItem: DispatchWorkItem?
+    private weak var activeSuppressionSelectionProbeWebView: WKWebView?
     private var waitingLinesProbeTokenCounter: UInt64 = 0
     private var activeWaitingLinesProbeToken: UInt64?
     private var waitingLinesProbeTimeoutWorkItem: DispatchWorkItem?
@@ -2597,11 +2617,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private let maxPhysicalWaitingLinesProbes = 2
     private var followPollBusy: Bool { activeFollowStatusPollToken != nil }
 
+    private func cancelSuppressionSelectionProbe() {
+        suppressionSelectionProbeTimeoutWorkItem?.cancel()
+        suppressionSelectionProbeTimeoutWorkItem = nil
+        activeSuppressionSelectionProbeToken = nil
+        activeSuppressionSelectionProbeWebView = nil
+        suppressionSelectionProbeToken &+= 1
+    }
+
     private func retireFollowPollingState() {
         followStatusPollTimeoutWorkItem?.cancel()
         followStatusPollTimeoutWorkItem = nil
         activeFollowStatusPollToken = nil
         followStatusPollToken &+= 1
+        cancelSuppressionSelectionProbe()
         waitingLinesProbeTimeoutWorkItem?.cancel()
         waitingLinesProbeTimeoutWorkItem = nil
         activeWaitingLinesProbeToken = nil
@@ -3920,7 +3949,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// Reconciles late off-main preference refreshes against BOTH already-submitted AND
     /// still-analyzing in-flight renders using monotonic snapshot revisions so a late disk read
     /// that settled after a timeout can never trigger an endless render loop (Q24-05, Q25-03, Q26-01).
-    private func reconcileRefreshedPreferences(_ refreshedPrefs: [String: Any], revision refreshedRev: UInt64, forDocGen capturedDocGen: Int) {
+    private func reconcileRefreshedPreferences(
+        _ refreshedPrefs: [String: Any],
+        revision refreshedRev: UInt64,
+        forDocGen capturedDocGen: Int,
+        allowRetryAtCurrentRevision: Bool = false
+    ) {
         guard self.documentGeneration == capturedDocGen else { return }
         if let existing = self.latestRefreshedPreferencesForDoc,
            existing.docGen == capturedDocGen,
@@ -3946,7 +3980,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.suppressedDeferredPreferenceRevision ?? 0,
             self.dismissedDeferredPreferenceRevision ?? 0
         )
-        guard let baseline, refreshedRev > max(baseline.revision, blockedDeferredPrefRev) else { return }
+        guard let baseline else { return }
+        if allowRetryAtCurrentRevision {
+            guard refreshedRev >= baseline.revision, refreshedRev > blockedDeferredPrefRev else { return }
+        } else {
+            guard refreshedRev > max(baseline.revision, blockedDeferredPrefRev) else { return }
+        }
         let submitted = baseline.prefs
         let refreshedBaseFont = AppearancePreference.validatedBaseFontSize(refreshedPrefs["baseFontSize"])
         let refreshedFinderFont = AppearancePreference.validatedFinderPaneFontSize(refreshedPrefs["finderPaneFontSize"])
@@ -4277,6 +4316,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             "isTruncated": previewIsTruncated,
             "context": capturedPreviewMode == .compact ? "finder" : "quicklook",
             "documentGeneration": feedbackGeneration,
+            "renderVersion": usageRenderVersion,
             "canOpenInHostApp": capturedCanOpenInHostApp,
             "deferForSelection": deferForSelection,
             "selectionCopy": SelectionCopyBridge.enabled(expanded: capturedPreviewMode != .compact, visible: true, fileExtension: currentURL?.pathExtension),
@@ -4331,15 +4371,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             prevArg = "undefined"
         }
 
-        // Require positive terminal status from window.lastRenderStatus() rather than synthesizing
-        // `completed` when the status API is missing (Q22-16).
+        // Require positive terminal status from window.lastRenderStatus() bound to THIS generation
+        // and render version rather than accepting a restored prior revision's status (Q22-16, R46 F-02).
         let callJs = """
         (function() {
             try {
                 window.renderSource(\(safeContentArg), "\(theme)", \(prevArg), \(sourceOptions));
                 var statusObj = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
                 var status = statusObj && typeof statusObj.status === 'string' ? statusObj.status : 'unverified';
-                return { ok: status === 'completed', status: status };
+                var statusGen = statusObj && typeof statusObj.documentGeneration === 'string' ? statusObj.documentGeneration : null;
+                var statusVer = statusObj && typeof statusObj.renderVersion === 'number' ? statusObj.renderVersion : null;
+                var genMatches = (!statusGen || statusGen === '\(feedbackGeneration)') && (statusVer === null || statusVer === \(usageRenderVersion));
+                return { ok: status === 'completed' && genMatches, status: genMatches ? status : 'superseded', documentGeneration: statusGen, renderVersion: statusVer };
             } catch(e) {
                 return { ok: false, status: 'failed' };
             }
@@ -4350,7 +4393,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             await Promise.resolve(window.renderSource(\(safeContentArg), "\(theme)", \(prevArg), \(sourceOptions)));
             const statusObj = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
             const status = statusObj && typeof statusObj.status === 'string' ? statusObj.status : 'unverified';
-            return { ok: status === 'completed', status: status };
+            const statusGen = statusObj && typeof statusObj.documentGeneration === 'string' ? statusObj.documentGeneration : null;
+            const statusVer = statusObj && typeof statusObj.renderVersion === 'number' ? statusObj.renderVersion : null;
+            const genMatches = (!statusGen || statusGen === '\(feedbackGeneration)') && (statusVer === null || statusVer === \(usageRenderVersion));
+            return { ok: status === 'completed' && genMatches, status: genMatches ? status : 'superseded', documentGeneration: statusGen, renderVersion: statusVer };
         } catch(e) {
             return { ok: false, status: 'failed' };
         }
@@ -4395,6 +4441,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 sourceOwner.settle(.cancelled)
                 return
             }
+            // R46 F-02: Mirror the Markdown cancellation guard — once `cancelPendingRender` is in
+            // flight for this Source submission, ignore a racing render-promise callback whose
+            // global `lastRenderStatus()` reflects restored revision A and let `handleCancelReply`
+            // remain the sole arbiter of commit vs. cancellation.
+            if sourceOwner.awaitingCancellationReply {
+                return
+            }
             self.activeRenderOwner = nil
             self.clearRenderBusy(token: usageRenderVersion)
             guard let activeWebView, self.webView === activeWebView,
@@ -4421,8 +4474,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 let statusDict = innerResult as? [String: Any]
                 let status = (statusDict?["status"] as? String)
                     ?? ((statusDict?["status"] as? [String: Any])?["status"] as? String)
+                let statusGen = (statusDict?["documentGeneration"] as? String)
+                    ?? ((statusDict?["status"] as? [String: Any])?["documentGeneration"] as? String)
+                let statusVer = (statusDict?["renderVersion"] as? Int)
+                    ?? ((statusDict?["status"] as? [String: Any])?["renderVersion"] as? Int)
                 let explicitOk = statusDict?["ok"] as? Bool
-                if status == "superseded" {
+                let generationMismatch = (statusGen != nil && !statusGen!.isEmpty && statusGen != feedbackGeneration)
+                    || (statusVer != nil && statusVer != usageRenderVersion)
+                if status == "superseded" || generationMismatch {
                     if shouldStageFeedback {
                         self.discardStagedCandidate(generation: feedbackGeneration)
                     }
@@ -5059,7 +5118,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     self.previewSizeObservationEpoch &+= 1
                     if freshSize > UInt64(BoundedFileReader.documentLimit) {
                         self.activeSearchLaunchKey = nil
-                        self.showFailure(.search)
+                        // R46 F-04: Pass explicit oversized verdict to the notice so unmonitored
+                        // `.unknown` state never mismatches the Finder toast with "Open in FluxMarkdown".
+                        self.showFailure(.search, isBeyondAppLimitOverride: true)
                         self.showToast(
                             message: NSLocalizedString("Search in FluxMarkdown", comment: "Search guidance title"),
                             hint: ErrorFeedback.text(PreviewLimitNotice.revealGuidance),
@@ -5638,12 +5699,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             let preReadParentIdentity = meta.isSymlink ? BoundedFileReader.revision(at: parentDirURL)?.identity : nil
                             let preReadParentCanonical = meta.isSymlink ? parentDirURL.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL : nil
                             let snap: PreviewFileReader.Snapshot
-                            if let prepareReaderWithPolicy {
-                                snap = try prepareReaderWithPolicy(url, limit, rejectSymlink, { prepareReadCancel.isCancelled })
-                            } else if let prepareReader {
-                                snap = try prepareReader(url, limit, { prepareReadCancel.isCancelled })
-                            } else {
-                                snap = try PreviewFileReader.read(url, limit: limit, rejectSymlink: rejectSymlink, shouldCancel: { prepareReadCancel.isCancelled })
+                            do {
+                                if let prepareReaderWithPolicy {
+                                    snap = try prepareReaderWithPolicy(url, limit, rejectSymlink, { prepareReadCancel.isCancelled })
+                                } else if let prepareReader {
+                                    snap = try prepareReader(url, limit, { prepareReadCancel.isCancelled })
+                                } else {
+                                    snap = try PreviewFileReader.read(url, limit: limit, rejectSymlink: rejectSymlink, shouldCancel: { prepareReadCancel.isCancelled })
+                                }
+                            } catch let unstableDecode as PreviewFileReader.UnstableDecodeError {
+                                // R46 F-03: Preserve detected mid-read file replacement when strict
+                                // decoding failed on the old torn bytes, retrying within the
+                                // bounded loop and falling back to monitoring if still unstable.
+                                lastObservedUnstableSize = max(lastObservedUnstableSize ?? 0, unstableDecode.observedSize)
+                                continue
                             }
                             if !snap.changedDuringRead {
                                 // R42 F-01 & R43 F-05: Bind canonical path AND image base directory
@@ -5934,18 +6003,26 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // Strict Markdown self-test fixture verification applies ONLY to nonce-bearing Markdown
         // self-test probes; ordinary `.tsv` / non-nonce diagnostic probes still log stages and reveal normally (Q10-09).
         let requiresSelfTestFixtureVerification = probeNonce != nil && capturedURL?.pathExtension.lowercased() == "md"
-        // Q33-08 & Q34-10: Tri-state pure-in-memory classification of local image references:
-        // `.none` skips collector + physical slots; `.confirmedLocal` reserves missing-local-image
-        // warning on timeout; `.inconclusive` (>512 KiB with markup hint) runs off-main and on
-        // timeout reports incomplete analysis rather than falsely claiming an unreadable local file.
-        let localImageClassification: MarkdownImageDataCollector.LocalImageCandidateClassification = (capturedURL != nil)
-            ? MarkdownImageDataCollector.classifyLocalImageCandidate(
-                in: content,
-                isMarkdownSource: FeedbackDocumentFormat.infer(from: capturedURL) == .markdown,
-                stripLeadingFrontMatter: capturedWindowStart == 0 && !capturedWindowLineUnknown
-            )
-            : .none
-        let documentHasLocalImageCandidates = (localImageClassification != .none)
+        // R46 F-07: Keep the main-thread check to a cheap O(N) markup hint and move full
+        // destination classification off-main under the bounded analysis deadline & cancellation token.
+        let isMarkdownForImages = FeedbackDocumentFormat.infer(from: capturedURL) == .markdown
+        let stripLeadingFrontMatterForImages = capturedWindowStart == 0 && !capturedWindowLineUnknown
+        let hasImageMarkupHint = (capturedURL != nil)
+            && MarkdownImageDataCollector.hasImageMarkupHint(in: content, isMarkdownSource: isMarkdownForImages)
+        final class ClassificationBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: MarkdownImageDataCollector.LocalImageCandidateClassification
+            init(_ initial: MarkdownImageDataCollector.LocalImageCandidateClassification) {
+                self.value = initial
+            }
+            func set(_ next: MarkdownImageDataCollector.LocalImageCandidateClassification) {
+                lock.lock(); value = next; lock.unlock()
+            }
+            func get() -> MarkdownImageDataCollector.LocalImageCandidateClassification {
+                lock.lock(); defer { lock.unlock() }; return value
+            }
+        }
+        let classificationBox = ClassificationBox(hasImageMarkupHint ? .inconclusive : .none)
         var didSubmitToWebView = false
 
         let submitPreparedRenderOnMain: @MainActor (
@@ -6441,7 +6518,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         // references were confirmed; for inconclusive >512 KiB documents (which may
                         // reference only HTTPS images), report incomplete analysis with Reload instead.
                         self.incompleteImageAnalysisGeneration = self.activeImageResourceGeneration
-                        if localImageClassification == .confirmedLocal {
+                        let effectiveImageClassification = classificationBox.get()
+                        if effectiveImageClassification == .confirmedLocal {
                             self.previewHasUnreadableImages = true
                             self.unreadableImageCause = nil
                             self.updateTruncationNotice(self.displayedPreviewIsTruncated, presentIncident: false)
@@ -6449,7 +6527,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                 let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                                 self.showFailure(.images, phase: .timeout, error: timeoutErr, stage: "image-analysis-timeout", forGeneration: feedbackGeneration, settingsOverrides: frozenOverrides)
                             }
-                        } else if localImageClassification == .inconclusive {
+                        } else if effectiveImageClassification == .inconclusive {
                             self.previewHasUnreadableImages = false
                             self.unreadableImageCause = nil
                             self.updateTruncationNotice(self.displayedPreviewIsTruncated, presentIncident: false)
@@ -6609,16 +6687,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return fallbackOptions
         }
 
-        // Q31-04, Q33-08 & Q34-09: Reserve bounded global & per-path physical image-analysis
-        // capacity whenever ANY filesystem work is required (local image candidates, custom test
-        // scan, OR uncached canonical path resolution). When no local images exist and canonical
-        // path is already cached (e.g. Source <-> Preview switches), skip `MarkdownImageDataCollector.analyze`
-        // completely so zero background workers can block on a stalled volume.
+        // Q31-04, Q33-08, Q34-09 & R46 F-07: Classify image markup off-main under the analysis
+        // deadline BEFORE reserving physical image-analysis slots so remote-only documents never
+        // wait on blocked physical slots AND deeply nested image descriptions never stall the UI thread.
         let needsFilesystemCanonicalLookup = (capturedURL != nil && capturedCanonicalPath == nil)
-        let needsPhysicalImageScan = capturedURL != nil
-            && capturedURL?.pathExtension.lowercased() != "tsv"
-            && (documentHasLocalImageCandidates || customImageAnalysisRunner != nil || needsFilesystemCanonicalLookup)
+        let isTSVForScan = capturedURL?.pathExtension.lowercased() == "tsv"
         let activeSlotBox = ActiveSlotTokenBox()
+        let analysisStartUptime = ProcessInfo.processInfo.systemUptime
 
         let makeAnalysisDeadlineWork: (UUID?) -> DispatchWorkItem = { waiterID in
             DispatchWorkItem { [weak self] in
@@ -6727,7 +6802,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                     options["filename"] = url.lastPathComponent
                     let isTSV = url.pathExtension.lowercased() == "tsv"
-                    if !isTSV && (documentHasLocalImageCandidates || customImageAnalysisRunner != nil) {
+                    if !isTSV && (classificationBox.get() != .none || customImageAnalysisRunner != nil) {
                         let analysis: MarkdownImageDataCollector.AnalysisResult
                         if let customImageAnalysisRunner {
                             analysis = customImageAnalysisRunner(url, content, isObsolete)
@@ -6787,46 +6862,86 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
         }
 
-        if needsPhysicalImageScan {
-            let acquireResult = PhysicalImageAnalysisLimiter.shared.acquireOrWait(pathKey: analysisPathKey) { [weak self] grantedToken in
-                DispatchQueue.main.async {
-                    guard let self,
-                          !analysisCancelToken.isCancelled,
-                          self.documentGeneration == capturedDocGen,
-                          self.webViewEpoch == capturedWebViewEpoch,
-                          self.renderVersion.isCurrent(capturedRenderVersion),
-                          self.currentURL == capturedURL else {
-                        PhysicalImageAnalysisLimiter.shared.release(grantedToken)
-                        return
+        let beginPhysicalScanOrDirectAnalysis: @MainActor () -> Void = { [weak self] in
+            guard let self,
+                  !analysisCancelToken.isCancelled,
+                  self.documentGeneration == capturedDocGen,
+                  self.webViewEpoch == capturedWebViewEpoch,
+                  self.renderVersion.isCurrent(capturedRenderVersion),
+                  self.currentURL == capturedURL else { return }
+            let remainingBudget = max(0.01, analysisTimeout - (ProcessInfo.processInfo.systemUptime - analysisStartUptime))
+            let needsPhysicalImageScan = capturedURL != nil
+                && !isTSVForScan
+                && (classificationBox.get() != .none || customImageAnalysisRunner != nil || needsFilesystemCanonicalLookup)
+            if needsPhysicalImageScan {
+                let acquireResult = PhysicalImageAnalysisLimiter.shared.acquireOrWait(pathKey: analysisPathKey) { [weak self] grantedToken in
+                    DispatchQueue.main.async {
+                        guard let self,
+                              !analysisCancelToken.isCancelled,
+                              self.documentGeneration == capturedDocGen,
+                              self.webViewEpoch == capturedWebViewEpoch,
+                              self.renderVersion.isCurrent(capturedRenderVersion),
+                              self.currentURL == capturedURL else {
+                            PhysicalImageAnalysisLimiter.shared.release(grantedToken)
+                            return
+                        }
+                        self.activeImageAnalysisWaiterID = nil
+                        activeSlotBox.set(grantedToken)
+                        self.imageAnalysisTimeoutWorkItem?.cancel()
+                        let scanDeadline = makeAnalysisDeadlineWork(nil)
+                        self.imageAnalysisTimeoutWorkItem = scanDeadline
+                        let scanRemaining = max(0.01, analysisTimeout - (ProcessInfo.processInfo.systemUptime - analysisStartUptime))
+                        DispatchQueue.main.asyncAfter(deadline: .now() + scanRemaining, execute: scanDeadline)
+                        startDetachedAnalysis(grantedToken)
                     }
-                    self.activeImageAnalysisWaiterID = nil
-                    activeSlotBox.set(grantedToken)
-                    self.imageAnalysisTimeoutWorkItem?.cancel()
-                    let scanDeadline = makeAnalysisDeadlineWork(nil)
-                    self.imageAnalysisTimeoutWorkItem = scanDeadline
-                    DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: scanDeadline)
-                    startDetachedAnalysis(grantedToken)
                 }
+                switch acquireResult {
+                case .acquired(let token):
+                    activeSlotBox.set(token)
+                    self.imageAnalysisTimeoutWorkItem?.cancel()
+                    let analysisDeadlineWork = makeAnalysisDeadlineWork(nil)
+                    self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + remainingBudget, execute: analysisDeadlineWork)
+                    startDetachedAnalysis(token)
+                case .waiting(let waiterID, let hasTimedOutBlocker):
+                    self.activeImageAnalysisWaiterID = waiterID
+                    let waitDeadline = hasTimedOutBlocker ? min(remainingBudget, 0.25) : remainingBudget
+                    self.imageAnalysisTimeoutWorkItem?.cancel()
+                    let analysisDeadlineWork = makeAnalysisDeadlineWork(waiterID)
+                    self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + waitDeadline, execute: analysisDeadlineWork)
+                }
+            } else {
+                startDetachedAnalysis(nil)
             }
-            switch acquireResult {
-            case .acquired(let token):
-                activeSlotBox.set(token)
-                let analysisDeadlineWork = makeAnalysisDeadlineWork(nil)
-                self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
-                DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: analysisDeadlineWork)
-                startDetachedAnalysis(token)
-            case .waiting(let waiterID, let hasTimedOutBlocker):
-                self.activeImageAnalysisWaiterID = waiterID
-                let waitDeadline = hasTimedOutBlocker ? min(analysisTimeout, 0.25) : analysisTimeout
-                let analysisDeadlineWork = makeAnalysisDeadlineWork(waiterID)
-                self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
-                DispatchQueue.main.asyncAfter(deadline: .now() + waitDeadline, execute: analysisDeadlineWork)
+        }
+
+        if hasImageMarkupHint && !isTSVForScan {
+            let initialDeadlineWork = makeAnalysisDeadlineWork(nil)
+            self.imageAnalysisTimeoutWorkItem = initialDeadlineWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: initialDeadlineWork)
+            Task.detached(priority: .userInitiated) {
+                let isObsolete: () -> Bool = {
+                    analysisCancelToken.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion)
+                }
+                if isObsolete() { return }
+                let classified = MarkdownImageDataCollector.classifyLocalImageCandidate(
+                    in: content,
+                    isMarkdownSource: isMarkdownForImages,
+                    stripLeadingFrontMatter: stripLeadingFrontMatterForImages,
+                    shouldCancel: isObsolete
+                )
+                guard !isObsolete() else { return }
+                classificationBox.set(classified)
+                await MainActor.run {
+                    beginPhysicalScanOrDirectAnalysis()
+                }
             }
         } else {
             let analysisDeadlineWork = makeAnalysisDeadlineWork(nil)
             self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
             DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: analysisDeadlineWork)
-            startDetachedAnalysis(nil)
+            beginPhysicalScanOrDirectAnalysis()
         }
     }
 
@@ -8189,9 +8304,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if force && !isAutomaticRecoveryRetry {
             cancelPendingUnstableResample()
+            cancelSuppressionSelectionProbe()
             followSuspendedByStatusProbeFailure = false
             pendingFollowStatusNoticeResolution = true
             dismissedDeferredRevision = nil
+            dismissedDeferredPreferenceRevision = nil
+            suppressedDeferredPreferenceRevision = nil
         }
         if initialPreparationInFlight {
             if force, let completion {
@@ -8255,28 +8373,76 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             completion?(.cancelled)
             return
         }
-        // R45 F-03: When a revision is currently suppressed because text was selected, check
-        // selection status BEFORE acquiring a physical read slot so unchanged polls never repeat
-        // full reads or re-submit renders while selection remains active, while automatically
-        // retrying once selection clears or when a newer edit lands on disk.
+        // R45 F-03, R46 F-05 & R46 F-06: When a disk OR preference-only revision is currently
+        // suppressed because text was selected, run ONE coalesced, bounded selection-status probe
+        // BEFORE acquiring a physical read slot so unchanged polls never stack JS evaluations,
+        // stalled renderers still check disk for newer saves via the conservative selection-active
+        // path on timeout, and clearing selection retries suppressed preference-only changes once.
+        let activeSuppressedDiskRev = (dismissedDeferredRevision == nil) ? suppressedDeferredRevision : nil
+        let activeSuppressedPrefRev = (dismissedDeferredPreferenceRevision == nil) ? suppressedDeferredPreferenceRevision : nil
         if !force, onlyIfChanged, !selectionCheckedForSuppression,
-           let activeSuppressedRev = suppressedDeferredRevision,
-           dismissedDeferredRevision == nil,
+           (activeSuppressedDiskRev != nil || activeSuppressedPrefRev != nil),
            let currentWebView = webView,
            !currentWebView.isHidden,
            (asyncScriptRunnerForTesting == nil || evalScriptRunnerForTesting != nil) {
+            if activeSuppressionSelectionProbeToken != nil,
+               activeSuppressionSelectionProbeWebView === currentWebView {
+                completion?(.cancelled)
+                return
+            }
             let capturedDocGen = documentGeneration
+            suppressionSelectionProbeToken &+= 1
+            let probeToken = suppressionSelectionProbeToken
+            activeSuppressionSelectionProbeToken = probeToken
+            activeSuppressionSelectionProbeWebView = currentWebView
+            let probeTimeoutSeconds = selectionProbeTimeoutForTesting
+                ?? min(3.0, max(0.05, renderTimeoutIntervalForTesting ?? renderTimeoutInterval))
             let probeScript = "(function(){ return typeof window.quickLookFollowStatus === 'function' ? window.quickLookFollowStatus() : null; })();"
-            let proceedAfterSelectionProbe: (Bool) -> Void = { [weak self] selectionStillActive in
-                guard let self,
+            var settled = false
+            let proceedAfterSelectionProbe: (Bool) -> Void = { [weak self, weak currentWebView] selectionStillActive in
+                guard !settled else { return }
+                settled = true
+                guard let self else {
+                    completion?(.cancelled)
+                    return
+                }
+                guard self.activeSuppressionSelectionProbeToken == probeToken else {
+                    completion?(.cancelled)
+                    return
+                }
+                self.suppressionSelectionProbeTimeoutWorkItem?.cancel()
+                self.suppressionSelectionProbeTimeoutWorkItem = nil
+                self.activeSuppressionSelectionProbeToken = nil
+                self.activeSuppressionSelectionProbeWebView = nil
+                guard let currentWebView, self.webView === currentWebView,
                       self.documentGeneration == capturedDocGen,
                       self.currentURL == url else {
                     completion?(.cancelled)
                     return
                 }
-                if !selectionStillActive && self.suppressedDeferredRevision == activeSuppressedRev {
-                    self.suppressedDeferredRevision = nil
-                    self.suppressedDeferredBaselineRevision = nil
+                if !selectionStillActive {
+                    if let activeSuppressedDiskRev, self.suppressedDeferredRevision == activeSuppressedDiskRev {
+                        self.suppressedDeferredRevision = nil
+                        self.suppressedDeferredBaselineRevision = nil
+                    }
+                    if let activeSuppressedPrefRev,
+                       self.suppressedDeferredPreferenceRevision == activeSuppressedPrefRev,
+                       self.dismissedDeferredPreferenceRevision == nil {
+                        self.suppressedDeferredPreferenceRevision = nil
+                        if activeSuppressedDiskRev == nil {
+                            let (cachedSnap, cachedRev) = self.appearancePreferences.cachedSharedSnapshotWithRevision()
+                            self.reconcileRefreshedPreferences(
+                                cachedSnap,
+                                revision: cachedRev,
+                                forDocGen: capturedDocGen,
+                                allowRetryAtCurrentRevision: true
+                            )
+                            if self.isRenderBusy {
+                                completion?(.succeeded)
+                                return
+                            }
+                        }
+                    }
                 }
                 self.reloadFromDisk(
                     force: force,
@@ -8284,10 +8450,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     isAutomaticRecoveryRetry: isAutomaticRecoveryRetry,
                     unstableResampleAttempt: unstableResampleAttempt,
                     selectionCheckedForSuppression: true,
-                    skipSuppressedRevision: selectionStillActive ? activeSuppressedRev : nil,
+                    skipSuppressedRevision: selectionStillActive ? activeSuppressedDiskRev : nil,
                     completion: completion
                 )
             }
+            let timeoutItem = DispatchWorkItem {
+                // R46 F-06: On probe timeout fall back conservatively to selection-active so
+                // newer saves on disk are detected immediately while skipping suppressed B.
+                proceedAfterSelectionProbe(true)
+            }
+            suppressionSelectionProbeTimeoutWorkItem?.cancel()
+            suppressionSelectionProbeTimeoutWorkItem = timeoutItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + probeTimeoutSeconds, execute: timeoutItem)
+
             let handleSelectionProbe: (Any?, Error?) -> Void = { value, error in
                 if error == nil, let status = QuickLookFollowStatus.decode(value, requirePaused: false) {
                     proceedAfterSelectionProbe(status.hasSelectionOrCopy)
@@ -8972,6 +9147,53 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                 } catch let error as CocoaError where error.code == .userCancelled {
                     readOwner.settle(.cancelled)
+                } catch let unstableDecode as PreviewFileReader.UnstableDecodeError {
+                    // R46 F-03: Mid-read file replacement caught during decoding routes through
+                    // bounded resample without recording the replaced inode as a permanent error.
+                    let observedSize = unstableDecode.observedSize
+                    self.previewFileSize = max(self.previewFileSize, observedSize)
+                    self.previewFileSizeState = .unstable(lastObserved: observedSize)
+                    self.previewSizeObservationEpoch &+= 1
+                    if unstableResampleAttempt < Self.maxUnstableTailResampleAttempts {
+                        let nextAttempt = unstableResampleAttempt + 1
+                        let handedOffCompletion = readOwner.takeCompletionForHandoff()
+                        self.cancelPendingUnstableResample()
+                        self.pendingUnstableResampleCompletion = handedOffCompletion
+                        self.pendingUnstableResampleToken &+= 1
+                        let resampleToken = self.pendingUnstableResampleToken
+                        let workItem = DispatchWorkItem { [weak self] in
+                            guard let self,
+                                  self.pendingUnstableResampleToken == resampleToken else { return }
+                            self.pendingUnstableResampleWorkItem = nil
+                            let cb = self.pendingUnstableResampleCompletion
+                            self.pendingUnstableResampleCompletion = nil
+                            guard self.documentGeneration == capturedDocGen,
+                                  self.currentURL == url else {
+                                cb?(.cancelled)
+                                return
+                            }
+                            self.reloadFromDisk(
+                                force: force,
+                                onlyIfChanged: false,
+                                isAutomaticRecoveryRetry: true,
+                                unstableResampleAttempt: nextAttempt,
+                                completion: cb
+                            )
+                        }
+                        self.pendingUnstableResampleWorkItem = workItem
+                        self.lastScheduledUnstableResampleWorkItemForTesting = workItem
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: workItem)
+                    } else {
+                        self.handleRefreshFailure(
+                            NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN)),
+                            manual: force,
+                            fromTail: following,
+                            isAutomaticRecoveryRetry: isAutomaticRecoveryRetry,
+                            isUnstableResampleExhaustion: true,
+                            failedRevision: nil
+                        )
+                        readOwner.settle(.failed)
+                    }
                 } catch {
                     if self.pendingSearchRequest, case .unstable = self.previewFileSizeState {
                         self.pendingSearchRequest = false

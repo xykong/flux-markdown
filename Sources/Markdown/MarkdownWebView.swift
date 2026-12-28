@@ -3975,6 +3975,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 lastKnownFileRevision = nil
                 lastFailedFileRevision = nil
                 lastObservedDiskRevision = nil
+                lastKnownFileSize = 0
+                lastKnownFileModificationDate = nil
                 accessFailureTracker.reset()
                 selectedImageFolders.removeAll()
                 diagramExportBridge.cancelAll()
@@ -6615,10 +6617,13 @@ struct MarkdownWebView: NSViewRepresentable {
                         return
                     }
                     let hasPendingPreFstatAccessFailure = (self.accessFailureTracker.activeFailure != nil)
+                    let missingBaselineRevision = (self.lastKnownFileRevision == nil)
                     let changed: Bool
-                    if hasPendingPreFstatAccessFailure {
-                        // Allow silent poll retries after a pre-fstat open denial so restoring permissions without
-                        // modifying file content/mtime recovers automatically (H16).
+                    if hasPendingPreFstatAccessFailure || missingBaselineRevision {
+                        // Allow silent poll retries after a pre-fstat open denial (H16), and when
+                        // no displayed baseline revision has been reconciled for this URL yet (e.g.
+                        // after startup fell back to polling on a document switch — R46 F-08),
+                        // ALWAYS reconcile from disk instead of comparing stale size/mtime fields.
                         changed = true
                     } else if let knownRev = self.lastKnownFileRevision {
                         changed = rev != knownRev
@@ -6630,7 +6635,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                     guard changed else { return }
                     os_log("🟢 [poll] File changed, re-rendering: %{private}@", log: self.logger, type: .default, url.lastPathComponent)
-                    self.reloadFromDisk(url: url)
+                    self.reloadFromDisk(url: url, isReconciliation: missingBaselineRevision)
                 },
                 onWriteEvent: { [weak self] in
                     self?.handleFileChange()

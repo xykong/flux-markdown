@@ -55,19 +55,40 @@ public enum LocalizationManager {
         SwizzleBundleStorage.set(bundle: nil, language: nil)
     }
 
+    /// Reads the last verified `AppleLanguages` override persisted in `defaults` (the language
+    /// AppKit / SwiftUI / Sparkle actually booted with on this launch) so cold deferred bootstrap
+    /// preserves the active launch language until the shared plist loads (R46 F-11).
+    public static func persistedLaunchPreference(defaults: UserDefaults? = nil) -> String {
+        let targetDefaults = defaults ?? defaultsStore
+        guard let first = targetDefaults.stringArray(forKey: "AppleLanguages")?.first else {
+            return "system"
+        }
+        switch first {
+        case "zh-Hans", "zh": return "zh"
+        case "en", "de", "fr", "es", "ar": return first
+        default: return "system"
+        }
+    }
+
     /// Install the bundle subclass, persist `AppleLanguages` so AppKit /
     /// SwiftUI / Sparkle pick up the chosen language on this process run, and
     /// apply the initial preference to our own `NSLocalizedString` lookups.
     /// Safe to call multiple times — only the first call seeds the AppKit
     /// language and the launch preference.
-    public static func bootstrap(initialPreference: String) {
+    /// When `preservePersistedOverride` is true (cold launch while the shared preference store is
+    /// still uninitialized), seeds `launchPreference` from the existing `AppleLanguages` override
+    /// without clearing it so subsequent async bootstrap can reconcile cleanly (R46 F-11).
+    public static func bootstrap(initialPreference: String, preservePersistedOverride: Bool = false) {
+        let effectiveInitial = preservePersistedOverride ? persistedLaunchPreference() : initialPreference
         if !didBootstrap {
             didBootstrap = true
-            launchPreference = initialPreference
-            applyAppleLanguages(for: initialPreference)
+            launchPreference = effectiveInitial
+            if !preservePersistedOverride {
+                applyAppleLanguages(for: effectiveInitial)
+            }
         }
         object_setClass(Bundle.main, LocalizationBundle.self)
-        apply(languageCode: initialPreference)
+        apply(languageCode: effectiveInitial)
     }
 
     /// Install the runtime localization swizzle for the current process ONLY without

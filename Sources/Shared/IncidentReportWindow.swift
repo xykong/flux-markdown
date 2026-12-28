@@ -190,8 +190,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let toRemove = ownedTemporaryAttachmentURLs.filter { $0.standardizedFileURL.path != keepPath }
         for url in toRemove {
             ownedTemporaryAttachmentURLs.remove(url)
-            IncidentDraft.releaseActiveTemporaryAttachmentDirectory(for: url)
-            IncidentDraft.retireTemporaryAttachment(at: url)
+            // R46 F-14: Detach immediately from UI state and hand filesystem removal + active
+            // directory release to the off-main cleanup queue so slow removal never blocks the UI.
+            IncidentDraft.retireTemporaryAttachmentAsync(at: url, releaseActiveDirectoryOnClaim: true)
         }
     }
     /// Preserves the last reviewed per-resource digests across description edits so changed on-disk
@@ -2358,7 +2359,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             DispatchQueue.main.async {
                 let retireIfTemp: () -> Void = {
                     if case .ready(let out) = finalizedOutcome, out.isTemporaryFile {
-                        IncidentDraft.retireTemporaryAttachment(at: out.url)
+                        IncidentDraft.retireTemporaryAttachmentAsync(at: out.url)
                     }
                 }
                 guard let self, !self.isClosed, !prepareCancel.isCancelled, self.activePrepareToken == token else {
@@ -2648,12 +2649,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
             let rebuiltTempURL = rebuiltDraft?.attachmentURL
             DispatchQueue.main.async {
-                // Guarantee any newly built temporary ZIP directory is retired if the window closed
-                // or the check was superseded before adoption (Q9-23).
+                // Guarantee any newly built temporary ZIP directory is retired off-main if the window
+                // closed or the check was superseded before adoption (Q9-23, R46 F-14).
                 var adoptedRebuiltURL = false
                 defer {
                     if !adoptedRebuiltURL, let tempURL = rebuiltTempURL {
-                        IncidentDraft.retireTemporaryAttachment(at: tempURL)
+                        IncidentDraft.retireTemporaryAttachmentAsync(at: tempURL)
                     }
                     onMainCompletedHook?()
                 }

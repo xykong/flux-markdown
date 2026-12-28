@@ -378,12 +378,20 @@ final class SettingsHistoryStore {
     }
 
     @discardableResult
-    private func observeLocked(_ settings: [String: String]) -> Bool {
+    private func observeLocked(
+        _ settings: [String: String],
+        skippingExternalChangeForKeys skippedKeys: Set<String> = []
+    ) -> Bool {
         let changed = state.knownSettings != settings
         for key in settings.keys.sorted() {
             if let previous = state.knownSettings[key], previous != settings[key]! {
-                recordLocked(key: key, old: previous, new: settings[key]!, source: .externalObserved,
-                             oldWasDefault: false, date: Date())
+                if skippedKeys.contains(key) {
+                    mutationSequence &+= 1
+                    uncommittedKnownSettings[key] = (mutationSequence, settings[key]!)
+                } else {
+                    recordLocked(key: key, old: previous, new: settings[key]!, source: .externalObserved,
+                                 oldWasDefault: false, date: Date())
+                }
             } else if state.knownSettings[key] == nil {
                 mutationSequence &+= 1
                 uncommittedKnownSettings[key] = (mutationSequence, settings[key]!)
@@ -393,13 +401,34 @@ final class SettingsHistoryStore {
         return changed
     }
 
-    func startSession(settings: [String: Any], environment: [String: String]) {
+    func startSession(
+        settings: [String: Any],
+        environment: [String: String],
+        locallyEditedKeys: Set<String> = []
+    ) {
         let safe = DiagnosticSettings.sanitize(settings)
         let env = DiagnosticEnvironment.sanitize(environment)
         stateLock.lock()
-        observeLocked(safe)
+        observeLocked(safe, skippingExternalChangeForKeys: locallyEditedKeys)
         mutationSequence &+= 1
         let startup = DiagnosticStartup(session: session, date: Date(), environment: env, settings: safe)
+        state.startups.append(startup)
+        uncommittedStartups.append(SequencedStartup(seq: mutationSequence, startup: startup))
+        trimBoundsLocked()
+        scheduleWriteLocked()
+        stateLock.unlock()
+    }
+
+    /// R46 F-12: Records a startup entry when the initial preference read could not produce an
+    /// authoritative snapshot, explicitly marking `preferencesState=unavailable` without feeding
+    /// temporary defaults into `knownSettings` or emitting fictitious external change events.
+    func recordUnavailableStartup(environment: [String: String]) {
+        var rawEnv = environment
+        rawEnv["preferencesState"] = "unavailable"
+        let env = DiagnosticEnvironment.sanitize(rawEnv)
+        stateLock.lock()
+        mutationSequence &+= 1
+        let startup = DiagnosticStartup(session: session, date: Date(), environment: env, settings: [:])
         state.startups.append(startup)
         uncommittedStartups.append(SequencedStartup(seq: mutationSequence, startup: startup))
         trimBoundsLocked()
@@ -794,7 +823,7 @@ enum DiagnosticEnvironment {
     static let keys: Set<String> = ["appVersion", "appBuild", "macOS", "macOSBuild", "architecture",
                                     "globalLanguages", "applicationLanguages", "preferredLanguages",
                                     "bundleLocalizations", "bundlePreferred", "activeLanguage", "languagePreference",
-                                    "applicationLanguagesBeforeBootstrap"]
+                                    "applicationLanguagesBeforeBootstrap", "preferencesState"]
     static func token(_ string: String) -> String {
         guard !string.isEmpty, string.utf8.count <= 128,
               string.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.").contains($0) }) else { return "invalid" }

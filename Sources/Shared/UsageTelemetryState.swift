@@ -270,10 +270,24 @@ struct UsageTelemetryState: Codable {
         return Int(min(Int64(Int.max), max(0, newlyCovered)))
     }
 
-    mutating func record(source: String, version: String, os: String, at date: Date, seconds: Int, views: Int) {
+    mutating func record(
+        source: String,
+        version: String,
+        os: String,
+        at date: Date,
+        transactionNow: Date? = nil,
+        seconds: Int,
+        views: Int
+    ) {
         guard enabled, seconds > 0 || views > 0 else { return }
-        pruneExpired(at: date)
+        // R46 F-15: Attribute the activity bucket and lifecycle start to `date`, while pruning
+        // expired records and clamping shared retry deadlines (`nextAttempt`, `v4RetryAfter`)
+        // against the current transaction clock so flushing an older suspended session never
+        // shortens a newer session's upload backoff or 24-hour v4 fallback delay.
+        let pruneDate = max(date, transactionNow ?? date)
+        pruneExpired(at: pruneDate)
         let day = Self.day(date)
+        guard Self.isDayWithinRetention(day, at: pruneDate) else { return }
         if let index = buckets.firstIndex(where: { $0.day == day && $0.source == source && $0.app_version == version && $0.os_version == os }) {
             buckets[index].active_seconds = Self.saturatingAdd(buckets[index].active_seconds, seconds)
             buckets[index].documents_viewed = Self.saturatingAdd(buckets[index].documents_viewed, views)

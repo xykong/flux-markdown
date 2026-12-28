@@ -68,10 +68,19 @@ enum SearchLaunchClient {
         performWithOutcome { $0.openGitHubRepository(reply: $1) } completion: { completion($0) }
     }
 
-    /// R45 F-11: Synchronized one-shot XPC launch state that cancels its deadline timer and
-    /// releases both completion callback captures and the `NSXPCConnection` immediately on settlement
-    /// so completed requests never retain objects or wake the main queue until timeout expires.
+    /// R45 F-11 & R46 F-01: Synchronized one-shot XPC launch state retained in an active table
+    /// until one terminal callback (reply, error, interruption, invalidation, or deadline timer)
+    /// wins, then immediately unregistered while cancelling its timer and releasing captures/XPC.
     private final class OneShotLaunchState: @unchecked Sendable {
+        private static let activeLock = NSLock()
+        private static var activeStates: [ObjectIdentifier: OneShotLaunchState] = [:]
+
+        static var activeStateCountForTesting: Int {
+            activeLock.lock()
+            defer { activeLock.unlock() }
+            return activeStates.count
+        }
+
         private let lock = NSLock()
         private var completed = false
         private var dispatched = false
@@ -82,6 +91,10 @@ enum SearchLaunchClient {
         init(connection: NSXPCConnection?, completion: @escaping (SearchLaunchOutcome) -> Void) {
             self.connection = connection
             self.completion = completion
+            let key = ObjectIdentifier(self)
+            Self.activeLock.lock()
+            Self.activeStates[key] = self
+            Self.activeLock.unlock()
         }
 
         func markDispatched() {
@@ -128,6 +141,11 @@ enum SearchLaunchClient {
             timer = nil
             lock.unlock()
 
+            let key = ObjectIdentifier(self)
+            Self.activeLock.lock()
+            Self.activeStates.removeValue(forKey: key)
+            Self.activeLock.unlock()
+
             t?.cancel()
             conn?.interruptionHandler = nil
             conn?.invalidationHandler = nil
@@ -138,6 +156,38 @@ enum SearchLaunchClient {
         }
     }
 
+    internal static var activeLaunchStateCountForTesting: Int {
+        OneShotLaunchState.activeStateCountForTesting
+    }
+
+    /// Test seam exercising the exact production weak-handler ownership graph (weak reply, weak
+    /// interruption/invalidation, weak timer) without requiring a live XPC Mach service (R46 F-01).
+    internal static func performWithWeakHandlerGraphForTesting(
+        timeout: TimeInterval = 8,
+        completion: @escaping (SearchLaunchOutcome) -> Void,
+        bind: (
+            _ deliverReply: @escaping (SearchLaunchOutcome) -> Void,
+            _ triggerInterruption: @escaping () -> Void,
+            _ triggerError: @escaping () -> Void
+        ) -> Void
+    ) {
+        let state = OneShotLaunchState(connection: nil, completion: completion)
+        let triggerInterruption: () -> Void = { [weak state] in
+            guard let state else { return }
+            state.finish(state.wasDispatched ? .unconfirmedTimeout : .failed)
+        }
+        let triggerError: () -> Void = { [weak state] in
+            guard let state else { return }
+            state.finish(state.wasDispatched ? .unconfirmedTimeout : .failed)
+        }
+        let deliverReply: (SearchLaunchOutcome) -> Void = { [weak state] outcome in
+            state?.finish(outcome)
+        }
+        state.markDispatched()
+        state.armTimeout(timeout)
+        bind(deliverReply, triggerInterruption, triggerError)
+    }
+
     internal static func performWithProxyForTesting(
         _ action: (@escaping (SearchLaunchOutcome) -> Void) -> Void,
         timeout: TimeInterval = 8,
@@ -146,8 +196,8 @@ enum SearchLaunchClient {
         let state = OneShotLaunchState(connection: nil, completion: completion)
         state.markDispatched()
         state.armTimeout(timeout)
-        action { outcome in
-            state.finish(outcome)
+        action { [weak state] outcome in
+            state?.finish(outcome)
         }
     }
 
