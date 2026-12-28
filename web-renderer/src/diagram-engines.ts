@@ -678,8 +678,13 @@ function createSharedVegaLoaderSession(
             .finally(() => {
                 pendingKeys.delete(key);
             });
-        // Prevent unhandled rejections if a timed-out probe aborts while this fetch is still pending.
-        pending.catch(() => {});
+        // Evict rejected entries so a recoverable probe failure never poisons the final render,
+        // and prevent unhandled rejections if a timed-out probe aborts while this fetch is still pending.
+        pending.catch(() => {
+            if (cache.get(key) === pending) {
+                cache.delete(key);
+            }
+        });
         if (!aborted) {
             cache.set(key, pending);
         }
