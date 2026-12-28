@@ -61,7 +61,7 @@ enum QuickLookShortcutProbeScanner {
     }
 
     /// Waits up to `timeoutSeconds` of monotonic elapsed time for Finder to become frontmost,
-    /// bounding each sleep tick by the remaining monotonic budget (QS-13).
+    /// checking the remaining budget before every probe and bounding each sleep tick (QS-13).
     @discardableResult
     static func waitForFinderFrontmost(
         timeoutSeconds: Double,
@@ -71,14 +71,17 @@ enum QuickLookShortcutProbeScanner {
         sleepFor: (TimeInterval) -> Void
     ) -> Bool {
         let budget = MonotonicBudget(durationSeconds: timeoutSeconds, now: now)
-        while !isFinderFrontmost() {
+        while budget.remainingSeconds > 0 {
+            if isFinderFrontmost() {
+                return true
+            }
             let remaining = budget.remainingSeconds
             if remaining <= 0 {
                 return false
             }
             sleepFor(min(max(0.001, pollIntervalSeconds), remaining))
         }
-        return true
+        return false
     }
 
     struct NodeResult {
