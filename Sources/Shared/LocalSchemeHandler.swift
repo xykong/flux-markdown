@@ -97,21 +97,12 @@ final class LocalSchemePhysicalReadPool {
         }
     }
 
-    func retireActiveForHandler(handlerID: UUID, matchingGeneration targetGeneration: Int?) {
-        let ready: [PendingRead]
+    func cancelPendingForHandler(handlerID: UUID, matchingGeneration targetGeneration: Int?) {
         lock.lock()
-        for (groupID, token) in tokensByGroup where token.handlerGenKey.handlerID == handlerID
-            && (targetGeneration == nil || token.handlerGenKey.generation == targetGeneration) {
-            retireActiveToStalledLocked(groupID: groupID)
-        }
         pending.removeAll { item in
             item.handler == nil || (item.handlerID == handlerID && (targetGeneration == nil || item.generation == targetGeneration))
         }
-        ready = drainEligiblePendingLocked()
         lock.unlock()
-        for item in ready {
-            item.queue.async(execute: item.execute)
-        }
     }
 
     func removePending(handlerID: UUID, generation: Int, canonicalPath: String, groupID: UUID) {
@@ -424,7 +415,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         prefixAliases.removeAll()
         _baseDirectory = nil
         stateLock.unlock()
-        pool.retireActiveForHandler(handlerID: handlerID, matchingGeneration: nil)
+        pool.cancelPendingForHandler(handlerID: handlerID, matchingGeneration: nil)
         settleGenerationCancelledTasks(retired)
     }
 
@@ -475,7 +466,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         let retired = supersededStagedGen.map { retireInFlightGroupsLocked(matchingGeneration: $0) } ?? []
         stateLock.unlock()
         if let supersededStagedGen {
-            physicalPoolForTesting.retireActiveForHandler(handlerID: handlerID, matchingGeneration: supersededStagedGen)
+            physicalPoolForTesting.cancelPendingForHandler(handlerID: handlerID, matchingGeneration: supersededStagedGen)
         }
         settleGenerationCancelledTasks(retired)
         return assigned
@@ -501,7 +492,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         authorizedResourcesByPath = staged.resourcesByPath
         self.prefixAliases = staged.prefixAliases
         stateLock.unlock()
-        physicalPoolForTesting.retireActiveForHandler(handlerID: handlerID, matchingGeneration: replacedGeneration)
+        physicalPoolForTesting.cancelPendingForHandler(handlerID: handlerID, matchingGeneration: replacedGeneration)
         settleGenerationCancelledTasks(retired)
         return true
     }
@@ -526,7 +517,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         let retired = discardedGeneration.map { retireInFlightGroupsLocked(matchingGeneration: $0) } ?? []
         stateLock.unlock()
         if let discardedGeneration {
-            physicalPoolForTesting.retireActiveForHandler(handlerID: handlerID, matchingGeneration: discardedGeneration)
+            physicalPoolForTesting.cancelPendingForHandler(handlerID: handlerID, matchingGeneration: discardedGeneration)
         }
         settleGenerationCancelledTasks(retired)
     }
@@ -557,7 +548,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         authorizedResourcesByPath = map
         self.prefixAliases = prefixAliases
         stateLock.unlock()
-        physicalPoolForTesting.retireActiveForHandler(handlerID: handlerID, matchingGeneration: nil)
+        physicalPoolForTesting.cancelPendingForHandler(handlerID: handlerID, matchingGeneration: nil)
         settleGenerationCancelledTasks(retired)
         return assigned
     }
@@ -905,16 +896,29 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             timeoutWorkItem: timeoutWorkItem
         )
         stateLock.unlock()
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: timeoutWorkItem)
+        let effectiveTimeout = max(0.05, timeoutSeconds)
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveTimeout, execute: timeoutWorkItem)
 
         let readOverride = self.readResourceOverride
         let pool = self.physicalPoolForTesting
         let capturedHandlerID = self.handlerID
 
         let runPhysicalRead: () -> Void = { [weak self] in
+            // Arm a pool-level stall watchdog bound strictly to `effectiveTimeout` so a physical
+            // read that stays hung in kernel I/O even after handler invalidation or `stop()` still
+            // transitions into bounded stalled quarantine without breaking the 5-worker active
+            // ceiling during normal rapid generation rotations (Q18-08, R53 Q-05).
+            let physicalStallWatchdog = DispatchWorkItem { [weak pool] in
+                pool?.retireActiveToStalled(groupID: groupID)
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + effectiveTimeout,
+                execute: physicalStallWatchdog
+            )
             // Release physical pool ownership strictly when the filesystem read returns, even if
             // the owning `LocalSchemeHandler` was already torn down and deallocated (R53 Q-05).
             defer {
+                physicalStallWatchdog.cancel()
                 pool.finishPhysicalRead(groupID: groupID)
             }
 
@@ -1092,7 +1096,6 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         stateLock.unlock()
 
         pool.removePending(handlerID: handlerID, generation: generation, canonicalPath: canonicalPath, groupID: groupID)
-        pool.retireActiveToStalled(groupID: groupID)
 
         for entry in waiters {
             stateLock.lock()
@@ -1263,7 +1266,6 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 canonicalPath: retiredGroup.canonicalPath,
                 groupID: retiredGroup.groupID
             )
-            pool.retireActiveToStalled(groupID: retiredGroup.groupID)
         }
     }
 
