@@ -841,13 +841,20 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
         self.assertIsNotNone(m_mat, "F-10: Missing PY_MATRIX_GUARD in ci.yml")
         mat_code = textwrap.dedent(m_mat.group(1))
         discovered_py = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "scripts" / "tests").glob("*.test.py"))
+        m_formula = re.search(r"brew install[^\n]*\bpython@(\d+\.\d+)\b", ci_text)
+        self.assertIsNotNone(m_formula, "F-10: CI workflow must declare an explicit Homebrew python@X.Y formula")
+        declared_py_ver = m_formula.group(1)
+        self.assertEqual(declared_py_ver, "3.14", "F-10: CI Homebrew Python formula must match advertised 3.14 compatibility column")
+        declared_path_py = f"/opt/homebrew/bin/python{declared_py_ver}"
         full_records = (
-            [f"path-python3|full|{s}|/opt/homebrew/bin/python3.13" for s in discovered_py]
+            [f"path-python3|full|{s}|{declared_path_py}" for s in discovered_py]
             + [f"apple-python3|full|{s}|/usr/bin/python3" for s in discovered_py]
         )
         guard_env = _clean_git_env(
-            EXPECTED_PATH_PY_REAL="/opt/homebrew/bin/python3.13",
+            EXPECTED_PATH_PY_REAL=declared_path_py,
             EXPECTED_APPLE_PY_REAL="/usr/bin/python3",
+            EXPECTED_PATH_PY_VER=declared_py_ver,
+            EXPECTED_APPLE_PY_VER="3.9",
         )
 
         r_ok = subprocess.run([sys.executable, "-c", mat_code, *full_records], cwd=ROOT, env=guard_env, capture_output=True, text=True)

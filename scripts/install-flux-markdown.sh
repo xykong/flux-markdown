@@ -1839,7 +1839,14 @@ record_retained_stage_audit_vendor() {
             warn "Short write persisting retained-stage audit record $tmp_path.\n";
             exit 1;
         }
-        eval { require IO::Handle; $fh->sync(); };
+        require IO::Handle;
+        if (($ENV{"FLUX_TEST_FAIL_RETAINED_STAGE_FILE_SYNC"} // "0") eq "1" || !defined($fh->sync())) {
+            my $sync_err = $!;
+            close($fh);
+            unlink($tmp_path);
+            warn "File sync failed persisting retained-stage audit record $tmp_path ($sync_err).\n";
+            exit 1;
+        }
         close($fh) or do {
             unlink($tmp_path);
             warn "Close failed persisting retained-stage audit record $tmp_path ($!).\n";
@@ -1850,9 +1857,33 @@ record_retained_stage_audit_vendor() {
             warn "Could not publish retained-stage audit record $record_path ($!).\n";
             exit 1;
         }
-        if (opendir(my $dh, $dir)) {
-            eval { require IO::Handle; my $dfd = fileno($dh); if (defined $dfd) { open(my $dfh, "<&=", $dfd); $dfh->sync() if $dfh; close($dfh) if $dfh; } };
+        if (($ENV{"FLUX_TEST_FAIL_RETAINED_STAGE_DIR_SYNC"} // "0") eq "1") {
+            warn "Directory sync failed persisting retained-stage audit record $record_path (injected).\n";
+            exit 1;
+        }
+        opendir(my $dh, $dir) or do {
+            warn "Could not open parent directory $dir to sync retained-stage audit record $record_path ($!).\n";
+            exit 1;
+        };
+        my $dfd = fileno($dh);
+        if (!defined($dfd)) {
             closedir($dh);
+            warn "Could not obtain file descriptor for parent directory $dir to sync retained-stage audit record $record_path.\n";
+            exit 1;
+        }
+        open(my $dfh, "<&", $dfd) or do {
+            my $dup_err = $!;
+            closedir($dh);
+            warn "Could not duplicate descriptor for parent directory $dir to sync retained-stage audit record $record_path ($dup_err).\n";
+            exit 1;
+        };
+        my $dir_sync_rc = $dfh->sync();
+        my $dir_sync_err = $!;
+        close($dfh);
+        closedir($dh);
+        if (!defined($dir_sync_rc)) {
+            warn "Directory sync failed for parent directory $dir after publishing retained-stage audit record $record_path ($dir_sync_err).\n";
+            exit 1;
         }
         warn "Recorded retained staging directory audit trail at $record_path (stage=$sdir, rc=$clean_rc).\n";
         exit 0;

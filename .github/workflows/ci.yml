@@ -98,8 +98,8 @@ jobs:
 
       - name: Install xcodegen and distinct PATH Python
         run: |
-          brew install xcodegen python@3.13
-          echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
+          brew install xcodegen python@3.14
+          echo "$(brew --prefix python@3.14)/libexec/bin" >> "$GITHUB_PATH"
 
       - name: Build web renderer
         working-directory: web-renderer
@@ -135,9 +135,15 @@ jobs:
           [ -n "$path_py_bin" ] && [ -x "$path_py_bin" ] || { echo "❌ Could not resolve PATH python3 executable" >&2; exit 1; }
           path_py_real="$("$path_py_bin" -c 'import os, sys; print(os.path.realpath(sys.executable))')"
           apple_py_real="$(/usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')"
-          echo "CI Python matrix interpreters: path_python3=$path_py_bin ($path_py_real) apple_python3=/usr/bin/python3 ($apple_py_real)"
+          path_py_ver="$("$path_py_bin" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          apple_py_ver="$(/usr/bin/python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          echo "CI Python matrix interpreters: path_python3=$path_py_bin ($path_py_real, Python $path_py_ver) apple_python3=/usr/bin/python3 ($apple_py_real, Python $apple_py_ver)"
           if [ -z "$path_py_real" ] || [ -z "$apple_py_real" ] || [ "$path_py_real" = "$apple_py_real" ]; then
             echo "❌ CI Python matrix requires two distinct Python executables (path_python3=$path_py_real, apple_python3=$apple_py_real)" >&2
+            exit 1
+          fi
+          if [ "$path_py_ver" != "3.14" ] || [ "$apple_py_ver" != "3.9" ]; then
+            echo "❌ CI Python matrix requires Python 3.14 (Homebrew) and Python 3.9 (/usr/bin/python3); got path_python3=$path_py_ver apple_python3=$apple_py_ver" >&2
             exit 1
           fi
           executed_suites=()
@@ -210,6 +216,7 @@ jobs:
             scripts/tests/round46-scripts-hardening.test.py
             scripts/tests/round47-scripts-hardening.test.py
             scripts/tests/round48-scripts-hardening.test.py
+            scripts/tests/round49-scripts-hardening.test.py
           )
           for suite in "${ALL_PY_SUITES[@]}"; do
             if [ "$suite" = "scripts/tests/release-publication.test.py" ]; then
@@ -232,7 +239,7 @@ jobs:
           if missing or extra:
               sys.exit(f'CI Python test suite mismatch: missing={missing!r} extra={extra!r}')
           PY
-          EXPECTED_PATH_PY_REAL="$path_py_real" EXPECTED_APPLE_PY_REAL="$apple_py_real" python3 - "${executed_matrix_records[@]}" <<'PY_MATRIX_GUARD'
+          EXPECTED_PATH_PY_REAL="$path_py_real" EXPECTED_APPLE_PY_REAL="$apple_py_real" EXPECTED_PATH_PY_VER="$path_py_ver" EXPECTED_APPLE_PY_VER="$apple_py_ver" python3 - "${executed_matrix_records[@]}" <<'PY_MATRIX_GUARD'
           from pathlib import Path
           import os, sys
           required_interpreters = ('path-python3', 'apple-python3')
@@ -242,6 +249,12 @@ jobs:
           }
           if not expected_exes['path-python3'] or not expected_exes['apple-python3']:
               sys.exit('CI Python interpreter matrix requires non-empty EXPECTED_PATH_PY_REAL and EXPECTED_APPLE_PY_REAL')
+          expected_path_ver = os.environ.get('EXPECTED_PATH_PY_VER', '').strip()
+          expected_apple_ver = os.environ.get('EXPECTED_APPLE_PY_VER', '').strip()
+          if expected_path_ver and expected_path_ver != '3.14':
+              sys.exit(f'CI Python matrix path-python3 must be Python 3.14, got {expected_path_ver!r}')
+          if expected_apple_ver and expected_apple_ver != '3.9':
+              sys.exit(f'CI Python matrix apple-python3 must be Python 3.9, got {expected_apple_ver!r}')
           resolved_expected = {k: os.path.realpath(v) for k, v in expected_exes.items()}
           if resolved_expected['path-python3'] == resolved_expected['apple-python3']:
               sys.exit(

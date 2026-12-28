@@ -1142,23 +1142,33 @@ class Round43ScriptsHardeningTests(unittest.TestCase):
         self.assertIn('env PATH="/usr/bin:/bin:$PATH" "$path_py_bin"', ci_text)
         self.assertNotIn('env PATH="/usr/bin:/bin:$PATH" python3', ci_text)
 
+        # Verify ci.yml explicitly installs and exposes Python 3.14, and derive expected path from it!
+        m_formula = re.search(r"brew install[^\n]*\bpython@(\d+\.\d+)\b", ci_text)
+        self.assertIsNotNone(m_formula, "F-12: CI workflow must install explicit Homebrew python@X.Y formula")
+        declared_ver = m_formula.group(1)
+        self.assertEqual(declared_ver, "3.14", "F-12: CI workflow must install python@3.14 for the advertised 3.14 matrix column")
+        self.assertIn(f'$(brew --prefix python@{declared_ver})/libexec/bin', ci_text)
+
         # Verify PY_MATRIX_GUARD rejects a release-publication path-python3 entry that actually ran apple_py!
         m_mat = re.search(r"PY_MATRIX_GUARD'\n(.*?)\n\s*PY_MATRIX_GUARD\b", ci_text, re.S)
         self.assertIsNotNone(m_mat)
         mat_code = textwrap.dedent(m_mat.group(1))
         discovered = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "scripts" / "tests").glob("*.test.py"))
-        good_recs = [f"path-python3|full|{s}|/opt/homebrew/bin/python3.14" for s in discovered] + [
+        declared_path_py = f"/opt/homebrew/bin/python{declared_ver}"
+        good_recs = [f"path-python3|full|{s}|{declared_path_py}" for s in discovered] + [
             f"apple-python3|full|{s}|/usr/bin/python3" for s in discovered
         ]
         env_guard = _clean_git_env(
-            EXPECTED_PATH_PY_REAL="/opt/homebrew/bin/python3.14",
+            EXPECTED_PATH_PY_REAL=declared_path_py,
             EXPECTED_APPLE_PY_REAL="/usr/bin/python3",
+            EXPECTED_PATH_PY_VER=declared_ver,
+            EXPECTED_APPLE_PY_VER="3.9",
         )
         r_ok = subprocess.run([sys.executable, "-c", mat_code, *good_recs], cwd=ROOT, env=env_guard, capture_output=True, text=True)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
 
         bad_recs = [
-            f"path-python3|full|{s}|{'/usr/bin/python3' if s.endswith('release-publication.test.py') else '/opt/homebrew/bin/python3.14'}"
+            f"path-python3|full|{s}|{'/usr/bin/python3' if s.endswith('release-publication.test.py') else declared_path_py}"
             for s in discovered
         ] + [f"apple-python3|full|{s}|/usr/bin/python3" for s in discovered]
         r_bad = subprocess.run([sys.executable, "-c", mat_code, *bad_recs], cwd=ROOT, env=env_guard, capture_output=True, text=True)

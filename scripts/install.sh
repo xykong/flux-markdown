@@ -1834,7 +1834,7 @@ record_retained_stage_audit_dev() {
         return 1
     fi
     python3 - "$txn_path" "$sdir" "$sdir_id" "$target_app" "$retired_phase" "$clean_rc" "$owner_uid" "$tx_id" "$staged_id" "$bak_id" <<'PY_DEV_RETAINED_AUDIT'
-import json, os, re, sys, tempfile, time
+import errno, json, os, re, sys, tempfile, time
 txn_path, sdir, sdir_id, target_app, phase, clean_rc, owner_uid, tx_id, staged_id, bak_id = sys.argv[1:11]
 parent_dir = os.path.dirname(os.path.abspath(txn_path))
 base = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(sdir or "stage")).lstrip(".") or "stage"
@@ -1863,16 +1863,17 @@ try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(payload, sort_keys=True) + "\n")
         fh.flush()
+        if os.environ.get("FLUX_TEST_FAIL_RETAINED_STAGE_FILE_SYNC") == "1":
+            raise OSError(errno.EIO, "injected retained-stage file sync failure")
         os.fsync(fh.fileno())
     os.replace(tmp_path, record_path)
+    if os.environ.get("FLUX_TEST_FAIL_RETAINED_STAGE_DIR_SYNC") == "1":
+        raise OSError(errno.EIO, "injected retained-stage directory sync failure")
+    dfd = os.open(parent_dir, os.O_RDONLY)
     try:
-        dfd = os.open(parent_dir, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 except BaseException as exc:
     try:
         os.unlink(tmp_path)
@@ -3021,7 +3022,7 @@ reconcile_interrupted_install_txn() {
     fi
     local rec_exports=""
     if ! rec_exports=$(python3 - "$TXN_FILE" "$TARGET_APP" "$QL_USER_COMMIT_STATE_FILE" "$QUARANTINE_JOURNAL_FILE" <<'PY_TXN_REC'
-import ctypes, fcntl, json, os, plistlib, re, shutil, shlex, signal, stat, sys, tempfile, time
+import ctypes, errno, fcntl, json, os, plistlib, re, shutil, shlex, signal, stat, sys, tempfile, time
 from pathlib import Path
 
 txn_path, target_app, commit_state_path = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
@@ -3550,16 +3551,17 @@ if phase == "committed":
             with os.fdopen(fd_r, "w", encoding="utf-8") as fh_r:
                 fh_r.write(json.dumps(payload, sort_keys=True) + "\n")
                 fh_r.flush()
+                if os.environ.get("FLUX_TEST_FAIL_RETAINED_STAGE_FILE_SYNC") == "1":
+                    raise OSError(errno.EIO, "injected retained-stage file sync failure")
                 os.fsync(fh_r.fileno())
             os.replace(tmp_r, record_path)
+            if os.environ.get("FLUX_TEST_FAIL_RETAINED_STAGE_DIR_SYNC") == "1":
+                raise OSError(errno.EIO, "injected retained-stage directory sync failure")
+            dfd = os.open(parent_dir, os.O_RDONLY)
             try:
-                dfd = os.open(parent_dir, os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-            except OSError:
-                pass
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
         except BaseException as exc:
             try:
                 os.unlink(tmp_r)
@@ -3720,16 +3722,17 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
                     with os.fdopen(fd_r, "w", encoding="utf-8") as fh_r:
                         fh_r.write(json.dumps(payload, sort_keys=True) + "\n")
                         fh_r.flush()
+                        if os.environ.get("FLUX_TEST_FAIL_RETAINED_STAGE_FILE_SYNC") == "1":
+                            raise OSError(errno.EIO, "injected retained-stage file sync failure")
                         os.fsync(fh_r.fileno())
                     os.replace(tmp_r, record_path)
+                    if os.environ.get("FLUX_TEST_FAIL_RETAINED_STAGE_DIR_SYNC") == "1":
+                        raise OSError(errno.EIO, "injected retained-stage directory sync failure")
+                    dfd = os.open(parent_dir, os.O_RDONLY)
                     try:
-                        dfd = os.open(parent_dir, os.O_RDONLY)
-                        try:
-                            os.fsync(dfd)
-                        finally:
-                            os.close(dfd)
-                    except OSError:
-                        pass
+                        os.fsync(dfd)
+                    finally:
+                        os.close(dfd)
                 except BaseException as exc:
                     try:
                         os.unlink(tmp_r)
