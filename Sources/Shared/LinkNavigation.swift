@@ -119,7 +119,7 @@ enum LinkNavigation {
             }
             return
         }
-        guard let probeTicket = localProbeAdmission.tryAcquire() else {
+        guard let probeTicket = localProbeAdmission.tryAcquire(pathKey: "\(fileURL.standardizedFileURL.path)#\(trimmed)") else {
             DispatchQueue.main.async {
                 completion(.localProbeTimedOut(trimmed))
             }

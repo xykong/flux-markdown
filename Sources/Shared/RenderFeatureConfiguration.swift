@@ -615,7 +615,7 @@ final class HostFileMonitor {
     ) {
         let targetGen = expectedGeneration ?? monitorGeneration
         guard !isPollProbeInFlight, monitorGeneration == targetGen, isStillActive() else { return }
-        guard let pollTicket = pollAdmission.tryAcquire() else {
+        guard let pollTicket = pollAdmission.tryAcquire(pathKey: url.standardizedFileURL.path) else {
             if !unavailableNotifiedInGeneration {
                 unavailableNotifiedInGeneration = true
                 onPollUnavailable?()

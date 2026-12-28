@@ -185,12 +185,12 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private func tryAcquirePhysicalReadSlotLocked(for generation: Int, groupID: UUID) -> Bool {
         guard isGenerationLiveLocked(generation) else { return false }
-        guard stalledPhysicalReadCount < maxStalledPhysicalReads else { return false }
-        // Allow up to `maxConcurrentPhysicalReads` (4) concurrent physical reads globally, PLUS
-        // at most 1 reserve slot (hard ceiling = maxConcurrentPhysicalReads + 1 = 5) for a live
-        // generation when all 4 normal slots are occupied by stalled retired reads so repeated
-        // generation rotations can never accumulate unbounded physical workers (Q13-10, Q17-08, Q18-08, Q23-11, R51 Q-01).
-        if activePhysicalReadCount < maxConcurrentPhysicalReads {
+        // Allow up to `maxConcurrentPhysicalReads` (4) concurrent physical reads globally while
+        // the stalled quarantine has headroom, PLUS a per-generation healthy reserve slot (hard
+        // active ceiling = maxConcurrentPhysicalReads + 1 = 5) that remains available even when
+        // `stalledPhysicalReadCount >= maxStalledPhysicalReads` so a saturated hung volume never
+        // globally starves healthy images in a live or newly rotated generation (Q13-10, Q17-08, R51 Q-01, R52 Q-02).
+        if stalledPhysicalReadCount < maxStalledPhysicalReads && activePhysicalReadCount < maxConcurrentPhysicalReads {
             activePhysicalReadCount += 1
             activePhysicalReadsByGeneration[generation, default: 0] += 1
             physicalReadSlotTokensByGroup[groupID] = PhysicalReadSlotToken(generation: generation)

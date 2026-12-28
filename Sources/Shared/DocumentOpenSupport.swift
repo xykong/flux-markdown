@@ -305,7 +305,11 @@ enum DocumentOpenSupport {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
-            guard let ticket = resolutionAdmission.acquire(until: deadline, isCancelled: isExpiredOrSettled) else {
+            guard let ticket = resolutionAdmission.acquire(
+                until: deadline,
+                pathKey: url.standardizedFileURL.path,
+                isCancelled: isExpiredOrSettled
+            ) else {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
@@ -376,7 +380,11 @@ enum DocumentOpenSupport {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
-            guard let ticket = resolutionAdmission.acquire(until: deadline, isCancelled: isExpiredOrSettled) else {
+            guard let ticket = resolutionAdmission.acquire(
+                until: deadline,
+                pathKey: url.standardizedFileURL.path,
+                isCancelled: isExpiredOrSettled
+            ) else {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }

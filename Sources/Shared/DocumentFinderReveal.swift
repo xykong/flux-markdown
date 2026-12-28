@@ -76,7 +76,7 @@ enum DocumentFinderReveal {
             }
             return
         }
-        guard let probeTicket = probeAdmission.tryAcquire() else {
+        guard let probeTicket = probeAdmission.tryAcquire(pathKey: url.standardizedFileURL.path) else {
             let busyErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
             DispatchQueue.main.async {
                 guard isCurrent() else { return }

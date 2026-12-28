@@ -3778,15 +3778,20 @@ enum PreviewFileReader {
 
 /// Separates active logical probe admission from timed-out physical workers still blocked in the
 /// filesystem, preventing stalled mounted volumes from permanently starving healthy paths while
-/// enforcing a hard ceiling on quarantined physical workers (R51 Q-01).
+/// enforcing a hard ceiling on quarantined physical workers and reserving a serialized healthy
+/// lane for unrelated paths when quarantine is saturated (R51 Q-01, R52 Q-01).
 final class BoundedProbeAdmission: @unchecked Sendable {
     final class Ticket: @unchecked Sendable {
         fileprivate enum State { case active, retiredStalled, completed }
         fileprivate var state: State = .active
+        fileprivate let isReserve: Bool
+        fileprivate let pathKey: String?
         fileprivate weak var owner: BoundedProbeAdmission?
 
-        fileprivate init(owner: BoundedProbeAdmission) {
+        fileprivate init(owner: BoundedProbeAdmission, isReserve: Bool, pathKey: String?) {
             self.owner = owner
+            self.isReserve = isReserve
+            self.pathKey = pathKey
         }
 
         /// Moves this ticket from active admission into the bounded stalled quarantine when its
@@ -3806,7 +3811,9 @@ final class BoundedProbeAdmission: @unchecked Sendable {
     private let maxActive: Int
     private let maxStalledTotal: Int
     private var activeCount = 0
+    private var reserveActiveCount = 0
     private var stalledCount = 0
+    private var stalledByPath: [String: Int] = [:]
 
     init(maxActive: Int, maxStalledTotal: Int? = nil) {
         self.maxActive = max(1, maxActive)
@@ -3816,25 +3823,44 @@ final class BoundedProbeAdmission: @unchecked Sendable {
     var counts: (active: Int, stalled: Int) {
         condition.lock()
         defer { condition.unlock() }
-        return (activeCount, stalledCount)
+        return (activeCount + reserveActiveCount, stalledCount)
     }
 
-    func tryAcquire() -> Ticket? {
+    private func tryAcquireLocked(pathKey: String?) -> Ticket? {
+        if activeCount < maxActive && stalledCount < maxStalledTotal {
+            activeCount += 1
+            return Ticket(owner: self, isReserve: false, pathKey: pathKey)
+        }
+        // R52 Q-01: When the stalled quarantine is saturated, keep a single serialized healthy
+        // reserve lane open for paths that do NOT already have a stalled worker so healthy opens,
+        // links, Finder reveals, and monitor polls are never permanently starved.
+        if stalledCount >= maxStalledTotal && reserveActiveCount == 0 {
+            if let pathKey, (stalledByPath[pathKey] ?? 0) > 0 {
+                return nil
+            }
+            reserveActiveCount += 1
+            return Ticket(owner: self, isReserve: true, pathKey: pathKey)
+        }
+        return nil
+    }
+
+    func tryAcquire(pathKey: String? = nil) -> Ticket? {
         condition.lock()
         defer { condition.unlock() }
-        guard activeCount < maxActive && stalledCount < maxStalledTotal else { return nil }
-        activeCount += 1
-        return Ticket(owner: self)
+        return tryAcquireLocked(pathKey: pathKey)
     }
 
-    func acquire(until deadline: DispatchTime, isCancelled: () -> Bool = { false }) -> Ticket? {
+    func acquire(
+        until deadline: DispatchTime,
+        pathKey: String? = nil,
+        isCancelled: () -> Bool = { false }
+    ) -> Ticket? {
         condition.lock()
         defer { condition.unlock() }
         while true {
             if isCancelled() { return nil }
-            if activeCount < maxActive && stalledCount < maxStalledTotal {
-                activeCount += 1
-                return Ticket(owner: self)
+            if let ticket = tryAcquireLocked(pathKey: pathKey) {
+                return ticket
             }
             let nowNanos = DispatchTime.now().uptimeNanoseconds
             let deadlineNanos = deadline.uptimeNanoseconds
@@ -3851,8 +3877,15 @@ final class BoundedProbeAdmission: @unchecked Sendable {
         condition.lock()
         if ticket.state == .active {
             ticket.state = .retiredStalled
-            activeCount = max(0, activeCount - 1)
+            if ticket.isReserve {
+                reserveActiveCount = max(0, reserveActiveCount - 1)
+            } else {
+                activeCount = max(0, activeCount - 1)
+            }
             stalledCount += 1
+            if let key = ticket.pathKey {
+                stalledByPath[key, default: 0] += 1
+            }
             condition.broadcast()
         }
         condition.unlock()
@@ -3863,11 +3896,23 @@ final class BoundedProbeAdmission: @unchecked Sendable {
         switch ticket.state {
         case .active:
             ticket.state = .completed
-            activeCount = max(0, activeCount - 1)
+            if ticket.isReserve {
+                reserveActiveCount = max(0, reserveActiveCount - 1)
+            } else {
+                activeCount = max(0, activeCount - 1)
+            }
             condition.broadcast()
         case .retiredStalled:
             ticket.state = .completed
             stalledCount = max(0, stalledCount - 1)
+            if let key = ticket.pathKey {
+                let rem = (stalledByPath[key] ?? 1) - 1
+                if rem <= 0 {
+                    stalledByPath.removeValue(forKey: key)
+                } else {
+                    stalledByPath[key] = rem
+                }
+            }
             condition.broadcast()
         case .completed:
             break

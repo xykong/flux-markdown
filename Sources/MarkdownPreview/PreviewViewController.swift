@@ -880,22 +880,26 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return true
         }
 
-        func cancelAndTakeWaiter() -> UUID? {
+        func cancelAndTakeState() -> (waiterID: UUID?, runningToken: UUID?) {
             lock.lock()
             defer { lock.unlock() }
             cancelled = true
-            let current = waiterID
+            let currentWaiter = waiterID
+            let currentToken = grantedToken
             waiterID = nil
-            return current
+            grantedToken = nil
+            return (currentWaiter, currentToken)
         }
 
         func timeOutAndTakeState() -> (waiterID: UUID?, runningToken: UUID?) {
             lock.lock()
             defer { lock.unlock() }
             cancelled = true
-            let current = waiterID
+            let currentWaiter = waiterID
+            let currentToken = grantedToken
             waiterID = nil
-            return (current, grantedToken)
+            grantedToken = nil
+            return (currentWaiter, currentToken)
         }
     }
     internal static var maxPhysicalImageAnalysesGlobalForTesting: Int? {
@@ -1446,10 +1450,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             activeImageAnalysisWaiterID = nil
             PhysicalImageAnalysisLimiter.shared.cancelWaiter(waiterID)
         }
-        if let trackedWaiterID = activeImageAnalysisSlotTracker?.cancelAndTakeWaiter() {
-            PhysicalImageAnalysisLimiter.shared.cancelWaiter(trackedWaiterID)
+        if let tracker = activeImageAnalysisSlotTracker {
+            activeImageAnalysisSlotTracker = nil
+            let (trackedWaiterID, runningToken) = tracker.cancelAndTakeState()
+            if let trackedWaiterID {
+                PhysicalImageAnalysisLimiter.shared.cancelWaiter(trackedWaiterID)
+            }
+            // R52 Q-03: Transfer any superseded in-flight physical slot to timed-out state so
+            // repeated document switches over a hung volume never hide stalled blockers from
+            // subsequent healthy documents while physical release remains owned by worker defer.
+            if let runningToken {
+                PhysicalImageAnalysisLimiter.shared.markTimedOut(runningToken)
+            }
         }
-        activeImageAnalysisSlotTracker = nil
         activeImageAnalysisCancelToken?.cancel()
         activeImageAnalysisCancelToken = nil
         let settle = imageAnalysisOutcomeSettlement
@@ -7031,8 +7044,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         break
                     }
                     if analysisCancelToken.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion) {
-                        if let w = slotTracker.cancelAndTakeWaiter() {
+                        let (w, tok) = slotTracker.cancelAndTakeState()
+                        if let w {
                             PhysicalImageAnalysisLimiter.shared.cancelWaiter(w)
+                        }
+                        if let tok {
+                            PhysicalImageAnalysisLimiter.shared.markTimedOut(tok)
                         }
                         return
                     }
@@ -7044,8 +7061,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                               self.webViewEpoch == capturedWebViewEpoch,
                               self.renderVersion.isCurrent(capturedRenderVersion),
                               self.currentURL == capturedURL else {
-                            if let w = slotTracker.cancelAndTakeWaiter() {
+                            let (w, tok) = slotTracker.cancelAndTakeState()
+                            if let w {
                                 PhysicalImageAnalysisLimiter.shared.cancelWaiter(w)
+                            }
+                            if let tok {
+                                PhysicalImageAnalysisLimiter.shared.markTimedOut(tok)
                             }
                             return
                         }
