@@ -37,9 +37,9 @@ private final class QS43MockSchemeTask: NSObject, WKURLSchemeTask {
 final class Round43SharedAndQuickLookTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r43-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r43-shared")
         PrivateFileWriter.beforeReplaceExchangeHookForTesting = nil
         PrivateFileWriter.rollbackSwapHookForTesting = nil
         PrivateFileWriter.preserveDisplacedHookForTesting = nil

@@ -495,7 +495,7 @@ class Round40ScriptsHardeningTests(unittest.TestCase):
             "prerelease": False,
             "target_commitish": "master",
             "body": "![Banner](https://example.com/art.webp)\n\n### Fixed\n- Original fix.\n",
-            "assets": [{"id": 1, "name": "FluxMarkdown.dmg", "size": 100, "digest": "sha256:abc"}],
+            "assets": [{"id": 1, "name": "FluxMarkdown.dmg", "size": 100, "digest": "sha256:" + "a" * 64}],
         }
 
         for label, bad_notes in (("empty", ""), ("whitespace-only", "   \n\t \n  ")):

@@ -2585,7 +2585,7 @@ PY_CHK_PENDING_RETIRE
             echo "⚠️  Remote tap already matches v$VERSION, but bound pending manual handoff $PENDING_MANUAL_FILE still requires verified receipt & checkpoint finalization." >&2
             echo "   Preserving $PENDING_MANUAL_FILE untouched. Complete guarded finalization with:" >&2
             print_manual_commands >&2
-            exit 2
+            exit 6
         fi
     else
         remove_pending_manual_if_unchanged

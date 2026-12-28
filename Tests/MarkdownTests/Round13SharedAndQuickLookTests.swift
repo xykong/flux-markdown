@@ -25,9 +25,9 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var isolatedDefaultSuites: [String] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r13-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r13-shared")
         ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
         ErrorFeedback.quickLookReportSenderForTesting = nil
         IncidentNotice.copyReportWriter = nil

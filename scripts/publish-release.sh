@@ -75,16 +75,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/release-repo-guard.sh
 source "$SCRIPT_DIR/release-repo-guard.sh"
 
-# B32-04: Reject non-default GIT_INDEX_FILE upfront BEFORE any inspection, recovery, or ref updates!
-require_default_git_index_for_repo "$PWD" "release publication"
-
-# B24-18, B25-05, B25-19, B26-01, B26-19: Guarded checkpoint finalization for manual Homebrew tap completion (--resume-manual).
-# Enforces canonical xykong/homebrew-tap policy, verifies live canonical remote readback BEFORE
-# advancing the formal publication checkpoint, holds both checkout + version release locks, and
-# revalidates manifest/receipt/checkpoint bytes under writer locks immediately before committing!
+# R45 F-03: Bind publication and finalization strictly to their own unredirected checkout
+# BEFORE directory creation, locking, status writes, or appcast marker reconciliation!
 if [ "$PUBLISH_MODE" = "finalize-homebrew" ]; then
     REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
     cd "$REPO_ROOT"
+    require_unredirected_release_checkout "$REPO_ROOT" "Homebrew checkpoint finalization"
     if ! [[ "$FINALIZE_HOMEBREW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "❌ Invalid version for --finalize-homebrew: '$FINALIZE_HOMEBREW_VERSION'" >&2
         exit 1
@@ -385,6 +381,10 @@ PY_FINALIZE_HB
     exit 0
 fi
 
+# R45 F-03: Reject redirected Git env vars and cross-checkout publication BEFORE creating
+# build/artifacts, acquiring locks, writing status, or reconciling appcast recovery journals!
+require_unredirected_release_checkout "$SCRIPT_DIR/.." "release publication"
+
 mkdir -p build/artifacts
 STATE_FILE="build/artifacts/publication-status.txt"
 VERSIONED_STATE_FILE=""
@@ -682,6 +682,10 @@ on_exit() {
                 HOMEBREW_CHANNEL_STATUS="preflight-failed"
                 record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=5)" 1
                 echo "GitHub and Sparkle are complete; Homebrew updater failed preflight validation (e.g. version mismatch) without modifying the tap (exit 5)." >&2
+            elif [ "$code" -eq 6 ]; then
+                HOMEBREW_CHANNEL_STATUS="pending-manual-finalization"
+                record "github=complete sparkle=complete homebrew=pending-manual-finalization (v$NEW_FULL_VERSION, exit=6)" 1
+                echo "GitHub and Sparkle are complete; Homebrew tap remote already matches v$NEW_FULL_VERSION, but the bound pending manual handoff still requires guarded receipt & checkpoint finalization. Run: ./scripts/update-homebrew-cask.sh --resume-manual \"$NEW_FULL_VERSION\" (exit 6)." >&2
             else
                 record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)" 1
                 echo "Publication incomplete at $STAGE (exit $code). Fix the error and rerun scripts/publish-release.sh; existing assets will be verified." >&2

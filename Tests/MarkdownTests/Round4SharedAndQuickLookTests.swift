@@ -115,7 +115,7 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         // Isolate all global preference, update-diagnostics, Quick Look, and attachment providers (B9-05).
-        iso = TestEnvironmentIsolationGuard(label: "r4-s2")
+        iso = try TestEnvironmentIsolationGuard(label: "r4-s2")
     }
 
     override func tearDownWithError() throws {

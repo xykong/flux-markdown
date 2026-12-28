@@ -11,9 +11,9 @@ final class Round8SharedAndQuickLookTests: XCTestCase {
     private var savedAlertPresenter: ((ErrorIncident, String?, String?, (() -> Void)?) -> Void)?
     private var savedCopyWriter: ((String) -> Bool)?
 
-    override func setUp() {
-        super.setUp()
-        iso = TestEnvironmentIsolationGuard(label: "r8-ql")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        iso = try TestEnvironmentIsolationGuard(label: "r8-ql")
         savedQLPrefProvider = PreviewViewController.defaultAppearancePreferencesProvider
         savedQLLocBootstrapper = PreviewViewController.localizationBootstrapper
         savedAlertPresenter = ErrorFeedback.alertPresenterForTesting

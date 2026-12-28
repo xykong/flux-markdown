@@ -40,18 +40,18 @@ final class Round8HostAppTests: XCTestCase {
 
     private var rootDir: URL { iso.rootDirectory }
 
-    private func makeIsolatedDefaults() -> UserDefaults {
+    private func makeIsolatedDefaults() throws -> UserDefaults {
         let suite = "flux.test.r8host.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suite) else {
-            preconditionFailure("Failed to create isolated UserDefaults suite \(suite); refusing fallback to shared process domain")
+            throw TestEnvironmentIsolationGuard.IsolationSetupError.defaultsSuiteUnavailable(suite)
         }
         extraDefaultSuites.append(suite)
         return defaults
     }
 
-    override func setUp() {
-        super.setUp()
-        iso = TestEnvironmentIsolationGuard(label: "r8-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        iso = try TestEnvironmentIsolationGuard(label: "r8-host")
         savedAlertPresenter = ErrorFeedback.alertPresenterForTesting
         ErrorFeedback.clearHistory()
     }
@@ -938,7 +938,7 @@ final class Round8HostAppTests: XCTestCase {
             file: file,
             session: makeMockSession(),
             openURL: { _ in true },
-            defaults: makeIsolatedDefaults(),
+            defaults: try makeIsolatedDefaults(),
             attachmentJobsProvider: { [] }
         )
         controller.beforePersistWriteHook = {
@@ -1069,7 +1069,7 @@ final class Round8HostAppTests: XCTestCase {
         let controller = FeedbackFollowUpController(
             file: file,
             session: makeMockSession(),
-            defaults: makeIsolatedDefaults(),
+            defaults: try makeIsolatedDefaults(),
             attachmentJobsProvider: { [] }
         )
         XCTAssertEqual(controller.state.reports.first?.issue?.number, 10)
@@ -1148,7 +1148,7 @@ final class Round8HostAppTests: XCTestCase {
             try st.associate(incident: inc, candidates: [FeedbackIssue(number: 50, title: "T", body: "Incident: \(inc.uuidString)", author: "u", createdAt: t0)], manual: true)
             try st.save(to: f)
             configureComments(total: 1999, includeLinkHeader: false)
-            let c = FeedbackFollowUpController(file: f, session: makeMockSession(), defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
+            let c = FeedbackFollowUpController(file: f, session: makeMockSession(), defaults: try makeIsolatedDefaults(), attachmentJobsProvider: { [] })
             c.refresh(force: true)
             let ok1999 = await waitUntilAsync(timeout: 5.0) { c.state.reports.first?.lastReplyDate == t0.addingTimeInterval(1999) }
             XCTAssertTrue(ok1999)
@@ -1164,7 +1164,7 @@ final class Round8HostAppTests: XCTestCase {
             try st.associate(incident: inc, candidates: [FeedbackIssue(number: 51, title: "T", body: "Incident: \(inc.uuidString)", author: "u", createdAt: t0)], manual: true)
             try st.save(to: f)
             configureComments(total: 2000, includeLinkHeader: false)
-            let c = FeedbackFollowUpController(file: f, session: makeMockSession(), defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
+            let c = FeedbackFollowUpController(file: f, session: makeMockSession(), defaults: try makeIsolatedDefaults(), attachmentJobsProvider: { [] })
             c.refresh(force: true)
             let ok2000 = await waitUntilAsync(timeout: 5.0) {
                 c.state.reports.first?.lastReplyDate == t0.addingTimeInterval(2000)
@@ -1183,7 +1183,7 @@ final class Round8HostAppTests: XCTestCase {
             try st.associate(incident: inc, candidates: [FeedbackIssue(number: 52, title: "T", body: "Incident: \(inc.uuidString)", author: "u", createdAt: t0)], manual: true)
             try st.save(to: f)
             configureComments(total: 2001, includeLinkHeader: true)
-            let c = FeedbackFollowUpController(file: f, session: makeMockSession(), defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
+            let c = FeedbackFollowUpController(file: f, session: makeMockSession(), defaults: try makeIsolatedDefaults(), attachmentJobsProvider: { [] })
             c.refresh(force: true)
             let okPass1 = await waitUntilAsync(timeout: 5.0) {
                 c.state.reports.first?.lastReplyDate == t0.addingTimeInterval(2000)
@@ -1220,7 +1220,7 @@ final class Round8HostAppTests: XCTestCase {
         let file = iso.rootDirectory.appendingPathComponent("h8-19.json")
         let mockSession = makeMockSession()
         defer { mockSession.invalidateAndCancel() }
-        let followUp = FeedbackFollowUpController(file: file, session: mockSession, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
+        let followUp = FeedbackFollowUpController(file: file, session: mockSession, defaults: try makeIsolatedDefaults(), attachmentJobsProvider: { [] })
         let draft = GeneralFeedbackDraftStore()
         let firstIncident = draft.trackingIncident
 
@@ -1258,7 +1258,7 @@ final class Round8HostAppTests: XCTestCase {
         let controller = FeedbackFollowUpController(
             file: file,
             session: mockSession,
-            defaults: makeIsolatedDefaults(),
+            defaults: try makeIsolatedDefaults(),
             attachmentJobsProvider: {
                 scanRanOnMain = Thread.isMainThread
                 enteredJobsScan.signal()
@@ -1412,7 +1412,7 @@ final class Round8HostAppTests: XCTestCase {
         }
         Round8MockGitHubProtocol.lock.unlock()
 
-        let controller = FeedbackFollowUpController(file: file, session: failSession, defaults: makeIsolatedDefaults())
+        let controller = FeedbackFollowUpController(file: file, session: failSession, defaults: try makeIsolatedDefaults())
         controller.attachmentClientProvider = { FeedbackAttachmentClient(configuration: failConfig) }
 
         controller.deleteAttachmentJob(job)
@@ -1579,7 +1579,7 @@ final class Round8HostAppTests: XCTestCase {
     // MARK: - H8-33: Mounted document URL change updates restoration target without background hijack
 
     func testH8_33_MountedDocumentURLChangeUpdatesRestorationWithoutBackgroundHijack() throws {
-        let defaults = makeIsolatedDefaults()
+        let defaults = try makeIsolatedDefaults()
         let manager = UpdateRestorationManager(store: defaults)
         let fileA = iso.rootDirectory.appendingPathComponent("a.md")
         let fileB = iso.rootDirectory.appendingPathComponent("b.md")

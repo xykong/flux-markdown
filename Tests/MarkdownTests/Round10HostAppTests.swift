@@ -116,10 +116,10 @@ final class Round10HostAppTests: XCTestCase {
     private var tempDirs: [URL] = []
     private var userDefaultsSuites: [String] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
         // Install shared isolation guard BEFORE any controller/incident construction (B11-02).
-        isolation = TestEnvironmentIsolationGuard(label: "r10-host")
+        isolation = try TestEnvironmentIsolationGuard(label: "r10-host")
     }
 
     override func tearDown() {

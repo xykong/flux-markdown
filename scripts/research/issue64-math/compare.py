@@ -7,12 +7,21 @@ EXPECTED_VIEWPORT = [960, 900]
 EXPECTED_ZOOM = 1.0
 EXPECTED_THEME = 'system'
 EXPECTED_WARM_SIZES = ('13', '100', '1000')
-probe_env = dict(
-    os.environ,
-    FLUX_MATH_PROBE_WIDTH=str(EXPECTED_VIEWPORT[0]),
-    FLUX_MATH_PROBE_ZOOM='1',
-    FLUX_MATH_PROBE_THEME=EXPECTED_THEME,
-)
+
+
+def build_probe_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """R45 F-19: Strip all inherited FLUX_MATH_PROBE_* variables (such as CLOSE_WAIT or SNAPSHOT)
+    before applying explicit comparison inputs so unrelated probe sessions never skew timings
+    or overwrite external snapshot images."""
+    src = os.environ if base_env is None else base_env
+    cleaned = {k: v for k, v in src.items() if not k.startswith('FLUX_MATH_PROBE_')}
+    cleaned['FLUX_MATH_PROBE_WIDTH'] = str(EXPECTED_VIEWPORT[0])
+    cleaned['FLUX_MATH_PROBE_ZOOM'] = '1'
+    cleaned['FLUX_MATH_PROBE_THEME'] = EXPECTED_THEME
+    return cleaned
+
+
+probe_env = build_probe_env()
 
 
 def _reject_nonfinite(token: str):

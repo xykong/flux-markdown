@@ -49,9 +49,9 @@ final class Round41SharedAndQuickLookTests: XCTestCase {
     private var isolatedDefaultSuites: [String] = []
     private var chmodRestoreURLs: [URL] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r41-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r41-shared")
         QS41AttachmentURLProtocol.setHandler(nil)
         PrivateFileWriter.beforeReplaceExchangeHookForTesting = nil
         PrivateFileWriter.rollbackSwapHookForTesting = nil

@@ -19,9 +19,9 @@ private final class R12UsageURLProtocol: URLProtocol {
 final class Round12SharedAndQuickLookTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r12-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r12-shared")
         IncidentNotice.copyReportWriter = nil
         IncidentNotice.saveReportDestinationProvider = nil
         IncidentNotice.saveReportFileWriterForTesting = nil

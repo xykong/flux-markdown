@@ -401,8 +401,15 @@ class Round44ScriptsHardeningTests(unittest.TestCase):
                     # Durable capture + pending flag MUST survive, and immediate recovery restores viewer!
                     r_pk_fail = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=30)
                     self.assertNotEqual(r_pk_fail.returncode, 0)
-                    self.assertTrue((stage_dir / "superseded-live-roles.json").is_file(), f"F-01 ({variant}): Durable superseded-live-roles.json must be retained on pluginkit failure")
                     txn_mid = json.loads(txn_file.read_text(encoding="utf-8"))
+                    sup_roles_path = Path(str(txn_mid.get("superseded_live_roles_file") or ""))
+                    self.assertTrue(
+                        sup_roles_path.is_file()
+                        and sup_roles_path.parent.resolve() == stage_dir.resolve()
+                        and sup_roles_path.name.startswith("superseded-live-roles-")
+                        and sup_roles_path.name.endswith(".json"),
+                        f"F-01 ({variant}): Durable transaction-specific superseded-live-roles snapshot must be retained inside stage_dir on pluginkit failure (got {sup_roles_path!r})",
+                    )
                     self.assertTrue(txn_mid.get("superseded_live_roles_pending"), f"F-01 ({variant}): superseded_live_roles_pending must remain true")
                     self.assertEqual(
                         json.loads(roles_file.read_text(encoding="utf-8"))["net.daringfireball.markdown"]["viewer"],

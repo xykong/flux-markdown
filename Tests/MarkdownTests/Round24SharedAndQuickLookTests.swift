@@ -9,9 +9,9 @@ final class Round24SharedAndQuickLookTests: XCTestCase {
     private var isolatedDefaultSuites: [String] = []
     private var openedWindows: [IncidentReportWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r24-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r24-shared")
         ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
         ErrorFeedback.quickLookReportSenderForTesting = nil
         ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil

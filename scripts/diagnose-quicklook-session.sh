@@ -1382,25 +1382,69 @@ finish(){
  bytes=$(/usr/bin/stat -f %z "$raw/events.jsonl" 2>/dev/null || echo 0)
  [ "$bytes" -lt 4194304 ] || stream_state=output-limit
  capture config 8 /usr/bin/osascript -l JavaScript -e 'function run(a){return JSON.stringify({expectedExecutable:a[0],version:a[1],build:a[2],selfToken:a[3],finderToken:a[4],observed:a[5],stream:a[6],selfTest:a[7],baselinePath:a[8],samplesPath:a[9],macOS:a[10],architecture:a[11],baselineState:a[12],baselineExit:a[13],streamExit:a[14],streamQuiesced:a[15]});}' "$ext" "$version" "$build" "$self_token" "$finder_token" "$observed" "$stream_state" "$self_state" "$raw/baseline.txt" "$raw/processes.txt" "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/uname -m)" "$baseline_state" "$baseline_exit" "$stream_exit" "$stream_quiesced" || :
- # B26-22: Stage report.json in a private temporary file, check BOTH summary & copy exit status,
- # verify byte equality & valid JSON format BEFORE atomic rename, and on any failure publish an
- # explicit unavailable record + collection-health marker (never archiving a partial prefix)!
+ # B26-22 & R45 F-10: Start the shared finalization deadline & unresolved PGID ledger BEFORE
+ # summary production/copy/validation so hanging shims (e.g. FLUX_CP_BIN, osascript, summarizer)
+ # are supervised with bounded process-group cleanup under FLUX_PACKAGING_TIMEOUT_MS!
+ local zip_tmp="$output/shareable.zip.tmp"
+ local pkg_pgid_file="$raw/packaging-unresolved-pgids.txt"
+ local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
+ local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
+ local zip_create_rc=0 zip_verify_rc=0 zip_unresolved=0
+ /bin/rm -f "$zip_tmp" "$pkg_pgid_file"
+ export FLUX_PKG_UNRESOLVED_PGID_FILE="$pkg_pgid_file"
  local report_tmp="$raw/report.json.staged.$$"
  local unavail_tmp="$raw/report.unavail.staged.$$"
  local summary_ready=0
+ local sum_prod_rc=0 sum_cp_rc=0 sum_cmp_rc=0 sum_val_rc=0
  /bin/rm -f "$report_tmp" "$unavail_tmp"
- if capture summary 10 /bin/bash "$0" --summarize "$raw/events.jsonl" "$raw/config.txt"; then
-  if "${FLUX_CP_BIN:-/bin/cp}" "$raw/summary.txt" "$report_tmp" \
-   && [ -s "$report_tmp" ] \
-   && /usr/bin/cmp -s "$raw/summary.txt" "$report_tmp" \
-   && /usr/bin/osascript -l JavaScript -e 'ObjC.import("Foundation"); function run(a){ var d=$.NSData.dataWithContentsOfFile(a[0]); if(!d||d.isNil()) throw new Error("read"); var s=$.NSString.alloc.initWithDataEncoding(d,$.NSUTF8StringEncoding); if(!s||s.isNil()) throw new Error("utf8"); var o=JSON.parse(ObjC.unwrap(s)); if(!o||typeof o!=="object"||Array.isArray(o)) throw new Error("obj"); return "ok"; }' "$report_tmp" >/dev/null 2>&1 \
-   && /bin/mv -f "$report_tmp" "$safe/report.json"; then
-   summary_ready=1
-  else
-   /bin/rm -f "$report_tmp"
+ run_packaging_step_bounded "$pkg_dl_ms" "$raw/summary.txt" /bin/bash "$0" --summarize "$raw/events.jsonl" "$raw/config.txt" || sum_prod_rc=$?
+ if [ "$sum_prod_rc" -eq 123 ]; then
+  printf 'archive-forced-cleanup=yes stage=summary-produce\n' >> "$raw/archive-health.txt"
+ fi
+ if [ "$sum_prod_rc" -eq 125 ]; then
+  zip_unresolved=1
+  printf 'archive-unresolved-owner=yes stage=summary-produce\n' >> "$raw/archive-health.txt"
+  printf 'summary-producer-unresolved=yes\n' >> "$safe/collection-health.txt"
+ fi
+ if [ "$sum_prod_rc" -eq 0 ]; then
+  run_packaging_step_bounded "$pkg_dl_ms" "" "${FLUX_CP_BIN:-/bin/cp}" "$raw/summary.txt" "$report_tmp" || sum_cp_rc=$?
+  if [ "$sum_cp_rc" -eq 123 ]; then printf 'archive-forced-cleanup=yes stage=summary-copy\n' >> "$raw/archive-health.txt"; fi
+  if [ "$sum_cp_rc" -eq 125 ]; then
+   zip_unresolved=1
+   printf 'archive-unresolved-owner=yes stage=summary-copy\n' >> "$raw/archive-health.txt"
+   printf 'summary-stage-unresolved=yes\n' >> "$safe/collection-health.txt"
+  elif [ "$sum_cp_rc" -eq 0 ] && [ -s "$report_tmp" ]; then
+   run_packaging_step_bounded "$pkg_dl_ms" "" /usr/bin/cmp -s "$raw/summary.txt" "$report_tmp" || sum_cmp_rc=$?
+   if [ "$sum_cmp_rc" -eq 123 ]; then printf 'archive-forced-cleanup=yes stage=summary-cmp\n' >> "$raw/archive-health.txt"; fi
+   if [ "$sum_cmp_rc" -eq 125 ]; then
+    zip_unresolved=1
+    printf 'archive-unresolved-owner=yes stage=summary-cmp\n' >> "$raw/archive-health.txt"
+    printf 'summary-stage-unresolved=yes\n' >> "$safe/collection-health.txt"
+   elif [ "$sum_cmp_rc" -eq 0 ]; then
+    run_packaging_step_bounded "$pkg_dl_ms" "" /usr/bin/osascript -l JavaScript -e 'ObjC.import("Foundation"); function run(a){ var d=$.NSData.dataWithContentsOfFile(a[0]); if(!d||d.isNil()) throw new Error("read"); var s=$.NSString.alloc.initWithDataEncoding(d,$.NSUTF8StringEncoding); if(!s||s.isNil()) throw new Error("utf8"); var o=JSON.parse(ObjC.unwrap(s)); if(!o||typeof o!=="object"||Array.isArray(o)) throw new Error("obj"); return "ok"; }' "$report_tmp" || sum_val_rc=$?
+    if [ "$sum_val_rc" -eq 123 ]; then printf 'archive-forced-cleanup=yes stage=summary-validate\n' >> "$raw/archive-health.txt"; fi
+    if [ "$sum_val_rc" -eq 125 ]; then
+     zip_unresolved=1
+     printf 'archive-unresolved-owner=yes stage=summary-validate\n' >> "$raw/archive-health.txt"
+     printf 'summary-stage-unresolved=yes\n' >> "$safe/collection-health.txt"
+    elif [ "$sum_val_rc" -eq 0 ] && /bin/mv -f "$report_tmp" "$safe/report.json"; then
+     summary_ready=1
+    fi
+   fi
+  fi
+  if [ "$summary_ready" -ne 1 ]; then
+   if [ "$sum_cp_rc" -ne 125 ] && [ "$sum_cmp_rc" -ne 125 ] && [ "$sum_val_rc" -ne 125 ]; then
+    /bin/rm -f "$report_tmp"
+   fi
+   if [ "$sum_cp_rc" -eq 124 ] || [ "$sum_cmp_rc" -eq 124 ] || [ "$sum_val_rc" -eq 124 ]; then
+    printf 'summary-stage-timeout=yes\n' >> "$safe/collection-health.txt"
+   fi
    printf 'summary-stage-failed=yes\n' >> "$safe/collection-health.txt"
   fi
  else
+  if [ "$sum_prod_rc" -eq 124 ]; then
+   printf 'summary-producer-timeout=yes\n' >> "$safe/collection-health.txt"
+  fi
   printf 'summary-producer-failed=yes\n' >> "$safe/collection-health.txt"
  fi
  if [ "$summary_ready" -ne 1 ]; then
@@ -1421,15 +1465,8 @@ A rendered stage verifies fixture DOM, not physical screen presentation; the obs
 Raw logs, paths, document content and credentials are excluded. Raw evidence remains in the local raw folder; do not upload it.
 No report has been sent. GitHub requires sign-in and a final user submission. Keep this folder if upload fails and retry attaching the same ZIP.
 TXT
- local zip_tmp="$output/shareable.zip.tmp"
- local pkg_pgid_file="$raw/packaging-unresolved-pgids.txt"
- local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
- local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
- /bin/rm -f "$zip_tmp" "$pkg_pgid_file"
- export FLUX_PKG_UNRESOLVED_PGID_FILE="$pkg_pgid_file"
  # B9-55, B15-20, B15-26, B25-32, B34-10: Supervise BOTH zip creation and full verification under ONE shared
  # absolute monotonic deadline, preserving temp archive/work files whenever worker ownership is unresolved!
- local zip_create_rc=0 zip_verify_rc=0 zip_unresolved=0
  run_packaging_step_bounded "$pkg_dl_ms" "" "${FLUX_ZIP_BIN:-/usr/bin/zip}" -q -X -j "$zip_tmp" "$safe/report.json" "$safe/collection-health.txt" "$safe/README.txt" || zip_create_rc=$?
  if [ "$zip_create_rc" -eq 123 ]; then
   printf 'archive-forced-cleanup=yes stage=zip-create\n' >> "$raw/archive-health.txt"

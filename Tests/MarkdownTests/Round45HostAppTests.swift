@@ -50,9 +50,9 @@ final class Round45HostAppTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var openedMaterialWindows: [FeedbackMaterialWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r45-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r45-host")
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.bootstrapInProcess(initialPreference: "en")
         resetAllHostHooks()

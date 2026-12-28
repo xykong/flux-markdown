@@ -8,9 +8,9 @@ final class Round3HostAppTests: XCTestCase {
     private var tempDirs: [URL] = []
     private var isolation: TestEnvironmentIsolationGuard!
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r3host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r3host")
     }
 
     override func tearDown() {

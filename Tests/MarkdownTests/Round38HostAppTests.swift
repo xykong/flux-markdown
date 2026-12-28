@@ -10,9 +10,9 @@ final class Round38HostAppTests: XCTestCase {
     private var isolatedSuites: [String] = []
     private var openedWindows: [NSWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r38-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r38-host")
         resetHooks()
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: AppDelegate.self) }

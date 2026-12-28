@@ -51,9 +51,9 @@ final class Round40SharedAndQuickLookTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var openedWindows: [IncidentReportWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r40-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r40-shared")
         QS40AttachmentURLProtocol.setHandler(nil)
         PrivateFileWriter.beforeReplaceExchangeHookForTesting = nil
         PrivateFileWriter.rollbackSwapHookForTesting = nil

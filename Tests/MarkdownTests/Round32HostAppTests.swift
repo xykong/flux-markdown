@@ -54,9 +54,9 @@ final class Round32HostAppTests: XCTestCase {
     private var isolatedSuites: [String] = []
     private var openedWindows: [IncidentReportWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r32-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r32-host")
         Round32HostMockProtocol.setHandler(nil)
         ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
         ErrorFeedback.supplementProvider = nil

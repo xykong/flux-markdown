@@ -47,9 +47,9 @@ final class Round41HostAppTests: XCTestCase {
     private var openedWindows: [NSWindow] = []
     private var isolatedSuites: [String] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r41-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r41-host")
         resetHooks()
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         let hostResourcesURL = Bundle(for: FeedbackMaterialWindow.self).bundleURL

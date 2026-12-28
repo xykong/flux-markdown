@@ -4,9 +4,9 @@ import UniformTypeIdentifiers
 final class DocumentTextDecoderTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "doc-decoder")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "doc-decoder")
     }
 
     override func tearDown() {

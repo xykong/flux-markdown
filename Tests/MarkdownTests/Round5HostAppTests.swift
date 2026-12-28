@@ -10,11 +10,11 @@ final class Round5HostAppTests: XCTestCase {
     private var tempDirs: [URL] = []
     private var isolatedSuites: [String] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
         // Full isolation guard isolates ErrorFeedback.preferenceProvider, updateDiagnosticsProvider,
         // DiagnosticEnvironment.defaultLanguageProvider, and attachment paths (B9-05, B9-40).
-        iso = TestEnvironmentIsolationGuard(label: "r5-host")
+        iso = try TestEnvironmentIsolationGuard(label: "r5-host")
     }
 
     override func tearDown() {
@@ -481,7 +481,7 @@ final class Round5HostAppTests: XCTestCase {
             }
         }
 
-        let childGuard = TestEnvironmentIsolationGuard(label: "r42-f01-child")
+        let childGuard = try TestEnvironmentIsolationGuard(label: "r42-f01-child")
         XCTAssertNil(getenv("FLUX_QL_CHANGE_LEDGER"), "Guard must clear inherited FLUX_QL_CHANGE_LEDGER during isolated test")
 
         let fakeApp = childGuard.rootDirectory.appendingPathComponent("FluxMarkdown.app", isDirectory: true)

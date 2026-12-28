@@ -39,10 +39,10 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
     private var tempDirs: [URL] = []
     private var userDefaultsSuites: [String] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
         // Install shared isolation guard BEFORE any PreviewViewController / ErrorFeedback construction (B11-02).
-        isolation = TestEnvironmentIsolationGuard(label: "r10-shared")
+        isolation = try TestEnvironmentIsolationGuard(label: "r10-shared")
     }
 
     override func tearDown() {

@@ -1059,15 +1059,16 @@ jobs:
             const pairedAdditivePrefixRe = new RegExp(`\\bnot\\s+only\\s+(?:${advNoOnly}\\s+){0,2}$`, 'i');
             const pairedAdditiveSuffixRe = /(?:,?\s*\bbut\b(?:\s+[^.;!?]{0,80})?\balso\b|,\s*[^.;!?]{0,40}\balso\b)/i;
             const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\s+(?:(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#)|#)(\d+)\b/gi;
-            // R42 F-19 & R43 F-13: Mask quoted or parenthesized titles governed by a revert verb
-            // (`Revert "Fixes #12" and fixes #14`, `Reverts commit abc123 (Fixes #42), but resolves #43`)
-            // so reverted commit/PR titles never trigger pending-release while independent affirmative clauses survive.
-            const revertQuotedTitleRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\s+(?:(?:of|the|a|an)\s+)?(?:(?:pr|pull\s+request|commit|merge|patch|change|fix|hotfix)\s+)?(?:(?:#\d+|[0-9a-f]{6,40})\s+)?(?:\(\s*)?(?:"(?:\\.|[^"\\\n]){1,300}"|'(?:\\.|[^'\\\n]){1,300}'|“[^”\n]{1,300}”|‘[^’\n]{1,300}’)(?:\s*\))?/gi;
-            const revertParenTitleRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\s+(?:(?:of|the|a|an)\s+)?(?:(?:pr|pull\s+request|commit|merge|patch|change|fix|hotfix)\s+)?(?:(?:#\d+|[0-9a-f]{6,40})\s*)?\([^()\n]{1,300}\)/gi;
+            // R42 F-19, R43 F-13 & R45 F-14: Mask quoted or parenthesized titles governed by a revert verb
+            // (including optional colon punctuation like `Revert: "Fixes #42"`) so reverted commit/PR
+            // titles never trigger pending-release while independent affirmative clauses survive.
+            const revertQuotedTitleRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)(?:\s*:\s*|\s+)(?:(?:of|the|a|an)\s+)?(?:(?:pr|pull\s+request|commit|merge|patch|change|fix|hotfix)(?:\s*:\s*|\s+))?(?:(?:#\d+|[0-9a-f]{6,40})(?:\s*:\s*|\s+))?(?:\(\s*)?(?:"(?:\\.|[^"\\\n]){1,300}"|'(?:\\.|[^'\\\n]){1,300}'|“[^”\n]{1,300}”|‘[^’\n]{1,300}’)(?:\s*\))?/gi;
+            const revertParenTitleRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)(?:\s*:\s*|\s+)(?:(?:of|the|a|an)\s+)?(?:(?:pr|pull\s+request|commit|merge|patch|change|fix|hotfix)(?:\s*:\s*|\s+))?(?:(?:#\d+|[0-9a-f]{6,40})\s*)?\([^()\n]{1,300}\)/gi;
             const revertVerbStartRe = /\b(?:revert(?:s|ed|ing)?|undo(?:es|ing)?|undid|roll(?:s|ed|ing)?\s+back|back(?:s|ed|ing)?\s+out)\b/gi;
-            // R43 F-13 & R44 F-17: Match unquoted revert clauses including nonrestrictive relative
-            // clauses (`, which fixed #47`), while splitting coordinated affirmative predicates after
-            // an already-completed reverted issue reference (`reverts a commit fixing #23 and fixes #24`).
+            // R43 F-13, R44 F-17 & R45 F-14: Match unquoted revert clauses including nonrestrictive
+            // relative clauses (`, which fixed #47`), while splitting coordinated affirmative predicates
+            // after an already-completed reverted issue reference in ANY supported same-repo ref form
+            // (`#23`, `xykong/flux-markdown#23`, or `https://github.com/xykong/flux-markdown/issues/23`).
             const isGovernedByUnquotedRevert = (clausePrefix, matchedText) => {
               let lastRevert = null;
               revertVerbStartRe.lastIndex = 0;
@@ -1076,11 +1077,11 @@ jobs:
               }
               if (!lastRevert) return false;
               const afterRevert = clausePrefix.slice(lastRevert.index + lastRevert[0].length);
-              // If an earlier closing verb + issue ref appears inside `afterRevert` followed by an
-              // independent coordinated predicate (`and fixes #24`, `, and resolves #24`), do NOT let
-              // the earlier revert swallow the coordinated affirmative predicate!
+              // If an earlier closing verb + same-repo issue ref appears inside `afterRevert` followed
+              // by an independent coordinated predicate (`and fixes #24`, `, and resolves #24`), do NOT
+              // let the earlier revert swallow the coordinated affirmative predicate!
               const coordAfterIssue = afterRevert.match(
-                /\b(close[sd]?|closing|fix(?:e[sd])?|fixing|resolve[sd]?|resolving|refs?|tracks?)\s+#\d+\b([\s\S]*)$/i
+                /\b(close[sd]?|closing|fix(?:e[sd])?|fixing|resolve[sd]?|resolving|refs?|tracks?)\s+(?:(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#)|#)\d+\b([\s\S]*)$/i
               );
               if (coordAfterIssue) {
                 const priorVerb = coordAfterIssue[1].toLowerCase();

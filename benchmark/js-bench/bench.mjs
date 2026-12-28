@@ -518,15 +518,15 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   return { outPath, latestPath };
 }
 
-// R41 F-20 & R43 F-19: Bounded single page-close helper preventing double close() calls AND
-// propagating a distinct cleanup error on rejection or timeout so leaked pages never silently
-// continue sampling or overwrite latest benchmark results!
+// R41 F-20, R43 F-19 & R45 F-22: Bounded single page-close helper enforcing Node's 32-bit timer
+// ceiling via validateTimerTimeoutMs, preventing double close() calls AND propagating a distinct
+// cleanup error on rejection or timeout so leaked pages never silently overwrite benchmark results!
 export async function closePageBounded(page, closeTimeoutMs = 2000) {
+  const effectiveTimeout = validateTimerTimeoutMs('closeTimeoutMs', closeTimeoutMs, 2000);
   if (!page || typeof page.close !== 'function') return;
   if (page.__fluxClosePromise) {
     return await page.__fluxClosePromise;
   }
-  const effectiveTimeout = Number.isFinite(closeTimeoutMs) && closeTimeoutMs > 0 ? closeTimeoutMs : 2000;
   page.__fluxCloseAttempted = true;
   const runClose = (async () => {
     let timer = null;
@@ -559,11 +559,12 @@ export async function closePageBounded(page, closeTimeoutMs = 2000) {
   return await runClose;
 }
 
-// R43 F-19: Bounded browser shutdown propagating rejection or timeout as a distinct cleanup error
-// so benchmark publication is withheld whenever browser teardown fails.
+// R43 F-19 & R45 F-22: Bounded browser shutdown enforcing Node's 32-bit timer ceiling via
+// validateTimerTimeoutMs and propagating rejection or timeout as a distinct cleanup error so
+// benchmark publication is withheld whenever browser teardown fails.
 export async function closeBrowserBounded(browser, closeTimeoutMs = 5000) {
+  const effectiveTimeout = validateTimerTimeoutMs('closeTimeoutMs', closeTimeoutMs, 5000);
   if (!browser || typeof browser.close !== 'function') return;
-  const effectiveTimeout = Number.isFinite(closeTimeoutMs) && closeTimeoutMs > 0 ? closeTimeoutMs : 5000;
   let timer = null;
   const rawClose = Promise.resolve().then(() => browser.close());
   rawClose.catch(() => {});
@@ -863,8 +864,9 @@ export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureNam
   };
 }
 
-// R43 F-19: Exported suite runner that executes fixtures, guarantees bounded browser & HTTP server
-// shutdown, and propagates browser cleanup rejection/timeout BEFORE any report is published!
+// R43 F-19 & R45 F-22: Exported suite runner that validates timer options upfront (before
+// executing fixtures), guarantees bounded browser & HTTP server shutdown, and propagates browser
+// cleanup rejection/timeout BEFORE any report is published!
 export async function runFixturesWithBrowserCleanup(
   browser,
   server,
@@ -872,12 +874,20 @@ export async function runFixturesWithBrowserCleanup(
   fixtures,
   runtimeOptions = {}
 ) {
+  const browserCloseTimeoutMs = validateTimerTimeoutMs(
+    'browserCloseTimeoutMs',
+    runtimeOptions?.browserCloseTimeoutMs,
+    5000
+  );
+  if (runtimeOptions?.closeTimeoutMs !== undefined && runtimeOptions?.closeTimeoutMs !== null) {
+    validateTimerTimeoutMs('closeTimeoutMs', runtimeOptions.closeTimeoutMs, 2000);
+  }
+  if (runtimeOptions?.timeoutMs !== undefined && runtimeOptions?.timeoutMs !== null) {
+    validateTimerTimeoutMs('timeoutMs', runtimeOptions.timeoutMs, DEFAULT_SAMPLE_TIMEOUT_MS);
+  }
   const results = [];
   let runErr = null;
   let cleanupErr = null;
-  const browserCloseTimeoutMs = Number.isFinite(runtimeOptions?.browserCloseTimeoutMs) && runtimeOptions.browserCloseTimeoutMs > 0
-    ? runtimeOptions.browserCloseTimeoutMs
-    : 5000;
   try {
     for (const fixture of fixtures) {
       const result = await benchmarkFixture(browser, baseUrl, fixture.path, fixture.name, runtimeOptions);

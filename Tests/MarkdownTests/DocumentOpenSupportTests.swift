@@ -5,9 +5,9 @@ import UniformTypeIdentifiers
 final class DocumentOpenSupportTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "doc-open")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "doc-open")
     }
 
     override func tearDown() {

@@ -11,11 +11,11 @@ final class Round6HostAppTests: XCTestCase {
     private var tempDirs: [URL] = []
     private var isolatedDefaultsNames: [String] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
         // R44 F-04: Always install the shared isolation guard so inherited FLUX_QL_CHANGE_LEDGER,
         // global Quick Look locks, preferences, and reading journey state never escape the fixture.
-        isolation = TestEnvironmentIsolationGuard(label: "r6-host")
+        isolation = try TestEnvironmentIsolationGuard(label: "r6-host")
     }
 
     override func tearDown() {

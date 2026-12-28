@@ -1365,7 +1365,54 @@ remove_verified_bundle_quarantined() {
     local expected_parent_id="${4:-}"
     [ -n "$bundle_path" ] || return 0
     if [ -n "${FLUX_TEST_ROLLBACK_DELETE_READY_FILE:-}" ]; then
-        printf 'ready\n' > "$FLUX_TEST_ROLLBACK_DELETE_READY_FILE"
+        # R45 F-02: Constrain writable test-barrier hook destinations to non-symlink fresh files
+        # strictly inside the active test fixture's own root (never raw /tmp, /var/folders,
+        # sibling temp directories, or system directories) via O_CREAT|O_EXCL|O_NOFOLLOW.
+        python3 - "$FLUX_TEST_ROLLBACK_DELETE_READY_FILE" "${APP_DIR:-}" "${expected_parent:-}" "${HOME:-}" "${TMPDIR:-/tmp}" <<'PY_WRITE_READY_DEV' || true
+import os, sys
+p, app_dir, exp_parent, home_dir, tmp_dir = sys.argv[1:6]
+parent = os.path.dirname(os.path.abspath(p))
+if not os.path.isdir(parent) or os.path.islink(parent):
+    raise SystemExit(1)
+real_parent = os.path.realpath(parent)
+temp_bases = []
+for tb in ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders", tmp_dir):
+    if tb and os.path.isdir(tb):
+        temp_bases.append(os.path.realpath(tb))
+def _is_strictly_under_temp(path_real: str) -> bool:
+    for tb in temp_bases:
+        if path_real.startswith(tb + os.sep):
+            rel = path_real[len(tb) + 1:]
+            # For /var/folders, macOS TMPDIR is /private/var/folders/<xx>/<yy>/T, so require a subdir beneath TMPDIR or >=4 components
+            if tb in ("/var/folders", "/private/var/folders"):
+                if len([c for c in rel.split(os.sep) if c]) >= 4:
+                    return True
+            elif rel and os.sep not in rel or len([c for c in rel.split(os.sep) if c]) >= 1:
+                return True
+    return False
+allowed_real = []
+if exp_parent and os.path.isdir(exp_parent):
+    allowed_real.append(os.path.realpath(exp_parent))
+if app_dir and os.path.isdir(app_dir):
+    real_app = os.path.realpath(app_dir)
+    if real_app not in ("/Applications", "/System/Applications"):
+        allowed_real.append(real_app)
+        app_parent = os.path.dirname(real_app)
+        if _is_strictly_under_temp(app_parent):
+            allowed_real.append(app_parent)
+if home_dir and os.path.isdir(home_dir):
+    real_home = os.path.realpath(home_dir)
+    if _is_strictly_under_temp(real_home):
+        allowed_real.append(real_home)
+if not allowed_real or not any(real_parent == ar or real_parent.startswith(ar + os.sep) for ar in allowed_real):
+    raise SystemExit(1)
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(p, flags, 0o600)
+try:
+    os.write(fd, b"ready\n")
+finally:
+    os.close(fd)
+PY_WRITE_READY_DEV
     fi
     if [ -n "${FLUX_TEST_ROLLBACK_DELETE_RELEASE_FILE:-}" ]; then
         python3 - "$FLUX_TEST_ROLLBACK_DELETE_RELEASE_FILE" <<'PY_WAIT_DEL'
@@ -1698,7 +1745,7 @@ for name in entries:
         if os.path.islink(full) or not staged_id or dev_ino(full) != staged_id:
             sys.stderr.write(f"⚠️  Unverified rollback slot {full} inside {stage_dir}; retaining {stage_dir} untouched.\n")
             raise SystemExit(2)
-    elif name in lock_files:
+    elif name in lock_files or re.fullmatch(r"superseded-live-roles-[0-9A-Za-z._-]+\.json\.lock", name):
         try:
             est = os.lstat(full)
             is_reg = stat.S_ISREG(est.st_mode)
@@ -1738,7 +1785,7 @@ for name in entries:
         if name.endswith(".tmp") and (est.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != est.st_uid)):
             sys.stderr.write(f"⚠️  Temp slot {name!r} in {stage_dir} has unexpected owner uid={est.st_uid}; retaining {stage_dir} untouched.\n")
             raise SystemExit(2)
-    elif re.fullmatch(r"(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+", name):
+    elif re.fullmatch(r"(?:(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+|superseded-live-roles-[0-9A-Za-z._-]+\.json)", name):
         # R43 F-22: Recognize interrupted owned temp writes for editor-state-before.json after
         # verifying regular-file type (never symlink) and matching owner UID.
         try:
@@ -3018,7 +3065,7 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
                     f"⚠️  Unverified rollback slot {full} inside {stage_dir}; retaining {stage_dir} untouched.\n"
                 )
                 return 2
-        elif name in lock_files:
+        elif name in lock_files or re.fullmatch(r"superseded-live-roles-[0-9A-Za-z._-]+\.json\.lock", name):
             try:
                 est = os.lstat(full)
                 is_reg = stat.S_ISREG(est.st_mode)
@@ -3062,7 +3109,7 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
                     f"⚠️  Temp slot {name!r} in {stage_dir} has unexpected owner uid={est.st_uid}; retaining {stage_dir} untouched.\n"
                 )
                 return 2
-        elif re.fullmatch(r"(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+", name):
+        elif re.fullmatch(r"(?:(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+|superseded-live-roles-[0-9A-Za-z._-]+\.json)", name):
             # R43 F-22: Recognize interrupted owned temp writes for editor-state-before.json after
             # verifying regular-file type (never symlink) and matching owner UID.
             try:
@@ -3618,10 +3665,17 @@ def restore_previous_over_staged(record: dict) -> dict:
                 os._exit(137)
             new_target_id = dev_ino(target_app)
             displaced_id = dev_ino(bak_src)
-            # B18-01, B23-02, B23-05 & R44 F-05: Verify BOTH sides of RENAME_SWAP before quarantined
-            # deletion, preserving displaced staged helper whenever editor or superseded-role recovery is pending!
+            # B18-01, B23-02, B23-05, R44 F-05 & R45 F-07: Verify BOTH sides of RENAME_SWAP before
+            # quarantined deletion, preserving displaced staged helper whenever editor recovery,
+            # superseded-role recovery, or re-registration could require a capable helper!
             if new_target_id == bak_id and staged_id and displaced_id == staged_id:
-                if record.get("editor_restore_pending") is True or record.get("superseded_live_roles_pending") is True:
+                needs_helper_retention = (
+                    record.get("editor_restore_pending") is True
+                    or record.get("superseded_live_roles_pending") is True
+                    or record.get("reregister_pending") is True
+                    or record.get("ql_registration_intent") is not False
+                )
+                if needs_helper_retention:
                     if os.path.lexists(rb_slot):
                         rb_slot = os.path.join(os.path.dirname(bak_src), f"rollback-recovered-{os.getpid()}.app")
                         record = dict(record)
@@ -3771,7 +3825,13 @@ def cleanup_post_swap_displaced_staged_in_backup_slot(record: dict) -> dict:
         return record
     if dev_ino(bak) != staged_id:
         return record
-    if record.get("editor_restore_pending") is True or record.get("superseded_live_roles_pending") is True:
+    needs_helper_retention = (
+        record.get("editor_restore_pending") is True
+        or record.get("superseded_live_roles_pending") is True
+        or record.get("reregister_pending") is True
+        or record.get("ql_registration_intent") is not False
+    )
+    if needs_helper_retention:
         updated = dict(record)
         target_slot = str(updated.get("rollback_slot") or "") or os.path.join(bak_pdir, "rollback-recovered.app")
         if os.path.lexists(target_slot) and dev_ino(target_slot) != staged_id:
@@ -3933,6 +3993,21 @@ PY_VAL_SUP_ROLES
         fi
         local vtmp
         vtmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-txn-sup-verify.XXXXXX")
+        # R45 F-06: Capture live roles BEFORE reconciliation so readback distinguishes roles that
+        # actually required a write (self/empty -> saved prior B) from roles where the user had
+        # already selected a valid non-self third-party viewer (C) after registration!
+        local pre_rc=0
+        run_bounded_cmd_split_streams "$vtmp/live-before.out" "$vtmp/live-before.err" "$helper_bin" --default-md-roles || pre_rc=$?
+        if [ "$pre_rc" -eq 125 ]; then
+            UNRESOLVED_CHILD_OWNERSHIP=true
+            KEEP_STAGE_ON_EXIT=true
+            echo "❌ Pre-reconciliation newer-role readback left unresolved child ownership (rc=125); preserving $vtmp and $TXN_FILE." >&2
+            return 125
+        fi
+        if [ "$pre_rc" -ne 0 ] || [ ! -s "$vtmp/live-before.out" ]; then
+            rm -rf "$vtmp" || true
+            return 1
+        fi
         local rrc=0
         reconcile_dev_editor_baseline_roles "$baseline_p" "native-roles" "$vtmp" "$helper_bin" || rrc=$?
         if [ "$rrc" -eq 125 ]; then
@@ -3958,25 +4033,40 @@ PY_VAL_SUP_ROLES
             return 1
         fi
         local match_ok=false
-        if python3 - "$baseline_p" "$vtmp/live-after.out" <<'PY_VERIFY_SUP_READBACK' >/dev/null 2>&1
+        if python3 - "$baseline_p" "$vtmp/live-before.out" "$vtmp/live-after.out" <<'PY_VERIFY_SUP_READBACK' >/dev/null 2>&1
 import json, sys
 from pathlib import Path
 base = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-live = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-if not isinstance(live, dict) or live.get("format") != "role-handlers" or live.get("schemaVersion") != 1:
-    raise SystemExit(1)
+before = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+live = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+for obj in (before, live):
+    if not isinstance(obj, dict) or obj.get("format") != "role-handlers" or obj.get("schemaVersion") != 1:
+        raise SystemExit(1)
+broles = before.get("roles")
 lroles = live.get("roles")
-if not isinstance(lroles, dict):
+if not isinstance(broles, dict) or not isinstance(lroles, dict):
     raise SystemExit(1)
+SELF_ID = "com.xykong.markdown"
 for uti, rm in (base.get("roles") or {}).items():
+    brm = broles.get(uti)
     lrm = lroles.get(uti)
-    if not isinstance(lrm, dict):
+    if not isinstance(brm, dict) or not isinstance(lrm, dict):
         raise SystemExit(1)
     for rk, rv in rm.items():
-        if rv and rv.lower() != "com.xykong.markdown":
+        if rv and rv.lower() != SELF_ID:
             got = lrm.get(rk)
-            if not isinstance(got, str) or got.lower() != rv.lower():
+            if not isinstance(got, str) or not got or got.lower() == SELF_ID:
                 raise SystemExit(1)
+            prev = brm.get(rk)
+            prev_non_self = isinstance(prev, str) and bool(prev) and prev.lower() != SELF_ID
+            if prev_non_self:
+                # User already had a verified third-party viewer C before reconcile; accept C or rv.
+                if got.lower() != prev.lower() and got.lower() != rv.lower():
+                    raise SystemExit(1)
+            else:
+                # Role was self or missing and required a write: require exact readback of rv.
+                if got.lower() != rv.lower():
+                    raise SystemExit(1)
 PY_VERIFY_SUP_READBACK
         then
             match_ok=true
@@ -4011,25 +4101,16 @@ PY_VERIFY_SUP_READBACK
                     can_run_rereg=false
                     all_post_ok=false
                     echo "❌ Cannot capture newer Markdown roles before superseded rollback re-registration (no verified helper); retaining $TXN_FILE without running lsregister." >&2
-                elif _validate_superseded_roles_json_file "$TXN_SUPERSEDED_LIVE_ROLES_FILE"; then
-                    # Reuse the ALREADY durable pre-lsregister capture from a prior attempt so a
-                    # partial failure after lsregister never overwrites the newer user's choice!
-                    if [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" != "true" ]; then
-                        TXN_SUPERSEDED_LIVE_ROLES_PENDING=true
-                        if ! _checkpoint_txn_dev; then
-                            can_run_rereg=false
-                            all_post_ok=false
-                            echo "❌ Failed to persist superseded_live_roles_pending before re-registration; retaining $TXN_FILE." >&2
-                        fi
-                    fi
                 else
-                    local cap_dir=""
-                    if [ -n "$TXN_STAGE_DIR" ] && [ -d "$TXN_STAGE_DIR" ] && [ ! -L "$TXN_STAGE_DIR" ]; then
-                        cap_dir="$TXN_STAGE_DIR"
-                    else
-                        cap_dir=$(/usr/bin/dirname "$TXN_FILE")
+                    # R45 F-04 & F-05: Always re-read live roles before EVERY registration attempt,
+                    # merging newly observed non-self viewer choices (C) into any existing saved
+                    # snapshot while preserving prior values (B) for still-displaced roles, and
+                    # persist exclusively inside the verified original staging directory (never
+                    # overwriting files in a replacement directory or falling back to $APP_DIR!).
+                    local prev_sup_file=""
+                    if _validate_superseded_roles_json_file "$TXN_SUPERSEDED_LIVE_ROLES_FILE"; then
+                        prev_sup_file="$TXN_SUPERSEDED_LIVE_ROLES_FILE"
                     fi
-                    local durable_sup_file="$cap_dir/superseded-live-roles.json"
                     local cap_tmp
                     cap_tmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-txn-live-roles.XXXXXX")
                     local cap_live_rc=0
@@ -4040,43 +4121,128 @@ PY_VERIFY_SUP_READBACK
                         echo "❌ Interrupted rollback live-role capture left unresolved child ownership (rc=125); preserving $cap_tmp and $TXN_FILE." >&2
                         return 125
                     fi
-                    if [ "$cap_live_rc" -eq 0 ] && [ -s "$cap_tmp/live-roles.out" ] && python3 - "$cap_tmp/live-roles.out" "$durable_sup_file" <<'PY_PERSIST_SUP_ROLES' 2>/dev/null
-import json, os, sys
+                    local new_sup_file=""
+                    if [ "$cap_live_rc" -eq 0 ] && [ -s "$cap_tmp/live-roles.out" ] && new_sup_file=$(python3 - "$cap_tmp/live-roles.out" "$prev_sup_file" "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TARGET_APP" "$TXN_OWNER_UID" <<'PY_PERSIST_SUP_ROLES' 2>/dev/null
+import json, os, secrets, stat, sys
 from pathlib import Path
-src, dst = Path(sys.argv[1]), Path(sys.argv[2])
-obj = json.loads(src.read_text(encoding="utf-8"))
-if not isinstance(obj, dict) or obj.get("format") != "role-handlers" or obj.get("schemaVersion") != 1:
+
+src_p, prev_p, stage_dir, stage_dir_id, target_app, owner_uid_s = sys.argv[1:7]
+
+def validate_roles_obj(obj):
+    if not isinstance(obj, dict) or obj.get("format") != "role-handlers" or obj.get("schemaVersion") != 1:
+        return False
+    roles = obj.get("roles")
+    if not isinstance(roles, dict):
+        return False
+    for uti, rm in roles.items():
+        if not isinstance(uti, str) or not uti or not isinstance(rm, dict):
+            return False
+        for rk, rv in rm.items():
+            if rk not in ("all", "viewer", "editor") or not isinstance(rv, str):
+                return False
+    return True
+
+live_obj = json.loads(Path(src_p).read_text(encoding="utf-8"))
+if not validate_roles_obj(live_obj):
     raise SystemExit(1)
-roles = obj.get("roles")
-if not isinstance(roles, dict):
-    raise SystemExit(1)
-for uti, rm in roles.items():
-    if not isinstance(uti, str) or not uti or not isinstance(rm, dict):
+
+merged_obj = live_obj
+if prev_p:
+    prev_obj = json.loads(Path(prev_p).read_text(encoding="utf-8"))
+    if not validate_roles_obj(prev_obj):
         raise SystemExit(1)
-    for rk, rv in rm.items():
-        if rk not in ("all", "viewer", "editor") or not isinstance(rv, str):
-            raise SystemExit(1)
-tmp_p = dst.parent / f"superseded-live-roles.json.tmp.{os.getpid()}"
-with open(tmp_p, "w", encoding="utf-8") as fh:
-    fh.write(json.dumps(obj, sort_keys=True) + "\n")
-    fh.flush()
-    os.fsync(fh.fileno())
-os.replace(tmp_p, dst)
+    SELF_ID = "com.xykong.markdown"
+    merged_roles = {}
+    all_utis = set(prev_obj["roles"].keys()) | set(live_obj["roles"].keys())
+    for uti in sorted(all_utis):
+        p_rm = prev_obj["roles"].get(uti) or {}
+        l_rm = live_obj["roles"].get(uti) or {}
+        out_rm = {}
+        for rk in sorted(set(p_rm.keys()) | set(l_rm.keys())):
+            lv = l_rm.get(rk, "")
+            pv = p_rm.get(rk, "")
+            if isinstance(lv, str) and lv and lv.lower() != SELF_ID:
+                # Newly observed live third-party viewer choice C wins!
+                out_rm[rk] = lv
+            elif isinstance(pv, str) and pv and pv.lower() != SELF_ID:
+                # Still displaced (self or empty): preserve last known prior non-self choice B!
+                out_rm[rk] = pv
+            else:
+                out_rm[rk] = lv if isinstance(lv, str) else ""
+        merged_roles[uti] = out_rm
+    merged_obj = {"format": "role-handlers", "schemaVersion": 1, "roles": merged_roles}
+
+# R45 F-04: Strictly verify original staging directory parent, prefix, non-symlink dir, dev:ino, and owner UID!
+if not stage_dir or not stage_dir_id:
+    raise SystemExit(2)
+try:
+    st = os.lstat(stage_dir)
+except OSError:
+    raise SystemExit(2)
+if not stat.S_ISDIR(st.st_mode) or os.path.islink(stage_dir):
+    raise SystemExit(2)
+if os.path.realpath(os.path.dirname(os.path.abspath(stage_dir))) != os.path.realpath(os.path.dirname(os.path.abspath(target_app))):
+    raise SystemExit(2)
+if not os.path.basename(stage_dir).startswith(".flux-dev-install."):
+    raise SystemExit(2)
+if f"{st.st_dev}:{st.st_ino}" != stage_dir_id:
+    raise SystemExit(2)
+cur_uid = os.getuid()
+if st.st_uid != cur_uid or (owner_uid_s.isdigit() and int(owner_uid_s) != st.st_uid):
+    raise SystemExit(2)
+
+# Bind exclusively inside the verified staging directory (never overwriting an existing filename!).
+payload = (json.dumps(merged_obj, sort_keys=True) + "\n").encode("utf-8")
+dir_fd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    fst = os.fstat(dir_fd)
+    if f"{fst.st_dev}:{fst.st_ino}" != stage_dir_id or fst.st_uid != cur_uid:
+        raise SystemExit(2)
+    fname = f"superseded-live-roles-{os.getpid()}-{secrets.token_hex(6)}.json"
+    fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+    try:
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(fd)
+    except Exception:
+        try:
+            os.unlink(fname, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+    os.fsync(dir_fd)
+finally:
+    os.close(dir_fd)
+print(os.path.join(stage_dir, fname))
 PY_PERSIST_SUP_ROLES
-                    then
+                    ); then
                         rm -rf "$cap_tmp" || true
-                        TXN_SUPERSEDED_LIVE_ROLES_FILE="$durable_sup_file"
+                        local old_sup_file="$TXN_SUPERSEDED_LIVE_ROLES_FILE"
+                        TXN_SUPERSEDED_LIVE_ROLES_FILE="$new_sup_file"
                         TXN_SUPERSEDED_LIVE_ROLES_PENDING=true
                         if ! _checkpoint_txn_dev; then
+                            rm -f "$new_sup_file" 2>/dev/null || true
+                            TXN_SUPERSEDED_LIVE_ROLES_FILE="$old_sup_file"
                             can_run_rereg=false
                             all_post_ok=false
                             echo "❌ Failed to journal persisted newer-role snapshot before re-registration; retaining $TXN_FILE without running lsregister." >&2
+                        elif [ -n "$old_sup_file" ] && [ "$old_sup_file" != "$new_sup_file" ] && [ -f "$old_sup_file" ] && [ ! -L "$old_sup_file" ]; then
+                            if [ "$(/usr/bin/dirname "$old_sup_file")" = "$TXN_STAGE_DIR" ]; then
+                                rm -f "$old_sup_file" 2>/dev/null || true
+                            fi
                         fi
                     else
                         rm -rf "$cap_tmp" || true
                         can_run_rereg=false
                         all_post_ok=false
-                        echo "❌ Failed to capture validated newer Markdown roles before superseded rollback re-registration (rc=$cap_live_rc); retaining $TXN_FILE without running lsregister." >&2
+                        echo "❌ Failed to capture or safely persist validated newer Markdown roles into verified stage directory before superseded rollback re-registration (rc=$cap_live_rc); retaining $TXN_FILE without running lsregister." >&2
                     fi
                 fi
             fi

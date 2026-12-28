@@ -11,9 +11,9 @@ final class Round37SharedAndQuickLookTests: XCTestCase {
     private var isolatedDefaultSuites: [String] = []
     private var openedWindows: [IncidentReportWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r37-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r37-shared")
         PrivateFileWriter.beforeReplaceExchangeHookForTesting = nil
         PrivateFileWriter.afterPublishBeforeRevisionVerifyHookForTesting = nil
         PrivateFileWriter.forceAtomicExchangeUnsupportedForTesting = false

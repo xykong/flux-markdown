@@ -37,9 +37,9 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
     private var isolatedDefaultSuites: [String] = []
     private var openedWindows: [IncidentReportWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r29-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r29-shared")
         Round29MockUploadProtocol.lock.lock()
         Round29MockUploadProtocol.handler = nil
         Round29MockUploadProtocol.lock.unlock()
@@ -117,10 +117,10 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
         return condition()
     }
 
-    private func makeIsolatedDefaults() -> UserDefaults {
+    private func makeIsolatedDefaults() throws -> UserDefaults {
         let suite = "flux.test.r29shared.\(UUID().uuidString)"
         guard let d = UserDefaults(suiteName: suite) else {
-            preconditionFailure("Failed to create isolated UserDefaults suite \(suite)")
+            throw TestEnvironmentIsolationGuard.IsolationSetupError.defaultsSuiteUnavailable(suite)
         }
         isolatedDefaultSuites.append(suite)
         return d
@@ -315,7 +315,7 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
         // the validated in-memory snapshot and any subsequent disk read strictly reveals a blocking bug.
         let pref = AppearancePreference(
             sharedStore: store,
-            localStore: makeIsolatedDefaults(),
+            localStore: try makeIsolatedDefaults(),
             migrateFromAppGroup: false,
             useCachedInitialRead: true
         )
@@ -371,7 +371,7 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
             options: 0
         ).write(to: prefsURL, options: .atomic)
         let store = SharedPreferenceStore(fileURL: prefsURL, alwaysReload: false, deferInitialDiskLoad: false)
-        let pref = AppearancePreference(sharedStore: store, localStore: makeIsolatedDefaults(), migrateFromAppGroup: false)
+        let pref = AppearancePreference(sharedStore: store, localStore: try makeIsolatedDefaults(), migrateFromAppGroup: false)
 
         let vc = PreviewViewController()
         vc.appearancePreferences = pref
@@ -790,7 +790,7 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
         let doc = isolation.rootDirectory.appendingPathComponent("q29-16.md")
         try "# Remembered\n".write(to: doc, atomically: true, encoding: .utf8)
 
-        let defaults = makeIsolatedDefaults()
+        let defaults = try makeIsolatedDefaults()
         defaults.set(true, forKey: LaunchDocumentRestoration.preferenceKey)
         let manager = UpdateRestorationManager(store: defaults)
         manager.saveLastOpenedFile(url: doc)
@@ -870,7 +870,7 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
         let badStore = SharedPreferenceStore(fileURL: badPlistURL, alwaysReload: false, deferInitialDiskLoad: false)
         XCTAssertEqual(badStore.cachedVerifiedBool(forKey: "feedbackFollowRepliesEnabled"), .unavailable,
                        "Q29-18: Malformed non-Boolean disk value must return .unavailable, not .verifiedMissing")
-        let badPref = AppearancePreference(sharedStore: badStore, localStore: makeIsolatedDefaults(), migrateFromAppGroup: false)
+        let badPref = AppearancePreference(sharedStore: badStore, localStore: try makeIsolatedDefaults(), migrateFromAppGroup: false)
         XCTAssertEqual(badPref.cachedFeedbackFollowRepliesPreference, SharedPreferenceStore.VerifiedBoolPreference.unavailable)
 
         let dirtyStore = SharedPreferenceStore(fileURL: isolation.rootDirectory.appendingPathComponent("q29-18-dirty.plist"))
@@ -1171,8 +1171,8 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q29-30 (P3): RecentDocumentHistory prunes `lastRecordedSequenceByPath` to bounded retention
 
-    func testQ29_30_RecentDocumentHistoryPrunesSequenceMapAfterEviction() {
-        let defaults = makeIsolatedDefaults()
+    func testQ29_30_RecentDocumentHistoryPrunesSequenceMapAfterEviction() throws {
+        let defaults = try makeIsolatedDefaults()
         let history = RecentDocumentHistory(defaults: defaults, limit: 20)
         for i in 0..<250 {
             history.record(URL(fileURLWithPath: "/tmp/q29-30-doc-\(i).md"))

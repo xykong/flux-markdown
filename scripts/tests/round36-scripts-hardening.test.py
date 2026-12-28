@@ -370,7 +370,7 @@ class Round36ScriptsHardeningTests(unittest.TestCase):
                     "id": 100, "tag_name": "v1.2.3", "target_commitish": "master",
                     "name": "v1.2.3", "draft": False, "prerelease": False,
                     "published_at": "2026-12-27T00:00:00Z", "body": "old body",
-                    "assets": [{"id": 1, "name": "FluxMarkdown.dmg", "size": 10, "digest": "sha256:aaa"}],
+                    "assets": [{"id": 1, "name": "FluxMarkdown.dmg", "size": 10, "digest": "sha256:" + "a" * 64}],
                 }
                 changed_body = dict(base_rel, body="concurrently edited body")
                 (cdir / "release-before.json").write_text(json.dumps(base_rel), encoding="utf-8")
@@ -381,7 +381,7 @@ class Round36ScriptsHardeningTests(unittest.TestCase):
                 self.assertFalse((cdir / "payload.json").exists(), f"B03 opt={opt}: payload.json must not be written on failure")
 
                 # 2. prepare-release-patch: changed asset must fail!
-                changed_asset = dict(base_rel, assets=[{"id": 1, "name": "FluxMarkdown.dmg", "size": 999, "digest": "sha256:bbb"}])
+                changed_asset = dict(base_rel, assets=[{"id": 1, "name": "FluxMarkdown.dmg", "size": 999, "digest": "sha256:" + "b" * 64}])
                 (cdir / "release-current.json").write_text(json.dumps(changed_asset), encoding="utf-8")
                 r2 = subprocess.run([sys.executable, str(helper), "prepare-release-patch", "--dir", str(cdir)], env=env, capture_output=True, text=True)
                 self.assertNotEqual(r2.returncode, 0, f"B03 opt={opt}: changed asset must fail")

@@ -93,7 +93,7 @@ final class Round4HostAppTests: XCTestCase {
         try super.setUpWithError()
         // Full isolation guard prevents ErrorFeedback.capture and preference saves from touching
         // real user preferences or live attachment directories (B9-05).
-        iso = TestEnvironmentIsolationGuard(label: "r4-host")
+        iso = try TestEnvironmentIsolationGuard(label: "r4-host")
     }
 
     override func tearDownWithError() throws {

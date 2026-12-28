@@ -66,9 +66,9 @@ final class Round30SharedAndQuickLookTests: XCTestCase {
     private var isolatedDefaultSuites: [String] = []
     private var openedWindows: [IncidentReportWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r30-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r30-shared")
         Round30MockUploadProtocol.lock.lock()
         Round30MockUploadProtocol.handler = nil
         Round30MockUploadProtocol.lock.unlock()

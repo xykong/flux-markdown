@@ -143,7 +143,7 @@ final class Round2FeedbackConsentTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         // B8-01 & B8-19: Isolate ErrorFeedback, preference store, job directory, and ZIP staging root.
-        isolation = TestEnvironmentIsolationGuard(label: "r2-consent")
+        isolation = try TestEnvironmentIsolationGuard(label: "r2-consent")
     }
 
     override func tearDownWithError() throws {

@@ -47,9 +47,9 @@ final class Round33HostAppTests: XCTestCase {
     private var isolatedSuites: [String] = []
     private var openedMaterialWindows: [FeedbackMaterialWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r33-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r33-host")
         Round33HostMockProtocol.setHandler(nil)
         ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
         ErrorFeedback.supplementProvider = nil

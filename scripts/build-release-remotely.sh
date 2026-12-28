@@ -724,13 +724,14 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
             if created_dt is not None and (oldest_created_on_page is None or created_dt < oldest_created_on_page):
                 oldest_created_on_page = created_dt
             sha = str(r.get('head_sha') or r.get('headSha') or '').strip()
+            # R45 F-11: Read ONLY the per-run `display_title`/`displayTitle` field (where the
+            # workflow embeds `run-name` with `[dispatch_token]`). NEVER fall back to the static
+            # workflow `name`, which would mask a missing run title and falsely exclude a sibling run!
             title_val = r.get('display_title')
             if title_val is None:
                 title_val = r.get('displayTitle')
-            if title_val is None:
-                title_val = r.get('name')
             title = str(title_val or '')
-            # R44 F-14: Treat missing identity fields (`head_sha` or `display_title`/`name`) on
+            # R44 F-14 & R45 F-11: Treat missing identity fields (`head_sha` or `display_title`) on
             # potentially matching rows as inconclusive transient API replies instead of skipping!
             if not sha:
                 if (marker in title) or (not title.strip()):

@@ -51,9 +51,9 @@ final class Round44SharedAndQuickLookTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var openedWindows: [IncidentReportWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r44-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r44-shared")
         QS44MockURLProtocol.setHandler(nil)
         IncidentNotice.copyReportWriter = nil
         IncidentNotice.saveReportDestinationProvider = nil

@@ -123,7 +123,7 @@ class Round38ScriptsHardeningTests(unittest.TestCase):
                     "prerelease": False,
                     "published_at": "2026-12-20T00:00:00Z",
                     "body": "Old body",
-                    "assets": [{"id": 1, "name": "FluxMarkdown.dmg", "size": 1024, "digest": "sha256:abc"}],
+                    "assets": [{"id": 1, "name": "FluxMarkdown.dmg", "size": 1024, "digest": "sha256:" + "a" * 64}],
                 }
                 notes_after = "# Release v1.66.973 🎉\n\n- Unicode 庆祝插画\n- Line 2\n"
                 (tmp / "release-before.json").write_text(json.dumps(rel), encoding="utf-8")

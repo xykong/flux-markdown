@@ -47,9 +47,9 @@ final class Round31HostAppTests: XCTestCase {
     private var isolatedSuites: [String] = []
     private var openedWindows: [IncidentReportWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r31-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r31-host")
         Round31HostMockProtocol.lock.lock()
         Round31HostMockProtocol.handler = nil
         Round31HostMockProtocol.lock.unlock()

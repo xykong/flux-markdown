@@ -43,9 +43,9 @@ private final class R12GitHubURLProtocol: URLProtocol {
 final class Round12HostAppTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r12-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r12-host")
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         let hostResourcesURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

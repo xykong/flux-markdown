@@ -17,7 +17,11 @@ import tempfile
 import time
 from pathlib import Path
 
-QL_ISOLATED_ENV_PREFIXES = ("FLUX_QL_USER_", "FLUX_QL_NATIVE_")
+# R45 F-02: Strip ALL inherited `FLUX_TEST_*` hook variables alongside `FLUX_QL_USER_*` and
+# `FLUX_QL_NATIVE_*` before applying each test case's explicit `overrides`, so parent-inherited
+# writable barrier/hook paths (such as `FLUX_TEST_ROLLBACK_DELETE_READY_FILE`) can never truncate
+# or signal files outside a test fixture.
+QL_ISOLATED_ENV_PREFIXES = ("FLUX_QL_USER_", "FLUX_QL_NATIVE_", "FLUX_TEST_")
 # R44 F-03: Never inherit developer default-editor opt-ins into isolated installer tests unless
 # explicitly passed via `overrides`.
 QL_STRIPPED_EXACT_ENV_KEYS = frozenset({

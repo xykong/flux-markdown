@@ -10,7 +10,7 @@ final class QuickLookLifecycleSecurityTests: XCTestCase {
         try super.setUpWithError()
         // B5-36 & B8-01: Isolate PreviewViewController, ErrorFeedback, DiagnosticEnvironment,
         // UpdateDiagnostics, and attachment roots BEFORE any controller or error-capture path runs.
-        isolation = TestEnvironmentIsolationGuard(label: "ql-lifecycle")
+        isolation = try TestEnvironmentIsolationGuard(label: "ql-lifecycle")
     }
 
     override func tearDownWithError() throws {

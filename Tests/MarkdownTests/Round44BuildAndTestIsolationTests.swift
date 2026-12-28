@@ -43,7 +43,7 @@ final class Round44BuildAndTestIsolationTests: XCTestCase {
 
         // Installing TestEnvironmentIsolationGuard (as Round6HostAppTests now does) must strip
         // inherited FLUX_QL_CHANGE_LEDGER and route repairs into the disposable fixture directory.
-        let guardIso = TestEnvironmentIsolationGuard(label: "r44-f04")
+        let guardIso = try TestEnvironmentIsolationGuard(label: "r44-f04")
         defer { guardIso.tearDown() }
 
         XCTAssertNil(getenv("FLUX_QL_CHANGE_LEDGER"), "F-04: Isolation guard must strip inherited FLUX_QL_CHANGE_LEDGER")
@@ -129,7 +129,7 @@ final class Round44BuildAndTestIsolationTests: XCTestCase {
         let outerCursorBefore = outerStore.cursor
 
         func runCaseA() throws {
-            let iso = TestEnvironmentIsolationGuard(label: "r44-f29-a")
+            let iso = try TestEnvironmentIsolationGuard(label: "r44-f29-a")
             defer { iso.tearDown() }
             XCTAssertTrue(ReadingJourneyStore.shared === iso.readingJourneyStore)
             let docA = iso.rootDirectory.appendingPathComponent("docA.md")
@@ -157,7 +157,7 @@ final class Round44BuildAndTestIsolationTests: XCTestCase {
         }
 
         func runCaseB() throws {
-            let iso = TestEnvironmentIsolationGuard(label: "r44-f29-b")
+            let iso = try TestEnvironmentIsolationGuard(label: "r44-f29-b")
             defer { iso.tearDown() }
             XCTAssertTrue(ReadingJourneyStore.shared === iso.readingJourneyStore)
             let docB1 = iso.rootDirectory.appendingPathComponent("docB1.md")

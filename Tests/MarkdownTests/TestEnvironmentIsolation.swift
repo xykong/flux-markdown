@@ -56,13 +56,20 @@ final class TestEnvironmentIsolationGuard {
         return (root, suiteName, localDefaults)
     }
 
-    init(label: String = "isolated") {
-        let created: (root: URL, suiteName: String, defaults: UserDefaults)
-        do {
-            created = try Self.createIsolatedStorage(label: label)
-        } catch {
-            preconditionFailure("TestEnvironmentIsolationGuard setup failed before installing global providers: \(error)")
-        }
+    /// R45 F-18: Throwing initializer ensures recoverable storage or UserDefaults allocation
+    /// errors fail the test cleanly via `setUpWithError()` / throwing test methods instead of
+    /// trapping the entire XCTest runner process with `preconditionFailure`, while keeping
+    /// isolation mandatory (global providers are installed ONLY after allocation succeeds).
+    init(
+        label: String = "isolated",
+        baseDirectory: URL = FileManager.default.temporaryDirectory,
+        defaultsFactory: (String) -> UserDefaults? = { UserDefaults(suiteName: $0) }
+    ) throws {
+        let created = try Self.createIsolatedStorage(
+            label: label,
+            baseDirectory: baseDirectory,
+            defaultsFactory: defaultsFactory
+        )
         let root = created.root
         let jobsDir = root.appendingPathComponent("jobs", isDirectory: true)
         let stagingDir = root.appendingPathComponent("staging", isDirectory: true)

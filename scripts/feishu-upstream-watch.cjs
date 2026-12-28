@@ -298,6 +298,24 @@ function validateRestoredCursorState(state, { requireEstablished = false } = {})
       }
     }
   }
+  // R45 F-16: A current-format (v2) cursor MUST have either a valid digest in `commentDigests[cid]`
+  // or a matching `unverifiedCommentTimestamps[cid]` marker for EVERY stored comment timestamp!
+  // Never silently absorb a damaged/missing digest entry in a v2 cursor as a legacy migration.
+  if (state.commentDigestVersion === COMMENT_DIGEST_VERSION) {
+    for (const [cid, storedTs] of Object.entries(state.comments)) {
+      const hasDigest = isPlainObject(state.commentDigests) && state.commentDigests[cid] !== undefined;
+      const unverifiedTs = isPlainObject(state.unverifiedCommentTimestamps)
+        ? state.unverifiedCommentTimestamps[cid]
+        : undefined;
+      const hasUnverified = typeof unverifiedTs === 'string' && sameTimestampInstant(unverifiedTs, storedTs);
+      if (!hasDigest && !hasUnverified) {
+        throw new Error(
+          `Incomplete current-format (v${COMMENT_DIGEST_VERSION}) upstream watch state: comment #${cid} at ${storedTs} ` +
+          `is missing both a 'commentDigests' entry and an 'unverifiedCommentTimestamps' marker.`
+        );
+      }
+    }
+  }
 }
 
 /**
@@ -821,13 +839,32 @@ function resolvePendingIfRequested(
       if (!isPlainObject(state.comments)) state.comments = {};
       state.comments[commentId] = confirmedUpdatedAt;
       if (confirmedDigest) {
-        if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
-        state.commentDigests[commentId] = confirmedDigest;
+        // R45 F-15: Route confirmed legacy URL-only digests through the version-aware writer!
+        // Recognize exact v2 or legacy v1 match against an unchanged live comment (migrating v1->v2
+        // cleanly without re-queueing a duplicate edit), while preserving version 1 identity for
+        // non-matching or absent live comments so genuine same-second edits are still detected.
+        if (liveComment && sameTimestampInstant(liveComment.updated_at, confirmedUpdatedAt)) {
+          const liveDigestV2 = commentContentDigest(liveComment);
+          if (confirmedDigest === liveDigestV2) {
+            recordCommentDigestV2(state, commentId, liveDigestV2);
+          } else if (matchesLegacyCommentDigestV1(confirmedDigest, liveComment)) {
+            recordCommentDigestV2(state, commentId, liveDigestV2);
+          } else {
+            recordCommentDigestVersioned(state, commentId, confirmedDigest, 1);
+          }
+        } else {
+          recordCommentDigestVersioned(state, commentId, confirmedDigest, 1);
+        }
         clearUnverifiedCommentTimestamp(state, commentId);
+        maybePromoteGlobalCommentDigestVersion(state);
       } else {
         // B30-15: Preserve unverifiedCommentTimestamps whenever an acknowledged legacy transition
         // lacks a confirmed digest (including when liveComment is regressed/older)!
         if (isPlainObject(state.commentDigests)) delete state.commentDigests[commentId];
+        if (isPlainObject(state.commentDigestVersions)) {
+          delete state.commentDigestVersions[commentId];
+          if (Object.keys(state.commentDigestVersions).length === 0) delete state.commentDigestVersions;
+        }
         if (!isPlainObject(state.unverifiedCommentTimestamps)) state.unverifiedCommentTimestamps = {};
         state.unverifiedCommentTimestamps[commentId] = confirmedUpdatedAt;
       }
@@ -1378,7 +1415,16 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
             `and reconcile explicitly (initialize_baseline=true if already received).`
           );
         }
-        // B22-76 & B23-49: Explicit migration of pre-digest v2 timestamp-only cursor entries:
+        // R45 F-16: Restrict silent timestamp-only digest migration strictly to identifiable
+        // pre-digest legacy states (`commentDigestVersion === undefined`). Never silently absorb
+        // live bytes when `commentDigestVersion` is already set (e.g. damaged v2 restore)!
+        if (state.commentDigestVersion !== undefined) {
+          throw new Error(
+            `Incomplete v${state.commentDigestVersion} upstream watch state: comment #${cid} at ${storedTs} ` +
+            `is missing a 'commentDigests' entry and cannot be silently migrated without risking a missed same-second edit.`
+          );
+        }
+        // B22-76 & B23-49: Explicit migration of pre-digest legacy timestamp-only cursor entries:
         // record the current content digest without re-sending an already-seen comment, AND
         // persist the migrated digests via a bumped generation so CI commits them between runs!
         recordCommentDigestV2(state, cid, curDigest);

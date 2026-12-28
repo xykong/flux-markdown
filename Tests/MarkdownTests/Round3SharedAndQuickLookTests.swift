@@ -9,11 +9,11 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
     private var iso: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
         // Isolate global preference/error/attachment providers so ErrorFeedback.capture never triggers
         // real shared-preferences first-run migration in user home directory (B9-05).
-        iso = TestEnvironmentIsolationGuard(label: "r3-s2")
+        iso = try TestEnvironmentIsolationGuard(label: "r3-s2")
     }
 
     override func tearDown() {

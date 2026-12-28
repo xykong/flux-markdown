@@ -773,26 +773,40 @@ assert.deepStrictEqual(parseIssues('Fixes #12 on macOS 11.0.'), [12]);
             r16 = subprocess.run([sys.executable, "-c", probe_py], capture_output=True, text=True)
             self.assertEqual(r16.returncode, 0, f"B16 launch signal latch failed:\n{r16.stderr}")
 
-        # B18: Failing `find` after partial output must fail discovery instead of continuing!
+        # B18 & R45 F-23: Failing `find` after partial output must fail discovery before any
+        # qlmanage reset/sample call, using the real supported results & qlmanage env overrides!
         with tempfile.TemporaryDirectory(prefix="flux-r37-b18-") as d:
             tmp = Path(d)
             stub_bin = tmp / "bin"
-            fx_dir = tmp / "fixtures"
-            fx_dir.mkdir()
-            (fx_dir / "a.md").write_text("# A\n", encoding="utf-8")
-            _make_exec(stub_bin / "find", f"#!/bin/sh\nprintf '%s\\0' '{fx_dir}/a.md'\nexit 1\n")
+            res_dir = tmp / "results"
+            res_dir.mkdir()
+            find_log = tmp / "find.log"
+            ql_log = tmp / "qlmanage.log"
+            fake_ql = stub_bin / "qlmanage"
+            _make_exec(
+                stub_bin / "find",
+                f"#!/bin/sh\necho invoked >> '{find_log}'\nprintf '%s\\0' '{ROOT}/benchmark/fixtures/01-tiny.md'\nexit 1\n",
+            )
+            _make_exec(
+                fake_ql,
+                f"#!/bin/sh\necho \"$*\" >> '{ql_log}'\nexit 0\n",
+            )
+            if not Path("/usr/bin/bc").exists():
+                _make_exec(stub_bin / "bc", "#!/bin/sh\necho 1\n")
             r18 = subprocess.run(
                 ["bash", str(ROOT / "benchmark" / "ql-bench" / "ql-bench.sh")],
                 env={
                     "PATH": f"{stub_bin}:/usr/bin:/bin",
-                    "FIXTURES_DIR": str(fx_dir),
-                    "RESULTS_DIR": str(tmp / "results"),
+                    "FLUX_QL_BENCH_RESULTS_DIR": str(res_dir),
+                    "FLUX_QLMANAGE_BIN": str(fake_ql),
                     "TMPDIR": str(tmp),
                 },
-                capture_output=True, text=True,
+                capture_output=True, text=True, timeout=15,
             )
+            self.assertTrue(find_log.exists(), f"B18: fake find was never reached (stderr={r18.stderr!r})")
             self.assertNotEqual(r18.returncode, 0, "B18: failing find must abort before any benchmark run")
-            self.assertFalse((tmp / "results" / "ql-bench-latest.json").exists())
+            self.assertFalse(ql_log.exists(), f"B18: qlmanage must not be invoked after failed discovery: {ql_log.read_text() if ql_log.exists() else ''}")
+            self.assertFalse((res_dir / "ql-bench-latest.json").exists())
 
         # B21: Same-second archive saves must produce 2 distinct readable archives without overwrite!
         save_block = blocks[-1]

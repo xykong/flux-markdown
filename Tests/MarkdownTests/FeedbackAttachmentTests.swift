@@ -123,7 +123,7 @@ final class FeedbackAttachmentTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         // B8-19 & B8-32: Isolate all attachment roots and reset synchronized URLProtocol state before every test.
-        isolation = TestEnvironmentIsolationGuard(label: "feedback-attachment")
+        isolation = try TestEnvironmentIsolationGuard(label: "feedback-attachment")
         AttachmentFixture.reset()
     }
 

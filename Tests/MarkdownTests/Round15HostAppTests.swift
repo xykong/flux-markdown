@@ -44,11 +44,11 @@ final class Round15HostAppTests: XCTestCase {
     private var isolatedDefaultSuites: [String] = []
     private var priorLedgerEnv: String?
 
-    override func setUp() {
-        super.setUp()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
         priorLedgerEnv = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
         unsetenv("FLUX_QL_CHANGE_LEDGER")
-        isolation = TestEnvironmentIsolationGuard(label: "r15-host")
+        isolation = try TestEnvironmentIsolationGuard(label: "r15-host")
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         let hostResourcesURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

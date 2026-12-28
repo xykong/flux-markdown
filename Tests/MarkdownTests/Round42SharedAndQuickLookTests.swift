@@ -40,9 +40,9 @@ final class Round42SharedAndQuickLookTests: XCTestCase {
     private var openedReportWindows: [IncidentReportWindow] = []
     private var isolatedDefaultSuites: [String] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r42-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r42-shared")
         PrivateFileWriter.beforeReplaceExchangeHookForTesting = nil
         PrivateFileWriter.rollbackSwapHookForTesting = nil
         PrivateFileWriter.preserveDisplacedHookForTesting = nil

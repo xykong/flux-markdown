@@ -52,9 +52,9 @@ final class Round34HostAppTests: XCTestCase {
     private var openedWindows: [NSWindow] = []
     private var openedMaterialWindows: [FeedbackMaterialWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r34-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r34-host")
         Round34HostMockProtocol.setHandler(nil)
         CLIErrorGuidance.diagnosticEnvironmentProviderForTesting = nil
         ErrorFeedback.isQuickLookProcessOverrideForTesting = nil

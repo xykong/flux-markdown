@@ -7,9 +7,9 @@ import XCTest
 final class Round45SharedAndQuickLookTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r45-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r45-shared")
         PrivateFileWriter.forceCrossVolumePreservedCopyForTesting = false
         PrivateFileWriter.onPreservedCrossVolumeChunkCopiedForTesting = nil
         IncidentDraft.afterRetireLeafBeforeParentCleanupForTesting = nil

@@ -5,9 +5,9 @@ import XCTest
 final class HostExportAndMonitorTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "host-export")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "host-export")
     }
 
     override func tearDown() {

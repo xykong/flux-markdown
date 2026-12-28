@@ -359,7 +359,7 @@ def _decode_css_escapes(text: str) -> str:
     return ''.join(out)
 
 
-def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]]:
+def _extract_css_local_dependencies(css_text: str, *, allow_imports: bool = True) -> tuple[list[str], list[str]]:
     """B24-28, B25-36, B26-24: Tokenize emitted CSS outside comments and string literals,
     decoding CSS backslash & hex escapes (including hex whitespace terminators) while tokenizing
     at-keywords, function names, and unquoted URL values so `@\\69mport`, `u\\72l(...)`, and
@@ -552,7 +552,7 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
     imports: list[str] = []
     urls: list[str] = []
     brace_depth = 0
-    imports_allowed = True
+    imports_allowed = allow_imports
     i = 0
     while i < n:
         ch = css_text[i]
@@ -674,6 +674,7 @@ class EntryAssetParser:
         self.module_scripts: list[str] = []
         self.stylesheets: list[str] = []
         self.inline_styles: list[str] = []
+        self.inline_style_attrs: list[str] = []
         self.base_href: str | None = None
         self.unclosed_script: bool = False
 
@@ -867,6 +868,9 @@ class EntryAssetParser:
                                 active_style = False
                     if active_style and style_body.strip():
                         self.inline_styles.append(style_body)
+                    style_el_attr = style_attrs.get('style')
+                    if style_el_attr and style_el_attr.strip():
+                        self.inline_style_attrs.append(style_el_attr)
                 if not end_m:
                     break
                 i = end_m.end()
@@ -892,6 +896,12 @@ class EntryAssetParser:
                         )
                     continue
                 attr_map[k] = v
+
+            # R45 F-12: Collect active HTML style="..." attribute declarations outside inert subtrees
+            # so CSS url(...) / image-set(...) dependencies in inline style attributes are verified!
+            raw_style_attr = attr_map.get('style')
+            if raw_style_attr and raw_style_attr.strip():
+                self.inline_style_attrs.append(raw_style_attr)
 
             if tag_l == 'script':
                 # B31-11 & B31-25: Require a valid HTML5 closing `</script>` tag before recording
@@ -1209,6 +1219,19 @@ def verify_bundle(
             if extension_mode and is_host_only_typst_asset(resolved_url_fs):
                 raise ValueError(
                     f'Inline <style> #{inline_idx} in index.html references stripped host-only asset {resolved_url_fs!r}'
+                )
+            bundled_file(resolved_url_fs, is_url=False)
+            verified_css_deps.append(resolved_url_fs)
+    for attr_idx, inline_style_attr in enumerate(parser.inline_style_attrs, start=1):
+        _, attr_urls = _extract_css_local_dependencies(inline_style_attr, allow_imports=False)
+        for url_ref in attr_urls:
+            resolved_url = _normalize_rel(url_ref, base_url=effective_base)
+            if not resolved_url:
+                continue
+            resolved_url_fs = _url_path_to_fs_rel(resolved_url)
+            if extension_mode and is_host_only_typst_asset(resolved_url_fs):
+                raise ValueError(
+                    f'Inline style attribute #{attr_idx} in index.html references stripped host-only asset {resolved_url_fs!r}'
                 )
             bundled_file(resolved_url_fs, is_url=False)
             verified_css_deps.append(resolved_url_fs)

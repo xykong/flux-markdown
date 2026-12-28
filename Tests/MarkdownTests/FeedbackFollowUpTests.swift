@@ -38,7 +38,7 @@ final class FeedbackFollowUpTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         // B8-01: Isolate ErrorFeedback and attachment providers before any registry/window test runs.
-        isolation = TestEnvironmentIsolationGuard(label: "feedback-followup")
+        isolation = try TestEnvironmentIsolationGuard(label: "feedback-followup")
     }
 
     override func tearDownWithError() throws {

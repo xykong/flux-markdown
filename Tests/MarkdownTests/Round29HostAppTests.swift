@@ -36,9 +36,9 @@ final class Round29HostAppTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var isolatedSuites: [String] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r29-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r29-host")
         Round29MockGitHubProtocol.lock.lock()
         Round29MockGitHubProtocol.handler = nil
         Round29MockGitHubProtocol.lock.unlock()

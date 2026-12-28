@@ -272,7 +272,7 @@ function parseActiveScriptTags(html, htmlPath) {
  * `text/plain`, `nomodule`, inline/src-less scripts, missing/external/duplicate files), and return
  * the resolved local script paths.
  */
-function extractActiveLocalScripts(htmlPath) {
+function extractActiveLocalScriptEntries(htmlPath) {
   const dir = path.dirname(path.resolve(htmlPath));
   const rawHtml = fs.readFileSync(htmlPath, 'utf8');
   const scriptTags = parseActiveScriptTags(rawHtml, htmlPath);
@@ -371,28 +371,45 @@ function extractActiveLocalScripts(htmlPath) {
       throw new Error(`Duplicate <script> reference in ${htmlPath}: ${rawSrc}`);
     }
     seenResolved.add(fullPath);
-    // R44 F-18: Model real HTML5 execution order — blocking classic scripts execute in document
-    // order BEFORE deferred/module scripts (never in raw source order when mixed).
+    // R44 F-18 & R45 F-13: Model real HTML5 execution order (blocking classic scripts before
+    // deferred/module scripts) AND preserve `isModule` so separate ES modules never share top-level
+    // lexical or `var` bindings in the checker VM!
     if (tag.attrs.has('defer') || isModule) {
-      deferredPaths.push(fullPath);
+      deferredPaths.push({ path: fullPath, isModule });
     } else {
-      blockingPaths.push(fullPath);
+      blockingPaths.push({ path: fullPath, isModule: false });
     }
   }
 
-  const resolvedPaths = [...blockingPaths, ...deferredPaths];
-  if (resolvedPaths.length === 0) {
+  const resolvedEntries = [...blockingPaths, ...deferredPaths];
+  if (resolvedEntries.length === 0) {
     throw new Error(`No active executable local <script src="..."> tag found in ${htmlPath}`);
   }
-  return resolvedPaths;
+  return resolvedEntries;
+}
+
+function extractActiveLocalScripts(htmlPath) {
+  return extractActiveLocalScriptEntries(htmlPath).map(entry => entry.path);
 }
 
 function runRedirectCodes(codes, search) {
   const calls = [];
   const sandbox = { URLSearchParams, location: { search, replace: v => calls.push(v) } };
   const ctx = vm.createContext(sandbox);
-  for (const code of codes) {
-    vm.runInContext(code, ctx);
+  for (const entry of codes) {
+    const isObj = entry !== null && typeof entry === 'object';
+    const code = isObj ? entry.code : entry;
+    const isModule = isObj ? Boolean(entry.isModule) : false;
+    if (isModule) {
+      // R45 F-13: Validate strict top-level syntax (rejecting top-level `return` or unsupported
+      // static `import`/`export` syntax cleanly) and evaluate each ES module in its own isolated
+      // strict lexical scope with `this === undefined` so separate modules never share top-level
+      // `const`/`let`/`var`/`function` bindings while still sharing the `globalThis` realm.
+      new vm.Script(`'use strict';\n${code}\n`);
+      vm.runInContext(`(function () {\n'use strict';\n${code}\n}).call(undefined);`, ctx);
+    } else {
+      vm.runInContext(code, ctx);
+    }
   }
   return calls;
 }
@@ -402,8 +419,11 @@ function runRedirect(code, search) {
 }
 
 function verifyRedirectPage(htmlPath) {
-  const scriptPaths = extractActiveLocalScripts(htmlPath);
-  const codes = scriptPaths.map(p => fs.readFileSync(p, 'utf8'));
+  const scriptEntries = extractActiveLocalScriptEntries(htmlPath);
+  const codes = scriptEntries.map(entry => ({
+    code: fs.readFileSync(entry.path, 'utf8'),
+    isModule: entry.isModule,
+  }));
   for (const [search, expected] of [
     ['?u=1001', ['https://t.xykong.cc/p/1001']],
     ['?u=9999', []],
@@ -413,7 +433,7 @@ function verifyRedirectPage(htmlPath) {
   ]) {
     assert.deepEqual(runRedirectCodes(codes, search), expected, `unexpected replace() calls for ${search}`);
   }
-  return scriptPaths;
+  return scriptEntries.map(entry => entry.path);
 }
 
 if (require.main === module) {
@@ -432,4 +452,4 @@ if (require.main === module) {
   console.log('PASS: shipping HTML script check, fixed numeric mapping, unknown/duplicate rejection, no open redirect, exact call-list verification');
 }
 
-module.exports = { parseActiveScriptTags, extractActiveLocalScripts, runRedirectCodes, runRedirect, verifyRedirectPage };
+module.exports = { parseActiveScriptTags, extractActiveLocalScriptEntries, extractActiveLocalScripts, runRedirectCodes, runRedirect, verifyRedirectPage };

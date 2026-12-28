@@ -95,14 +95,44 @@ private func waitForBoundedProcess(
     return (exitCode, false, false)
 }
 
+private let maxSupportedUnzipTimeoutSeconds: TimeInterval = 86_400.0
+
+private func saturatingDeadlineNanos(
+    after seconds: TimeInterval,
+    from startNanos: UInt64 = DispatchTime.now().uptimeNanoseconds
+) -> UInt64 {
+    let clamped = max(0.05, seconds.isFinite ? seconds : 0.05)
+    // R45 F-17: Check upper bound BEFORE multiplying by 1e9 and converting to UInt64 so
+    // huge finite timeouts (such as 20_000_000_000 seconds) can never trap in Swift!
+    let maxConvertibleSeconds = Double(UInt64.max / 1_000_000_000) - 1.0
+    if clamped >= maxConvertibleSeconds {
+        return UInt64.max
+    }
+    let deltaDouble = clamped * 1_000_000_000.0
+    guard deltaDouble.isFinite, deltaDouble < Double(UInt64.max) else {
+        return UInt64.max
+    }
+    let (mainDl, ovf) = startNanos.addingReportingOverflow(UInt64(deltaDouble))
+    return ovf ? UInt64.max : mainDl
+}
+
+private func parseValidatedUnzipTimeout(_ raw: String?) throws -> TimeInterval {
+    guard let raw, !raw.isEmpty else { return 15.0 }
+    guard let value = Double(raw), value.isFinite, value > 0, value <= maxSupportedUnzipTimeoutSeconds else {
+        throw FollowUpTestFailure(
+            message: "invalid FLUX_TEST_FEEDBACK_FOLLOWUP_UNZIP_TIMEOUT '\(raw)' (must be finite in (0, \(Int(maxSupportedUnzipTimeoutSeconds))])"
+        )
+    }
+    return value
+}
+
 private func runBoundedUnzipVerify(
     zipPath: String,
     unzipPath: String = "/usr/bin/unzip",
     timeout: TimeInterval = 15.0
 ) throws -> (status: Int32, timedOut: Bool, unresolved: Bool) {
     let nowNanos: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
-    let (mainDl, ovf) = nowNanos().addingReportingOverflow(UInt64(max(0.05, timeout) * 1_000_000_000.0))
-    let resolvedDl = ovf ? UInt64.max : mainDl
+    let resolvedDl = saturatingDeadlineNanos(after: timeout, from: nowNanos())
 
     var fa: posix_spawn_file_actions_t?
     try check(posix_spawn_file_actions_init(&fa) == 0, "posix_spawn_file_actions_init failed")
@@ -146,18 +176,56 @@ private func runBoundedUnzipVerify(
     )
 }
 
+private func createExclusiveOwnedDirectory(at url: URL) throws -> (dev: dev_t, ino: ino_t, uid: uid_t) {
+    let rc: Int32 = url.withUnsafeFileSystemRepresentation { path in
+        guard let path else { errno = EINVAL; return -1 }
+        return Darwin.mkdir(path, 0o700)
+    }
+    guard rc == 0 else {
+        let code = errno
+        throw FollowUpTestFailure(message: "refusing non-exclusive fixture root \(url.path) (mkdir errno=\(code))")
+    }
+    var st = stat()
+    let lrc: Int32 = url.withUnsafeFileSystemRepresentation { path in
+        guard let path else { errno = EINVAL; return -1 }
+        return Darwin.lstat(path, &st)
+    }
+    guard lrc == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == Darwin.getuid() else {
+        throw FollowUpTestFailure(message: "could not verify created fixture root ownership at \(url.path)")
+    }
+    return (st.st_dev, st.st_ino, st.st_uid)
+}
+
+private func verifyOwnedDirectoryIdentity(at url: URL, expected: (dev: dev_t, ino: ino_t, uid: uid_t)) -> Bool {
+    var st = stat()
+    let lrc: Int32 = url.withUnsafeFileSystemRepresentation { path in
+        guard let path else { return -1 }
+        return Darwin.lstat(path, &st)
+    }
+    guard lrc == 0 else { return false }
+    guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+    return st.st_dev == expected.dev && st.st_ino == expected.ino && st.st_uid == expected.uid
+}
+
 private func runFeedbackFollowUpChecks() throws {
     let env = ProcessInfo.processInfo.environment
+    // R45 F-17 self-test: verify huge finite timeouts saturate without trapping before spawning unzip.
+    try check(saturatingDeadlineNanos(after: 20_000_000_000.0, from: 1_000) == UInt64.max, "oversized finite timeout must saturate safely")
+    try check(saturatingDeadlineNanos(after: .infinity, from: 1_000) > 1_000, "infinite timeout must stay safe")
+    let unzipTimeout = try parseValidatedUnzipTimeout(env["FLUX_TEST_FEEDBACK_FOLLOWUP_UNZIP_TIMEOUT"])
+
     let root: URL
     if let customRoot = env["FLUX_TEST_FEEDBACK_FOLLOWUP_ROOT"], !customRoot.isEmpty {
         root = URL(fileURLWithPath: customRoot, isDirectory: true)
     } else {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("flux-followup-\(UUID().uuidString)", isDirectory: true)
     }
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    // R45 F-01: Require exclusive creation of the requested leaf so pointing FLUX_TEST_FEEDBACK_FOLLOWUP_ROOT
+    // at an existing caller-owned directory can never overwrite or recursively delete caller data.
+    let createdIdentity = try createExclusiveOwnedDirectory(at: root)
     var preserveRoot = false
     defer {
-        if !preserveRoot {
+        if !preserveRoot && verifyOwnedDirectoryIdentity(at: root, expected: createdIdentity) {
             try? FileManager.default.removeItem(at: root)
         }
     }
@@ -248,7 +316,6 @@ private func runFeedbackFollowUpChecks() throws {
     }
 
     let unzipBin = env["FLUX_TEST_FEEDBACK_FOLLOWUP_UNZIP_BIN"].flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/bin/unzip"
-    let unzipTimeout: TimeInterval = env["FLUX_TEST_FEEDBACK_FOLLOWUP_UNZIP_TIMEOUT"].flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 15.0
     let unzipRes = try runBoundedUnzipVerify(zipPath: zip.path, unzipPath: unzipBin, timeout: unzipTimeout)
     if unzipRes.unresolved {
         preserveRoot = true

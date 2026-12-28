@@ -194,26 +194,30 @@ def run_bounded(argv: list[str], label: str) -> None:
     if _deferred_sig:
         raise _SignalStop(_deferred_sig)
     proc = None
+    timed_out = False
+    interrupted_sig = 0
+    err = b""
+    outcome = "unresolved"
+    # R45 F-09: Establish ONE outer cleanup scope before launch and keep `_in_launch` latched
+    # until inside that scope with `proc` assigned so a signal delivered immediately after
+    # `_in_launch = False` can never unwind without draining `proc` and recording unresolved PGID.
     _in_launch = True
     _launch_state = "launching"
     try:
-        proc = subprocess.Popen(
-            argv,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        _launch_state = "owned"
-    except OSError:
-        _launch_state = "idle"
-        raise
-    finally:
-        _in_launch = False
-    timed_out = False
-    interrupted_sig = _deferred_sig
-    err = b""
-    outcome = "unresolved"
-    try:
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            _launch_state = "owned"
+        except OSError:
+            _launch_state = "idle"
+            raise
+        finally:
+            _in_launch = False
+        interrupted_sig = _deferred_sig
         try:
             if not interrupted_sig:
                 _, err = proc.communicate(timeout=timeout_s)
@@ -227,16 +231,18 @@ def run_bounded(argv: list[str], label: str) -> None:
             nat_grace = 0.0 if (timed_out or interrupted_sig or _deferred_sig) else 0.05
             outcome = quiesce_group(proc, natural_grace_s=nat_grace)
     except BaseException:
-        if outcome == "unresolved":
-            outcome = quiesce_group(proc, natural_grace_s=0.0)
-        if outcome == "unresolved":
-            try:
-                with open(unresolved_marker, "w", encoding="utf-8") as mf:
-                    mf.write(f"pgid={proc.pid}\nlabel={label}\n")
-            except OSError:
-                pass
-            raise SystemExit(125)
-        _launch_state = "idle"
+        _in_launch = False
+        if proc is not None:
+            if outcome == "unresolved":
+                outcome = quiesce_group(proc, natural_grace_s=0.0)
+            if outcome == "unresolved":
+                try:
+                    with open(unresolved_marker, "w", encoding="utf-8") as mf:
+                        mf.write(f"pgid={proc.pid}\nlabel={label}\n")
+                except OSError:
+                    pass
+                raise SystemExit(125)
+            _launch_state = "idle"
         raise
 
     if outcome == "unresolved":
@@ -398,27 +404,30 @@ try:
     if _deferred_sig:
         raise _SignalStop(_deferred_sig)
     t0 = time.monotonic_ns()
-    _in_launch = True
-    _launch_state = "launching"
-    try:
-        proc = subprocess.Popen(
-            [ql_bin, "-t", "-s", size, "-o", str(sample_dir), filepath],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        _launch_state = "owned"
-    except OSError:
-        _launch_state = "idle"
-        raise
-    finally:
-        _in_launch = False
     timed_out = False
-    interrupted_sig = _deferred_sig
+    interrupted_sig = 0
     err = b""
     t1 = None
     outcome = "unresolved"
+    # R45 F-09: Keep launch and communicate inside ONE outer cleanup scope so signals arriving
+    # immediately after `_in_launch = False` always drain the owned process group and record its PGID on failure.
+    _in_launch = True
+    _launch_state = "launching"
     try:
+        try:
+            proc = subprocess.Popen(
+                [ql_bin, "-t", "-s", size, "-o", str(sample_dir), filepath],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            _launch_state = "owned"
+        except OSError:
+            _launch_state = "idle"
+            raise
+        finally:
+            _in_launch = False
+        interrupted_sig = _deferred_sig
         try:
             if not interrupted_sig:
                 _, err = proc.communicate(timeout=timeout_s)
@@ -433,19 +442,22 @@ try:
             nat_grace = 0.0 if (timed_out or interrupted_sig or _deferred_sig) else 0.05
             outcome = quiesce_group(proc, natural_grace_s=nat_grace)
     except BaseException:
-        if outcome == "unresolved":
-            outcome = quiesce_group(proc, natural_grace_s=0.0)
-        if outcome != "unresolved":
-            _launch_state = "idle"
-            group_quiesced = True
-            write_drained()
-        else:
-            try:
-                with open(unresolved_marker, "w", encoding="utf-8") as mf:
-                    mf.write(f"pgid={proc.pid}\nsample_dir={sample_dir}\n")
-            except OSError:
-                pass
-            raise SystemExit(125)
+        _in_launch = False
+        if proc is not None:
+            if outcome == "unresolved":
+                outcome = quiesce_group(proc, natural_grace_s=0.0)
+            if outcome != "unresolved":
+                _launch_state = "idle"
+                group_quiesced = True
+                proc = None
+                write_drained()
+            else:
+                try:
+                    with open(unresolved_marker, "w", encoding="utf-8") as mf:
+                        mf.write(f"pgid={proc.pid}\nsample_dir={sample_dir}\n")
+                except OSError:
+                    pass
+                raise SystemExit(125)
         raise
 
     if outcome == "unresolved":

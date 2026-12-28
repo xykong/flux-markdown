@@ -41,9 +41,9 @@ final class Round36HostAppTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var isolatedSuites: [String] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r36-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r36-host")
         resetHooks()
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: AppDelegate.self) }

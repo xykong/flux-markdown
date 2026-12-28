@@ -47,9 +47,9 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
     private var tempDirs: [URL] = []
     private var userDefaultsSuites: [String] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r11-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r11-shared")
         R11PromotionURLProtocol.reset()
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         IncidentReportWindow.onMetadataInspectThreadForTesting = nil

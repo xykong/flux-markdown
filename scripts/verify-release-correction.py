@@ -391,15 +391,88 @@ def cmd_verify_appcast_invariance(args: argparse.Namespace) -> int:
     return 0
 
 
-def _normalized_assets(release: dict, label: str) -> list[dict]:
+_ASSET_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
+
+
+def _load_verified_asset_files(entries: list[str] | None) -> dict[str, tuple[int, str]]:
+    verified: dict[str, tuple[int, str]] = {}
+    for raw in entries or []:
+        if "=" not in raw:
+            _fail(f"Invalid --verified-asset-file value (expected NAME=PATH): {raw!r}")
+        name, raw_path = raw.split("=", 1)
+        name = name.strip()
+        if not name or "/" in name or "\\" in name:
+            _fail(f"Invalid asset name in --verified-asset-file: {raw!r}")
+        if name in verified:
+            _fail(f"Duplicate --verified-asset-file entry for {name!r}")
+        p = Path(raw_path)
+        if not p.is_file() or p.is_symlink():
+            _fail(f"Verified asset file for {name!r} is missing or not a regular file: {p}")
+        data = p.read_bytes()
+        verified[name] = (len(data), hashlib.sha256(data).hexdigest())
+    return verified
+
+
+def _normalized_assets(
+    release: dict,
+    label: str,
+    *,
+    allow_unavailable_digest: bool = False,
+    verified_asset_files: dict[str, tuple[int, str]] | None = None,
+) -> list[dict]:
     assets = release.get("assets")
     if not isinstance(assets, list):
         _fail(f"Missing or non-list assets in {label}")
-    out = []
-    for asset in assets:
+    out: list[dict] = []
+    seen_ids: set[int] = set()
+    seen_names: set[str] = set()
+    verified_map = verified_asset_files or {}
+    for idx, asset in enumerate(assets):
         if not isinstance(asset, dict):
-            _fail(f"Malformed asset entry in {label}: {asset!r}")
-        out.append({k: asset.get(k) for k in ("id", "name", "size", "digest")})
+            _fail(f"Malformed asset entry #{idx} in {label}: {asset!r}")
+        aid = asset.get("id")
+        if type(aid) is not int or aid <= 0:
+            _fail(f"Missing or invalid positive integer asset id at assets[{idx}] in {label}: {aid!r}")
+        if aid in seen_ids:
+            _fail(f"Duplicate asset id {aid} in {label}")
+        seen_ids.add(aid)
+
+        name = asset.get("name")
+        if not isinstance(name, str) or not name.strip() or name != name.strip() or "/" in name or "\\" in name:
+            _fail(f"Missing or invalid asset name at assets[{idx}] in {label}: {name!r}")
+        if name in seen_names:
+            _fail(f"Duplicate asset name {name!r} in {label}")
+        seen_names.add(name)
+
+        size = asset.get("size")
+        if type(size) is not int or size < 0:
+            _fail(f"Missing or invalid non-negative integer asset size for {name!r} in {label}: {size!r}")
+
+        digest = asset.get("digest")
+        if isinstance(digest, str):
+            if not _ASSET_SHA256_DIGEST_RE.fullmatch(digest):
+                _fail(f"Invalid asset digest format for {name!r} in {label}: {digest!r} (expected sha256:<64 hex>)")
+            norm_digest = digest.lower()
+        elif digest is None and allow_unavailable_digest:
+            if name not in verified_map:
+                _fail(
+                    f"Asset {name!r} in {label} has unavailable digest (null); "
+                    f"supply --verified-asset-file {name}=<local-path> for alternative byte verification"
+                )
+            local_size, local_sha = verified_map[name]
+            if local_size != size:
+                _fail(
+                    f"Verified local byte size mismatch for {name!r} in {label}: "
+                    f"release size={size}, local size={local_size}"
+                )
+            norm_digest = f"verified-local-sha256:{local_sha}"
+        else:
+            _fail(
+                f"Missing or invalid asset digest for {name!r} in {label}: {digest!r} "
+                f"(expected sha256:<64 hex>, or pass --allow-unavailable-digest with --verified-asset-file for historical null digests)"
+            )
+
+        out.append({"id": aid, "name": name, "size": size, "digest": norm_digest})
     return out
 
 
@@ -411,6 +484,8 @@ def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
     if not notes_path.is_file() or notes_path.is_symlink():
         _fail(f"Missing notes-after.md in {root}")
 
+    allow_unavail = bool(getattr(args, "allow_unavailable_digest", False))
+    verified_files = _load_verified_asset_files(getattr(args, "verified_asset_file", None))
     _require_positive_release_id(old, "release-before.json")
     _require_positive_release_id(current, "release-current.json")
     if current.get("body") != old.get("body"):
@@ -418,7 +493,19 @@ def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
     for field in RELEASE_METADATA_FIELDS:
         if current.get(field) != old.get(field):
             _fail(f"Concurrent release metadata change in field {field!r}: {old.get(field)!r} -> {current.get(field)!r}")
-    if _normalized_assets(current, "release-current.json") != _normalized_assets(old, "release-before.json"):
+    norm_current = _normalized_assets(
+        current,
+        "release-current.json",
+        allow_unavailable_digest=allow_unavail,
+        verified_asset_files=verified_files,
+    )
+    norm_old = _normalized_assets(
+        old,
+        "release-before.json",
+        allow_unavailable_digest=allow_unavail,
+        verified_asset_files=verified_files,
+    )
+    if norm_current != norm_old:
         _fail("Release assets changed concurrently: review before publishing")
 
     notes_body = notes_path.read_text(encoding="utf-8")
@@ -442,6 +529,8 @@ def cmd_verify_release_readback(args: argparse.Namespace) -> int:
     if not expected_body.strip():
         _fail("Refusing release readback verification for an empty or whitespace-only notes-after.md")
 
+    allow_unavail = bool(getattr(args, "allow_unavailable_digest", False))
+    verified_files = _load_verified_asset_files(getattr(args, "verified_asset_file", None))
     _require_positive_release_id(old, "release-before.json")
     _require_positive_release_id(new, "release-after.json")
     actual_body = new.get("body")
@@ -452,7 +541,19 @@ def cmd_verify_release_readback(args: argparse.Namespace) -> int:
     for field in RELEASE_METADATA_FIELDS:
         if new.get(field) != old.get(field):
             _fail(f"Post-PATCH metadata field {field!r} changed unexpectedly: {old.get(field)!r} -> {new.get(field)!r}")
-    if _normalized_assets(new, "release-after.json") != _normalized_assets(old, "release-before.json"):
+    norm_new = _normalized_assets(
+        new,
+        "release-after.json",
+        allow_unavailable_digest=allow_unavail,
+        verified_asset_files=verified_files,
+    )
+    norm_old = _normalized_assets(
+        old,
+        "release-before.json",
+        allow_unavailable_digest=allow_unavail,
+        verified_asset_files=verified_files,
+    )
+    if norm_new != norm_old:
         _fail("Post-PATCH release assets changed unexpectedly")
 
     print("PASS: body read back exactly; release metadata and assets unchanged")
@@ -484,10 +585,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_patch = sub.add_parser("prepare-release-patch", help="Validate unchanged live release and write payload.json.")
     p_patch.add_argument("--dir", required=True)
+    p_patch.add_argument("--allow-unavailable-digest", action="store_true", help="Allow historical null asset digests when paired with --verified-asset-file.")
+    p_patch.add_argument("--verified-asset-file", action="append", default=[], help="Local verified file NAME=PATH for historical assets with null digest.")
     p_patch.set_defaults(func=cmd_prepare_release_patch)
 
     p_rb = sub.add_parser("verify-release-readback", help="Verify post-PATCH release readback matches notes-after.md.")
     p_rb.add_argument("--dir", required=True)
+    p_rb.add_argument("--allow-unavailable-digest", action="store_true", help="Allow historical null asset digests when paired with --verified-asset-file.")
+    p_rb.add_argument("--verified-asset-file", action="append", default=[], help="Local verified file NAME=PATH for historical assets with null digest.")
     p_rb.set_defaults(func=cmd_verify_release_readback)
 
     ns = parser.parse_args(argv)

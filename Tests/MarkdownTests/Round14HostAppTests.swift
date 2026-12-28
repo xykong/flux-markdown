@@ -45,9 +45,9 @@ final class Round14HostAppTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var isolatedDefaultSuites: [String] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r14-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r14-host")
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         let hostResourcesURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

@@ -69,22 +69,34 @@ Sparkle 需要访问 `appcast.xml` 来检查更新。
 
 ### 2.2 本地预览（仅本地验证，勿直接推送）
 
-`scripts/generate-appcast.sh` 会从当前检出目录的 `.version` 读取版本号、tag 与 manifest 绑定关系。若要预览历史版本或目标版本的 `appcast.xml` 生成结果，请先在**与目标版本匹配的一次性检出/worktree** 中核对 `.version`，确认一致后再对带引号的 manifest 绑定 DMG 路径运行：
+`scripts/generate-appcast.sh` 会从当前检出目录的 `.version` 读取版本号、tag 与 manifest 绑定关系。由于新建的干净 worktree 不包含未跟踪的 `build/artifacts/` 与 `web-renderer/node_modules/`，预览前应先在**已准备好的主检出目录**校验前置工具并通过 manifest 解析绝对 DMG 路径与 `FLUX_EXPECTED_DMG_SHA256`，再在匹配 tag 的一次性 detached worktree 中安装锁定依赖、核对 `.version` 并运行预览（清理 worktree 时保留子 shell 的退出状态）：
 
 ```bash
 release_version="1.25.310" # 替换为实际已验证的版本号
+for tool in git node npm python3; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool" >&2; exit 1; }
+done
+resolved_manifest="$(python3 scripts/verify-release-correction.py resolve-manifest-dmg --version "$release_version")"
+dmg_path="$(python3 -c 'import json, pathlib, sys; print(pathlib.Path(json.loads(sys.argv[1])["dmg_path"]).resolve())' "$resolved_manifest")"
+expected_dmg_sha256="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["dmg_sha256"])' "$resolved_manifest")"
+
 preview_dir="$(mktemp -d "${TMPDIR:-/tmp}/flux-appcast-preview.XXXXXX")"
 git worktree add --detach "$preview_dir" "v${release_version}"
+preview_rc=0
 (
+  set -euo pipefail
   cd "$preview_dir"
   checkout_version="$(tr -d '[:space:]' < .version)"
   if [ "$checkout_version" != "$release_version" ]; then
     echo "Checkout .version (${checkout_version}) does not match release_version (${release_version})" >&2
     exit 1
   fi
-  ./scripts/generate-appcast.sh --from-tag --require-packaged-key "build/artifacts/v${release_version}/FluxMarkdown.dmg"
-)
+  npm --prefix web-renderer ci
+  FLUX_EXPECTED_DMG_SHA256="$expected_dmg_sha256" \
+    ./scripts/generate-appcast.sh --from-tag --require-packaged-key "$dmg_path"
+) || preview_rc=$?
 git worktree remove --force "$preview_dir"
+[ "$preview_rc" -eq 0 ] || exit "$preview_rc"
 ```
 
 预览完成后移除临时 worktree 且不要推送未验证改动；待公开资产与 manifest 校验通过后再经由 `scripts/publish-release.sh` 正式发布。

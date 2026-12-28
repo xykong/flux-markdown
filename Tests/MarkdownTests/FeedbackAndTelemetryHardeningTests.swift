@@ -203,7 +203,7 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         // B8-01: Isolate ErrorFeedback, DiagnosticEnvironment, and attachment roots for every test.
-        isolation = TestEnvironmentIsolationGuard(label: "feedback-hardening")
+        isolation = try TestEnvironmentIsolationGuard(label: "feedback-hardening")
     }
 
     override func tearDownWithError() throws {

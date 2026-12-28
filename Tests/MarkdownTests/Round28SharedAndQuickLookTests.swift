@@ -9,9 +9,9 @@ final class Round28SharedAndQuickLookTests: XCTestCase {
     private var isolatedDefaultSuites: [String] = []
     private var openedWindows: [IncidentReportWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r28-shared")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r28-shared")
         PrivateFileWriter.lstatRevisionProviderForTesting = nil
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
         DestinationPublicationQueue.shared.destinationExpectationProviderForTesting = nil

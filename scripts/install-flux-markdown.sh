@@ -1302,7 +1302,64 @@ remove_verified_bundle_quarantined() {
     local expected_parent_id="${4:-}"
     [ -n "$bundle_path" ] || return 0
     if [ -n "${FLUX_TEST_ROLLBACK_DELETE_READY_FILE:-}" ]; then
-        printf 'ready\n' > "$FLUX_TEST_ROLLBACK_DELETE_READY_FILE"
+        # R45 F-02: Constrain writable test-barrier hook destinations to non-symlink fresh files
+        # strictly inside the active test fixture's own root (never raw /tmp, /var/folders,
+        # sibling temp directories, or system directories) via O_CREAT|O_EXCL|O_NOFOLLOW.
+        /usr/bin/perl -MFcntl -MFile::Basename -MCwd=abs_path -e '
+            use strict; use warnings;
+            my ($p, $tapp, $exp_parent, $home_dir, $tdir) = @ARGV;
+            my $pdir = dirname($p);
+            exit 1 if !-d $pdir || -l $pdir;
+            my $real_p = abs_path($pdir) // "";
+            exit 1 if $real_p eq "";
+            my @temp_bases;
+            for my $tb ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders", $tdir) {
+                next unless defined $tb && $tb ne "" && -d $tb;
+                my $rtb = abs_path($tb) // next;
+                push @temp_bases, $rtb;
+            }
+            my $under_temp = sub {
+                my ($rp) = @_;
+                for my $tb (@temp_bases) {
+                    if (index($rp, "$tb/") == 0) {
+                        my $rel = substr($rp, length($tb) + 1);
+                        my @parts = grep { length($_) > 0 } split("/", $rel);
+                        if ($tb eq "/var/folders" || $tb eq "/private/var/folders") {
+                            return 1 if scalar(@parts) >= 4;
+                        } elsif (scalar(@parts) >= 1) {
+                            return 1;
+                        }
+                    }
+                }
+                return 0;
+            };
+            my @allowed;
+            if (defined $exp_parent && $exp_parent ne "" && -d $exp_parent) {
+                my $re = abs_path($exp_parent);
+                push @allowed, $re if defined $re;
+            }
+            if (defined $tapp && $tapp ne "" && -d dirname($tapp)) {
+                my $ra = abs_path(dirname($tapp));
+                if (defined $ra && $ra ne "/Applications" && $ra ne "/System/Applications") {
+                    push @allowed, $ra;
+                    my $ap = dirname($ra);
+                    push @allowed, $ap if $under_temp->($ap);
+                }
+            }
+            if (defined $home_dir && $home_dir ne "" && -d $home_dir) {
+                my $rh = abs_path($home_dir);
+                push @allowed, $rh if defined $rh && $under_temp->($rh);
+            }
+            my $ok = 0;
+            for my $ar (@allowed) {
+                if ($real_p eq $ar || index($real_p, "$ar/") == 0) { $ok = 1; last; }
+            }
+            exit 1 unless $ok;
+            my $flags = O_WRONLY | O_CREAT | O_EXCL | (eval { O_NOFOLLOW() } || 0);
+            sysopen(my $fh, $p, $flags, 0600) or exit 1;
+            print $fh "ready\n";
+            close($fh);
+        ' -- "$FLUX_TEST_ROLLBACK_DELETE_READY_FILE" "${target:-}" "${expected_parent:-}" "${HOME:-}" "${TMPDIR:-/tmp}" 2>/dev/null || true
     fi
     if [ -n "${FLUX_TEST_ROLLBACK_DELETE_RELEASE_FILE:-}" ]; then
         /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
@@ -1643,7 +1700,7 @@ cleanup_verified_vendor_stage_dir() {
                     warn "Unverified rollback object $full inside $sdir; retaining $sdir untouched.\n";
                     exit 2;
                 }
-            } elsif ($lock_files{$name}) {
+            } elsif ($lock_files{$name} || $name =~ /^superseded-live-roles-[0-9A-Za-z._-]+\.json\.lock$/) {
                 # F-01: Recognize exact private ledger lock files created by native coordinated
                 # locking, verifying regular-file type, matching owner UID, and unlocked state!
                 if (!@est || -l $full || !-f _) {
@@ -1665,7 +1722,7 @@ cleanup_verified_vendor_stage_dir() {
                 }
                 flock($lfh, LOCK_UN);
                 close($lfh);
-            } elsif ($name =~ /^(?:ql-ledger-live\.plist\.cmd-\d+\.(?:out|err)|(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+|ql-changes\.json\.edckpt\.\d+|ql-changes\.json\.elec\.tmp\.\d+)$/) {
+            } elsif ($name =~ /^(?:ql-ledger-live\.plist\.cmd-\d+\.(?:out|err)|(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+|superseded-live-roles-[0-9A-Za-z._-]+\.json|ql-changes\.json\.edckpt\.\d+|ql-changes\.json\.elec\.tmp\.\d+)$/) {
                 # R43 F-22: Verify regular-file type AND matching owner UID for temp checkpoint files.
                 if (!@est || -l $full || !-f _) {
                     warn "Unexpected non-file scratch entry \"$name\" in $sdir; retaining $sdir untouched.\n";
@@ -2757,7 +2814,7 @@ JXA_ABS_UNDO
             rec_backup="$bak_src"
             write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                 "$bak_src" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || return 1
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" "$rec_sup_roles_p" "$rec_sup_roles_file" || return 1
             if /usr/bin/osascript -l JavaScript - "$bak_src" "$target" <<'JXA_TXN_RESTORE'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
@@ -2797,10 +2854,10 @@ JXA_TXN_RESTORE
                 post_swap_pid=$(/usr/bin/stat -f '%d:%i' "$post_swap_pdir" 2>/dev/null || true)
                 post_swap_bid=$(/usr/bin/stat -f '%d:%i' "$rec_backup" 2>/dev/null || true)
                 if [ "$post_swap_pdir" = "$rec_stage_dir" ] && [ "$post_swap_pid" = "$rec_stage_dir_id" ] && [ "$post_swap_bid" = "$rec_staged_id" ]; then
-                    # R42 F-07: If rollback re-registration or editor reconciliation is still pending,
-                    # move the verified current helper bundle into `rec_rb_slot` instead of deleting
-                    # it before editor reconciliation completes!
-                    if { [ "$rec_rereg_p" = "true" ] || [ "$rec_editors_p" = "true" ] || [ "$rec_repair_in_prog" = "true" ]; } \
+                    # R42 F-07 & R45 F-07: If rollback re-registration or editor/superseded-role
+                    # reconciliation is still pending, move the verified current helper bundle into
+                    # `rec_rb_slot` instead of deleting it before reconciliation completes!
+                    if { [ "$rec_rereg_p" = "true" ] || [ "$rec_editors_p" = "true" ] || [ "$rec_sup_roles_p" = "true" ] || [ "$rec_repair_in_prog" = "true" ]; } \
                         && [ -n "$rec_rb_slot" ] && [ ! -e "$rec_rb_slot" ] && [ ! -L "$rec_rb_slot" ]; then
                         if ! /usr/bin/osascript -l JavaScript - "$rec_backup" "$rec_rb_slot" <<'JXA_REC_PRESERVE_HELPER' >/dev/null 2>&1
 ObjC.import('Foundation');
@@ -2857,7 +2914,7 @@ JXA_REC_PRESERVE_HELPER
                 rec_backup="$bak_src"
                 write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                     "$bak_src" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" || return 1
+                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" "$rec_sup_roles_p" "$rec_sup_roles_file" || return 1
                 # Optional deterministic test hook right between verifying backup/staged and
                 # performing the recovery exchange so B18-01 / B23-05 tests can inject bundle C!
                 if [ -n "${FLUX_TEST_RECOVERY_READY_FILE:-}" ]; then
@@ -3019,7 +3076,7 @@ JXA_TXN_RB_FB
             rec_repair_in_prog="false"
             if ! write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                 "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p"; then
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" "$rec_sup_roles_p" "$rec_sup_roles_file"; then
                 printf 'Failed to persist discovered repair ledger recovery state in %s; retaining recovery inputs.\n' "$txn_file" >&2
                 return 1
             fi
@@ -3040,7 +3097,7 @@ JXA_TXN_RB_FB
         if [ "$rec_phase" != "rollback" ] || [ "$rec_bundle_p" = "true" ]; then
             if ! write_rollback_txn_verified "false" "false" "false" "false" \
                 "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "false"; then
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "false" "false" "$rec_sup_roles_file"; then
                 printf 'Failed to persist terminal rollback completion record %s; retaining %s and replay inputs.\n' "$txn_file" "${rec_stage_dir:-$rec_ql_work}" >&2
                 return 1
             fi
@@ -3152,25 +3209,16 @@ JXA_TXN_RB_FB
                     can_run_rereg=false
                     all_post_ok=false
                     printf 'Cannot capture newer Markdown roles before superseded rollback re-registration (no verified helper); retaining %s without running lsregister.\n' "$txn_file" >&2
-                elif _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
-                    if [ "$rec_sup_roles_p" != "true" ]; then
-                        rec_sup_roles_p="true"
-                        if ! _checkpoint_txn_vendor; then
-                            can_run_rereg=false
-                            all_post_ok=false
-                            printf 'Failed to persist superseded_live_roles_pending before re-registration; retaining %s.\n' "$txn_file" >&2
-                        fi
-                    fi
                 else
-                    local cap_dir=""
-                    if [ -n "$rec_stage_dir" ] && [ -d "$rec_stage_dir" ] && [ ! -L "$rec_stage_dir" ]; then
-                        cap_dir="$rec_stage_dir"
-                    elif [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ ! -L "$rec_ql_work" ]; then
-                        cap_dir="$rec_ql_work"
-                    else
-                        cap_dir=$(/usr/bin/dirname "$txn_file")
+                    # R45 F-04 & F-05: Always re-read live roles before EVERY registration attempt,
+                    # merging newly observed non-self viewer choices (C) into any existing saved
+                    # snapshot while preserving prior values (B) for still-displaced roles, and
+                    # persist exclusively inside the verified original staging directory (never
+                    # overwriting files in a replacement directory or falling back to $appdir!).
+                    local prev_sup_file=""
+                    if _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
+                        prev_sup_file="$rec_sup_roles_file"
                     fi
-                    local durable_sup_file="$cap_dir/superseded-live-roles.json"
                     local cap_tmp=""
                     cap_tmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-vendor-live-roles.XXXXXX")
                     local cap_lr_rc=0
@@ -3181,46 +3229,108 @@ JXA_TXN_RB_FB
                         printf 'Interrupted rollback live-role capture left unresolved child ownership (rc=125); preserving %s and %s.\n' "$cap_tmp" "$txn_file" >&2
                         return 125
                     fi
-                    if [ "$cap_lr_rc" -eq 0 ] && [ -s "$cap_tmp/live-roles.out" ] && /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+                    local new_sup_file=""
+                    if [ "$cap_lr_rc" -eq 0 ] && [ -s "$cap_tmp/live-roles.out" ] && new_sup_file=$(/usr/bin/perl -MJSON::PP -MIO::Handle -MFcntl -MFile::Basename -MCwd=abs_path -e '
                         use strict; use warnings;
-                        my ($in_p, $out_p) = @ARGV;
+                        my ($in_p, $prev_p, $sdir, $sdir_id, $tapp, $owner_uid) = @ARGV;
+                        sub validate_obj {
+                            my ($obj) = @_;
+                            return 0 unless ref($obj) eq "HASH";
+                            return 0 unless defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers";
+                            my $sv = $obj->{schemaVersion};
+                            return 0 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
+                            my $roles = $obj->{roles};
+                            return 0 unless ref($roles) eq "HASH";
+                            for my $uti (keys %$roles) {
+                                return 0 unless defined($uti) && length($uti) > 0 && ref($roles->{$uti}) eq "HASH";
+                                for my $rk (keys %{$roles->{$uti}}) {
+                                    return 0 unless $rk eq "all" || $rk eq "viewer" || $rk eq "editor";
+                                    my $v = $roles->{$uti}{$rk};
+                                    return 0 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                                }
+                            }
+                            return 1;
+                        }
                         open(my $in, "<:raw", $in_p) or exit 1;
                         local $/ = undef; my $raw = <$in>; close($in);
-                        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
-                        exit 1 unless ref($obj) eq "HASH";
-                        exit 1 unless defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers";
-                        my $sv = $obj->{schemaVersion};
-                        exit 1 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
-                        my $roles = $obj->{roles};
-                        exit 1 unless ref($roles) eq "HASH";
-                        for my $uti (keys %$roles) {
-                            exit 1 unless defined($uti) && length($uti) > 0 && ref($roles->{$uti}) eq "HASH";
-                            for my $rk (keys %{$roles->{$uti}}) {
-                                exit 1 unless $rk eq "all" || $rk eq "viewer" || $rk eq "editor";
-                                my $v = $roles->{$uti}{$rk};
-                                exit 1 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                        my $live_obj = eval { JSON::PP->new->utf8->decode($raw) };
+                        exit 1 unless validate_obj($live_obj);
+
+                        my $merged_obj = $live_obj;
+                        if (defined $prev_p && $prev_p ne "") {
+                            open(my $pfh, "<:raw", $prev_p) or exit 1;
+                            local $/ = undef; my $praw = <$pfh>; close($pfh);
+                            my $prev_obj = eval { JSON::PP->new->utf8->decode($praw) };
+                            exit 1 unless validate_obj($prev_obj);
+                            my %utis = map { $_ => 1 } (keys %{$prev_obj->{roles}}, keys %{$live_obj->{roles}});
+                            my %mroles;
+                            for my $uti (sort keys %utis) {
+                                my $prm = $prev_obj->{roles}{$uti} || {};
+                                my $lrm = $live_obj->{roles}{$uti} || {};
+                                my %rks = map { $_ => 1 } (keys %$prm, keys %$lrm);
+                                my %orm;
+                                for my $rk (sort keys %rks) {
+                                    my $lv = defined($lrm->{$rk}) ? $lrm->{$rk} : "";
+                                    my $pv = defined($prm->{$rk}) ? $prm->{$rk} : "";
+                                    if ($lv ne "" && lc($lv) ne "com.xykong.markdown") {
+                                        $orm{$rk} = $lv;
+                                    } elsif ($pv ne "" && lc($pv) ne "com.xykong.markdown") {
+                                        $orm{$rk} = $pv;
+                                    } else {
+                                        $orm{$rk} = $lv;
+                                    }
+                                }
+                                $mroles{$uti} = \%orm;
                             }
+                            $merged_obj = { format => "role-handlers", schemaVersion => 1, roles => \%mroles };
                         }
-                        my $tmp = "$out_p.tmp.$$";
-                        open(my $out, ">:raw", $tmp) or exit 1;
-                        print $out JSON::PP->new->utf8->canonical->encode($obj), "\n" or exit 1;
-                        $out->flush() and defined($out->sync()) or exit 1;
-                        close($out) or exit 1;
-                        rename($tmp, $out_p) or do { unlink($tmp); exit 1; };
-                    ' -- "$cap_tmp/live-roles.out" "$durable_sup_file" 2>/dev/null; then
+
+                        # R45 F-04: Strictly verify original staging directory parent, prefix, non-symlink dir, dev:ino, and owner UID!
+                        exit 2 unless defined $sdir && $sdir ne "" && defined $sdir_id && $sdir_id ne "";
+                        my @st = lstat($sdir);
+                        exit 2 unless @st && !-l $sdir && -d _;
+                        my $s_parent = abs_path(dirname($sdir)) // "";
+                        my $t_parent = abs_path(dirname($tapp)) // "";
+                        exit 2 unless $s_parent ne "" && $s_parent eq $t_parent && basename($sdir) =~ /^\.flux-install\./;
+                        exit 2 unless "$st[0]:$st[1]" eq $sdir_id;
+                        exit 2 unless $st[4] == $< && (!defined($owner_uid) || $owner_uid !~ /^\d+$/ || $owner_uid == $st[4]);
+
+                        my $rand_hex = sprintf("%06x%06x", int(rand(0x1000000)), int(rand(0x1000000)));
+                        my $out_p = "$sdir/superseded-live-roles-$$-$rand_hex.json";
+                        my $flags = O_WRONLY | O_CREAT | O_EXCL | (eval { O_NOFOLLOW() } || 0);
+                        sysopen(my $out, $out_p, $flags, 0600) or exit 2;
+                        binmode($out);
+                        my $payload = JSON::PP->new->utf8->canonical->encode($merged_obj) . "\n";
+                        print $out $payload or do { close($out); unlink($out_p); exit 2; };
+                        $out->flush() and defined($out->sync()) or do { close($out); unlink($out_p); exit 2; };
+                        close($out) or do { unlink($out_p); exit 2; };
+                        my @st2 = lstat($sdir);
+                        if (!@st2 || -l $sdir || !-d _ || "$st2[0]:$st2[1]" ne $sdir_id) {
+                            unlink($out_p);
+                            exit 2;
+                        }
+                        print "$out_p\n";
+                    ' -- "$cap_tmp/live-roles.out" "$prev_sup_file" "$rec_stage_dir" "$rec_stage_dir_id" "$target" "$rec_uid" 2>/dev/null); then
                         rm -rf "$cap_tmp" || true
-                        rec_sup_roles_file="$durable_sup_file"
+                        local old_sup_file="$rec_sup_roles_file"
+                        rec_sup_roles_file="$new_sup_file"
                         rec_sup_roles_p="true"
                         if ! _checkpoint_txn_vendor; then
+                            rm -f "$new_sup_file" 2>/dev/null || true
+                            rec_sup_roles_file="$old_sup_file"
                             can_run_rereg=false
                             all_post_ok=false
                             printf 'Failed to journal persisted newer-role snapshot before re-registration; retaining %s without running lsregister.\n' "$txn_file" >&2
+                        elif [ -n "$old_sup_file" ] && [ "$old_sup_file" != "$new_sup_file" ] && [ -f "$old_sup_file" ] && [ ! -L "$old_sup_file" ]; then
+                            if [ "$(/usr/bin/dirname "$old_sup_file")" = "$rec_stage_dir" ]; then
+                                rm -f "$old_sup_file" 2>/dev/null || true
+                            fi
                         fi
                     else
                         rm -rf "$cap_tmp" || true
                         can_run_rereg=false
                         all_post_ok=false
-                        printf 'Failed to capture validated newer Markdown roles before superseded rollback re-registration (rc=%s); retaining %s without running lsregister.\n' "$cap_lr_rc" "$txn_file" >&2
+                        printf 'Failed to capture or safely persist validated newer Markdown roles into verified stage directory before superseded rollback re-registration (rc=%s); retaining %s without running lsregister.\n' "$cap_lr_rc" "$txn_file" >&2
                     fi
                 fi
             fi
@@ -3478,9 +3588,9 @@ JXA_RIP_CMP
             printf 'Previous repair helper left repair_in_progress=true with missing staging evidence (%s); retaining %s.\n' "${rec_ql_work:-<empty>}" "$txn_file" >&2
         fi
         if [ "$rec_repair_in_prog" = "false" ]; then
-            if ! write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
-                "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p"; then
+            # R45 F-08: Always use `_checkpoint_txn_vendor` so all 21 journal fields (including
+            # `rec_sup_roles_p` and `rec_sup_roles_file`) are preserved across nonterminal transitions!
+            if ! _checkpoint_txn_vendor; then
                 all_post_ok=false
             fi
         fi

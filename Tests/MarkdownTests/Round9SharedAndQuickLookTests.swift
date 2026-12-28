@@ -152,9 +152,9 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
     private var savedAlertPresenter: ((ErrorIncident, String?, String?, (() -> Void)?) -> Void)?
     private var savedCopyWriter: ((String) -> Bool)?
 
-    override func setUp() {
-        super.setUp()
-        iso = TestEnvironmentIsolationGuard(label: "r9-ql")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        iso = try TestEnvironmentIsolationGuard(label: "r9-ql")
         R9AttachmentURLProtocol.reset()
         savedQLPrefProvider = PreviewViewController.defaultAppearancePreferencesProvider
         savedQLLocBootstrapper = PreviewViewController.localizationBootstrapper

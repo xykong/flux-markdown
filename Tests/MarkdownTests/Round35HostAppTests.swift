@@ -12,9 +12,9 @@ final class Round35HostAppTests: XCTestCase {
     private var openedReportWindows: [IncidentReportWindow] = []
     private var createdNSWindows: [NSWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "r35-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "r35-host")
         ReadingJourneyStore.onSynchronousPathResolveForTesting = nil
         FeedbackMaterialWindow.spillDirectoryForTesting = isolation.rootDirectory.appendingPathComponent("spills-\(UUID().uuidString)", isDirectory: true)
         FeedbackMaterialWindow.spillFileReaderForTesting = nil

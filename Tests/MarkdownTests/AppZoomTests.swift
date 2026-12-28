@@ -166,7 +166,7 @@ final class AppZoomTests: XCTestCase {
         // handler as a coupled tuple so swapping or aliasing any command fails deterministically.
         let (pref, cleanup) = try makeIsolatedPreferences(zoom: 1.5)
         defer { cleanup() }
-        let isolation = TestEnvironmentIsolationGuard(label: "app-zoom-wiring")
+        let isolation = try TestEnvironmentIsolationGuard(label: "app-zoom-wiring")
         defer { isolation.tearDown() }
 
         let parent = MarkdownWebView(

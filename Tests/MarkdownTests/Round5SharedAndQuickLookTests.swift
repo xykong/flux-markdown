@@ -10,10 +10,10 @@ final class Round5SharedAndQuickLookTests: XCTestCase {
     private var tempDirs: [URL] = []
     private var isolatedDefaultsNames: [String] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
         // B8-19: Isolate ALL global providers including IncidentDraft.attachmentDirectoryOverride.
-        isolation = TestEnvironmentIsolationGuard(label: "r5-shared")
+        isolation = try TestEnvironmentIsolationGuard(label: "r5-shared")
     }
 
     override func tearDown() {

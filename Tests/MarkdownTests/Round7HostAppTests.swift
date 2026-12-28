@@ -45,11 +45,11 @@ final class Round7HostAppTests: XCTestCase {
     private var tempDirs: [URL] = []
     private var isolatedDefaultsNames: [String] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
         // Full isolation guard isolates preferences, update diagnostics, Quick Look, and
         // FeedbackAttachmentJob/IncidentDraft directories so tests never touch real FeedbackUploads (B9-05, B9-42).
-        iso = TestEnvironmentIsolationGuard(label: "r7-host")
+        iso = try TestEnvironmentIsolationGuard(label: "r7-host")
         iso.preference.uiLanguage = "en"
     }
 
@@ -698,7 +698,7 @@ final class Round7HostAppTests: XCTestCase {
         // 2. H17-45: Verify the exact selected accessibility state of EVERY one of the 4 named
         // Settings row types independently BEFORE and AFTER changing selection, AND host the real
         // SwiftUI views off-screen while verifying each row wires `.selectableRowAccessibility(...)`!
-        let iso = TestEnvironmentIsolationGuard(label: "r7-h17-45")
+        let iso = try TestEnvironmentIsolationGuard(label: "r7-h17-45")
         defer { iso.tearDown() }
 
         // 2a. SidebarRow — before and after tab selection change

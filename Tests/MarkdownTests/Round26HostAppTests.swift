@@ -59,9 +59,9 @@ final class Round26HostAppTests: XCTestCase {
     private var priorLedgerEnv: String?
     private var openedWindows: [NSWindow] = []
 
-    override func setUp() {
-        super.setUp()
-        isolation = TestEnvironmentIsolationGuard(label: "round26-host")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        isolation = try TestEnvironmentIsolationGuard(label: "round26-host")
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         let hostResourcesURL = Bundle(for: FeedbackMaterialWindow.self).bundleURL
             .deletingLastPathComponent().appendingPathComponent("FluxMarkdown.app")

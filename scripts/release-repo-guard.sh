@@ -2190,6 +2190,10 @@ require_unredirected_release_checkout() {
     done
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 
+    # Validate non-default GIT_INDEX_FILE early against PWD (read-only) so invalid index overrides
+    # always report a clear GIT_INDEX_FILE rejection before checkout-root validation.
+    require_default_git_index_for_repo "$PWD" "$context"
+
     local phys_expected phys_cwd git_top phys_top
     phys_expected=$(cd "$expected_root" && pwd -P) || {
         echo "❌ Error: Could not resolve physical repository root for ${context}: ${expected_root}" >&2

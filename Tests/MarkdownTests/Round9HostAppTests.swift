@@ -50,7 +50,7 @@ final class Round9HostAppTests: XCTestCase {
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        isolation = TestEnvironmentIsolationGuard(label: "round9-host")
+        isolation = try TestEnvironmentIsolationGuard(label: "round9-host")
         Round9MockGitHubProtocol.reset()
         ErrorFeedback.alertPresenterForTesting = nil
     }

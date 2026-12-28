@@ -4,11 +4,7 @@ set -u
 umask 077
 export LC_ALL=C
 VERSION=1
-summarize() {
-  # B28-34: Parse sender & PID strictly from the compact log prefix (never greedy across message
-  # text), pass literal app path & allowlist via ENVIRON (preventing awk -v backslash expansion),
-  # and require delimited job/bundle matches so `.backup` suffixes never pass substring checks!
-  FLUX_DIAG_ALLOWED="${2:-}" FLUX_DIAG_APP="${3:-}" "${FLUX_AWK_BIN:-/usr/bin/awk}" '
+FLUX_SUMMARIZE_AWK='
   BEGIN {
     allowed = ENVIRON["FLUX_DIAG_ALLOWED"]
     app = ENVIRON["FLUX_DIAG_APP"]
@@ -82,7 +78,12 @@ summarize() {
   END { print "launchdRecords=" launch+0; print "updaterRecords=" agent+0; print "unclassifiedRecords=" unknown+0
     print "eventTruncation=" (shown>200 ? "yes" : "no")
     print "absenceDoesNotProveNonexistence=true"
-  }' "$1"
+  }'
+summarize() {
+  # B28-34: Parse sender & PID strictly from the compact log prefix (never greedy across message
+  # text), pass literal app path & allowlist via ENVIRON (preventing awk -v backslash expansion),
+  # and require delimited job/bundle matches so `.backup` suffixes never pass substring checks!
+  FLUX_DIAG_ALLOWED="${2:-}" FLUX_DIAG_APP="${3:-}" "${FLUX_AWK_BIN:-/usr/bin/awk}" "$FLUX_SUMMARIZE_AWK" "$1"
 }
 if [ "${1:-}" = --summarize ]; then
   [ "$#" = 2 ] && [ -f "$2" ] || exit 2
@@ -1713,6 +1714,15 @@ finalize() {
   fi
   metadata final
   artifacts_and_crashes
+  # R45 F-10: Start the shared finalization deadline & unresolved PGID ledger BEFORE summary
+  # validation/copy/summarization so hanging shims (e.g. FLUX_AWK_BIN, FLUX_CP_BIN, osascript)
+  # are supervised with bounded process-group cleanup under FLUX_PACKAGING_TIMEOUT_MS!
+  local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
+  local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
+  local pkg_unresolved=0
+  local pkg_pgid_file="$raw/packaging-unresolved-pgids.txt"
+  /bin/rm -f "$pkg_pgid_file"
+  export FLUX_PKG_UNRESOLVED_PGID_FILE="$pkg_pgid_file"
   # JXA is supplied by macOS. Both passes open with O_NOFOLLOW + fstat(S_ISREG) + bounded single-handle reads.
   if capture_stdout_only incident-summary /usr/bin/osascript -l JavaScript - "$HOME/Library/Application Support/FluxMarkdown/error-incidents.json" "$start_epoch" <<'JXA'
 ObjC.import('Foundation');
@@ -1770,7 +1780,8 @@ function run(args) {
 }
 JXA
   then
-    if /usr/bin/osascript -l JavaScript - "$raw/incident-summary.txt" > "$raw/incident-summary.validated.json" 2>> "$raw/incident-summary.stderr" <<'JXA_VALID'
+    local inc_val_js="$raw/incident-validator.js"
+    cat > "$inc_val_js" <<'JXA_VALID'
 ObjC.import('Foundation');
 ObjC.bindFunction('open', ['int', ['string', 'int', 'int']]);
 ObjC.bindFunction('fstat', ['int', ['int', 'void*']]);
@@ -1807,23 +1818,52 @@ function run(args) {
   return JSON.stringify({ matchingIncidents: parsed.matchingIncidents });
 }
 JXA_VALID
-    then
-      # B-14: Copy validated incidents JSON via private staging file with checked exit status
-      # and byte-for-byte comparison BEFORE atomic rename into shareable/ so a short write never
-      # places truncated JSON inside the diagnostic archive.
+    local val_rc=0
+    run_packaging_step_bounded_out "$pkg_dl_ms" "$raw/incident-summary.validated.json" /usr/bin/osascript -l JavaScript "$inc_val_js" "$raw/incident-summary.txt" || val_rc=$?
+    if [ "$val_rc" -eq 123 ]; then printf 'packagingForcedCleanup=true stage=validate-incidents\n' >> "$raw/checks.txt"; fi
+    if [ "$val_rc" -eq 125 ]; then
+      pkg_unresolved=1
+      printf 'packagingUnresolvedOwner=true stage=validate-incidents\n' >> "$raw/checks.txt"
+      printf 'incidentsSummaryUnavailable=true\nincidentsSummaryUnresolvedOwner=true\nincidentsValidateExit=%s\n' "$val_rc" >> "$safe/session.txt"
+      printf 'incidentsSummaryUnavailable=true exit=%s\n' "$val_rc" >> "$safe/checks.txt"
+    elif [ "$val_rc" -eq 0 ]; then
+      # B-14 & R45 F-10: Copy validated incidents JSON via bounded process-group step into a private
+      # staging file with byte-for-byte comparison BEFORE atomic rename into shareable/.
       local inc_tmp="$raw/incidents.json.staged.$$"
-      local cp_rc=0
+      local cp_rc=0 cmp_rc=0
       /bin/rm -f "$inc_tmp"
-      /bin/cp "$raw/incident-summary.validated.json" "$inc_tmp" || cp_rc=$?
-      if [ "$cp_rc" -eq 0 ] \
-        && /usr/bin/cmp -s "$raw/incident-summary.validated.json" "$inc_tmp" \
-        && /bin/mv -f "$inc_tmp" "$safe/incidents.json"; then
-        :
+      run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_CP_BIN:-/bin/cp}" "$raw/incident-summary.validated.json" "$inc_tmp" || cp_rc=$?
+      if [ "$cp_rc" -eq 123 ]; then printf 'packagingForcedCleanup=true stage=copy-incidents\n' >> "$raw/checks.txt"; fi
+      if [ "$cp_rc" -eq 125 ]; then
+        pkg_unresolved=1
+        printf 'packagingUnresolvedOwner=true stage=copy-incidents\n' >> "$raw/checks.txt"
+        /bin/rm -f "$safe/incidents.json"
+        printf 'incidentsSummaryUnavailable=true\nincidentsSummaryUnresolvedOwner=true\nincidentsCopyExit=%s\n' "$cp_rc" >> "$safe/session.txt"
+        printf 'incidentsSummaryUnavailable=true exit=%s\n' "$cp_rc" >> "$safe/checks.txt"
+      elif [ "$cp_rc" -eq 0 ]; then
+        run_packaging_step_bounded "$pkg_dl_ms" /usr/bin/cmp -s "$raw/incident-summary.validated.json" "$inc_tmp" || cmp_rc=$?
+        if [ "$cmp_rc" -eq 123 ]; then printf 'packagingForcedCleanup=true stage=cmp-incidents\n' >> "$raw/checks.txt"; fi
+        if [ "$cmp_rc" -eq 125 ]; then
+          pkg_unresolved=1
+          printf 'packagingUnresolvedOwner=true stage=cmp-incidents\n' >> "$raw/checks.txt"
+          /bin/rm -f "$safe/incidents.json"
+          printf 'incidentsSummaryUnavailable=true\nincidentsSummaryUnresolvedOwner=true\nincidentsCopyExit=%s\n' "$cmp_rc" >> "$safe/session.txt"
+          printf 'incidentsSummaryUnavailable=true exit=%s\n' "$cmp_rc" >> "$safe/checks.txt"
+        elif [ "$cmp_rc" -eq 0 ] && /bin/mv -f "$inc_tmp" "$safe/incidents.json"; then
+          :
+        else
+          /bin/rm -f "$inc_tmp" "$safe/incidents.json"
+          printf 'incidentsSummaryUnavailable=true\nincidentsCopyExit=%s\n' "$cmp_rc" >> "$safe/session.txt"
+          printf 'incidentsSummaryUnavailable=true exit=%s\n' "$cmp_rc" >> "$safe/checks.txt"
+        fi
       else
         /bin/rm -f "$inc_tmp" "$safe/incidents.json"
         printf 'incidentsSummaryUnavailable=true\nincidentsCopyExit=%s\n' "$cp_rc" >> "$safe/session.txt"
         printf 'incidentsSummaryUnavailable=true exit=%s\n' "$cp_rc" >> "$safe/checks.txt"
       fi
+    elif [ "$val_rc" -eq 124 ]; then
+      printf 'incidentsSummaryUnavailable=true\nincidentsSummaryTimeout=true\nincidentsValidateExit=%s\n' "$val_rc" >> "$safe/session.txt"
+      printf 'incidentsSummaryUnavailable=true exit=%s\n' "$val_rc" >> "$safe/checks.txt"
     fi
   fi
   capture final-integrity /usr/bin/codesign --verify --deep --strict "$app" || :
@@ -1832,14 +1872,24 @@ JXA_VALID
   drain_unresolved_captures "$safe/checks.txt" "$safe/session.txt"
   allowed=","
   if [ -f "$raw/pids.txt" ]; then allowed=",$(/usr/bin/sort -un "$raw/pids.txt" | /usr/bin/tr '\n' ',')"; fi
-  # B26-22: Stage events.txt in a private temporary file, check summarize exit status AND verify
-  # complete header/footer format BEFORE renaming into shareable/! On failure publish a deliberate
-  # unavailable record with session/checks health rather than archiving a truncated prefix!
+  # B26-22 & R45 F-10: Stage events.txt in a private temporary file under the shared finalization
+  # deadline, check summarize exit status AND verify complete header/footer format BEFORE renaming
+  # into shareable/. On timeout/failure publish a deliberate unavailable record (retaining temp
+  # file on unresolved exit 125).
   local events_tmp="$raw/events.txt.staged.$$"
   local events_unavail_tmp="$raw/events.unavail.staged.$$"
   local sum_rc=0 events_ready=0
   /bin/rm -f "$events_tmp" "$events_unavail_tmp"
-  summarize "$raw/events.log" "$allowed" "$app" > "$events_tmp" || sum_rc=$?
+  if declare -F run_packaging_step_bounded_out >/dev/null 2>&1 && [ -n "${pkg_dl_ms:-}" ]; then
+    run_packaging_step_bounded_out "$pkg_dl_ms" "$events_tmp" /usr/bin/env "FLUX_DIAG_ALLOWED=$allowed" "FLUX_DIAG_APP=$app" "${FLUX_AWK_BIN:-/usr/bin/awk}" "$FLUX_SUMMARIZE_AWK" "$raw/events.log" || sum_rc=$?
+    if [ "$sum_rc" -eq 123 ]; then printf 'packagingForcedCleanup=true stage=summarize-events\n' >> "$raw/checks.txt"; fi
+    if [ "$sum_rc" -eq 125 ]; then
+      pkg_unresolved=1
+      printf 'packagingUnresolvedOwner=true stage=summarize-events\n' >> "$raw/checks.txt"
+    fi
+  else
+    summarize "$raw/events.log" "$allowed" "$app" > "$events_tmp" || sum_rc=$?
+  fi
   if [ "$sum_rc" -eq 0 ] \
     && [ -s "$events_tmp" ] \
     && /usr/bin/head -n 1 "$events_tmp" | /usr/bin/grep -qx 'format=1' \
@@ -1847,8 +1897,15 @@ JXA_VALID
     && /bin/mv -f "$events_tmp" "$safe/events.txt"; then
     events_ready=1
   else
-    /bin/rm -f "$events_tmp"
+    if [ "$sum_rc" -ne 125 ]; then
+      /bin/rm -f "$events_tmp"
+    fi
     printf 'eventsSummaryUnavailable=true\neventsSummaryExit=%s\n' "$sum_rc" >> "$safe/session.txt"
+    if [ "$sum_rc" -eq 124 ]; then
+      printf 'eventsSummaryTimeout=true\n' >> "$safe/session.txt"
+    elif [ "$sum_rc" -eq 125 ]; then
+      printf 'eventsSummaryUnresolvedOwner=true\n' >> "$safe/session.txt"
+    fi
     printf 'eventsSummaryUnavailable=true exit=%s\n' "$sum_rc" >> "$safe/checks.txt"
     if printf 'format=1\noutcome=summary-unavailable\neventsSummaryUnavailable=true\nabsenceDoesNotProveNonexistence=true\n' > "$events_unavail_tmp" \
       && /bin/mv -f "$events_unavail_tmp" "$safe/events.txt"; then
@@ -1875,8 +1932,6 @@ NOTE
   # explicit closed allowlist of generated diagnostic filenames (excluding/rejecting any unexpected
   # files, hidden files, symlinks, or subdirectories placed in shareable/ during collection!).
   local zip_tmp="$output/shareable.zip.tmp"
-  local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
-  local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
   local pkg_stage=""
   local expected_list="$raw/zip-expected.txt"
   local members_raw="$raw/zip-members.raw"
@@ -1885,10 +1940,6 @@ NOTE
   local zip_stage_dir="$zip_stage_root/shareable"
   /bin/rm -rf "$zip_stage_root"
   /bin/rm -f "$zip_tmp" "$expected_list" "$members_raw" "$extracted_tmp"
-  local pkg_unresolved=0
-  local pkg_pgid_file="$raw/packaging-unresolved-pgids.txt"
-  /bin/rm -f "$pkg_pgid_file"
-  export FLUX_PKG_UNRESOLVED_PGID_FILE="$pkg_pgid_file"
   if ! /usr/bin/perl -MFile::Copy -e '
     my ($safe_dir, $stage_dir, $out_file) = @ARGV;
     my @required = qw(README.txt checks.txt events.txt session.txt);
