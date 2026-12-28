@@ -93,14 +93,28 @@ function escapeLatexTextLiteral(raw: string): string {
  *   to `∼` (U+223C) so MathJax renders the similarity operator rather than a TeX NBSP (W15-03).
  * - Rejects dangling binary fraction operators (`/`) missing a right-hand operand.
  */
-function prepareTypstMathForTranspile(typstCode: string): { cleaned: string; literals: Map<string, string> } {
+interface TypstTranspileLiteralContext {
+    literals: Map<string, string>;
+    escapedLiterals: Set<string>;
+    consumedLiterals: Set<string>;
+}
+
+function prepareTypstMathForTranspile(typstCode: string): {
+    cleaned: string;
+    literals: Map<string, string>;
+    escapedLiterals: Set<string>;
+} {
     const len = typstCode.length;
     const out: string[] = [];
     const literals = new Map<string, string>();
+    const escapedLiterals = new Set<string>();
     const prefix = makeUniquePlaceholderPrefix(typstCode);
-    const emitLiteralToken = (decoded: string): void => {
+    const emitLiteralToken = (decoded: string, fromPunctEscape = false): void => {
         const token = `${prefix}${literals.size}Z`;
         literals.set(token, decoded);
+        if (fromPunctEscape) {
+            escapedLiterals.add(token);
+        }
         out.push(`"${token}"`);
     };
 
@@ -225,7 +239,7 @@ function prepareTypstMathForTranspile(typstCode: string): { cleaned: string; lit
                 if (/\s/.test(next) || next === '#' || next === '$' || next === '&' || next === '_') {
                     out.push(ch, next);
                 } else if (/[!-/:-@[-`{-~]/.test(next)) {
-                    emitLiteralToken(next);
+                    emitLiteralToken(next, true);
                 } else {
                     out.push(ch, next);
                 }
@@ -320,7 +334,7 @@ function prepareTypstMathForTranspile(typstCode: string): { cleaned: string; lit
         }
         k++;
     }
-    return { cleaned, literals };
+    return { cleaned, literals, escapedLiterals };
 }
 
 const TYPST_DELIMITER_CALLS: Record<string, [string, string]> = {
@@ -390,24 +404,261 @@ function isBalancedGrouping(text: string): boolean {
     return !inStr && p === 0 && b === 0 && c === 0;
 }
 
-function parseTypstLrBody(rawBody: string): { left: string; right: string; inner: string } | null {
-    // Do not intercept named parameters such as `lr(size: ..., ...)` — let existing handling decide.
-    const trimmed = rawBody.trim();
-    if (!trimmed) return null;
-    if (/\bsize\s*:/.test(trimmed)) return null;
+function splitTypstTopLevel(text: string, separator: ',' | ';'): string[] {
+    const parts: string[] = [];
+    let p = 0;
+    let b = 0;
+    let c = 0;
+    let inStr = false;
+    let start = 0;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inStr) {
+            if (ch === '\\') { i++; continue; }
+            if (ch === '"') inStr = false;
+            continue;
+        }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === '\\') { i++; continue; }
+        if (ch === '(') p++;
+        else if (ch === ')') { if (p > 0) p--; }
+        else if (ch === '[') b++;
+        else if (ch === ']') { if (b > 0) b--; }
+        else if (ch === '{') c++;
+        else if (ch === '}') { if (c > 0) c--; }
+        else if (ch === separator && p === 0 && b === 0 && c === 0) {
+            parts.push(text.slice(start, i));
+            start = i + 1;
+        }
+    }
+    parts.push(text.slice(start));
+    return parts;
+}
 
-    const matchLeadingDelim = (s: string): { raw: string; tex: string } | null => {
+function buildTypstLrSizeStrut(rawSize: string): string {
+    const trimmed = rawSize.trim();
+    if (!trimmed) {
+        throw new Error('Typst syntax error: empty lr(size: ...) value');
+    }
+    const expr = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed;
+    const termRe = /^(\d+(?:\.\d+)?)(pt|em|ex|cm|mm|in|%)(\s*[+-]\s*(\d+(?:\.\d+)?)(pt|em|ex|cm|mm|in|%))*$/;
+    if (!termRe.test(expr)) {
+        throw new Error(`Typst transpilation does not support lr size expression: ${trimmed}`);
+    }
+    const lenMatch = /(\d+(?:\.\d+)?)(pt|em|ex|cm|mm|in)\b/.exec(expr);
+    if (lenMatch) {
+        const rawVal = parseFloat(lenMatch[1]);
+        const unit = lenMatch[2];
+        if (Number.isFinite(rawVal) && rawVal > 0) {
+            const maxByUnit: Record<string, number> = {
+                pt: 180,
+                em: 18,
+                ex: 36,
+                cm: 6,
+                mm: 60,
+                in: 2.5,
+            };
+            const clamped = Math.min(rawVal, maxByUnit[unit] ?? 180);
+            const fmt = (n: number) => Number(n.toFixed(3)).toString();
+            return `\\vphantom{\\rule[-${fmt(clamped / 2)}${unit}]{0pt}{${fmt(clamped)}${unit}}} `;
+        }
+        return '';
+    }
+    const pctMatch = /(\d+(?:\.\d+)?)%/.exec(expr);
+    if (pctMatch) {
+        const pct = parseFloat(pctMatch[1]);
+        if (Number.isFinite(pct) && pct > 100) {
+            const heightEm = Math.min(18, (pct / 100) * 1.2);
+            const fmt = (n: number) => Number(n.toFixed(3)).toString();
+            return `\\vphantom{\\rule[-${fmt(heightEm / 2)}em]{0pt}{${fmt(heightEm)}em}} `;
+        }
+    }
+    return '';
+}
+
+function resolveTypstMatrixDelim(
+    rawDelim: string,
+    ctx?: TypstTranspileLiteralContext
+): { env?: string; left?: string; right?: string } {
+    const trimmed = rawDelim.trim();
+    const decodeAtom = (atom: string): string => {
+        const t = atom.trim();
+        const q = /^"([^"]+)"$/.exec(t);
+        if (q && ctx && ctx.literals.has(q[1])) {
+            ctx.consumedLiterals.add(q[1]);
+            return ctx.literals.get(q[1])!;
+        }
+        if (t.startsWith('"') && t.endsWith('"') && t.length >= 2) {
+            return t.slice(1, -1);
+        }
+        return t;
+    };
+
+    if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+        const inner = trimmed.slice(1, -1);
+        const pair = splitTypstTopLevel(inner, ',');
+        if (pair.length === 2) {
+            const toTex = (part: string): string => {
+                const v = decodeAtom(part);
+                if (v === '#none' || v === 'none' || v === '') return '.';
+                for (const [tok, tex] of TYPST_LR_DELIM_TO_TEX) {
+                    if (v === tok || v === `sym.${tok}`) return tex;
+                }
+                throw new Error(`Unexpected delimiter ${part.trim()}`);
+            };
+            return { left: toTex(pair[0]), right: toTex(pair[1]) };
+        }
+    }
+
+    const v = decodeAtom(trimmed);
+    switch (v) {
+        case '#none':
+        case 'none':
+        case '':
+            return { env: 'matrix' };
+        case '[':
+        case ']':
+            return { env: 'bmatrix' };
+        case '(':
+        case ')':
+            return { env: 'pmatrix' };
+        case '{':
+        case '}':
+            return { env: 'Bmatrix' };
+        case '|':
+        case 'bar':
+        case 'bar.v':
+        case 'sym.bar.v':
+            return { env: 'vmatrix' };
+        case '||':
+        case '‖':
+        case 'bar.v.double':
+        case 'sym.bar.v.double':
+            return { env: 'Vmatrix' };
+        default:
+            for (const [tok, tex] of TYPST_LR_DELIM_TO_TEX) {
+                if (v === tok || v === `sym.${tok}`) {
+                    return { left: tex, right: tex };
+                }
+            }
+            throw new Error(`Unexpected delimiter ${trimmed}`);
+    }
+}
+
+function parseTypstLrBody(
+    rawBody: string,
+    ctx?: TypstTranspileLiteralContext
+): { left: string; right: string; inner: string; sizeStrut: string } | null {
+    const trimmedInput = rawBody.trim();
+    if (!trimmedInput) return null;
+
+    // R47 F-04: Support named `size:` argument on `lr(...)` (before or after the body, e.g.
+    // `lr(size: #20pt, (x+x+x))`, `lr(size: 150%, [a/b])`) while preserving comma-bearing bodies
+    // such as `lr(1, 2)` and rejecting unsupported `#...` scripting.
+    let bodyText = trimmedInput;
+    let sizeStrut = '';
+    const topParts = splitTypstTopLevel(trimmedInput, ',');
+    if (topParts.length > 1) {
+        let foundSize: string | null = null;
+        const bodyParts: string[] = [];
+        for (const part of topParts) {
+            const sizeMatch = /^\s*size\s*:\s*([\s\S]+)$/.exec(part);
+            if (sizeMatch) {
+                if (foundSize !== null) {
+                    throw new Error('Typst syntax error: duplicate size argument in lr(...)');
+                }
+                foundSize = sizeMatch[1];
+            } else {
+                bodyParts.push(part);
+            }
+        }
+        if (foundSize !== null) {
+            sizeStrut = buildTypstLrSizeStrut(foundSize);
+            bodyText = bodyParts.join(',').trim();
+            if (!bodyText) {
+                throw new Error('Typst syntax error: empty lr(...) body');
+            }
+        }
+    } else if (/^\s*size\s*:/.test(trimmedInput)) {
+        throw new Error('Typst syntax error: empty lr(...) body');
+    }
+
+    const trimmed = bodyText;
+    const escapedDelimTex = (ch: string): string | null => {
+        switch (ch) {
+            case '{': return '\\{';
+            case '}': return '\\}';
+            case '[': return '[';
+            case ']': return ']';
+            case '(': return '(';
+            case ')': return ')';
+            case '|': return '|';
+            case '||': return '\\|';
+            case '⟨': return '\\langle';
+            case '⟩': return '\\rangle';
+            case '⌊': return '\\lfloor';
+            case '⌋': return '\\rfloor';
+            case '⌈': return '\\lceil';
+            case '⌉': return '\\rceil';
+            case '‖': return '\\|';
+            default: return null;
+        }
+    };
+
+    const matchLeadingDelim = (s: string): { raw: string; tex: string; consumedTokens: string[] } | null => {
+        // R47 F-05: Recognize escaped punctuation delimiter placeholders (e.g. `\{`, `\[`, `\|`, `\|\|`)
+        // produced by `prepareTypstMathForTranspile` so `lr(\{...\})` emits stretchable `\left\{ ... \right\}`.
+        if (ctx) {
+            const m2 = /^"([^"]+)"\s*"([^"]+)"/.exec(s);
+            if (
+                m2 &&
+                ctx.escapedLiterals.has(m2[1]) &&
+                ctx.escapedLiterals.has(m2[2]) &&
+                ctx.literals.get(m2[1]) === '|' &&
+                ctx.literals.get(m2[2]) === '|'
+            ) {
+                return { raw: m2[0], tex: '\\|', consumedTokens: [m2[1], m2[2]] };
+            }
+            const m1 = /^"([^"]+)"/.exec(s);
+            if (m1 && ctx.escapedLiterals.has(m1[1])) {
+                const decoded = ctx.literals.get(m1[1]) ?? '';
+                const tex = escapedDelimTex(decoded);
+                if (tex !== null) {
+                    return { raw: m1[0], tex, consumedTokens: [m1[1]] };
+                }
+            }
+        }
         for (const [token, tex] of TYPST_LR_DELIM_TO_TEX) {
             if (!s.startsWith(token)) continue;
             if (/^[A-Za-z]/.test(token)) {
                 const next = s[token.length] ?? '';
                 if (/[A-Za-z0-9.]/.test(next)) continue;
             }
-            return { raw: token, tex };
+            return { raw: token, tex, consumedTokens: [] };
         }
         return null;
     };
-    const matchTrailingDelim = (s: string): { raw: string; tex: string } | null => {
+    const matchTrailingDelim = (s: string): { raw: string; tex: string; consumedTokens: string[] } | null => {
+        if (ctx) {
+            const m2 = /"([^"]+)"\s*"([^"]+)"$/.exec(s);
+            if (
+                m2 &&
+                ctx.escapedLiterals.has(m2[1]) &&
+                ctx.escapedLiterals.has(m2[2]) &&
+                ctx.literals.get(m2[1]) === '|' &&
+                ctx.literals.get(m2[2]) === '|'
+            ) {
+                return { raw: m2[0], tex: '\\|', consumedTokens: [m2[1], m2[2]] };
+            }
+            const m1 = /"([^"]+)"$/.exec(s);
+            if (m1 && ctx.escapedLiterals.has(m1[1])) {
+                const decoded = ctx.literals.get(m1[1]) ?? '';
+                const tex = escapedDelimTex(decoded);
+                if (tex !== null) {
+                    return { raw: m1[0], tex, consumedTokens: [m1[1]] };
+                }
+            }
+        }
         for (const [token, tex] of TYPST_LR_DELIM_TO_TEX) {
             if (!s.endsWith(token)) continue;
             if (/^[A-Za-z]/.test(token)) {
@@ -421,9 +672,14 @@ function parseTypstLrBody(rawBody: string): { left: string; right: string; inner
                 for (let k = s.length - token.length - 1; k >= 0 && s[k] === '\\'; k--) bs++;
                 if (bs % 2 === 1) continue;
             }
-            return { raw: token, tex };
+            return { raw: token, tex, consumedTokens: [] };
         }
         return null;
+    };
+
+    const markConsumed = (tokens: string[]): void => {
+        if (!ctx) return;
+        for (const t of tokens) ctx.consumedLiterals.add(t);
     };
 
     const lead = matchLeadingDelim(trimmed);
@@ -431,30 +687,37 @@ function parseTypstLrBody(rawBody: string): { left: string; right: string; inner
     if (lead && trail && lead.raw.length + trail.raw.length <= trimmed.length) {
         const bothInner = trimmed.slice(lead.raw.length, trimmed.length - trail.raw.length);
         if (isBalancedGrouping(bothInner)) {
+            markConsumed(lead.consumedTokens);
+            markConsumed(trail.consumedTokens);
             return {
                 left: `\\left${lead.tex}`,
                 right: `\\right${trail.tex}`,
                 inner: bothInner,
+                sizeStrut,
             };
         }
     }
     if (lead && lead.raw.length < trimmed.length) {
         const leadInner = trimmed.slice(lead.raw.length);
         if (isBalancedGrouping(leadInner)) {
+            markConsumed(lead.consumedTokens);
             return {
                 left: `\\left${lead.tex}`,
                 right: '\\right.',
                 inner: leadInner,
+                sizeStrut,
             };
         }
     }
     if (trail && trail.raw.length < trimmed.length) {
         const trailInner = trimmed.slice(0, trimmed.length - trail.raw.length);
         if (isBalancedGrouping(trailInner)) {
+            markConsumed(trail.consumedTokens);
             return {
                 left: '\\left.',
                 right: `\\right${trail.tex}`,
                 inner: trailInner,
+                sizeStrut,
             };
         }
     }
@@ -463,6 +726,7 @@ function parseTypstLrBody(rawBody: string): { left: string; right: string; inner
             left: '\\left.',
             right: '\\right.',
             inner: trimmed,
+            sizeStrut,
         };
     }
     return null;
@@ -877,7 +1141,7 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
  * expressions are recursively transpiled so `tex2typst` neither drops norm bars nor emits
  * unsupported `\abs`/`\round` TeX macros (W18-01).
  */
-function transpilePreparedTypst(cleaned: string): string {
+function transpilePreparedTypst(cleaned: string, ctx?: TypstTranspileLiteralContext): string {
     const callPrefix = makeUniqueTokenPrefix(cleaned, 'FLUXTYPSTCALL');
     const replacements = new Map<string, string>();
     const out: string[] = [];
@@ -975,7 +1239,13 @@ function transpilePreparedTypst(cleaned: string): string {
                 const delims = Object.prototype.hasOwnProperty.call(TYPST_DELIMITER_CALLS, fnName)
                     ? TYPST_DELIMITER_CALLS[fnName]
                     : undefined;
-                if ((delims || fnName === 'lr') && nameEnd < len && cleaned[nameEnd] === '(') {
+                const isCustomCall = Boolean(delims)
+                    || fnName === 'lr'
+                    || fnName === 'underbrace'
+                    || fnName === 'overbrace'
+                    || fnName === 'mat'
+                    || fnName === 'vec';
+                if (isCustomCall && nameEnd < len && cleaned[nameEnd] === '(') {
                     // Parse balanced argument list starting at `nameEnd`.
                     let depthParen = 0;
                     let depthBracket = 0;
@@ -1047,26 +1317,123 @@ function transpilePreparedTypst(cleaned: string): string {
                         throw new Error(`Typst syntax error: empty ${qualified ? 'math.' : ''}${fnName}() argument`);
                     }
                     if (fnName === 'lr') {
-                        // R46 F-11: Handle `lr(...)` explicitly so implicit empty delimiters emit
-                        // invisible `\left.` / `\right.` rather than letting `tex2typst` emit visible
-                        // `. x.` / `. 1, 2.` periods around short expressions, while preserving explicit
-                        // and one-sided delimiters (`lr((x))`, `lr([a, b))`, `lr(]a, b[)`, `lr(|x|)`, `lr(x|)`).
-                        const parsedLr = parseTypstLrBody(innerRaw);
+                        // R46 F-11 & R47 F-04/F-05: Handle `lr(...)` explicitly with named `size:`
+                        // and escaped delimiter support while keeping implicit empty delimiters invisible.
+                        const parsedLr = parseTypstLrBody(innerRaw, ctx);
                         if (parsedLr !== null) {
                             const innerTex = parsedLr.inner.trim()
-                                ? transpilePreparedTypst(parsedLr.inner).trim()
+                                ? transpilePreparedTypst(parsedLr.inner, ctx).trim()
                                 : '';
                             const token = `${callPrefix}${replacements.size}Z`;
-                            replacements.set(token, `{${parsedLr.left} ${innerTex} ${parsedLr.right}}`);
+                            replacements.set(token, `{${parsedLr.left} ${parsedLr.sizeStrut}${innerTex} ${parsedLr.right}}`);
                             out.push(`"${token}"`);
                             i = closeIdx + 1;
                             continue;
                         }
+                    } else if (fnName === 'underbrace' || fnName === 'overbrace') {
+                        // R47 F-02: Support 1-arg (`underbrace(x)_text`, `overbrace(x)^text`,
+                        // standalone `underbrace(x)`) and 2-arg (`underbrace(x, y)`) brace calls
+                        // instead of crashing inside `tex2typst` when `args[1]` is omitted.
+                        const args = splitTypstTopLevel(innerRaw, ',');
+                        if (args.length > 2) {
+                            throw new Error(`Typst transpilation does not support ${args.length}-argument ${qualified ? 'math.' : ''}${fnName}(...) calls`);
+                        }
+                        const bodyRaw = args[0].trim();
+                        if (!bodyRaw) {
+                            throw new Error(`Typst syntax error: empty ${qualified ? 'math.' : ''}${fnName}() body`);
+                        }
+                        const bodyTex = transpilePreparedTypst(bodyRaw, ctx).trim();
+                        const cmd = fnName === 'underbrace' ? '\\underbrace' : '\\overbrace';
+                        const token = `${callPrefix}${replacements.size}Z`;
+                        if (args.length === 2) {
+                            const annRaw = args[1].trim();
+                            if (!annRaw) {
+                                throw new Error(`Typst syntax error: empty ${qualified ? 'math.' : ''}${fnName}() annotation`);
+                            }
+                            const annTex = transpilePreparedTypst(annRaw, ctx).trim();
+                            const scriptOp = fnName === 'underbrace' ? '_' : '^';
+                            replacements.set(token, `{${cmd}{${bodyTex}}${scriptOp}{${annTex}}}`);
+                        } else {
+                            // Keep bare `\underbrace{...}` without outer `{...}` so directly
+                            // attached `_...` / `^...` scripts render centered on the brace.
+                            replacements.set(token, `${cmd}{${bodyTex}}`);
+                        }
+                        out.push(`"${token}"`);
+                        i = closeIdx + 1;
+                        continue;
+                    } else if (fnName === 'mat' || fnName === 'vec') {
+                        // R47 F-03: Handle `mat(...)` and `vec(...)` with literal-placeholder-aware
+                        // `delim:` resolution (including quoted delimiters like `delim: "["`, `"||"`,
+                        // `#none`, and paired tuples) and recursive cell transpilation.
+                        let delimSpec: { env?: string; left?: string; right?: string } = { env: 'pmatrix' };
+                        const rows: string[][] = [];
+                        const rawRows = fnName === 'mat' ? splitTypstTopLevel(innerRaw, ';') : [innerRaw];
+                        for (const rawRow of rawRows) {
+                            const rawCells = splitTypstTopLevel(rawRow, ',');
+                            const rowCells: string[] = [];
+                            for (const rawCell of rawCells) {
+                                const cellTrim = rawCell.trim();
+                                const namedMatch = /^([A-Za-z][A-Za-z0-9-]*)\s*:\s*([\s\S]+)$/.exec(cellTrim);
+                                if (namedMatch) {
+                                    const optName = namedMatch[1];
+                                    const optVal = namedMatch[2].trim();
+                                    if (optName === 'delim') {
+                                        delimSpec = resolveTypstMatrixDelim(optVal, ctx);
+                                        continue;
+                                    }
+                                    if (
+                                        optName === 'gap' ||
+                                        optName === 'row-gap' ||
+                                        optName === 'column-gap' ||
+                                        optName === 'align' ||
+                                        optName === 'augment'
+                                    ) {
+                                        // Consume any string literal placeholders inside ignored layout options.
+                                        if (ctx) {
+                                            for (const m of optVal.matchAll(/"([^"]+)"/g)) {
+                                                if (ctx.literals.has(m[1])) {
+                                                    ctx.consumedLiterals.add(m[1]);
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if (cellTrim.length > 0 || rawCells.length > 1) {
+                                    rowCells.push(cellTrim);
+                                }
+                            }
+                            if (rowCells.length > 0) {
+                                if (fnName === 'vec') {
+                                    for (const cell of rowCells) {
+                                        rows.push([cell]);
+                                    }
+                                } else {
+                                    rows.push(rowCells);
+                                }
+                            }
+                        }
+                        if (rows.length === 0) {
+                            throw new Error(`Typst syntax error: empty ${qualified ? 'math.' : ''}${fnName}() body`);
+                        }
+                        const texRows = rows.map(row =>
+                            row.map(cell => (cell ? transpilePreparedTypst(cell, ctx).trim() : '')).join(' & ')
+                        );
+                        const envName = delimSpec.env ?? 'matrix';
+                        const matrixTex = `\\begin{${envName}} ${texRows.join(' \\\\ ')} \\end{${envName}}`;
+                        const finalTex = delimSpec.left !== undefined && delimSpec.right !== undefined
+                            ? `{\\left${delimSpec.left} ${matrixTex} \\right${delimSpec.right}}`
+                            : matrixTex;
+                        const token = `${callPrefix}${replacements.size}Z`;
+                        replacements.set(token, finalTex);
+                        out.push(`"${token}"`);
+                        i = closeIdx + 1;
+                        continue;
                     } else {
                         if (hasTopLevelComma) {
                             throw new Error(`Typst transpilation does not support multi-argument ${qualified ? 'math.' : ''}${fnName}(...) calls`);
                         }
-                        const innerTex = transpilePreparedTypst(innerRaw).trim();
+                        const innerTex = transpilePreparedTypst(innerRaw, ctx).trim();
                         const token = `${callPrefix}${replacements.size}Z`;
                         const [leftDelim, rightDelim] = delims!;
                         replacements.set(token, `{${leftDelim} ${innerTex} ${rightDelim}}`);
@@ -1080,7 +1447,20 @@ function transpilePreparedTypst(cleaned: string): string {
             // so substrings inside identifiers (e.g. `xnorm(x)`) never match.
             let idEnd = i + 1;
             while (idEnd < len && /[A-Za-z0-9]/.test(cleaned[idEnd])) idEnd++;
-            out.push(cleaned.slice(i, idEnd));
+            const ident = cleaned.slice(i, idEnd);
+            // R47 F-02: `tex2typst` translates bare Typst identifier `text` (e.g. `underbrace(x)_text`,
+            // `overbrace(x)^text`) into bare `\text` without `{...}`, which MathJax rejects with
+            // `Missing argument for \text`. Emit `{ \text{text} }` when `text` is not a function call.
+            const nextAfterIdent = idEnd < len ? cleaned[idEnd] : '';
+            const prevBeforeIdent = i > 0 ? cleaned[i - 1] : '';
+            if (ident === 'text' && nextAfterIdent !== '(' && nextAfterIdent !== '.' && prevBeforeIdent !== '.') {
+                const token = `${callPrefix}${replacements.size}Z`;
+                replacements.set(token, '{\\text{text}}');
+                out.push(`"${token}"`);
+                i = idEnd;
+                continue;
+            }
+            out.push(ident);
             i = idEnd;
             continue;
         }
@@ -1159,15 +1539,22 @@ function transpilePreparedTypst(cleaned: string): string {
 }
 
 export function transpileTypstToLatex(typstCode: string): string {
-    const { cleaned, literals } = prepareTypstMathForTranspile(typstCode);
-    let tex = transpilePreparedTypst(cleaned);
-    if (literals.size > 0) {
+    const { cleaned, literals, escapedLiterals } = prepareTypstMathForTranspile(typstCode);
+    const consumedLiterals = new Set<string>();
+    let tex = transpilePreparedTypst(cleaned, { literals, escapedLiterals, consumedLiterals });
+    const remainingLiterals = new Map<string, string>();
+    for (const [token, decoded] of literals) {
+        if (!consumedLiterals.has(token)) {
+            remainingLiterals.set(token, decoded);
+        }
+    }
+    if (remainingLiterals.size > 0) {
         // Restore all string-literal placeholders in ONE callback pass over the original transpiled
         // output so a decoded Unicode escape that spells a later placeholder is never re-replaced (W24-21).
         const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const escapedMap = new Map<string, string>();
         const patterns: string[] = [];
-        for (const [token, decoded] of literals) {
+        for (const [token, decoded] of remainingLiterals) {
             escapedMap.set(token, escapeLatexTextLiteral(decoded));
             patterns.push(escapeRe(token));
         }
@@ -1178,7 +1565,7 @@ export function transpileTypstToLatex(typstCode: string): string {
             seenTokens.add(match);
             return escapedMap.get(match) ?? match;
         });
-        for (const token of literals.keys()) {
+        for (const token of remainingLiterals.keys()) {
             if (!seenTokens.has(token)) {
                 throw new Error('Typst transpilation lost string literal placeholder');
             }

@@ -1972,88 +1972,195 @@ export async function refreshThemeDependentDiagrams(
 
 /**
  * Extracts unique `image="..."` attributes and HTML-like `<IMG SRC="...">` references from
- * Graphviz DOT source while ignoring comments (`/* ... *\/`, `// ...`, `# ...` lines) (R46 F-03).
+ * Graphviz DOT source with quote, HTML-label, and comment awareness (`/* ... *\/`, `// ...`,
+ * `# ...` lines) so prose inside quoted labels (e.g. `label="an image=foo.png text"`) is never
+ * misclassified as an image attribute (R46 F-03, R47 F-01).
  */
-function extractGraphvizImageRefs(src: string): string[] {
-    let stripped = '';
+export function extractGraphvizImageRefs(src: string): string[] {
+    const refs = new Set<string>();
     const len = src.length;
+    const unescapeDot = (s: string) => s.replace(/\\(.)/g, '$1').trim();
+    const htmlImgRe = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+
+    const scanHtmlLabel = (html: string): void => {
+        htmlImgRe.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = htmlImgRe.exec(html)) !== null) {
+            const val = (m[1] ?? m[2] ?? '').trim();
+            if (val) refs.add(val);
+        }
+    };
+
+    const skipWsAndComments = (pos: number, lineStart: boolean): { pos: number; atLineStart: boolean } => {
+        let i = pos;
+        let atStart = lineStart;
+        while (i < len) {
+            const ch = src[i];
+            if (ch === '\n' || ch === '\r') {
+                atStart = true;
+                i++;
+                continue;
+            }
+            if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v') {
+                i++;
+                continue;
+            }
+            if (atStart && ch === '#') {
+                while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+                continue;
+            }
+            if (ch === '/' && src[i + 1] === '/') {
+                atStart = false;
+                while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+                continue;
+            }
+            if (ch === '/' && src[i + 1] === '*') {
+                atStart = false;
+                i += 2;
+                while (i + 1 < len && !(src[i] === '*' && src[i + 1] === '/')) i++;
+                i = Math.min(len, i + 2);
+                continue;
+            }
+            break;
+        }
+        return { pos: i, atLineStart: atStart };
+    };
+
+    const readQuotedString = (start: number): { value: string; nextPos: number } => {
+        let i = start + 1;
+        let raw = '';
+        while (i < len) {
+            const sc = src[i];
+            if (sc === '\\' && i + 1 < len) {
+                raw += sc + src[i + 1];
+                i += 2;
+                continue;
+            }
+            i++;
+            if (sc === '"') break;
+            raw += sc;
+        }
+        return { value: unescapeDot(raw), nextPos: i };
+    };
+
+    const readConcatenatedQuotedString = (start: number): { value: string; nextPos: number } => {
+        const first = readQuotedString(start);
+        let combined = first.value;
+        let cur = first.nextPos;
+        while (true) {
+            const ws = skipWsAndComments(cur, false);
+            if (ws.pos >= len || src[ws.pos] !== '+') break;
+            const afterPlus = skipWsAndComments(ws.pos + 1, false);
+            if (afterPlus.pos >= len || src[afterPlus.pos] !== '"') break;
+            const part = readQuotedString(afterPlus.pos);
+            combined += part.value;
+            cur = part.nextPos;
+        }
+        return { value: combined.trim(), nextPos: cur };
+    };
+
+    const readHtmlLikeString = (start: number): { html: string; nextPos: number } => {
+        let i = start + 1;
+        let depth = 1;
+        let inQuote: '"' | "'" | '' = '';
+        while (i < len && depth > 0) {
+            const hc = src[i];
+            if (inQuote) {
+                if (hc === inQuote) inQuote = '';
+                i++;
+                continue;
+            }
+            if (hc === '"' || hc === "'") {
+                inQuote = hc;
+                i++;
+                continue;
+            }
+            if (hc === '<') depth++;
+            else if (hc === '>') depth--;
+            i++;
+        }
+        return { html: src.slice(start, i), nextPos: i };
+    };
+
     let i = 0;
     let atLineStart = true;
+    let prevWasEquals = false;
+
     while (i < len) {
+        const skipped = skipWsAndComments(i, atLineStart);
+        i = skipped.pos;
+        atLineStart = skipped.atLineStart;
+        if (i >= len) break;
+
         const ch = src[i];
-        if (ch === '\n' || ch === '\r') {
-            stripped += ch;
-            atLineStart = true;
-            i++;
-            continue;
-        }
-        if (atLineStart && (ch === ' ' || ch === '\t')) {
-            stripped += ch;
-            i++;
-            continue;
-        }
-        if (atLineStart && ch === '#') {
-            while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
-            continue;
-        }
         atLineStart = false;
-        if (ch === '/' && src[i + 1] === '/') {
-            while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
-            continue;
-        }
-        if (ch === '/' && src[i + 1] === '*') {
-            i += 2;
-            while (i + 1 < len && !(src[i] === '*' && src[i + 1] === '/')) i++;
-            i = Math.min(len, i + 2);
-            stripped += ' ';
-            continue;
-        }
-        if (ch === '"') {
-            stripped += ch;
-            i++;
-            while (i < len) {
-                const sc = src[i];
-                stripped += sc;
-                if (sc === '\\' && i + 1 < len) {
-                    stripped += src[i + 1];
-                    i += 2;
-                    continue;
-                }
-                i++;
-                if (sc === '"') break;
-            }
-            continue;
-        }
+
         if (ch === '<') {
-            let depth = 1;
-            stripped += ch;
-            i++;
-            while (i < len && depth > 0) {
-                const hc = src[i];
-                stripped += hc;
-                if (hc === '<') depth++;
-                else if (hc === '>') depth--;
-                i++;
-            }
+            const { html, nextPos } = readHtmlLikeString(i);
+            scanHtmlLabel(html);
+            i = nextPos;
+            prevWasEquals = false;
             continue;
         }
-        stripped += ch;
+
+        if (ch === '"' || /[A-Za-z0-9_\u0080-\uffff.-]/.test(ch)) {
+            let identValue = '';
+            let nextPos = i;
+            if (ch === '"') {
+                const q = readConcatenatedQuotedString(i);
+                identValue = q.value;
+                nextPos = q.nextPos;
+            } else {
+                while (nextPos < len && !/[\s,\];"{}<>=\[]/.test(src[nextPos])) {
+                    if (src[nextPos] === '/' && (src[nextPos + 1] === '/' || src[nextPos + 1] === '*')) break;
+                    nextPos++;
+                }
+                identValue = src.slice(i, nextPos);
+            }
+
+            if (!prevWasEquals && identValue.toLowerCase() === 'image') {
+                const afterKey = skipWsAndComments(nextPos, false);
+                if (afterKey.pos < len && src[afterKey.pos] === '=') {
+                    const afterEq = skipWsAndComments(afterKey.pos + 1, false);
+                    if (afterEq.pos < len) {
+                        const vch = src[afterEq.pos];
+                        if (vch === '"') {
+                            const val = readConcatenatedQuotedString(afterEq.pos);
+                            if (val.value) refs.add(val.value);
+                            i = val.nextPos;
+                            prevWasEquals = false;
+                            continue;
+                        }
+                        if (vch === '<') {
+                            const { html, nextPos: htmlEnd } = readHtmlLikeString(afterEq.pos);
+                            scanHtmlLabel(html);
+                            i = htmlEnd;
+                            prevWasEquals = false;
+                            continue;
+                        }
+                        let valEnd = afterEq.pos;
+                        while (valEnd < len && !/[\s,\];"{}<>=]/.test(src[valEnd])) {
+                            if (src[valEnd] === '/' && (src[valEnd + 1] === '/' || src[valEnd + 1] === '*')) break;
+                            valEnd++;
+                        }
+                        const val = src.slice(afterEq.pos, valEnd).trim();
+                        if (val) refs.add(val);
+                        i = valEnd;
+                        prevWasEquals = false;
+                        continue;
+                    }
+                }
+            }
+
+            i = nextPos;
+            prevWasEquals = false;
+            continue;
+        }
+
+        prevWasEquals = ch === '=';
         i++;
     }
 
-    const refs = new Set<string>();
-    const unescapeDot = (s: string) => s.replace(/\\(.)/g, '$1').trim();
-    const attrRe = /(?:^|[\s\[,;])image\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^\s,\];"]+))/gi;
-    let m: RegExpExecArray | null;
-    while ((m = attrRe.exec(stripped)) !== null) {
-        const val = m[1] !== undefined ? unescapeDot(m[1]) : (m[2] ?? '').trim();
-        if (val) refs.add(val);
-    }
-    const htmlImgRe = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
-    while ((m = htmlImgRe.exec(stripped)) !== null) {
-        const val = (m[1] ?? m[2] ?? '').trim();
-        if (val) refs.add(val);
-    }
     return Array.from(refs);
 }
 
