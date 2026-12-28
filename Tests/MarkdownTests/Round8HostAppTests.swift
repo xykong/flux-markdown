@@ -68,7 +68,8 @@ final class Round8HostAppTests: XCTestCase {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         extraDefaultSuites.removeAll()
-        iso.tearDown()
+        iso?.tearDown()
+        iso = nil
         super.tearDown()
     }
 

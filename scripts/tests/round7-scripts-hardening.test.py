@@ -233,6 +233,19 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             # Loopback feed server for B22-32 public Sparkle feed readback
             class _FeedHandler(http.server.BaseHTTPRequestHandler):
                 def do_GET(self):
+                    if self.path.startswith('/releases/download/'):
+                        asset_name = self.path.rstrip('/').split('/')[-1]
+                        asset_p = root / 'build/artifacts' / asset_name
+                        if asset_p.is_file():
+                            body = asset_p.read_bytes()
+                            self.send_response(200)
+                            self.send_header('Content-Length', str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                        else:
+                            self.send_response(404)
+                            self.end_headers()
+                        return
                     oid_f = root / 'mock_remote_master_oid'
                     ref = oid_f.read_text(encoding='utf-8').strip() if oid_f.is_file() else tag_commit
                     try:
@@ -253,7 +266,9 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             fport = httpd.server_address[1]
             (root / 'bin/curl').write_text(
                 '#!/bin/bash\nargs=()\nfor a in "$@"; do\n'
-                f'  if [ "$a" = "https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml" ]; then args+=("http://127.0.0.1:{fport}/appcast.xml"); else args+=("$a"); fi\n'
+                f'  if [ "$a" = "https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml" ]; then args+=("http://127.0.0.1:{fport}/appcast.xml");\n'
+                f'  elif [[ "$a" == https://github.com/xykong/flux-markdown/releases/download/* ]]; then rel="${{a#https://github.com/xykong/flux-markdown}}"; args+=("http://127.0.0.1:{fport}${{rel}}");\n'
+                '  else args+=("$a"); fi\n'
                 'done\nexec /usr/bin/curl "${args[@]}"\n',
                 encoding='utf-8',
             )

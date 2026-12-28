@@ -260,12 +260,51 @@ if rem_tap_sha != expected_tap_sha or rem_off_sha != expected_off_sha:
         f"❌ Canonical remote {canonical_tap_repo} cask blobs at {expected_oid[:12]} diverge from receipt "
         f"(remote tap={rem_tap_sha[:12]} off={rem_off_sha[:12]}, expected tap={expected_tap_sha[:12]} off={expected_off_sha[:12]})."
     )
+def _parse_top_level_cask_meta(content: str) -> tuple[list[str], list[str]]:
+    """R46 F-19: Depth- and heredoc-aware parser matching update-homebrew-cask.sh and verify-release-correction.py."""
+    top_versions: list[str] = []
+    top_hashes: list[str] = []
+    depth = 0
+    heredoc_end: str | None = None
+    for raw_line in content.splitlines():
+        if heredoc_end is not None:
+            if raw_line.strip() == heredoc_end:
+                heredoc_end = None
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        hd_match = re.search(r'<<[-~]?[\'"]?([A-Za-z_][A-Za-z0-9_]*)[\'"]?', stripped)
+        if hd_match:
+            heredoc_end = hd_match.group(1)
+        if re.match(r'^end\b', stripped):
+            if depth > 0:
+                depth -= 1
+            continue
+        if depth == 0 and re.match(r'^cask[ \t]+"[^"]+"[ \t]+do\b', stripped):
+            depth = 1
+            continue
+        if depth >= 1 and re.search(r'\bdo\b(?:\s*\|[^|]*\|)?\s*$', stripped):
+            depth += 1
+            continue
+        if depth == 1:
+            vm = re.match(r'^version[ \t]+"([^"]+)"[ \t]*$', stripped)
+            if vm:
+                top_versions.append(vm.group(1))
+                continue
+            sm = re.match(r'^sha256[ \t]+"([^"]+)"[ \t]*$', stripped)
+            if sm:
+                top_hashes.append(sm.group(1))
+                continue
+    return top_versions, top_hashes
+
 for label, raw in (("tap cask", rem_tap_bytes), ("official cask", rem_off_bytes)):
     text = raw.decode("utf-8", errors="strict")
-    if re.findall(r'^\s*version\s+"([^"]+)"\s*$', text, re.M) != [ver]:
-        sys.exit(f"❌ Canonical remote {label} at {expected_oid[:12]} does not declare version {ver!r}.")
-    if manifest_dmg_sha and re.findall(r'^\s*sha256\s+"([0-9a-f]{64})"\s*$', text, re.M) != [manifest_dmg_sha]:
-        sys.exit(f"❌ Canonical remote {label} at {expected_oid[:12]} does not declare manifest sha256 {manifest_dmg_sha!r}.")
+    top_vers, top_shas = _parse_top_level_cask_meta(text)
+    if top_vers != [ver]:
+        sys.exit(f"❌ Canonical remote {label} at {expected_oid[:12]} does not declare top-level version {ver!r} (found {top_vers!r}).")
+    if manifest_dmg_sha and top_shas != [manifest_dmg_sha]:
+        sys.exit(f"❌ Canonical remote {label} at {expected_oid[:12]} does not declare top-level manifest sha256 {manifest_dmg_sha!r} (found {top_shas!r}).")
 
 # B26-19 & B33-06: Acquire the manifest writer lock with a bounded monotonic nonblocking deadline
 # (honoring FLUX_RELEASE_LOCK_TIMEOUT, with a single probe for 0) and revalidate the selected
@@ -1694,6 +1733,115 @@ PY
     # verify final published asset bytes before advancing Sparkle feed (B7-02, B9-16).
     verify_release_by_id_and_downloads "$RELEASE_ID" "just-published"
 fi
+
+# R46 F-09: Independently verify anonymous public release asset download URLs
+# (`https://github.com/$TARGET_REPO/releases/download/$TAG/<asset>`) into fresh private files
+# under finite timeouts and retries, comparing exact byte size AND frozen manifest SHA-256
+# BEFORE recording `github=complete` or advancing Sparkle `appcast.xml`!
+verify_public_release_asset_downloads() {
+    local asset_cfg
+    asset_cfg=$(python3 - \
+        "${FLUX_PUBLIC_ASSET_CONNECT_TIMEOUT:-${FLUX_SPARKLE_FEED_CONNECT_TIMEOUT:-15}}" \
+        "${FLUX_PUBLIC_ASSET_MAX_TIME:-${FLUX_SPARKLE_FEED_MAX_TIME:-120}}" \
+        "${FLUX_PUBLIC_ASSET_RETRIES:-${FLUX_SPARKLE_FEED_RETRIES:-3}}" \
+        "${FLUX_PUBLIC_ASSET_RETRY_DELAY:-${FLUX_SPARKLE_FEED_RETRY_DELAY:-2}}" <<'PY_PUB_ASSET_CFG'
+import math, shlex, sys
+def parse_pos(raw, name, hi):
+    try:
+        val = float(raw)
+    except Exception:
+        sys.exit(f"❌ Invalid {name}: {raw!r}")
+    if not math.isfinite(val) or val <= 0 or val > hi:
+        sys.exit(f"❌ {name} must be finite in (0, {hi}], got {raw!r}")
+    return str(val)
+def parse_nonneg(raw, name, hi):
+    try:
+        val = float(raw)
+    except Exception:
+        sys.exit(f"❌ Invalid {name}: {raw!r}")
+    if not math.isfinite(val) or val < 0 or val > hi:
+        sys.exit(f"❌ {name} must be finite in [0, {hi}], got {raw!r}")
+    return str(val)
+ct = parse_pos(sys.argv[1], "FLUX_PUBLIC_ASSET_CONNECT_TIMEOUT", 120)
+mt = parse_pos(sys.argv[2], "FLUX_PUBLIC_ASSET_MAX_TIME", 600)
+try:
+    retries = int(sys.argv[3])
+except Exception:
+    sys.exit(f"❌ Invalid FLUX_PUBLIC_ASSET_RETRIES: {sys.argv[3]!r}")
+if retries < 1 or retries > 10:
+    sys.exit(f"❌ FLUX_PUBLIC_ASSET_RETRIES must be an integer in [1, 10], got {retries}")
+delay = parse_nonneg(sys.argv[4], "FLUX_PUBLIC_ASSET_RETRY_DELAY", 30)
+print(f"PUB_ASSET_CONNECT_TIMEOUT={shlex.quote(ct)}")
+print(f"PUB_ASSET_MAX_TIME={shlex.quote(mt)}")
+print(f"PUB_ASSET_RETRIES={retries}")
+print(f"PUB_ASSET_RETRY_DELAY={shlex.quote(delay)}")
+PY_PUB_ASSET_CFG
+    )
+    eval "$asset_cfg"
+
+    local pub_dir
+    pub_dir=$(umask 077 && mktemp -d)
+    local asset name expected_sha expected_size encoded_name pub_url
+    for asset in "${ASSETS[@]}"; do
+        name=$(basename "$asset")
+        if [ "$asset" = "$PRIVATE_DMG_SNAPSHOT" ]; then
+            expected_sha="$FROZEN_DMG_SHA256"
+            expected_size="$EXPECTED_DMG_LENGTH"
+        else
+            expected_sha="$FROZEN_TARBALL_SHA256"
+            expected_size=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$asset")
+        fi
+        encoded_name=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$name")
+        pub_url="https://github.com/$TARGET_REPO/releases/download/$TAG/$encoded_name"
+        local attempt=1 ok=0 last_err=""
+        while [ "$attempt" -le "$PUB_ASSET_RETRIES" ]; do
+            local dl_file="$pub_dir/${attempt}-${name}"
+            local curl_err="$pub_dir/${attempt}-${name}.err"
+            rm -f "$dl_file" "$curl_err"
+            if curl -fsSL --connect-timeout "$PUB_ASSET_CONNECT_TIMEOUT" --max-time "$PUB_ASSET_MAX_TIME" -- "$pub_url" > "$dl_file" 2>"$curl_err"; then
+                local check_out=""
+                if check_out=$(python3 - "$dl_file" "$expected_sha" "$expected_size" <<'PY_CHECK_PUB_ASSET' 2>&1
+import hashlib, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+expected_sha, expected_size = sys.argv[2], int(sys.argv[3])
+raw = p.read_bytes()
+if len(raw) != expected_size:
+    sys.exit(f"size mismatch (got {len(raw)}, expected {expected_size})")
+actual_sha = hashlib.sha256(raw).hexdigest()
+if actual_sha != expected_sha:
+    sys.exit(f"sha256 mismatch (got {actual_sha}, expected {expected_sha})")
+print("ok")
+PY_CHECK_PUB_ASSET
+                ); then
+                    ok=1
+                    rm -f "$dl_file" "$curl_err"
+                    break
+                else
+                    last_err="Public asset $name verification failed at $pub_url: $check_out"
+                fi
+            else
+                last_err="Anonymous download failed for $pub_url: $(cat "$curl_err" 2>/dev/null || true)"
+            fi
+            rm -f "$dl_file" "$curl_err"
+            if [ "$attempt" -lt "$PUB_ASSET_RETRIES" ] && [ "$PUB_ASSET_RETRY_DELAY" != "0" ] && [ "$PUB_ASSET_RETRY_DELAY" != "0.0" ]; then
+                sleep "$PUB_ASSET_RETRY_DELAY"
+            fi
+            attempt=$((attempt + 1))
+        done
+        if [ "$ok" -ne 1 ]; then
+            rm -rf "$pub_dir"
+            GITHUB_CHANNEL_STATUS="public-assets-pending"
+            record "github=public-assets-pending sparkle=pending homebrew=pending (v$NEW_FULL_VERSION)" 1 || true
+            echo "❌ Public GitHub release asset availability check failed for $name after ${PUB_ASSET_RETRIES} attempt(s): $last_err" >&2
+            return 1
+        fi
+    done
+    rm -rf "$pub_dir"
+    return 0
+}
+
+verify_public_release_asset_downloads
 GITHUB_CHANNEL_STATUS="complete"
 record "github=complete sparkle=pending homebrew=pending (v$NEW_FULL_VERSION)" 1
 

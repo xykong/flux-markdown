@@ -70,8 +70,10 @@ final class Round16HostAppTests: XCTestCase {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
-        LocalizationManager.resetForTesting()
-        isolation.tearDown()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
+        isolation?.tearDown()
         isolation = nil
         if let priorLedgerEnv {
             setenv("FLUX_QL_CHANGE_LEDGER", priorLedgerEnv, 1)

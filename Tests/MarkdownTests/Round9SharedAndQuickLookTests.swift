@@ -182,7 +182,8 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
         PreviewViewController.defaultAppearancePreferencesProvider = savedQLPrefProvider
         PreviewViewController.localizationBootstrapper = savedQLLocBootstrapper
         R9AttachmentURLProtocol.reset()
-        iso.tearDown()
+        iso?.tearDown()
+        iso = nil
         super.tearDown()
     }
 

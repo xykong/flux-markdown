@@ -59,7 +59,9 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         R11PromotionURLProtocol.reset()
-        LocalizationManager.resetForTesting()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
         for suite in userDefaultsSuites {
             UserDefaults.standard.removePersistentDomain(forName: suite)
         }

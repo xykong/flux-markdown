@@ -37,7 +37,8 @@ final class Round8SharedAndQuickLookTests: XCTestCase {
         IncidentNotice.copyReportWriter = savedCopyWriter
         PreviewViewController.defaultAppearancePreferencesProvider = savedQLPrefProvider
         PreviewViewController.localizationBootstrapper = savedQLLocBootstrapper
-        iso.tearDown()
+        iso?.tearDown()
+        iso = nil
         super.tearDown()
     }
 

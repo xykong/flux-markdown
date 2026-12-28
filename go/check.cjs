@@ -395,7 +395,12 @@ function extractActiveLocalScripts(htmlPath) {
 function runRedirectCodes(codes, search) {
   const calls = [];
   const sandbox = { URLSearchParams, location: { search, replace: v => calls.push(v) } };
-  const ctx = vm.createContext(sandbox);
+  // R46 F-28: Isolate and synchronously drain VM microtasks after every script evaluation under a
+  // bounded timeout so queued async redirects (`Promise.resolve().then(...)`, `queueMicrotask(...)`)
+  // are captured BEFORE comparing the recorded call sequence!
+  const ctx = vm.createContext(sandbox, { microtaskMode: 'afterEvaluate' });
+  const evalOpts = { timeout: 1000 };
+  vm.runInContext('globalThis.queueMicrotask = fn => Promise.resolve().then(fn);', ctx, evalOpts);
   for (const entry of codes) {
     const isObj = entry !== null && typeof entry === 'object';
     const code = isObj ? entry.code : entry;
@@ -406,9 +411,9 @@ function runRedirectCodes(codes, search) {
       // strict lexical scope with `this === undefined` so separate modules never share top-level
       // `const`/`let`/`var`/`function` bindings while still sharing the `globalThis` realm.
       new vm.Script(`'use strict';\n${code}\n`);
-      vm.runInContext(`(function () {\n'use strict';\n${code}\n}).call(undefined);`, ctx);
+      vm.runInContext(`(function () {\n'use strict';\n${code}\n}).call(undefined);`, ctx, evalOpts);
     } else {
-      vm.runInContext(code, ctx);
+      vm.runInContext(code, ctx, evalOpts);
     }
   }
   return calls;

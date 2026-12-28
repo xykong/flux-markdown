@@ -48,7 +48,9 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
     override func tearDown() {
         FeedbackAttachmentJob.directoryOverride = nil
         R10PromotionURLProtocol.reset()
-        LocalizationManager.resetForTesting()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
         for suite in userDefaultsSuites {
             UserDefaults.standard.removePersistentDomain(forName: suite)
         }

@@ -60,6 +60,25 @@ command -v "$QLMANAGE_BIN" &>/dev/null || { echo "ERROR: qlmanage not found ($QL
 command -v python3         &>/dev/null || { echo "ERROR: python3 not found" >&2; exit 1; }
 command -v bc              &>/dev/null || { echo "ERROR: bc not found" >&2; exit 1; }
 
+# R46 F-31: Reject non-finite or non-positive timeout (and invalid reset sleep) BEFORE creating
+# directories or invoking any QuickLook cache reset!
+python3 - "$QL_SAMPLE_TIMEOUT" "$QL_RESET_SLEEP" <<'PY_VAL_BENCH_CFG'
+import math, sys
+raw_to, raw_sl = sys.argv[1].strip(), sys.argv[2].strip()
+try:
+    to_val = float(raw_to)
+except ValueError:
+    sys.exit(f"ERROR: FLUX_QL_BENCH_TIMEOUT_SECONDS must be a finite positive number (got {raw_to!r})")
+if not math.isfinite(to_val) or to_val <= 0.0 or to_val > 3600.0:
+    sys.exit(f"ERROR: FLUX_QL_BENCH_TIMEOUT_SECONDS must be finite in (0, 3600] (got {raw_to!r})")
+try:
+    sl_val = float(raw_sl)
+except ValueError:
+    sys.exit(f"ERROR: FLUX_QL_RESET_SLEEP_SECONDS must be a finite non-negative number (got {raw_sl!r})")
+if not math.isfinite(sl_val) or sl_val < 0.0 or sl_val > 60.0:
+    sys.exit(f"ERROR: FLUX_QL_RESET_SLEEP_SECONDS must be finite in [0, 60] (got {raw_sl!r})")
+PY_VAL_BENCH_CFG
+
 # B31-35, B32-26 & B33-09: Create an exclusive private temporary directory via mktemp -d, install
 # cleanup ONLY after creation succeeds, and require POSITIVE group-drain evidence for every
 # launched qlmanage step before removing TEMP_DIR (preserving TEMP_DIR independently of marker
@@ -198,9 +217,9 @@ def run_bounded(argv: list[str], label: str) -> None:
     interrupted_sig = 0
     err = b""
     outcome = "unresolved"
-    # R45 F-09: Establish ONE outer cleanup scope before launch and keep `_in_launch` latched
-    # until inside that scope with `proc` assigned so a signal delivered immediately after
-    # `_in_launch = False` can never unwind without draining `proc` and recording unresolved PGID.
+    # R45 F-09 & R46 F-31: Start monotonic deadline BEFORE launch, charge BOTH launch and natural
+    # group drain grace against the remaining budget, and recheck deadline AFTER confirmed drain!
+    deadline_mono = time.monotonic() + timeout_s
     _in_launch = True
     _launch_state = "launching"
     try:
@@ -220,7 +239,13 @@ def run_bounded(argv: list[str], label: str) -> None:
         interrupted_sig = _deferred_sig
         try:
             if not interrupted_sig:
-                _, err = proc.communicate(timeout=timeout_s)
+                rem = deadline_mono - time.monotonic()
+                if rem <= 0.0:
+                    timed_out = True
+                else:
+                    _, err = proc.communicate(timeout=rem)
+                    if time.monotonic() > deadline_mono:
+                        timed_out = True
         except subprocess.TimeoutExpired:
             timed_out = True
         except _SignalStop as exc:
@@ -228,8 +253,11 @@ def run_bounded(argv: list[str], label: str) -> None:
         except KeyboardInterrupt:
             interrupted_sig = signal.SIGINT
         finally:
-            nat_grace = 0.0 if (timed_out or interrupted_sig or _deferred_sig) else 0.05
+            rem_grace = max(0.0, min(0.05, deadline_mono - time.monotonic()))
+            nat_grace = 0.0 if (timed_out or interrupted_sig or _deferred_sig) else rem_grace
             outcome = quiesce_group(proc, natural_grace_s=nat_grace)
+            if not timed_out and not interrupted_sig and not _deferred_sig and time.monotonic() > deadline_mono:
+                timed_out = True
     except BaseException:
         _in_launch = False
         if proc is not None:
@@ -404,13 +432,15 @@ try:
     if _deferred_sig:
         raise _SignalStop(_deferred_sig)
     t0 = time.monotonic_ns()
+    deadline_mono = (t0 / 1_000_000_000.0) + timeout_s
     timed_out = False
     interrupted_sig = 0
     err = b""
     t1 = None
     outcome = "unresolved"
-    # R45 F-09: Keep launch and communicate inside ONE outer cleanup scope so signals arriving
-    # immediately after `_in_launch = False` always drain the owned process group and record its PGID on failure.
+    # R45 F-09 & R46 F-31: Start monotonic deadline BEFORE launch, charge BOTH launch and natural
+    # group drain grace against the remaining budget, and recheck deadline AFTER confirmed drain
+    # so a late worker group never produces a valid measurement with understated elapsed time!
     _in_launch = True
     _launch_state = "launching"
     try:
@@ -430,8 +460,13 @@ try:
         interrupted_sig = _deferred_sig
         try:
             if not interrupted_sig:
-                _, err = proc.communicate(timeout=timeout_s)
-                t1 = time.monotonic_ns()
+                rem = deadline_mono - time.monotonic()
+                if rem <= 0.0:
+                    timed_out = True
+                else:
+                    _, err = proc.communicate(timeout=rem)
+                    if time.monotonic() > deadline_mono:
+                        timed_out = True
         except subprocess.TimeoutExpired:
             timed_out = True
         except _SignalStop as exc:
@@ -439,8 +474,12 @@ try:
         except KeyboardInterrupt:
             interrupted_sig = signal.SIGINT
         finally:
-            nat_grace = 0.0 if (timed_out or interrupted_sig or _deferred_sig) else 0.05
+            rem_grace = max(0.0, min(0.05, deadline_mono - time.monotonic()))
+            nat_grace = 0.0 if (timed_out or interrupted_sig or _deferred_sig) else rem_grace
             outcome = quiesce_group(proc, natural_grace_s=nat_grace)
+            t1 = time.monotonic_ns()
+            if not timed_out and not interrupted_sig and not _deferred_sig and (t1 / 1_000_000_000.0) > deadline_mono:
+                timed_out = True
     except BaseException:
         _in_launch = False
         if proc is not None:

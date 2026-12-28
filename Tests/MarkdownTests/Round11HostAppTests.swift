@@ -65,7 +65,9 @@ final class Round11HostAppTests: XCTestCase {
         PromotionAttributionController.shared.nowProviderForTesting = nil
         PromotionAttributionController.shared.unavailableAvailabilityPresenterForTesting = nil
         PromotionAttributionController.shared.confirmationHookForTesting = nil
-        LocalizationManager.resetForTesting()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
         for suite in userDefaultsSuites {
             UserDefaults.standard.removePersistentDomain(forName: suite)
         }

@@ -99,8 +99,10 @@ final class Round42SharedAndQuickLookTests: XCTestCase {
         ErrorFeedback.alertPresenterForTesting = nil
         ErrorFeedback.alertDraftPresenterForTesting = nil
         FeedbackMaterialContext.LineIndex.scanCountForTesting = 0
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        isolation.tearDown()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

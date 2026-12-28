@@ -65,7 +65,7 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

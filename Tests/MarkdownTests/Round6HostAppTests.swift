@@ -28,7 +28,7 @@ final class Round6HostAppTests: XCTestCase {
             try? FileManager.default.removeItem(at: dir)
         }
         tempDirs.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

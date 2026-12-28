@@ -37,7 +37,7 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         IncidentNotice.saveReportPublicationQueue = .shared
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         IncidentReportWindow.onMetadataInspectThreadForTesting = nil
-        isolation.tearDown()
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

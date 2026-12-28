@@ -187,15 +187,38 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
                     self.view = nil
                     fputs("JS: MEMPHASE webview-released\n", stderr)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 15) { exit(0) }
-                } else if let path = ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_SNAPSHOT"] {
+                } else if let rawPath = ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_SNAPSHOT"],
+                          !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let path = rawPath
                     webView.takeSnapshot(with: nil) { image, error in
                         guard error == nil, let tiff = image?.tiffRepresentation,
                               let bitmap = NSBitmapImageRep(data: tiff),
                               let png = bitmap.representation(using: .png, properties: [:]) else {
                             fputs("Probe snapshot failed\n", stderr); exit(1)
                         }
-                        do { try png.write(to: URL(fileURLWithPath: path)); exit(0) }
-                        catch { fputs("Probe snapshot could not be saved\n", stderr); exit(1) }
+                        // R46 F-05: Never overwrite an existing file or follow a symlink at snapshot path.
+                        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+                        if fd < 0 {
+                            fputs("Probe snapshot refused to overwrite or create '\(path)' (errno=\(errno))\n", stderr)
+                            exit(1)
+                        }
+                        let wroteAll: Bool = png.withUnsafeBytes { rawBuf in
+                            guard let base = rawBuf.baseAddress else { return png.isEmpty }
+                            var written = 0
+                            while written < rawBuf.count {
+                                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                                if n < 0 {
+                                    if errno == EINTR { continue }
+                                    return false
+                                }
+                                written += n
+                            }
+                            return true
+                        }
+                        let closeRC = Darwin.close(fd)
+                        if wroteAll && closeRC == 0 { exit(0) }
+                        _ = Darwin.unlink(path)
+                        fputs("Probe snapshot could not be saved\n", stderr); exit(1)
                     }
                 } else { exit(0) }
             case .failure(let error): fputs("\(error)\n",stderr); exit(1)

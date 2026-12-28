@@ -1076,7 +1076,10 @@ jobs:
                 lastRevert = m;
               }
               if (!lastRevert) return false;
-              const afterRevert = clausePrefix.slice(lastRevert.index + lastRevert[0].length);
+              // R46 F-29: Normalize an optional colon immediately following an unquoted revert verb
+              // (e.g. `Revert: the commit that fixed #12. Fixes #13.`) so reverted clauses with
+              // colon punctuation never leak into pending-release while independent clauses survive!
+              const afterRevert = clausePrefix.slice(lastRevert.index + lastRevert[0].length).replace(/^\s*:\s*/, ' ');
               // If an earlier closing verb + same-repo issue ref appears inside `afterRevert` followed
               // by an independent coordinated predicate (`and fixes #24`, `, and resolves #24`), do NOT
               // let the earlier revert swallow the coordinated affirmative predicate!
@@ -1196,7 +1199,43 @@ jobs:
                     ' '
                   );
                   const parts = protectedHowever.split(/\b(?:but|however|instead|rather)\b/i);
-                  return parts[parts.length - 1];
+                  let seg = parts[parts.length - 1];
+                  // R46 F-30: Apply symmetric clause/predicate boundaries on the left side too!
+                  // When an earlier closing predicate (`Fixes #57 (maybe), closes #58.` or
+                  // `This may fix #11, and this resolves #12.`) already completed inside `seg`,
+                  // keep trailing qualifiers attached to their own reference and split independent
+                  // clauses on `,` / `, and` / `and` / `while` / `whereas` / `although` / `though`,
+                  // while preserving shared modals/adverbs over bare coordinated predicates
+                  // (`This may fix #11 and resolve #12.`).
+                  const priorIssueRe = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\s+(?:xykong\/flux-markdown)?#\d+\b/gi;
+                  let lastPrior = null;
+                  for (const pm of seg.matchAll(priorIssueRe)) {
+                    lastPrior = pm;
+                  }
+                  if (lastPrior) {
+                    const beforePrior = seg.slice(0, lastPrior.index);
+                    const afterPrior = seg.slice(lastPrior.index + lastPrior[0].length);
+                    if (!/\b(?:or|nor)\b/i.test(afterPrior)) {
+                      const sepMatch = afterPrior.match(/^([\s\S]*?(?:,\s*\b(?:and|while|whereas|although|though)\b|\b(?:while|whereas|although|though)\b|,|\band\b))([\s\S]*)$/i);
+                      if (sepMatch) {
+                        const sepHead = sepMatch[1];
+                        const postSep = sepMatch[2];
+                        const hasCommaOrSubord = /,|\b(?:while|whereas|although|though)\b/i.test(sepHead);
+                        const hasNewSubject = /\b(?:this(?:\s+(?:pr|pull\s+request|change|patch|commit|fix|update|work))?|it|that|we|they|the\s+(?:pr|pull\s+request|change|patch|commit|fix|update))\b/i.test(postSep);
+                        const isBareInf = baseInfVerbRe.test(match[0]);
+                        const beforeHasUncertainty = /\b(?:might|may|could|maybe|perhaps|possibly|probably|hopefully|potentially|tentatively|todo|fixme|follow[\s-]up|future|subsequent|later|separate|next|defer(?:s|red|ring)?|postpon(?:e[sd]?|ing))\b/i.test(beforePrior);
+                        // Keep full prefix ONLY when an earlier pre-predicate modal/qualifier genuinely
+                        // governs a bare coordinated predicate without a new clause/subject (e.g.
+                        // `This may fix #11 and resolve #12` or `Maybe fixes #11 and closes #12`).
+                        const sharedBareModal = beforeHasUncertainty && isBareInf && !hasNewSubject && !hasCommaOrSubord;
+                        const sharedLeadAdverb = beforeHasUncertainty && !hasCommaOrSubord && !hasNewSubject && /^\s*\band\b\s*$/i.test(sepHead) && !/\S/.test(postSep);
+                        if (!sharedBareModal && !sharedLeadAdverb) {
+                          seg = postSep;
+                        }
+                      }
+                    }
+                  }
+                  return seg;
                 })();
                 const rawSuffixEnd = rawSuffixProtected.search(/[.;!?。；！？]/);
                 const rawSentenceSuffix = rawSuffixEnd >= 0 ? rawSuffixProtected.slice(0, rawSuffixEnd) : rawSuffixProtected;

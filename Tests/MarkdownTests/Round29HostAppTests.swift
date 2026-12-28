@@ -69,7 +69,8 @@ final class Round29HostAppTests: XCTestCase {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
+        isolation = nil
         super.tearDown()
     }
 

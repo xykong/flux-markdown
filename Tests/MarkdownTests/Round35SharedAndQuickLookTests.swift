@@ -71,13 +71,16 @@ final class Round35SharedAndQuickLookTests: XCTestCase {
         DocumentFinderReveal.selectablePathFallbackPresenterForTesting = nil
         DocumentPathClipboard.copyOverrideForTesting = nil
         SafePasteboard.writerOverride = nil
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.bootstrapInProcess(initialPreference: "en")
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+            LocalizationManager.bootstrapInProcess(initialPreference: "en")
+        }
         for suite in isolatedDefaultSuites {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
+        isolation = nil
         super.tearDown()
     }
 

@@ -756,11 +756,20 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
                     seen_ids.add(rid)
                     matches.append((rid, str(r.get('html_url') or r.get('url') or '').strip()))
 
-        # R43 F-10 & R44 F-14: Validate short-page consistency BEFORE accepting the time cutoff so a
-        # contradictory page (`observed_total < total_count` OR `observed_total > total_count`, e.g.
-        # 1 run returned with `total_count=0`) cannot be accepted as proof of uniqueness!
+        # R43 F-10, R44 F-14 & R46 F-16: Check observed unique run IDs against declared
+        # `total_count` on EVERY page (full OR short) BEFORE accepting any time cutoff so a
+        # contradictory page (`seen > total_count`, e.g. 2 rows returned with `total_count=0`)
+        # can NEVER be treated as conclusive proof of uniqueness!
+        observed_total = len(seen_all_run_ids)
+        if expected_total_count is not None and observed_total > expected_total_count:
+            return (
+                'transient-error',
+                '',
+                '',
+                f'Contradictory workflow runs page {page} while reconciling {dispatch_token} '
+                f'(seen={observed_total}, total_count={expected_total_count})',
+            )
         if len(runs) < per_page:
-            observed_total = len(seen_all_run_ids)
             if expected_total_count is not None and observed_total != expected_total_count:
                 return (
                     'transient-error',

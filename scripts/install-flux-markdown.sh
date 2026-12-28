@@ -3,15 +3,37 @@
 # installer artifact runs before app artifacts; no postflight sandbox is used.
 set -euo pipefail
 
+uninstall_mode=false
 source_app=""
 app_dir=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --uninstall) uninstall_mode=true; shift ;;
         --source) [ "$#" -ge 2 ]; source_app="$2"; shift 2 ;;
         --appdir) [ "$#" -ge 2 ]; app_dir="$2"; shift 2 ;;
-        *) printf '%s\n' 'Usage: install-flux-markdown.sh --source APP --appdir DIRECTORY' >&2; exit 2 ;;
+        *) printf '%s\n' 'Usage: install-flux-markdown.sh --source APP --appdir DIRECTORY | --uninstall --appdir DIRECTORY' >&2; exit 2 ;;
     esac
 done
+if [ "$uninstall_mode" = true ]; then
+    if [ -n "$source_app" ]; then
+        printf '%s\n' 'Usage: install-flux-markdown.sh --uninstall --appdir DIRECTORY (do not combine with --source)' >&2
+        exit 2
+    fi
+    [[ "$app_dir" = /* ]] || { printf '%s\n' 'Absolute application directory required.' >&2; exit 2; }
+    case "$app_dir" in
+        *$'\n'*|*$'\r'*) printf '%s\n' 'Application directory path must not contain newline or carriage return characters.' >&2; exit 2 ;;
+    esac
+    app_dir_sentinel=$(/usr/bin/perl -MFile::Spec -e '
+        my $d = $ARGV[0];
+        my $n = File::Spec->canonpath($d);
+        die "Invalid appdir\n" unless defined($n) && length($n);
+        print $n, "x";
+    ' -- "$app_dir") || exit 2
+    app_dir="${app_dir_sentinel%x}"
+    case "$app_dir" in
+        *$'\n'*|*$'\r'*) printf '%s\n' 'Normalized application directory path contains unsupported newline characters.' >&2; exit 2 ;;
+    esac
+else
 [[ "$source_app" = /* && "$app_dir" = /* ]] || { printf '%s\n' 'Absolute source and application directory required.' >&2; exit 2; }
 # B30-09: Reject unsupported newline/CR bytes BEFORE creating directories and normalize path
 # across the shell boundary using a trailing sentinel so trailing LF bytes can NEVER be stripped
@@ -119,6 +141,7 @@ esac
     }
 ' -- "$source_app" "$app_dir" || exit 2
 mkdir -p "$app_dir"
+fi
 # B34-05: Recheck physical (st_dev, st_ino) and containment of $app_dir and $app_dir/FluxMarkdown.app
 # against $source_app AFTER mkdir and again before target replacement/exchange so source can NEVER be overwritten!
 verify_source_distinct_from_destination() {
@@ -218,6 +241,7 @@ ql_commit_tx_id=""
 lock_file="$app_dir/.flux-install.flock"
 lock_acquired=false
 txn_file="$app_dir/.flux-install.txn.json"
+placement_receipt_file="$app_dir/.flux-placement-receipt.json"
 txn_owned_by_this_run=false
 work=""
 owned_work=""
@@ -2063,7 +2087,7 @@ acquire_lock() {
         return 1
     fi
     exec 8<>"$ql_user_lock_file"
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+    if ! /usr/bin/perl -MFcntl=:flock,:DEFAULT -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
         my ($deadline, $is_zero) = @ARGV;
         die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
         $deadline += 0;
@@ -2083,7 +2107,8 @@ acquire_lock() {
                 exit 0;
             }
             if (!$marked && length($contention_file)) {
-                if (open(my $cf, ">", $contention_file)) {
+                my $cflags = O_WRONLY | O_CREAT | O_EXCL | (eval { O_NOFOLLOW() } || 0);
+                if (sysopen(my $cf, $contention_file, $cflags, 0600)) {
                     print $cf "contended\n";
                     close($cf);
                 }
@@ -2168,7 +2193,7 @@ verify_source_distinct_from_destination || exit 2
         return 1
     fi
     exec 9<>"$lock_file"
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+    if ! /usr/bin/perl -MFcntl=:flock,:DEFAULT -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
         my ($deadline, $is_zero) = @ARGV;
         die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
         $deadline += 0;
@@ -2188,7 +2213,8 @@ verify_source_distinct_from_destination || exit 2
                 exit 0;
             }
             if (!$marked && length($contention_file)) {
-                if (open(my $cf, ">", $contention_file)) {
+                my $cflags = O_WRONLY | O_CREAT | O_EXCL | (eval { O_NOFOLLOW() } || 0);
+                if (sysopen(my $cf, $contention_file, $cflags, 0600)) {
                     print $cf "contended\n";
                     close($cf);
                 }
@@ -3114,8 +3140,8 @@ JXA_TXN_RB_FB
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
-        if [ "$clean_rc" -eq 3 ]; then
-            printf 'Owned staging cleanup failed during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
+        if [ "$clean_rc" -ne 0 ]; then
+            printf 'Owned staging cleanup failed or identity mismatch during rollback retirement (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
@@ -3143,40 +3169,82 @@ JXA_TXN_RB_FB
             "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" "$rec_sup_roles_p" "$rec_sup_roles_file"
     }
 
+    _verify_vendor_replay_work_dir() {
+        local wdir="$1"
+        [ -n "$wdir" ] || return 1
+        /usr/bin/perl -MFile::Basename -MCwd=abs_path -e '
+            use strict; use warnings;
+            my ($wdir, $sdir, $sdir_id, $tapp, $owner_uid) = @ARGV;
+            exit 1 unless defined($wdir) && length($wdir) > 0;
+            exit 1 unless defined($sdir) && length($sdir) > 0;
+            my @wst = lstat($wdir);
+            exit 1 unless @wst && !-l $wdir && -d _;
+            my @sst = lstat($sdir);
+            exit 1 unless @sst && !-l $sdir && -d _;
+            exit 1 unless "$wst[0]:$wst[1]" eq "$sst[0]:$sst[1]";
+            my $w_parent = abs_path(dirname($wdir)) // "";
+            my $t_parent = abs_path(dirname($tapp)) // "";
+            exit 1 unless $w_parent ne "" && $w_parent eq $t_parent;
+            exit 1 unless basename($wdir) =~ /^\.flux-install\./;
+            if (defined($sdir_id) && length($sdir_id) > 0) {
+                exit 1 unless "$wst[0]:$wst[1]" eq $sdir_id;
+            }
+            exit 1 unless $wst[4] == $<;
+            exit 1 if defined($owner_uid) && $owner_uid =~ /^\d+$/ && $owner_uid != $wst[4];
+            exit 0;
+        ' -- "$wdir" "$rec_stage_dir" "$rec_stage_dir_id" "$target" "$rec_uid" 2>/dev/null
+    }
+
     _validate_vendor_superseded_roles_file() {
         local p="$1"
         [ -n "$p" ] && [ -f "$p" ] && [ ! -L "$p" ] || return 1
-        /usr/bin/perl -MJSON::PP -e '
+        _verify_vendor_replay_work_dir "$rec_stage_dir" || return 1
+        /usr/bin/perl -MB -MJSON::PP -MFile::Basename -MCwd=abs_path -e '
             use strict; use warnings;
-            open(my $fh, "<:raw", $ARGV[0]) or exit 1;
+            my ($p, $sdir, $sdir_id, $owner_uid) = @ARGV;
+            sub is_json_str {
+                my ($v) = @_;
+                return 0 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                return (B::svref_2object(\$v)->FLAGS & B::SVf_POK) ? 1 : 0;
+            }
+            my $p_parent = abs_path(dirname($p)) // "";
+            my $s_real = abs_path($sdir) // "";
+            exit 1 unless $p_parent ne "" && $p_parent eq $s_real;
+            my @pst = lstat($p);
+            exit 1 unless @pst && !-l $p && -f _ && $pst[4] == $<;
+            exit 1 if defined($owner_uid) && $owner_uid =~ /^\d+$/ && $owner_uid != $pst[4];
+            my @sst = lstat($sdir);
+            exit 1 unless @sst && !-l $sdir && -d _ && (!length($sdir_id) || "$sst[0]:$sst[1]" eq $sdir_id);
+            open(my $fh, "<:raw", $p) or exit 1;
             local $/ = undef; my $raw = <$fh>; close($fh);
             my $obj = eval { JSON::PP->new->utf8->decode($raw) };
             exit 1 unless ref($obj) eq "HASH";
-            exit 1 unless defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers";
+            exit 1 unless is_json_str($obj->{format}) && $obj->{format} eq "role-handlers";
             my $sv = $obj->{schemaVersion};
-            exit 1 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
+            exit 1 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && !(B::svref_2object(\$sv)->FLAGS & B::SVf_POK) && $sv == 1;
             my $roles = $obj->{roles};
             exit 1 unless ref($roles) eq "HASH";
             for my $uti (keys %$roles) {
                 exit 1 unless defined($uti) && length($uti) > 0 && ref($roles->{$uti}) eq "HASH";
                 for my $rk (keys %{$roles->{$uti}}) {
                     exit 1 unless $rk eq "all" || $rk eq "viewer" || $rk eq "editor";
-                    my $v = $roles->{$uti}{$rk};
-                    exit 1 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                    exit 1 unless is_json_str($roles->{$uti}{$rk});
                 }
             }
             exit 0;
-        ' -- "$p" 2>/dev/null
+        ' -- "$p" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_uid" 2>/dev/null
     }
 
     _checkpoint_txn_vendor || true
 
     local all_post_ok=true
 
-    # R43 F-04 & R44 F-01: Evaluate user-scoped supersession BEFORE re-registration and editor
-    # reconciliation. Stop before registration on inconclusive coordination or failed capture;
-    # durably persist newer roles + `superseded_live_roles_pending=true` BEFORE `lsregister -f`;
-    # restore & verify readback after every attempt (including partial failures)!
+    # R43 F-04, R44 F-01, R46 F-07, F-08 & F-13: Evaluate user-scoped supersession BEFORE
+    # re-registration and editor reconciliation. Capture and persist merged live roles before
+    # EVERY rollback registration (both superseded and equal-sequence retries!), stop BEFORE
+    # registration whenever an existing pending snapshot is missing/unreadable/unbound or
+    # coordination is inconclusive, and restore & verify readback immediately after ANY
+    # attempted registration with confirmed quiescence (even on nonzero lsregister status!).
     local rec_ed_sup_rc=1
     if [ -n "${rec_ql_base_seq:-}" ] || [ -n "${rec_ql_base_epoch:-}" ]; then
         rec_ed_sup_rc=0
@@ -3185,17 +3253,77 @@ JXA_TXN_RB_FB
 
     local rec_rereg_ran="false"
     if [ "$rec_rereg_p" = "true" ]; then
-        if [ "$rec_ed_sup_rc" -eq 1 ] && [ -n "$rec_ql_work" ] && { [ -f "$rec_ql_work/editor-state-before.json" ] || { [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; }; }; then
+        if [ "$rec_ed_sup_rc" -eq 1 ] && [ -n "$rec_ql_work" ] && _verify_vendor_replay_work_dir "$rec_ql_work" && { [ -f "$rec_ql_work/editor-state-before.json" ] || { [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; }; }; then
             rec_editors_p="true"
         fi
         if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
             local can_run_rereg=true
             local rec_live_helper=""
+            local need_pre_rereg_role_capture=false
+            if [ "$rec_ed_sup_rc" -eq 0 ] || [ "$rec_sup_roles_p" = "true" ]; then
+                need_pre_rereg_role_capture=true
+            elif [ -n "${rec_stage_dir:-}" ] && _verify_vendor_replay_work_dir "$rec_stage_dir"; then
+                # R46 F-07: On equal-sequence rollback retries (`rec_ed_sup_rc == 1`), require
+                # pre-registration live-role capture & merge whenever a role-aware baseline exists
+                # OR a role-aware helper (`--default-md-roles`) is present, while staying compatible
+                # with legacy `--default-md-state`-only bundles that have no role baseline.
+                local _has_role_baseline=false
+                if [ -n "$rec_ql_work" ] && _verify_vendor_replay_work_dir "$rec_ql_work"; then
+                    if /usr/bin/perl -MJSON::PP -e '
+                        use strict; use warnings;
+                        for my $p (@ARGV) {
+                            next unless defined($p) && length($p) && -f $p && !-l $p;
+                            open(my $fh, "<:raw", $p) or next;
+                            local $/ = undef; my $raw = <$fh>; close($fh);
+                            my $o = eval { JSON::PP->new->utf8->decode($raw) };
+                            next unless ref($o) eq "HASH";
+                            exit 0 if (($o->{format} // "") eq "role-handlers") || ref($o->{preEditorRoles}) eq "HASH";
+                        }
+                        exit 1;
+                    ' -- "$rec_ql_work/editor-state-before.json" "${rec_ql_ledger:-}" 2>/dev/null; then
+                        _has_role_baseline=true
+                    fi
+                fi
+                if [ "$_has_role_baseline" = true ]; then
+                    need_pre_rereg_role_capture=true
+                else
+                    local _probe_helper=""
+                    if [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ -x "${FLUX_EDITOR_RECONCILE_BIN}" ]; then
+                        _probe_helper="$FLUX_EDITOR_RECONCILE_BIN"
+                    elif [ -n "$rec_rb_slot" ] && [ -x "$rec_rb_slot/Contents/MacOS/FluxMarkdown" ]; then
+                        _probe_helper="$rec_rb_slot/Contents/MacOS/FluxMarkdown"
+                    elif [ -n "${source_app:-}" ] && [ -x "$source_app/Contents/MacOS/FluxMarkdown" ]; then
+                        _probe_helper="$source_app/Contents/MacOS/FluxMarkdown"
+                    elif [ -x "$target/Contents/MacOS/FluxMarkdown" ]; then
+                        _probe_helper="$target/Contents/MacOS/FluxMarkdown"
+                    fi
+                    if [ -n "$_probe_helper" ] && /usr/bin/perl -e '
+                        use strict; use warnings;
+                        my ($path, $needle) = @ARGV;
+                        open(my $fh, "<:raw", $path) or exit 1;
+                        my $buf = ""; my $keep = length($needle) - 1;
+                        while (read($fh, my $chunk, 1048576)) {
+                            $buf .= $chunk;
+                            if (index($buf, $needle) >= 0) { close($fh); exit 0; }
+                            $buf = length($buf) > $keep ? substr($buf, -$keep) : $buf;
+                        }
+                        close($fh); exit 1;
+                    ' -- "$_probe_helper" "--default-md-roles" 2>/dev/null; then
+                        need_pre_rereg_role_capture=true
+                    fi
+                fi
+            fi
             if [ "$rec_ed_sup_rc" -eq 2 ]; then
                 can_run_rereg=false
                 all_post_ok=false
                 printf 'Could not verify user-scoped editor coordination state before rollback re-registration; retaining %s without running lsregister.\n' "$txn_file" >&2
-            elif [ "$rec_ed_sup_rc" -eq 0 ]; then
+            elif [ "$rec_sup_roles_p" = "true" ] && ! _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
+                # R46 F-08: Never discard an unreadable, missing, or unbound pending live-role
+                # snapshot by overwriting it with already-displaced roles!
+                can_run_rereg=false
+                all_post_ok=false
+                printf 'Persisted pending live-role snapshot %s is missing, invalid, or unbound to verified stage %s; retaining %s without running lsregister.\n' "${rec_sup_roles_file:-<empty>}" "${rec_stage_dir:-<empty>}" "$txn_file" >&2
+            elif [ "$need_pre_rereg_role_capture" = true ]; then
                 if [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ -x "${FLUX_EDITOR_RECONCILE_BIN}" ]; then
                     rec_live_helper="$FLUX_EDITOR_RECONCILE_BIN"
                 elif [ -n "$rec_rb_slot" ] && [ -x "$rec_rb_slot/Contents/MacOS/FluxMarkdown" ]; then
@@ -3208,16 +3336,29 @@ JXA_TXN_RB_FB
                 if [ -z "$rec_live_helper" ]; then
                     can_run_rereg=false
                     all_post_ok=false
-                    printf 'Cannot capture newer Markdown roles before superseded rollback re-registration (no verified helper); retaining %s without running lsregister.\n' "$txn_file" >&2
+                    printf 'Cannot capture Markdown roles before rollback re-registration (no verified helper); retaining %s without running lsregister.\n' "$txn_file" >&2
+                elif ! _verify_vendor_replay_work_dir "$rec_stage_dir"; then
+                    can_run_rereg=false
+                    all_post_ok=false
+                    printf 'Original rollback staging directory %s failed identity verification before re-registration; retaining %s without running lsregister.\n' "${rec_stage_dir:-<empty>}" "$txn_file" >&2
                 else
-                    # R45 F-04 & F-05: Always re-read live roles before EVERY registration attempt,
-                    # merging newly observed non-self viewer choices (C) into any existing saved
-                    # snapshot while preserving prior values (B) for still-displaced roles, and
-                    # persist exclusively inside the verified original staging directory (never
-                    # overwriting files in a replacement directory or falling back to $appdir!).
+                    # R45 F-04/F-05 & R46 F-07/F-08: Always re-read live roles before EVERY registration attempt
+                    # (both superseded and equal-sequence!), merging current non-self choices with
+                    # any validated prior pending snapshot and (when not superseded) the verified
+                    # saved recovery baseline for already-displaced roles!
                     local prev_sup_file=""
-                    if _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
+                    if [ "$rec_sup_roles_p" = "true" ]; then
                         prev_sup_file="$rec_sup_roles_file"
+                    elif [ -n "$rec_sup_roles_file" ] && _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
+                        prev_sup_file="$rec_sup_roles_file"
+                    fi
+                    local fallback_ed_base=""
+                    if [ "$rec_ed_sup_rc" -eq 1 ] && [ -n "$rec_ql_work" ] && _verify_vendor_replay_work_dir "$rec_ql_work"; then
+                        if [ -f "$rec_ql_work/editor-state-before.json" ] && [ ! -L "$rec_ql_work/editor-state-before.json" ]; then
+                            fallback_ed_base="$rec_ql_work/editor-state-before.json"
+                        elif [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ] && [ ! -L "$rec_ql_ledger" ]; then
+                            fallback_ed_base="$rec_ql_ledger"
+                        fi
                     fi
                     local cap_tmp=""
                     cap_tmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-vendor-live-roles.XXXXXX")
@@ -3230,60 +3371,87 @@ JXA_TXN_RB_FB
                         return 125
                     fi
                     local new_sup_file=""
-                    if [ "$cap_lr_rc" -eq 0 ] && [ -s "$cap_tmp/live-roles.out" ] && new_sup_file=$(/usr/bin/perl -MJSON::PP -MIO::Handle -MFcntl -MFile::Basename -MCwd=abs_path -e '
+                    if [ "$cap_lr_rc" -eq 0 ] && [ -s "$cap_tmp/live-roles.out" ] && new_sup_file=$(/usr/bin/perl -MB -MJSON::PP -MIO::Handle -MFcntl -MFile::Basename -MCwd=abs_path -e '
                         use strict; use warnings;
-                        my ($in_p, $prev_p, $sdir, $sdir_id, $tapp, $owner_uid) = @ARGV;
-                        sub validate_obj {
-                            my ($obj) = @_;
-                            return 0 unless ref($obj) eq "HASH";
-                            return 0 unless defined($obj->{format}) && !ref($obj->{format}) && $obj->{format} eq "role-handlers";
-                            my $sv = $obj->{schemaVersion};
-                            return 0 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
-                            my $roles = $obj->{roles};
+                        my ($in_p, $prev_p, $base_p, $sdir, $sdir_id, $tapp, $owner_uid) = @ARGV;
+                        sub is_json_str {
+                            my ($v) = @_;
+                            return 0 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                            return (B::svref_2object(\$v)->FLAGS & B::SVf_POK) ? 1 : 0;
+                        }
+                        sub validate_role_map {
+                            my ($roles) = @_;
                             return 0 unless ref($roles) eq "HASH";
                             for my $uti (keys %$roles) {
                                 return 0 unless defined($uti) && length($uti) > 0 && ref($roles->{$uti}) eq "HASH";
                                 for my $rk (keys %{$roles->{$uti}}) {
                                     return 0 unless $rk eq "all" || $rk eq "viewer" || $rk eq "editor";
-                                    my $v = $roles->{$uti}{$rk};
-                                    return 0 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                                    return 0 unless is_json_str($roles->{$uti}{$rk});
                                 }
                             }
                             return 1;
+                        }
+                        sub validate_obj {
+                            my ($obj) = @_;
+                            return 0 unless ref($obj) eq "HASH";
+                            return 0 unless is_json_str($obj->{format}) && $obj->{format} eq "role-handlers";
+                            my $sv = $obj->{schemaVersion};
+                            return 0 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && !(B::svref_2object(\$sv)->FLAGS & B::SVf_POK) && $sv == 1;
+                            return validate_role_map($obj->{roles});
                         }
                         open(my $in, "<:raw", $in_p) or exit 1;
                         local $/ = undef; my $raw = <$in>; close($in);
                         my $live_obj = eval { JSON::PP->new->utf8->decode($raw) };
                         exit 1 unless validate_obj($live_obj);
 
-                        my $merged_obj = $live_obj;
+                        my $prev_roles = {};
                         if (defined $prev_p && $prev_p ne "") {
                             open(my $pfh, "<:raw", $prev_p) or exit 1;
                             local $/ = undef; my $praw = <$pfh>; close($pfh);
                             my $prev_obj = eval { JSON::PP->new->utf8->decode($praw) };
                             exit 1 unless validate_obj($prev_obj);
-                            my %utis = map { $_ => 1 } (keys %{$prev_obj->{roles}}, keys %{$live_obj->{roles}});
-                            my %mroles;
-                            for my $uti (sort keys %utis) {
-                                my $prm = $prev_obj->{roles}{$uti} || {};
-                                my $lrm = $live_obj->{roles}{$uti} || {};
-                                my %rks = map { $_ => 1 } (keys %$prm, keys %$lrm);
-                                my %orm;
-                                for my $rk (sort keys %rks) {
-                                    my $lv = defined($lrm->{$rk}) ? $lrm->{$rk} : "";
-                                    my $pv = defined($prm->{$rk}) ? $prm->{$rk} : "";
-                                    if ($lv ne "" && lc($lv) ne "com.xykong.markdown") {
-                                        $orm{$rk} = $lv;
-                                    } elsif ($pv ne "" && lc($pv) ne "com.xykong.markdown") {
-                                        $orm{$rk} = $pv;
-                                    } else {
-                                        $orm{$rk} = $lv;
-                                    }
-                                }
-                                $mroles{$uti} = \%orm;
-                            }
-                            $merged_obj = { format => "role-handlers", schemaVersion => 1, roles => \%mroles };
+                            $prev_roles = $prev_obj->{roles};
                         }
+                        my $base_roles = {};
+                        if (defined $base_p && $base_p ne "") {
+                            open(my $bfh, "<:raw", $base_p) or exit 1;
+                            local $/ = undef; my $braw = <$bfh>; close($bfh);
+                            my $bobj = eval { JSON::PP->new->utf8->decode($braw) };
+                            exit 1 unless ref($bobj) eq "HASH";
+                            if (exists($bobj->{format}) && is_json_str($bobj->{format}) && $bobj->{format} eq "role-handlers") {
+                                exit 1 unless validate_obj($bobj);
+                                $base_roles = $bobj->{roles};
+                            } elsif (exists($bobj->{preEditorRoles})) {
+                                exit 1 unless validate_role_map($bobj->{preEditorRoles});
+                                $base_roles = $bobj->{preEditorRoles};
+                            }
+                        }
+
+                        my %utis = map { $_ => 1 } (keys %$prev_roles, keys %$base_roles, keys %{$live_obj->{roles}});
+                        my %mroles;
+                        for my $uti (sort keys %utis) {
+                            my $prm = $prev_roles->{$uti} || {};
+                            my $brm = $base_roles->{$uti} || {};
+                            my $lrm = $live_obj->{roles}{$uti} || {};
+                            my %rks = map { $_ => 1 } (keys %$prm, keys %$brm, keys %$lrm);
+                            my %orm;
+                            for my $rk (sort keys %rks) {
+                                my $lv = is_json_str($lrm->{$rk}) ? $lrm->{$rk} : "";
+                                my $pv = is_json_str($prm->{$rk}) ? $prm->{$rk} : "";
+                                my $bv = is_json_str($brm->{$rk}) ? $brm->{$rk} : "";
+                                if ($lv ne "" && lc($lv) ne "com.xykong.markdown") {
+                                    $orm{$rk} = $lv;
+                                } elsif ($pv ne "" && lc($pv) ne "com.xykong.markdown") {
+                                    $orm{$rk} = $pv;
+                                } elsif ($bv ne "" && lc($bv) ne "com.xykong.markdown") {
+                                    $orm{$rk} = $bv;
+                                } else {
+                                    $orm{$rk} = $lv;
+                                }
+                            }
+                            $mroles{$uti} = \%orm;
+                        }
+                        my $merged_obj = { format => "role-handlers", schemaVersion => 1, roles => \%mroles };
 
                         # R45 F-04: Strictly verify original staging directory parent, prefix, non-symlink dir, dev:ino, and owner UID!
                         exit 2 unless defined $sdir && $sdir ne "" && defined $sdir_id && $sdir_id ne "";
@@ -3310,7 +3478,7 @@ JXA_TXN_RB_FB
                             exit 2;
                         }
                         print "$out_p\n";
-                    ' -- "$cap_tmp/live-roles.out" "$prev_sup_file" "$rec_stage_dir" "$rec_stage_dir_id" "$target" "$rec_uid" 2>/dev/null); then
+                    ' -- "$cap_tmp/live-roles.out" "$prev_sup_file" "$fallback_ed_base" "$rec_stage_dir" "$rec_stage_dir_id" "$target" "$rec_uid" 2>/dev/null); then
                         rm -rf "$cap_tmp" || true
                         local old_sup_file="$rec_sup_roles_file"
                         rec_sup_roles_file="$new_sup_file"
@@ -3320,7 +3488,7 @@ JXA_TXN_RB_FB
                             rec_sup_roles_file="$old_sup_file"
                             can_run_rereg=false
                             all_post_ok=false
-                            printf 'Failed to journal persisted newer-role snapshot before re-registration; retaining %s without running lsregister.\n' "$txn_file" >&2
+                            printf 'Failed to journal persisted live-role snapshot before re-registration; retaining %s without running lsregister.\n' "$txn_file" >&2
                         elif [ -n "$old_sup_file" ] && [ "$old_sup_file" != "$new_sup_file" ] && [ -f "$old_sup_file" ] && [ ! -L "$old_sup_file" ]; then
                             if [ "$(/usr/bin/dirname "$old_sup_file")" = "$rec_stage_dir" ]; then
                                 rm -f "$old_sup_file" 2>/dev/null || true
@@ -3330,7 +3498,7 @@ JXA_TXN_RB_FB
                         rm -rf "$cap_tmp" || true
                         can_run_rereg=false
                         all_post_ok=false
-                        printf 'Failed to capture or safely persist validated newer Markdown roles into verified stage directory before superseded rollback re-registration (rc=%s); retaining %s without running lsregister.\n' "$cap_lr_rc" "$txn_file" >&2
+                        printf 'Failed to capture or safely persist validated Markdown roles into verified stage directory before rollback re-registration (rc=%s); retaining %s without running lsregister.\n' "$cap_lr_rc" "$txn_file" >&2
                     fi
                 fi
             fi
@@ -3353,7 +3521,7 @@ JXA_TXN_RB_FB
                 fi
                 rm -rf "$rec_tmp" || true
                 if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
-                    if [ "$rec_ed_sup_rc" -ne 0 ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ] && [ ! -L "$rec_ql_ledger" ]; then
+                    if [ "$rec_ed_sup_rc" -ne 0 ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ] && [ ! -L "$rec_ql_ledger" ] && _verify_vendor_replay_work_dir "$rec_ql_work"; then
                         if ! invalidate_ledger_editors_restored "$rec_ql_ledger"; then
                             all_post_ok=false
                             printf 'Failed to invalidate pre-reregistration editorsRestored flag in %s; retaining recovery state.\n' "$rec_ql_ledger" >&2
@@ -3366,10 +3534,11 @@ JXA_TXN_RB_FB
                         printf 'Failed to checkpoint completed re-registration in %s; retaining recovery state.\n' "$txn_file" >&2
                     fi
                 else
-                    # R44 F-01: On partial failure (e.g. lsregister succeeded then pluginkit failed),
-                    # immediately restore newer roles from durable $rec_sup_roles_file while RETAINING
-                    # both the durable file and `superseded_live_roles_pending=true` for retry!
-                    if [ "$ls_rc" -eq 0 ] && [ "$rec_sup_roles_p" = "true" ] && _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
+                    # R44 F-01 & R46 F-13: After ANY attempted registration with confirmed quiescence
+                    # (including lsregister nonzero exit or timeout!), immediately restore and verify
+                    # readback of saved live roles while RETAINING both reregister_pending=true and
+                    # superseded_live_roles_pending=true for retry!
+                    if [ "$rec_sup_roles_p" = "true" ] && _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
                         local partial_ed_rc=0
                         reconcile_interrupted_editor_state "$rec_ql_work" "" "true" "${rec_rb_slot:-}" "true" "$rec_sup_roles_file" || partial_ed_rc=$?
                         if [ "$partial_ed_rc" -eq 125 ]; then
@@ -3379,7 +3548,7 @@ JXA_TXN_RB_FB
                         fi
                     fi
                     all_post_ok=false
-                    printf 'Interrupted rollback re-registration failed (ls=%s, pk=%s); retaining %s and preserved newer-role capture.\n' "$ls_rc" "$pk_rc" "$txn_file" >&2
+                    printf 'Interrupted rollback re-registration failed (ls=%s, pk=%s); retaining %s and preserved live-role capture.\n' "$ls_rc" "$pk_rc" "$txn_file" >&2
                 fi
             fi
         else
@@ -3388,7 +3557,7 @@ JXA_TXN_RB_FB
         fi
     fi
 
-    # R44 F-01: Dedicated post-reregistration newer-role restoration & readback verification!
+    # R44 F-01 & R46 F-07: Dedicated post-reregistration live-role restoration & readback verification!
     if [ "$rec_rereg_p" != "true" ] && [ "$rec_sup_roles_p" = "true" ]; then
         if _validate_vendor_superseded_roles_file "$rec_sup_roles_file"; then
             local sup_ed_rc=0
@@ -3399,17 +3568,42 @@ JXA_TXN_RB_FB
                 return 125
             elif [ "$sup_ed_rc" -eq 0 ]; then
                 rec_sup_roles_p="false"
+                # R46 F-07: On equal-sequence replay (`rec_ed_sup_rc == 1`), `$rec_sup_roles_file`
+                # merged live manual viewer choices (C) with the original saved baseline (A) and
+                # verified every role; clear `rec_editors_p` (and checkpoint ledger editorsRestored)
+                # so the older unmerged baseline never overwrites newer manual choice C!
+                if [ "$rec_ed_sup_rc" -eq 1 ] && [ "$rec_editors_p" = "true" ]; then
+                    if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ] && [ ! -L "$rec_ql_ledger" ] && _verify_vendor_replay_work_dir "$rec_ql_work"; then
+                        /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+                            use strict; use warnings;
+                            my ($path) = @ARGV;
+                            open(my $in, "<:raw", $path) or exit 1;
+                            local $/ = undef; my $raw = <$in>; close($in);
+                            my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+                            exit 1 unless ref($obj) eq "HASH";
+                            $obj->{editorsRestored} = JSON::PP::true;
+                            my $tmp = "$path.edckpt.$$";
+                            open(my $out, ">:raw", $tmp) or exit 1;
+                            print $out JSON::PP->new->utf8->canonical->encode($obj), "\n" or exit 1;
+                            $out->flush() and defined($out->sync()) or exit 1;
+                            close($out) or exit 1;
+                            rename($tmp, $path) or do { unlink($tmp); exit 1; };
+                            exit 0;
+                        ' -- "$rec_ql_ledger" || all_post_ok=false
+                    fi
+                    rec_editors_p="false"
+                fi
                 if ! _checkpoint_txn_vendor; then
                     all_post_ok=false
-                    printf 'Failed to checkpoint verified newer-role restoration in %s; retaining recovery state.\n' "$txn_file" >&2
+                    printf 'Failed to checkpoint verified live-role restoration in %s; retaining recovery state.\n' "$txn_file" >&2
                 fi
             else
                 all_post_ok=false
-                printf 'Post-reregistration newer-role restoration/verification failed (rc=%s); retaining %s and %s.\n' "$sup_ed_rc" "$txn_file" "$rec_sup_roles_file" >&2
+                printf 'Post-reregistration live-role restoration/verification failed (rc=%s); retaining %s and %s.\n' "$sup_ed_rc" "$txn_file" "$rec_sup_roles_file" >&2
             fi
         else
             all_post_ok=false
-            printf 'Persisted newer-role snapshot %s is missing or malformed; retaining %s.\n' "${rec_sup_roles_file:-<empty>}" "$txn_file" >&2
+            printf 'Persisted live-role snapshot %s is missing, malformed, or unbound; retaining %s.\n' "${rec_sup_roles_file:-<empty>}" "$txn_file" >&2
         fi
     fi
 
@@ -3597,7 +3791,12 @@ JXA_RIP_CMP
     fi
 
     if [ "$rec_editors_p" = "true" ] || [ "$rec_prefs_p" = "true" ] || [ "$rec_elec_p" = "true" ]; then
-        if [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
+        if ! _verify_vendor_replay_work_dir "$rec_ql_work"; then
+            # R46 F-01: Refuse reading replay inputs or running helpers against a missing,
+            # moved, symlinked, or identity-mismatched working directory!
+            all_post_ok=false
+            printf 'Interrupted rollback working directory %s failed stage identity/ownership verification (expected stage_dir=%s, stage_dir_id=%s); preserving replacement untouched and retaining %s.\n' "${rec_ql_work:-<empty>}" "${rec_stage_dir:-<empty>}" "${rec_stage_dir_id:-<empty>}" "$txn_file" >&2
+        elif [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
             # B05, F-02, R41 F-06, R43 F-04 & R44 F-01: Only reconcile and clear `editors_pending` AFTER
             # `rec_rereg_p` AND `rec_sup_roles_p` are both clear!
             if [ "$rec_rereg_p" = "true" ] || [ "$rec_sup_roles_p" = "true" ]; then
@@ -3733,8 +3932,8 @@ JXA_RIP_CMP
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
-        if [ "$clean_rc" -eq 3 ]; then
-            printf 'Owned staging cleanup failed after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
+        if [ "$clean_rc" -ne 0 ]; then
+            printf 'Owned staging cleanup failed or identity mismatch after rollback recovery (rc=%s); retaining cleanup journal %s.\n' "$clean_rc" "$txn_file" >&2
             return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
@@ -4007,8 +4206,42 @@ reconcile_interrupted_editor_state() {
         if [ "$ed_check" = "needs-restore-companion" ] && [ -n "$ed_companion" ]; then
             effective_baseline="$ed_companion"
         fi
-        local ed_out="$ed_work/editor-reconcile.out"
-        local ed_err="$ed_work/editor-reconcile.err"
+        # R46 F-01 & F-14: Keep all capture files inside a private temporary directory (never
+        # writing inside `$ed_work`), take a pre-write live-role snapshot, enforce strict typed
+        # JSON strings via `B::SVf_POK` (rejecting numbers like `17`), and require exact readback
+        # of saved values for roles that required a write while preserving verified third-party choices!
+        local ed_cap_tmp=""
+        ed_cap_tmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-vendor-ed-rec.XXXXXX")
+        local want_roles=false
+        if /usr/bin/perl -MB -MJSON::PP -e '
+            use strict; use warnings;
+            my ($p) = @ARGV;
+            open(my $f, "<:raw", $p) or exit 1; local $/ = undef; my $o = eval { JSON::PP->new->utf8->decode(<$f>) }; close($f);
+            exit 0 if ref($o) eq "HASH" && ((defined($o->{format}) && !ref($o->{format}) && $o->{format} eq "role-handlers") || exists($o->{preEditorRoles}));
+            exit 1;
+        ' -- "$effective_baseline" 2>/dev/null; then
+            want_roles=true
+        fi
+        local pre_out="$ed_cap_tmp/editor-precheck.out"
+        local pre_err="$ed_cap_tmp/editor-precheck.err"
+        local pre_rc=0
+        if [ "$want_roles" = true ]; then
+            run_bounded_cmd_streams "$pre_out" "$pre_err" "$helper_bin" --default-md-roles || pre_rc=$?
+        else
+            run_bounded_cmd_streams "$pre_out" "$pre_err" "$helper_bin" --default-md-state || pre_rc=$?
+        fi
+        if [ "$pre_rc" -eq 125 ]; then
+            unresolved_child_ownership=true
+            keep_work_on_exit=true
+            return 125
+        fi
+        if [ "$pre_rc" -ne 0 ] || [ ! -s "$pre_out" ]; then
+            rm -rf "$ed_cap_tmp" || true
+            printf 'Pre-reconciliation default Markdown editor capture failed (helper=%s, pre_rc=%s); retaining %s.\n' "$helper_bin" "$pre_rc" "$txn_file" >&2
+            return 1
+        fi
+        local ed_out="$ed_cap_tmp/editor-reconcile.out"
+        local ed_err="$ed_cap_tmp/editor-reconcile.err"
         local ed_rc=0
         if [ "$ql_native_repair_lock_acquired" = true ]; then
             FLUX_QL_GLOBAL_LOCK_INHERITED_FD=7 run_bounded_cmd_streams "$ed_out" "$ed_err" "$helper_bin" --reconcile-editor-state "$effective_baseline" || ed_rc=$?
@@ -4018,82 +4251,94 @@ reconcile_interrupted_editor_state() {
         if [ -s "$ed_err" ]; then
             cat "$ed_err" >&2
         fi
-        rm -f "$ed_out" "$ed_err" || true
         if [ "$ed_rc" -eq 125 ]; then
             unresolved_child_ownership=true
             keep_work_on_exit=true
             return 125
         fi
         if [ "$ed_rc" -ne 0 ]; then
+            rm -rf "$ed_cap_tmp" || true
             printf 'Interrupted default Markdown editor restoration failed (rc=%s); retaining %s.\n' "$ed_rc" "$txn_file" >&2
             return 1
         fi
-        # R42 F-07: Postcondition readback — confirm the live handler snapshot proves NO saved
-        # non-self UTI/role remains taken over by com.xykong.Markdown (rejecting no-op helpers!).
-        local post_out="$ed_work/editor-postcheck.out"
-        local post_err="$ed_work/editor-postcheck.err"
+        # R42 F-07, R43 F-07 & R46 F-14: Postcondition readback — require strict typed JSON
+        # strings (never numbers/bools) AND exact before-and-after verification!
+        local post_out="$ed_cap_tmp/editor-postcheck.out"
+        local post_err="$ed_cap_tmp/editor-postcheck.err"
         local post_rc=0
-        local want_roles=false
-        if /usr/bin/perl -MJSON::PP -e '
-            use strict; use warnings;
-            my ($p) = @ARGV;
-            open(my $f, "<:raw", $p) or exit 1; local $/ = undef; my $o = eval { JSON::PP->new->utf8->decode(<$f>) }; close($f);
-            exit 0 if ref($o) eq "HASH" && ((defined($o->{format}) && $o->{format} eq "role-handlers") || exists($o->{preEditorRoles}));
-            exit 1;
-        ' -- "$effective_baseline" 2>/dev/null; then
-            want_roles=true
-        fi
         if [ "$want_roles" = true ]; then
             run_bounded_cmd_streams "$post_out" "$post_err" "$helper_bin" --default-md-roles || post_rc=$?
         else
             run_bounded_cmd_streams "$post_out" "$post_err" "$helper_bin" --default-md-state || post_rc=$?
         fi
         if [ "$post_rc" -eq 125 ]; then
-            rm -f "$post_out" "$post_err" || true
             unresolved_child_ownership=true
             keep_work_on_exit=true
             return 125
         fi
         local post_ok=false
         if [ "$post_rc" -eq 0 ] && [ -s "$post_out" ]; then
-            if /usr/bin/perl -MJSON::PP -e '
+            if /usr/bin/perl -MB -MJSON::PP -e '
                 use strict; use warnings;
-                my ($base_p, $live_p, $want_roles) = @ARGV;
+                my ($base_p, $pre_p, $live_p, $want_roles) = @ARGV;
                 open(my $bf, "<:raw", $base_p) or exit 1; local $/ = undef; my $base = eval { JSON::PP->new->utf8->decode(<$bf>) }; close($bf);
+                open(my $pf, "<:raw", $pre_p) or exit 1; my $before = eval { JSON::PP->new->utf8->decode(<$pf>) }; close($pf);
                 open(my $lf, "<:raw", $live_p) or exit 1; my $live = eval { JSON::PP->new->utf8->decode(<$lf>) }; close($lf);
-                exit 1 unless ref($base) eq "HASH" && ref($live) eq "HASH";
+                exit 1 unless ref($base) eq "HASH" && ref($before) eq "HASH" && ref($live) eq "HASH";
                 my $self_id = "com.xykong.markdown";
-                my $is_valid_non_self_bid = sub {
+                my $is_json_str = sub {
                     my ($v) = @_;
                     return 0 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                    return (B::svref_2object(\$v)->FLAGS & B::SVf_POK) ? 1 : 0;
+                };
+                my $is_valid_non_self_bid = sub {
+                    my ($v) = @_;
+                    return 0 unless $is_json_str->($v);
                     (my $t = $v) =~ s/^\s+|\s+$//g;
                     return 0 unless length($t) > 0;
                     return 0 if lc($t) eq $self_id;
                     return 1;
                 };
-                # R43 F-07: Validate live response schema strictly and require a usable non-empty,
-                # non-self scalar observation for EVERY protected role (missing, empty, boolean,
-                # or nested-object values fail closed so pending recovery is never silently dropped).
+                my $check_pair = sub {
+                    my ($sv, $prev, $got) = @_;
+                    return 0 unless $is_valid_non_self_bid->($got);
+                    (my $sv_t = $sv) =~ s/^\s+|\s+$//g;
+                    (my $got_t = $got) =~ s/^\s+|\s+$//g;
+                    if (defined($prev) && $is_valid_non_self_bid->($prev)) {
+                        (my $prev_t = $prev) =~ s/^\s+|\s+$//g;
+                        return (lc($got_t) eq lc($prev_t) || lc($got_t) eq lc($sv_t)) ? 1 : 0;
+                    }
+                    # Role was self or missing/empty before reconcile: require exact saved value!
+                    return (lc($got_t) eq lc($sv_t)) ? 1 : 0;
+                };
                 if ($want_roles eq "true") {
-                    exit 1 unless defined($live->{format}) && !ref($live->{format}) && $live->{format} eq "role-handlers";
-                    my $sv_live = $live->{schemaVersion};
-                    exit 1 unless defined($sv_live) && !ref($sv_live) && !JSON::PP::is_bool($sv_live) && $sv_live == 1;
-                    exit 1 unless ref($live->{roles}) eq "HASH";
-                    for my $lk (keys %$live) {
-                        exit 1 unless $lk eq "format" || $lk eq "schemaVersion" || $lk eq "roles";
+                    for my $obj ($before, $live) {
+                        exit 1 unless $is_json_str->($obj->{format}) && $obj->{format} eq "role-handlers";
+                        my $sv_o = $obj->{schemaVersion};
+                        exit 1 unless defined($sv_o) && !ref($sv_o) && !JSON::PP::is_bool($sv_o) && !(B::svref_2object(\$sv_o)->FLAGS & B::SVf_POK) && $sv_o == 1;
+                        exit 1 unless ref($obj->{roles}) eq "HASH";
+                        for my $lk (keys %$obj) {
+                            exit 1 unless $lk eq "format" || $lk eq "schemaVersion" || $lk eq "roles";
+                        }
                     }
                     my $saved_roles = exists($base->{preEditorRoles}) ? $base->{preEditorRoles} : $base->{roles};
                     exit 1 unless ref($saved_roles) eq "HASH";
+                    my $before_roles = $before->{roles};
                     my $live_roles = $live->{roles};
                     for my $uti (keys %$saved_roles) {
                         my $srm = $saved_roles->{$uti};
                         next unless ref($srm) eq "HASH";
                         for my $rk (keys %$srm) {
                             my $sv = $srm->{$rk};
-                            next unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && length($sv) && lc($sv) ne $self_id;
+                            next unless $is_valid_non_self_bid->($sv);
+                            exit 1 unless exists($before_roles->{$uti}) && ref($before_roles->{$uti}) eq "HASH";
                             exit 1 unless exists($live_roles->{$uti}) && ref($live_roles->{$uti}) eq "HASH";
+                            my $brm = $before_roles->{$uti};
                             my $lrm = $live_roles->{$uti};
-                            exit 1 unless exists($lrm->{$rk}) && $is_valid_non_self_bid->($lrm->{$rk});
+                            exit 1 unless exists($lrm->{$rk});
+                            my $pv = exists($brm->{$rk}) ? $brm->{$rk} : undef;
+                            exit 1 if defined($pv) && !$is_json_str->($pv);
+                            exit 1 unless $check_pair->($sv, $pv, $lrm->{$rk});
                         }
                     }
                     exit 0;
@@ -4102,16 +4347,19 @@ reconcile_interrupted_editor_state() {
                     exit 1 unless ref($saved_flat) eq "HASH";
                     for my $uti (keys %$saved_flat) {
                         my $sv = $saved_flat->{$uti};
-                        next unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && length($sv) && lc($sv) ne $self_id;
-                        exit 1 unless exists($live->{$uti}) && $is_valid_non_self_bid->($live->{$uti});
+                        next unless $is_valid_non_self_bid->($sv);
+                        exit 1 unless exists($live->{$uti});
+                        my $pv = exists($before->{$uti}) ? $before->{$uti} : undef;
+                        exit 1 if defined($pv) && !$is_json_str->($pv);
+                        exit 1 unless $check_pair->($sv, $pv, $live->{$uti});
                     }
                     exit 0;
                 }
-            ' -- "$effective_baseline" "$post_out" "$want_roles" 2>/dev/null; then
+            ' -- "$effective_baseline" "$pre_out" "$post_out" "$want_roles" 2>/dev/null; then
                 post_ok=true
             fi
         fi
-        rm -f "$post_out" "$post_err" || true
+        rm -rf "$ed_cap_tmp" || true
         if [ "$post_ok" != true ]; then
             printf 'Post-reconciliation default Markdown editor verification failed (helper=%s, post_rc=%s); retaining %s.\n' "$helper_bin" "$post_rc" "$txn_file" >&2
             return 1
@@ -4871,6 +5119,13 @@ cleanup() {
     # Shield rollback against a second signal and prevent re-entrant EXIT dispatch (P1-01).
     trap '' HUP INT TERM
     trap - EXIT
+    if [ "${uninstall_mode:-false}" = true ]; then
+        if [ "$signal_exit" -ne 0 ]; then
+            status="$signal_exit"
+        fi
+        release_lock
+        exit "$status"
+    fi
     # B19-02 (P1): Honor a verified durable `phase=committed` journal on disk BEFORE consulting
     # shell flags or exit status so a signal arriving during commit or stage removal can NEVER
     # roll back or delete an already committed application!
@@ -6147,6 +6402,160 @@ reconcile_native_gui_ledger_and_capture_baseline() {
     return "$snap_rc"
 }
 
+# R46 F-03: Durable placement receipt written on committed install and verified on
+# `--uninstall --appdir` so uninstalling the Homebrew cask NEVER deletes an unrelated
+# application, user directory, or symlink placed at FluxMarkdown.app after ownership changes,
+# while still removing either the exact installed placement OR a legitimately upgraded
+# signed FluxMarkdown bundle.
+write_install_receipt_verified() {
+    local dst="$1"
+    local obj_id="$2"
+    [ -n "$dst" ] && [ -n "$obj_id" ] || return 1
+    local bver="" sver=""
+    bver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$dst/Contents/Info.plist" 2>/dev/null || true)
+    sver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$dst/Contents/Info.plist" 2>/dev/null || true)
+    /usr/bin/perl -MJSON::PP -MIO::Handle -MFcntl -MFile::Basename -e '
+        use strict; use warnings;
+        my ($rpath, $dst, $obj_id, $bver, $sver, $uid) = @ARGV;
+        exit 1 if -l $rpath || (-e $rpath && !-f $rpath);
+        my $dir = dirname($rpath);
+        my $rand_hex = sprintf("%06x%06x", int(rand(0x1000000)), int(rand(0x1000000)));
+        my $tmp = "$dir/.flux-placement-receipt.$$.$rand_hex.tmp";
+        my $flags = O_WRONLY | O_CREAT | O_EXCL | (eval { O_NOFOLLOW() } || 0);
+        sysopen(my $fh, $tmp, $flags, 0600) or exit 1;
+        binmode($fh);
+        my $obj = {
+            schema_version => 1,
+            bundle_identifier => "com.xykong.Markdown",
+            target => $dst,
+            installed_object_id => $obj_id,
+            bundle_version => $bver,
+            short_version => $sver,
+            user_uid => $uid,
+        };
+        print $fh JSON::PP->new->utf8->canonical->encode($obj), "\n" or do { close($fh); unlink($tmp); exit 1; };
+        $fh->flush() and defined($fh->sync()) or do { close($fh); unlink($tmp); exit 1; };
+        close($fh) or do { unlink($tmp); exit 1; };
+        rename($tmp, $rpath) or do { unlink($tmp); exit 1; };
+        exit 0;
+    ' -- "$placement_receipt_file" "$dst" "$obj_id" "$bver" "$sver" "$(id -u)" 2>/dev/null
+}
+
+perform_verified_uninstall() {
+    if [ ! -e "$app_dir" ] && [ ! -L "$app_dir" ]; then
+        return 0
+    fi
+    if [ -L "$app_dir" ] || [ ! -d "$app_dir" ]; then
+        printf 'Refusing uninstall: application directory %s is not a real directory; preserving untouched.\n' "$app_dir" >&2
+        return 1
+    fi
+    acquire_lock || return 1
+    local dst="$target"
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+        if [ -f "$placement_receipt_file" ] && [ ! -L "$placement_receipt_file" ]; then
+            rm -f "$placement_receipt_file" || true
+        fi
+        release_lock
+        return 0
+    fi
+    if [ -L "$dst" ] || [ ! -d "$dst" ]; then
+        printf 'Refusing to uninstall %s: target is a symlink or non-directory rather than a FluxMarkdown bundle; preserving untouched.\n' "$dst" >&2
+        release_lock
+        return 1
+    fi
+    local pre_id=""
+    pre_id=$(/usr/bin/stat -f '%d:%i' "$dst" 2>/dev/null || true)
+    if [ -z "$pre_id" ]; then
+        printf 'Refusing to uninstall %s: could not read directory identity; preserving untouched.\n' "$dst" >&2
+        release_lock
+        return 1
+    fi
+    if ! validate_flux_bundle_at_path "$dst"; then
+        local found_bid=""
+        found_bid=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$dst/Contents/Info.plist" 2>/dev/null || true)
+        printf 'Refusing to uninstall %s: path does not belong to FluxMarkdown (CFBundleIdentifier=%s, expected com.xykong.Markdown); preserving untouched.\n' "$dst" "${found_bid:-none}" >&2
+        release_lock
+        return 1
+    fi
+    local receipt_matches_inode=false
+    if [ -f "$placement_receipt_file" ] && [ ! -L "$placement_receipt_file" ]; then
+        if /usr/bin/perl -MB -MJSON::PP -MCwd=abs_path -MFile::Basename -e '
+            use strict; use warnings;
+            my ($rpath, $dst, $cur_id) = @ARGV;
+            sub is_json_str {
+                my ($v) = @_;
+                return 0 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
+                return (B::svref_2object(\$v)->FLAGS & B::SVf_POK) ? 1 : 0;
+            }
+            open(my $fh, "<:raw", $rpath) or exit 1;
+            local $/ = undef; my $raw = <$fh>; close($fh);
+            my $o = eval { JSON::PP->new->utf8->decode($raw) };
+            exit 1 unless ref($o) eq "HASH";
+            my $sv = $o->{schema_version};
+            exit 1 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
+            exit 1 unless is_json_str($o->{bundle_identifier}) && $o->{bundle_identifier} eq "com.xykong.Markdown";
+            exit 1 unless is_json_str($o->{installed_object_id}) && $o->{installed_object_id} eq $cur_id;
+            exit 1 unless is_json_str($o->{target});
+            my $rp = abs_path(dirname($o->{target})) // "";
+            my $dp = abs_path(dirname($dst)) // "";
+            exit 1 unless $rp ne "" && $rp eq $dp && basename($o->{target}) eq basename($dst);
+            exit 0;
+        ' -- "$placement_receipt_file" "$dst" "$pre_id" 2>/dev/null; then
+            receipt_matches_inode=true
+        fi
+    fi
+    if [ "$receipt_matches_inode" != true ]; then
+        # Legitimate in-place/Sparkle app update or pre-receipt install: require strict
+        # codesign verification AND verified FluxMarkdown bundle identity before removing!
+        if ! /usr/bin/codesign --verify --deep --strict "$dst" >/dev/null 2>&1 || ! validate_flux_bundle_at_path "$dst"; then
+            printf 'Refusing to uninstall %s: bundle does not match placement receipt and failed FluxMarkdown product verification; preserving untouched.\n' "$dst" >&2
+            release_lock
+            return 1
+        fi
+    fi
+    local post_id=""
+    post_id=$(/usr/bin/stat -f '%d:%i' "$dst" 2>/dev/null || true)
+    if [ -z "$post_id" ] || [ "$post_id" != "$pre_id" ]; then
+        printf 'Refusing to uninstall %s: target identity changed during verification (%s -> %s); preserving untouched.\n' "$dst" "$pre_id" "${post_id:-absent}" >&2
+        release_lock
+        return 1
+    fi
+    local qdir=""
+    qdir=$(umask 077 && mktemp -d "$app_dir/.flux-uninstall.XXXXXX")
+    if ! /usr/bin/perl -e '
+        use strict; use warnings;
+        my ($src, $dst_q, $expected_id) = @ARGV;
+        my @st = lstat($src);
+        exit 2 unless @st && !-l $src && -d _ && "$st[0]:$st[1]" eq $expected_id;
+        rename($src, $dst_q) or exit 3;
+        my @qst = lstat($dst_q);
+        exit 4 unless @qst && !-l $dst_q && -d _ && "$qst[0]:$qst[1]" eq $expected_id;
+        exit 0;
+    ' -- "$dst" "$qdir/FluxMarkdown.app" "$pre_id"; then
+        rm -rf "$qdir" 2>/dev/null || true
+        printf 'Refusing to uninstall %s: quarantined identity check failed; preserving untouched.\n' "$dst" >&2
+        release_lock
+        return 1
+    fi
+    rm -rf "$qdir" || {
+        printf 'Moved verified FluxMarkdown bundle to %s, but removal failed; remove %s manually.\n' "$qdir" "$qdir" >&2
+        release_lock
+        return 1
+    }
+    if [ -f "$placement_receipt_file" ] && [ ! -L "$placement_receipt_file" ]; then
+        rm -f "$placement_receipt_file" || true
+    fi
+    release_lock
+    printf 'Removed verified FluxMarkdown application from %s.\n' "$dst" >&2
+    return 0
+}
+
+if [ "$uninstall_mode" = true ]; then
+    uninstall_rc=0
+    perform_verified_uninstall || uninstall_rc=$?
+    exit "$uninstall_rc"
+fi
+
 acquire_lock
 verify_source_distinct_from_journal_cleanup_paths || exit 2
 # B23-03 & B28-03: Reconcile ANY user-wide pending_commit and pending quarantine cleanup BEFORE
@@ -6655,6 +7064,7 @@ if ! advance_ql_user_commit_seq "$target" "$ql_base_commit_seq" "$ql_commit_tx_i
 fi
 txn_owned_by_this_run=false
 install_completed=true
+write_install_receipt_verified "$target" "$final_object_id" || true
 defer_signals=false
 live_clean_rc=0
 if [ "$keep_work_on_exit" = false ] && [ -n "$owned_work" ] && { [ -e "$owned_work" ] || [ -L "$owned_work" ]; }; then

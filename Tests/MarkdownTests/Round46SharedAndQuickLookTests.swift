@@ -18,7 +18,9 @@ final class Round46SharedAndQuickLookTests: XCTestCase {
         IncidentDraft.beforeRetireTemporaryAttachmentForTesting = nil
         IncidentDraft.afterRetireLeafBeforeParentCleanupForTesting = nil
         IncidentDraft.waitForTemporaryAttachmentCleanupForTesting()
-        LocalizationManager.resetForTesting(defaults: isolation?.defaults ?? .standard)
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
         isolation?.tearDown()
         isolation = nil
         super.tearDown()

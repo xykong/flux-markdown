@@ -2,12 +2,43 @@
 # Disposable bundles/preferences only; never mutates the user's recent list.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-WORK=$(mktemp -d)
+
+# R46 F-34: Validate probe timeout up front and supervise EVERY probe invocation in an owned
+# process group with bounded monotonic deadline + full TERM -> KILL group drain BEFORE removing
+# disposable preference domains or the temporary work directory.
+PROBE_TIMEOUT="${FLUX_RECENT_DOC_PROBE_TIMEOUT_SECONDS:-15}"
+python3 - "$PROBE_TIMEOUT" <<'PY_VAL_TO'
+import math, sys
+raw = sys.argv[1].strip()
+try:
+    v = float(raw)
+except ValueError:
+    sys.exit(f"FAIL invalid FLUX_RECENT_DOC_PROBE_TIMEOUT_SECONDS: {raw!r}")
+if not math.isfinite(v) or v <= 0.0 or v > 120.0:
+    sys.exit(f"FAIL FLUX_RECENT_DOC_PROBE_TIMEOUT_SECONDS must be finite in (0, 120], got {raw!r}")
+PY_VAL_TO
+
+WORK=$(umask 077 && mktemp -d)
 ID="com.xykong.history-test.$(uuidgen)"
-trap 'defaults delete "$ID" 2>/dev/null || true; defaults delete "$ID.system" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+PROBE_UNRESOLVED=0
+cleanup() {
+  if [ "$PROBE_UNRESOLVED" -eq 0 ]; then
+    defaults delete "$ID" 2>/dev/null || true
+    defaults delete "$ID.system" 2>/dev/null || true
+    rm -rf "$WORK"
+  else
+    echo "WARN: recent-document probe left unresolved process group; preserving $WORK and test domains ($ID, $ID.system)." >&2
+  fi
+}
+trap cleanup EXIT
 APP="$WORK/HistoryProbe.app"
 mkdir -p "$APP/Contents/MacOS"
-swiftc Sources/Shared/RecentDocumentHistory.swift Tests/RecentDocumentIntegration/main.swift -o "$APP/Contents/MacOS/HistoryProbe"
+if [ -n "${FLUX_RECENT_DOC_PROBE_BIN:-}" ]; then
+  cp "$FLUX_RECENT_DOC_PROBE_BIN" "$APP/Contents/MacOS/HistoryProbe"
+  chmod 0755 "$APP/Contents/MacOS/HistoryProbe"
+else
+  swiftc Sources/Shared/RecentDocumentHistory.swift Tests/RecentDocumentIntegration/main.swift -o "$APP/Contents/MacOS/HistoryProbe"
+fi
 touch "$WORK/sample.md"
 write_info() {
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -15,10 +46,106 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 codesign --force --sign - "$APP" 2>/dev/null
 }
+run_probe_bounded() {
+  local out_file="$1"; shift
+  local rc=0
+  python3 - "$PROBE_TIMEOUT" "$out_file" "$APP/Contents/MacOS/HistoryProbe" "$@" <<'PY_SUP_PROBE' || rc=$?
+import os, signal, subprocess, sys, time
+
+timeout_s = float(sys.argv[1])
+out_path = sys.argv[2]
+cmd = sys.argv[3:]
+
+def group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+def reap_group(proc: subprocess.Popen, pgid: int) -> bool:
+    for sig, wait_s in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 2.0)):
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+        dl = time.monotonic() + wait_s
+        while time.monotonic() < dl and (proc.poll() is None or group_alive(pgid)):
+            time.sleep(0.02)
+        if proc.poll() is not None and not group_alive(pgid):
+            return True
+    return proc.poll() is not None and not group_alive(pgid)
+
+env = dict(os.environ)
+env["FLUX_RECENT_DOC_PROBE_TIMEOUT_SECONDS"] = str(timeout_s)
+deadline = time.monotonic() + timeout_s
+proc = subprocess.Popen(
+    cmd,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    env=env,
+    start_new_session=True,
+)
+pgid = proc.pid
+try:
+    rem = max(0.01, deadline - time.monotonic())
+    out, err = proc.communicate(timeout=rem)
+except subprocess.TimeoutExpired:
+    quiesced = reap_group(proc, pgid)
+    try:
+        _, err = proc.communicate(timeout=0.3) if quiesced else ("", "")
+    except subprocess.TimeoutExpired:
+        err = ""
+    if err:
+        sys.stderr.write(err)
+    sys.stderr.write(f"FAIL recent-document probe timed out after {timeout_s}s (quiesced={quiesced})\n")
+    raise SystemExit(124 if quiesced else 125)
+
+if group_alive(pgid):
+    grace_end = min(deadline, time.monotonic() + 0.15)
+    while group_alive(pgid) and time.monotonic() < grace_end:
+        time.sleep(0.02)
+    if group_alive(pgid):
+        quiesced = reap_group(proc, pgid)
+        if err:
+            sys.stderr.write(err)
+        sys.stderr.write(f"FAIL recent-document probe left lingering process group (quiesced={quiesced})\n")
+        raise SystemExit(124 if (quiesced and time.monotonic() >= deadline) else 125)
+
+if time.monotonic() > deadline:
+    if err:
+        sys.stderr.write(err)
+    sys.stderr.write(f"FAIL recent-document probe exceeded deadline ({timeout_s}s) during group drain\n")
+    raise SystemExit(124)
+
+if err:
+    sys.stderr.write(err)
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write(out or "")
+raise SystemExit(proc.returncode)
+PY_SUP_PROBE
+  if [ "$rc" -eq 125 ]; then
+    PROBE_UNRESOLVED=1
+  fi
+  return "$rc"
+}
 check() {
  local expected="$1"; shift
+ local out_file="$WORK/probe.out"
+ local rc=0
+ rm -f "$out_file"
+ run_probe_bounded "$out_file" "$@" || rc=$?
+ if [ "$rc" -ne 0 ]; then
+   echo "FAIL probe exited rc=$rc expected=$expected" >&2
+   exit "$rc"
+ fi
  local result
- result=$("$APP/Contents/MacOS/HistoryProbe" "$@")
+ result=$(tr -d '\r\n' < "$out_file")
  [[ "$result" == "recent-count=$expected" ]] || { echo "FAIL expected=$expected actual=$result"; exit 1; }
 }
 write_info "$ID.system" 1

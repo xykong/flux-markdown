@@ -111,12 +111,14 @@ final class Round39SharedAndQuickLookTests: XCTestCase {
         ErrorFeedback.resetHostHandoffAttemptsForTesting()
         FeedbackAttachmentJob.directoryOverride = nil
         IncidentDraft.attachmentDirectoryOverride = nil
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
         for suite in isolatedDefaultSuites {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

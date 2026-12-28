@@ -595,6 +595,19 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
 
             class FeedHandler(http.server.BaseHTTPRequestHandler):
                 def do_GET(self):
+                    if self.path.startswith('/releases/download/'):
+                        asset_name = self.path.rstrip('/').split('/')[-1]
+                        asset_p = pub_repo / 'build/artifacts' / asset_name
+                        if asset_p.is_file():
+                            body = asset_p.read_bytes()
+                            self.send_response(200)
+                            self.send_header('Content-Length', str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                        else:
+                            self.send_response(404)
+                            self.end_headers()
+                        return
                     if feed_state['mode'] == 'error':
                         self.send_response(503)
                         self.end_headers()
@@ -620,10 +633,12 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
             http_thread.start()
             try:
                 feed_url = f'http://127.0.0.1:{httpd.server_port}/appcast.xml'
-                # curl wrapper redirecting canonical raw.githubusercontent.com URL to loopback HTTP server!
+                # curl wrapper redirecting canonical raw.githubusercontent.com & public release asset URLs to loopback HTTP server!
                 (pub_repo / 'bin/curl').write_text(
                     f'#!/bin/bash\nargs=()\nfor a in "$@"; do\n'
-                    f'  if [ "$a" = "https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml" ]; then args+=("{feed_url}"); else args+=("$a"); fi\n'
+                    f'  if [ "$a" = "https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml" ]; then args+=("{feed_url}");\n'
+                    f'  elif [[ "$a" == https://github.com/xykong/flux-markdown/releases/download/* ]]; then rel="${{a#https://github.com/xykong/flux-markdown}}"; args+=("http://127.0.0.1:{httpd.server_port}${{rel}}");\n'
+                    f'  else args+=("$a"); fi\n'
                     f'done\nexec /usr/bin/curl "${{args[@]}}"\n',
                     encoding='utf-8',
                 )

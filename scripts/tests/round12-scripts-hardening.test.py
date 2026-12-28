@@ -368,13 +368,14 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
                     return ''
 
             observed = {'checked': False, 'worker_alive': None, 'wpid': None, 'worker_lstart': '', 'leader_pid': None, 'error': None}
+            stop_competitor = threading.Event()
 
             def competitor():
                 try:
                     dl = time.monotonic() + 12.0
-                    while time.monotonic() < dl and (not worker_ready.is_file() or not leader_pid_file.is_file()):
+                    while not stop_competitor.is_set() and time.monotonic() < dl and (not worker_ready.is_file() or not leader_pid_file.is_file()):
                         time.sleep(0.02)
-                    if not worker_ready.is_file() or not worker_pid_file.is_file():
+                    if stop_competitor.is_set() or not worker_ready.is_file() or not worker_pid_file.is_file():
                         observed['error'] = 'worker pid/ready file missing'
                         return
                     wpid = int(worker_pid_file.read_text(encoding='utf-8').strip())
@@ -382,8 +383,20 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
                     observed['wpid'] = wpid
                     observed['worker_lstart'] = _ps_lstart(wpid)
                     observed['leader_pid'] = lpid
+                    # R46 F-11: Poll LOCK_EX | LOCK_NB against the original monotonic deadline + stop
+                    # event so an untracked lock holder can NEVER block Python shutdown!
                     with lock_file.open('a+b') as fh:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                        acquired = False
+                        while not stop_competitor.is_set() and time.monotonic() < dl:
+                            try:
+                                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                acquired = True
+                                break
+                            except BlockingIOError:
+                                time.sleep(0.005)
+                        if not acquired:
+                            observed['error'] = 'timed out or cancelled waiting for lock'
+                            return
                         try:
                             try:
                                 os.kill(wpid, 0)
@@ -398,18 +411,35 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
 
             t = threading.Thread(target=competitor)
             t.start()
+            proc = subprocess.Popen(
+                ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(apps)],
+                env=clean_git_env(
+                    FLUX_DEFAULTS_BIN=str(defaults_shim),
+                    FLUX_LSREGISTER_BIN=str(noop),
+                    FLUX_PLUGINKIT_BIN=str(pk_group_shim),
+                    FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS='1',
+                ),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                start_new_session=True,
+            )
             try:
-                r = subprocess.run(
-                    ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(apps)],
-                    env=clean_git_env(
-                        FLUX_DEFAULTS_BIN=str(defaults_shim),
-                        FLUX_LSREGISTER_BIN=str(noop),
-                        FLUX_PLUGINKIT_BIN=str(pk_group_shim),
-                        FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS='1',
-                    ),
-                    capture_output=True, text=True, timeout=20,
-                )
+                out_r, err_r = proc.communicate(timeout=20)
+                r = subprocess.CompletedProcess(proc.args, proc.returncode, out_r, err_r)
+                t.join(timeout=2.0)
             finally:
+                stop_competitor.set()
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(proc.pid, sig)
+                    except OSError:
+                        pass
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
                 t.join(timeout=5)
                 # B22-68: Retire PID on confirmed exit and verify launch lstart before any emergency signal!
                 wpid_clean = observed.get('wpid')
@@ -420,6 +450,7 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
                             os.kill(wpid_clean, signal.SIGKILL)
                         except OSError:
                             pass
+            self.assertFalse(t.is_alive(), 'Competitor observer thread must exit cleanly within deadline')
             self.assertEqual(r.returncode, 44, r.stderr)
             self.assertIsNone(observed['error'])
             self.assertTrue(observed['checked'])

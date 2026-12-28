@@ -298,11 +298,14 @@ function validateRestoredCursorState(state, { requireEstablished = false } = {})
       }
     }
   }
-  // R45 F-16: A current-format (v2) cursor MUST have either a valid digest in `commentDigests[cid]`
-  // or a matching `unverifiedCommentTimestamps[cid]` marker for EVERY stored comment timestamp!
-  // Never silently absorb a damaged/missing digest entry in a v2 cursor as a legacy migration.
-  if (state.commentDigestVersion === COMMENT_DIGEST_VERSION) {
-    for (const [cid, storedTs] of Object.entries(state.comments)) {
+  // R45 F-16 & R46 F-12: EVERY stored comment timestamp with an effective digest version
+  // (whether from per-comment `commentDigestVersions[cid]` OR global `commentDigestVersion`)
+  // MUST have either a valid digest in `commentDigests[cid]` or a matching
+  // `unverifiedCommentTimestamps[cid]` marker! Never silently absorb a damaged/missing digest
+  // entry in either a mixed-version or global v2 cursor as a pre-digest legacy migration.
+  for (const [cid, storedTs] of Object.entries(state.comments)) {
+    const effVer = effectiveCommentDigestVersion(state, cid);
+    if (effVer !== undefined) {
       const hasDigest = isPlainObject(state.commentDigests) && state.commentDigests[cid] !== undefined;
       const unverifiedTs = isPlainObject(state.unverifiedCommentTimestamps)
         ? state.unverifiedCommentTimestamps[cid]
@@ -310,7 +313,7 @@ function validateRestoredCursorState(state, { requireEstablished = false } = {})
       const hasUnverified = typeof unverifiedTs === 'string' && sameTimestampInstant(unverifiedTs, storedTs);
       if (!hasDigest && !hasUnverified) {
         throw new Error(
-          `Incomplete current-format (v${COMMENT_DIGEST_VERSION}) upstream watch state: comment #${cid} at ${storedTs} ` +
+          `Incomplete versioned (v${effVer}) upstream watch state: comment #${cid} at ${storedTs} ` +
           `is missing both a 'commentDigests' entry and an 'unverifiedCommentTimestamps' marker.`
         );
       }
@@ -1415,12 +1418,13 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
             `and reconcile explicitly (initialize_baseline=true if already received).`
           );
         }
-        // R45 F-16: Restrict silent timestamp-only digest migration strictly to identifiable
-        // pre-digest legacy states (`commentDigestVersion === undefined`). Never silently absorb
-        // live bytes when `commentDigestVersion` is already set (e.g. damaged v2 restore)!
-        if (state.commentDigestVersion !== undefined) {
+        // R45 F-16 & R46 F-12: Restrict silent timestamp-only digest migration strictly to
+        // identifiable pre-digest legacy entries whose effective digest version (BOTH per-comment
+        // `commentDigestVersions[cid]` AND global `commentDigestVersion`) is `undefined`. Never
+        // silently absorb live bytes when ANY version is set (mixed-version or global v2 restore)!
+        if (storedDigestVersion !== undefined) {
           throw new Error(
-            `Incomplete v${state.commentDigestVersion} upstream watch state: comment #${cid} at ${storedTs} ` +
+            `Incomplete v${storedDigestVersion} upstream watch state: comment #${cid} at ${storedTs} ` +
             `is missing a 'commentDigests' entry and cannot be silently migrated without risking a missed same-second edit.`
           );
         }

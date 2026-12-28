@@ -476,6 +476,96 @@ def _normalized_assets(
     return out
 
 
+_BASELINE_ASSETS_FILENAME = "verified-baseline-assets.json"
+
+
+def _has_null_asset_digest(release: dict) -> bool:
+    assets = release.get("assets")
+    return isinstance(assets, list) and any(isinstance(a, dict) and a.get("digest") is None for a in assets)
+
+
+def _load_frozen_baseline_assets(root: Path, release_id: int) -> dict[str, tuple[int, int, str]]:
+    frozen_path = root / _BASELINE_ASSETS_FILENAME
+    if not frozen_path.is_file() or frozen_path.is_symlink():
+        _fail(
+            f"Missing frozen baseline asset evidence {frozen_path}; "
+            "run prepare-release-patch first or supply --verified-baseline-asset-file NAME=PATH"
+        )
+    data = _load_json_dict(frozen_path, _BASELINE_ASSETS_FILENAME)
+    if data.get("schema_version") != 1 or data.get("release_id") != release_id:
+        _fail(
+            f"Frozen baseline asset evidence {frozen_path} disagrees with release id {release_id}: "
+            f"schema={data.get('schema_version')!r}, release_id={data.get('release_id')!r}"
+        )
+    assets_obj = data.get("assets")
+    if not isinstance(assets_obj, dict) or not assets_obj:
+        _fail(f"Frozen baseline asset evidence {frozen_path} has missing or empty assets map")
+    out: dict[str, tuple[int, int, str]] = {}
+    for name, entry in assets_obj.items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            _fail(f"Malformed frozen baseline asset entry for {name!r} in {frozen_path}")
+        aid = entry.get("id")
+        size = entry.get("size")
+        sha = entry.get("sha256")
+        if type(aid) is not int or aid <= 0 or type(size) is not int or size < 0:
+            _fail(f"Invalid frozen baseline id/size for {name!r} in {frozen_path}")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            _fail(f"Invalid frozen baseline sha256 for {name!r} in {frozen_path}")
+        out[name] = (aid, size, sha)
+    return out
+
+
+def _save_frozen_baseline_assets(root: Path, release_id: int, norm_old: list[dict]) -> None:
+    frozen_assets: dict[str, dict] = {}
+    for item in norm_old:
+        dg = str(item["digest"])
+        if dg.startswith("verified-local-sha256:"):
+            frozen_assets[item["name"]] = {
+                "id": item["id"],
+                "name": item["name"],
+                "size": item["size"],
+                "sha256": dg.split(":", 1)[1],
+            }
+    if not frozen_assets:
+        return
+    payload = json.dumps(
+        {
+            "schema_version": 1,
+            "release_id": release_id,
+            "assets": frozen_assets,
+        },
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+    _atomic_write_text(root / _BASELINE_ASSETS_FILENAME, payload)
+
+
+def _baseline_map_from_frozen(
+    release: dict,
+    frozen: dict[str, tuple[int, int, str]],
+    label: str,
+) -> dict[str, tuple[int, str]]:
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        _fail(f"Missing or non-list assets in {label}")
+    out: dict[str, tuple[int, str]] = {}
+    for asset in assets:
+        if not isinstance(asset, dict) or asset.get("digest") is not None:
+            continue
+        name = asset.get("name")
+        aid = asset.get("id")
+        if name not in frozen:
+            _fail(f"Frozen baseline evidence is missing null-digest asset {name!r} from {label}")
+        f_aid, f_size, f_sha = frozen[name]
+        if f_aid != aid:
+            _fail(
+                f"Frozen baseline asset id mismatch for {name!r} in {label}: "
+                f"frozen id={f_aid}, release id={aid}"
+            )
+        out[name] = (f_size, f_sha)
+    return out
+
+
 def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
     root = Path(args.dir)
     old = _load_json_dict(root / "release-before.json", "release-before.json")
@@ -486,13 +576,33 @@ def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
 
     allow_unavail = bool(getattr(args, "allow_unavailable_digest", False))
     verified_files = _load_verified_asset_files(getattr(args, "verified_asset_file", None))
-    _require_positive_release_id(old, "release-before.json")
+    explicit_baseline_entries = getattr(args, "verified_baseline_asset_file", None) or []
+    old_id = _require_positive_release_id(old, "release-before.json")
     _require_positive_release_id(current, "release-current.json")
     if current.get("body") != old.get("body"):
         _fail("Concurrent body edit detected: merge latest release body before publishing")
     for field in RELEASE_METADATA_FIELDS:
         if current.get(field) != old.get(field):
             _fail(f"Concurrent release metadata change in field {field!r}: {old.get(field)!r} -> {current.get(field)!r}")
+
+    # R46 F-18: Never silently compare one mutable local file with itself across baseline and
+    # current/post-PATCH observations. When explicit baseline files or an existing frozen baseline
+    # record exist, compare current verified bytes strictly against that baseline; when establishing
+    # a new baseline in prepare-release-patch, atomically freeze each null-digest asset's
+    # `(release_id, asset_id, size, sha256)` into `verified-baseline-assets.json` for readback!
+    baseline_files = verified_files
+    frozen_path = root / _BASELINE_ASSETS_FILENAME
+    need_freeze = False
+    if allow_unavail and (_has_null_asset_digest(old) or _has_null_asset_digest(current)):
+        if explicit_baseline_entries:
+            baseline_files = _load_verified_asset_files(explicit_baseline_entries)
+            need_freeze = True
+        elif frozen_path.exists() or frozen_path.is_symlink():
+            frozen = _load_frozen_baseline_assets(root, old_id)
+            baseline_files = _baseline_map_from_frozen(old, frozen, "release-before.json")
+        else:
+            need_freeze = True
+
     norm_current = _normalized_assets(
         current,
         "release-current.json",
@@ -503,7 +613,7 @@ def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
         old,
         "release-before.json",
         allow_unavailable_digest=allow_unavail,
-        verified_asset_files=verified_files,
+        verified_asset_files=baseline_files,
     )
     if norm_current != norm_old:
         _fail("Release assets changed concurrently: review before publishing")
@@ -511,6 +621,9 @@ def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
     notes_body = notes_path.read_text(encoding="utf-8")
     if not notes_body.strip():
         _fail("Refusing to prepare release PATCH with an empty or whitespace-only notes-after.md")
+
+    if need_freeze:
+        _save_frozen_baseline_assets(root, old_id, norm_old)
 
     payload = json.dumps({"body": notes_body})
     _atomic_write_text(root / "payload.json", payload)
@@ -531,7 +644,8 @@ def cmd_verify_release_readback(args: argparse.Namespace) -> int:
 
     allow_unavail = bool(getattr(args, "allow_unavailable_digest", False))
     verified_files = _load_verified_asset_files(getattr(args, "verified_asset_file", None))
-    _require_positive_release_id(old, "release-before.json")
+    explicit_baseline_entries = getattr(args, "verified_baseline_asset_file", None) or []
+    old_id = _require_positive_release_id(old, "release-before.json")
     _require_positive_release_id(new, "release-after.json")
     actual_body = new.get("body")
     if not isinstance(actual_body, str) or not actual_body.strip():
@@ -541,6 +655,18 @@ def cmd_verify_release_readback(args: argparse.Namespace) -> int:
     for field in RELEASE_METADATA_FIELDS:
         if new.get(field) != old.get(field):
             _fail(f"Post-PATCH metadata field {field!r} changed unexpectedly: {old.get(field)!r} -> {new.get(field)!r}")
+
+    # R46 F-18: Readback MUST compare fresh post-PATCH `--verified-asset-file` bytes against
+    # independent baseline evidence (explicit `--verified-baseline-asset-file` or frozen
+    # `verified-baseline-assets.json` written by `prepare-release-patch`) — NEVER against itself!
+    baseline_files: dict[str, tuple[int, str]] = {}
+    if allow_unavail and (_has_null_asset_digest(old) or _has_null_asset_digest(new)):
+        if explicit_baseline_entries:
+            baseline_files = _load_verified_asset_files(explicit_baseline_entries)
+        else:
+            frozen = _load_frozen_baseline_assets(root, old_id)
+            baseline_files = _baseline_map_from_frozen(old, frozen, "release-before.json")
+
     norm_new = _normalized_assets(
         new,
         "release-after.json",
@@ -551,7 +677,7 @@ def cmd_verify_release_readback(args: argparse.Namespace) -> int:
         old,
         "release-before.json",
         allow_unavailable_digest=allow_unavail,
-        verified_asset_files=verified_files,
+        verified_asset_files=baseline_files,
     )
     if norm_new != norm_old:
         _fail("Post-PATCH release assets changed unexpectedly")
@@ -586,13 +712,15 @@ def main(argv: list[str] | None = None) -> int:
     p_patch = sub.add_parser("prepare-release-patch", help="Validate unchanged live release and write payload.json.")
     p_patch.add_argument("--dir", required=True)
     p_patch.add_argument("--allow-unavailable-digest", action="store_true", help="Allow historical null asset digests when paired with --verified-asset-file.")
-    p_patch.add_argument("--verified-asset-file", action="append", default=[], help="Local verified file NAME=PATH for historical assets with null digest.")
+    p_patch.add_argument("--verified-asset-file", action="append", default=[], help="Local verified current file NAME=PATH for historical assets with null digest.")
+    p_patch.add_argument("--verified-baseline-asset-file", action="append", default=[], help="Optional separate baseline file NAME=PATH for release-before.json when comparing null-digest assets.")
     p_patch.set_defaults(func=cmd_prepare_release_patch)
 
     p_rb = sub.add_parser("verify-release-readback", help="Verify post-PATCH release readback matches notes-after.md.")
     p_rb.add_argument("--dir", required=True)
     p_rb.add_argument("--allow-unavailable-digest", action="store_true", help="Allow historical null asset digests when paired with --verified-asset-file.")
-    p_rb.add_argument("--verified-asset-file", action="append", default=[], help="Local verified file NAME=PATH for historical assets with null digest.")
+    p_rb.add_argument("--verified-asset-file", action="append", default=[], help="Local verified post-PATCH file NAME=PATH for historical assets with null digest.")
+    p_rb.add_argument("--verified-baseline-asset-file", action="append", default=[], help="Optional explicit baseline file NAME=PATH (defaults to frozen verified-baseline-assets.json).")
     p_rb.set_defaults(func=cmd_verify_release_readback)
 
     ns = parser.parse_args(argv)

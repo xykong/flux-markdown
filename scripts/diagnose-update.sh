@@ -1724,7 +1724,9 @@ finalize() {
   /bin/rm -f "$pkg_pgid_file"
   export FLUX_PKG_UNRESOLVED_PGID_FILE="$pkg_pgid_file"
   # JXA is supplied by macOS. Both passes open with O_NOFOLLOW + fstat(S_ISREG) + bounded single-handle reads.
-  if capture_stdout_only incident-summary /usr/bin/osascript -l JavaScript - "$HOME/Library/Application Support/FluxMarkdown/error-incidents.json" "$start_epoch" <<'JXA'
+  # R46 F-21: Pass the shared finalization deadline `CAPTURE_DEADLINE_MS="$pkg_dl_ms"` into ALL
+  # finalization captures so no new capture runs past expiry!
+  if CAPTURE_DEADLINE_MS="$pkg_dl_ms" capture_stdout_only incident-summary /usr/bin/osascript -l JavaScript - "$HOME/Library/Application Support/FluxMarkdown/error-incidents.json" "$start_epoch" <<'JXA'
 ObjC.import('Foundation');
 ObjC.bindFunction('open', ['int', ['string', 'int', 'int']]);
 ObjC.bindFunction('fstat', ['int', ['int', 'void*']]);
@@ -1824,8 +1826,9 @@ JXA_VALID
     if [ "$val_rc" -eq 125 ]; then
       pkg_unresolved=1
       printf 'packagingUnresolvedOwner=true stage=validate-incidents\n' >> "$raw/checks.txt"
-      printf 'incidentsSummaryUnavailable=true\nincidentsSummaryUnresolvedOwner=true\nincidentsValidateExit=%s\n' "$val_rc" >> "$safe/session.txt"
-      printf 'incidentsSummaryUnavailable=true exit=%s\n' "$val_rc" >> "$safe/checks.txt"
+      /bin/rm -f "$safe/incidents.json"
+      printf 'incidentsSummaryUnavailable=true\nincidentsSummaryUnresolvedOwner=true\nincidentsValidateStage=validate-incidents\nincidentsValidateExit=%s\n' "$val_rc" >> "$safe/session.txt"
+      printf 'incidentsSummaryUnavailable=true stage=validate-incidents exit=%s\n' "$val_rc" >> "$safe/checks.txt"
     elif [ "$val_rc" -eq 0 ]; then
       # B-14 & R45 F-10: Copy validated incidents JSON via bounded process-group step into a private
       # staging file with byte-for-byte comparison BEFORE atomic rename into shareable/.
@@ -1862,12 +1865,23 @@ JXA_VALID
         printf 'incidentsSummaryUnavailable=true exit=%s\n' "$cp_rc" >> "$safe/checks.txt"
       fi
     elif [ "$val_rc" -eq 124 ]; then
-      printf 'incidentsSummaryUnavailable=true\nincidentsSummaryTimeout=true\nincidentsValidateExit=%s\n' "$val_rc" >> "$safe/session.txt"
-      printf 'incidentsSummaryUnavailable=true exit=%s\n' "$val_rc" >> "$safe/checks.txt"
+      /bin/rm -f "$safe/incidents.json"
+      printf 'incidentsSummaryUnavailable=true\nincidentsSummaryTimeout=true\nincidentsValidateStage=validate-incidents\nincidentsValidateExit=%s\n' "$val_rc" >> "$safe/session.txt"
+      printf 'incidentsSummaryUnavailable=true stage=validate-incidents exit=%s\n' "$val_rc" >> "$safe/checks.txt"
+    else
+      # R46 F-22: Record allowlisted validation stage, unavailable flag, and actual exit status
+      # for EVERY failed validator outcome (including status 1 and forced cleanup 123), keeping
+      # invalid incidents.json out of shareable/.
+      /bin/rm -f "$safe/incidents.json"
+      printf 'incidentsSummaryUnavailable=true\nincidentsValidateStage=validate-incidents\nincidentsValidateExit=%s\n' "$val_rc" >> "$safe/session.txt"
+      if [ "$val_rc" -eq 123 ]; then
+        printf 'incidentsSummaryForcedCleanup=true\n' >> "$safe/session.txt"
+      fi
+      printf 'incidentsSummaryUnavailable=true stage=validate-incidents exit=%s\n' "$val_rc" >> "$safe/checks.txt"
     fi
   fi
-  capture final-integrity /usr/bin/codesign --verify --deep --strict "$app" || :
-  capture_process_snapshot final-processes || :
+  CAPTURE_DEADLINE_MS="$pkg_dl_ms" capture final-integrity /usr/bin/codesign --verify --deep --strict "$app" || :
+  CAPTURE_DEADLINE_MS="$pkg_dl_ms" capture_process_snapshot final-processes || :
   # B15-20: Drain ANY timed-out captures from final collection BEFORE freezing shareable/!
   drain_unresolved_captures "$safe/checks.txt" "$safe/session.txt"
   allowed=","

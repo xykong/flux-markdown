@@ -12,6 +12,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -384,19 +385,31 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
 
             lock_file = apps_v / '.flux-install.flock'
             observed_alive_at_unlock = {'checked': False, 'alive': None, 'error': None}
+            stop_competitor = threading.Event()
 
             def competitor():
                 try:
                     deadline = time.monotonic() + 15.0
-                    while time.monotonic() < deadline and not hung_pid_file.is_file():
+                    while not stop_competitor.is_set() and time.monotonic() < deadline and not hung_pid_file.is_file():
                         time.sleep(0.02)
-                    if not hung_pid_file.is_file():
+                    if stop_competitor.is_set() or not hung_pid_file.is_file():
                         observed_alive_at_unlock['error'] = 'hung_pid_file never appeared'
                         return
                     pid_val = int(hung_pid_file.read_text(encoding='utf-8').strip())
-                    # Block on OS flock until the EXACT first instant the installer releases FD 9.
+                    # R46 F-11: Poll LOCK_EX | LOCK_NB against the original monotonic deadline + stop
+                    # event so a stalled lock holder can NEVER block Python test shutdown indefinitely!
                     with lock_file.open('a+b') as fh:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                        acquired = False
+                        while not stop_competitor.is_set() and time.monotonic() < deadline:
+                            try:
+                                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                acquired = True
+                                break
+                            except BlockingIOError:
+                                time.sleep(0.005)
+                        if not acquired:
+                            observed_alive_at_unlock['error'] = 'timed out or cancelled waiting for lock'
+                            return
                         try:
                             try:
                                 os.kill(pid_val, 0)
@@ -412,7 +425,7 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             t = threading.Thread(target=competitor)
             t.start()
             t0 = time.monotonic()
-            r_v = subprocess.run(
+            proc = subprocess.Popen(
                 ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src_v), '--appdir', str(apps_v)],
                 env=clean_git_env(
                     FLUX_DEFAULTS_BIN=str(defaults_shim),
@@ -420,10 +433,31 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
                     FLUX_PLUGINKIT_BIN=str(hung_pk),
                     FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS='1',
                 ),
-                capture_output=True, text=True, timeout=20,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                start_new_session=True,
             )
+            try:
+                out_v, err_v = proc.communicate(timeout=20)
+                r_v = subprocess.CompletedProcess(proc.args, proc.returncode, out_v, err_v)
+                # Let observer observe the newly released lock before cancelling on stall!
+                t.join(timeout=2.0)
+            finally:
+                stop_competitor.set()
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(proc.pid, sig)
+                    except OSError:
+                        pass
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                t.join(timeout=5)
             elapsed = time.monotonic() - t0
-            t.join(timeout=5)
+            self.assertFalse(t.is_alive(), 'Competitor observer thread must exit cleanly within deadline')
             self.assertEqual(r_v.returncode, 44, r_v.stdout + r_v.stderr)
             self.assertLess(elapsed, 12.0, f'Hung vendor pluginkit -a must be bounded (took {elapsed:.2f}s)')
             self.assertTrue(observed_alive_at_unlock['checked'], f'Competitor must observe first lock acquisition: {observed_alive_at_unlock} stderr={r_v.stderr}')

@@ -151,6 +151,23 @@ final class TestEnvironmentIsolationGuard {
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
         try? FileManager.default.removeItem(at: rootDirectory)
     }
+
+    /// R46 F-10: Safely tear down an optional `TestEnvironmentIsolationGuard` when `setUpWithError()`
+    /// may have thrown before assigning the guard, ensuring neither localization reset nor
+    /// `tearDown()` ever force-unwraps `nil` or touches live `UserDefaults.standard`.
+    static func tearDownIfPresent(
+        _ guardRef: inout TestEnvironmentIsolationGuard?,
+        resetLocalization: Bool = true,
+        extraCleanup: ((TestEnvironmentIsolationGuard) -> Void)? = nil
+    ) {
+        guard let active = guardRef else { return }
+        guardRef = nil
+        extraCleanup?(active)
+        if resetLocalization {
+            LocalizationManager.resetForTesting(defaults: active.defaults)
+        }
+        active.tearDown()
+    }
 }
 
 /// B22-71 & B23-37: Shared bounded subprocess helper that captures stdout/stderr via disposable

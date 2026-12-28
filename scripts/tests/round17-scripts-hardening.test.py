@@ -378,6 +378,20 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
             (tools / 'gh').chmod(0o755)
             class _OriginFeedHandler(_hs.BaseHTTPRequestHandler):
                 def do_GET(self):
+                    if self.path.startswith('/releases/download/'):
+                        asset_name = self.path.rstrip('/').split('/')[-1]
+                        asset_map = {'FluxMarkdown.dmg': dmg, 'FluxMarkdown-1.2.3-macports-source.tar.gz': tar}
+                        asset_p = asset_map.get(asset_name)
+                        if asset_p and asset_p.is_file():
+                            body = asset_p.read_bytes()
+                            self.send_response(200)
+                            self.send_header('Content-Length', str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                        else:
+                            self.send_response(404)
+                            self.end_headers()
+                        return
                     try:
                         body = subprocess.check_output(['git', 'show', 'refs/heads/master:appcast.xml'], cwd=origin, env=clean_git_env())
                         self.send_response(200)
@@ -396,7 +410,9 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
             _fport = _httpd.server_address[1]
             (tools / 'curl').write_text(
                 '#!/bin/bash\nargs=()\nfor a in "$@"; do\n'
-                f'  if [ "$a" = "https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml" ]; then args+=("http://127.0.0.1:{_fport}/appcast.xml"); else args+=("$a"); fi\n'
+                f'  if [ "$a" = "https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml" ]; then args+=("http://127.0.0.1:{_fport}/appcast.xml");\n'
+                f'  elif [[ "$a" == https://github.com/xykong/flux-markdown/releases/download/* ]]; then rel="${{a#https://github.com/xykong/flux-markdown}}"; args+=("http://127.0.0.1:{_fport}${{rel}}");\n'
+                '  else args+=("$a"); fi\n'
                 'done\nexec /usr/bin/curl "${args[@]}"\n',
                 encoding='utf-8',
             )

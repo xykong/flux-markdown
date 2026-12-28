@@ -844,9 +844,42 @@ PY_READ_PENDING
         fi
         python3 - "$TAP_DIR/$CASK_REL" "$TAP_DIR/$OFFICIAL_REL" "$RESUME_EXPECTED_DMG_SHA" <<'PY_RECONCILE_CASK_SHA'
 import pathlib, re, sys
+
+def parse_top_level_sha256(content: str) -> list[str]:
+    """R46 F-19: Depth- and heredoc-aware parser matching rendering & correction verification."""
+    top_hashes: list[str] = []
+    depth = 0
+    heredoc_end: str | None = None
+    for raw_line in content.splitlines():
+        if heredoc_end is not None:
+            if raw_line.strip() == heredoc_end:
+                heredoc_end = None
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        hd_match = re.search(r'<<[-~]?[\'"]?([A-Za-z_][A-Za-z0-9_]*)[\'"]?', stripped)
+        if hd_match:
+            heredoc_end = hd_match.group(1)
+        if re.match(r'^end\b', stripped):
+            if depth > 0:
+                depth -= 1
+            continue
+        if depth == 0 and re.match(r'^cask[ \t]+"[^"]+"[ \t]+do\b', stripped):
+            depth = 1
+            continue
+        if depth >= 1 and re.search(r'\bdo\b(?:\s*\|[^|]*\|)?\s*$', stripped):
+            depth += 1
+            continue
+        if depth == 1:
+            sm = re.match(r'^sha256[ \t]+"([^"]+)"[ \t]*$', stripped)
+            if sm:
+                top_hashes.append(sm.group(1))
+    return top_hashes
+
 tap_p, off_p, expected_sha = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 for label, path in (("tap cask", tap_p), ("official cask", off_p)):
-    hashes = re.findall(r'^\s*sha256\s+"([0-9a-f]{64})"\s*$', path.read_text(encoding="utf-8"), re.M)
+    hashes = parse_top_level_sha256(path.read_text(encoding="utf-8"))
     if hashes != [expected_sha]:
         sys.exit(
             f"❌ Rendered {label} ({path}) sha256 {hashes!r} disagrees with current manifest digest "

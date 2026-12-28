@@ -32,9 +32,12 @@ final class Round42HostAppTests: XCTestCase {
         }
         isolatedSuites.removeAll()
         resetHooks()
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.bootstrapInProcess(initialPreference: "en")
-        isolation.tearDown()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+            LocalizationManager.bootstrapInProcess(initialPreference: "en")
+        }
+        isolation?.tearDown()
+        isolation = nil
         super.tearDown()
     }
 

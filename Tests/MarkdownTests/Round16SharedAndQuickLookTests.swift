@@ -67,13 +67,15 @@ final class Round16SharedAndQuickLookTests: XCTestCase {
         LinkNavigation.localFileExistsForTesting = nil
         LinkNavigation.localProbeTimeoutForTesting = nil
         R16FollowUpMockProtocol.handler = nil
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.apply(languageCode: "en")
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+            LocalizationManager.apply(languageCode: "en")
+        }
         for suite in isolatedDefaultSuites {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

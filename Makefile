@@ -20,11 +20,18 @@ generate: build_renderer
 		echo "Error: xcodegen is not installed. Please install it with 'brew install xcodegen'"; \
 		exit 1; \
 	fi
-	@if [ ! -f .version ]; then echo "1.0.0" > .version; fi
-	@full_v=$$(cat .version); \
-	major=$$(echo $$full_v | cut -d'.' -f1); \
-	minor=$$(echo $$full_v | cut -d'.' -f2); \
-	build=$$(echo $$full_v | cut -d'.' -f3); \
+	@if [ -L .version ] || [ ! -f .version ]; then \
+		echo "Error: Missing or non-regular tracked .version file; restore it with 'git checkout -- .version' and retry." >&2; \
+		exit 1; \
+	fi; \
+	full_v=$$(/usr/bin/awk 'NR==1{v=$$0} END{if(NR==1 && v ~ /^[0-9]+\.[0-9]+\.[0-9]+$$/) print v; else exit 1}' .version 2>/dev/null) || { \
+		echo "Error: Malformed .version file; expected a single MAJOR.MINOR.BUILD numeric line. Restore it with 'git checkout -- .version' and retry." >&2; \
+		exit 1; \
+	}; \
+	major=$${full_v%%.*}; \
+	rest=$${full_v#*.}; \
+	minor=$${rest%%.*}; \
+	build=$${rest#*.}; \
 	echo "Generating Project with Version: $$full_v (Major: $$major, Minor: $$minor, Build: $$build)"; \
 	MARKETING_VERSION=$$full_v CURRENT_PROJECT_VERSION=$$build xcodegen generate --quiet
 

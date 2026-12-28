@@ -52,8 +52,61 @@ else
             RELEASE_CHECKOUT_LOCK_ACQUIRED=false
         fi
     }
+    require_unredirected_release_checkout() {
+        local expected_root="$1"
+        local context="${2:-MacPorts tarball export}"
+        local var_name
+        for var_name in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; do
+            if [ "${!var_name+x}" = "x" ] && [ -n "${!var_name}" ]; then
+                echo "❌ Error: Redirected Git environment variable ${var_name} is not supported during ${context}; unset ${var_name} and run from the target checkout." >&2
+                return 1
+            fi
+        done
+        unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+        local phys_expected phys_cwd git_top phys_top
+        phys_expected=$(cd "$expected_root" && pwd -P) || {
+            echo "❌ Error: Could not resolve physical repository root for ${context}: ${expected_root}" >&2
+            return 1
+        }
+        phys_cwd=$(pwd -P)
+        if [ "$phys_cwd" != "$phys_expected" ]; then
+            echo "❌ Error: ${context} must run from repository root ${phys_expected} (current working directory is ${phys_cwd})." >&2
+            return 1
+        fi
+        git_top=$(git rev-parse --show-toplevel 2>/dev/null) || {
+            echo "❌ Error: Could not resolve Git repository top-level during ${context}." >&2
+            return 1
+        }
+        phys_top=$(cd "$git_top" && pwd -P) || {
+            echo "❌ Error: Could not resolve physical Git top-level (${git_top}) during ${context}." >&2
+            return 1
+        }
+        if [ "$phys_top" != "$phys_expected" ] || [ "$phys_top" != "$phys_cwd" ]; then
+            echo "❌ Error: Git top-level (${phys_top}) disagrees with checkout root (${phys_expected}) during ${context}; refusing cross-checkout operation." >&2
+            return 1
+        fi
+        if [ "${GIT_INDEX_FILE+x}" = "x" ] && [ -n "$GIT_INDEX_FILE" ]; then
+            local default_index
+            default_index=$(git rev-parse --git-path index 2>/dev/null || true)
+            python3 - "$phys_expected" "$GIT_INDEX_FILE" "$default_index" "$context" <<'PY_FALLBACK_IDX' || return 1
+import os, sys
+root, supplied, default_idx, ctx = sys.argv[1:5]
+if not default_idx:
+    sys.exit(f"❌ Error: Could not resolve default Git index for {ctx}")
+def_abs = os.path.realpath(default_idx if os.path.isabs(default_idx) else os.path.join(root, default_idx))
+sup_abs = os.path.realpath(supplied if os.path.isabs(supplied) else os.path.join(root, supplied))
+if sup_abs != def_abs:
+    sys.exit(f"❌ Error: Non-default GIT_INDEX_FILE ({supplied}) is not supported during {ctx}")
+PY_FALLBACK_IDX
+            unset GIT_INDEX_FILE
+        fi
+    }
 fi
 cd "$PROJECT_ROOT"
+# R46 F-02: Enforce unredirected checkout + default Git index guard at the standalone entry boundary
+# BEFORE reading .version, acquiring locks, or inspecting git status so cross-checkout GIT_DIR /
+# GIT_WORK_TREE redirection can NEVER inspect one clone while replacing another clone's Portfile!
+require_unredirected_release_checkout "$PROJECT_ROOT" "MacPorts tarball export"
 
 HOLDING_LOCK="${RELEASE_HOLDING_LOCK:-0}"
 ACQUIRED_LOCAL_LOCK=false
@@ -686,6 +739,35 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
 
         pre_write_stat = os.lstat(portfile)
         pre_write_worktree_bytes = portfile.read_bytes()
+        orig_pf_mode = stat.S_IMODE(pre_write_stat.st_mode)
+        # R46 F-02: Independently compare this checkout's working macports/Portfile bytes AND mode
+        # against its own Git index entry BEFORE rendering/swapping so a local edit can never be lost!
+        idx_blob_proc = subprocess.run(
+            ["git", "show", ":macports/Portfile"],
+            capture_output=True,
+            cwd=str(portfile.parent.parent),
+        )
+        idx_ls_proc = subprocess.run(
+            ["git", "ls-files", "-s", "--", "macports/Portfile"],
+            capture_output=True,
+            text=True,
+            cwd=str(portfile.parent.parent),
+        )
+        if idx_blob_proc.returncode != 0 or idx_ls_proc.returncode != 0 or not idx_ls_proc.stdout.strip():
+            sys.exit("❌ Failed to verify macports/Portfile against this checkout's Git index; refusing to overwrite.")
+        if pre_write_worktree_bytes != idx_blob_proc.stdout:
+            sys.exit(
+                "❌ Refusing to overwrite macports/Portfile: working copy bytes differ from this checkout's Git index; "
+                "your local edits were left untouched."
+            )
+        idx_mode_str = idx_ls_proc.stdout.strip().splitlines()[0].split()[0]
+        expected_exec = (idx_mode_str == "100755")
+        actual_exec = bool(orig_pf_mode & 0o111)
+        if idx_mode_str not in ("100644", "100755") or expected_exec != actual_exec:
+            sys.exit(
+                f"❌ Refusing to overwrite macports/Portfile: working copy mode ({oct(orig_pf_mode)}) "
+                f"differs from Git index mode ({idx_mode_str}); your local edits were left untouched."
+            )
         tag_pf_proc = subprocess.run(
             ["git", "show", f"{archive_commit}:macports/Portfile"],
             capture_output=True,
@@ -725,7 +807,6 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                 out_lines.append(updated_code + comment_part)
             return "".join(out_lines), total
 
-        orig_pf_mode = stat.S_IMODE(portfile.stat().st_mode)
         text = tag_pf_text
         checks = [
             ("github.setup", r"^([ \t]*github\.setup[ \t]+xykong[ \t]+flux-markdown[ \t]+)\S+([ \t]+v\b)", rf"\g<1>{version}\g<2>"),

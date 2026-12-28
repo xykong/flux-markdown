@@ -58,13 +58,16 @@ final class Round39HostAppTests: XCTestCase {
         }
         openedWindows.removeAll()
         resetHooks()
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.bootstrapInProcess(initialPreference: "en")
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+            LocalizationManager.bootstrapInProcess(initialPreference: "en")
+        }
         for suite in isolatedSuites {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
+        isolation = nil
         super.tearDown()
     }
 

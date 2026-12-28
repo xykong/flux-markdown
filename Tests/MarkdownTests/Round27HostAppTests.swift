@@ -32,14 +32,16 @@ final class Round27HostAppTests: XCTestCase {
         }
         openedWindows.removeAll()
         resetAllStaticHooks()
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.apply(languageCode: "en")
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+            LocalizationManager.apply(languageCode: "en")
+        }
         if let priorLedgerEnv {
             setenv("FLUX_QL_CHANGE_LEDGER", priorLedgerEnv, 1)
         } else {
             unsetenv("FLUX_QL_CHANGE_LEDGER")
         }
-        isolation.tearDown()
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

@@ -270,23 +270,42 @@ version = sys.argv[2]
 actual_sha = sys.argv[3]
 versioned = root / "build" / "artifacts" / f"release-manifest-v{version}.json"
 latest = root / "build" / "artifacts" / "release-manifest.json"
+
+
+def _strict_object_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+
+def _load_strict_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_strict_object_pairs)
+
+
 candidate = None
+manifest = None
 if versioned.exists() or versioned.is_symlink():
     if versioned.is_symlink() or not versioned.is_file():
         sys.exit(f"❌ Error: Release manifest {versioned} is not a regular file; refusing appcast generation.")
     candidate = versioned
-elif latest.is_file() and not latest.is_symlink():
     try:
-        probe = json.loads(latest.read_text(encoding="utf-8"))
-        if isinstance(probe, dict) and probe.get("version") == version:
-            candidate = latest
-    except Exception:
-        candidate = None
-if candidate is not None:
-    try:
-        manifest = json.loads(candidate.read_text(encoding="utf-8"))
+        manifest = _load_strict_json(candidate)
     except Exception as exc:
-        sys.exit(f"❌ Error: Unreadable release manifest {candidate}: {exc}")
+        sys.exit(f"❌ Error: Unreadable or malformed release manifest {candidate}: {exc}")
+elif latest.exists() or latest.is_symlink():
+    if latest.is_symlink() or not latest.is_file():
+        sys.exit(f"❌ Error: Release manifest {latest} is not a regular file; refusing appcast generation.")
+    try:
+        probe = _load_strict_json(latest)
+    except Exception as exc:
+        sys.exit(f"❌ Error: Unreadable or malformed release manifest {latest}: {exc}")
+    if isinstance(probe, dict) and probe.get("version") == version:
+        candidate = latest
+        manifest = probe
+if candidate is not None:
     if not isinstance(manifest, dict) or manifest.get("version") != version:
         sys.exit(f"❌ Error: Release manifest {candidate} version disagrees with v{version}; refusing appcast generation.")
     sha_map = manifest.get("sha256")

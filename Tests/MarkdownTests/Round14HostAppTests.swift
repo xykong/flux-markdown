@@ -65,8 +65,10 @@ final class Round14HostAppTests: XCTestCase {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
-        LocalizationManager.resetForTesting()
-        isolation.tearDown()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

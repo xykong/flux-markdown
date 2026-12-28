@@ -150,6 +150,43 @@ def _normalize_fs_rel(fs_rel: str) -> str:
     return '/'.join(parts)
 
 
+def _parse_html_srcset(value: str) -> list[str]:
+    """R46 F-26: Parse HTML5 srcset image candidate strings into URL tokens (handling commas inside
+    unspaced URLs and stripping optional width/density descriptors such as `480w` or `2x`)."""
+    urls: list[str] = []
+    s = value or ''
+    n = len(s)
+    i = 0
+    while i < n:
+        while i < n and s[i] in _HTML_ASCII_WS + ',':
+            i += 1
+        if i >= n:
+            break
+        start = i
+        while i < n and s[i] not in _HTML_ASCII_WS:
+            i += 1
+        url_tok = s[start:i]
+        if url_tok.endswith(','):
+            url_tok = url_tok.rstrip(',')
+            if url_tok:
+                urls.append(url_tok)
+            continue
+        if url_tok:
+            urls.append(url_tok)
+        paren_depth = 0
+        while i < n:
+            ch = s[i]
+            if ch == '(':
+                paren_depth += 1
+            elif ch == ')' and paren_depth > 0:
+                paren_depth -= 1
+            elif ch == ',' and paren_depth == 0:
+                i += 1
+                break
+            i += 1
+    return urls
+
+
 def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
     """B24-29, B25-37, B27-29 & B28-38: Evaluate CSS media query lists against the target screen
     renderer environment space (screen, width in [320px, 1280px], prefers-color-scheme in {light,
@@ -656,7 +693,7 @@ _HTML5_ASCII_WS = frozenset('\t\n\f\r ')
 
 class EntryAssetParser:
     """Deterministic HTML5 entry scanner consistent across Python 3.9 through 3.14+ (B25-35, B29-17, B30-12, B31-11, B31-25)."""
-    _RESOURCE_ATTRS = frozenset({'type', 'src', 'href', 'rel', 'media', 'disabled', 'nomodule'})
+    _RESOURCE_ATTRS = frozenset({'type', 'src', 'srcset', 'imagesrcset', 'href', 'rel', 'media', 'disabled', 'nomodule', 'style'})
     # B32-10: In scripting-enabled HTML5 parsing, <noscript> is a RAWTEXT element (just like
     # <style>/<textarea>/<xmp>/<iframe>/<noembed>/<noframes>), so `</template>` inside `<noscript>`
     # is raw text and MUST NEVER close an enclosing `<template>`!
@@ -671,6 +708,7 @@ class EntryAssetParser:
     def __init__(self):
         self._buf = ''
         self.refs: list[str] = []
+        self.image_refs: list[str] = []
         self.module_scripts: list[str] = []
         self.stylesheets: list[str] = []
         self.inline_styles: list[str] = []
@@ -689,9 +727,11 @@ class EntryAssetParser:
 
     def _parse_buffer(self) -> None:
         self.refs = []
+        self.image_refs = []
         self.module_scripts = []
         self.stylesheets = []
         self.inline_styles = []
+        self.inline_style_attrs = []
         self.base_href = None
         self.unclosed_script = False
 
@@ -833,44 +873,47 @@ class EntryAssetParser:
                 i = j
                 continue
 
-            # Raw-text / RCDATA elements (other than script and active style): scan strictly for HTML5 end tag!
+            # Raw-text / RCDATA elements (other than script): collect active opening-tag attributes
+            # (R46 F-25: including `style="background:url(...)"` on <textarea>, <iframe>, <style>, etc.)
+            # BEFORE scanning strictly for the HTML5 end tag, while skipping inert <template> subtrees!
             if tag_l in self._RAWTEXT_AND_RCDATA_ELEMENTS and tag_l != 'script':
                 end_m = self._RAWTEXT_END_PATTERNS[tag_l].search(html, j)
-                style_body = html[j:end_m.start()] if end_m else html[j:]
-                # R44 F-15: Collect active inline <style> blocks (never inside <template> inert subtrees!)
-                # so inline @import and url(...) dependencies in index.html undergo full closure verification.
-                if tag_l == 'style' and not inert_stack:
-                    style_attrs: dict[str, str | None] = {}
+                raw_body = html[j:end_m.start()] if end_m else html[j:]
+                if not inert_stack:
+                    rt_attrs: dict[str, str | None] = {}
                     for k, v in attrs:
-                        if k in style_attrs:
+                        if k in rt_attrs:
                             if k in self._RESOURCE_ATTRS:
                                 raise ValueError(
-                                    f'Duplicate resource-relevant attribute {k!r} on <style> in index.html'
+                                    f'Duplicate resource-relevant attribute {k!r} on <{tag_l}> in index.html'
                                 )
                             continue
-                        style_attrs[k] = v
-                    active_style = True
-                    if 'disabled' in style_attrs:
-                        active_style = False
-                    if active_style and 'type' in style_attrs:
-                        st_type = _strip_html_ascii_ws(style_attrs.get('type') or '').lower()
-                        if st_type and st_type != 'text/css':
+                        rt_attrs[k] = v
+                    rt_style_attr = rt_attrs.get('style')
+                    if rt_style_attr and rt_style_attr.strip():
+                        self.inline_style_attrs.append(rt_style_attr)
+                    # R44 F-15: Collect active inline <style> blocks (never inside <template> inert subtrees!)
+                    # so inline @import and url(...) dependencies in index.html undergo full closure verification.
+                    if tag_l == 'style':
+                        active_style = True
+                        if 'disabled' in rt_attrs:
                             active_style = False
-                    if active_style:
-                        st_media = _strip_html_ascii_ws(style_attrs.get('media') or '')
-                        if st_media:
-                            matches_screen, unsupported_reason = _evaluate_screen_media_query(st_media)
-                            if unsupported_reason is not None:
-                                raise ValueError(
-                                    f'Inline <style> has unsupported media query: {unsupported_reason}'
-                                )
-                            if not matches_screen:
+                        if active_style and 'type' in rt_attrs:
+                            st_type = _strip_html_ascii_ws(rt_attrs.get('type') or '').lower()
+                            if st_type and st_type != 'text/css':
                                 active_style = False
-                    if active_style and style_body.strip():
-                        self.inline_styles.append(style_body)
-                    style_el_attr = style_attrs.get('style')
-                    if style_el_attr and style_el_attr.strip():
-                        self.inline_style_attrs.append(style_el_attr)
+                        if active_style:
+                            st_media = _strip_html_ascii_ws(rt_attrs.get('media') or '')
+                            if st_media:
+                                matches_screen, unsupported_reason = _evaluate_screen_media_query(st_media)
+                                if unsupported_reason is not None:
+                                    raise ValueError(
+                                        f'Inline <style> has unsupported media query: {unsupported_reason}'
+                                    )
+                                if not matches_screen:
+                                    active_style = False
+                        if active_style and raw_body.strip():
+                            self.inline_styles.append(raw_body)
                 if not end_m:
                     break
                 i = end_m.end()
@@ -890,7 +933,7 @@ class EntryAssetParser:
             attr_map: dict[str, str | None] = {}
             for k, v in attrs:
                 if k in attr_map:
-                    if tag_l in ('script', 'link', 'base') and k in self._RESOURCE_ATTRS:
+                    if tag_l in ('script', 'link', 'base', 'img', 'source') and k in self._RESOURCE_ATTRS:
                         raise ValueError(
                             f'Duplicate resource-relevant attribute {k!r} on <{tag_l}> in index.html'
                         )
@@ -902,6 +945,24 @@ class EntryAssetParser:
             raw_style_attr = attr_map.get('style')
             if raw_style_attr and raw_style_attr.strip():
                 self.inline_style_attrs.append(raw_style_attr)
+
+            if tag_l == 'img':
+                # R46 F-26: Collect active local <img> src and srcset candidates for base-aware
+                # dependency closure and reference-dist readback!
+                if attr_map.get('src'):
+                    self.image_refs.append(attr_map['src'])
+                if attr_map.get('srcset'):
+                    self.image_refs.extend(_parse_html_srcset(attr_map['srcset']))
+                i = j
+                continue
+
+            if tag_l == 'source':
+                if attr_map.get('src'):
+                    self.image_refs.append(attr_map['src'])
+                if attr_map.get('srcset'):
+                    self.image_refs.extend(_parse_html_srcset(attr_map['srcset']))
+                i = j
+                continue
 
             if tag_l == 'script':
                 # B31-11 & B31-25: Require a valid HTML5 closing `</script>` tag before recording
@@ -921,9 +982,11 @@ class EntryAssetParser:
             if tag_l == 'base' and 'href' in attr_map and attr_map['href'] is not None:
                 if self.base_href is None:
                     self.base_href = attr_map['href']
-            elif tag_l == 'link' and attr_map.get('href'):
+            elif tag_l == 'link' and (attr_map.get('href') or attr_map.get('imagesrcset')):
                 rel_tokens = set(_split_html_ascii_ws((attr_map.get('rel') or '').lower()))
-                if rel_tokens & {'stylesheet', 'modulepreload', 'preload', 'icon'}:
+                if 'preload' in rel_tokens and attr_map.get('imagesrcset'):
+                    self.image_refs.extend(_parse_html_srcset(attr_map['imagesrcset']))
+                if attr_map.get('href') and (rel_tokens & {'stylesheet', 'modulepreload', 'preload', 'icon'}):
                     if 'stylesheet' in rel_tokens:
                         if 'disabled' in attr_map or 'alternate' in rel_tokens:
                             i = j
@@ -1053,6 +1116,21 @@ def verify_bundle(
         if clean_ref:
             bundled_file(clean_ref, is_url=True)
             entry_refs.append(_url_path_to_fs_rel(clean_ref))
+    # R46 F-26: Verify active HTML <img> / <source> / imagesrcset local dependencies (base-aware)
+    # and register them in retained_rel_paths so packaged reference-dist readback checks them too!
+    for img_ref in parser.image_refs:
+        raw_img = _strip_url_c0_and_space(img_ref)
+        if not raw_img:
+            continue
+        if urlsplit(raw_img).scheme.lower() == 'data':
+            continue
+        clean_img = _normalize_rel(raw_img, base_url=effective_base)
+        if clean_img:
+            img_fs = _url_path_to_fs_rel(clean_img)
+            if extension_mode and is_host_only_typst_asset(img_fs):
+                raise ValueError(f'index.html image reference targets stripped host-only asset: {img_fs!r}')
+            bundled_file(clean_img, is_url=True)
+            entry_refs.append(img_fs)
     if not entry_refs:
         raise ValueError('index.html contains no local script or stylesheet references')
 
@@ -1184,16 +1262,21 @@ def verify_bundle(
         if not stripped_verified:
             raise ValueError('Extension bundle check expected at least one stripped host-only Typst asset in manifest')
 
-    # B24-28 & R44 F-15: Traverse ALL active inline <style> blocks from index.html (resolved against
-    # effective_base) AND all emitted stylesheets (linked from index.html + manifest CSS entries),
-    # resolving local @import and url(...) dependencies with cycle handling!
+    # B24-28, R44 F-15 & R46 F-27: Traverse ALL active inline <style> blocks from index.html
+    # (resolved against effective_base) AND all emitted stylesheets (linked from index.html +
+    # manifest `css` arrays + standalone CSS-valued primary manifest `file` outputs), resolving
+    # local @import and url(...) dependencies with cycle handling!
     from urllib.parse import quote as _url_quote
-    css_queue: list[str] = sorted(set(parsed_stylesheets) | {
-        _normalize_fs_rel(css_name)
-        for entry in manifest.values()
-        for css_name in entry.get('css', [])
-        if not (extension_mode and is_host_only_typst_asset(css_name))
-    })
+    manifest_css_files: set[str] = set()
+    for entry in manifest.values():
+        primary_file = entry.get('file')
+        if isinstance(primary_file, str) and primary_file.lower().endswith('.css'):
+            if not (extension_mode and is_host_only_typst_asset(primary_file)):
+                manifest_css_files.add(_normalize_fs_rel(primary_file))
+        for css_name in entry.get('css', []):
+            if not (extension_mode and is_host_only_typst_asset(css_name)):
+                manifest_css_files.add(_normalize_fs_rel(css_name))
+    css_queue: list[str] = sorted(set(parsed_stylesheets) | manifest_css_files)
     visited_css: set[str] = set()
     verified_css_deps: list[str] = []
     for inline_idx, inline_css in enumerate(parser.inline_styles, start=1):

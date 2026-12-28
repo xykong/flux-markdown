@@ -111,12 +111,17 @@ class AppcastTests(unittest.TestCase):
                 quiesced = _reap_group(proc, pgid) if _group_alive(pgid) else True
                 return subprocess.CompletedProcess(cmd, 124 if quiesced else 125, out or '', (err or '') + '\n[test-runner-timeout]\n')
             if _group_alive(pgid):
-                gd = time.monotonic() + 0.15
+                # R46 F-36: Cap post-exit natural grace by the remaining monotonic budget and
+                # recheck deadline AFTER drain so a late child never masks a deadline miss!
+                gd = min(deadline, time.monotonic() + 0.15)
                 while _group_alive(pgid) and time.monotonic() < gd:
                     time.sleep(0.02)
                 if _group_alive(pgid):
-                    _reap_group(proc, pgid)
-                    return subprocess.CompletedProcess(cmd, 125, out or '', (err or '') + '\n[test-runner-lingering-group]\n')
+                    quiesced = _reap_group(proc, pgid)
+                    timed_out_code = 124 if (quiesced and time.monotonic() >= deadline) else 125
+                    return subprocess.CompletedProcess(cmd, timed_out_code, out or '', (err or '') + '\n[test-runner-lingering-group]\n')
+            if time.monotonic() > deadline:
+                return subprocess.CompletedProcess(cmd, 124, out or '', (err or '') + '\n[test-runner-timeout]\n')
             return subprocess.CompletedProcess(cmd, proc.returncode, out or '', err or '')
         except subprocess.TimeoutExpired:
             quiesced = _reap_group(proc, pgid)

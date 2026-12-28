@@ -23,7 +23,11 @@ cask "flux-markdown" do
     sudo:       false,
   }
 
-  uninstall delete: "#{appdir}/FluxMarkdown.app"
+  uninstall script: {
+    executable: "install-flux-markdown.sh",
+    args:       ["--uninstall", "--appdir", appdir.to_s],
+    sudo:       false,
+  }
 
   zap trash: [
     "~/Library/Application Support/FluxMarkdown",

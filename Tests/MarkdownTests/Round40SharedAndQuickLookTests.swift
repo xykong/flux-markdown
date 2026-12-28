@@ -105,8 +105,10 @@ final class Round40SharedAndQuickLookTests: XCTestCase {
         ErrorFeedback.defaultOpenURLForTesting = nil
         ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.resetHostHandoffAttemptsForTesting()
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        isolation.tearDown()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

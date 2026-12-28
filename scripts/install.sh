@@ -2117,7 +2117,7 @@ acquire_install_lock() {
         return 1
     fi
     exec 8<>"$QL_USER_LOCK_FILE"
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+    if ! /usr/bin/perl -MFcntl=:flock,:DEFAULT -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
         my ($deadline, $is_zero) = @ARGV;
         die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
         $deadline += 0;
@@ -2137,7 +2137,8 @@ acquire_install_lock() {
                 exit 0;
             }
             if (!$marked && length($contention_file)) {
-                if (open(my $cf, ">", $contention_file)) {
+                my $cflags = O_WRONLY | O_CREAT | O_EXCL | (eval { O_NOFOLLOW() } || 0);
+                if (sysopen(my $cf, $contention_file, $cflags, 0600)) {
                     print $cf "contended\n";
                     close($cf);
                 }
@@ -2171,7 +2172,7 @@ acquire_install_lock() {
         return 1
     fi
     exec 9<>"$LOCK_FILE"
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+    if ! /usr/bin/perl -MFcntl=:flock,:DEFAULT -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
         my ($deadline, $is_zero) = @ARGV;
         die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
         $deadline += 0;
@@ -2191,7 +2192,8 @@ acquire_install_lock() {
                 exit 0;
             }
             if (!$marked && length($contention_file)) {
-                if (open(my $cf, ">", $contention_file)) {
+                my $cflags = O_WRONLY | O_CREAT | O_EXCL | (eval { O_NOFOLLOW() } || 0);
+                if (sysopen(my $cf, $contention_file, $cflags, 0600)) {
                     print $cf "contended\n";
                     close($cf);
                 }
@@ -2803,17 +2805,136 @@ reconcile_dev_editor_baseline_roles() {
             return 1
         fi
         [ -n "$helper_bin" ] && [ -x "$helper_bin" ] || return 1
-        local rec_out="$work_dir/editor-reconcile.out"
+        # R46 F-06: Once a write is required (`needs-restore`), NEVER pass through a child exit
+        # code of 10 as `no-prior`, and ALWAYS capture before-and-after live role readback in a
+        # private temporary directory so failed helpers or zero-exit no-ops are rejected!
+        local vtmp=""
+        vtmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-dev-ed-verify.XXXXXX")
+        local readback_flag="--default-md-state"
+        local want_roles="false"
+        if python3 - "$baseline_file" <<'PY_DETECT_RB_MODE' >/dev/null 2>&1
+import json, sys
+from pathlib import Path
+obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+raise SystemExit(0 if isinstance(obj, dict) and obj.get("format") == "role-handlers" else 1)
+PY_DETECT_RB_MODE
+        then
+            readback_flag="--default-md-roles"
+            want_roles="true"
+        fi
+        local pre_rc=0
+        run_bounded_cmd_split_streams "$vtmp/live-before.out" "$vtmp/live-before.err" "$helper_bin" "$readback_flag" || pre_rc=$?
+        if [ "$pre_rc" -eq 125 ]; then
+            UNRESOLVED_CHILD_OWNERSHIP=true
+            KEEP_STAGE_ON_EXIT=true
+            return 125
+        fi
+        if [ "$pre_rc" -ne 0 ] || [ ! -s "$vtmp/live-before.out" ]; then
+            rm -rf "$vtmp" || true
+            return 1
+        fi
+        local rec_out="$vtmp/editor-reconcile.out"
+        local rec_err="$vtmp/editor-reconcile.err"
         local rec_rc=0
         # R41 F-04: Pass our held global Quick Look repair lock (FD 7) via verified lock handoff
         # so the native helper does not deadlock against install.sh while keeping external repairs serialized.
         if [ "$QL_NATIVE_REPAIR_LOCK_ACQUIRED" = true ]; then
-            FLUX_QL_GLOBAL_LOCK_INHERITED_FD=7 run_bounded_cmd "$rec_out" "$helper_bin" --reconcile-editor-state "$baseline_file" || rec_rc=$?
+            FLUX_QL_GLOBAL_LOCK_INHERITED_FD=7 run_bounded_cmd_split_streams "$rec_out" "$rec_err" "$helper_bin" --reconcile-editor-state "$baseline_file" || rec_rc=$?
         else
-            run_bounded_cmd "$rec_out" "$helper_bin" --reconcile-editor-state "$baseline_file" || rec_rc=$?
+            run_bounded_cmd_split_streams "$rec_out" "$rec_err" "$helper_bin" --reconcile-editor-state "$baseline_file" || rec_rc=$?
         fi
-        rm -f "$rec_out" || true
-        return "$rec_rc"
+        if [ "$rec_rc" -eq 125 ]; then
+            UNRESOLVED_CHILD_OWNERSHIP=true
+            KEEP_STAGE_ON_EXIT=true
+            return 125
+        fi
+        if [ "$rec_rc" -ne 0 ]; then
+            rm -rf "$vtmp" || true
+            # Never return 10 (reserved strictly for `no-prior` classification) when the child failed!
+            if [ "$rec_rc" -eq 10 ]; then
+                return 1
+            fi
+            return "$rec_rc"
+        fi
+        local post_rc=0
+        run_bounded_cmd_split_streams "$vtmp/live-after.out" "$vtmp/live-after.err" "$helper_bin" "$readback_flag" || post_rc=$?
+        if [ "$post_rc" -eq 125 ]; then
+            UNRESOLVED_CHILD_OWNERSHIP=true
+            KEEP_STAGE_ON_EXIT=true
+            return 125
+        fi
+        if [ "$post_rc" -ne 0 ] || [ ! -s "$vtmp/live-after.out" ]; then
+            rm -rf "$vtmp" || true
+            return 1
+        fi
+        local readback_ok=false
+        if python3 - "$baseline_file" "$vtmp/live-before.out" "$vtmp/live-after.out" "$want_roles" <<'PY_VERIFY_SUP_READBACK' >/dev/null 2>&1
+import json, sys
+from pathlib import Path
+base = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+before = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+live = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+want_roles = (sys.argv[4] == "true") if len(sys.argv) > 4 else True
+SELF_ID = "com.xykong.markdown"
+if not isinstance(base, dict) or not isinstance(before, dict) or not isinstance(live, dict):
+    raise SystemExit(1)
+
+def is_non_self(v):
+    return isinstance(v, str) and bool(v.strip()) and v.strip().lower() != SELF_ID
+
+def check_pair(rv, prev, got):
+    if not is_non_self(got):
+        return False
+    rv_t = rv.strip().lower()
+    got_t = got.strip().lower()
+    if prev is not None and not isinstance(prev, str):
+        return False
+    if is_non_self(prev):
+        return got_t == prev.strip().lower() or got_t == rv_t
+    return got_t == rv_t
+
+def verify_role_maps(saved_roles, broles, lroles):
+    if not isinstance(saved_roles, dict) or not isinstance(broles, dict) or not isinstance(lroles, dict):
+        raise SystemExit(1)
+    for uti, rm in saved_roles.items():
+        if not isinstance(rm, dict):
+            continue
+        for rk, rv in rm.items():
+            if not is_non_self(rv):
+                continue
+            brm = broles.get(uti)
+            lrm = lroles.get(uti)
+            if not isinstance(brm, dict) or not isinstance(lrm, dict) or rk not in lrm:
+                raise SystemExit(1)
+            if not check_pair(rv, brm.get(rk), lrm.get(rk)):
+                raise SystemExit(1)
+
+if want_roles:
+    for obj in (before, live):
+        if obj.get("format") != "role-handlers" or type(obj.get("schemaVersion")) is not int or obj.get("schemaVersion") != 1:
+            raise SystemExit(1)
+        if not isinstance(obj.get("roles"), dict) or not set(obj.keys()).issubset({"format", "schemaVersion", "roles"}):
+            raise SystemExit(1)
+    saved_roles = base.get("preEditorRoles") if "preEditorRoles" in base else base.get("roles")
+    verify_role_maps(saved_roles, before["roles"], live["roles"])
+elif isinstance(base.get("preEditorRoles"), dict):
+    verify_role_maps(base["preEditorRoles"], before.get("preEditorRoles"), live.get("preEditorRoles"))
+else:
+    saved_flat = base.get("preEditors") if "preEditors" in base else base
+    if not isinstance(saved_flat, dict):
+        raise SystemExit(1)
+    for uti, rv in saved_flat.items():
+        if not is_non_self(rv):
+            continue
+        if uti not in live or not check_pair(rv, before.get(uti), live.get(uti)):
+            raise SystemExit(1)
+PY_VERIFY_SUP_READBACK
+        then
+            readback_ok=true
+        fi
+        rm -rf "$vtmp" || true
+        [ "$readback_ok" = true ]
+        return $?
     fi
     return 1
 }
@@ -3961,11 +4082,35 @@ PY_TXN_REC
     _validate_superseded_roles_json_file() {
         local p="$1"
         [ -n "$p" ] && [ -f "$p" ] && [ ! -L "$p" ] || return 1
-        python3 - "$p" <<'PY_VAL_SUP_ROLES' >/dev/null 2>&1
-import json, sys
+        python3 - "$p" "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TARGET_APP" "$TXN_OWNER_UID" <<'PY_VAL_SUP_ROLES' >/dev/null 2>&1
+import json, os, stat, sys
 from pathlib import Path
-obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if not isinstance(obj, dict) or obj.get("format") != "role-handlers" or obj.get("schemaVersion") != 1:
+
+p, stage_dir, stage_dir_id, target_app, owner_uid_s = sys.argv[1:6]
+if not stage_dir or not stage_dir_id:
+    raise SystemExit(1)
+try:
+    sst = os.lstat(stage_dir)
+    pst = os.lstat(p)
+except OSError:
+    raise SystemExit(1)
+if not stat.S_ISDIR(sst.st_mode) or os.path.islink(stage_dir):
+    raise SystemExit(1)
+if not stat.S_ISREG(pst.st_mode) or os.path.islink(p):
+    raise SystemExit(1)
+if os.path.realpath(os.path.dirname(os.path.abspath(stage_dir))) != os.path.realpath(os.path.dirname(os.path.abspath(target_app))):
+    raise SystemExit(1)
+if not os.path.basename(stage_dir).startswith(".flux-dev-install."):
+    raise SystemExit(1)
+if f"{sst.st_dev}:{sst.st_ino}" != stage_dir_id:
+    raise SystemExit(1)
+cur_uid = os.getuid()
+if sst.st_uid != cur_uid or pst.st_uid != cur_uid or (owner_uid_s.isdigit() and int(owner_uid_s) != sst.st_uid):
+    raise SystemExit(1)
+if os.path.realpath(os.path.dirname(os.path.abspath(p))) != os.path.realpath(stage_dir):
+    raise SystemExit(1)
+obj = json.loads(Path(p).read_text(encoding="utf-8"))
+if not isinstance(obj, dict) or obj.get("format") != "role-handlers" or type(obj.get("schemaVersion")) is not int or obj.get("schemaVersion") != 1:
     raise SystemExit(1)
 roles = obj.get("roles")
 if not isinstance(roles, dict):
@@ -3991,88 +4136,12 @@ PY_VAL_SUP_ROLES
         elif [ "$cls" != "needs-restore" ]; then
             return 1
         fi
-        local vtmp
-        vtmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-txn-sup-verify.XXXXXX")
-        # R45 F-06: Capture live roles BEFORE reconciliation so readback distinguishes roles that
-        # actually required a write (self/empty -> saved prior B) from roles where the user had
-        # already selected a valid non-self third-party viewer (C) after registration!
-        local pre_rc=0
-        run_bounded_cmd_split_streams "$vtmp/live-before.out" "$vtmp/live-before.err" "$helper_bin" --default-md-roles || pre_rc=$?
-        if [ "$pre_rc" -eq 125 ]; then
-            UNRESOLVED_CHILD_OWNERSHIP=true
-            KEEP_STAGE_ON_EXIT=true
-            echo "❌ Pre-reconciliation newer-role readback left unresolved child ownership (rc=125); preserving $vtmp and $TXN_FILE." >&2
-            return 125
-        fi
-        if [ "$pre_rc" -ne 0 ] || [ ! -s "$vtmp/live-before.out" ]; then
-            rm -rf "$vtmp" || true
-            return 1
-        fi
         local rrc=0
-        reconcile_dev_editor_baseline_roles "$baseline_p" "native-roles" "$vtmp" "$helper_bin" || rrc=$?
+        reconcile_dev_editor_baseline_roles "$baseline_p" "native-roles" "$TXN_STAGE_DIR" "$helper_bin" || rrc=$?
         if [ "$rrc" -eq 125 ]; then
-            UNRESOLVED_CHILD_OWNERSHIP=true
-            KEEP_STAGE_ON_EXIT=true
-            echo "❌ Post-reregistration newer-role preservation left unresolved child ownership (rc=125); preserving $vtmp and $TXN_FILE." >&2
             return 125
         fi
-        if [ "$rrc" -ne 0 ] && [ "$rrc" -ne 10 ]; then
-            rm -rf "$vtmp" || true
-            return 1
-        fi
-        local post_rc=0
-        run_bounded_cmd_split_streams "$vtmp/live-after.out" "$vtmp/live-after.err" "$helper_bin" --default-md-roles || post_rc=$?
-        if [ "$post_rc" -eq 125 ]; then
-            UNRESOLVED_CHILD_OWNERSHIP=true
-            KEEP_STAGE_ON_EXIT=true
-            echo "❌ Post-reregistration newer-role readback verification left unresolved child ownership (rc=125); preserving $vtmp and $TXN_FILE." >&2
-            return 125
-        fi
-        if [ "$post_rc" -ne 0 ] || [ ! -s "$vtmp/live-after.out" ]; then
-            rm -rf "$vtmp" || true
-            return 1
-        fi
-        local match_ok=false
-        if python3 - "$baseline_p" "$vtmp/live-before.out" "$vtmp/live-after.out" <<'PY_VERIFY_SUP_READBACK' >/dev/null 2>&1
-import json, sys
-from pathlib import Path
-base = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-before = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-live = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
-for obj in (before, live):
-    if not isinstance(obj, dict) or obj.get("format") != "role-handlers" or obj.get("schemaVersion") != 1:
-        raise SystemExit(1)
-broles = before.get("roles")
-lroles = live.get("roles")
-if not isinstance(broles, dict) or not isinstance(lroles, dict):
-    raise SystemExit(1)
-SELF_ID = "com.xykong.markdown"
-for uti, rm in (base.get("roles") or {}).items():
-    brm = broles.get(uti)
-    lrm = lroles.get(uti)
-    if not isinstance(brm, dict) or not isinstance(lrm, dict):
-        raise SystemExit(1)
-    for rk, rv in rm.items():
-        if rv and rv.lower() != SELF_ID:
-            got = lrm.get(rk)
-            if not isinstance(got, str) or not got or got.lower() == SELF_ID:
-                raise SystemExit(1)
-            prev = brm.get(rk)
-            prev_non_self = isinstance(prev, str) and bool(prev) and prev.lower() != SELF_ID
-            if prev_non_self:
-                # User already had a verified third-party viewer C before reconcile; accept C or rv.
-                if got.lower() != prev.lower() and got.lower() != rv.lower():
-                    raise SystemExit(1)
-            else:
-                # Role was self or missing and required a write: require exact readback of rv.
-                if got.lower() != rv.lower():
-                    raise SystemExit(1)
-PY_VERIFY_SUP_READBACK
-        then
-            match_ok=true
-        fi
-        rm -rf "$vtmp" || true
-        [ "$match_ok" = true ]
+        [ "$rrc" -eq 0 ]
     }
 
     _checkpoint_txn_dev() {
@@ -4084,33 +4153,73 @@ PY_VERIFY_SUP_READBACK
             "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" "$TXN_SUPERSEDED_LIVE_ROLES_FILE"
     }
 
-    # R41 F-06, R43 F-09 & R44 F-01: Complete pending LaunchServices/Quick Look re-registration
-    # FIRST, but NEVER run `lsregister -f` when coordination is inconclusive or when superseded
-    # live roles could not be captured and durably journaled first!
+    # R41 F-06, R43 F-09, R44 F-01 & R46 F-07/F-08/F-13: Complete pending LaunchServices/Quick Look
+    # re-registration FIRST, capturing and durably persisting merged live roles BEFORE EVERY
+    # rollback registration (both superseded AND equal-sequence!), refusing to discard an invalid
+    # pending snapshot, and immediately repairing roles after ANY attempted registration with
+    # confirmed child quiescence (including nonzero lsregister exit!).
     if [ "$TXN_REREG_PENDING" = "true" ]; then
         if [ -d "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" ]; then
             local can_run_rereg=true
             local post_rereg_live_helper=""
+            local need_pre_rereg_role_capture=false
+            if [ "$ed_sup_rc" -eq 0 ] || [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" = "true" ] || [ "$TXN_EDITOR_RESTORE_PENDING" = "true" ]; then
+                need_pre_rereg_role_capture=true
+            elif [ -n "${TXN_STAGE_DIR:-}" ] && [ -d "$TXN_STAGE_DIR" ] && [ ! -L "$TXN_STAGE_DIR" ]; then
+                local _probe_dev_helper=""
+                _probe_dev_helper=$(resolve_verified_editor_reconcile_helper "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" "$TXN_STAGE_DIR" "$TXN_BACKUP_ID" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || true)
+                if [ -n "$_probe_dev_helper" ] && /usr/bin/perl -e '
+                    use strict; use warnings;
+                    my ($path, $needle) = @ARGV;
+                    open(my $fh, "<:raw", $path) or exit 1;
+                    my $buf = ""; my $keep = length($needle) - 1;
+                    while (read($fh, my $chunk, 1048576)) {
+                        $buf .= $chunk;
+                        if (index($buf, $needle) >= 0) { close($fh); exit 0; }
+                        $buf = length($buf) > $keep ? substr($buf, -$keep) : $buf;
+                    }
+                    close($fh); exit 1;
+                ' -- "$_probe_dev_helper" "--default-md-roles" 2>/dev/null; then
+                    need_pre_rereg_role_capture=true
+                fi
+            fi
             if [ "$ed_sup_rc" -eq 2 ]; then
                 can_run_rereg=false
                 all_post_ok=false
                 echo "❌ Could not verify user-scoped editor coordination state before rollback re-registration; retaining $TXN_FILE without running lsregister." >&2
-            elif [ "$ed_sup_rc" -eq 0 ]; then
+            elif [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" = "true" ] && ! _validate_superseded_roles_json_file "$TXN_SUPERSEDED_LIVE_ROLES_FILE"; then
+                # R46 F-08: Never replace an unreadable, missing, or unbound pending live-role snapshot!
+                can_run_rereg=false
+                all_post_ok=false
+                echo "❌ Persisted pending live-role snapshot ${TXN_SUPERSEDED_LIVE_ROLES_FILE:-<empty>} is missing, invalid, or unbound to verified stage $TXN_STAGE_DIR; retaining $TXN_FILE without running lsregister." >&2
+            elif [ "$need_pre_rereg_role_capture" = true ]; then
                 post_rereg_live_helper=$(resolve_verified_editor_reconcile_helper "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" "$TXN_STAGE_DIR" "$TXN_BACKUP_ID" "$TXN_EDITOR_HELPER_BIN" "$TXN_EDITOR_HELPER_ID" || true)
                 if [ -z "$post_rereg_live_helper" ]; then
                     can_run_rereg=false
                     all_post_ok=false
-                    echo "❌ Cannot capture newer Markdown roles before superseded rollback re-registration (no verified helper); retaining $TXN_FILE without running lsregister." >&2
+                    echo "❌ Cannot capture Markdown roles before rollback re-registration (no verified helper); retaining $TXN_FILE without running lsregister." >&2
                 else
-                    # R45 F-04 & F-05: Always re-read live roles before EVERY registration attempt,
-                    # merging newly observed non-self viewer choices (C) into any existing saved
-                    # snapshot while preserving prior values (B) for still-displaced roles, and
-                    # persist exclusively inside the verified original staging directory (never
-                    # overwriting files in a replacement directory or falling back to $APP_DIR!).
+                    # R45 F-04/F-05 & R46 F-07/F-08: Always re-read live roles before EVERY registration attempt,
+                    # merging live non-self choices (C) with any validated prior pending snapshot AND
+                    # (when not superseded) the verified saved baseline for already-displaced roles,
+                    # persisting exclusively into verified $TXN_STAGE_DIR!
                     local prev_sup_file=""
-                    if _validate_superseded_roles_json_file "$TXN_SUPERSEDED_LIVE_ROLES_FILE"; then
+                    if [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" = "true" ]; then
+                        prev_sup_file="$TXN_SUPERSEDED_LIVE_ROLES_FILE"
+                    elif [ -n "$TXN_SUPERSEDED_LIVE_ROLES_FILE" ] && _validate_superseded_roles_json_file "$TXN_SUPERSEDED_LIVE_ROLES_FILE"; then
                         prev_sup_file="$TXN_SUPERSEDED_LIVE_ROLES_FILE"
                     fi
+                    local fallback_ed_base=""
+                    if [ "$ed_sup_rc" -eq 1 ] && [ "$TXN_EDITOR_RESTORE_PENDING" = "true" ]; then
+                        if verify_editor_baseline_snapshot "$TXN_EDITOR_BASELINE_FILE" "$TXN_EDITOR_BASELINE_ID" "$TXN_EDITOR_BASELINE_SHA256" "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_OWNER_UID"; then
+                            fallback_ed_base="$TXN_EDITOR_BASELINE_FILE"
+                        else
+                            can_run_rereg=false
+                            all_post_ok=false
+                            echo "❌ Interrupted rollback editor baseline snapshot verification failed ($TXN_EDITOR_BASELINE_FILE) before re-registration; retaining $TXN_FILE untouched." >&2
+                        fi
+                    fi
+                    if [ "$can_run_rereg" = true ]; then
                     local cap_tmp
                     cap_tmp=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-txn-live-roles.XXXXXX")
                     local cap_live_rc=0
@@ -4122,16 +4231,13 @@ PY_VERIFY_SUP_READBACK
                         return 125
                     fi
                     local new_sup_file=""
-                    if [ "$cap_live_rc" -eq 0 ] && [ -s "$cap_tmp/live-roles.out" ] && new_sup_file=$(python3 - "$cap_tmp/live-roles.out" "$prev_sup_file" "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TARGET_APP" "$TXN_OWNER_UID" <<'PY_PERSIST_SUP_ROLES' 2>/dev/null
+                    if [ "$cap_live_rc" -eq 0 ] && [ -s "$cap_tmp/live-roles.out" ] && new_sup_file=$(python3 - "$cap_tmp/live-roles.out" "$prev_sup_file" "$fallback_ed_base" "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TARGET_APP" "$TXN_OWNER_UID" <<'PY_PERSIST_SUP_ROLES' 2>/dev/null
 import json, os, secrets, stat, sys
 from pathlib import Path
 
-src_p, prev_p, stage_dir, stage_dir_id, target_app, owner_uid_s = sys.argv[1:7]
+src_p, prev_p, base_p, stage_dir, stage_dir_id, target_app, owner_uid_s = sys.argv[1:8]
 
-def validate_roles_obj(obj):
-    if not isinstance(obj, dict) or obj.get("format") != "role-handlers" or obj.get("schemaVersion") != 1:
-        return False
-    roles = obj.get("roles")
+def validate_roles_map(roles):
     if not isinstance(roles, dict):
         return False
     for uti, rm in roles.items():
@@ -4142,35 +4248,56 @@ def validate_roles_obj(obj):
                 return False
     return True
 
+def validate_roles_obj(obj):
+    if not isinstance(obj, dict) or obj.get("format") != "role-handlers" or type(obj.get("schemaVersion")) is not int or obj.get("schemaVersion") != 1:
+        return False
+    return validate_roles_map(obj.get("roles"))
+
 live_obj = json.loads(Path(src_p).read_text(encoding="utf-8"))
 if not validate_roles_obj(live_obj):
     raise SystemExit(1)
 
-merged_obj = live_obj
+prev_roles = {}
 if prev_p:
     prev_obj = json.loads(Path(prev_p).read_text(encoding="utf-8"))
     if not validate_roles_obj(prev_obj):
         raise SystemExit(1)
-    SELF_ID = "com.xykong.markdown"
-    merged_roles = {}
-    all_utis = set(prev_obj["roles"].keys()) | set(live_obj["roles"].keys())
-    for uti in sorted(all_utis):
-        p_rm = prev_obj["roles"].get(uti) or {}
-        l_rm = live_obj["roles"].get(uti) or {}
-        out_rm = {}
-        for rk in sorted(set(p_rm.keys()) | set(l_rm.keys())):
-            lv = l_rm.get(rk, "")
-            pv = p_rm.get(rk, "")
-            if isinstance(lv, str) and lv and lv.lower() != SELF_ID:
-                # Newly observed live third-party viewer choice C wins!
-                out_rm[rk] = lv
-            elif isinstance(pv, str) and pv and pv.lower() != SELF_ID:
-                # Still displaced (self or empty): preserve last known prior non-self choice B!
-                out_rm[rk] = pv
-            else:
-                out_rm[rk] = lv if isinstance(lv, str) else ""
-        merged_roles[uti] = out_rm
-    merged_obj = {"format": "role-handlers", "schemaVersion": 1, "roles": merged_roles}
+    prev_roles = prev_obj["roles"]
+
+base_roles = {}
+if base_p:
+    base_obj = json.loads(Path(base_p).read_text(encoding="utf-8"))
+    if isinstance(base_obj, dict) and base_obj.get("format") == "role-handlers":
+        if not validate_roles_obj(base_obj):
+            raise SystemExit(1)
+        base_roles = base_obj["roles"]
+    elif isinstance(base_obj, dict) and "preEditorRoles" in base_obj:
+        if not validate_roles_map(base_obj["preEditorRoles"]):
+            raise SystemExit(1)
+        base_roles = base_obj["preEditorRoles"]
+
+SELF_ID = "com.xykong.markdown"
+merged_roles = {}
+all_utis = set(prev_roles.keys()) | set(base_roles.keys()) | set(live_obj["roles"].keys())
+for uti in sorted(all_utis):
+    p_rm = prev_roles.get(uti) or {}
+    b_rm = base_roles.get(uti) or {}
+    l_rm = live_obj["roles"].get(uti) or {}
+    out_rm = {}
+    for rk in sorted(set(p_rm.keys()) | set(b_rm.keys()) | set(l_rm.keys())):
+        lv = l_rm.get(rk, "")
+        pv = p_rm.get(rk, "")
+        bv = b_rm.get(rk, "")
+        if isinstance(lv, str) and lv and lv.lower() != SELF_ID:
+            out_rm[rk] = lv
+        elif isinstance(pv, str) and pv and pv.lower() != SELF_ID:
+            out_rm[rk] = pv
+        elif isinstance(bv, str) and bv and bv.lower() != SELF_ID:
+            out_rm[rk] = bv
+        else:
+            out_rm[rk] = lv if isinstance(lv, str) else ""
+    merged_roles[uti] = out_rm
+merged_obj = {"format": "role-handlers", "schemaVersion": 1, "roles": merged_roles}
 
 # R45 F-04: Strictly verify original staging directory parent, prefix, non-symlink dir, dev:ino, and owner UID!
 if not stage_dir or not stage_dir_id:
@@ -4232,7 +4359,7 @@ PY_PERSIST_SUP_ROLES
                             TXN_SUPERSEDED_LIVE_ROLES_FILE="$old_sup_file"
                             can_run_rereg=false
                             all_post_ok=false
-                            echo "❌ Failed to journal persisted newer-role snapshot before re-registration; retaining $TXN_FILE without running lsregister." >&2
+                            echo "❌ Failed to journal persisted live-role snapshot before re-registration; retaining $TXN_FILE without running lsregister." >&2
                         elif [ -n "$old_sup_file" ] && [ "$old_sup_file" != "$new_sup_file" ] && [ -f "$old_sup_file" ] && [ ! -L "$old_sup_file" ]; then
                             if [ "$(/usr/bin/dirname "$old_sup_file")" = "$TXN_STAGE_DIR" ]; then
                                 rm -f "$old_sup_file" 2>/dev/null || true
@@ -4242,7 +4369,8 @@ PY_PERSIST_SUP_ROLES
                         rm -rf "$cap_tmp" || true
                         can_run_rereg=false
                         all_post_ok=false
-                        echo "❌ Failed to capture or safely persist validated newer Markdown roles into verified stage directory before superseded rollback re-registration (rc=$cap_live_rc); retaining $TXN_FILE without running lsregister." >&2
+                        echo "❌ Failed to capture or safely persist validated Markdown roles into verified stage directory before rollback re-registration (rc=$cap_live_rc); retaining $TXN_FILE without running lsregister." >&2
+                    fi
                     fi
                 fi
             fi
@@ -4271,10 +4399,10 @@ PY_PERSIST_SUP_ROLES
                         echo "❌ Failed to checkpoint completed re-registration in $TXN_FILE; retaining recovery state." >&2
                     fi
                 else
-                    # R44 F-01: On partial failure (e.g. lsregister ran then pluginkit failed), immediately
-                    # restore newer roles from durable $TXN_SUPERSEDED_LIVE_ROLES_FILE while RETAINING
-                    # both the durable capture and `superseded_live_roles_pending=true` for retry!
-                    if [ "$ls_rc" -eq 0 ] && [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" = "true" ] && [ -n "$post_rereg_live_helper" ]; then
+                    # R44 F-01 & R46 F-13: After ANY attempted registration with confirmed quiescence
+                    # (even when lsregister exited nonzero or timed out!), immediately restore and
+                    # verify saved live roles while RETAINING both pending flags for retry!
+                    if [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" = "true" ] && [ -n "$post_rereg_live_helper" ]; then
                         local partial_sup_rc=0
                         _reconcile_and_verify_superseded_roles "$TXN_SUPERSEDED_LIVE_ROLES_FILE" "$post_rereg_live_helper" || partial_sup_rc=$?
                         if [ "$partial_sup_rc" -eq 125 ]; then
@@ -4282,7 +4410,7 @@ PY_PERSIST_SUP_ROLES
                         fi
                     fi
                     all_post_ok=false
-                    echo "❌ Interrupted rollback re-registration failed (ls=$ls_rc, pk=$pk_rc); retaining $TXN_FILE and preserved newer-role capture." >&2
+                    echo "❌ Interrupted rollback re-registration failed (ls=$ls_rc, pk=$pk_rc); retaining $TXN_FILE and preserved live-role capture." >&2
                 fi
             fi
         else
@@ -4291,7 +4419,7 @@ PY_PERSIST_SUP_ROLES
         fi
     fi
 
-    # R44 F-01: Restore and verify readback for any pending superseded newer-role capture BEFORE
+    # R44 F-01 & R46 F-07: Restore and verify readback for any pending live-role capture BEFORE
     # clearing obsolete editor obligations or retiring rollback_slot!
     if [ "$TXN_REREG_PENDING" != "true" ] && [ "$TXN_SUPERSEDED_LIVE_ROLES_PENDING" = "true" ]; then
         local sup_helper=""
@@ -4307,13 +4435,20 @@ PY_PERSIST_SUP_ROLES
         fi
         if [ "$sup_rec_rc" -eq 0 ]; then
             TXN_SUPERSEDED_LIVE_ROLES_PENDING=false
+            # R46 F-07: On equal-sequence replay (`ed_sup_rc == 1`), `$TXN_SUPERSEDED_LIVE_ROLES_FILE`
+            # already merged live manual choices (C) with the verified recovery baseline (A) and
+            # passed readback verification; retire `TXN_EDITOR_RESTORE_PENDING` so the stale
+            # unmerged baseline cannot overwrite C!
+            if [ "$ed_sup_rc" -eq 1 ] && [ "$TXN_EDITOR_RESTORE_PENDING" = "true" ]; then
+                TXN_EDITOR_RESTORE_PENDING=false
+            fi
             if ! _checkpoint_txn_dev; then
                 all_post_ok=false
-                echo "❌ Failed to checkpoint verified newer-role restoration in $TXN_FILE; retaining recovery state." >&2
+                echo "❌ Failed to checkpoint verified live-role restoration in $TXN_FILE; retaining recovery state." >&2
             fi
         else
             all_post_ok=false
-            echo "❌ Post-reregistration newer-role restoration/verification failed (rc=$sup_rec_rc); retaining $TXN_FILE and $TXN_SUPERSEDED_LIVE_ROLES_FILE." >&2
+            echo "❌ Post-reregistration live-role restoration/verification failed (rc=$sup_rec_rc); retaining $TXN_FILE and $TXN_SUPERSEDED_LIVE_ROLES_FILE." >&2
         fi
     fi
 

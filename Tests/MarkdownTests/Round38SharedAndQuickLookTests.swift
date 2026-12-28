@@ -110,13 +110,16 @@ final class Round38SharedAndQuickLookTests: XCTestCase {
         FeedbackAttachmentJob.directoryOverride = nil
         IncidentDraft.attachmentDirectoryOverride = nil
         ReadingJourneyStore.onSynchronousPathResolveForTesting = nil
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.bootstrapInProcess(initialPreference: "en")
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+            LocalizationManager.bootstrapInProcess(initialPreference: "en")
+        }
         for suite in isolatedDefaultSuites {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
+        isolation = nil
         super.tearDown()
     }
 

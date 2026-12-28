@@ -131,13 +131,15 @@ final class Round27SharedAndQuickLookTests: XCTestCase {
         SafePasteboard.writerOverride = nil
         R27GitHubProtocol.handler = nil
         R27AttachmentProtocol.reset()
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.apply(languageCode: "en")
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+            LocalizationManager.apply(languageCode: "en")
+        }
         for suite in isolatedDefaultSuites {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

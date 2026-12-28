@@ -1480,37 +1480,45 @@ TXT
   [ "$zip_verify_rc" -eq 125 ] && zip_unresolved=1
  fi
  unset FLUX_PKG_UNRESOLVED_PGID_FILE
+ # R46 F-23: Run the bounded packaging ownership recheck on BOTH fallback ZIP success and failure
+ # outcomes (mirroring diagnose-update.sh) so an unresolved summary/packaging worker PGID ledger
+ # and preserved work path are never deleted when a fallback ZIP succeeds!
+ local zip_cleanup_safe=1
+ if [ "$zip_unresolved" -eq 1 ]; then
+  if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
+    my ($pf) = @ARGV;
+    open(my $fh, "<", $pf) or exit 1;
+    my @pgids = grep { /^\d+$/ && $_ > 0 } map { s/^\s+|\s+$//gr } <$fh>;
+    close($fh);
+    exit 1 unless @pgids;
+    my $dl = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+    while (1) {
+      my $any = 0;
+      for my $pg (@pgids) {
+        $! = 0;
+        if (kill(0, -$pg) > 0 || $! == POSIX::EPERM) { $any = 1; last; }
+      }
+      exit 0 unless $any;
+      exit 1 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
+      sleep 0.02;
+    }
+  ' -- "$pkg_pgid_file"; then
+   zip_cleanup_safe=0
+  fi
+ fi
  if [ "$zip_create_rc" -eq 0 ] && [ "$zip_verify_rc" -eq 0 ] && [ "$(mono_now_ms)" -le "$pkg_dl_ms" ] && /bin/mv -f "$zip_tmp" "$output/shareable.zip";then
-  /bin/rm -f "$pkg_pgid_file"
+  if [ "$zip_cleanup_safe" -eq 1 ]; then
+   /bin/rm -f "$pkg_pgid_file"
+  else
+   printf 'archive-preserved-pgids=%s\n' "$pkg_pgid_file" >> "$raw/archive-health.txt"
+   printf '\nSummary/packaging worker ownership remains unresolved; preserved %s (see %s).\n' "$pkg_pgid_file" "$raw/archive-health.txt" >&2
+  fi
   drain_unresolved_captures "$raw/archive-health.txt"
   printf '\nPrepared, not sent: %s/shareable.zip\nInspect %s/shareable before attaching it. Do not upload raw/.\n' "$output" "$output"
  else
   drain_unresolved_captures "$raw/archive-health.txt"
   archive_failed=1
   /bin/rm -f "$output/shareable.zip"
-  local zip_cleanup_safe=1
-  if [ "$zip_unresolved" -eq 1 ]; then
-   if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
-     my ($pf) = @ARGV;
-     open(my $fh, "<", $pf) or exit 1;
-     my @pgids = grep { /^\d+$/ && $_ > 0 } map { s/^\s+|\s+$//gr } <$fh>;
-     close($fh);
-     exit 1 unless @pgids;
-     my $dl = clock_gettime(CLOCK_MONOTONIC) + 0.5;
-     while (1) {
-       my $any = 0;
-       for my $pg (@pgids) {
-         $! = 0;
-         if (kill(0, -$pg) > 0 || $! == POSIX::EPERM) { $any = 1; last; }
-       }
-       exit 0 unless $any;
-       exit 1 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
-       sleep 0.02;
-     }
-   ' -- "$pkg_pgid_file"; then
-    zip_cleanup_safe=0
-   fi
-  fi
   if [ "$zip_cleanup_safe" -eq 1 ]; then
    /bin/rm -f "$zip_tmp" "$pkg_pgid_file"
   else

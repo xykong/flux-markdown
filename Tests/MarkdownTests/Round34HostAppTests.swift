@@ -105,13 +105,16 @@ final class Round34HostAppTests: XCTestCase {
         DocumentOpenSupport.resolverForTesting = nil
         AppDelegate.resetRequestedURLOpenSequencesForTesting()
         AppDelegate.presentOpenFailureForTesting = nil
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.apply(languageCode: "en")
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+            LocalizationManager.apply(languageCode: "en")
+        }
         for suite in isolatedSuites {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
+        isolation = nil
         super.tearDown()
     }
 

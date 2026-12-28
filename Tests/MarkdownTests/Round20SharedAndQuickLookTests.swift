@@ -75,13 +75,15 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
         ErrorFeedback.showFollowUp = nil
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         PendingDirectFeedbackRegistration.readFileDataForTesting = nil
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.apply(languageCode: "en")
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+            LocalizationManager.apply(languageCode: "en")
+        }
         for suite in isolatedDefaultSuites {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

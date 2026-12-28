@@ -65,7 +65,9 @@ final class Round45HostAppTests: XCTestCase {
         }
         openedMaterialWindows.removeAll()
         resetAllHostHooks()
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
         isolation?.tearDown()
         isolation = nil
         super.tearDown()

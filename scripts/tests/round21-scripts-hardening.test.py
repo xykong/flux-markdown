@@ -276,7 +276,20 @@ class Round21ScriptsHardeningTests(unittest.TestCase):
                 src = make_disposable_app(tmp / 'src/FluxMarkdown.app', marker='new')
                 prev_stage = apps / '.flux-install.prev'
                 prev_stage.mkdir()
-                (prev_stage / 'sentinel.txt').write_text('keep-me', encoding='utf-8')
+                stage_sentinel = prev_stage / 'editor-state-before.json'
+                stage_sentinel.write_text('{"keep":"me"}\n', encoding='utf-8')
+                stage_st = os.lstat(prev_stage)
+                stage_id = f'{stage_st.st_dev}:{stage_st.st_ino}'
+                # R46 F-32: Construct a valid recoverable schema-2 journal (with backup, backup_id,
+                # stage_dir_id, user_uid, and real committed target) and contend the REAL
+                # `.flux-install.flock` lock file so `contended_lock` actually exercises lock
+                # contention, then verify releasing the lock lets the identical fixture recover!
+                target_app = make_disposable_app(apps / 'FluxMarkdown.app', marker='committed-prev')
+                tgt_st = os.lstat(target_app)
+                tgt_id = f'{tgt_st.st_dev}:{tgt_st.st_ino}'
+                backup_app = make_disposable_app(prev_stage / 'previous.app', marker='prior-backup')
+                bak_st = os.lstat(backup_app)
+                bak_id = f'{bak_st.st_dev}:{bak_st.st_ino}'
 
                 txn = apps / '.flux-install.txn.json'
                 schema_ver = 99 if mode == 'newer_schema' else 2
@@ -284,42 +297,67 @@ class Round21ScriptsHardeningTests(unittest.TestCase):
                     'schema_version': schema_ver,
                     'writer': 'vendor',
                     'phase': 'committed',
-                    'target': str(apps / 'FluxMarkdown.app'),
-                    'staged_id': '999:888',
+                    'target': str(target_app),
+                    'backup': str(backup_app),
+                    'backup_id': bak_id,
+                    'staged': str(prev_stage / 'FluxMarkdown.app'),
+                    'staged_id': tgt_id,
                     'stage_dir': str(prev_stage),
+                    'stage_dir_id': stage_id,
+                    'user_uid': os.getuid(),
                 }, indent=2) + '\n'
                 txn.write_text(raw_txn, encoding='utf-8')
 
                 lock_fh = None
+                env = clean_git_env(
+                    HOME=str(tmp / 'home'),
+                    FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user.flock'),
+                    FLUX_INSTALL_LOCK_TIMEOUT='0.3',
+                    FLUX_LSREGISTER_BIN=str(tools / 'lsregister'),
+                    FLUX_PLUGINKIT_BIN=str(tools / 'pluginkit'),
+                    FLUX_QLMANAGE_BIN=str(tools / 'qlmanage'),
+                    FLUX_DEFAULTS_BIN=str(tools / 'defaults'),
+                    PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin',
+                )
                 try:
                     if mode == 'contended_lock':
-                        lock_path = apps / '.flux-install.lock'
-                        lock_fh = open(lock_path, 'w+')
+                        lock_path = apps / '.flux-install.flock'
+                        lock_fh = open(lock_path, 'a+b')
                         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    env = clean_git_env(
-                        HOME=str(tmp / 'home'),
-                        FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user.flock'),
-                        FLUX_INSTALL_LOCK_TIMEOUT='0.3',
-                        FLUX_LSREGISTER_BIN=str(tools / 'lsregister'),
-                        FLUX_PLUGINKIT_BIN=str(tools / 'pluginkit'),
-                        FLUX_QLMANAGE_BIN=str(tools / 'qlmanage'),
-                        FLUX_DEFAULTS_BIN=str(tools / 'defaults'),
-                        PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin',
-                    )
                     res = subprocess.run(
                         ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'),
                          '--source', str(src), '--appdir', str(apps)],
                         env=env, capture_output=True, text=True, timeout=20,
                     )
                     self.assertNotEqual(res.returncode, 0, f'B21-01 ({mode}): must fail nonzero')
+                    if mode == 'contended_lock':
+                        self.assertRegex(
+                            res.stderr.lower(),
+                            r'another fluxmarkdown installation|timed out|lock',
+                            f'R46 F-32: contended_lock must fail specifically on lock contention, got: {res.stderr}',
+                        )
                     self.assertTrue(txn.is_file(), f'B21-01 ({mode}): existing committed journal MUST survive')
                     self.assertEqual(txn.read_text(encoding='utf-8'), raw_txn, f'B21-01 ({mode}): journal bytes must be identical')
-                    self.assertEqual((prev_stage / 'sentinel.txt').read_text(encoding='utf-8'), 'keep-me',
+                    self.assertEqual(stage_sentinel.read_text(encoding='utf-8'), '{"keep":"me"}\n',
                                      f'B21-01 ({mode}): previous stage directory must remain untouched')
                 finally:
                     if lock_fh is not None:
                         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
                         lock_fh.close()
+                # Positive control for contended_lock: once the real `.flux-install.flock` is
+                # released, the identical fixture enters recovery and completes cleanly!
+                if mode == 'contended_lock':
+                    res_ok = subprocess.run(
+                        ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'),
+                         '--source', str(src), '--appdir', str(apps)],
+                        env=env, capture_output=True, text=True, timeout=25,
+                    )
+                    self.assertEqual(
+                        res_ok.returncode, 0,
+                        f'R46 F-32 positive control: identical fixture must recover once lock is released:\n{res_ok.stdout}\n{res_ok.stderr}',
+                    )
+                    self.assertFalse(prev_stage.exists(), 'Recovered committed stage directory should be cleaned after lock release')
+                    self.assertEqual((apps / 'FluxMarkdown.app/Contents/Resources/marker.txt').read_text(encoding='utf-8'), 'new')
 
     # MARK: - B21-02 (P1) & B21-06 (P2): Terminal live rollback record before cleanup + verified pre-swap checkpoint
 

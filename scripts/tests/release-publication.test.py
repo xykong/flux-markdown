@@ -446,6 +446,30 @@ raise SystemExit(99)
         tag_ref = self.tag_commit
         class _FeedHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path.startswith('/releases/download/'):
+                    parts = [p for p in self.path.split('/') if p]
+                    asset_name = parts[-1] if parts else ''
+                    # R46 F-09: Serve mock public release assets from mock_remote_assets/ unless
+                    # a test explicitly injects a failure status via mock_public_asset_status.json.
+                    override_f = root_ref / 'mock_public_asset_status.json'
+                    if override_f.is_file():
+                        ov = json.loads(override_f.read_text(encoding='utf-8'))
+                        if asset_name in ov:
+                            self.send_response(int(ov[asset_name]))
+                            self.end_headers()
+                            return
+                    asset_path = root_ref / 'mock_remote_assets' / asset_name
+                    if asset_path.is_file():
+                        body = asset_path.read_bytes()
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'application/octet-stream')
+                        self.send_header('Content-Length', str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+                    return
                 oid_file = root_ref / 'mock_remote_master_oid'
                 ref = oid_file.read_text(encoding='utf-8').strip() if oid_file.is_file() else tag_ref
                 try:
@@ -472,6 +496,9 @@ args=()
 for a in "$@"; do
   if [ "$a" = "https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml" ]; then
     args+=("http://127.0.0.1:{feed_port}/appcast.xml")
+  elif [[ "$a" == https://github.com/xykong/flux-markdown/releases/download/* ]]; then
+    rel="${{a#https://github.com/xykong/flux-markdown}}"
+    args+=("http://127.0.0.1:{feed_port}${{rel}}")
   else
     args+=("$a")
   fi
@@ -551,12 +578,17 @@ exec /usr/bin/curl "${{args[@]}}"
                 quiesced = _reap_group(proc, pgid) if _group_alive(pgid) else True
                 return subprocess.CompletedProcess(cmd, 124 if quiesced else 125, out or '', (err or '') + '\n[test-runner-timeout]\n')
             if _group_alive(pgid):
-                gd = time.monotonic() + 0.15
+                # R46 F-36: Cap post-exit natural grace by the remaining monotonic budget and
+                # recheck deadline AFTER drain so a late child never masks a deadline miss!
+                gd = min(deadline, time.monotonic() + 0.15)
                 while _group_alive(pgid) and time.monotonic() < gd:
                     time.sleep(0.02)
                 if _group_alive(pgid):
-                    _reap_group(proc, pgid)
-                    return subprocess.CompletedProcess(cmd, 125, out or '', (err or '') + '\n[test-runner-lingering-group]\n')
+                    quiesced = _reap_group(proc, pgid)
+                    timed_out_code = 124 if (quiesced and time.monotonic() >= deadline) else 125
+                    return subprocess.CompletedProcess(cmd, timed_out_code, out or '', (err or '') + '\n[test-runner-lingering-group]\n')
+            if time.monotonic() > deadline:
+                return subprocess.CompletedProcess(cmd, 124, out or '', (err or '') + '\n[test-runner-timeout]\n')
             return subprocess.CompletedProcess(cmd, proc.returncode, out or '', err or '')
         except subprocess.TimeoutExpired:
             quiesced = _reap_group(proc, pgid)
@@ -976,11 +1008,9 @@ exec /usr/bin/curl "${{args[@]}}"
             encoding='utf-8',
         )
         (p203_bin / 'git').chmod(0o755)
-        env_p203 = dict(self.env, PATH=f"{p203_bin}:{self.env['PATH']}")
-        res_p203 = subprocess.run(
-            ['/bin/bash', 'scripts/publish-release.sh'],
-            cwd=self.root, env=env_p203, text=True, capture_output=True
-        )
+        # R46 F-33: Route both p203 and p204 PATH-override runs through `self.run_publish(...)`
+        # so the suite's monotonic deadline and process-group watchdog protect every test!
+        res_p203 = self.run_publish(extra_env={'PATH': f"{p203_bin}:{self.env['PATH']}"})
         self.assertNotEqual(res_p203.returncode, 0, 'Post-download draft rename/mutation must abort before PATCH')
         self.assertIn('tag_name mismatch', res_p203.stderr)
         self.assertNotIn('-X PATCH', (self.root / 'gh.log').read_text(encoding='utf-8'))
@@ -1000,11 +1030,7 @@ exec /usr/bin/curl "${{args[@]}}"
             encoding='utf-8',
         )
         (p204_bin / 'gh').chmod(0o755)
-        env_p204 = dict(self.env, PATH=f"{p204_bin}:{self.env['PATH']}")
-        res_p204 = subprocess.run(
-            ['/bin/bash', 'scripts/publish-release.sh'],
-            cwd=self.root, env=env_p204, text=True, capture_output=True
-        )
+        res_p204 = self.run_publish(extra_env={'PATH': f"{p204_bin}:{self.env['PATH']}"})
         self.assertNotEqual(res_p204.returncode, 0, 'Mutated target appcast.xml item must abort before commit/push')
         self.assertIn('appcast.xml changed after preflight validation', res_p204.stderr)
 

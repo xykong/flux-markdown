@@ -128,7 +128,9 @@ final class Round10HostAppTests: XCTestCase {
         FeedbackAttachmentJob.directoryOverride = nil
         FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
         ErrorFeedback.alertPresenterForTesting = nil
-        LocalizationManager.resetForTesting()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
         for suite in userDefaultsSuites {
             UserDefaults.standard.removePersistentDomain(forName: suite)
         }

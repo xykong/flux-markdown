@@ -24,15 +24,10 @@ RUN_START_EPOCH=$(/bin/date +%s)
 
 LOG_BIN="${FLUX_LOG_BIN:-/usr/bin/log}"
 QLMANAGE_BIN="${FLUX_QLMANAGE_BIN:-qlmanage}"
-# B12-41 & R43 F-26: Validate FLUX_LOG_WAIT_TICKS up front using bounded lexical length (1-4 decimal
-# digits, 1..3600) BEFORE integer comparison so 64-bit overflowing digit strings never bypass checks!
-LOG_WAIT_TICKS="${FLUX_LOG_WAIT_TICKS:-75}"
-if ! [[ "$LOG_WAIT_TICKS" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$LOG_WAIT_TICKS" -gt 3600 ]; then
-    echo "❌ Invalid FLUX_LOG_WAIT_TICKS ('$LOG_WAIT_TICKS'): must be a positive integer between 1 and 3600." >&2
-    exit 2
-fi
-# R44 F-21: Validate FLUX_TRUNCATION_PREVIEW_WAIT up front (finite bounded seconds in (0, 60])
-# BEFORE starting either helper so an excessive or non-numeric delay never launches or stalls!
+# R44 F-21 & R46 F-24: Validate FLUX_TRUNCATION_PREVIEW_WAIT up front (finite bounded seconds in
+# (0, 60]) BEFORE starting either helper, and dynamically derive default log duration, preview
+# supervisor ceiling, log supervisor ceiling, and log wait ticks from the preview window plus
+# attachment (2s) and shutdown margins so valid long waits up to 60s never outlive either helper!
 PREVIEW_WAIT_RAW="${FLUX_TRUNCATION_PREVIEW_WAIT:-5}"
 PREVIEW_WAIT_MS=$(/usr/bin/perl -e '
     use strict;
@@ -48,6 +43,37 @@ PREVIEW_WAIT_MS=$(/usr/bin/perl -e '
     echo "❌ Invalid FLUX_TRUNCATION_PREVIEW_WAIT ('$PREVIEW_WAIT_RAW'): must be a finite number in (0, 60] seconds." >&2
     exit 2
 }
+PREVIEW_WAIT_CEIL_SEC=$(( (PREVIEW_WAIT_MS + 999) / 1000 ))
+DEFAULT_LOG_TIMEOUT_SEC=$(( PREVIEW_WAIT_CEIL_SEC + 5 ))
+if [ "$DEFAULT_LOG_TIMEOUT_SEC" -lt 10 ]; then
+    DEFAULT_LOG_TIMEOUT_SEC=10
+fi
+LOG_TIMEOUT_SEC="${FLUX_TRUNCATION_LOG_TIMEOUT:-$DEFAULT_LOG_TIMEOUT_SEC}"
+if ! [[ "$LOG_TIMEOUT_SEC" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$LOG_TIMEOUT_SEC" -gt 180 ]; then
+    echo "❌ Invalid FLUX_TRUNCATION_LOG_TIMEOUT ('$LOG_TIMEOUT_SEC'): must be a positive integer between 1 and 180." >&2
+    exit 2
+fi
+DEFAULT_QL_MAX_LIFE=$(( PREVIEW_WAIT_CEIL_SEC + 10 ))
+if [ "$DEFAULT_QL_MAX_LIFE" -lt 15 ]; then
+    DEFAULT_QL_MAX_LIFE=15
+fi
+DEFAULT_LOG_MAX_LIFE=$(( LOG_TIMEOUT_SEC + 15 ))
+if [ "$DEFAULT_LOG_MAX_LIFE" -lt 25 ]; then
+    DEFAULT_LOG_MAX_LIFE=25
+fi
+QL_MAX_LIFE_SEC="${FLUX_TRUNCATION_QL_MAX_LIFE:-$DEFAULT_QL_MAX_LIFE}"
+LOG_MAX_LIFE_SEC="${FLUX_TRUNCATION_LOG_MAX_LIFE:-$DEFAULT_LOG_MAX_LIFE}"
+DEFAULT_LOG_WAIT_TICKS=$(( (LOG_TIMEOUT_SEC + 5) * 5 ))
+if [ "$DEFAULT_LOG_WAIT_TICKS" -lt 75 ]; then
+    DEFAULT_LOG_WAIT_TICKS=75
+fi
+# B12-41 & R43 F-26: Validate FLUX_LOG_WAIT_TICKS up front using bounded lexical length (1-4 decimal
+# digits, 1..3600) BEFORE integer comparison so 64-bit overflowing digit strings never bypass checks!
+LOG_WAIT_TICKS="${FLUX_LOG_WAIT_TICKS:-$DEFAULT_LOG_WAIT_TICKS}"
+if ! [[ "$LOG_WAIT_TICKS" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$LOG_WAIT_TICKS" -gt 3600 ]; then
+    echo "❌ Invalid FLUX_LOG_WAIT_TICKS ('$LOG_WAIT_TICKS'): must be a positive integer between 1 and 3600." >&2
+    exit 2
+fi
 WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-truncation-verify.XXXXXX")
 PROBE_FILE="$WORK_DIR/flux-quicklook-probe-${PROBE_TOKEN}.${PROBE_EXT}"
 LOG_FILE="$WORK_DIR/stream.log"
@@ -677,9 +703,9 @@ if [ "$PROBE_FILE_SIZE" -le "$EXPECTED_READ_LIMIT" ]; then
     exit 1
 fi
 
-echo "Starting log stream for token $PROBE_TOKEN..."
-start_supervised_child "$LOG_STOP_FILE" "${FLUX_TRUNCATION_LOG_MAX_LIFE:-25}" "$LOG_FILE" "$LOG_ERR" \
-    "$LOG_BIN" stream --predicate "subsystem == \"com.markdownquicklook.app\" AND category == \"MarkdownPreview\" AND eventMessage CONTAINS \"$PROBE_TOKEN\"" --style compact --timeout 10
+echo "Starting log stream for token $PROBE_TOKEN (timeout=${LOG_TIMEOUT_SEC}s)..."
+start_supervised_child "$LOG_STOP_FILE" "$LOG_MAX_LIFE_SEC" "$LOG_FILE" "$LOG_ERR" \
+    "$LOG_BIN" stream --predicate "subsystem == \"com.markdownquicklook.app\" AND category == \"MarkdownPreview\" AND eventMessage CONTAINS \"$PROBE_TOKEN\"" --style compact --timeout "$LOG_TIMEOUT_SEC"
 LOG_PID=$!
 LOG_LSTART=$(pid_lstart_retry "$LOG_PID" 600)
 
@@ -699,7 +725,7 @@ if ! kill -0 "$LOG_PID" 2>/dev/null; then
 fi
 
 echo "Triggering QuickLook for probe copy $PROBE_FILE (expected readLimit=$EXPECTED_READ_LIMIT)..."
-start_supervised_child "$QL_STOP_FILE" "${FLUX_TRUNCATION_QL_MAX_LIFE:-15}" "/dev/null" "$QL_ERR" \
+start_supervised_child "$QL_STOP_FILE" "$QL_MAX_LIFE_SEC" "/dev/null" "$QL_ERR" \
     "$QLMANAGE_BIN" -p "$PROBE_FILE"
 QL_PID=$!
 QL_LSTART=$(pid_lstart_retry "$QL_PID" 600)

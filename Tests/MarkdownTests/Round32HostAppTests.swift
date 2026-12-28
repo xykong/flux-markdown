@@ -93,13 +93,16 @@ final class Round32HostAppTests: XCTestCase {
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.apply(languageCode: "en")
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+            LocalizationManager.apply(languageCode: "en")
+        }
         for suite in isolatedSuites {
             UserDefaults().removePersistentDomain(forName: suite)
         }
         isolatedSuites.removeAll()
-        isolation.tearDown()
+        isolation?.tearDown()
+        isolation = nil
         super.tearDown()
     }
 

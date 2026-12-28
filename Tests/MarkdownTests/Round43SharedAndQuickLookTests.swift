@@ -72,8 +72,10 @@ final class Round43SharedAndQuickLookTests: XCTestCase {
         ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
         ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
         ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        isolation.tearDown()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

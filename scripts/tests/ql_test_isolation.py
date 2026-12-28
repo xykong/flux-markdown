@@ -22,10 +22,11 @@ from pathlib import Path
 # writable barrier/hook paths (such as `FLUX_TEST_ROLLBACK_DELETE_READY_FILE`) can never truncate
 # or signal files outside a test fixture.
 QL_ISOLATED_ENV_PREFIXES = ("FLUX_QL_USER_", "FLUX_QL_NATIVE_", "FLUX_TEST_")
-# R44 F-03: Never inherit developer default-editor opt-ins into isolated installer tests unless
-# explicitly passed via `overrides`.
+# R44 F-03 & R46 F-04: Never inherit developer default-editor opt-ins or contention-signal
+# output paths into isolated installer tests unless explicitly passed via `overrides`.
 QL_STRIPPED_EXACT_ENV_KEYS = frozenset({
     "FLUX_SET_DEFAULT_EDITOR",
+    "FLUX_LOCK_CONTENTION_FILE",
 })
 
 

@@ -106,14 +106,14 @@ function collectTargets(text) {
         const href = child.attrGet('href');
         if (typeof href === 'string' && href.trim()) {
           const trimmed = href.trim();
-          targets.push({ href: trimmed, line: curLine });
+          targets.push({ href: trimmed, line: curLine, isImage: false });
           resolvedHrefs.add(trimmed);
         }
       } else if (child.type === 'image') {
         const src = child.attrGet('src');
         if (typeof src === 'string' && src.trim()) {
           const trimmed = src.trim();
-          targets.push({ href: trimmed, line: curLine });
+          targets.push({ href: trimmed, line: curLine, isImage: true });
           resolvedHrefs.add(trimmed);
         }
         // B32-29: Markdown renders image children only as plain `alt="..."` text, never as live
@@ -137,14 +137,14 @@ function collectTargets(text) {
         const href = tok.attrGet('href');
         if (typeof href === 'string' && href.trim()) {
           const trimmed = href.trim();
-          targets.push({ href: trimmed, line: tokLine });
+          targets.push({ href: trimmed, line: tokLine, isImage: false });
           resolvedHrefs.add(trimmed);
         }
       } else if (tok.type === 'image') {
         const src = tok.attrGet('src');
         if (typeof src === 'string' && src.trim()) {
           const trimmed = src.trim();
-          targets.push({ href: trimmed, line: tokLine });
+          targets.push({ href: trimmed, line: tokLine, isImage: true });
           resolvedHrefs.add(trimmed);
         }
         continue;
@@ -163,7 +163,7 @@ function collectTargets(text) {
         // B33-39: Only emit fallback locationless definition entry when no resolved use already
         // validated that target at its use-site line (still validates unused definitions!).
         if (!resolvedHrefs.has(refHref)) {
-          targets.push({ href: refHref, line: null });
+          targets.push({ href: refHref, line: null, isImage: false });
         }
       }
     }
@@ -228,8 +228,10 @@ for (const filePath of files) {
   const baseDir = path.dirname(filePath);
   const seen = new Set();
 
-  for (const { href, line } of collectTargets(text)) {
-    const dedupKey = `${line ?? ''}:${href}`;
+  for (const { href, line, isImage } of collectTargets(text)) {
+    // R46 F-37: Preserve image vs link kind through deduplication so an image targeting a directory
+    // on the same line as a valid link to that directory is still rejected as IMAGE NOT A FILE!
+    const dedupKey = `${line ?? ''}:${isImage ? 'img' : 'link'}:${href}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
 
@@ -264,6 +266,16 @@ for (const filePath of files) {
       if (escapesRepo) {
         process.stderr.write(`[link-check] OUTSIDE REPO: ${loc} -> ${href}\n`);
         failures++;
+      } else if (isImage) {
+        if (requiresDir || !trackedFiles.has(normTarget)) {
+          const kind = (requiresDir || trackedDirs.has(normTarget)) ? 'IMAGE NOT A FILE' : 'MISSING (UNTRACKED)';
+          process.stderr.write(`[link-check] ${kind}: ${loc} -> ${href}\n`);
+          failures++;
+        } else if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+          const kind = fs.existsSync(candidate) ? 'IMAGE NOT A FILE' : 'MISSING IN WORKING TREE';
+          process.stderr.write(`[link-check] ${kind}: ${loc} -> ${href}\n`);
+          failures++;
+        }
       } else if (requiresDir) {
         if (!trackedDirs.has(normTarget)) {
           const kind = trackedFiles.has(normTarget) ? 'NOT A DIRECTORY' : 'MISSING (UNTRACKED)';
@@ -287,6 +299,12 @@ for (const filePath of files) {
         const loc = line ? `${relDisplay}:${line}` : relDisplay;
         process.stderr.write(`[link-check] MISSING: ${loc} -> ${href}\n`);
         failures++;
+      } else if (isImage) {
+        if (requiresDir || !fs.statSync(candidate).isFile()) {
+          const loc = line ? `${relDisplay}:${line}` : relDisplay;
+          process.stderr.write(`[link-check] IMAGE NOT A FILE: ${loc} -> ${href}\n`);
+          failures++;
+        }
       } else if (requiresDir && !fs.statSync(candidate).isDirectory()) {
         const loc = line ? `${relDisplay}:${line}` : relDisplay;
         process.stderr.write(`[link-check] NOT A DIRECTORY: ${loc} -> ${href}\n`);

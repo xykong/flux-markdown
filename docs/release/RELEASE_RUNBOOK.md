@@ -118,6 +118,7 @@ fi
 - **`publish_rc=2`（仅当匹配的交接文件 `../homebrew-tap/.flux-cask-pending-v<version>.json` 存在）**：非交互模式已准备 cask 修改但等待受保护续跑；确认 `../homebrew-tap` 仅有本版对应改动后，使用下方 `--resume-manual` 与优化安全核验脚本完成闭环。
 - **`publish_rc=3`**：本地 tap 已存在匹配的已验证提交但尚未推送/回读；先核对 `git -C ../homebrew-tap log -n 2` 与远端 `origin/master`，完成推送后重新运行发布脚本回读闭环（不要在无交接文件时重复 `--resume-manual`）。
 - **`publish_rc=4` 或 `publish_rc=5`**：远端分叉或预检失败（例如版本/校验不匹配，尚未生成交接文件）；先排查实际分叉或版本不一致原因，解决后再重试，不要盲目调用 `--resume-manual`。
+- **`publish_rc=6`（`pending-manual-finalization`）**：远端两个 cask 已推送并校验一致，但匹配的交接文件 `../homebrew-tap/.flux-cask-pending-v<version>.json` 仍待写入验证回执与检查点最终化；**不要重新推送**，请直接运行下方按版本绑定的 `./scripts/update-homebrew-cask.sh --resume-manual <version>` 与 `verify-release-correction.py verify-homebrew` 完成闭环并安全清理交接文件。
 
 仅在确认目标版本号 `release_version` 且对应交接文件 `../homebrew-tap/.flux-cask-pending-v${release_version}.json` 存在时执行以下受保护续跑与独立回读核验（校验使用优化安全的 `scripts/verify-release-correction.py`，不受 `PYTHONOPTIMIZE=1` 影响，且始终绑定目标版本 manifest 内的 DMG 而非共享 `build/artifacts/FluxMarkdown.dmg`）：
 
@@ -303,6 +304,7 @@ python3 scripts/verify-release-correction.py verify-release-readback --dir "$cor
 | GitHub/Sparkle 已成功，Homebrew 返回退出 2 且存在对应交接文件 | 确认 `../homebrew-tap/.flux-cask-pending-v<version>.json` 存在后，按 C 节运行 `./scripts/update-homebrew-cask.sh --resume-manual <version>` 与 `verify-release-correction.py verify-homebrew` |
 | GitHub/Sparkle 已成功，Homebrew 返回退出 3（本地已有匹配提交待推送） | 核对 `../homebrew-tap` 本地提交与远端状态，完成推送后按当前版本执行 `./scripts/publish-release.sh --expected-version <version>`（或历史版本已具备 `homebrew-verified-v<version>.json` 时执行 `./scripts/publish-release.sh --finalize-homebrew <version>`）回读闭环；不盲目调用 `--resume-manual` |
 | GitHub/Sparkle 已成功，Homebrew 返回退出 4 或 5（远端分叉或预检失败） | 此时无待续跑交接文件；先解决 tap 分叉或版本/校验不匹配，再重试更新并回读 |
+| GitHub/Sparkle 已成功，Homebrew 返回退出 6（`pending-manual-finalization`，远端已推送但交接/检查点待最终化） | 无需再次推送；确认 `../homebrew-tap/.flux-cask-pending-v<version>.json` 存在后，按 C 节运行按版本绑定的 `./scripts/update-homebrew-cask.sh --resume-manual <version>` 与 `verify-release-correction.py verify-homebrew`，核验回执、检查点与交接文件安全清理 |
 | 缺少签名工具或密钥 | 修复实际签名条件；不跳过 Sparkle 后宣布成功 |
 | notes 或附件与 manifest 不一致 | 保留现场并调查；不重写 manifest 让错误产物通过 |
 | 已公开附件不一致 | 停止，报告具体差异；不覆盖附件或删除标签重来 |

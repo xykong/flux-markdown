@@ -75,13 +75,15 @@ final class Round19HostAppTests: XCTestCase {
     override func tearDown() {
         resetAllStaticHooks()
         R19MockURLProtocol.handler = nil
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
         if let priorLedgerEnv {
             setenv("FLUX_QL_CHANGE_LEDGER", priorLedgerEnv, 1)
         } else {
             unsetenv("FLUX_QL_CHANGE_LEDGER")
         }
-        isolation.tearDown()
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }

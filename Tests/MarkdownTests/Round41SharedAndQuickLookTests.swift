@@ -104,8 +104,10 @@ final class Round41SharedAndQuickLookTests: XCTestCase {
         IncidentNotice.revealActivateViewerForTesting = nil
         IncidentNotice.revealOpenFolderForTesting = nil
         IncidentNotice.revealCopyTextWriterForTesting = nil
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        isolation.tearDown()
+        if let defaults = isolation?.defaults {
+            LocalizationManager.resetForTesting(defaults: defaults)
+        }
+        isolation?.tearDown()
         isolation = nil
         super.tearDown()
     }
