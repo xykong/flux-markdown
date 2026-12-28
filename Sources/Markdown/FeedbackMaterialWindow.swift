@@ -7977,8 +7977,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     keepCurrentDraft.customDiagnostics = ownerSnap.customDiagnostics
                     GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(
                         from: keepCurrentDraft,
-                        statusKeyOverride: keepCurrentKey
+                        statusKeyOverride: keepCurrentKey,
+                        deferCompletionForDamagedSibling: !unreadableNames.isEmpty
                     )
+                    if !unreadableNames.isEmpty {
+                        GeneralFeedbackDraftStore.shared.markRecoveredDraftRequiresVersionChoice(
+                            for: id,
+                            versionCount: max(1, restoredItems.count),
+                            hasDamagedSibling: true
+                        )
+                    }
                     return
                 }
 
@@ -8252,7 +8260,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         parentSyncDraft.diagnosticsContentRevision = ownerSnap.diagnosticsContentRevision
                         parentSyncDraft.userEditedDiagnostics = ownerSnap.userEditedDiagnostics
                         parentSyncDraft.customDiagnostics = ownerSnap.customDiagnostics
-                        GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(from: parentSyncDraft)
+                        GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(
+                            from: parentSyncDraft,
+                            deferCompletionForDamagedSibling: !unreadableNames.isEmpty
+                        )
+                        if !unreadableNames.isEmpty {
+                            GeneralFeedbackDraftStore.shared.markRecoveredDraftRequiresVersionChoice(
+                                for: id,
+                                versionCount: 1,
+                                hasDamagedSibling: true
+                            )
+                        }
                         return localEditsChanged
                     }
 
@@ -8725,18 +8743,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     .filter { $0.offset != chosenIndex }
                     .map { $0.element }
 
-                // H26-12, H28-11 & R48 Host F-02: Preserve explicit session diagnostics opt-out
-                // across EVERY restore selection, replace provisional metadata with the chosen
-                // version's matching notes & diagnostics, and keep the parent recovery gate active
-                // when retry auto-adopts a sole readable copy while a damaged sibling still remains
-                // unreadable on disk (without locking explicit user selection among 2+ versions).
+                // H26-12, H28-11, R48 Host F-02 & R49 Host F-01: Preserve explicit session
+                // diagnostics opt-out across EVERY restore selection, replace provisional metadata
+                // with the chosen version's matching notes & diagnostics, and keep the parent
+                // recovery gate active whenever any damaged sibling remains unreadable on disk.
                 let preserveSessionDiagToggle = self.sessionDiagnosticsToggleModified
-                let deferForSingleReadableWithDamagedSibling = remainingDistinct.isEmpty && !unreadableNames.isEmpty
+                let deferForDamagedSibling = !unreadableNames.isEmpty
                 self.adoptLoadedSpillState(
                     chosenItem.state,
                     preserveLiveDiagToggle: preserveSessionDiagToggle,
                     replaceProvisionalMetadata: true,
-                    deferCompletionForDamagedSibling: deferForSingleReadableWithDamagedSibling
+                    deferCompletionForDamagedSibling: deferForDamagedSibling
                 )
                 self.hasUnresolvedLocalSnapshotFromOpen = false
                 // H28-01: Replace (never accumulate!) adopted version mapping on full selection
@@ -8952,6 +8969,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.pendingPrimarySpillConflictState = remainingDistinct.first?.state
                     self.pendingSecondarySpillConflictState = remainingDistinct.count >= 2 ? remainingDistinct.last?.state : nil
                     self.presentConflictSpillRecovery(diskCount: remainingDistinct.count, hasUnsavedLocalEdit: true)
+                    if !unreadableNames.isEmpty {
+                        GeneralFeedbackDraftStore.shared.markRecoveredDraftRequiresVersionChoice(
+                            for: id,
+                            versionCount: max(2, remainingDistinct.count + 1),
+                            hasDamagedSibling: true
+                        )
+                    }
                     self.cancelPendingCloseLeavingWindowOpen()
                     self.setStatus(.key("Restored selected draft. Other saved versions remain protected on disk until resolved or discarded.", tone: .warning))
                     scheduleVerifiedDuplicateCleanup()

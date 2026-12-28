@@ -1136,6 +1136,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     static var failedSavePendingMarkerWriterForTesting: ((Data, URL) throws -> Void)? = nil
     static var failedSaveLockTimeoutForTesting: TimeInterval? = nil
     static var beforeFailedSaveIndexPublishHookForTesting: ((URL) -> Void)? = nil
+    static var afterFailedSaveIndexPublishBeforeVerifyHookForTesting: ((URL) -> Void)? = nil
     static var beforeReportWriteHookForTesting: ((URL) -> Void)? = nil
     private static let failedSaveSpillIOQueue = DispatchQueue(label: "com.xykong.Markdown.FailedReportSaveSpillIO", qos: .userInitiated)
     private nonisolated static let failedSaveInFlightLock = NSLock()
@@ -3366,8 +3367,15 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
                             for rec in missingTargetRecords {
                                 let candidates = candidatesByID[rec.id] ?? []
-                                guard !candidates.isEmpty else { continue }
                                 recordInventoryFailure(.corruptIndex, error: CocoaError(.fileReadCorruptFile))
+                                if candidates.isEmpty {
+                                    // R49 Host F-02: Never silently prune a missing-target active
+                                    // record when no surviving sibling exists; keep it in the
+                                    // index and surface incomplete inventory until explicitly resolved.
+                                    corruptedDetected = true
+                                    retainedRecordsForIndex.append(rec)
+                                    continue
+                                }
                                 for c in candidates { keptFilenames.insert(c.name) }
                                 var recovered = false
                                 if let maxAllowedBytes = Self.validatedFailedSaveReadLimit(for: rec.snapshotByteSize) {
@@ -5286,6 +5294,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let customReader = Self.failedSaveSpillReaderForTesting
         let customRemover = Self.failedSaveSpillRemoverForTesting
         let beforeIndexPublish = Self.beforeFailedSaveIndexPublishHookForTesting
+        let afterIndexPublishBeforeVerify = Self.afterFailedSaveIndexPublishBeforeVerifyHookForTesting
         let lockTimeout = Self.failedSaveLockTimeoutForTesting ?? 5.0
         let useRealLock = (customIndexReader == nil && customIndexWriter == nil)
         let effectiveRemover = customRemover ?? { try FileManager.default.removeItem(at: $0) }
@@ -5313,6 +5322,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             var committedPendingIDs: [UUID] = []
             var committedPendingByID: [UUID: (url: URL, generation: UInt64)] = [:]
             var unverifiedPendingIDs: [UUID] = []
+            var unverifiedFreshIDs = Set<UUID>()
             var indexSaved = false
             var cleanupErrors: [(URL, Error)] = []
 
@@ -5439,7 +5449,6 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 // R45 Host F-03: Verify every freshly written candidate and repaired duplicate
                 // payload STILL exists with exact expected filename, length, and SHA-256 right
                 // before publishing the index, so a vanished snapshot is never indexed as durable!
-                var unverifiedFreshIDs = Set<UUID>()
                 for candidate in candidates where payloadSucceededByEntryID[candidate.entryID] == true {
                     let stillValid = Self.verifySpillPayloadOnWorker(
                         at: candidate.targetURL,
@@ -5584,9 +5593,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 }
                 let effectiveBudgetRetiredRecords = Array(allRetiredForBudgetByName.values).sorted { $0.spilledFilename < $1.spilledFilename }
 
-                let combinedLocal = applyExtras(existingLocalRecords.filter { !unverifiedIDs.contains($0.id) && !unverifiedFreshIDs.contains($0.id) }, extras: extraRecordsByID)
-                let combinedStripped = applyExtras(existingStrippedLocalRecords.filter { !unverifiedIDs.contains($0.id) && !unverifiedFreshIDs.contains($0.id) }, extras: extraStrippedByID)
-                let committedEntries = try Self.mergeAndPublishIndexLocked(
+                var combinedLocal = applyExtras(existingLocalRecords.filter { !unverifiedIDs.contains($0.id) && !unverifiedFreshIDs.contains($0.id) }, extras: extraRecordsByID)
+                var combinedStripped = applyExtras(existingStrippedLocalRecords.filter { !unverifiedIDs.contains($0.id) && !unverifiedFreshIDs.contains($0.id) }, extras: extraStrippedByID)
+                let priorIndexData: Data? = {
+                    if let customIndexReader {
+                        return try? customIndexReader(indexURL)
+                    }
+                    guard FileManager.default.fileExists(atPath: indexURL.path) else { return nil }
+                    return try? BoundedFileReader.read(indexURL, maxBytes: maxIndexBytes, rejectSymlink: true)
+                }()
+                let priorIndexExisted = priorIndexData != nil || FileManager.default.fileExists(atPath: indexURL.path)
+                var committedEntries = try Self.mergeAndPublishIndexLocked(
                     localRecords: combinedLocal,
                     strippedLocalRecords: combinedStripped,
                     pendingUnindexedRecords: verifiedPendingList,
@@ -5602,9 +5619,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     customIndexWriter: customIndexWriter
                 )
                 indexSaved = true
-                // R45 Host F-03: Re-verify committed ID, generation, filename, length, and digest
-                // for every fresh candidate and duplicate repair AFTER index publication before
-                // removing pending markers, permitting RAM eviction, or settling recovery tokens!
+                afterIndexPublishBeforeVerify?(indexURL)
+                // R45 Host F-03 & R49 Host F-02: Re-verify committed ID, generation, filename,
+                // length, and digest for every fresh candidate and duplicate repair AFTER index
+                // publication. If any post-commit verification fails, roll back/republish the
+                // index under the lock without the unverified entry so no stale record survives!
+                var postCommitUnverifiedIDs = Set<UUID>()
                 let committedByID = Dictionary(committedEntries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
                 for candidate in candidates where payloadSucceededByEntryID[candidate.entryID] == true {
                     let expectedFilename = candidate.targetURL.lastPathComponent
@@ -5621,8 +5641,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                           ) else {
                         payloadSucceededByEntryID[candidate.entryID] = false
                         unverifiedFreshIDs.insert(candidate.entryID)
+                        postCommitUnverifiedIDs.insert(candidate.entryID)
                         if let oldURL = candidate.obsoleteURL {
                             obsoleteToRemoveAfterCommit.removeAll { $0.standardizedFileURL == oldURL.standardizedFileURL }
+                            supersededRetirementsByFilename.removeValue(forKey: oldURL.lastPathComponent)
                         }
                         continue
                     }
@@ -5651,7 +5673,79 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     if !dupCommittedValid {
                         duplicateOutcome = (dupOut.request, nil, false, false)
                         unverifiedFreshIDs.insert(dupOut.request.entryID)
+                        postCommitUnverifiedIDs.insert(dupOut.request.entryID)
                         obsoleteToRemoveAfterCommit.removeAll { $0.standardizedFileURL == dupOut.request.existingURL.standardizedFileURL }
+                        supersededRetirementsByFilename.removeValue(forKey: dupOut.request.existingURL.lastPathComponent)
+                    }
+                }
+                if !postCommitUnverifiedIDs.isEmpty {
+                    for badID in postCommitUnverifiedIDs {
+                        extraRecordsByID.removeValue(forKey: badID)
+                        extraStrippedByID.removeValue(forKey: badID)
+                        newlyWrittenUnindexed.removeValue(forKey: badID)
+                    }
+                    combinedLocal = applyExtras(
+                        existingLocalRecords.filter { !unverifiedIDs.contains($0.id) && !unverifiedFreshIDs.contains($0.id) },
+                        extras: extraRecordsByID
+                    )
+                    combinedStripped = applyExtras(
+                        existingStrippedLocalRecords.filter { !unverifiedIDs.contains($0.id) && !unverifiedFreshIDs.contains($0.id) },
+                        extras: extraStrippedByID
+                    )
+                    var rebuiltRetiredByName: [String: RetiredFailedSaveRecord] = Dictionary(
+                        retiredRecordsToPersist.map { ($0.spilledFilename, $0) },
+                        uniquingKeysWith: { a, b in b.storageGeneration > a.storageGeneration ? b : a }
+                    )
+                    for (name, target) in supersededRetirementsByFilename {
+                        if let prev = rebuiltRetiredByName[name] {
+                            if target.record.storageGeneration > prev.storageGeneration {
+                                rebuiltRetiredByName[name] = target.record
+                            }
+                        } else {
+                            rebuiltRetiredByName[name] = target.record
+                        }
+                    }
+                    let cleanBudgetRetiredRecords = Array(rebuiltRetiredByName.values).sorted { $0.spilledFilename < $1.spilledFilename }
+                    do {
+                        let rollbackWriter: (Data, URL) throws -> Void = customIndexWriter ?? { data, dest in
+                            try PrivateFileWriter.writeAtomic(data, to: dest)
+                        }
+                        if let priorIndexData {
+                            try rollbackWriter(priorIndexData, indexURL)
+                        } else if !priorIndexExisted {
+                            if FileManager.default.fileExists(atPath: indexURL.path) {
+                                try effectiveRemover(indexURL)
+                            }
+                        } else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                        let hasOtherWorkToPublish = !combinedLocal.isEmpty
+                            || !verifiedPendingList.isEmpty
+                            || !removedIDs.isEmpty
+                            || !cleanBudgetRetiredRecords.isEmpty
+                            || !retainedUnreadable.isEmpty
+                        if hasOtherWorkToPublish {
+                            committedEntries = try Self.mergeAndPublishIndexLocked(
+                                localRecords: combinedLocal,
+                                strippedLocalRecords: combinedStripped,
+                                pendingUnindexedRecords: verifiedPendingList,
+                                strippedPendingUnindexedRecords: verifiedStrippedPendingList,
+                                latestConsentOverlays: consentOverlays,
+                                retainedUnreadableRecords: retainedUnreadable,
+                                explicitlyRemovedIDs: removedIDs,
+                                additionalRetiredRecords: cleanBudgetRetiredRecords,
+                                spillDir: spillDir,
+                                indexURL: indexURL,
+                                maxIndexBytes: maxIndexBytes,
+                                customIndexReader: customIndexReader,
+                                customIndexWriter: customIndexWriter
+                            )
+                        } else {
+                            committedEntries = []
+                        }
+                    } catch {
+                        committedEntries = []
+                        indexSaved = false
                     }
                 }
                 for rec in committedEntries where !unverifiedFreshIDs.contains(rec.id) && !unverifiedIDs.contains(rec.id) {
@@ -5800,7 +5894,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
             failedEntryIDs.append(contentsOf: unverifiedPendingIDs)
             let allSpillsOK = failedEntryIDs.isEmpty
-            let effectiveIndexSaved = indexSaved && unverifiedPendingIDs.isEmpty
+            let effectiveIndexSaved = indexSaved && unverifiedPendingIDs.isEmpty && unverifiedFreshIDs.isEmpty
             let fullyDurable = allSpillsOK && effectiveIndexSaved
 
             Task { @MainActor [weak self] in
@@ -5821,6 +5915,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             }
                         }
                     }
+                }
+                if effectiveIndexSaved {
                     if self.statusKey == "Could not save recovery metadata for failed reports. Keep this window open and save a copy." {
                         self.setManagedStatusKey(nil)
                     }
@@ -5907,9 +6003,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 item.pendingUnindexedSpillURL = candidate.targetURL
                                 item.pendingUnindexedSpillGeneration = candidate.storageGeneration
                             } else {
-                                // R45 Host F-03: Payload disappeared or failed post-commit verification;
-                                // keep the retryable in-memory snapshot non-evictable until a verified write succeeds.
+                                // R45 Host F-03 & R49 Host F-02: Payload disappeared or failed post-commit
+                                // verification; keep the retryable in-memory snapshot non-evictable and
+                                // surface the recovery metadata warning until a verified write succeeds.
                                 item.hasUnrepairedBrokenSpill = true
+                                item.lastRetryErrorKey = "Could not save recovery metadata for failed reports. Keep this window open and save a copy."
                                 if item.snapshot.isEmpty {
                                     item.snapshot = candidate.snapshot
                                 }

@@ -1700,7 +1700,8 @@ enum QuickLookRegistration {
         relocatedExtensionURL: URL? = nil,
         acceptDivergentDisabledElection: Bool = false,
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
-        transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
+        transactionIDReaderForTesting: ((URL) throws -> String?)? = nil,
+        transactionStateReaderForTesting: ((URL) -> String?)? = nil
     ) -> Bool {
         reconcileInterruptedGUILedgerDetailed(
             at: ledgerURL,
@@ -1714,7 +1715,8 @@ enum QuickLookRegistration {
             relocatedExtensionURL: relocatedExtensionURL,
             acceptDivergentDisabledElection: acceptDivergentDisabledElection,
             removeLedgerProvider: removeLedgerProvider,
-            transactionIDReaderForTesting: transactionIDReaderForTesting
+            transactionIDReaderForTesting: transactionIDReaderForTesting,
+            transactionStateReaderForTesting: transactionStateReaderForTesting
         ) == .reconciled
     }
 
@@ -1730,7 +1732,8 @@ enum QuickLookRegistration {
         relocatedExtensionURL: URL? = nil,
         acceptDivergentDisabledElection: Bool = false,
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
-        transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
+        transactionIDReaderForTesting: ((URL) throws -> String?)? = nil,
+        transactionStateReaderForTesting: ((URL) -> String?)? = nil
     ) -> StartupReconciliationOutcome {
         let targetURL = ledgerURL ?? resolvedDefaultGUILedgerURL()
         // Early no-work return ONLY when `lstat` confirms ENOENT (so a clean launch creates no
@@ -1752,7 +1755,8 @@ enum QuickLookRegistration {
                 relocatedExtensionURL: relocatedExtensionURL,
                 acceptDivergentDisabledElection: acceptDivergentDisabledElection,
                 removeLedgerProvider: removeLedgerProvider,
-                transactionIDReaderForTesting: transactionIDReaderForTesting
+                transactionIDReaderForTesting: transactionIDReaderForTesting,
+                transactionStateReaderForTesting: transactionStateReaderForTesting
             )
         }) {
         case .acquired(let outcome):
@@ -1904,7 +1908,8 @@ enum QuickLookRegistration {
         relocatedExtensionURL: URL? = nil,
         acceptDivergentDisabledElection: Bool = false,
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
-        transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
+        transactionIDReaderForTesting: ((URL) throws -> String?)? = nil,
+        transactionStateReaderForTesting: ((URL) -> String?)? = nil
     ) -> StartupReconciliationOutcome {
         let loadedLedger = loadAndClassifyRepairLedger(at: targetURL)
         guard case .classified(var json, let classification, let recoveredLegacyOversized) = loadedLedger else {
@@ -2348,7 +2353,10 @@ enum QuickLookRegistration {
             var terminalDurable = false
             if let terminalData = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]),
                (try? terminalData.write(to: targetURL, options: .atomic)) != nil {
-                let stateCommitted = (readTransactionState(at: targetURL, maxBytes: effectiveMaxBytes) == "committed")
+                let observedState = transactionStateReaderForTesting != nil
+                    ? transactionStateReaderForTesting!(targetURL)
+                    : readTransactionState(at: targetURL, maxBytes: effectiveMaxBytes)
+                let stateCommitted = (observedState == "committed")
                 if let expectedTxID {
                     switch inspectCurrentTxID() {
                     case .absent:
@@ -2372,18 +2380,20 @@ enum QuickLookRegistration {
                 case .present, .unreadable:
                     return .unresolved
                 }
+            } else {
+                var st = stat()
+                if lstat(targetURL.path, &st) != 0 && errno == ENOENT {
+                    return .reconciled
+                }
             }
-            var removed = false
-            let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
-            do {
-                try remover(targetURL)
-                removed = true
-            } catch {
-                removed = !FileManager.default.fileExists(atPath: targetURL.path)
-            }
-            if !removed && !terminalDurable {
+            // R49 Host F-03: Never unlink a present ledger unless terminal `"committed"` state
+            // was durably verified on disk; an unreadable or unverified state stays `.unresolved`
+            // with the ledger preserved intact for the next recovery pass.
+            guard terminalDurable else {
                 return .unresolved
             }
+            let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
+            _ = try? remover(targetURL)
             return .reconciled
         } else if ledgerMutated {
             let canUpdate: Bool

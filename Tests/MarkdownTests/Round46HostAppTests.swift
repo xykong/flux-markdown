@@ -309,10 +309,22 @@ final class Round46HostAppTests: XCTestCase {
             choices.firstIndex { $0.sampleText == "# Sample One" } ?? 0
         }
         store.resolveRecoveredDraftConflict()
-        XCTAssertTrue(waitUntil { !win.isSpillRestoreInFlightForTesting && !store.isAwaitingRecoveredDraftChoice })
+        XCTAssertTrue(waitUntil { !win.isSpillRestoreInFlightForTesting && store.notes == "DETAILED-NOTES-VERSION-ONE" })
 
         XCTAssertEqual(store.notes, "DETAILED-NOTES-VERSION-ONE")
         XCTAssertEqual(store.diagnostics, "DIAG-VERSION-ONE")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: corruptURL.path), "F-02: Damaged sibling stays protected on disk")
+        // R49 Host F-01: While the damaged sibling remains unreadable on disk, the parent recovery
+        // gate stays active even after picking a readable version!
+        XCTAssertTrue(store.isAwaitingRecoveredDraftChoice)
+        XCTAssertEqual(store.activeRecoveredDraftConflict?.hasDamagedSibling, true)
+        XCTAssertFalse(store.copyReport { copiedText = $0; return true })
+
+        // Once the damaged sibling is removed and the user resolves Version 1 cleanly, exports unlock!
+        try FileManager.default.removeItem(at: corruptURL)
+        store.resolveRecoveredDraftConflict()
+        XCTAssertTrue(waitUntil { !win.isSpillRestoreInFlightForTesting && !store.isAwaitingRecoveredDraftChoice })
+
         XCTAssertTrue(store.copyReport { copiedText = $0; return true })
         XCTAssertTrue(copiedText?.contains("DETAILED-NOTES-VERSION-ONE") == true)
         XCTAssertTrue(copiedText?.contains("DIAG-VERSION-ONE") == true)
@@ -322,7 +334,6 @@ final class Round46HostAppTests: XCTestCase {
         XCTAssertTrue(waitUntil { savedOK })
         let savedText = try String(contentsOf: saveDest, encoding: .utf8)
         XCTAssertEqual(savedText, copiedText)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: corruptURL.path), "F-02: Damaged sibling stays protected on disk")
     }
 
     // MARK: - F-03 (P1): Try Again routes through open editor and enumerates all candidates when closed
