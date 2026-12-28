@@ -314,21 +314,27 @@ final class Round44HostAppTests: XCTestCase {
 
         releaseFirstWrite.signal()
         XCTAssertTrue(waitUntil(timeout: 5.0) { quitOK != nil })
+        XCTAssertEqual(quitOK, false, "F-03: Quit MUST be held when parent edited an inactive alternate while close spill was in flight")
+        XCTAssertFalse(win.isClosedForTesting, "F-03: Window MUST stay open after stale close spill")
+        XCTAssertTrue(FeedbackMaterialWindow.hasUnresolvedSpillFailures, "F-03: Stale close spill must leave unresolved failure until re-persisted")
 
-        // Either quit was held (`quitOK == false`) OR the decoded spill on disk MUST contain the newest parent notes & diagnostics!
-        if quitOK == true {
-            XCTAssertGreaterThanOrEqual(writeCount, 2, "F-03: Stale close write must trigger a fresh spill with the edited inactive owner")
-            let spillFiles = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
-                .filter { $0.pathExtension == "json" }
-            XCTAssertFalse(spillFiles.isEmpty)
-            let decoded = try spillFiles.map { try JSONDecoder().decode(FeedbackMaterialWindow.PreservedMaterialState.self, from: Data(contentsOf: $0)) }
-            let hasNewestNotesAndDiag = decoded.contains { st in
-                let owner = st.parentOwnerSnapshot()
-                return owner.notes == "LATEST-PARENT-NOTES-AFTER-CLOSE-START"
-                    && owner.customDiagnostics == "LATEST-PARENT-DIAG-AFTER-CLOSE-START"
-            }
-            XCTAssertTrue(hasNewestNotesAndDiag, "F-03: Clean quit MUST persist newest parent notes and diagnostics in spill")
+        // Retrying quit now persists a fresh spill containing the newest parent notes & diagnostics on inactive owner C!
+        let batchID2 = FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination()
+        var quitOK2: Bool?
+        FeedbackMaterialWindow.waitForPendingSpillSavesAsync(forBatchID: batchID2, timeout: 5.0) { quitOK2 = $0 }
+        XCTAssertTrue(waitUntil(timeout: 5.0) { quitOK2 != nil })
+        XCTAssertEqual(quitOK2, true, "F-03: Retried termination flush must succeed once edits settle")
+        XCTAssertGreaterThanOrEqual(writeCount, 2, "F-03: Retried quit must write a fresh spill with the edited inactive owner")
+        let spillFiles = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }
+        XCTAssertFalse(spillFiles.isEmpty)
+        let decoded = try spillFiles.map { try JSONDecoder().decode(FeedbackMaterialWindow.PreservedMaterialState.self, from: Data(contentsOf: $0)) }
+        let hasNewestNotesAndDiag = decoded.contains { st in
+            let owner = st.parentOwnerSnapshot()
+            return owner.notes == "LATEST-PARENT-NOTES-AFTER-CLOSE-START"
+                && owner.customDiagnostics == "LATEST-PARENT-DIAG-AFTER-CLOSE-START"
         }
+        XCTAssertTrue(hasNewestNotesAndDiag, "F-03: Clean quit MUST persist newest parent notes and diagnostics in spill")
     }
 
     // MARK: - F-04 (P1): Archiving via New Report during recovery retry must preserve newly typed notes and warnings

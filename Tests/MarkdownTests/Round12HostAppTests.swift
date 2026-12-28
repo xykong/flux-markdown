@@ -816,8 +816,9 @@ final class Round12HostAppTests: XCTestCase {
         XCTAssertEqual(reopenedB.draft.incident.id, draftB.incident.id)
         XCTAssertEqual(reopenedB.sampleTextForTesting, "Short sample for oversized spill test")
 
-        // 2. H12-14: External replacement between writeZIP publication and Show ZIP readback is rejected!
-        let zipDest = isolation.rootDirectory.appendingPathComponent("repro-h12-14.zip")
+        // 2. H12-14 & R44 F-10: External replacement between writeZIP publication and Show ZIP readback is rejected!
+        //    (a) Replacement BEFORE writePackageAsync finishes verification is caught immediately by writePackageAsync (R44 F-10).
+        let earlyTamperDest = isolation.rootDirectory.appendingPathComponent("repro-h12-14-early.zip")
         let draftC = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
         let winC = FeedbackMaterialWindow(draftC)
         let pkg = try FeedbackReproduction.prepare(source: "# Hello", mode: "sample", diagnostics: "diag", incident: draftC.incident.id)
@@ -829,6 +830,23 @@ final class Round12HostAppTests: XCTestCase {
             try Data("REPLACED_ZIP_BYTES".utf8).write(to: dest, options: .atomic)
             return stagedDigest
         }
+        var earlyWriteResult: Result<URL, Error>?
+        winC.writePackageAsync(to: earlyTamperDest, package: pkg) { res in
+            earlyWriteResult = res
+        }
+        XCTAssertTrue(waitUntil(timeout: 5.0) { earlyWriteResult != nil }, "early tamper writePackageAsync did not finish within 5s")
+        if case .success = earlyWriteResult {
+            XCTFail("R44 F-10: writePackageAsync must reject a destination replaced before readback verification completes")
+        }
+        winC.perform(Selector(("showZIP")))
+        _ = waitUntil(timeout: 0.2) { false }
+        XCTAssertFalse(revealed, "Show ZIP must not reveal a destination that failed post-write verification")
+
+        //    (b) Replacement AFTER verified writePackageAsync completes and BEFORE Show ZIP is rejected by Show ZIP (H12-14).
+        let zipDest = isolation.rootDirectory.appendingPathComponent("repro-h12-14.zip")
+        winC.zipWriterWithDigestForTesting = { package, dest, shouldCancel, beforeCommit in
+            try package.writeZIP(to: dest, shouldCancel: shouldCancel, beforeCommit: beforeCommit)
+        }
         var writeResult: Result<URL, Error>?
         winC.writePackageAsync(to: zipDest, package: pkg) { res in
             writeResult = res
@@ -837,6 +855,7 @@ final class Round12HostAppTests: XCTestCase {
         if case .failure(let err) = writeResult {
             XCTFail("writePackageAsync failed unexpectedly: \(err)")
         }
+        try Data("REPLACED_ZIP_BYTES".utf8).write(to: zipDest, options: .atomic)
         winC.perform(Selector(("showZIP")))
         _ = waitUntil(timeout: 0.3) { false }
         XCTAssertFalse(revealed, "Show ZIP must reject a destination replaced after writeZIP staged digest")

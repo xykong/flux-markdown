@@ -5408,7 +5408,6 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var operationFailureRevision: UInt64 = 0
     private var plainTextSaveAttemptID: UInt64 = 0
     private var zipVerificationOperationID: UInt64 = 0
-    private var closeReSpillRetryCount = 0
     private(set) var packageURL: URL?
     private var packageDigestSHA256: String?
     private var packageSelectionRevision: UInt64 = 0
@@ -11514,7 +11513,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     private func matchesBackingState(_ state: PreservedMaterialState, backing: PreservedMaterialState) -> Bool {
         let currentSnap = state.asConflictSnapshot()
-        return backing.asConflictSnapshot().matchesContent(of: currentSnap)
+        return backing.liveParentOwnerSnapshotID == state.liveParentOwnerSnapshotID
+            && backing.asConflictSnapshot().matchesContent(of: currentSnap)
             && backing.allAlternates.count == state.allAlternates.count
             && zip(backing.allAlternates, state.allAlternates).allSatisfy { $0.matchesContent(of: $1) }
     }
@@ -12157,40 +12157,27 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     return
                 }
                 let matchesLatestEdits = (self.currentPersistedEditFingerprint() == capturedFingerprint)
+                Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: (wroteURL != nil) && matchesLatestEdits)
                 if wroteURL != nil {
                     Self.preservedStates.removeValue(forKey: id)
                     Self.spillingEvictedStates.removeValue(forKey: id)
                     Self.preservedOrder.removeAll { $0 == id }
-                    // H24-03, H24-12 & R44 Host F-03: If the persisted state changed while closing
-                    // (including parent edits targeting an inactive alternate owner), schedule a
-                    // fresh spill write INSIDE the same active quit batch before finishing the old
-                    // token (up to 2 retries), or mark non-durable and hold quit cleanly!
-                    if !matchesLatestEdits {
-                        if self.closeReSpillRetryCount < 2 {
-                            self.closeReSpillRetryCount += 1
-                            self.startSpillSaveForClose(sender: sender, forcePersistEvenIfSmall: forcePersistEvenIfSmall)
-                            Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: true)
-                            return
-                        }
-                        self.closeReSpillRetryCount = 0
-                        Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: false)
-                        self.setStatus(.none)
-                        return
-                    }
-                    self.closeReSpillRetryCount = 0
-                    Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: true)
+                    // H24-03, H24-12 & R44 Host F-03: If unexpected concurrent siblings were discovered,
+                    // predecessor cleanup failed, or persisted state changed while closing (including
+                    // parent edits targeting an inactive alternate owner), keep the window open and
+                    // mark the completed write non-durable so quit is held cleanly without losing edits!
                     if !unexpectedSiblings.isEmpty {
                         self.setStatus(.key("Another saved draft version appeared on disk. Both versions were kept; choose Resolve Drafts… to reconcile them.", tone: .warning))
                     } else if !failedRetirements.isEmpty {
                         self.setStatus(.key("Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready.", tone: .warning))
-                    } else {
+                    } else if matchesLatestEdits {
                         self.pendingCloseDisposition = .alreadyPreserved
                         sender.close()
+                    } else {
+                        self.setStatus(.none)
                     }
                     return
                 }
-                self.closeReSpillRetryCount = 0
-                Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: false)
                 self.setStatus(.none)
                 guard matchesLatestEdits else { return }
                 self.probeCanOfferZIPOffMain { [weak self] budgetOutcome in
