@@ -133,7 +133,7 @@ unknown arbitrary text password=hunter2
                 except OSError:
                     pass
 
-    def run_session(self, *, fail_stream=False, hang=False, interrupt=False, waiting=False, flood=False, extra_commands=None, session_timeout=18):
+    def run_session(self, *, fail_stream=False, hang=False, interrupt=False, interrupt_signal=signal.SIGTERM, waiting=False, flood=False, extra_commands=None, session_timeout=18):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             fake_home, iso_env = self._isolated_env(root)
@@ -171,9 +171,10 @@ unknown arbitrary text password=hunter2
             try:
                 if interrupt:
                     time.sleep(1.5)
-                    os.kill(proc.pid, signal.SIGTERM)
+                    os.kill(proc.pid, interrupt_signal)
                 stdout, stderr = proc.communicate(timeout=session_timeout)
-                self.assertEqual(proc.returncode, 0, stderr.decode())
+                expected_rc = (128 + int(interrupt_signal)) if interrupt else 0
+                self.assertEqual(proc.returncode, expected_rc, stderr.decode())
                 directory = next(root.glob('flux-update-session.*'))
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
                 with zipfile.ZipFile(directory / 'shareable.zip') as z:
@@ -208,7 +209,8 @@ unknown arbitrary text password=hunter2
         self.assertIn('absenceDoesNotProveNonexistence=true', out)
 
     def test_interruption_cleans_up_and_packages(self):
-        self.assertIn('stop=interrupted', self.run_session(interrupt=True))
+        self.assertIn('stop=interrupted', self.run_session(interrupt=True, interrupt_signal=signal.SIGTERM))
+        self.assertIn('stop=interrupted', self.run_session(interrupt=True, interrupt_signal=signal.SIGINT))
 
     def test_waiting_agent_is_observed_without_inventing_a_pid(self):
         out = self.run_session(waiting=True)

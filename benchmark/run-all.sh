@@ -27,7 +27,7 @@ COLD_RUNS=$((10#$COLD_RUNS))
 echo "═══════════════════════════════════════════════════════════"
 echo "  FluxMarkdown Full Benchmark Suite"
 echo "═══════════════════════════════════════════════════════════"
-echo "  Warmup: $WARMUP  Warm Iterations: $ITERATIONS  Cold Runs (Swift/JS): $COLD_RUNS / $ITERATIONS"
+echo "  Warmup: $WARMUP  Warm Iterations: $ITERATIONS  Cold Runs (Swift/JS): $COLD_RUNS / $COLD_RUNS"
 echo ""
 
 build_renderer() {
@@ -45,7 +45,7 @@ run_js_bench() {
     (
         cd "$bench_dir"
         npm ci --no-audit --no-fund
-        node bench.mjs --warmup "$WARMUP" --iterations "$ITERATIONS"
+        node bench.mjs --warmup "$WARMUP" --iterations "$ITERATIONS" --cold-warmup "$WARMUP" --cold-iterations "$COLD_RUNS"
     )
 }
 

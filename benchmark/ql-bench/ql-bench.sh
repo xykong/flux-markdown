@@ -32,10 +32,31 @@ FIXTURE_FILTER=""
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --iterations) BENCH_RUNS="$2"; shift 2 ;;
-            --warmup)     WARMUP_RUNS="$2"; shift 2 ;;
-            --fixture)    FIXTURE_FILTER="$2"; shift 2 ;;
-            *) echo "Unknown arg: $1"; exit 1 ;;
+            --iterations)
+                if [[ $# -lt 2 ]] || [[ "$2" == --* ]]; then
+                    echo "ERROR: Missing value for --iterations" >&2
+                    exit 2
+                fi
+                BENCH_RUNS="$2"
+                shift 2
+                ;;
+            --warmup)
+                if [[ $# -lt 2 ]] || [[ "$2" == --* ]]; then
+                    echo "ERROR: Missing value for --warmup" >&2
+                    exit 2
+                fi
+                WARMUP_RUNS="$2"
+                shift 2
+                ;;
+            --fixture)
+                if [[ $# -lt 2 ]] || [[ "$2" == --* ]]; then
+                    echo "ERROR: Missing value for --fixture" >&2
+                    exit 2
+                fi
+                FIXTURE_FILTER="$2"
+                shift 2
+                ;;
+            *) echo "Unknown arg: $1" >&2; exit 2 ;;
         esac
     done
 }

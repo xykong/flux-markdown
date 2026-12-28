@@ -296,9 +296,11 @@ echo "Public Key: $(cat .sparkle-keys/sparkle_public_key.txt)" >> .sparkle-keys/
 # 测试从旧版本更新
 ./scripts/test-update-from-old-version.sh
 
-# 测试签名验证
-./scripts/verify-sparkle-signature.sh
+# 验证 Sparkle Ed25519 签名（支持 OpenSSL 3 与 macOS CryptoKit 后端）
+python3 scripts/verify-ed25519.py <dmg-path> <ed-signature-b64> <public-key-b64>
 ```
+
+完整的发布构建、签名校验与 appcast 核对流程见 [RELEASE_RUNBOOK.md](../../release/RELEASE_RUNBOOK.md)。
 
 ---
 
