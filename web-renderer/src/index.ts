@@ -2010,6 +2010,23 @@ function hasDefinitions(environment: { references: Record<string, unknown>; abbr
         Object.keys(environment.abbreviations ?? {}).length > 0;
 }
 
+/** Returns the first direct child element via O(1) child/sibling pointers without instantiating a live HTMLCollection. */
+function firstElementChildFast(parent: ParentNode): Element | null {
+    for (let node = parent.firstChild; node; node = node.nextSibling) {
+        if (node.nodeType === 1) return node as Element;
+    }
+    return null;
+}
+
+/** Collects direct child nodes via O(1) sibling pointers without instantiating a live NodeList. */
+function childNodesArray(parent: ParentNode): ChildNode[] {
+    const out: ChildNode[] = [];
+    for (let node = parent.firstChild; node; node = node.nextSibling) {
+        out.push(node);
+    }
+    return out;
+}
+
 /** Inserts a potentially large node list via a single DocumentFragment to avoid JS argument limits (W22-03). */
 function insertNodesViaFragment(parent: ParentNode, nodes: readonly Node[], mode: 'append' | 'prepend' | 'replace'): void {
     const fragment = document.createDocumentFragment();
@@ -3136,10 +3153,10 @@ let blockquoteCollapse: BlockquoteCollapse | null = null;
 let lastShowLineNumbers = false;
 let currentContext: 'quicklook' | 'app' | 'finder' = 'app';
 
-function disposeBlockCopy(): void {
+function disposeBlockCopy(skipDomUnwrap = false): void {
     disposeSelectionCopy?.();
     disposeSelectionCopy = undefined;
-    blockCopy?.dispose();
+    blockCopy?.dispose(skipDomUnwrap ? { skipDomUnwrap: true } : undefined);
     blockCopy = null;
 }
 
@@ -4468,7 +4485,9 @@ async function renderMarkdownImpl(
                 });
             };
             if (cutEl) {
-                for (let child = outputDiv.firstElementChild; child; child = child.nextElementSibling) {
+                for (let node = outputDiv.firstChild; node; node = node.nextSibling) {
+                    if (node.nodeType !== 1) continue;
+                    const child = node as Element;
                     collectSubtreeIds(child);
                     if (child === cutEl) break;
                 }
@@ -4529,15 +4548,6 @@ async function renderMarkdownImpl(
             options.progressive !== false && !previous && !(following && wasFollowing)
             && !mathSources.length && !environment.mathmlBlocks.length && !environment.footnotes;
         const batches = canBatch ? quickLookTokenBatches(tokens, following) : [];
-        const markOwnedTypstPlaceholders = (container: ParentNode): void => {
-            if (typstSources.size === 0) return;
-            container.querySelectorAll('div.typst-placeholder[data-typst-id]').forEach(el => {
-                const tid = el.getAttribute('data-typst-id');
-                if (tid && typstSources.has(tid)) {
-                    markRendererOwned(el, 'typst-placeholder');
-                }
-            });
-        };
         const markOwnedFrontMatterFallback = (container: ParentNode): void => {
             if (!frontMatterRendered) return;
             // W34-08: Mark renderer-generated front matter by WeakSet ownership so authored
@@ -4559,80 +4569,90 @@ async function renderMarkdownImpl(
                 }
             }
         };
-        const markOwnedAlertTitles = (container: ParentNode): void => {
-            if (alertTitleIds.size === 0) return;
-            container.querySelectorAll('p.markdown-alert-title[data-flux-alert-id]').forEach(el => {
-                const aid = el.getAttribute('data-flux-alert-id');
-                const meta = aid ? alertTitleIds.get(aid) : undefined;
-                if (meta) {
-                    markRendererOwned(el, 'alert-title');
-                    el.removeAttribute('data-flux-alert-id');
-                    const alertBox = el.parentElement;
-                    if (alertBox && alertBox.classList.contains('markdown-alert')) {
-                        markOwnedGitHubAlert(alertBox, meta.type, meta.customTitle);
+        // Single linear DOM pass over each sanitized fragment (avoiding repeated CSS attribute
+        // selector scans across tens of thousands of elements on large documents) that binds all
+        // renderer-owned WeakSet markers (source-range, typst-placeholder, alert-title, footnotes,
+        // image alt prose) and strips every temporary/forged marker attribute.
+        const markOwnedFragmentElements = (container: ParentNode): void => {
+            const hasTypstSources = typstSources.size > 0;
+            const hasAlertTitles = alertTitleIds.size > 0;
+            const hasImageAltProse = imageAltProseIds.size > 0;
+            const stack: Node[] = [];
+            for (let child = container.firstChild; child; child = child.nextSibling) {
+                if (child.nodeType === 1) stack.push(child);
+            }
+            while (stack.length > 0) {
+                const el = stack.pop() as Element;
+                if (el.attributes.length > 0) {
+                    const srcTok = el.getAttribute('data-flux-src-token');
+                    if (srcTok !== null) {
+                        el.removeAttribute('data-flux-src-token');
+                        if (srcTok === sourceOwnerToken) {
+                            markRendererOwned(el, 'source-range');
+                        }
+                    }
+                    const fnTok = el.getAttribute('data-flux-fn-token');
+                    if (fnTok !== null) {
+                        el.removeAttribute('data-flux-fn-token');
+                        if (fnTok === footnoteToken) {
+                            const tag = el.tagName;
+                            if (tag === 'SECTION' && el.classList.contains('footnotes')) markRendererOwned(el, 'footnote-section');
+                            else if (tag === 'LI' && el.classList.contains('footnote-item')) markRendererOwned(el, 'footnote-item');
+                            else if (tag === 'SUP' && el.classList.contains('footnote-ref')) markRendererOwned(el, 'footnote-ref');
+                            else if (tag === 'HR' && el.classList.contains('footnotes-sep')) markRendererOwned(el, 'footnote-sep');
+                            else if (tag === 'A' && el.classList.contains('footnote-backref')) markRendererOwned(el, 'footnote-backref');
+                        }
+                    }
+                    if (hasTypstSources && el.tagName === 'DIV' && el.classList.contains('typst-placeholder')) {
+                        const tid = el.getAttribute('data-typst-id');
+                        if (tid && typstSources.has(tid)) {
+                            markRendererOwned(el, 'typst-placeholder');
+                        }
+                    }
+                    if (hasAlertTitles && el.tagName === 'P' && el.classList.contains('markdown-alert-title')) {
+                        const aid = el.getAttribute('data-flux-alert-id');
+                        const meta = aid ? alertTitleIds.get(aid) : undefined;
+                        if (meta) {
+                            markRendererOwned(el, 'alert-title');
+                            el.removeAttribute('data-flux-alert-id');
+                            const alertBox = el.parentElement;
+                            if (alertBox && alertBox.classList.contains('markdown-alert')) {
+                                markOwnedGitHubAlert(alertBox, meta.type, meta.customTitle);
+                            }
+                        }
+                    }
+                    if (hasImageAltProse && el.tagName === 'IMG') {
+                        const imgTokenId = el.getAttribute('data-flux-img-alt-id');
+                        if (imgTokenId !== null) {
+                            el.removeAttribute('data-flux-img-alt-id');
+                            if (imageAltProseIds.has(imgTokenId)) {
+                                rememberImageAltProse(el, imageAltProseIds.get(imgTokenId)!);
+                            }
+                        }
                     }
                 }
-            });
-        };
-        const markOwnedFootnotes = (container: ParentNode): void => {
-            // WR-08: Register markdown-it-footnote's generated DOM nodes by render-local token
-            // immediately after sanitization and remove the temporary marker attribute so authored
-            // `<section class="footnotes">` / `.footnotes-sep` / `.footnote-backref` elements are
-            // never misidentified during ID remapping or Markdown copy.
-            container.querySelectorAll<Element>(`[data-flux-fn-token="${footnoteToken}"]`).forEach(el => {
-                el.removeAttribute('data-flux-fn-token');
-                if (el.matches('section.footnotes')) markRendererOwned(el, 'footnote-section');
-                else if (el.matches('li.footnote-item')) markRendererOwned(el, 'footnote-item');
-                else if (el.matches('sup.footnote-ref')) markRendererOwned(el, 'footnote-ref');
-                else if (el.matches('hr.footnotes-sep')) markRendererOwned(el, 'footnote-sep');
-                else if (el.matches('a.footnote-backref')) markRendererOwned(el, 'footnote-backref');
-            });
-        };
-        const markImageAltProse = (container: ParentNode): void => {
-            if (imageAltProseIds.size === 0) return;
-            container.querySelectorAll<Element>('img[data-flux-img-alt-id]').forEach(el => {
-                const tokenId = el.getAttribute('data-flux-img-alt-id');
-                el.removeAttribute('data-flux-img-alt-id');
-                if (tokenId && imageAltProseIds.has(tokenId)) {
-                    rememberImageAltProse(el, imageAltProseIds.get(tokenId)!);
+                for (let child = el.firstChild; child; child = child.nextSibling) {
+                    if (child.nodeType === 1) stack.push(child);
                 }
-            });
-        };
-        const markOwnedSourceRanges = (container: ParentNode): void => {
-            container.querySelectorAll<Element>(`[data-flux-src-token="${sourceOwnerToken}"]`).forEach(el => {
-                el.removeAttribute('data-flux-src-token');
-                markRendererOwned(el, 'source-range');
-            });
-            // Strip any stray/forged token attributes left by raw HTML.
-            container.querySelectorAll<Element>('[data-flux-src-token]').forEach(el => {
-                el.removeAttribute('data-flux-src-token');
-            });
+            }
         };
         const renderBatch = (index: number) => {
             const { start, end } = batches[index];
             const html = parser.renderer.render(tokens.slice(start, end), parser.options, environment);
             const frag = sanitizeDocumentFragment((start === 0 ? frontMatterHtml : '') + html);
-            markOwnedSourceRanges(frag);
-            markOwnedTypstPlaceholders(frag);
-            markOwnedAlertTitles(frag);
-            markOwnedFootnotes(frag);
-            markImageAltProse(frag);
+            markOwnedFragmentElements(frag);
             // Register truncated frontmatter ownership in whichever batch actually mounts token 0
             // (including the final batch under tail-first Follow batching — W26-03).
             if (start === 0) markOwnedFrontMatterFallback(frag);
             return frag;
         };
-        if (batches.length && !outputDiv.firstElementChild) {
+        if (batches.length && !firstElementChildFast(outputDiv)) {
             await nextTask();
             if (!isCurrent()) return;
         }
         const documentFragment = batches.length ? renderBatch(0) : (() => {
             const frag = sanitizeDocumentFragment((previous ? '' : frontMatterHtml) + parser.renderer.render(tokens, parser.options, environment));
-            markOwnedSourceRanges(frag);
-            markOwnedTypstPlaceholders(frag);
-            markOwnedAlertTitles(frag);
-            markOwnedFootnotes(frag);
-            markImageAltProse(frag);
+            markOwnedFragmentElements(frag);
             if (!previous) markOwnedFrontMatterFallback(frag);
             return frag;
         })();
@@ -5092,7 +5112,7 @@ async function renderMarkdownImpl(
             pruneDiagramActions(targetFeedbackGen);
         }
         if (previous && blockCopy) { disposeSelectionCopy?.(); disposeSelectionCopy = undefined; }
-        else disposeBlockCopy();
+        else disposeBlockCopy(!previous);
         // Retain surviving prefix diagram zoom controllers on incremental Follow appends so
         // zooming an unchanged Mermaid chart or standalone SVG is never reset by tail growth (W20-05).
         if (!previous) {
@@ -5175,7 +5195,7 @@ async function renderMarkdownImpl(
                 }
                 return false;
             };
-            const first = tempDiv.firstElementChild;
+            const first = firstElementChildFast(tempDiv);
             const firstTypst = extractElementTypstSources(first ?? undefined);
             const cutSourceEl = (cut.classList.contains('block-copy-host') || cut.classList.contains('error-feedback-region'))
                 ? (cut.querySelector(':scope > [data-source-line]') ?? cut)
@@ -5192,7 +5212,7 @@ async function renderMarkdownImpl(
                 && first.getAttribute('data-source-line') === String(previous.restart.line + 1)
                 && stableRestartHtml(first) === previous.restart.html
                 && typstSourcesEqual(firstTypst, previous.restart.typstSources);
-            const added = Array.from(tempDiv.childNodes);
+            const added = childNodesArray(tempDiv);
             if (keep && first) {
                 added.splice(0, added.indexOf(first) + 1);
                 if (restartNode === first) {
@@ -5216,7 +5236,7 @@ async function renderMarkdownImpl(
             roots = added.filter((node): node is Element => node instanceof Element);
         } else {
             slices = !batches.length && options.progressive !== false && mathSources.length === 0 && !(following && wasFollowing)
-                ? progressiveSlices(Array.from(tempDiv.childNodes), following) : [Array.from(tempDiv.childNodes)];
+                ? progressiveSlices(childNodesArray(tempDiv), following) : [childNodesArray(tempDiv)];
             insertNodesViaFragment(outputDiv, slices[0] ?? [], 'replace');
         }
         pruneDisconnectedDiffMarks(outputDiv);
@@ -5422,10 +5442,21 @@ async function renderMarkdownImpl(
         for (let index = 1; index < batchCount; index++) {
             await nextTask();
             if (!isCurrent()) return;
-            const slice = batches.length ? Array.from(renderBatch(index).childNodes) : slices[index];
-            insertNodesViaFragment(outputDiv, slice, following ? 'prepend' : 'append');
+            let sliceRoots: Element[];
+            if (batches.length) {
+                const batchFrag = renderBatch(index);
+                sliceRoots = [];
+                for (let n = batchFrag.firstChild; n; n = n.nextSibling) {
+                    if (n.nodeType === 1) sliceRoots.push(n as Element);
+                }
+                if (following) outputDiv.prepend(batchFrag);
+                else outputDiv.append(batchFrag);
+            } else {
+                const slice = slices[index];
+                insertNodesViaFragment(outputDiv, slice, following ? 'prepend' : 'append');
+                sliceRoots = slice.filter((node): node is Element => node instanceof Element);
+            }
             pendingProgressiveNextBatch = index + 1;
-            const sliceRoots = slice.filter((node): node is Element => node instanceof Element);
             if (showLineNumbers) addLineNumbersToCodeBlocks(sliceRoots, { skipMermaid: enableMermaid });
             prepareRenderedImages(sliceRoots, options);
             disposeSVGZoom?.extend(sliceRoots);

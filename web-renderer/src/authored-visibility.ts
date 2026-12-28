@@ -28,15 +28,25 @@ export function isAuthorHiddenElement(
         const styleObj = (cur as HTMLElement | SVGElement).style;
         const inlineDisplay = styleObj?.display?.trim().toLowerCase() || '';
         const collapsedQuote = isRendererCollapsedQuote(cur);
+        let computed: CSSStyleDeclaration | null | undefined;
+        const getComputed = (): CSSStyleDeclaration | null => {
+            if (computed !== undefined) return computed;
+            if (!cur || !cur.isConnected || typeof getComputedStyle !== 'function') {
+                computed = null;
+                return null;
+            }
+            try {
+                computed = getComputedStyle(cur);
+            } catch {
+                computed = null;
+            }
+            return computed;
+        };
         let effectiveDisplay = collapsedQuote
             ? (originalDisplayForCollapsedQuote(cur) ?? '').trim().toLowerCase()
             : inlineDisplay;
-        if (!effectiveDisplay && !collapsedQuote && cur.isConnected && typeof getComputedStyle === 'function') {
-            try {
-                effectiveDisplay = getComputedStyle(cur).display.trim().toLowerCase();
-            } catch {
-                // Ignore style computation errors in detached/test environments.
-            }
+        if (!effectiveDisplay && !collapsedQuote) {
+            effectiveDisplay = getComputed()?.display.trim().toLowerCase() || '';
         }
         if (effectiveDisplay === 'none') return true;
 
@@ -45,14 +55,10 @@ export function isAuthorHiddenElement(
             if (!vis && (cur.namespaceURI === 'http://www.w3.org/2000/svg' || !!cur.closest('svg'))) {
                 vis = (cur.getAttribute('visibility') || '').trim().toLowerCase();
             }
-            if (!vis && cur.isConnected && typeof getComputedStyle === 'function') {
-                try {
-                    const compVis = getComputedStyle(cur).visibility.trim().toLowerCase();
-                    if (compVis === 'hidden' || compVis === 'collapse') {
-                        vis = compVis;
-                    }
-                } catch {
-                    // Ignore style computation errors.
+            if (!vis) {
+                const compVis = getComputed()?.visibility.trim().toLowerCase() || '';
+                if (compVis === 'hidden' || compVis === 'collapse') {
+                    vis = compVis;
                 }
             }
             if (vis === 'visible') {

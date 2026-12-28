@@ -398,10 +398,18 @@ type CapturedPreviewEndpoint =
     | { kind: 'root-boundary'; prevNode: Node | null; nextNode: Node | null; fallbackIndex: number }
     | { kind: 'root-direct-text'; prevElement: Element | null; charOffset: number };
 
+function directChildNodes(parent: Node): ChildNode[] {
+    const out: ChildNode[] = [];
+    for (let cur = parent.firstChild; cur; cur = cur.nextSibling) {
+        out.push(cur);
+    }
+    return out;
+}
+
 function stableRootElements(root: HTMLElement): Element[] {
     const out: Element[] = [];
-    for (let cur = root.firstElementChild; cur; cur = cur.nextElementSibling) {
-        if (!isTransientRootChild(cur)) out.push(cur);
+    for (let cur = root.firstChild; cur; cur = cur.nextSibling) {
+        if (cur.nodeType === 1 && !isTransientRootChild(cur)) out.push(cur as Element);
     }
     return out;
 }
@@ -413,7 +421,7 @@ function capturePreviewEndpoint(
     offset: number
 ): CapturedPreviewEndpoint | null {
     if (node === root) {
-        const children = Array.from(root.childNodes);
+        const children = directChildNodes(root);
         const clampedOffset = Math.max(0, Math.min(offset, children.length));
         let prevNode: Node | null = null;
         for (let i = clampedOffset - 1; i >= 0; i--) {
@@ -503,7 +511,7 @@ function resolvePreviewEndpoint(
     preferAfterPrev: boolean
 ): DOMPointAnchor | null {
     if (pt.kind === 'root-boundary') {
-        const children = Array.from(root.childNodes);
+        const children = directChildNodes(root);
         const resolveNext = (): DOMPointAnchor | null => {
             if (pt.nextNode && pt.nextNode.parentNode === root) {
                 const idx = children.indexOf(pt.nextNode as ChildNode);

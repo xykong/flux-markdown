@@ -71,7 +71,7 @@ function blocks(): HTMLElement[] {
         if(rows.length)return rows;
     }
     const out: HTMLElement[] = [];
-    for (let cur = root.firstElementChild; cur; cur = cur.nextElementSibling) {
+    for (let cur = root.firstChild; cur; cur = cur.nextSibling) {
         if (cur instanceof HTMLElement) out.push(cur);
     }
     return out;
@@ -596,9 +596,17 @@ function post(action: string, extra: Record<string,unknown>={}): boolean {
         return false;
     }
 }
+function hasElementChild(el: Element | null | undefined): boolean {
+    if (!el) return false;
+    for (let cur = el.firstChild; cur; cur = cur.nextSibling) {
+        if (cur.nodeType === 1) return true;
+    }
+    return false;
+}
+
 export function saveReadingState(): void {
     const focusDialogOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');
-    if(!restoring && !rendering && !focusDialogOpen && shellElementById('markdown-preview')?.childElementCount)post('save',{state:captureReadingState()});
+    if(!restoring && !rendering && !focusDialogOpen && hasElementChild(shellElementById('markdown-preview')))post('save',{state:captureReadingState()});
 }
 const READING_STATE_DISPOSE_KEY = Symbol.for('flux.readingState.dispose');
 

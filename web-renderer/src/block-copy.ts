@@ -8,7 +8,7 @@ export interface CopyController {
     copy(block: HTMLElement): Promise<void>;
     /** Adds controls inside `roots`, updates the committed generation if provided, and forgets blocks no longer in the document. */
     extend(roots: readonly Element[], generation?: string): void;
-    dispose(): void;
+    dispose(options?: { skipDomUnwrap?: boolean }): void;
 }
 const snapshots = new WeakMap<Element, string>();
 
@@ -426,13 +426,15 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
                 entry.tools.append(failure);
             }
         },
-        dispose() {
+        dispose(disposeOptions?: { skipDomUnwrap?: boolean }) {
             disposed = true;
             for (const id of requestIDs) cancelNativeCopy(id);
             for (const timer of timers) clearTimeout(timer);
-            for (const [block, entry] of entries) {
-                entry.tools.remove();
-                if (entry.wrapper?.parentNode) entry.wrapper.replaceWith(block);
+            if (!disposeOptions?.skipDomUnwrap) {
+                for (const [block, entry] of entries) {
+                    entry.tools.remove();
+                    if (entry.wrapper?.parentNode) entry.wrapper.replaceWith(block);
+                }
             }
             entries.clear();
         },

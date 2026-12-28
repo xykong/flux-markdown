@@ -83,7 +83,9 @@ export function lastBlockLine(tokens: Array<{ type?: string; level: number; nest
 /** The earliest direct child that starts at a 1-based source line, searched from the end. */
 export function blockElement(root: ParentNode, sourceLine: number, allowEarlier = false): Element | undefined {
     let earliestMatch: Element | undefined;
-    for (let element = root.lastElementChild; element; element = element.previousElementSibling) {
+    for (let node = root.lastChild; node; node = node.previousSibling) {
+        if (node.nodeType !== 1) continue;
+        const element = node as Element;
         // Skip standalone sibling diagram error notices (e.g. .vega-error/.graphviz-error wrapped
         // in .error-feedback-region) so we match the actual source block preceding them (W6-04).
         if (isRendererOwned(element, 'error-node') && (element.classList.contains('vega-error') || element.classList.contains('graphviz-error'))) {
