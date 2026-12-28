@@ -93,22 +93,29 @@ enum PrivateFileWriter {
     /// restore the displaced independent save directly to `destinationURL` (QS-01).
     static var lastPreservedConflictURLForTesting: URL?
 
-    /// Verifies that an atomic publication actually left the exact expected bytes at `url` when
-    /// `writeAtomicWithExpectation` returned a `nil` revision (e.g. another writer replaced or
-    /// modified the destination before post-publication verification). Returns a verified stable
-    /// file revision, or `nil` if the destination is missing, unreadable, mismatched, or shifting
-    /// (R44 Host F-02, R45 Host F-02/F-06).
+    /// Optional test seam invoked immediately before post-publication exact-byte and revision
+    /// verification to exercise post-publication external replacement or removal races (R50 Host F-01).
+    static var beforeVerifyPublishedBytesHookForTesting: ((URL) -> Void)?
+
+    /// Verifies that an atomic publication STILL holds the exact expected bytes at `url` with a
+    /// stable bracketing `lstat` revision AFTER `writeAtomicWithExpectation` returned — even when
+    /// `returnedRevision` is non-nil (R44 Host F-02, R45 Host F-02/F-06, R50 Host F-01).
+    /// Returns the freshly verified stable file revision, or `nil` if the destination is missing,
+    /// unreadable, mismatched, shifted during readback, or no longer matches `returnedRevision`.
     static func verifyPublishedBytesAndRevision(
         at url: URL,
         expectedData: Data,
         returnedRevision: BoundedFileReader.FileRevisionSnapshot?
     ) -> BoundedFileReader.FileRevisionSnapshot? {
-        if let returnedRevision { return returnedRevision }
+        beforeVerifyPublishedBytesHookForTesting?(url)
         guard let revBefore = lstatRevision(at: url),
               let actual = try? BoundedFileReader.read(url, maxBytes: max(1, expectedData.count), rejectSymlink: true),
               actual == expectedData,
               let revAfter = lstatRevision(at: url),
               revBefore == revAfter else {
+            return nil
+        }
+        if let returnedRevision, revAfter != returnedRevision {
             return nil
         }
         return revAfter

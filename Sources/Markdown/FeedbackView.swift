@@ -2136,9 +2136,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let savedRev: BoundedFileReader.FileRevisionSnapshot?
             switch writeResult {
             case .success(let rev):
-                if writer == nil && !Self.verifyPublishedReportBytes(at: url, expectedBytes: expectedBytes, returnedRevision: rev) {
-                    writeError = DestinationPublicationError.destinationChanged
-                    savedRev = nil
+                if writer == nil {
+                    if let verifiedRev = Self.verifyPublishedReportRevision(at: url, expectedBytes: expectedBytes, returnedRevision: rev) {
+                        writeError = nil
+                        savedRev = verifiedRev
+                    } else {
+                        writeError = DestinationPublicationError.destinationChanged
+                        savedRev = nil
+                    }
                 } else {
                     writeError = nil
                     savedRev = rev
@@ -4472,20 +4477,20 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         )
     }
 
-    /// R44 Host F-02: Verifies that a real atomic publication actually left the intended bytes at
-    /// `url` when `writeAtomicWithExpectation` returned `nil` revision (e.g. another writer replaced
-    /// or removed the file before verification) before retiring the only recoverable copy or reporting success.
-    private static func verifyPublishedReportBytes(
+    /// R44 Host F-02 & R50 Host F-01: Performs a fresh bounded readback and bracketing `lstat`
+    /// verification against `expectedBytes` after every real atomic report publication — even when
+    /// `writeAtomicWithExpectation` returned a non-nil revision — returning the freshly verified
+    /// stable file revision or `nil` if the destination changed or vanished.
+    private static func verifyPublishedReportRevision(
         at url: URL,
         expectedBytes: Data,
         returnedRevision: BoundedFileReader.FileRevisionSnapshot?
-    ) -> Bool {
-        if returnedRevision != nil { return true }
-        guard let actual = try? BoundedFileReader.read(url, maxBytes: expectedBytes.count, rejectSymlink: true),
-              actual == expectedBytes else {
-            return false
-        }
-        return true
+    ) -> BoundedFileReader.FileRevisionSnapshot? {
+        PrivateFileWriter.verifyPublishedBytesAndRevision(
+            at: url,
+            expectedData: expectedBytes,
+            returnedRevision: returnedRevision
+        )
     }
 
     /// R43 Host F-04 & R44 Host F-05: Rescans saved drafts while explicitly re-probing the active
@@ -6848,10 +6853,16 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 let savedRev: BoundedFileReader.FileRevisionSnapshot?
                 switch writeResult {
                 case .success(let rev):
-                    if writer == nil && !Self.verifyPublishedReportBytes(at: url, expectedBytes: finalBytes, returnedRevision: rev) {
-                        ok = false
-                        writeError = DestinationPublicationError.destinationChanged
-                        savedRev = nil
+                    if writer == nil {
+                        if let verifiedRev = Self.verifyPublishedReportRevision(at: url, expectedBytes: finalBytes, returnedRevision: rev) {
+                            ok = true
+                            writeError = nil
+                            savedRev = verifiedRev
+                        } else {
+                            ok = false
+                            writeError = DestinationPublicationError.destinationChanged
+                            savedRev = nil
+                        }
                     } else {
                         ok = true
                         writeError = nil
@@ -7864,9 +7875,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let savedRev: BoundedFileReader.FileRevisionSnapshot?
             switch writeResult {
             case .success(let rev):
-                if writer == nil && !Self.verifyPublishedReportBytes(at: url, expectedBytes: expectedBytes, returnedRevision: rev) {
-                    writeError = DestinationPublicationError.destinationChanged
-                    savedRev = nil
+                if writer == nil {
+                    if let verifiedRev = Self.verifyPublishedReportRevision(at: url, expectedBytes: expectedBytes, returnedRevision: rev) {
+                        writeError = nil
+                        savedRev = verifiedRev
+                    } else {
+                        writeError = DestinationPublicationError.destinationChanged
+                        savedRev = nil
+                    }
                 } else {
                     writeError = nil
                     savedRev = rev
@@ -8271,9 +8287,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     let savedRev: BoundedFileReader.FileRevisionSnapshot?
                     switch writeResult {
                     case .success(let rev):
-                        if customArchivedWriter == nil && !Self.verifyPublishedReportBytes(at: url, expectedBytes: reportBytes, returnedRevision: rev) {
-                            writeError = DestinationPublicationError.destinationChanged
-                            savedRev = nil
+                        if customArchivedWriter == nil {
+                            if let verifiedRev = Self.verifyPublishedReportRevision(at: url, expectedBytes: reportBytes, returnedRevision: rev) {
+                                writeError = nil
+                                savedRev = verifiedRev
+                            } else {
+                                writeError = DestinationPublicationError.destinationChanged
+                                savedRev = nil
+                            }
                         } else {
                             writeError = nil
                             savedRev = rev
