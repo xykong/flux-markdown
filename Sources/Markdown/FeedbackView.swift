@@ -950,6 +950,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     @Published private(set) var failedSaveInventoryFailure: FailedSaveInventoryFailure? = nil
     /// Test hook intercepting "Reveal Saved Reports Folder" without opening Finder.
     var revealFailedSavesFolderForTesting: ((URL) -> Void)? = nil
+    /// Test seam returning success/failure for `NSWorkspace.shared.open(dir)` (R53 Host F-04).
+    var openFailedSavesFolderHandlerForTesting: ((URL) -> Bool)? = nil
+    /// Test seam intercepting path-copy recovery when Finder reveal fails (R53 Host F-04).
+    var copyFailedSavesFolderPathForTesting: ((URL) -> Bool)? = nil
     /// True when launch reconciliation detected and quarantined a damaged/truncated declared
     /// failed-save snapshot file (H-02).
     @Published private(set) var hasCorruptedFailedSaveWarning: Bool = false
@@ -3994,7 +3998,37 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             hook(dir)
             return
         }
-        NSWorkspace.shared.open(dir)
+        let opened = openFailedSavesFolderHandlerForTesting?(dir) ?? NSWorkspace.shared.open(dir)
+        guard !opened else { return }
+        // R53 Host F-04: Never silently discard Finder-open failure; retain the inventory recovery
+        // surface and present an actionable retry, safe path-copy alternative, and contextual report.
+        let incident = ErrorFeedback.capture(
+            .link,
+            reason: .operationFailed,
+            stage: "reveal-failed-saves-folder",
+            useCachedPreferences: true
+        )
+        let copyPathAction: () -> Void = { [weak self] in
+            let copied: Bool
+            if let hook = self?.copyFailedSavesFolderPathForTesting {
+                copied = hook(dir)
+            } else {
+                copied = DocumentPathClipboard.copy(dir, to: .general)
+            }
+            if !copied {
+                DocumentFinderReveal.presentSelectablePathFallback(for: dir)
+            }
+        }
+        ErrorFeedback.present(
+            incident,
+            guidance: DocumentFinderReveal.finderGuidanceKey,
+            recoveryTitle: "Try Again",
+            recovery: { [weak self] in
+                self?.revealFailedSavesFolder()
+            },
+            secondaryRecoveryTitle: "Copy Document Path",
+            secondaryRecovery: copyPathAction
+        )
     }
 
     func reportFailedSaveInventoryFailure(review: Bool) {

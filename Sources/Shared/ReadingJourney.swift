@@ -59,7 +59,7 @@ extension NSDocumentController: DocumentOpening {}
 
 final class ReadingJourneyStore:ObservableObject {
     struct Entry: Codable { let path: String; var state: ReadingSnapshot; var url: URL { URL(fileURLWithPath:path) } }
-    private static let _defaultShared=ReadingJourneyStore()
+    private static let _defaultShared=ReadingJourneyStore(deferInitialLoad: true)
     /// R44 F-29: Optional isolated store override installed by `TestEnvironmentIsolationGuard`
     /// so XCTests never read or mutate `UserDefaults.standard` (`readingSnapshots.v1`) or
     /// process-wide navigation state across tests.
@@ -71,6 +71,11 @@ final class ReadingJourneyStore:ObservableObject {
     private let defaults: UserDefaults
     private let key="readingSnapshots.v1"
     private let recordsLock = NSRecursiveLock()
+    private let deferInitialLoad: Bool
+    private let ioQueue: DispatchQueue?
+    private var isInitialLoadPending: Bool
+    private var localModifiedPathsBeforeHydration: Set<String> = []
+    private var persistenceGeneration: UInt64 = 0
     private var records: [Entry]=[]
     private(set) var history: [Entry]=[]
     private(set) var committedCursor = -1
@@ -78,17 +83,103 @@ final class ReadingJourneyStore:ObservableObject {
     var cursor: Int { pendingTargetCursor ?? committedCursor }
     private var pending: [String: (token: UInt64, state: ReadingSnapshot)]=[:]
     private var navigationToken: UInt64 = 0
-    /// Test hooks invoked around serialized save lock acquisition and defaults persistence (S2-24, B12-52).
+    /// Test hooks invoked around serialized save lock acquisition and defaults persistence (S2-24, B12-52, R53 H-01).
     var beforeLockAcquireForTesting: (() -> Void)?
     var beforePersistForTesting: (() -> Void)?
+    var persistenceWriterForTesting: ((Data) -> Void)?
+    internal var isInitialLoadPendingForTesting: Bool {
+        recordsLock.lock()
+        defer { recordsLock.unlock() }
+        return isInitialLoadPending
+    }
     /// Test hook intercepting modal error presentation on failed history navigation (H21).
     var presentFailureForTesting: ((ErrorIncident, String?) -> Void)?
-    init(defaults:UserDefaults = .standard) {
-        self.defaults=defaults
-        if let data=defaults.data(forKey:key), data.count<=1024*1024,
-           let values=try? JSONDecoder().decode([Entry].self,from:data) {
-            records=Array(values.filter{$0.path.hasPrefix("/") && !$0.path.contains("\0") && $0.state.valid}.prefix(100))
+
+    init(
+        defaults: UserDefaults = .standard,
+        deferInitialLoad: Bool = false,
+        initialLoaderForTesting: (() -> Data?)? = nil,
+        initialLoadTimeoutForTesting: TimeInterval? = nil,
+        persistenceWriterForTesting: ((Data) -> Void)? = nil
+    ) {
+        self.defaults = defaults
+        self.deferInitialLoad = deferInitialLoad
+        self.persistenceWriterForTesting = persistenceWriterForTesting
+        if deferInitialLoad {
+            let queue = DispatchQueue(label: "com.xykong.Markdown.ReadingJourneyIO", qos: .utility)
+            self.ioQueue = queue
+            self.isInitialLoadPending = true
+            // R53 Host F-01: Hydrate reading snapshots off the main thread under a bounded
+            // deadline so cold host startup never blocks on UserDefaults / cfprefsd I/O.
+            let timeout = max(0.03, initialLoadTimeoutForTesting ?? 1.5)
+            let settleLock = NSLock()
+            var settled = false
+            var timeoutItem: DispatchWorkItem?
+            func claim() -> Bool {
+                settleLock.lock()
+                defer { settleLock.unlock() }
+                guard !settled else { return false }
+                settled = true
+                let item = timeoutItem
+                timeoutItem = nil
+                item?.cancel()
+                return true
+            }
+            let watchdog = DispatchWorkItem { [weak self] in
+                guard claim(), let self else { return }
+                self.recordsLock.lock()
+                self.isInitialLoadPending = false
+                self.localModifiedPathsBeforeHydration.removeAll()
+                self.recordsLock.unlock()
+            }
+            settleLock.lock()
+            timeoutItem = watchdog
+            settleLock.unlock()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
+
+            let storageKey = self.key
+            let loader = initialLoaderForTesting ?? { defaults.data(forKey: storageKey) }
+            queue.async { [weak self] in
+                let raw = loader()
+                let decoded: [Entry]
+                if let data = raw, data.count <= 1024 * 1024,
+                   let values = try? JSONDecoder().decode([Entry].self, from: data) {
+                    decoded = Array(values.filter { $0.path.hasPrefix("/") && !$0.path.contains("\0") && $0.state.valid }.prefix(100))
+                } else {
+                    decoded = []
+                }
+                // Discard stale pre-timeout hydration if the watchdog already settled.
+                guard claim(), let self else { return }
+                self.recordsLock.lock()
+                self.isInitialLoadPending = false
+                if !decoded.isEmpty {
+                    let localModified = self.localModifiedPathsBeforeHydration
+                    let localEntries = self.records.filter { localModified.contains($0.path) }
+                    let localPaths = Set(localEntries.map(\.path))
+                    let merged = Array((localEntries + decoded.filter { !localPaths.contains($0.path) }).prefix(100))
+                    self.records = merged
+                }
+                self.localModifiedPathsBeforeHydration.removeAll()
+                self.recordsLock.unlock()
+                DispatchQueue.main.async { [weak self] in
+                    self?.changed()
+                }
+            }
+        } else {
+            self.ioQueue = nil
+            self.isInitialLoadPending = false
+            if let data = initialLoaderForTesting?() ?? defaults.data(forKey: key), data.count <= 1024 * 1024,
+               let values = try? JSONDecoder().decode([Entry].self, from: data) {
+                records = Array(values.filter { $0.path.hasPrefix("/") && !$0.path.contains("\0") && $0.state.valid }.prefix(100))
+            }
         }
+    }
+
+    internal func waitForPersistenceForTesting(timeout: TimeInterval = 2.0) -> Bool {
+        guard let ioQueue else { return true }
+        let sem = DispatchSemaphore(value: 0)
+        ioQueue.async { sem.signal() }
+        return sem.wait(timeout: .now() + timeout) == .success
     }
     /// Optional test observer fired whenever synchronous `ReadingJourneyStore.path(_:)` executes (H35-01).
     static var onSynchronousPathResolveForTesting: ((URL) -> Void)?
@@ -114,18 +205,51 @@ final class ReadingJourneyStore:ObservableObject {
     func save(_ state:ReadingSnapshot,for url:URL,canonicalPath:String? = nil) {
         guard url.isFileURL,state.valid else{return}
         let path = canonicalPath ?? Self.path(url)
-        // Serialize mutation, defaults publication, and committed history update under one lock
-        // so concurrent saves can never persist an older snapshot last (S2-24).
+        // Serialize in-memory mutation and committed history update under `recordsLock`, then
+        // persist asynchronously on `ioQueue` (for deferred/shared stores) without holding
+        // `recordsLock` across UserDefaults I/O so main-thread scroll saves never stall (S2-24, R53 H-01).
         beforeLockAcquireForTesting?()
         recordsLock.lock()
-        defer { recordsLock.unlock() }
         records.removeAll{$0.path==path};records.insert(Entry(path:path,state:state),at:0)
         records=Array(records.prefix(100))
-        let encoded = try? JSONEncoder().encode(records)
-        beforePersistForTesting?()
-        if let data = encoded { defaults.set(data, forKey: key) }
+        if isInitialLoadPending {
+            localModifiedPathsBeforeHydration.insert(path)
+        }
+        let snapshotRecords = records
+        persistenceGeneration &+= 1
+        let capturedGen = persistenceGeneration
         // Always update the displayed committed entry (never an uncommitted pendingTargetCursor).
         if history.indices.contains(committedCursor),history[committedCursor].path==path{history[committedCursor].state=state}
+        if let ioQueue {
+            let targetDefaults = defaults
+            let storageKey = key
+            let writerHook = persistenceWriterForTesting
+            recordsLock.unlock()
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                self.recordsLock.lock()
+                let isLatest = (self.persistenceGeneration == capturedGen)
+                self.recordsLock.unlock()
+                guard isLatest else { return }
+                guard let data = try? JSONEncoder().encode(snapshotRecords) else { return }
+                if let writerHook {
+                    writerHook(data)
+                } else {
+                    targetDefaults.set(data, forKey: storageKey)
+                }
+            }
+        } else {
+            let encoded = try? JSONEncoder().encode(snapshotRecords)
+            beforePersistForTesting?()
+            if let data = encoded {
+                if let writerHook = persistenceWriterForTesting {
+                    writerHook(data)
+                } else {
+                    defaults.set(data, forKey: key)
+                }
+            }
+            recordsLock.unlock()
+        }
     }
     private static let maxHistoryEntries = 100
 

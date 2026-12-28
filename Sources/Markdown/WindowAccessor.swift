@@ -886,8 +886,13 @@ struct WindowAccessor: NSViewRepresentable {
                 }
             })
 
-            observers.append(center.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.saveFrame() }
+            observers.append(center.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    // R53 Host F-03: Skip intermediate per-frame writes during interactive live
+                    // resize; `didEndLiveResizeNotification` persists the settled frame once.
+                    guard let window, !window.inLiveResize else { return }
+                    self?.saveFrame()
+                }
             })
 
             observers.append(center.addObserver(forName: NSWindow.willMoveNotification, object: window, queue: .main) { [weak self, weak window] _ in

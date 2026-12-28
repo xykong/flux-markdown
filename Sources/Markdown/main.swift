@@ -19,15 +19,33 @@ private final class RegisterOnlyAppDelegate: NSObject, NSApplicationDelegate {
 // H22-24: Establish SIGPIPE policy BEFORE any CLI mode parses arguments or writes stdout/stderr.
 CLITerminalIO.installPipePolicy()
 
+/// R53 Host F-02: Arms a process-wide wall-clock deadline BEFORE non-export CLI modes perform
+/// any preference-file lookup or system query so stalled storage or daemons cannot hang automation.
+private func armCLIModeDeadline(seconds: TimeInterval = 60.0, modeLabel: String) {
+    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    timer.schedule(deadline: .now() + max(1.0, seconds))
+    timer.setEventHandler {
+        let msg = "Error: FluxMarkdown CLI mode '\(modeLabel)' timed out after \(Int(seconds))s.\n"
+        _ = CLITerminalIO.writeBounded(Data(msg.utf8), to: STDERR_FILENO)
+        _exit(124)
+    }
+    timer.resume()
+    // Keep timer alive for the lifetime of this short-lived CLI process.
+    _cliModeDeadlineTimer = timer
+}
+private var _cliModeDeadlineTimer: DispatchSourceTimer?
+
 // Strictly route mutually exclusive CLI modes before any side effects occur.
 switch CLIArgumentRouter.parse(CommandLine.arguments) {
 case .invalid(let message, let mode):
+    armCLIModeDeadline(seconds: 15.0, modeLabel: "invalid-arguments")
     let lang = AppearancePreference.readOnlyUILanguage()
     let text = CLIErrorGuidance.formatInvalidInvocation(message: message, mode: mode, languagePreference: lang)
     _ = CLITerminalIO.writeBounded(Data(text.utf8), to: STDERR_FILENO)
     exit(2)
 
 case .defaultMDState:
+    armCLIModeDeadline(seconds: 30.0, modeLabel: "default-md-state")
     let lang = AppearancePreference.readOnlyUILanguage()
     switch QuickLookRegistration.captureValidatedEditorState() {
     case .valid(let state):
@@ -46,6 +64,7 @@ case .defaultMDState:
     }
 
 case .defaultMDRoles:
+    armCLIModeDeadline(seconds: 30.0, modeLabel: "default-md-roles")
     let lang = AppearancePreference.readOnlyUILanguage()
     switch QuickLookRegistration.captureValidatedEditorRoleState() {
     case .valid(let roles):
@@ -65,6 +84,7 @@ case .defaultMDRoles:
     }
 
 case .reconcileEditorState(let baselinePath):
+    armCLIModeDeadline(seconds: 30.0, modeLabel: "reconcile-editor-state")
     let lang = AppearancePreference.readOnlyUILanguage()
     switch QuickLookRegistration.reconcileEditorBaselineDetailed(from: URL(fileURLWithPath: baselinePath)) {
     case .succeeded:
@@ -80,6 +100,7 @@ case .reconcileEditorState(let baselinePath):
     }
 
 case .repairQuickLook(let editorStateJSON):
+    armCLIModeDeadline(seconds: 60.0, modeLabel: "repair-quicklook")
     let lang = AppearancePreference.readOnlyUILanguage()
     LocalizationManager.bootstrapInProcess(initialPreference: lang)
     var editors: [String: String]?
@@ -117,6 +138,7 @@ case .repairQuickLook(let editorStateJSON):
     exit(exitCode)
 
 case .quickLookDiagnostics:
+    armCLIModeDeadline(seconds: 30.0, modeLabel: "quicklook-diagnostics")
     let lang = AppearancePreference.readOnlyUILanguage()
     let summary = QuickLookRegistration.diagnosticSummary()
     let exitCode = CLITerminalIO.deliverQuickLookDiagnosticsResult(
@@ -126,6 +148,7 @@ case .quickLookDiagnostics:
     exit(exitCode)
 
 case .quickLookSelfTest(let probeToken):
+    armCLIModeDeadline(seconds: 60.0, modeLabel: "quicklook-self-test")
     let lang = AppearancePreference.readOnlyUILanguage()
     LocalizationManager.bootstrapInProcess(initialPreference: lang)
     let app = NSApplication.shared

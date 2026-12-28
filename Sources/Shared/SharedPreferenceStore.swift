@@ -398,17 +398,48 @@ public class SharedPreferenceStore {
         self.init(fileURL: url, alwaysReload: alwaysReload, deferInitialDiskLoad: deferInitialDiskLoad)
     }
 
+    private static let readOnlySnapshotQueue = DispatchQueue(
+        label: "com.xykong.Markdown.SharedPreferenceStore.ReadOnly",
+        qos: .utility,
+        attributes: .concurrent
+    )
+    /// Optional test seams for bounded read-only CLI preference snapshot lookups (R53 Host F-02).
+    static var readOnlySnapshotTimeoutForTesting: TimeInterval?
+    static var readOnlySnapshotReaderForTesting: ((URL) -> [String: Any])?
+
     /// Reads an existing shared-preferences plist snapshot WITHOUT creating directories,
-    /// acquiring write locks, or running App Group migration (B7-33).
-    /// Safe for non-interactive CLI/diagnostic entrypoints (`--export-pdf`, `--quicklook-self-test`,
-    /// `--register-only`, `CLIErrorGuidance`) and isolated test environments.
-    public static func readOnlySnapshot(from fileURL: URL? = nil) -> [String: Any] {
+    /// acquiring write locks, or running App Group migration, bounded by `timeout` on a
+    /// background utility queue so stalled storage can never hang non-export CLI modes (B7-33, R53 H-02).
+    public static func readOnlySnapshot(from fileURL: URL? = nil, timeout: TimeInterval? = nil) -> [String: Any] {
         let targetURL = fileURL ?? defaultFileURL()
-        guard FileManager.default.fileExists(atPath: targetURL.path) else { return [:] }
-        if case .valid(let dict, _) = loadValidatedSnapshot(from: targetURL) {
-            return dict
+        let effectiveTimeout = max(0.03, timeout ?? readOnlySnapshotTimeoutForTesting ?? 0.75)
+        let customReader = readOnlySnapshotReaderForTesting
+        let done = DispatchSemaphore(value: 0)
+        let boxLock = NSLock()
+        var result: [String: Any] = [:]
+
+        readOnlySnapshotQueue.async {
+            let loaded: [String: Any]
+            if let customReader {
+                loaded = customReader(targetURL)
+            } else if FileManager.default.fileExists(atPath: targetURL.path),
+                      case .valid(let dict, _) = loadValidatedSnapshot(from: targetURL) {
+                loaded = dict
+            } else {
+                loaded = [:]
+            }
+            boxLock.lock()
+            result = loaded
+            boxLock.unlock()
+            done.signal()
         }
-        return [:]
+
+        guard done.wait(timeout: .now() + effectiveTimeout) == .success else {
+            return [:]
+        }
+        boxLock.lock()
+        defer { boxLock.unlock() }
+        return result
     }
 
     /// Creates a store backed by a specific file URL (for testing).

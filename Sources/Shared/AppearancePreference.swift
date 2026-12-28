@@ -56,10 +56,10 @@ public enum DefaultCopyFormat: String, CaseIterable, Identifiable {
 public class AppearancePreference: ObservableObject {
     public static let shared = AppearancePreference()
 
-    /// Reads the persisted UI language preference without initializing `shared`, creating
-    /// Application Support directories, or triggering one-time App Group migration (B7-33).
-    public static func readOnlyUILanguage(from fileURL: URL? = nil) -> String {
-        let snapshot = SharedPreferenceStore.readOnlySnapshot(from: fileURL)
+    /// Reads the persisted UI language preference under a bounded deadline without initializing
+    /// `shared`, creating Application Support directories, or triggering App Group migration (B7-33, R53 H-02).
+    public static func readOnlyUILanguage(from fileURL: URL? = nil, timeout: TimeInterval? = nil) -> String {
+        let snapshot = SharedPreferenceStore.readOnlySnapshot(from: fileURL, timeout: timeout)
         return validatedUILanguage(snapshot["uiLanguage"] as? String)
     }
     
@@ -141,17 +141,76 @@ public class AppearancePreference: ObservableObject {
         }
     }
     
+    private let hostWindowFrameLock = NSLock()
+    private var cachedHostWindowFrame: CGRect?
+    private var hasCachedHostWindowFrame = false
+    private var hostWindowFramePersistenceSeq: UInt64 = 0
+    private var pendingHostWindowFrameWorkItem: DispatchWorkItem?
+    private let hostWindowFrameIOQueue = DispatchQueue(label: "com.xykong.Markdown.HostWindowFrameIO", qos: .utility)
+    /// Test seams for debounced off-main window frame persistence and error surfacing (R53 Host F-03).
+    internal var hostWindowFrameDebounceForTesting: TimeInterval?
+    internal var hostWindowFrameWriterForTesting: ((CGRect?) -> Bool)?
+
     public var hostWindowFrame: CGRect? {
         get {
+            hostWindowFrameLock.lock()
+            if hasCachedHostWindowFrame {
+                let value = cachedHostWindowFrame
+                hostWindowFrameLock.unlock()
+                return value
+            }
+            hostWindowFrameLock.unlock()
             guard let dict = localStore.dictionary(forKey: hostWindowFrameKey) else { return nil }
-            return Self.hostWindowFrame(from: dict)
+            let loaded = Self.hostWindowFrame(from: dict)
+            hostWindowFrameLock.lock()
+            if !hasCachedHostWindowFrame {
+                cachedHostWindowFrame = loaded
+                hasCachedHostWindowFrame = true
+            }
+            let finalValue = cachedHostWindowFrame
+            hostWindowFrameLock.unlock()
+            return finalValue
         }
         set {
-            if let v = newValue {
-                localStore.set(["x": v.origin.x, "y": v.origin.y, "w": v.width, "h": v.height], forKey: hostWindowFrameKey)
-            } else {
-                localStore.removeObject(forKey: hostWindowFrameKey)
+            // R53 Host F-03: Keep the latest window frame in memory immediately and persist
+            // coalesced updates on a debounced background queue so resize/move events never
+            // stall AppKit event handling on synchronous UserDefaults writes.
+            hostWindowFrameLock.lock()
+            cachedHostWindowFrame = newValue
+            hasCachedHostWindowFrame = true
+            hostWindowFramePersistenceSeq &+= 1
+            let capturedSeq = hostWindowFramePersistenceSeq
+            pendingHostWindowFrameWorkItem?.cancel()
+            let delay = max(0.01, hostWindowFrameDebounceForTesting ?? 0.25)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.hostWindowFrameLock.lock()
+                guard self.hostWindowFramePersistenceSeq == capturedSeq else {
+                    self.hostWindowFrameLock.unlock()
+                    return
+                }
+                let frameToWrite = self.cachedHostWindowFrame
+                let customWriter = self.hostWindowFrameWriterForTesting
+                self.hostWindowFrameLock.unlock()
+
+                let saved: Bool
+                if let customWriter {
+                    saved = customWriter(frameToWrite)
+                } else {
+                    if let v = frameToWrite {
+                        self.localStore.set(["x": v.origin.x, "y": v.origin.y, "w": v.width, "h": v.height], forKey: self.hostWindowFrameKey)
+                    } else {
+                        self.localStore.removeObject(forKey: self.hostWindowFrameKey)
+                    }
+                    saved = true
+                }
+                if !saved {
+                    self.recordSyncOutcome(false)
+                }
             }
+            pendingHostWindowFrameWorkItem = work
+            hostWindowFrameLock.unlock()
+            hostWindowFrameIOQueue.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
