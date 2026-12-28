@@ -192,7 +192,9 @@ verify_source_distinct_from_destination() {
         }
     ' -- "$source_app" "$app_dir"
 }
-verify_source_distinct_from_destination || exit 2
+if [ "$uninstall_mode" != true ]; then
+    verify_source_distinct_from_destination || exit 2
+fi
 # B30-21: Validate explicit command timeout once against the unified finite decimal range [0.01, 120]
 # and emit non-exponent decimal notation so callers and the Perl supervisor agree strictly.
 if [ -n "${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-}" ]; then
@@ -2246,58 +2248,20 @@ acquire_lock() {
         /usr/bin/perl -MTime::HiRes=sleep -e 'sleep($ARGV[0] / 1000.0)' -- "$FLUX_TEST_DELAY_BETWEEN_LOCKS_MS"
     fi
 
-    mkdir -p "$app_dir"
-# B34-05: Recheck physical (st_dev, st_ino) and containment of $app_dir and $app_dir/FluxMarkdown.app
-# against $source_app AFTER mkdir and again before target replacement/exchange so source can NEVER be overwritten!
-verify_source_distinct_from_destination() {
-    /usr/bin/perl -MCwd=realpath -MFile::Spec -MFile::Basename=dirname -e '
-        my ($src_raw, $dir_raw) = @ARGV;
-        my $src_real = realpath($src_raw);
-        die "Cannot resolve source application path: $src_raw\n" unless defined($src_real) && length($src_real);
-        my @src_st = stat($src_real) or die "Cannot stat source application: $src_real ($!)\n";
-        my $src_id = "$src_st[0]:$src_st[1]";
-
-        my $dir_real = realpath($dir_raw);
-        die "Cannot resolve application directory path: $dir_raw\n" unless defined($dir_real) && length($dir_real);
-        my $tgt_real = File::Spec->catfile($dir_real, "FluxMarkdown.app");
-
-        my $contains_or_eq = sub {
-            my ($outer, $inner) = @_;
-            my $o = ($outer eq "/") ? "/" : $outer;
-            my $i = ($inner eq "/") ? "/" : $inner;
-            return 1 if $i eq $o || $o eq "/" || index($i, "$o/") == 0;
-            my ($ol, $il) = (lc($o), lc($i));
-            return 1 if $il eq $ol || index($il, "$ol/") == 0;
-            return 0;
-        };
-
-        my $probe = $dir_real;
-        while (1) {
-            if (my @pst = stat($probe)) {
-                if ("$pst[0]:$pst[1]" eq $src_id) {
-                    die "Refusing destination --appdir ($dir_raw -> $dir_real) overlapping source bundle ($src_real)\n";
-                }
-            }
-            my $par = dirname($probe);
-            last if $par eq $probe;
-            $probe = $par;
-        }
-        if ($contains_or_eq->($src_real, $dir_real)) {
-            die "Refusing destination --appdir ($dir_raw -> $dir_real) inside source bundle ($src_real)\n";
-        }
-        if ($contains_or_eq->($src_real, $tgt_real) || $contains_or_eq->($tgt_real, $src_real)) {
-            die "Refusing overlapping source ($src_real) and installation target ($tgt_real)\n";
-        }
-        if (-e $tgt_real || -l $tgt_real) {
-            if (my @tst = stat($tgt_real)) {
-                if ("$tst[0]:$tst[1]" eq $src_id) {
-                    die "Refusing installation target ($tgt_real) matching source bundle identity ($src_real)\n";
-                }
-            }
-        }
-    ' -- "$source_app" "$app_dir"
-}
-verify_source_distinct_from_destination || exit 2
+    if [ "$uninstall_mode" = true ]; then
+        if [ ! -e "$app_dir" ] && [ ! -L "$app_dir" ]; then
+            release_lock
+            return 20
+        fi
+        if [ -L "$app_dir" ] || [ ! -d "$app_dir" ]; then
+            printf 'Refusing uninstall: application directory %s is not a real directory; preserving untouched.\n' "$app_dir" >&2
+            release_lock
+            return 1
+        fi
+    else
+        mkdir -p "$app_dir"
+        verify_source_distinct_from_destination || { release_lock; exit 2; }
+    fi
     if [ -L "$lock_file" ] || [ -d "$lock_file" ]; then
         printf 'Refusing unsafe installer lock path: %s\n' "$lock_file" >&2
         release_lock
@@ -6589,7 +6553,18 @@ perform_verified_uninstall() {
         printf 'Refusing uninstall: application directory %s is not a real directory; preserving untouched.\n' "$app_dir" >&2
         return 1
     fi
-    acquire_lock || return 1
+    local lock_rc=0
+    acquire_lock || lock_rc=$?
+    if [ "$lock_rc" -eq 20 ]; then
+        return 0
+    fi
+    if [ "$lock_rc" -ne 0 ]; then
+        return "$lock_rc"
+    fi
+    if [ ! -e "$app_dir" ] && [ ! -L "$app_dir" ]; then
+        release_lock
+        return 0
+    fi
     local dst="$target"
     if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
         if [ -f "$placement_receipt_file" ] && [ ! -L "$placement_receipt_file" ]; then
