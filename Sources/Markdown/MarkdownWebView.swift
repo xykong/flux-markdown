@@ -1572,7 +1572,7 @@ struct MarkdownWebView: NSViewRepresentable {
 
         /// R44 Host F-12: Queues Back/Forward command intent when the fresh DOM has not yet
         /// bound its canonical `documentId`, replaying once binding completes for the same URL/generation.
-        private var pendingNativeReadingNavigation: (direction: Int, generation: String, url: URL)?
+        private var pendingNativeReadingNavigation: (direction: Int, generation: String?, url: URL)?
 
         deinit {
             NotificationCenter.default.removeObserver(self)
@@ -1599,11 +1599,14 @@ struct MarkdownWebView: NSViewRepresentable {
                 hook(direction)
                 return
             }
-            // R44 Host F-12: While the freshly rendered document's canonical path is still
-            // resolving (so the renderer has an empty `documentId` and would drop the command),
-            // queue the native navigation intent against the current URL and committed generation.
-            if (committedDOMCanonicalPath ?? currentCanonicalFilePath) == nil {
-                let gen = committedDOMGeneration ?? errorRegistry.scope.uuidString
+            // R44 Host F-12 & R46 Host F-08: While the document's first DOM commit or canonical
+            // path is still pending (so the renderer has no mounted documentId yet), queue the
+            // native navigation intent bound to `fileURL` (and to `committedDOMGeneration` once
+            // mounted, or `nil` before first commit so it associates with the first mounted
+            // generation instead of an obsolete pre-render errorRegistry UUID).
+            let domMountedForCurrentFile = isDOMMountedForCurrentURL && committedDOMFileURL == fileURL
+            if !domMountedForCurrentFile || committedDOMCanonicalPath == nil {
+                let gen: String? = domMountedForCurrentFile ? committedDOMGeneration : nil
                 pendingNativeReadingNavigation = (direction: direction, generation: gen, url: fileURL)
                 return
             }
@@ -1614,8 +1617,9 @@ struct MarkdownWebView: NSViewRepresentable {
             guard let fileURL = currentFileURL,
                   fileURL.isFileURL,
                   let webView = currentWebView else { return }
-            if (committedDOMCanonicalPath ?? currentCanonicalFilePath) == nil {
-                let gen = committedDOMGeneration ?? errorRegistry.scope.uuidString
+            let domMountedForCurrentFile = isDOMMountedForCurrentURL && committedDOMFileURL == fileURL
+            if !domMountedForCurrentFile || committedDOMCanonicalPath == nil {
+                let gen: String? = domMountedForCurrentFile ? committedDOMGeneration : nil
                 pendingNativeReadingNavigation = (direction: direction, generation: gen, url: fileURL)
                 return
             }
@@ -4962,6 +4966,12 @@ struct MarkdownWebView: NSViewRepresentable {
                                 if let boundCanonical = effectiveCanonicalPath {
                                     ReadingJourneyBridge.restore(webView, canonicalPath: boundCanonical)
                                     self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: boundCanonical)
+                                    self.replayPendingReadingJourneyNavigationIfReady(
+                                        in: webView,
+                                        for: fileURL,
+                                        canonicalPath: boundCanonical,
+                                        generation: feedbackGeneration
+                                    )
                                 } else if let lateCanonical = self.currentCanonicalFilePath {
                                     // Canonical path resolved while JS was rendering: bind it now (H28-06).
                                     self.bindResolvedCanonicalPathToCurrentRender(lateCanonical, for: fileURL, in: webView)
@@ -5175,7 +5185,7 @@ struct MarkdownWebView: NSViewRepresentable {
             if let stagedURL = stagedDOMFileURLByGeneration.removeValue(forKey: generation) {
                 let stagedCanonical = stagedDOMCanonicalPathByGeneration.removeValue(forKey: generation)
                 committedDOMFileURL = stagedURL
-                committedDOMCanonicalPath = stagedCanonical ?? currentCanonicalFilePath
+                committedDOMCanonicalPath = stagedCanonical
                 committedDOMGeneration = generation
                 isDOMMountedForCurrentURL = (currentFileURL == stagedURL)
                 if let webView = currentWebView,
@@ -5451,7 +5461,7 @@ struct MarkdownWebView: NSViewRepresentable {
             }
             if let pendingNative = pendingNativeReadingNavigation {
                 pendingNativeReadingNavigation = nil
-                if pendingNative.url == fileURL && pendingNative.generation == generation {
+                if pendingNative.url == fileURL && (pendingNative.generation == nil || pendingNative.generation == generation) {
                     ReadingJourneyBridge.update(webView)
                     if let hook = readingHistoryNavigatorForTesting {
                         hook(pendingNative.direction)

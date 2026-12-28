@@ -542,14 +542,16 @@ final class Round43HostAppTests: XCTestCase {
         XCTAssertTrue(store.restoreRecoveredUnsentDraft(savedID, openMaterialsWindow: true))
         let matWin = try XCTUnwrap(openedMatWin)
         XCTAssertTrue(waitUntil(timeout: 5.0) { matWin.hasCompletedInitialSpillProbeForTesting })
-        XCTAssertTrue(store.isLoadingActiveRecoveredDraft, "Parent waits on window-backed conflict resolution")
+        XCTAssertFalse(store.isLoadingActiveRecoveredDraft, "R46 F-05: Multi-version probe replaces spinner with explicit choice state")
+        XCTAssertTrue(store.isAwaitingRecoveredDraftChoice, "Parent waits on window-backed conflict resolution")
 
         store.notes = "My kept parent notes"
         FeedbackMaterialWindow.confirmSpillRestoreConflictForTesting = { _ in .keepCurrent }
         matWin.clickRetrySpillRestoreForTesting()
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !store.isLoadingActiveRecoveredDraft })
+        XCTAssertTrue(waitUntil(timeout: 5.0) { !store.isAwaitingRecoveredDraftChoice && !store.isLoadingActiveRecoveredDraft })
 
         XCTAssertFalse(store.isLoadingActiveRecoveredDraft, "Parent spinner must stop after Keep Current Edits")
+        XCTAssertFalse(store.isAwaitingRecoveredDraftChoice, "Parent choice gate must settle after Keep Current Edits")
         XCTAssertEqual(store.notes, "My kept parent notes", "Local parent edits must survive")
         XCTAssertTrue(FileManager.default.fileExists(atPath: file1.path), "Disk copy 1 must remain protected")
         XCTAssertTrue(FileManager.default.fileExists(atPath: file2.path), "Disk copy 2 must remain protected")

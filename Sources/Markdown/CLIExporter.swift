@@ -395,6 +395,7 @@ final class CLIExporter: NSObject {
         error: Error? = nil,
         reason: IncidentReason? = nil,
         renderingBlocker: FailureKind? = nil,
+        imageFailureCategory: ImageBlockerCategory? = nil,
         fromTimeout: Bool = false,
         fromPrintCompletion: Bool = false,
         preservedConflict: PDFPublicationArbiter.PreservedConflict? = nil
@@ -414,6 +415,7 @@ final class CLIExporter: NSObject {
         var effectiveError = error
         var effectiveReason = reason
         var effectiveRenderingBlocker = renderingBlocker
+        var effectiveImageFailureCategory = imageFailureCategory
         var effectivePreservedConflict = preservedConflict
         var shouldRunCancelCleanup = (exitCode != 0)
         var formatCompletedSuccessOutPath: String? = nil
@@ -464,6 +466,7 @@ final class CLIExporter: NSObject {
                     effectiveError = nil
                     effectiveReason = nil
                     effectiveRenderingBlocker = nil
+                    effectiveImageFailureCategory = nil
                     effectivePreservedConflict = nil
                 } else if let conflict = terminalResult.preservedConflict {
                     effectiveExitCode = 1
@@ -492,6 +495,7 @@ final class CLIExporter: NSObject {
                     effectiveError = nil
                     effectiveReason = nil
                     effectiveRenderingBlocker = nil
+                    effectiveImageFailureCategory = nil
                     effectivePreservedConflict = nil
                 }
             }
@@ -659,6 +663,7 @@ final class CLIExporter: NSObject {
                     error: effectiveError,
                     reason: effectiveReason,
                     renderingBlocker: effectiveRenderingBlocker,
+                    imageFailureCategory: effectiveImageFailureCategory,
                     languagePreference: cachedLanguage,
                     fastInMemory: true,
                     precomputedTimeoutStrings: (fromTimeout && effectiveStage == .timeout) ? cachedTimeoutStrings : nil
@@ -686,6 +691,7 @@ final class CLIExporter: NSObject {
                 error: effectiveError,
                 reason: effectiveReason,
                 renderingBlocker: effectiveRenderingBlocker,
+                imageFailureCategory: effectiveImageFailureCategory,
                 languagePreference: cachedLanguage,
                 fastInMemory: true
             ) + "\n"
@@ -749,6 +755,7 @@ final class CLIExporter: NSObject {
         let capturedError = effectiveError
         let capturedReason = effectiveReason
         let capturedBlocker = effectiveRenderingBlocker
+        let capturedImageCategory = effectiveImageFailureCategory
 
         DispatchQueue.global(qos: .userInitiated).async {
             var richMessage = capturedEffectiveMessage
@@ -768,6 +775,7 @@ final class CLIExporter: NSObject {
                     error: capturedError,
                     reason: capturedReason,
                     renderingBlocker: capturedBlocker,
+                    imageFailureCategory: capturedImageCategory,
                     languagePreference: cachedLanguage,
                     fastInMemory: false
                 ) + "\n"
@@ -1569,13 +1577,14 @@ final class CLIExporter: NSObject {
                         stage: .prepareExport,
                         renderingBlocker: DiagramBlockerEngine.failureKind(for: engine)
                     )
-                case .image(_):
+                case .image(let details):
                     self.finishOnce(
                         exitCode: 1,
                         localizedCauseKey: "Export blocked by an image that could not be loaded.",
                         reportKind: .exportPDF,
                         stage: .prepareExport,
-                        renderingBlocker: .images
+                        renderingBlocker: .images,
+                        imageFailureCategory: details?.category
                     )
                 case .frontmatterTruncated:
                     self.finishOnce(
@@ -1878,12 +1887,26 @@ enum CLIErrorGuidance {
         kind: FailureKind,
         stage: CLIExportStage,
         renderingBlocker: FailureKind? = nil,
+        imageFailureCategory: ImageBlockerCategory? = nil,
         languagePreference: String? = nil,
         fastInMemory: Bool = false
     ) -> String {
         let key: String
         if renderingBlocker == .math {
             key = "Fix the mathematics syntax error in the Markdown source before exporting to PDF."
+        } else if renderingBlocker == .images, let imageFailureCategory {
+            // R46 Host F-09: Reuse the localized remote, embedded, mixed, and local image failure
+            // guidance instead of recommending local-only checks for remote or embedded failures.
+            switch imageFailureCategory {
+            case .remote:
+                key = "Some remote images could not be loaded for export. Check the image URLs or network connection, then edit the document or try exporting again."
+            case .embedded:
+                key = "Some embedded images in the document could not be decoded for export. Edit the document to fix or replace them, then try exporting again."
+            case .mixed:
+                key = "Some images could not be loaded for export. Review the image sources in the document, then try exporting again."
+            case .local:
+                key = "Some local images could not be loaded for export. Check that the referenced files exist and edit the paths if needed, then try exporting again."
+            }
         } else {
             switch stage {
             case .validateArguments:
@@ -1915,6 +1938,7 @@ enum CLIErrorGuidance {
         error: Error? = nil,
         reason: IncidentReason? = nil,
         renderingBlocker: FailureKind? = nil,
+        imageFailureCategory: ImageBlockerCategory? = nil,
         languagePreference: String? = nil,
         fastInMemory: Bool = false,
         precomputedTimeoutStrings: PrecomputedStrings? = nil,
@@ -1945,6 +1969,7 @@ enum CLIErrorGuidance {
                 kind: kind,
                 stage: stage,
                 renderingBlocker: renderingBlocker,
+                imageFailureCategory: imageFailureCategory,
                 languagePreference: languagePreference,
                 fastInMemory: fastInMemory
             )

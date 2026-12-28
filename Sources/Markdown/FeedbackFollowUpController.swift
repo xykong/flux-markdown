@@ -2335,6 +2335,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 if granted {
                     self.notificationsDenied = false
                     self.clearStatus(for: .notificationAuthorization)
+                    // R46 Host F-12: Confirmed notification authorization resolves any prior
+                    // failed System Settings launch warning without disturbing delivery failures.
+                    self.clearFailure(for: .notificationSettings)
+                    self.clearStatus(for: .notificationSettings)
                     self.notifyNewReplies()
                 } else {
                     self.notificationsDenied = true
