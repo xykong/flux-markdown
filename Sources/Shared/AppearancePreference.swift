@@ -574,15 +574,18 @@ public class AppearancePreference: ObservableObject {
                     }
                 }
                 if !self.userEditedLanguageDuringBootstrap && !self.appliedInitialBootstrapSnapshot {
-                    let resolvedLanguage = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
-                    self.lastObservedLanguage = resolvedLanguage
                     if self.sharedStore.hasAuthoritativeDiskSnapshot {
+                        let resolvedLanguage = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
+                        self.lastObservedLanguage = resolvedLanguage
                         // R46 F-11: Reconcile both live runtime bundle AND persisted `AppleLanguages`
                         // once an authoritative disk snapshot arrives without clobbering intervening
-                        // Settings edits or erasing `AppleLanguages` during an uninitialized read.
+                        // Settings edits or erasing `AppleLanguages` during an unavailable read.
                         self.applyLocalLanguage(resolvedLanguage)
                     } else {
-                        self.applyObservedLanguage(resolvedLanguage)
+                        // R50 F-01: When the shared plist is damaged, oversized, or transiently
+                        // unreadable, preserve the persisted `AppleLanguages` override and live
+                        // runtime bundle instead of resetting the process to `"system"`.
+                        self.lastObservedLanguage = LocalizationManager.persistedLaunchPreference()
                     }
                 }
                 self.appliedInitialBootstrapSnapshot = true
@@ -945,13 +948,16 @@ public class AppearancePreference: ObservableObject {
         history?.observe(settings: currentSettings)
 
         // Apply validated externally changed uiLanguage to LocalizationManager before notifying views,
-        // without feeding it back into sharedStore.
-        let currentLanguage = Self.validatedUILanguage(snap[uiLanguageKey] as? String)
-        let languageChanged = lastObservedLanguage != nil && lastObservedLanguage != currentLanguage
-        if languageChanged {
-            applyObservedLanguage(currentLanguage)
+        // without feeding it back into sharedStore or reverting to `"system"` when disk prefs are unavailable.
+        var languageChanged = false
+        if sharedStore.hasAuthoritativeDiskSnapshot {
+            let currentLanguage = Self.validatedUILanguage(snap[uiLanguageKey] as? String)
+            languageChanged = lastObservedLanguage != nil && lastObservedLanguage != currentLanguage
+            if languageChanged {
+                applyObservedLanguage(currentLanguage)
+            }
+            lastObservedLanguage = currentLanguage
         }
-        lastObservedLanguage = currentLanguage
 
         // Keep the @Published theme and SwiftUI observers in sync with any external write.
         let mode = AppearanceMode(rawValue: snap[key] as? String ?? "system") ?? .system

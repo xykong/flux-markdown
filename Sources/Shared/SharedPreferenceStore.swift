@@ -65,13 +65,18 @@ public class SharedPreferenceStore {
         }
     }
 
-    /// R46 F-11 & F-12: True once the store has completed an authoritative disk read (valid plist,
-    /// confirmed absent file, or recognized invalid/oversized file); false while initial deferred
-    /// disk load has not yet finished or ended in a transient/unstable read error.
+    /// R46 F-11, F-12 & R50 F-01: True only once the store holds an authoritative readable
+    /// preference state (a valid parsed plist or a confirmed-absent file); false while initial
+    /// deferred disk load is pending, ended in a transient/unstable read error, or encountered a
+    /// damaged or oversized plist whose real user preferences cannot be inferred.
     public var hasAuthoritativeDiskSnapshot: Bool {
         queue.sync {
-            if case .uninitialized = snapshotState { return false }
-            return true
+            switch snapshotState {
+            case .valid, .absent:
+                return true
+            case .uninitialized, .invalidOnDisk, .oversizedOnDisk:
+                return false
+            }
         }
     }
 
