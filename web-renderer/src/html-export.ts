@@ -707,14 +707,20 @@ function buildCleanPreviewCloneDom(
     });
 
     // Rewrite internal `#fragment` links using a single pre-indexed O(H + L) unambiguous resolver
-    // so large manuals with many missing/fuzzy links never rescan the clone per miss (W03, W8-16, W22-22).
+    // so large manuals with many missing/fuzzy links never rescan the clone per miss (W03, W8-16, W22-22, R52 W-02).
     const resolveAnchorId = createUnambiguousAnchorResolver(clone);
+    const explicitIds = new Set<string>();
     const survivingIds = new Set<string>();
     const slugToId = new Map<string, string>();
     clone.querySelectorAll<HTMLElement>('[id]').forEach(el => {
         const id = el.getAttribute('id');
-        if (id) survivingIds.add(id);
         const slug = el.getAttribute('data-heading-slug');
+        if (id) {
+            survivingIds.add(id);
+            if (slug === null || slug === id) {
+                explicitIds.add(id);
+            }
+        }
         if (slug && id && slug !== id && !slugToId.has(slug)) {
             slugToId.set(slug, id);
         }
@@ -733,6 +739,10 @@ function buildCleanPreviewCloneDom(
             link.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
             link.removeAttribute('xlink:href');
         };
+        if (explicitIds.has(decoded) || explicitIds.has(rawFrag)) {
+            if (standardHref === null) setAnchorHref(rawHref);
+            return;
+        }
         const slugMapped = slugToId.get(decoded) ?? slugToId.get(rawFrag);
         if (slugMapped) {
             setAnchorHref(`#${slugMapped}`);

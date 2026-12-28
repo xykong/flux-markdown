@@ -1150,13 +1150,28 @@ function buildMd(
                 scannedExplicit.push({ line, id });
             }
         };
+        const stripAuthoredHeadingSlugAttrs = (html: string): string => {
+            if (!html || !/data-heading(?:-unicode)?-slug/i.test(html)) return html;
+            let cleaned = html;
+            let prev = '';
+            while (cleaned !== prev) {
+                prev = cleaned;
+                cleaned = cleaned.replace(
+                    /(<[a-zA-Z][^>]*?)\s+data-heading(?:-unicode)?-slug(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?/gi,
+                    '$1'
+                );
+            }
+            return cleaned;
+        };
         for (const token of state.tokens) {
             const line = token.map?.[0] ?? 0;
             if (token.type === 'html_block' && token.content) {
+                token.content = stripAuthoredHeadingSlugAttrs(token.content);
                 extractHtmlIds(token.content, line);
             } else if (token.type === 'inline' && Array.isArray(token.children)) {
                 for (const child of token.children) {
                     if ((child.type === 'html_inline' || child.type === 'flux_mathml_inline') && child.content) {
+                        child.content = stripAuthoredHeadingSlugAttrs(child.content);
                         extractHtmlIds(child.content, line);
                     }
                 }
@@ -1627,6 +1642,8 @@ let diagramThemeRefreshOptions: DiagramThemeRefreshOptions = {};
 let activeRenderAbort = new AbortController();
 let activeThemeAbort = new AbortController();
 let renderStatus: RenderLifecycleStatus = 'idle';
+let renderStatusDocumentGeneration: string | undefined = undefined;
+let renderStatusRenderVersion: number | undefined = undefined;
 let committedDomGeneration = 0;
 let pendingProgressiveDirection: 'none' | 'append' | 'prepend' = 'none';
 let pendingProgressiveSpansByBatch: Array<Array<[number, number]>> = [];
@@ -2119,6 +2136,8 @@ interface PublishedSurfaceState {
     renderGeneration: number;
     completedGeneration: number;
     committedDomGeneration: number;
+    documentGeneration?: string;
+    renderVersion?: number;
     committedTheme: 'dark' | 'default';
     diagramRefreshOptions: DiagramThemeRefreshOptions;
     pendingDeferredSearch: DeferredSearchRefresh | null;
@@ -2171,6 +2190,8 @@ function capturePublishedSurfaceBeforePreCommit(): PublishedSurfaceState {
         renderGeneration,
         completedGeneration: completedRenderGeneration,
         committedDomGeneration,
+        documentGeneration: renderStatusDocumentGeneration,
+        renderVersion: renderStatusRenderVersion,
         committedTheme: lastCommittedTheme,
         diagramRefreshOptions: { ...diagramThemeRefreshOptions },
         pendingDeferredSearch: deferredSearchRefresh ? { ...deferredSearchRefresh } : null,
@@ -2201,6 +2222,8 @@ function restorePublishedSurface(
         && previousSurface.committedDomGeneration === previousSurface.renderGeneration
     ) {
         renderStatus = 'completed';
+        renderStatusDocumentGeneration = previousSurface.documentGeneration;
+        renderStatusRenderVersion = previousSurface.renderVersion;
         committedDomGeneration = restoredGen;
         completedRenderGeneration = restoredGen;
         currentRender = Promise.resolve();
@@ -2296,6 +2319,8 @@ function restorePublishedSurface(
         // (W26-02 defense-in-depth): explicitly mark an uncontinuable partial surface invalidated.
         if (previousSurface.renderStatus === 'pending') {
             renderStatus = 'invalidated';
+            renderStatusDocumentGeneration = undefined;
+            renderStatusRenderVersion = undefined;
             committedDomGeneration = 0;
             completedRenderGeneration = 0;
             pendingProgressiveDirection = 'none';
@@ -2304,6 +2329,8 @@ function restorePublishedSurface(
             clearProgressiveAnchorState();
         } else {
             renderStatus = previousSurface.renderStatus;
+            renderStatusDocumentGeneration = previousSurface.documentGeneration;
+            renderStatusRenderVersion = previousSurface.renderVersion;
             committedDomGeneration = previousSurface.committedDomGeneration;
             completedRenderGeneration = previousSurface.completedGeneration;
         }
@@ -2327,6 +2354,8 @@ window.lastRenderStatus = (): RenderStatusSnapshot => ({
     status: renderStatus,
     generation: renderGeneration,
     mode: renderMode,
+    ...(renderStatusDocumentGeneration !== undefined ? { documentGeneration: renderStatusDocumentGeneration } : {}),
+    ...(renderStatusRenderVersion !== undefined ? { renderVersion: renderStatusRenderVersion } : {}),
     tsvLimited: lastTsvLimited,
     tsvTruncated: lastTsvTruncated,
     frontMatterTruncated: lastFrontMatterTruncated,
@@ -4146,6 +4175,8 @@ async function renderMarkdownImpl(
         renderSignal = activeRenderAbort.signal;
         abortStaleExportWaits();
         renderStatus = 'pending';
+        renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+        renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
         if (protectSelection) {
             deferredEntry = {
                 callId,
@@ -4214,6 +4245,8 @@ async function renderMarkdownImpl(
             abortStaleExportWaits();
         }
         renderStatus = 'failed';
+        renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+        renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
         committedDomGeneration = 0;
         pendingProgressiveDirection = 'none';
         abortReadingRender();
@@ -4272,6 +4305,8 @@ async function renderMarkdownImpl(
             localIdentity: documentIdentity,
         });
         renderStatus = 'pending';
+        renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+        renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
     };
 
     const commitShellSettingsForCurrentRender = (): void => {
@@ -4382,6 +4417,8 @@ async function renderMarkdownImpl(
             lastCommittedTheme = activeTheme;
             completedRenderGeneration = callId;
             renderStatus = 'completed';
+            renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+            renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
             logToSwift(`[renderMarkdown:${callId}] TSV rendered rows=${rendered.result.rows.length} columns=${rendered.result.columns}`);
             return;
         }
@@ -5599,6 +5636,7 @@ async function renderMarkdownImpl(
         await renderVegaDiagrams(roots, currentTheme, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted, { signal: renderSignal });
         if (!isCurrent()) return;
         await renderGraphvizDiagrams(roots, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted, {
+            signal: renderSignal,
             resolveImage: (source: string) => {
                 const resolved = resolveImageSource(source, options);
                 const isSupported = !!resolved
@@ -5705,6 +5743,8 @@ async function renderMarkdownImpl(
         }
         completedRenderGeneration = callId;
         renderStatus = 'completed';
+        renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+        renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
         helpOverlay?.scheduleFirstRunToastIfEligible();
         logToSwift(`[renderMarkdown:${callId}] COMPLETE`);
     } catch (e) {
@@ -5719,6 +5759,8 @@ async function renderMarkdownImpl(
             if (activePendingDeferredRender === deferredEntry) activePendingDeferredRender = null;
         }
         renderStatus = 'failed';
+        renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+        renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
         ++publishedSurfaceId;
         committedDomGeneration = 0;
         pendingProgressiveDirection = 'none';
@@ -5834,6 +5876,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
 
         if (!outputDiv) {
             renderStatus = 'failed';
+            renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+            renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
             committedDomGeneration = 0;
             pendingProgressiveDirection = 'none';
             abortReadingRender();
@@ -5903,6 +5947,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             lastCommittedTheme = activeTheme;
             completedRenderGeneration = callId;
             renderStatus = 'completed';
+            renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+            renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
             return;
         }
         outputDiv.classList.add('source-mode');
@@ -5971,9 +6017,13 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             lastCommittedTheme = activeTheme;
             completedRenderGeneration = callId;
             renderStatus = 'completed';
+            renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+            renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
             logToSwift(`[Source View] Rendered ${text.length} characters`);
         } catch (e) {
             renderStatus = 'failed';
+            renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+            renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
             ++publishedSurfaceId;
             committedDomGeneration = 0;
             pendingProgressiveDirection = 'none';
@@ -6005,6 +6055,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     const startThemeRev = ++themeRevision;
     abortStaleExportWaits();
     renderStatus = 'pending';
+    renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+    renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
     if (willDeferSource && outputDivAtStart) {
         // Defer same-file automatic Quick Look Source View refreshes before rotating copy or
         // feedback generations while the current root has an active selection or pending copy (W12-01, W22-01, W24-01).
@@ -6773,6 +6825,8 @@ const windowBridgeExports: Pick<
                 abortActiveWork(true);
                 clearDiagramThemeRefreshCache();
                 renderStatus = 'invalidated';
+                renderStatusDocumentGeneration = undefined;
+                renderStatusRenderVersion = undefined;
                 committedDomGeneration = 0;
                 pendingProgressiveDirection = 'none';
                 currentThemeRefreshOwnerRender = null;
@@ -6832,6 +6886,8 @@ listenerHost[RENDERER_DOCUMENT_LISTENERS_KEY] = () => {
     ++renderGeneration;
     ++themeRevision;
     renderStatus = 'invalidated';
+    renderStatusDocumentGeneration = undefined;
+    renderStatusRenderVersion = undefined;
     committedDomGeneration = 0;
     completedRenderGeneration = 0;
     pendingProgressiveDirection = 'none';

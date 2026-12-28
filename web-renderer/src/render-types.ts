@@ -54,6 +54,8 @@ export interface RenderStatusSnapshot {
     status: RenderLifecycleStatus;
     generation: number;
     mode: 'preview' | 'source';
+    documentGeneration?: string;
+    renderVersion?: number;
     tsvLimited?: boolean;
     tsvTruncated?: boolean;
     frontMatterTruncated?: boolean;

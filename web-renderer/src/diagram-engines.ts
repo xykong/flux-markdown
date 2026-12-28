@@ -2310,6 +2310,247 @@ function parseDataUriImageDimensions(dataUri: string): { width: string; height: 
     return null;
 }
 
+export const GRAPHVIZ_BUDGET = {
+    maxSourceChars: 65_536,
+    maxEdgeOps: 400,
+    maxStatements: 500,
+    maxBraceDepth: 16,
+    maxRecordNesting: 12,
+    maxHtmlLabelTags: 250,
+    maxBlocksPerRender: 32,
+    defaultTimeoutMs: 8_000,
+} as const;
+
+/**
+ * R52 W-03: Enforces a conservative DOT complexity/work budget BEFORE calling synchronous
+ * Graphviz WASM layout so dense graphs, deep record nesting, or oversized DOT inputs surface
+ * an owned Graphviz error instead of wedging the WebKit main thread.
+ */
+export function validateGraphvizDotBudget(src: string): string | null {
+    if (src.length > GRAPHVIZ_BUDGET.maxSourceChars) {
+        return `Graphviz source exceeds ${GRAPHVIZ_BUDGET.maxSourceChars} character layout budget (${src.length} chars).`;
+    }
+    let braceDepth = 0;
+    let maxBraceDepth = 0;
+    let htmlDepth = 0;
+    let htmlTagCount = 0;
+    let edgeOps = 0;
+    let statements = 0;
+    let maxRecordNesting = 0;
+    let inString = false;
+    let recordDepth = 0;
+    let inLineComment = false;
+    let inBlockComment = false;
+    let statementHasToken = false;
+
+    for (let i = 0; i < src.length; i++) {
+        const ch = src[i];
+        const next = i + 1 < src.length ? src[i + 1] : '';
+
+        if (inLineComment) {
+            if (ch === '\n' || ch === '\r') inLineComment = false;
+            continue;
+        }
+        if (inBlockComment) {
+            if (ch === '*' && next === '/') {
+                inBlockComment = false;
+                i++;
+            }
+            continue;
+        }
+        if (inString) {
+            if (ch === '\\') {
+                i++;
+                continue;
+            }
+            if (ch === '"') {
+                inString = false;
+                recordDepth = 0;
+            } else if (ch === '{') {
+                recordDepth++;
+                if (recordDepth > maxRecordNesting) maxRecordNesting = recordDepth;
+            } else if (ch === '}') {
+                recordDepth = Math.max(0, recordDepth - 1);
+            }
+            continue;
+        }
+        if (htmlDepth > 0) {
+            if (ch === '<') {
+                htmlDepth++;
+                htmlTagCount++;
+                if (htmlTagCount > GRAPHVIZ_BUDGET.maxHtmlLabelTags) {
+                    return `Graphviz HTML label exceeds ${GRAPHVIZ_BUDGET.maxHtmlLabelTags} tag layout budget.`;
+                }
+            } else if (ch === '>') {
+                htmlDepth--;
+            }
+            continue;
+        }
+
+        if (ch === '/' && next === '/') {
+            inLineComment = true;
+            i++;
+            continue;
+        }
+        if (ch === '/' && next === '*') {
+            inBlockComment = true;
+            i++;
+            continue;
+        }
+        if (ch === '#' && (i === 0 || src[i - 1] === '\n' || src[i - 1] === '\r')) {
+            inLineComment = true;
+            continue;
+        }
+        if (ch === '"') {
+            inString = true;
+            recordDepth = 0;
+            statementHasToken = true;
+            continue;
+        }
+        if (ch === '<') {
+            htmlDepth = 1;
+            htmlTagCount++;
+            statementHasToken = true;
+            continue;
+        }
+        if (ch === '{') {
+            braceDepth++;
+            if (braceDepth > maxBraceDepth) maxBraceDepth = braceDepth;
+            if (maxBraceDepth > GRAPHVIZ_BUDGET.maxBraceDepth) {
+                return `Graphviz subgraph nesting exceeds ${GRAPHVIZ_BUDGET.maxBraceDepth} levels.`;
+            }
+            statementHasToken = false;
+            continue;
+        }
+        if (ch === '}') {
+            braceDepth = Math.max(0, braceDepth - 1);
+            if (statementHasToken) {
+                statements++;
+                statementHasToken = false;
+            }
+            continue;
+        }
+        if (ch === '-' && (next === '>' || next === '-')) {
+            edgeOps++;
+            if (edgeOps > GRAPHVIZ_BUDGET.maxEdgeOps) {
+                return `Graphviz diagram exceeds ${GRAPHVIZ_BUDGET.maxEdgeOps} edges layout budget.`;
+            }
+            statementHasToken = true;
+            i++;
+            continue;
+        }
+        if (ch === ';' || ch === '\n') {
+            if (statementHasToken) {
+                statements++;
+                statementHasToken = false;
+                if (statements > GRAPHVIZ_BUDGET.maxStatements) {
+                    return `Graphviz diagram exceeds ${GRAPHVIZ_BUDGET.maxStatements} statements layout budget.`;
+                }
+            }
+            continue;
+        }
+        if (!/\s/.test(ch)) {
+            statementHasToken = true;
+        }
+    }
+    if (statementHasToken) statements++;
+    if (maxRecordNesting > GRAPHVIZ_BUDGET.maxRecordNesting) {
+        return `Graphviz record label nesting exceeds ${GRAPHVIZ_BUDGET.maxRecordNesting} levels.`;
+    }
+    if (statements > GRAPHVIZ_BUDGET.maxStatements) {
+        return `Graphviz diagram exceeds ${GRAPHVIZ_BUDGET.maxStatements} statements layout budget.`;
+    }
+    return null;
+}
+
+class GraphvizCancelledError extends Error {
+    constructor() {
+        super('Graphviz layout cancelled');
+        this.name = 'GraphvizCancelledError';
+    }
+}
+
+function raceWithGraphvizDeadline<T>(
+    operation: () => Promise<T>,
+    isCurrent: () => boolean,
+    signal?: AbortSignal,
+    timeoutMs: number = GRAPHVIZ_BUDGET.defaultTimeoutMs
+): Promise<T> {
+    if (!isCurrent() || signal?.aborted) {
+        return Promise.reject(new GraphvizCancelledError());
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return Promise.reject(new Error('Graphviz layout timed out'));
+    }
+    return new Promise<T>((resolve, reject) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            if (timer !== undefined) clearTimeout(timer);
+            reject(new GraphvizCancelledError());
+        };
+        const cleanup = () => {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+                timer = undefined;
+            }
+            signal?.removeEventListener('abort', onAbort);
+        };
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`));
+        }, timeoutMs);
+
+        Promise.resolve()
+            .then(operation)
+            .then(
+                val => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    if (!isCurrent() || signal?.aborted) {
+                        reject(new GraphvizCancelledError());
+                    } else {
+                        resolve(val);
+                    }
+                },
+                err => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(err);
+                }
+            );
+    });
+}
+
+function yieldMacrotaskIfCurrent(isCurrent: () => boolean, signal?: AbortSignal): Promise<boolean> {
+    if (!isCurrent() || signal?.aborted) return Promise.resolve(false);
+    return new Promise<boolean>(resolve => {
+        let done = false;
+        const onAbort = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(false);
+        };
+        const timer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            signal?.removeEventListener('abort', onAbort);
+            resolve(isCurrent() && !signal?.aborted);
+        }, 0);
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
 export async function renderGraphvizDiagrams(
     roots: readonly Element[],
     isCurrent: () => boolean,
@@ -2319,6 +2560,14 @@ export async function renderGraphvizDiagrams(
     onDiagramMounted?: (el: Element) => void,
     options?: {
         resolveImage?: (source: string) => { resolved: string; isSupported: boolean };
+        signal?: AbortSignal;
+        timeoutMs?: number;
+        dotExecutor?: (
+            src: string,
+            format?: string,
+            dotOptions?: GraphvizDotOptions,
+            execCtx?: { signal?: AbortSignal; timeoutMs: number }
+        ) => string | Promise<string>;
     }
 ): Promise<void> {
     const dotBlocks = queryRoots(roots, 'pre.hljs > code.language-dot, pre.hljs > code.language-graphviz').filter(block => {
@@ -2326,18 +2575,49 @@ export async function renderGraphvizDiagrams(
         return !!pre && soleCodeChild(pre) === block && !isExplicitlyHiddenDiagramSource(pre, block, outputDiv);
     });
     if (dotBlocks.length === 0) return;
+    const signal = options?.signal;
+    const totalBudgetMs = options?.timeoutMs ?? GRAPHVIZ_BUDGET.defaultTimeoutMs;
+    const renderDeadline = Date.now() + Math.max(1, totalBudgetMs);
+    const isStillActive = () => isCurrent() && !signal?.aborted;
 
-    if (!graphvizInstance) {
+    const mountGraphvizError = async (pre: HTMLElement, detailMessage: string): Promise<boolean> => {
+        if (!isStillActive()) return false;
+        if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre], isStillActive)) return false;
+        if (!isStillActive() || !pre.isConnected) return true;
+        const lbl = rendererLabels();
+        const errDiv = document.createElement('div');
+        errDiv.className = 'graphviz-error';
+        errDiv.innerHTML = `<div class="graphviz-error-title">${escapeHtml(lbl.graphvizError)}</div>` +
+            `<p class="graphviz-error-guidance">${escapeHtml(lbl.graphvizErrorGuidance)}</p>` +
+            `<details class="graphviz-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>` +
+            `<pre class="graphviz-error-message">${escapeHtml(detailMessage)}</pre></details>`;
+        copySourceRange(pre, errDiv);
+        markRendererOwned(errDiv, 'error-node');
+        markRendererOwned(errDiv, 'diagnostic-notice');
+        pre.insertAdjacentElement('afterend', errDiv);
+        return true;
+    };
+
+    if (!options?.dotExecutor && !graphvizInstance) {
         try {
-            const { Graphviz } = await import('@hpcc-js/wasm-graphviz');
-            if (!isCurrent()) return;
-            graphvizInstance = await Graphviz.load() as unknown as {
-                dot: (src: string, format?: string, options?: GraphvizDotOptions) => string;
-            };
-            if (!isCurrent()) return;
-        } catch {
+            const remainingLoadMs = Math.max(1, renderDeadline - Date.now());
+            const loaded = await raceWithGraphvizDeadline(
+                async () => {
+                    const { Graphviz } = await import('@hpcc-js/wasm-graphviz');
+                    return await Graphviz.load() as unknown as {
+                        dot: (src: string, format?: string, options?: GraphvizDotOptions) => string;
+                    };
+                },
+                isStillActive,
+                signal,
+                remainingLoadMs
+            );
+            graphvizInstance = loaded;
+            if (!isStillActive()) return;
+        } catch (err: unknown) {
+            if (err instanceof GraphvizCancelledError || !isStillActive()) return;
             logToSwift('[Graphviz] Failed to load module');
-            if (isCurrent()) {
+            if (isStillActive()) {
                 dotBlocks.forEach(block => {
                     if (block.parentElement) {
                         block.parentElement.classList.add('graphviz-error', 'module-load-error');
@@ -2350,27 +2630,37 @@ export async function renderGraphvizDiagrams(
     }
 
     const reservedGraphvizIds = collectReservedDocumentIds(outputDiv ? [outputDiv] : roots);
-    for (const block of dotBlocks) {
-        if (!isCurrent()) return;
+    for (let blockIdx = 0; blockIdx < dotBlocks.length; blockIdx++) {
+        const block = dotBlocks[blockIdx];
+        if (!isStillActive()) return;
+        // Yield between blocks so document supersession, Follow stop, or render cancellation
+        // can interrupt multi-diagram batches without waiting for all layouts to finish (R52 W-03).
+        if (blockIdx > 0 && !(await yieldMacrotaskIfCurrent(isStillActive, signal))) return;
         const pre = block.parentElement;
         if (!pre || !pre.isConnected) continue;
         const rawSrc = extractCodeElementText(block);
         const src = rawSrc.trim();
         const lang = block.classList.contains('language-graphviz') ? 'graphviz' : 'dot';
         if (!src) {
-            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isCurrent)) return;
-            if (!isCurrent() || !pre.isConnected) continue;
             const lbl = rendererLabels();
-            const errDiv = document.createElement('div');
-            errDiv.className = 'graphviz-error';
-            errDiv.innerHTML = `<div class="graphviz-error-title">${escapeHtml(lbl.graphvizError)}</div>` +
-                `<p class="graphviz-error-guidance">${escapeHtml(lbl.graphvizErrorGuidance)}</p>` +
-                `<details class="graphviz-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>` +
-                `<pre class="graphviz-error-message">${escapeHtml(lbl.emptyGraphvizSource)}</pre></details>`;
-            copySourceRange(pre, errDiv);
-            markRendererOwned(errDiv, 'error-node');
-            markRendererOwned(errDiv, 'diagnostic-notice');
-            pre.insertAdjacentElement('afterend', errDiv);
+            if (!(await mountGraphvizError(pre, lbl.emptyGraphvizSource))) return;
+            continue;
+        }
+        if (blockIdx >= GRAPHVIZ_BUDGET.maxBlocksPerRender) {
+            logToSwift('[Graphviz] Block count budget exceeded');
+            if (!(await mountGraphvizError(pre, `Graphviz diagram exceeds ${GRAPHVIZ_BUDGET.maxBlocksPerRender} diagrams per document budget.`))) return;
+            continue;
+        }
+        const budgetViolation = validateGraphvizDotBudget(src);
+        if (budgetViolation) {
+            logToSwift('[Graphviz] Layout complexity budget exceeded');
+            if (!(await mountGraphvizError(pre, budgetViolation))) return;
+            continue;
+        }
+        const remainingMs = renderDeadline - Date.now();
+        if (remainingMs <= 0) {
+            logToSwift('[Graphviz] Layout deadline exceeded');
+            if (!(await mountGraphvizError(pre, `Graphviz layout timed out after ${Math.round(totalBudgetMs)}ms`))) return;
             continue;
         }
         try {
@@ -2398,12 +2688,29 @@ export async function renderGraphvizDiagrams(
                     });
                 }
             }
-            const svgStr = dotImages && dotImages.length > 0
-                ? graphvizInstance.dot(src, 'svg', { images: dotImages })
-                : graphvizInstance.dot(src);
-            if (!isCurrent()) return;
-            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isCurrent)) return;
-            if (!isCurrent()) return;
+            const dotOpts = dotImages && dotImages.length > 0 ? { images: dotImages } : undefined;
+            const svgStr = await raceWithGraphvizDeadline(
+                async () => {
+                    if (options?.dotExecutor) {
+                        return await options.dotExecutor(src, 'svg', dotOpts, {
+                            signal,
+                            timeoutMs: Math.max(1, renderDeadline - Date.now()),
+                        });
+                    }
+                    if (!graphvizInstance) {
+                        throw new Error('Graphviz runtime unavailable');
+                    }
+                    return dotOpts
+                        ? graphvizInstance.dot(src, 'svg', dotOpts)
+                        : graphvizInstance.dot(src);
+                },
+                isStillActive,
+                signal,
+                remainingMs
+            );
+            if (!isStillActive()) return;
+            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isStillActive)) return;
+            if (!isStillActive()) return;
             if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
             wrapper.className = 'graphviz-diagram';
@@ -2412,16 +2719,7 @@ export async function renderGraphvizDiagrams(
             const gvSvg = wrapper.querySelector('svg');
             if (!gvSvg) {
                 const lbl = rendererLabels();
-                const errDiv = document.createElement('div');
-                errDiv.className = 'graphviz-error';
-                errDiv.innerHTML = `<div class="graphviz-error-title">${escapeHtml(lbl.graphvizError)}</div>` +
-                    `<p class="graphviz-error-guidance">${escapeHtml(lbl.graphvizErrorGuidance)}</p>` +
-                    `<details class="graphviz-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>` +
-                    `<pre class="graphviz-error-message">${escapeHtml(lbl.emptyGraphvizSource)}</pre></details>`;
-                copySourceRange(pre, errDiv);
-                markRendererOwned(errDiv, 'error-node');
-                markRendererOwned(errDiv, 'diagnostic-notice');
-                pre.insertAdjacentElement('afterend', errDiv);
+                if (!(await mountGraphvizError(pre, lbl.emptyGraphvizSource))) return;
                 continue;
             }
             if (dotImageRefs.length > 0 && gvSvg.querySelectorAll('image').length === 0) {
@@ -2432,22 +2730,10 @@ export async function renderGraphvizDiagrams(
             pre.replaceWith(wrapper);
             onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
-            if (!isCurrent()) return;
-            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isCurrent)) return;
-            if (!isCurrent() || !pre.isConnected) continue;
+            if (err instanceof GraphvizCancelledError || !isStillActive()) return;
             const msg = err instanceof Error ? err.message : String(err);
             logToSwift('[Graphviz] Render error');
-            const lbl = rendererLabels();
-            const errDiv = document.createElement('div');
-            errDiv.className = 'graphviz-error';
-            errDiv.innerHTML = `<div class="graphviz-error-title">${escapeHtml(lbl.graphvizError)}</div>` +
-                `<p class="graphviz-error-guidance">${escapeHtml(lbl.graphvizErrorGuidance)}</p>` +
-                `<details class="graphviz-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>` +
-                `<pre class="graphviz-error-message">${escapeHtml(msg)}</pre></details>`;
-            copySourceRange(pre, errDiv);
-            markRendererOwned(errDiv, 'error-node');
-            markRendererOwned(errDiv, 'diagnostic-notice');
-            pre.insertAdjacentElement('afterend', errDiv);
+            if (!(await mountGraphvizError(pre, msg))) return;
         }
     }
 }

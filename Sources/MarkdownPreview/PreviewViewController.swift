@@ -4478,7 +4478,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
 
         // Require positive terminal status from window.lastRenderStatus() bound to THIS generation
-        // and render version rather than accepting a restored prior revision's status (Q22-16, R46 F-02).
+        // and render version — failing closed if either identity field is absent (Q22-16, R46 F-02, R52 W-01).
         let callJs = """
         (function() {
             try {
@@ -4487,7 +4487,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 var status = statusObj && typeof statusObj.status === 'string' ? statusObj.status : 'unverified';
                 var statusGen = statusObj && typeof statusObj.documentGeneration === 'string' ? statusObj.documentGeneration : null;
                 var statusVer = statusObj && typeof statusObj.renderVersion === 'number' ? statusObj.renderVersion : null;
-                var genMatches = (!statusGen || statusGen === '\(feedbackGeneration)') && (statusVer === null || statusVer === \(usageRenderVersion));
+                var genMatches = (statusGen === '\(feedbackGeneration)') && (statusVer === \(usageRenderVersion));
                 return { ok: status === 'completed' && genMatches, status: genMatches ? status : 'superseded', documentGeneration: statusGen, renderVersion: statusVer };
             } catch(e) {
                 return { ok: false, status: 'failed' };
@@ -4501,7 +4501,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             const status = statusObj && typeof statusObj.status === 'string' ? statusObj.status : 'unverified';
             const statusGen = statusObj && typeof statusObj.documentGeneration === 'string' ? statusObj.documentGeneration : null;
             const statusVer = statusObj && typeof statusObj.renderVersion === 'number' ? statusObj.renderVersion : null;
-            const genMatches = (!statusGen || statusGen === '\(feedbackGeneration)') && (statusVer === null || statusVer === \(usageRenderVersion));
+            const genMatches = (statusGen === '\(feedbackGeneration)') && (statusVer === \(usageRenderVersion));
             return { ok: status === 'completed' && genMatches, status: genMatches ? status : 'superseded', documentGeneration: statusGen, renderVersion: statusVer };
         } catch(e) {
             return { ok: false, status: 'failed' };

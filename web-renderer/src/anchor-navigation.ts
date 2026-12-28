@@ -60,7 +60,33 @@ export function findElementByAnchorInRoot(
     const exactOnly = options?.exactOnly === true;
     const allElementsWithAnchor = Array.from(scope.querySelectorAll<HTMLElement>('[id], [data-heading-slug]'));
 
-    // Level 1a: exact data-heading-slug match (preserves authored `#title` / `#heading-title` semantics).
+    // Level 1a (R52 W-02): exact unaliased/explicit `id` match takes precedence over any
+    // `data-heading-slug` alias so an authored `data-heading-slug` can never shadow an explicit
+    // `id`, while renderer-remapped safe heading IDs (where `data-heading-slug !== id`, e.g.
+    // `<h1 id="heading-title" data-heading-slug="title">`) still yield to a heading whose own
+    // `data-heading-slug` equals `anchorId` (W5-10).
+    const isUnaliasedExplicitId = (el: HTMLElement): boolean => {
+        const slug = el.getAttribute('data-heading-slug');
+        return slug === null || slug === anchorId;
+    };
+    if (scope === document || scope === shellElementById('markdown-preview')) {
+        const exactMatch = document.getElementById(anchorId);
+        if (
+            exactMatch
+            && (scope === document || (exactMatch !== scope && scope.contains(exactMatch)))
+            && isUnaliasedExplicitId(exactMatch)
+        ) {
+            return exactMatch;
+        }
+    }
+    const explicitIdMatches = allElementsWithAnchor.filter(
+        el => el.getAttribute('id') === anchorId && isUnaliasedExplicitId(el)
+    );
+    if (explicitIdMatches.length > 0) {
+        return explicitIdMatches[0];
+    }
+
+    // Level 1b: exact data-heading-slug match (preserves authored `#title` / `#heading-title` semantics).
     const slugMatches = allElementsWithAnchor.filter(el => el.getAttribute('data-heading-slug') === anchorId);
     if (slugMatches.length > 0) {
         if (!unambiguousOnly) return slugMatches[0];
@@ -68,7 +94,7 @@ export function findElementByAnchorInRoot(
         return ids.size === 1 ? slugMatches[0] : null;
     }
 
-    // Level 1b: exact id match inside scope (explicit author IDs always take precedence over Unicode aliases).
+    // Level 1c: fallback exact `id` match on renderer-remapped headings when no slug matched.
     if (scope === document || scope === shellElementById('markdown-preview')) {
         const exactMatch = document.getElementById(anchorId);
         if (exactMatch && (scope === document || (exactMatch !== scope && scope.contains(exactMatch)))) {
@@ -139,6 +165,7 @@ const AMBIGUOUS_ANCHOR = Symbol('ambiguous-anchor');
  * avoiding repeated full-tree DOM scans and key normalizations on misses (W22-22).
  */
 export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: string) => string | null {
+    const exactExplicitId = new Map<string, string>();
     const exactSlug = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
     const exactId = new Map<string, string>();
     const exactUnicodeSlug = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
@@ -162,6 +189,9 @@ export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: s
     for (const el of allElementsWithAnchor) {
         const id = el.getAttribute('id') || null;
         const slug = el.getAttribute('data-heading-slug');
+        if (id && (slug === null || slug === id) && !exactExplicitId.has(id)) {
+            exactExplicitId.set(id, id);
+        }
         if (slug) record(exactSlug, slug, id);
         if (id && !exactId.has(id)) exactId.set(id, id);
         const unicodeSlug = el.getAttribute('data-heading-unicode-slug');
@@ -183,9 +213,11 @@ export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: s
         if (cached !== undefined) return cached;
 
         let result: string | null = null;
-        const slugHit = exactSlug.get(anchorId);
-        if (slugHit !== undefined) {
-            result = slugHit === AMBIGUOUS_ANCHOR ? null : slugHit;
+        if (exactExplicitId.has(anchorId)) {
+            result = exactExplicitId.get(anchorId)!;
+        } else if (exactSlug.has(anchorId)) {
+            const slugHit = exactSlug.get(anchorId);
+            result = slugHit === AMBIGUOUS_ANCHOR ? null : (slugHit ?? null);
         } else if (exactId.has(anchorId)) {
             result = exactId.get(anchorId)!;
         } else if (exactUnicodeSlug.has(anchorId.normalize('NFC'))) {
