@@ -1,5 +1,20 @@
 import { isRendererCollapsedQuote, originalDisplayForCollapsedQuote } from './blockquote-collapse';
 
+export function parseInlineStyleDeclaration(attr: string | null, property: 'display' | 'visibility'): string {
+    if (!attr) return '';
+    const cleaned = attr.replace(/\/\*[\s\S]*?\*\//g, '');
+    let result = '';
+    for (const part of cleaned.split(';')) {
+        const colon = part.indexOf(':');
+        if (colon < 0) continue;
+        const prop = part.slice(0, colon).trim().toLowerCase();
+        if (prop !== property) continue;
+        const val = part.slice(colon + 1).replace(/!important\s*$/i, '').trim().toLowerCase();
+        if (val) result = val;
+    }
+    return result;
+}
+
 /**
  * Checks whether `el` is permanently hidden by author markup (`[hidden]`, optional
  * `aria-hidden="true"` outside MathJax containers, author `display: none`, or effective
@@ -26,7 +41,9 @@ export function isAuthorHiddenElement(
             return true;
         }
         const styleObj = (cur as HTMLElement | SVGElement).style;
-        const inlineDisplay = styleObj?.display?.trim().toLowerCase() || '';
+        const inlineDisplay = styleObj
+            ? (styleObj.display?.trim().toLowerCase() || '')
+            : parseInlineStyleDeclaration(cur.getAttribute('style'), 'display');
         const collapsedQuote = isRendererCollapsedQuote(cur);
         let computed: CSSStyleDeclaration | null | undefined;
         const getComputed = (): CSSStyleDeclaration | null => {
@@ -51,7 +68,9 @@ export function isAuthorHiddenElement(
         if (effectiveDisplay === 'none') return true;
 
         if (resolvedVisibility === null) {
-            let vis = styleObj?.visibility?.trim().toLowerCase() || '';
+            let vis = styleObj
+                ? (styleObj.visibility?.trim().toLowerCase() || '')
+                : parseInlineStyleDeclaration(cur.getAttribute('style'), 'visibility');
             if (!vis && (cur.namespaceURI === 'http://www.w3.org/2000/svg' || !!cur.closest('svg'))) {
                 vis = (cur.getAttribute('visibility') || '').trim().toLowerCase();
             }
@@ -81,7 +100,9 @@ export function hasVisibilityHiddenAncestor(el: Element | null, boundary?: Eleme
     let cur: Element | null = el?.parentElement ?? null;
     while (cur && cur !== boundary) {
         const styleObj = (cur as HTMLElement | SVGElement).style;
-        const inlineVis = styleObj?.visibility?.trim().toLowerCase() || '';
+        const inlineVis = styleObj
+            ? (styleObj.visibility?.trim().toLowerCase() || '')
+            : parseInlineStyleDeclaration(cur.getAttribute('style'), 'visibility');
         if (inlineVis === 'visible') return false;
         if (inlineVis === 'hidden' || inlineVis === 'collapse') return true;
         if (cur.isConnected && typeof getComputedStyle === 'function') {

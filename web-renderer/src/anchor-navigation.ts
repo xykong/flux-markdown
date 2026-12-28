@@ -80,8 +80,13 @@ export function findElementByAnchorInRoot(
         return idMatches[0];
     }
 
-    // Level 1c (R45 F-09): exact full Unicode heading alias match (e.g. `#café` -> `# Café`, `#глава-1` -> `# Глава 1`).
-    const unicodeMatches = allElementsWithAnchor.filter(el => el.getAttribute('data-heading-unicode-slug') === anchorId);
+    // Level 1c (R45 F-09, R46 F-12): exact full Unicode heading alias match normalized to NFC
+    // (e.g. `#café` <-> `Cafe\u0301`, `#अध्याय-1` -> `# अध्याय 1`, `#глава-1` -> `# Глава 1`).
+    const normalizedAnchorId = anchorId.normalize('NFC');
+    const unicodeMatches = allElementsWithAnchor.filter(el => {
+        const u = el.getAttribute('data-heading-unicode-slug');
+        return u !== null && (u === anchorId || u.normalize('NFC') === normalizedAnchorId);
+    });
     if (unicodeMatches.length > 0) {
         if (!unambiguousOnly) return unicodeMatches[0];
         const ids = new Set(unicodeMatches.map(el => el.getAttribute('id')).filter((id): id is string => !!id));
@@ -160,7 +165,7 @@ export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: s
         if (slug) record(exactSlug, slug, id);
         if (id && !exactId.has(id)) exactId.set(id, id);
         const unicodeSlug = el.getAttribute('data-heading-unicode-slug');
-        if (unicodeSlug) record(exactUnicodeSlug, unicodeSlug, id);
+        if (unicodeSlug) record(exactUnicodeSlug, unicodeSlug.normalize('NFC'), id);
         const keys = elementAnchorKeys(el);
         for (const key of keys) {
             const c = compressMultipleHyphens(key);
@@ -183,8 +188,8 @@ export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: s
             result = slugHit === AMBIGUOUS_ANCHOR ? null : slugHit;
         } else if (exactId.has(anchorId)) {
             result = exactId.get(anchorId)!;
-        } else if (exactUnicodeSlug.has(anchorId)) {
-            const uHit = exactUnicodeSlug.get(anchorId);
+        } else if (exactUnicodeSlug.has(anchorId.normalize('NFC'))) {
+            const uHit = exactUnicodeSlug.get(anchorId.normalize('NFC'));
             result = uHit === AMBIGUOUS_ANCHOR ? null : (uHit ?? null);
         } else {
             const c = compressMultipleHyphens(anchorId);

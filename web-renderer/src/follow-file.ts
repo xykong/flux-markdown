@@ -16,7 +16,7 @@ export interface FollowSnapshot {
     key: string;
     prefix: string;
     restart?: { line: number; offset: number; html: string; typstSources?: Array<[string, string]> };
-    headings: Array<{ line: number; level: number; text: string; id: string; slug?: string }>;
+    headings: Array<{ line: number; level: number; text: string; id: string; slug?: string; unicodeSlug?: string; consumedUnicodeSlug?: string }>;
     explicitIds?: Array<{ line: number; id: string }>;
     hasDefinitions: boolean;
     firstMathLine?: number;

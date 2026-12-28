@@ -14,6 +14,7 @@ import {
     waitForSafeCommit,
 } from './follow-file';
 import { isAuthorHiddenElement } from './authored-visibility';
+import { resetWorkflowStatus } from './reading-workflow-ui';
 import { isCommandOrControlOnly } from './keyboard-shortcuts';
 import { installSelectionCopy } from './selection-copy';
 import { clearRenderedSource, copySelectionWithFormat, type DefaultCopyFormat, rememberRenderedSource } from './selection-content';
@@ -1214,6 +1215,9 @@ function buildMd(
                         unicodeAlias = `${baseUnicode}-${suffix}`;
                     }
                     usedUnicodeSlugs.add(unicodeAlias);
+                    // R46 F-07: Always record consumed Unicode aliases (even when equal to domId/rawSlug
+                    // or suppressed by explicit IDs) so incremental Follow seeds identical alias state.
+                    token.meta = Object.assign(token.meta || {}, { consumedUnicodeSlug: unicodeAlias });
                     if (unicodeAlias !== domId && unicodeAlias !== rawSlug && !explicitIds.has(unicodeAlias)) {
                         token.attrSet('data-heading-unicode-slug', unicodeAlias);
                         token.meta = Object.assign(token.meta || {}, { unicodeHeadingSlug: unicodeAlias });
@@ -1693,6 +1697,7 @@ function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLEle
     let mountedSlugEl: HTMLElement | null = null;
     let mountedIdEl: HTMLElement | null = null;
     let mountedUnicodeEl: HTMLElement | null = null;
+    const normalizedAnchorId = anchorId.normalize('NFC');
     for (const el of mountedAnchors) {
         const id = el.getAttribute('id');
         if (id) {
@@ -1702,7 +1707,8 @@ function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLEle
         if (!mountedSlugEl && el.getAttribute('data-heading-slug') === anchorId) {
             mountedSlugEl = el;
         }
-        if (!mountedUnicodeEl && el.getAttribute('data-heading-unicode-slug') === anchorId) {
+        const uSlug = el.getAttribute('data-heading-unicode-slug');
+        if (!mountedUnicodeEl && uSlug !== null && (uSlug === anchorId || uSlug.normalize('NFC') === normalizedAnchorId)) {
             mountedUnicodeEl = el;
         }
     }
@@ -1714,7 +1720,7 @@ function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLEle
     for (const entry of pendingProgressiveAnchors) {
         const matchesSlug = entry.slug === anchorId;
         const matchesId = entry.id === anchorId;
-        const matchesUnicode = entry.unicodeSlug === anchorId;
+        const matchesUnicode = !!entry.unicodeSlug && (entry.unicodeSlug === anchorId || entry.unicodeSlug.normalize('NFC') === normalizedAnchorId);
         if (!matchesSlug && !matchesId && !matchesUnicode) continue;
         if (entry.id) {
             const seenCount = (matchedIdSeenCounts.get(entry.id) ?? 0) + 1;
@@ -3075,6 +3081,7 @@ window.resetDocumentSurface = () => {
     clearCachedSourceParserRetainedState();
     discardStalePrintRestores();
     closeDiagramFocus({ restoreState: false });
+    resetWorkflowStatus();
     resetReadingHistory();
     hideLinkStatusBar();
     syncDocumentBaseUrl(undefined);
@@ -4448,6 +4455,12 @@ async function renderMarkdownImpl(
             abbreviations: undefined as Record<string, string> | undefined,
             headingSlugs: new Set(seed?.headings.filter(heading => heading.line < lineOffset).map(heading => heading.slug ?? heading.id)),
             headingDomIds: new Set(seed?.headings.filter(heading => heading.line < lineOffset).map(heading => heading.id)),
+            headingUnicodeSlugs: new Set(
+                seed?.headings
+                    .filter(heading => heading.line < lineOffset)
+                    .map(heading => heading.consumedUnicodeSlug ?? heading.unicodeSlug)
+                    .filter((slug): slug is string => !!slug)
+            ),
             explicitHtmlIds: new Set(seed?.explicitIds?.filter(entry => entry.line < lineOffset).map(entry => entry.id)),
             scannedExplicitIds: [] as Array<{ line: number; id: string }>,
             footnotes: undefined as unknown,
@@ -4470,18 +4483,27 @@ async function renderMarkdownImpl(
             // in the appended tail collides with a retained heading OR a retained diagram/DOM ID
             // (such as Graphviz `flux-gv-1-node1` or Mermaid SVG IDs) (W17-03, W22-05).
             const retainedIds = new Set<string>();
+            const retainedUnicodeSlugs = new Set<string>();
             for (const heading of previous.headings) {
                 if (heading.line < previous.restart.line) {
                     retainedIds.add(heading.id);
                     if (heading.slug) retainedIds.add(heading.slug);
+                    const uSlug = heading.consumedUnicodeSlug ?? heading.unicodeSlug;
+                    if (uSlug) retainedUnicodeSlugs.add(uSlug);
                 }
             }
             const cutEl = blockElement(outputDiv, previous.restart.line + 1, true);
             const collectSubtreeIds = (el: Element) => {
                 if (el.id) retainedIds.add(el.id);
+                const rootUSlug = el.getAttribute('data-heading-unicode-slug');
+                if (rootUSlug) retainedUnicodeSlugs.add(rootUSlug);
                 el.querySelectorAll('[id]').forEach(n => {
                     const id = n.getAttribute('id');
                     if (id) retainedIds.add(id);
+                });
+                el.querySelectorAll('[data-heading-unicode-slug]').forEach(n => {
+                    const u = n.getAttribute('data-heading-unicode-slug');
+                    if (u) retainedUnicodeSlugs.add(u);
                 });
             };
             if (cutEl) {
@@ -4497,15 +4519,19 @@ async function renderMarkdownImpl(
                 }
             }
             const incomingTailIds: string[] = (environment.scannedExplicitIds || []).map(entry => entry.id);
+            const incomingUnicodeSlugs: string[] = [];
             for (const tok of tokens) {
                 if (tok.type === 'heading_open') {
                     const hid = tok.attrGet('id');
                     const hslug = (tok.meta as { rawHeadingSlug?: string } | null)?.rawHeadingSlug ?? tok.attrGet('data-heading-slug');
+                    const huslug = (tok.meta as { unicodeHeadingSlug?: string } | null)?.unicodeHeadingSlug ?? tok.attrGet('data-heading-unicode-slug');
                     if (hid) incomingTailIds.push(hid);
                     if (hslug) incomingTailIds.push(hslug);
+                    if (huslug) incomingUnicodeSlugs.push(huslug);
                 }
             }
-            const tailIdConflicts = incomingTailIds.some(id => retainedIds.has(id));
+            const tailIdConflicts = incomingTailIds.some(id => retainedIds.has(id) || retainedUnicodeSlugs.has(id))
+                || incomingUnicodeSlugs.some(slug => retainedUnicodeSlugs.has(slug) || retainedIds.has(slug));
             if (hasDefinitions(environment) || tailIdConflicts) previous = undefined;
         }
         if (!previous) {
@@ -4515,13 +4541,16 @@ async function renderMarkdownImpl(
         const headingLines: number[] = [];
         const headingSlugsList: Array<string | undefined> = [];
         const headingUnicodeSlugsList: Array<string | undefined> = [];
+        const headingConsumedUnicodeSlugsList: Array<string | undefined> = [];
         for (const token of tokens) {
             if (token.type === 'heading_open') {
                 headingLines.push(token.map?.[0] ?? 0);
                 const rawHeadingSlug = (token.meta as { rawHeadingSlug?: string } | null)?.rawHeadingSlug;
                 const unicodeHeadingSlug = (token.meta as { unicodeHeadingSlug?: string } | null)?.unicodeHeadingSlug;
+                const consumedUnicodeSlug = (token.meta as { consumedUnicodeSlug?: string } | null)?.consumedUnicodeSlug;
                 headingSlugsList.push(rawHeadingSlug ?? token.attrGet('data-heading-slug') ?? token.attrGet('id') ?? undefined);
                 headingUnicodeSlugsList.push(unicodeHeadingSlug ?? token.attrGet('data-heading-unicode-slug') ?? undefined);
+                headingConsumedUnicodeSlugsList.push(consumedUnicodeSlug ?? unicodeHeadingSlug ?? token.attrGet('data-heading-unicode-slug') ?? undefined);
             }
         }
         const parsedHeadings = extractHeadings(tokens).map((heading, index) => ({
@@ -4531,6 +4560,7 @@ async function renderMarkdownImpl(
             id: heading.id,
             slug: headingSlugsList[index],
             unicodeSlug: headingUnicodeSlugsList[index],
+            consumedUnicodeSlug: headingConsumedUnicodeSlugsList[index],
         }));
         const restartLine = previous?.restart.line;
         const headings = previous
@@ -4785,6 +4815,19 @@ async function renderMarkdownImpl(
                 const mathmlHost = math.parentElement?.hasAttribute('data-flux-mathml-idx') && math.parentElement.children.length === 1
                     ? math.parentElement
                     : null;
+                // R46 F-04: Inspect the authored `<math>` element and its ancestors BEFORE replacing
+                // it with a `.flux-math-source` holder so `<math style="display:none">` / `[hidden]`
+                // preserves its visibility semantics and never triggers visible errors, Find matches,
+                // or export blockers, while revealable disclosures (`<details>`, collapsed quotes) remain active.
+                if (
+                    isAuthorHiddenElement(math, null, { includeAriaHidden: false })
+                    || (mathmlHost && isAuthorHiddenElement(mathmlHost, null, { includeAriaHidden: false }))
+                ) {
+                    if (mathmlHost) {
+                        mathmlHost.replaceWith(math);
+                    }
+                    return;
+                }
                 const hostIdx = mathmlHost ? Number(mathmlHost.getAttribute('data-flux-mathml-idx')) : -1;
                 const recorded = hostIdx >= 0 ? environment.mathmlBlocks[hostIdx] : undefined;
                 const raw = recorded ? recorded.raw : math.outerHTML;
@@ -5555,7 +5598,14 @@ async function renderMarkdownImpl(
         if (!isCurrent()) return;
         await renderVegaDiagrams(roots, currentTheme, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted, { signal: renderSignal });
         if (!isCurrent()) return;
-        await renderGraphvizDiagrams(roots, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted);
+        await renderGraphvizDiagrams(roots, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted, {
+            resolveImage: (source: string) => {
+                const resolved = resolveImageSource(source, options);
+                const isSupported = !!resolved
+                    && (/^(?:https?:|data:image\/|blob:|local-md:\/\/)/i.test(resolved) || !/^[a-z][a-z0-9+.-]*:/i.test(resolved));
+                return { resolved, isSupported };
+            },
+        });
         if (!isCurrent()) return;
 
         if (enableTypst) {

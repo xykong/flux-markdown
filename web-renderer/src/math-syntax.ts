@@ -1109,6 +1109,14 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 if (!afterCurrency) return false;
                 if (/^\/[\p{L}\p{N}]/u.test(afterCurrency)) {
                     scanStart = start + 1 + currencyAmount[0].length;
+                } else if (/^\+(?:$|[\s,，،;；؛:：.。۔!！?？؟\-–—、\[\]'"”’»」』）\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}])/u.test(afterCurrency)) {
+                    // R46 F-06: Recognize bare trailing `+` prices (e.g. `$100+ [details](...$value)`)
+                    // while keeping arithmetic formulas like `$100+x$` untouched.
+                    scanStart = start + 1 + currencyAmount[0].length + 1;
+                } else if (/^[A-Z]{2,5}(?=$|[\s,，،;；؛:：.。۔!！?？؟\-–—、\[\]'"”’»」』）\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}])/u.test(afterCurrency)) {
+                    // R46 F-06: Recognize attached uppercase currency codes (e.g. `$5.00USD [more](...?q=$calc)`).
+                    const codeLen = /^[A-Z]{2,5}/u.exec(afterCurrency)![0].length;
+                    scanStart = start + 1 + currencyAmount[0].length + codeLen;
                 } else if (afterCurrency[0] === '(' || afterCurrency[0] === '（') {
                     // R45 F-01: Recognize balanced parenthetical price qualifiers such as
                     // `$20（含税）` or `$20(USD)` before checking whether `candidateClose`

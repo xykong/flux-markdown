@@ -34,6 +34,22 @@ export function showWorkflowStatus(text: string): void {
     clearTimeout(hide);
     hide = setTimeout(() => { if (statusHud) statusHud.hidden = true; }, 1200);
 }
+export function resetWorkflowStatus(): void {
+    clearTimeout(hide);
+    hide = undefined;
+    const preview = document.getElementById('markdown-preview');
+    if (statusHud) {
+        statusHud.textContent = '';
+        statusHud.hidden = true;
+    }
+    const existing = Array.from(document.body.children).find(
+        (el): el is HTMLElement => el instanceof HTMLElement && el.id === 'zoom-feedback'
+    );
+    if (existing && (!preview || !preview.contains(existing))) {
+        existing.textContent = '';
+        existing.hidden = true;
+    }
+}
 export function showZoomFeedback(level: number, target: 'document' | 'diagram'): void {
     if(Number.isFinite(level))showWorkflowStatus(`${workflowLabels()[target]} ${Math.round(level*100)}%`);
 }

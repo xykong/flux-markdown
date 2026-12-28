@@ -1077,7 +1077,12 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
         }
         if (survivingLis.length > 0 && copy.tagName === 'OL') {
             const firstOrd = survivingLis[0].ordinal;
-            const isContiguousAscending = survivingLis.every((entry, idx) => entry.ordinal === firstOrd + idx);
+            // R46 F-17: CommonMark ordered list markers only allow non-negative integers `0..999999999`;
+            // negative start values (e.g. `<ol start="-1">`) would render as paragraphs in Markdown,
+            // so preserve them via the HTML `<ol>` serializer instead.
+            const isContiguousAscending = firstOrd >= 0
+                && firstOrd <= 999999999
+                && survivingLis.every((entry, idx) => entry.ordinal === firstOrd + idx);
             if (isContiguousAscending) {
                 copy.removeAttribute('reversed');
                 if (firstOrd === 1) {
@@ -1408,6 +1413,88 @@ converter.addRule('selection-raw', {
     filter: node => isOwnedSelectionNode(node) && node.hasAttribute('data-selection-raw'),
     replacement: (_content, node) => (node as HTMLElement).dataset.selectionRaw || '',
 });
+function escapeSelectionHtmlText(value: string): string {
+    return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function escapeSelectionHtmlAttr(value: string): string {
+    return escapeSelectionHtmlText(value).replace(/"/g, '&quot;');
+}
+
+/**
+ * Serializes an already-filtered selected `<li>` subtree as valid, escaped HTML for preserved
+ * `<ol>` blocks (`reversed`, `value` jump, or negative `start`) so inline formatting (`<strong>`,
+ * `<a>`, `<code>`, etc.) survives re-rendering instead of turning into unparsed Markdown inside an
+ * HTML block (R46 F-10).
+ */
+function serializePreservedHtmlListItemInner(li: Element): string {
+    const SAFE_TAGS = new Set([
+        'a', 'abbr', 'b', 'bdi', 'bdo', 'blockquote', 'br', 'cite', 'code', 'dd', 'del', 'dfn',
+        'div', 'dl', 'dt', 'em', 'hr', 'i', 'img', 'ins', 'kbd', 'li', 'mark', 'ol', 'p', 'pre',
+        'q', 'rp', 'rt', 'ruby', 's', 'samp', 'small', 'span', 'strong', 'sub', 'sup', 'table',
+        'tbody', 'td', 'tfoot', 'th', 'thead', 'time', 'tr', 'u', 'ul', 'var', 'wbr',
+    ]);
+    const VOID_TAGS = new Set(['br', 'hr', 'img', 'wbr']);
+    const SAFE_ATTRS_BY_TAG: Record<string, Set<string>> = {
+        a: new Set(['href', 'title']),
+        img: new Set(['src', 'alt', 'title', 'width', 'height']),
+        ol: new Set(['start', 'reversed']),
+        li: new Set(['value']),
+        td: new Set(['colspan', 'rowspan']),
+        th: new Set(['colspan', 'rowspan']),
+    };
+    const isSafeHref = (url: string): boolean => {
+        const trimmed = url.trim();
+        if (!trimmed) return false;
+        if (trimmed.startsWith('#') || trimmed.startsWith('/') || trimmed.startsWith('./') || trimmed.startsWith('../')) return true;
+        return /^(?:https?:|mailto:|tel:)/i.test(trimmed) || !/^[a-z][a-z0-9+.-]*:/i.test(trimmed);
+    };
+    const serializeNode = (n: Node): string => {
+        if (n.nodeType === Node.TEXT_NODE) {
+            return escapeSelectionHtmlText(n.textContent || '');
+        }
+        if (n.nodeType !== Node.ELEMENT_NODE) return '';
+        const el = n as HTMLElement;
+        if (isOwnedSelectionNode(el)) {
+            if (el.hasAttribute('data-selection-code')) {
+                return `<code>${escapeSelectionHtmlText(el.getAttribute('data-selection-code') ?? '')}</code>`;
+            }
+            if (el.hasAttribute('data-selection-math')) {
+                return escapeSelectionHtmlText(el.dataset.selectionMath || '');
+            }
+            if (el.hasAttribute('data-selection-raw')) {
+                return escapeSelectionHtmlText(el.dataset.selectionRaw || '');
+            }
+            if (el.hasAttribute('data-selection-source')) {
+                return `<pre><code>${escapeSelectionHtmlText(el.dataset.selectionSource || '')}</code></pre>`;
+            }
+        }
+        const tag = el.tagName.toLowerCase();
+        const childrenHtml = Array.from(el.childNodes).map(serializeNode).join('');
+        if (!SAFE_TAGS.has(tag)) {
+            return childrenHtml;
+        }
+        const allowedAttrs = SAFE_ATTRS_BY_TAG[tag];
+        const attrParts: string[] = [];
+        if (allowedAttrs) {
+            for (const attr of Array.from(el.attributes)) {
+                const name = attr.name.toLowerCase();
+                if (!allowedAttrs.has(name)) continue;
+                if (name === 'reversed') {
+                    attrParts.push('reversed');
+                    continue;
+                }
+                if ((name === 'href' || name === 'src') && !isSafeHref(attr.value)) continue;
+                attrParts.push(`${name}="${escapeSelectionHtmlAttr(attr.value)}"`);
+            }
+        }
+        const attrSuffix = attrParts.length > 0 ? ` ${attrParts.join(' ')}` : '';
+        if (VOID_TAGS.has(tag)) return `<${tag}${attrSuffix}>`;
+        return `<${tag}${attrSuffix}>${childrenHtml}</${tag}>`;
+    };
+    return Array.from(li.childNodes).map(serializeNode).join('').trim();
+}
+
 converter.addRule('flux-preserve-ordered-list', {
     filter: node => isOwnedSelectionNode(node) && node.nodeName === 'OL' && node.hasAttribute('data-selection-preserve-ol'),
     replacement: (_content, node) => {
@@ -1419,14 +1506,10 @@ converter.addRule('flux-preserve-ordered-list', {
         const itemsHtml = Array.from(ol.children)
             .filter(child => child.tagName === 'LI')
             .map(li => {
-                const liClone = document.createElement('div');
-                for (const c of Array.from(li.childNodes)) {
-                    liClone.append(c.cloneNode(true));
-                }
-                const innerMd = converter.turndown(liClone).trim();
+                const innerHtml = serializePreservedHtmlListItemInner(li);
                 const valAttr = li.getAttribute('value');
                 const liOpen = valAttr !== null && /^-?\d+$/.test(valAttr) ? `<li value="${valAttr}">` : '<li>';
-                return `${liOpen}${innerMd}</li>`;
+                return `${liOpen}${innerHtml}</li>`;
             })
             .join('');
         const openTag = attrs.length > 0 ? `<ol ${attrs.join(' ')}>` : '<ol>';

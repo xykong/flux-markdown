@@ -89,7 +89,11 @@ export function headingSlug(text: string): string {
  * without changing existing DOM heading `id` values (R45 F-09).
  */
 export function headingUnicodeSlug(text: string): string {
-    return text.toLowerCase().replace(/[^\p{L}\p{N}_]+/gu, '-').replace(/^-+|-+$/g, '');
+    return text
+        .normalize('NFC')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{M}\p{N}_]+/gu, '-')
+        .replace(/^-+|-+$/g, '');
 }
 
 export interface HeadingNode {

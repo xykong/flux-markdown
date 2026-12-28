@@ -1,8 +1,9 @@
 import { originalMathSource } from './math-source-store';
+import { parseInlineStyleDeclaration } from './authored-visibility';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { expandCollapsedQuote, isRendererCollapsedQuote, revealCollapsedAncestors } from './blockquote-collapse';
 import { shellElementById } from './reading-controls';
-import { markCommittedViewportNavigation, recordProgrammaticFindScroll } from './reading-state';
+import { isReadingRenderInProgress, markCommittedViewportNavigation, recordProgrammaticFindScroll } from './reading-state';
 import { captureRootSelectionRestore } from './selection-preserve';
 
 let activeFindRevealListener: ((target: Element) => void) | null = null;
@@ -222,6 +223,70 @@ function buildCJKBoundaryCache(text: string): CJKBoundaryCache | null {
  * Unicode-aware whole-word boundary check supporting Arabic, accented Latin, Cyrillic,
  * and CJK (via cached O(N) Intl.Segmenter boundaries per text run).
  */
+function svgElementWhitespaceMode(el: Element | null, root: HTMLElement): WhitespaceMode {
+    let cur: Element | null = el;
+    while (cur && cur !== root) {
+        const inlineWS = (cur as HTMLElement).style?.whiteSpace?.trim().toLowerCase() || '';
+        const computedWS = inlineWS || (typeof getComputedStyle === 'function'
+            ? (getComputedStyle(cur).whiteSpace?.trim().toLowerCase() || '')
+            : '');
+        if (computedWS === 'pre' || computedWS === 'pre-wrap' || computedWS === 'break-spaces') {
+            return 'preserve';
+        }
+        if (computedWS === 'pre-line') {
+            return 'pre-line';
+        }
+        if (computedWS === 'normal' || computedWS === 'nowrap') {
+            return 'collapse';
+        }
+        const xmlSpace = (cur.getAttribute('xml:space') || cur.getAttributeNS('http://www.w3.org/XML/1998/namespace', 'space') || '').trim().toLowerCase();
+        if (xmlSpace === 'preserve') return 'preserve';
+        if (xmlSpace === 'default') return 'collapse';
+        if (cur.localName.toLowerCase() === 'svg') break;
+        cur = cur.parentElement;
+    }
+    return 'collapse';
+}
+
+function normalizeRunSegmentsWhitespace(
+    runText: string,
+    runSegments: readonly TextSegment[],
+    root: HTMLElement,
+    modeResolver: (el: Element | null, root: HTMLElement) => WhitespaceMode
+): { searchText: string; normRawStart: number[]; normRawEnd: number[] } {
+    const normChars: string[] = [];
+    const rawStarts: number[] = [];
+    const rawEnds: number[] = [];
+    let prevCollapsedWS = false;
+    for (const seg of runSegments) {
+        const wsMode = modeResolver(seg.textNode.parentElement, root);
+        const segText = runText.slice(seg.start, seg.end);
+        for (let i = 0; i < segText.length; i++) {
+            const rawIdx = seg.start + i;
+            const ch = segText[i];
+            const collapsesHere =
+                (wsMode === 'collapse' && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f'))
+                || (wsMode === 'pre-line' && (ch === ' ' || ch === '\t' || ch === '\f'));
+            if (collapsesHere) {
+                if (prevCollapsedWS) {
+                    rawEnds[rawEnds.length - 1] = rawIdx + 1;
+                } else {
+                    normChars.push(' ');
+                    rawStarts.push(rawIdx);
+                    rawEnds.push(rawIdx + 1);
+                    prevCollapsedWS = true;
+                }
+            } else {
+                normChars.push(ch);
+                rawStarts.push(rawIdx);
+                rawEnds.push(rawIdx + 1);
+                prevCollapsedWS = false;
+            }
+        }
+    }
+    return { searchText: normChars.join(''), normRawStart: rawStarts, normRawEnd: rawEnds };
+}
+
 function matchesWholeWordBoundary(
     text: string,
     start: number,
@@ -232,20 +297,30 @@ function matchesWholeWordBoundary(
     const matchText = text.slice(start, end);
     const firstChar = charAt(matchText, 0);
     const lastChar = charBefore(matchText, matchText.length);
+    const prev = charBefore(text, start);
+    const next = charAt(text, end);
 
-    if (isCJKChar(firstChar) || isCJKChar(lastChar)) {
+    // R46 F-13: Consult cached Intl.Segmenter boundaries whenever EITHER the matched term OR an
+    // immediate neighbor is CJK so Latin/ASCII words embedded in CJK prose (e.g. `使用Markdown预览`)
+    // match whole-word Find while substrings like `Markdown` inside `MarkdownEditor` stay excluded.
+    if (isCJKChar(firstChar) || isCJKChar(lastChar) || isCJKChar(prev) || isCJKChar(next)) {
         const cache = getCache();
         if (cache) {
             if (cache.starts.has(start) && cache.ends.has(end)) return true;
-            // Fallback for multi-character Han phrases split into smaller dictionary words.
-            const prev = charBefore(text, start);
-            const next = charAt(text, end);
+            const leftOk = !isWordChar(firstChar)
+                || !isWordChar(prev)
+                || (isCJKChar(prev) !== isCJKChar(firstChar) && cache.starts.has(start));
+            const rightOk = !isWordChar(lastChar)
+                || !isWordChar(next)
+                || (isCJKChar(next) !== isCJKChar(lastChar) && cache.ends.has(end));
+            if (leftOk && rightOk) return true;
             return !isWordChar(prev) && !isWordChar(next);
         }
+        const leftOk = !isWordChar(firstChar) || !isWordChar(prev) || (isCJKChar(prev) !== isCJKChar(firstChar));
+        const rightOk = !isWordChar(lastChar) || !isWordChar(next) || (isCJKChar(next) !== isCJKChar(lastChar));
+        return leftOk && rightOk;
     }
 
-    const prev = charBefore(text, start);
-    const next = charAt(text, end);
     const leftBounded = !isWordChar(firstChar) || !isWordChar(prev);
     const rightBounded = !isWordChar(lastChar) || !isWordChar(next);
     return leftBounded && rightBounded;
@@ -263,7 +338,7 @@ function isHiddenNode(element: Element, root: HTMLElement, cache?: Map<Element, 
             break;
         }
         chain.push(cur);
-        if ((cur as HTMLElement).hidden) {
+        if ((cur as HTMLElement).hidden || cur.hasAttribute('hidden')) {
             displayHidden = true;
             break;
         }
@@ -271,14 +346,24 @@ function isHiddenNode(element: Element, root: HTMLElement, cache?: Map<Element, 
             || (cur.matches('blockquote, .markdown-alert')
                 && !!cur.previousElementSibling?.classList.contains('blockquote-placeholder')
                 && isRendererOwned(cur.previousElementSibling, 'blockquote-placeholder'));
-        const inlineDisplay = (cur as HTMLElement).style?.display;
+        const curStyle = (cur as HTMLElement | SVGElement).style;
+        const inlineDisplay = curStyle
+            ? (curStyle.display?.trim().toLowerCase() || '')
+            : parseInlineStyleDeclaration(cur.getAttribute('style'), 'display');
         if (inlineDisplay === 'none') {
             if (!isCollapsedQuote) {
                 displayHidden = true;
                 break;
             }
         } else if (!isCollapsedQuote) {
-            const computed = typeof getComputedStyle === 'function' ? getComputedStyle(cur) : null;
+            let computed: CSSStyleDeclaration | null = null;
+            if (typeof getComputedStyle === 'function') {
+                try {
+                    computed = getComputedStyle(cur);
+                } catch {
+                    computed = null;
+                }
+            }
             const computedDisplay = computed?.display?.trim().toLowerCase() || '';
             if (computedDisplay === 'none') {
                 displayHidden = true;
@@ -313,8 +398,18 @@ function isHiddenNode(element: Element, root: HTMLElement, cache?: Map<Element, 
             visCur = visCur.parentElement;
             continue;
         }
-        const inlineVis = (visCur as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
-        const computed = typeof getComputedStyle === 'function' ? getComputedStyle(visCur) : null;
+        const visStyle = (visCur as HTMLElement | SVGElement).style;
+        const inlineVis = visStyle
+            ? (visStyle.visibility?.trim().toLowerCase() || '')
+            : parseInlineStyleDeclaration(visCur.getAttribute('style'), 'visibility');
+        let computed: CSSStyleDeclaration | null = null;
+        if (typeof getComputedStyle === 'function') {
+            try {
+                computed = getComputedStyle(visCur);
+            } catch {
+                computed = null;
+            }
+        }
         const computedVis = computed?.visibility?.trim().toLowerCase() || '';
         const isSvg = visCur.namespaceURI === 'http://www.w3.org/2000/svg' || !!visCur.closest('svg');
         const attrVis = isSvg ? (visCur.getAttribute('visibility')?.trim().toLowerCase() || '') : '';
@@ -432,7 +527,7 @@ function advanceAfterRejectedWholeWord(regex: RegExp, text: string, startOffset:
 }
 
 interface CompactSearchRun {
-    kind: 'html' | 'svg' | 'math';
+    kind: 'html' | 'svg' | 'svg-use' | 'math';
     owner: Element;
     runOrdinalInOwner: number;
     firstMatchIndex: number;
@@ -807,6 +902,20 @@ export class SearchEngine {
                 spanCost: 1,
             };
         }
+        if (run.kind === 'svg-use') {
+            if (!run.owner.isConnected || !contentDiv.contains(run.owner)) return null;
+            return {
+                match: {
+                    svgText: true,
+                    element: run.owner,
+                    textNode: document.createTextNode(''),
+                    startOffset: 0,
+                    endOffset: 0,
+                    index: globalIndex,
+                },
+                spanCost: 1,
+            };
+        }
         const cache = run.kind === 'html' ? htmlOwnerCache : svgOwnerCache;
         let liveRuns = cache.get(run.owner);
         if (!liveRuns) {
@@ -1106,7 +1215,18 @@ export class SearchEngine {
             const firstTextNode = svgRunSegments[0].textNode;
 
             if (svgRunText.trim() !== '') {
-                const searchText = svgRunText;
+                // R46 F-14: Normalize collapsible whitespace in SVG `<text>`/`<tspan>` runs for
+                // literal Find while preserving `xml:space="preserve"`, CSS `white-space:pre*`,
+                // positioning breaks, and raw regex searches.
+                let searchText = svgRunText;
+                let normRawStart: number[] | null = null;
+                let normRawEnd: number[] | null = null;
+                if (normalizeProseWhitespace) {
+                    const norm = normalizeRunSegmentsWhitespace(svgRunText, svgRunSegments, root, svgElementWhitespaceMode);
+                    searchText = norm.searchText;
+                    normRawStart = norm.normRawStart;
+                    normRawEnd = norm.normRawEnd;
+                }
                 let svgCjkCache: CJKBoundaryCache | null | undefined;
                 const getSvgCache = () => {
                     if (svgCjkCache === undefined) svgCjkCache = buildCJKBoundaryCache(searchText);
@@ -1121,8 +1241,10 @@ export class SearchEngine {
                     const endOffset = match.index + match[0].length;
                     if (endOffset > startOffset) {
                         if (!enforceWholeWord || matchesWholeWordBoundary(searchText, startOffset, endOffset, getSvgCache)) {
-                            rawStartsOut.push(startOffset);
-                            rawEndsOut.push(endOffset);
+                            const mappedStart = normRawStart ? normRawStart[startOffset] : startOffset;
+                            const mappedEnd = normRawEnd ? normRawEnd[endOffset - 1] : endOffset;
+                            rawStartsOut.push(mappedStart);
+                            rawEndsOut.push(mappedEnd);
                         } else {
                             advanceAfterRejectedWholeWord(regex, searchText, startOffset);
                         }
@@ -1202,6 +1324,136 @@ export class SearchEngine {
         }
         flushHTMLRun();
         flushSVGRun();
+
+        // R46 F-15: Index visible validated local SVG `<use href="#...">` instances that
+        // instantiate `<defs>`/`<symbol>` `<text>` labels so reused labels are searchable per
+        // visible instance while unused `<defs>` remain excluded and nested cycles are bounded.
+        const XLINK_NS = 'http://www.w3.org/1999/xlink';
+        const resolveLocalSvgUseTarget = (useEl: Element): Element | null => {
+            const hasHref = useEl.hasAttribute('href');
+            const rawHref = hasHref
+                ? (useEl.getAttribute('href') ?? '').trim()
+                : (useEl.getAttributeNS(XLINK_NS, 'href') ?? useEl.getAttribute('xlink:href') ?? '').trim();
+            if (!rawHref.startsWith('#') || rawHref.length < 2) return null;
+            const targetId = rawHref.slice(1);
+            const ownerSvg = useEl.closest('svg');
+            if (!ownerSvg) return null;
+            for (const candidate of Array.from(ownerSvg.querySelectorAll('[id]'))) {
+                if (candidate.getAttribute('id') === targetId) return candidate;
+            }
+            return null;
+        };
+        const collectUseTextRuns = (
+            targetEl: Element,
+            visited: Set<Element>,
+            depth: number,
+            runsOut: Array<{ text: string; segments: TextSegment[] }>
+        ): void => {
+            if (depth > 8 || visited.has(targetEl)) return;
+            visited.add(targetEl);
+            const targetTag = targetEl.localName.toLowerCase();
+            if (['script', 'style', 'noscript', 'title', 'desc'].includes(targetTag)) return;
+            if (targetTag === 'use') {
+                const nested = resolveLocalSvgUseTarget(targetEl);
+                if (nested) collectUseTextRuns(nested, visited, depth + 1, runsOut);
+                return;
+            }
+            const collectTextElement = (textEl: Element) => {
+                let acc = '';
+                let segs: TextSegment[] = [];
+                const flushLocal = () => {
+                    if (acc.trim() !== '' && segs.length > 0) {
+                        runsOut.push({ text: acc, segments: segs });
+                    }
+                    acc = '';
+                    segs = [];
+                };
+                const tw = document.createTreeWalker(textEl, NodeFilter.SHOW_TEXT, {
+                    acceptNode: (n) => {
+                        const p = n.parentElement;
+                        if (!p) return NodeFilter.FILTER_REJECT;
+                        const tag = p.localName.toLowerCase();
+                        if (['script', 'style', 'noscript', 'title', 'desc', 'defs'].includes(tag)) {
+                            return NodeFilter.FILTER_REJECT;
+                        }
+                        if (!n.textContent) return NodeFilter.FILTER_REJECT;
+                        if (isHiddenNode(p, textEl as HTMLElement)) return NodeFilter.FILTER_REJECT;
+                        return NodeFilter.FILTER_ACCEPT;
+                    },
+                });
+                let tn: Node | null = tw.nextNode();
+                while (tn) {
+                    const txt = tn as Text;
+                    if (segs.length > 0 && hasSVGPositioningBreakBetween(segs[segs.length - 1].textNode, txt, textEl)) {
+                        flushLocal();
+                    }
+                    const s = acc.length;
+                    acc += txt.textContent || '';
+                    segs.push({ textNode: txt, start: s, end: acc.length });
+                    tn = tw.nextNode();
+                }
+                flushLocal();
+            };
+            if (targetTag === 'text') {
+                collectTextElement(targetEl);
+                return;
+            }
+            for (const child of Array.from(targetEl.children)) {
+                const cTag = child.localName.toLowerCase();
+                if (['defs', 'marker', 'pattern', 'clippath', 'mask', 'script', 'style', 'title', 'desc'].includes(cTag)) {
+                    continue;
+                }
+                if (isHiddenNode(child, targetEl as HTMLElement)) continue;
+                collectUseTextRuns(child, visited, depth + 1, runsOut);
+            }
+        };
+        for (const useEl of Array.from(root.querySelectorAll('svg use'))) {
+            if (useEl.closest(SKIP_ANCESTOR_SELECTOR) || hasSkippedRendererOrDiffAncestor(useEl, root)) continue;
+            if (isInsideNonRenderedSVG(useEl, root) || isHiddenNode(useEl, root, visibilityCache)) continue;
+            const targetEl = resolveLocalSvgUseTarget(useEl);
+            if (!targetEl) continue;
+            const targetRuns: Array<{ text: string; segments: TextSegment[] }> = [];
+            collectUseTextRuns(targetEl, new Set<Element>([useEl]), 0, targetRuns);
+            let totalUseMatches = 0;
+            for (const tr of targetRuns) {
+                const searchText = normalizeProseWhitespace
+                    ? normalizeRunSegmentsWhitespace(tr.text, tr.segments, root, svgElementWhitespaceMode).searchText
+                    : tr.text;
+                let useCjkCache: CJKBoundaryCache | null | undefined;
+                const getUseCache = () => {
+                    if (useCjkCache === undefined) useCjkCache = buildCJKBoundaryCache(searchText);
+                    return useCjkCache;
+                };
+                regex.lastIndex = 0;
+                let m: RegExpExecArray | null = regex.exec(searchText);
+                while (m) {
+                    const sOff = m.index;
+                    const eOff = m.index + m[0].length;
+                    if (eOff > sOff) {
+                        if (!enforceWholeWord || matchesWholeWordBoundary(searchText, sOff, eOff, getUseCache)) {
+                            totalUseMatches++;
+                        } else {
+                            advanceAfterRejectedWholeWord(regex, searchText, sOff);
+                        }
+                    } else if (m.index === regex.lastIndex) {
+                        advanceZeroLengthRegexIndex(regex, searchText);
+                    }
+                    m = regex.exec(searchText);
+                }
+            }
+            if (totalUseMatches > 0) {
+                indexedRuns.push({
+                    run: {
+                        kind: 'svg-use',
+                        owner: useEl,
+                        runOrdinalInOwner: 0,
+                        firstMatchIndex: 0,
+                        matchCount: totalUseMatches,
+                    },
+                    sortNode: useEl,
+                });
+            }
+        }
 
         root.querySelectorAll<HTMLElement>('.flux-math-source').forEach(element => {
             if (isHiddenNode(element, root)) return;
@@ -1514,15 +1766,15 @@ export class SearchEngine {
         }
 
         if (shouldScroll) {
-            // Record explicit Find navigation and consume its immediate programmatic scroll event
-            // so late progressive blockquote collapse never hides the active Find match (W23-09, R45 F-04).
+            // Record explicit Find navigation and track programmatic scroll frames through settle
+            // so late progressive blockquote collapse never hides the active Find match (W23-09, R45 F-04, R46 F-08).
             markCommittedViewportNavigation();
             recordProgrammaticFindScroll();
             if (typeof targets[0].scrollIntoView === 'function') {
                 const reducedMotion = typeof window.matchMedia === 'function'
                     && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
                 targets[0].scrollIntoView({
-                    behavior: reducedMotion ? 'auto' : 'smooth',
+                    behavior: (reducedMotion || isReadingRenderInProgress()) ? 'auto' : 'smooth',
                     block: 'center',
                     inline: 'nearest'
                 });

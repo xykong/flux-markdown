@@ -98,13 +98,15 @@ describe('pinch-to-zoom ownership', () => {
     }
   });
 
-  test('only follow-file registers a passive global wheel listener for follow-pause detection (W14-20)', () => {
+  test('only follow-file and reading-state register passive global wheel listeners (W14-20, R46 F-08)', () => {
     const wheelFiles = allSources
       .filter(({ text }) => /addEventListener\(\s*['"]wheel['"]/.test(text))
       .map(({ name }) => name);
-    expect(wheelFiles).toEqual(['follow-file.ts']);
-    const followSource = allSources.find(({ name }) => name === 'follow-file.ts')!.text;
-    expect(followSource).toMatch(/addEventListener\(\s*['"]wheel['"][\s\S]{0,120}?passive\s*:\s*true/);
+    expect(wheelFiles).toEqual(['follow-file.ts', 'reading-state.ts']);
+    for (const fileName of wheelFiles) {
+      const source = allSources.find(({ name }) => name === fileName)!.text;
+      expect(source).toMatch(/addEventListener\(\s*['"]wheel['"][\s\S]{0,120}?passive\s*:\s*true/);
+    }
   });
 
   test('WR-13: import graph ignores unrelated top-level files while checking reachable nested modules', () => {

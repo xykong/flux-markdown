@@ -47,7 +47,16 @@ let expectedProgrammaticScroll: {
     requestedTop: number;
     requestedLeft: number;
     allowAnyPositionOnce?: boolean;
+    allowUntilUserInput?: boolean;
 } | null = null;
+let programmaticFindScrollSettleTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearProgrammaticFindScrollTimer(): void {
+    if (programmaticFindScrollSettleTimer !== undefined) {
+        clearTimeout(programmaticFindScrollSettleTimer);
+        programmaticFindScrollSettleTimer = undefined;
+    }
+}
 
 function clearScheduledScrollFrames(): void {
     if (resyncFrameId !== null) { cancelAnimationFrame(resyncFrameId); resyncFrameId = null; }
@@ -58,8 +67,13 @@ function clearScheduledScrollFrames(): void {
 export function cancelPendingReadingFrames(): void {
     ++readingEpoch;
     expectedProgrammaticScroll = null;
+    clearProgrammaticFindScrollTimer();
     clearScheduledScrollFrames();
     if (saveTimer !== undefined) { clearTimeout(saveTimer); saveTimer = undefined; }
+}
+
+export function isReadingRenderInProgress(): boolean {
+    return rendering;
 }
 function blocks(): HTMLElement[] {
     const root=shellElementById('markdown-preview');
@@ -94,9 +108,14 @@ function hasOwnedIgnoredAncestor(node: Element | null, boundary: Element): boole
  * images sharing an alt string hash uniquely without persisting raw paths (R44 F-09).
  */
 function stableImageFingerprintToken(el: Element): string {
-    const raw = (el.getAttribute('data-original-image-source') || el.getAttribute('src') || '').trim();
+    const orig = (el.getAttribute('data-original-image-source') || '').trim();
+    if (orig) return orig;
+    const raw = (el.getAttribute('src') || '').trim();
     if (!raw) return '';
-    // Strip transient render-version query param (`?v=123` or `&v=123`) while preserving fragments.
+    // R46 F-16: Only strip synthetic `?v=<digits>` cache-bust query params appended by our own
+    // `local-md://` resolver; preserve author-supplied query parameters (such as `?v=1` vs `?v=2`)
+    // on remote HTTP/HTTPS URLs so distinct remote image versions keep distinct fingerprints.
+    if (!/^local-md:\/\//i.test(raw)) return raw;
     const hashIdx = raw.indexOf('#');
     const basePart = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
     const fragPart = hashIdx >= 0 ? raw.slice(hashIdx) : '';
@@ -515,12 +534,12 @@ export function recordProgrammaticJumpScroll(requestedTop: number, requestedLeft
 }
 
 /**
- * Marks the immediate next browser `scroll` event as belonging to Find's programmatic
- * `scrollIntoView()` during a pending progressive render so it updates committed scroll coordinates
- * without advancing `readingNavigationRevision` a second time, while any subsequent genuine user
- * scroll still advances navigation revision (R45 F-04).
+ * Tracks a programmatic Find `scrollIntoView()` through completion (across multiple scroll frames
+ * if smooth scrolling is active) while cancelling immediately on genuine user scroll input so
+ * late progressive blockquote collapse never re-hides the active Find match (R45 F-04, R46 F-08).
  */
 export function recordProgrammaticFindScroll(): void {
+    clearProgrammaticFindScrollTimer();
     expectedProgrammaticScroll = {
         epoch: readingEpoch,
         docId: documentId,
@@ -529,7 +548,15 @@ export function recordProgrammaticFindScroll(): void {
         requestedTop: window.scrollY,
         requestedLeft: window.scrollX,
         allowAnyPositionOnce: true,
+        allowUntilUserInput: true,
     };
+    const capturedEpoch = readingEpoch;
+    programmaticFindScrollSettleTimer = setTimeout(() => {
+        programmaticFindScrollSettleTimer = undefined;
+        if (expectedProgrammaticScroll?.allowUntilUserInput && expectedProgrammaticScroll.epoch === capturedEpoch) {
+            expectedProgrammaticScroll = null;
+        }
+    }, 600);
     if (renderDomCommitted) {
         committedScrollY = window.scrollY;
         committedScrollX = window.scrollX;
@@ -546,6 +573,10 @@ export function getReadingNavigationRevision(): number {
  */
 export function markCommittedViewportNavigation(): void {
     if (restoring || resyncing) return;
+    if (expectedProgrammaticScroll?.allowUntilUserInput) {
+        expectedProgrammaticScroll = null;
+        clearProgrammaticFindScrollTimer();
+    }
     if (rendering && !renderDomCommitted) {
         // Explicit viewport scroll on a still-visible same-document surface during async preparation
         // (e.g. MathJax or selection wait) must be re-sampled before DOM replacement (W26-07).
@@ -610,6 +641,13 @@ export function saveReadingState(): void {
 }
 const READING_STATE_DISPOSE_KEY = Symbol.for('flux.readingState.dispose');
 
+const clearProgrammaticFindScrollOnUserInput = () => {
+    if (expectedProgrammaticScroll?.allowUntilUserInput) {
+        expectedProgrammaticScroll = null;
+        clearProgrammaticFindScrollTimer();
+    }
+};
+
 const onReadingWindowScroll = () => {
     if (!restoring && !resyncing) {
         const expected = expectedProgrammaticScroll;
@@ -617,28 +655,45 @@ const onReadingWindowScroll = () => {
             && expected.epoch === readingEpoch
             && expected.docId === documentId
             && (
-                expected.allowAnyPositionOnce === true
+                expected.allowUntilUserInput === true
+                || expected.allowAnyPositionOnce === true
                 || (Math.abs(window.scrollY - expected.top) <= 0.5 && Math.abs(window.scrollX - expected.left) <= 0.5)
                 || (Math.abs(window.scrollY - expected.requestedTop) <= 0.5 && Math.abs(window.scrollX - expected.requestedLeft) <= 0.5)
             );
-        expectedProgrammaticScroll = null;
-        if (matchesProgrammatic) {
+        if (matchesProgrammatic && expected?.allowUntilUserInput) {
             if (renderDomCommitted) {
                 committedScrollY = window.scrollY;
                 committedScrollX = window.scrollX;
             }
+            const capturedEpoch = readingEpoch;
+            clearProgrammaticFindScrollTimer();
+            programmaticFindScrollSettleTimer = setTimeout(() => {
+                programmaticFindScrollSettleTimer = undefined;
+                if (expectedProgrammaticScroll?.allowUntilUserInput && expectedProgrammaticScroll.epoch === capturedEpoch) {
+                    expectedProgrammaticScroll = null;
+                }
+            }, 350);
         } else {
-            clearScheduledScrollFrames();
-            const helpOpen = !!document.querySelector('body > div#help-overlay[role="dialog"].help-overlay-visible');
-            const focusOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');
-            if (rendering && !helpOpen && !focusOpen) {
+            expectedProgrammaticScroll = null;
+            clearProgrammaticFindScrollTimer();
+            if (matchesProgrammatic) {
                 if (renderDomCommitted) {
-                    if (Math.abs(window.scrollY - committedScrollY) > 1 || Math.abs(window.scrollX - committedScrollX) > 1) {
-                        ++readingNavigationRevision;
-                    }
-                } else if (preCommitSameDoc) {
-                    if (Math.abs(window.scrollY - renderStartScrollY) > 1 || Math.abs(window.scrollX - renderStartScrollX) > 1) {
-                        preCommitSameDocScrollMoved = true;
+                    committedScrollY = window.scrollY;
+                    committedScrollX = window.scrollX;
+                }
+            } else {
+                clearScheduledScrollFrames();
+                const helpOpen = !!document.querySelector('body > div#help-overlay[role="dialog"].help-overlay-visible');
+                const focusOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');
+                if (rendering && !helpOpen && !focusOpen) {
+                    if (renderDomCommitted) {
+                        if (Math.abs(window.scrollY - committedScrollY) > 1 || Math.abs(window.scrollX - committedScrollX) > 1) {
+                            ++readingNavigationRevision;
+                        }
+                    } else if (preCommitSameDoc) {
+                        if (Math.abs(window.scrollY - renderStartScrollY) > 1 || Math.abs(window.scrollX - renderStartScrollX) > 1) {
+                            preCommitSameDocScrollMoved = true;
+                        }
                     }
                 }
             }
@@ -650,6 +705,12 @@ const onReadingWindowScroll = () => {
 const onReadingPageHide = () => { saveReadingState(); };
 const onReadingZoomChanged = () => { clearTimeout(saveTimer); saveTimer=setTimeout(saveReadingState,200); };
 const onReadingDocumentKeyDown = (event: KeyboardEvent) => {
+    if (
+        expectedProgrammaticScroll?.allowUntilUserInput
+        && ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)
+    ) {
+        clearProgrammaticFindScrollOnUserInput();
+    }
     if(document.documentElement.dataset.context==='app' && isCommandOnly(event) && ['[',']'].includes(event.key)){
         // Do not navigate the hidden background document while Help or Diagram Focus owns keyboard focus (W13-18).
         if (window.isSearchBlockedByOverlay?.()) {
@@ -664,16 +725,25 @@ const onReadingDocumentKeyDown = (event: KeyboardEvent) => {
 const docStore = document as unknown as Record<symbol, (() => void) | undefined>;
 docStore[READING_STATE_DISPOSE_KEY]?.();
 window.addEventListener('scroll', onReadingWindowScroll, { passive: true });
+window.addEventListener('scrollend', clearProgrammaticFindScrollOnUserInput, { passive: true });
+window.addEventListener('wheel', clearProgrammaticFindScrollOnUserInput, { passive: true });
+window.addEventListener('pointerdown', clearProgrammaticFindScrollOnUserInput, { passive: true });
+window.addEventListener('touchstart', clearProgrammaticFindScrollOnUserInput, { passive: true });
 window.addEventListener('pagehide', onReadingPageHide);
 window.addEventListener('readingZoomChanged', onReadingZoomChanged);
 document.addEventListener('keydown', onReadingDocumentKeyDown);
 const disposeReadingStateListeners = () => {
     window.removeEventListener('scroll', onReadingWindowScroll);
+    window.removeEventListener('scrollend', clearProgrammaticFindScrollOnUserInput);
+    window.removeEventListener('wheel', clearProgrammaticFindScrollOnUserInput);
+    window.removeEventListener('pointerdown', clearProgrammaticFindScrollOnUserInput);
+    window.removeEventListener('touchstart', clearProgrammaticFindScrollOnUserInput);
     window.removeEventListener('pagehide', onReadingPageHide);
     window.removeEventListener('readingZoomChanged', onReadingZoomChanged);
     document.removeEventListener('keydown', onReadingDocumentKeyDown);
     clearTimeout(saveTimer);
     saveTimer = undefined;
+    clearProgrammaticFindScrollTimer();
     clearScheduledScrollFrames();
     if (docStore[READING_STATE_DISPOSE_KEY] === disposeReadingStateListeners) {
         delete docStore[READING_STATE_DISPOSE_KEY];

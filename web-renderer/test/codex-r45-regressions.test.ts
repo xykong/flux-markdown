@@ -380,33 +380,35 @@ describe('Round 45 Web Renderer Regressions (F-01..F-13)', () => {
 
     test('F-10: opening and closing Help preserves expanded math diagnostic disclosure and keyboard focus on its summary', async () => {
         const preview = document.getElementById('markdown-preview')!;
-        await window.renderMarkdown('# Math\n\n$\\badcommand$', {
-            context: 'app',
-            documentId: 'f10',
-            documentGeneration: 'gen-f10',
-        });
         const stop = installErrorFeedback(document.body, { requireOwned: true });
         try {
+            await window.renderMarkdown('# Math\n\n$\\badcommand$', {
+                context: 'app',
+                documentId: 'f10',
+                documentGeneration: 'gen-f10',
+            });
             setFeedbackGeneration('gen-f10');
-            let details = document.querySelector<HTMLDetailsElement>('details.error-feedback-details');
-            if (!details) {
-                const err = document.createElement('span');
-                err.className = 'math-error';
-                err.dataset.mathFailure = 'syntax';
-                err.dataset.mathDiagnostic = 'Undefined control sequence \\badcommand';
-                markRendererOwned(err, 'error-node');
-                preview.appendChild(err);
+            // Wait for MutationObserver to attach the real MathJax diagnostic disclosure (no synthetic fallback!).
+            let details: HTMLDetailsElement | null = null;
+            for (let i = 0; i < 20 && !details; i++) {
                 await new Promise(r => setTimeout(r, 0));
-                details = document.querySelector<HTMLDetailsElement>('details.error-feedback-details');
+                details = preview.querySelector<HTMLDetailsElement>('details.error-feedback-details');
             }
             expect(details).not.toBeNull();
+            expect(preview.querySelector('.math-error')).not.toBeNull();
             details!.open = true;
             const summary = details!.querySelector<HTMLElement>('summary')!;
             summary.focus();
             expect(document.activeElement).toBe(summary);
 
-            window.showHelp!();
+            // Require Help to actually open, show its visible dialog, and move focus inside it!
+            expect(window.showHelp!()).toBe(true);
+            const helpOverlay = document.querySelector<HTMLElement>('#help-overlay.help-overlay-visible');
+            expect(helpOverlay).not.toBeNull();
+            expect(helpOverlay!.contains(document.activeElement)).toBe(true);
+
             window.hideHelp!();
+            expect(document.querySelector('#help-overlay.help-overlay-visible')).toBeNull();
             expect(summary.isConnected).toBe(true);
             expect(details!.open).toBe(true);
             expect(document.activeElement).toBe(summary);

@@ -17,7 +17,8 @@ let mermaidRenderCounter = 0;
 let graphvizRenderCounter = 0;
 let typstSvgIdCounter = 0;
 let vegaRenderCounter = 0;
-let graphvizInstance: { dot: (src: string) => string } | null = null;
+type GraphvizDotOptions = { images?: Array<{ path: string; width: string; height: string }> };
+let graphvizInstance: { dot: (src: string, format?: string, options?: GraphvizDotOptions) => string } | null = null;
 let defaultVegaTimeoutMs = 15000;
 const MERMAID_MAX_TEXT_SIZE = 50000;
 const MERMAID_TEXT_LIMIT_SENTINEL = 'Maximum text size in diagram exceeded';
@@ -517,6 +518,15 @@ function resolveVegaDeclaredBackground(declared: unknown, rawSpec: Record<string
         visited.add(currentExpr);
         const entry = signalMap.get(currentExpr);
         if (!entry) break;
+        // R46 F-02: A signal with `update` or `on` handlers computes its live value at runtime
+        // even when an initial `value` is also declared; never trust the stale initial `value`.
+        if (typeof entry.update === 'string' || Array.isArray(entry.on)) {
+            if (typeof entry.update === 'string' && !Array.isArray(entry.on)) {
+                const staticUpdate = parseStaticStringExpr(entry.update);
+                if (staticUpdate !== undefined) return staticUpdate;
+            }
+            break;
+        }
         if (typeof entry.value === 'string') return entry.value;
         if (typeof entry.expr === 'string') {
             currentExpr = entry.expr.trim();
@@ -524,10 +534,6 @@ function resolveVegaDeclaredBackground(declared: unknown, rawSpec: Record<string
         }
         if (typeof entry.init === 'string') {
             currentExpr = entry.init.trim();
-            continue;
-        }
-        if (typeof entry.update === 'string') {
-            currentExpr = entry.update.trim();
             continue;
         }
         break;
@@ -602,9 +608,64 @@ function analyzeVegaAuthorBackground(rawSpec: unknown, isDark: boolean): VegaBac
 }
 
 /**
+ * Per-render Vega dataset loader cache shared between dynamic background probing and final SVG
+ * rendering so external datasets are fetched at most once and both stages observe the exact same
+ * snapshot (R46 F-05).
+ */
+interface VegaRenderLoaderSession {
+    loader: unknown;
+    abort: () => void;
+}
+
+function createSharedVegaLoaderSession(
+    vegaModule: typeof import('vega'),
+    externalSignal?: AbortSignal
+): VegaRenderLoaderSession | undefined {
+    const vegaLoaderFactory = (vegaModule as unknown as {
+        loader?: (opts?: Record<string, unknown>) => unknown;
+    }).loader;
+    if (typeof vegaLoaderFactory !== 'function') return undefined;
+    const localController = typeof AbortController === 'function' ? new AbortController() : null;
+    const abort = () => {
+        try { localController?.abort(); } catch { /* ignore */ }
+    };
+    if (externalSignal) {
+        if (externalSignal.aborted) {
+            abort();
+        } else {
+            externalSignal.addEventListener('abort', abort, { once: true });
+        }
+    }
+    const baseLoader = vegaLoaderFactory(
+        localController?.signal ? { http: { signal: localController.signal } } : undefined
+    ) as Record<string, unknown> & {
+        load?: (uri: string, options?: unknown) => Promise<unknown>;
+    };
+    if (!baseLoader || typeof baseLoader.load !== 'function') {
+        return { loader: baseLoader, abort };
+    }
+    const originalLoad = baseLoader.load.bind(baseLoader);
+    const cache = new Map<string, Promise<unknown>>();
+    const wrappedLoader = Object.create(baseLoader) as typeof baseLoader;
+    wrappedLoader.load = (uri: string, options?: unknown): Promise<unknown> => {
+        let optKey = '';
+        if (options !== undefined) {
+            try { optKey = JSON.stringify(options); } catch { optKey = String(options); }
+        }
+        const key = `${uri}\u0000${optKey}`;
+        const cached = cache.get(key);
+        if (cached) return cached;
+        const pending = Promise.resolve().then(() => originalLoad(uri, options));
+        cache.set(key, pending);
+        return pending;
+    };
+    return { loader: wrappedLoader, abort };
+}
+
+/**
  * Evaluates non-trivial expression-backed Vega/Vega-Lite backgrounds (such as
  * `{ signal: "dark ? 'black' : 'white'" }`) using a bounded headless View before applying theme
- * foreground defaults so dark dynamic backdrops never emit invisible black text (R45 F-02).
+ * foreground defaults so dark dynamic backdrops never emit invisible black text (R45 F-02, R46 F-05).
  */
 async function resolveEffectiveVegaBackgroundPolicy(
     rawSpec: unknown,
@@ -613,7 +674,8 @@ async function resolveEffectiveVegaBackgroundPolicy(
     vegaLiteModule: typeof import('vega-lite') | null,
     isDark: boolean,
     signal?: AbortSignal,
-    timeoutMs = defaultVegaTimeoutMs
+    timeoutMs = defaultVegaTimeoutMs,
+    sharedLoader?: VegaRenderLoaderSession
 ): Promise<VegaBackgroundPolicy> {
     const basePolicy = analyzeVegaAuthorBackground(rawSpec, isDark);
     if (!basePolicy.unresolvedDynamic) return basePolicy;
@@ -623,7 +685,7 @@ async function resolveEffectiveVegaBackgroundPolicy(
         ? vegaLiteModule.compile(rawSpec as never).spec
         : rawSpec;
     const probeRuntime = vegaModule.parse(probeSpec as never);
-    const localController = typeof AbortController === 'function' ? new AbortController() : null;
+    const localController = !sharedLoader && typeof AbortController === 'function' ? new AbortController() : null;
     const logger = {
         level: () => 0,
         error: () => {},
@@ -634,16 +696,21 @@ async function resolveEffectiveVegaBackgroundPolicy(
     const vegaLoaderFactory = (vegaModule as unknown as {
         loader?: (opts?: Record<string, unknown>) => unknown;
     }).loader;
-    const loader = typeof vegaLoaderFactory === 'function' && localController?.signal
-        ? vegaLoaderFactory({ http: { signal: localController.signal } })
-        : undefined;
+    const loader = sharedLoader
+        ? sharedLoader.loader
+        : (typeof vegaLoaderFactory === 'function' && localController?.signal
+            ? vegaLoaderFactory({ http: { signal: localController.signal } })
+            : undefined);
     const viewOptions: Record<string, unknown> = { renderer: 'none', logger };
     if (loader) viewOptions.loader = loader;
     const probeView = new vegaModule.View(probeRuntime, viewOptions as never);
     let finalized = false;
-    const finalizeOnce = () => {
+    const finalizeOnce = (abortShared: boolean) => {
         if (finalized) return;
         finalized = true;
+        if (abortShared) {
+            sharedLoader?.abort();
+        }
         try { localController?.abort(); } catch { /* ignore */ }
         try { probeView.finalize(); } catch { /* ignore */ }
     };
@@ -677,12 +744,12 @@ async function resolveEffectiveVegaBackgroundPolicy(
         if (signal) {
             racers.push(new Promise<never>((_, reject) => {
                 if (signal.aborted) {
-                    finalizeOnce();
+                    finalizeOnce(true);
                     reject(new VegaAbortedError());
                     return;
                 }
                 onAbort = () => {
-                    finalizeOnce();
+                    finalizeOnce(true);
                     reject(new VegaAbortedError());
                 };
                 signal.addEventListener('abort', onAbort, { once: true });
@@ -691,7 +758,7 @@ async function resolveEffectiveVegaBackgroundPolicy(
         if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
             racers.push(new Promise<string | null>(resolve => {
                 timer = setTimeout(() => {
-                    finalizeOnce();
+                    finalizeOnce(false);
                     resolve(null);
                 }, Math.min(timeoutMs, 2000));
             }));
@@ -707,7 +774,7 @@ async function resolveEffectiveVegaBackgroundPolicy(
     } finally {
         if (timer !== undefined) clearTimeout(timer);
         if (onAbort && signal) signal.removeEventListener('abort', onAbort);
-        finalizeOnce();
+        finalizeOnce(false);
     }
     return basePolicy;
 }
@@ -1016,11 +1083,22 @@ function collectReservedDocumentIds(roots: readonly Element[]): Set<string> {
             const slug = el.getAttribute('data-heading-slug');
             if (slug) reserved.add(slug);
         });
+        root.querySelectorAll('[data-heading-unicode-slug]').forEach(el => {
+            const uSlug = el.getAttribute('data-heading-unicode-slug');
+            if (uSlug) {
+                reserved.add(uSlug);
+                reserved.add(uSlug.normalize('NFC'));
+            }
+        });
     }
     return reserved;
 }
 
-function rewriteSvgInternalIdReferences(svg: SVGSVGElement, idMap: Map<string, string>): void {
+function rewriteSvgInternalIdReferences(
+    svg: SVGSVGElement,
+    idMap: Map<string, string>,
+    preservedDocumentAnchors?: ReadonlySet<string>
+): void {
     if (idMap.size === 0) return;
     const rewriteUrlRefs = (val: string): string =>
         val.replace(/url\(\s*(['"]?)#([^)'"]+)\1\s*\)/g, (match, quote: string, refId: string) => {
@@ -1051,13 +1129,32 @@ function rewriteSvgInternalIdReferences(svg: SVGSVGElement, idMap: Map<string, s
             }
             if (changed) el.textContent = css;
         }
+        const isHyperlink = el.localName.toLowerCase() === 'a';
         for (const attr of Array.from(el.attributes)) {
             const name = attr.name;
             const val = attr.value;
             if (!val) continue;
             if (name === 'href' || name === 'xlink:href') {
                 if (val.startsWith('#')) {
-                    const mapped = idMap.get(val.slice(1));
+                    const targetId = val.slice(1);
+                    let decodedTarget = targetId;
+                    try { decodedTarget = decodeURIComponent(targetId); } catch { /* keep raw */ }
+                    // R46 F-09: Distinguish authored hyperlinks (`<a>`) from SVG structural
+                    // references (`<use>`, `<textPath>`, gradients, etc.). Preserve fragment links
+                    // targeting an existing document anchor rather than redirecting them to
+                    // generated diagram node IDs such as `flux-gv-1-node1`.
+                    if (
+                        isHyperlink
+                        && preservedDocumentAnchors
+                        && (
+                            preservedDocumentAnchors.has(targetId)
+                            || preservedDocumentAnchors.has(decodedTarget)
+                            || preservedDocumentAnchors.has(decodedTarget.normalize('NFC'))
+                        )
+                    ) {
+                        continue;
+                    }
+                    const mapped = idMap.get(targetId);
                     if (mapped) {
                         if (attr.namespaceURI === XLINK_NS) {
                             el.setAttributeNS(XLINK_NS, 'xlink:href', `#${mapped}`);
@@ -1084,6 +1181,7 @@ function rewriteSvgInternalIdReferences(svg: SVGSVGElement, idMap: Map<string, s
 function ensureUniqueSvgIds(fragment: DocumentFragment, reservedIds: Set<string>, prefixBase: string): void {
     const svg = fragment.querySelector('svg');
     if (!svg) return;
+    const preExistingAnchors = new Set(reservedIds);
     const allNodes: Element[] = [
         ...(svg.hasAttribute('id') ? [svg] : []),
         ...Array.from(svg.querySelectorAll('[id]')),
@@ -1108,7 +1206,7 @@ function ensureUniqueSvgIds(fragment: DocumentFragment, reservedIds: Set<string>
             reservedIds.add(oldId);
         }
     }
-    rewriteSvgInternalIdReferences(svg, idMap);
+    rewriteSvgInternalIdReferences(svg, idMap, preExistingAnchors);
 }
 
 /**
@@ -1118,6 +1216,7 @@ function ensureUniqueSvgIds(fragment: DocumentFragment, reservedIds: Set<string>
 function namespaceGraphvizSVGIds(svg: SVGSVGElement, reservedIds: Set<string>): void {
     const elementsWithId = Array.from(svg.querySelectorAll('[id]'));
     if (elementsWithId.length === 0 && !svg.hasAttribute('id')) return;
+    const preExistingAnchors = new Set(reservedIds);
     const prefix = `flux-gv-${++graphvizRenderCounter}-`;
     const idMap = new Map<string, string>();
     const allNodes: Element[] = svg.hasAttribute('id') ? [svg, ...elementsWithId] : elementsWithId;
@@ -1133,7 +1232,7 @@ function namespaceGraphvizSVGIds(svg: SVGSVGElement, reservedIds: Set<string>): 
         idMap.set(oldId, newId);
         el.setAttribute('id', newId);
     }
-    rewriteSvgInternalIdReferences(svg, idMap);
+    rewriteSvgInternalIdReferences(svg, idMap, preExistingAnchors);
 }
 
 function markDiagramErrorChromeAsDiagnostic(errNode: Element): void {
@@ -1307,7 +1406,8 @@ export async function renderMermaidDiagrams(
 function createMonitoredVegaView(
     vegaModule: typeof import('vega'),
     runtime: ReturnType<(typeof import('vega'))['parse']>,
-    abortSignal?: AbortSignal
+    abortSignal?: AbortSignal,
+    overrideLoader?: unknown
 ): { view: InstanceType<(typeof import('vega'))['View']>; getLoadFailure: () => string | null } {
     let loadFailure: string | null = null;
     const recordFailure = (reason: string) => {
@@ -1330,9 +1430,9 @@ function createMonitoredVegaView(
     const vegaLoaderFactory = (vegaModule as unknown as {
         loader?: (opts?: { http?: { signal?: AbortSignal } }) => unknown;
     }).loader;
-    const loader = typeof vegaLoaderFactory === 'function' && abortSignal
+    const loader = overrideLoader ?? (typeof vegaLoaderFactory === 'function' && abortSignal
         ? vegaLoaderFactory({ http: { signal: abortSignal } })
-        : undefined;
+        : undefined);
     const viewOptions: Record<string, unknown> = { renderer: 'svg', logger };
     if (loader) viewOptions.loader = loader;
     const view = new vegaModule.View(runtime, viewOptions as never);
@@ -1365,16 +1465,18 @@ async function renderMonitoredVegaSVG(
     vegaModule: typeof import('vega'),
     runtime: ReturnType<(typeof import('vega'))['parse']>,
     signal?: AbortSignal,
-    timeoutMs = defaultVegaTimeoutMs
+    timeoutMs = defaultVegaTimeoutMs,
+    sharedLoader?: VegaRenderLoaderSession
 ): Promise<string> {
     if (signal?.aborted) throw new VegaAbortedError();
-    const localController = typeof AbortController === 'function' ? new AbortController() : null;
-    const monitored = createMonitoredVegaView(vegaModule, runtime, localController?.signal);
+    const localController = !sharedLoader && typeof AbortController === 'function' ? new AbortController() : null;
+    const monitored = createMonitoredVegaView(vegaModule, runtime, localController?.signal, sharedLoader?.loader);
     const view = monitored.view;
     let finalized = false;
     const finalizeOnce = () => {
         if (finalized) return;
         finalized = true;
+        sharedLoader?.abort();
         try { localController?.abort(); } catch { /* ignore */ }
         try { view.finalize(); } catch { /* ignore */ }
     };
@@ -1491,13 +1593,29 @@ export async function renderVegaDiagrams(
         try {
             const rawSpec = JSON.parse(src);
             const isDark = theme === 'dark';
-            const authorBg = await resolveEffectiveVegaBackgroundPolicy(rawSpec, isVegaLite, vegaModule!, vegaLiteModule, isDark, signal, timeoutMs);
-            if (!isCurrent() || signal?.aborted) return;
-            const compiledInput = isVegaLite ? prepareVegaLiteSpecForTheme(rawSpec, isDark, authorBg) : rawSpec;
-            const vegaSpec = isVegaLite ? vegaLiteModule!.compile(compiledInput as never).spec : rawSpec;
-            applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
-            const runtime = vegaModule!.parse(vegaSpec);
-            const svgStr = await renderMonitoredVegaSVG(vegaModule!, runtime, signal, timeoutMs);
+            const sharedLoader = createSharedVegaLoaderSession(vegaModule!, signal);
+            let authorBg: VegaBackgroundPolicy;
+            let svgStr: string;
+            try {
+                authorBg = await resolveEffectiveVegaBackgroundPolicy(
+                    rawSpec,
+                    isVegaLite,
+                    vegaModule!,
+                    vegaLiteModule,
+                    isDark,
+                    signal,
+                    timeoutMs,
+                    sharedLoader
+                );
+                if (!isCurrent() || signal?.aborted) return;
+                const compiledInput = isVegaLite ? prepareVegaLiteSpecForTheme(rawSpec, isDark, authorBg) : rawSpec;
+                const vegaSpec = isVegaLite ? vegaLiteModule!.compile(compiledInput as never).spec : rawSpec;
+                applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
+                const runtime = vegaModule!.parse(vegaSpec);
+                svgStr = await renderMonitoredVegaSVG(vegaModule!, runtime, signal, timeoutMs, sharedLoader);
+            } finally {
+                sharedLoader?.abort();
+            }
             if (!isCurrent() || signal?.aborted) return;
             if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], () => isCurrent() && !signal?.aborted)) return;
             if (!isCurrent() || signal?.aborted) return;
@@ -1721,13 +1839,29 @@ export async function refreshThemeDependentDiagrams(
                 const isVL = (stored?.language ?? div.getAttribute('data-vega-kind')) === 'vega-lite';
                 try {
                     const rawSpec = JSON.parse(src);
-                    const authorBg = await resolveEffectiveVegaBackgroundPolicy(rawSpec, isVL, vegaModule, vegaLiteModule, isDark, signal, vegaTimeoutMs);
-                    if (!stillActive() || !div.isConnected) return 'stale';
-                    const compiledInput = isVL ? prepareVegaLiteSpecForTheme(rawSpec, isDark, authorBg) : rawSpec;
-                    const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(compiledInput as never).spec : rawSpec;
-                    applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
-                    const runtime = vegaModule.parse(vegaSpec);
-                    const svgStr = await renderMonitoredVegaSVG(vegaModule, runtime, signal, vegaTimeoutMs);
+                    const sharedLoader = createSharedVegaLoaderSession(vegaModule, signal);
+                    let authorBg: VegaBackgroundPolicy;
+                    let svgStr: string;
+                    try {
+                        authorBg = await resolveEffectiveVegaBackgroundPolicy(
+                            rawSpec,
+                            isVL,
+                            vegaModule,
+                            vegaLiteModule,
+                            isDark,
+                            signal,
+                            vegaTimeoutMs,
+                            sharedLoader
+                        );
+                        if (!stillActive() || !div.isConnected) return 'stale';
+                        const compiledInput = isVL ? prepareVegaLiteSpecForTheme(rawSpec, isDark, authorBg) : rawSpec;
+                        const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(compiledInput as never).spec : rawSpec;
+                        applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
+                        const runtime = vegaModule.parse(vegaSpec);
+                        svgStr = await renderMonitoredVegaSVG(vegaModule, runtime, signal, vegaTimeoutMs, sharedLoader);
+                    } finally {
+                        sharedLoader?.abort();
+                    }
                     if (!stillActive() || !div.isConnected) return 'stale';
                     const sanitized = sanitizeDiagramHTML(svgStr);
                     const verifyTemplate = document.createElement('template');
@@ -1836,13 +1970,197 @@ export async function refreshThemeDependentDiagrams(
     return 'committed';
 }
 
+/**
+ * Extracts unique `image="..."` attributes and HTML-like `<IMG SRC="...">` references from
+ * Graphviz DOT source while ignoring comments (`/* ... *\/`, `// ...`, `# ...` lines) (R46 F-03).
+ */
+function extractGraphvizImageRefs(src: string): string[] {
+    let stripped = '';
+    const len = src.length;
+    let i = 0;
+    let atLineStart = true;
+    while (i < len) {
+        const ch = src[i];
+        if (ch === '\n' || ch === '\r') {
+            stripped += ch;
+            atLineStart = true;
+            i++;
+            continue;
+        }
+        if (atLineStart && (ch === ' ' || ch === '\t')) {
+            stripped += ch;
+            i++;
+            continue;
+        }
+        if (atLineStart && ch === '#') {
+            while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+            continue;
+        }
+        atLineStart = false;
+        if (ch === '/' && src[i + 1] === '/') {
+            while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+            continue;
+        }
+        if (ch === '/' && src[i + 1] === '*') {
+            i += 2;
+            while (i + 1 < len && !(src[i] === '*' && src[i + 1] === '/')) i++;
+            i = Math.min(len, i + 2);
+            stripped += ' ';
+            continue;
+        }
+        if (ch === '"') {
+            stripped += ch;
+            i++;
+            while (i < len) {
+                const sc = src[i];
+                stripped += sc;
+                if (sc === '\\' && i + 1 < len) {
+                    stripped += src[i + 1];
+                    i += 2;
+                    continue;
+                }
+                i++;
+                if (sc === '"') break;
+            }
+            continue;
+        }
+        if (ch === '<') {
+            let depth = 1;
+            stripped += ch;
+            i++;
+            while (i < len && depth > 0) {
+                const hc = src[i];
+                stripped += hc;
+                if (hc === '<') depth++;
+                else if (hc === '>') depth--;
+                i++;
+            }
+            continue;
+        }
+        stripped += ch;
+        i++;
+    }
+
+    const refs = new Set<string>();
+    const unescapeDot = (s: string) => s.replace(/\\(.)/g, '$1').trim();
+    const attrRe = /(?:^|[\s\[,;])image\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^\s,\];"]+))/gi;
+    let m: RegExpExecArray | null;
+    while ((m = attrRe.exec(stripped)) !== null) {
+        const val = m[1] !== undefined ? unescapeDot(m[1]) : (m[2] ?? '').trim();
+        if (val) refs.add(val);
+    }
+    const htmlImgRe = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+    while ((m = htmlImgRe.exec(stripped)) !== null) {
+        const val = (m[1] ?? m[2] ?? '').trim();
+        if (val) refs.add(val);
+    }
+    return Array.from(refs);
+}
+
+function decodeBase64PrefixBytes(b64: string, maxBytes: number): Uint8Array | null {
+    try {
+        const clean = b64.replace(/\s+/g, '');
+        const neededChars = Math.min(clean.length, Math.ceil(maxBytes / 3) * 4);
+        const slice = clean.slice(0, neededChars - (neededChars % 4));
+        if (!slice) return null;
+        if (typeof atob === 'function') {
+            const bin = atob(slice);
+            const out = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+            return out;
+        }
+        const Buf = (globalThis as { Buffer?: { from(s: string, enc: string): Uint8Array } }).Buffer;
+        if (Buf) return new Uint8Array(Buf.from(slice, 'base64'));
+    } catch { /* ignore */ }
+    return null;
+}
+
+function parseDataUriImageDimensions(dataUri: string): { width: string; height: string } | null {
+    const match = /^data:image\/([a-z0-9.+-]+)(?:;[^,]*)?(;base64)?,([\s\S]*)$/i.exec(dataUri.trim());
+    if (!match) return null;
+    const subtype = match[1].toLowerCase();
+    const isBase64 = !!match[2];
+    const body = match[3];
+    if (subtype === 'svg+xml') {
+        try {
+            const decoded = isBase64
+                ? new TextDecoder().decode(decodeBase64PrefixBytes(body, 65536) ?? new Uint8Array())
+                : decodeURIComponent(body);
+            const svgTag = /<svg\b[^>]*>/i.exec(decoded)?.[0] ?? '';
+            const wm = /\bwidth\s*=\s*["']\s*([0-9.]+)(px|pt|em|in|cm|mm)?\s*["']/i.exec(svgTag);
+            const hm = /\bheight\s*=\s*["']\s*([0-9.]+)(px|pt|em|in|cm|mm)?\s*["']/i.exec(svgTag);
+            if (wm && hm && Number(wm[1]) > 0 && Number(hm[1]) > 0) {
+                return { width: `${wm[1]}${wm[2] || 'px'}`, height: `${hm[1]}${hm[2] || 'px'}` };
+            }
+            const vb = /\bviewBox\s*=\s*["']\s*[0-9.+-]+[\s,]+[0-9.+-]+[\s,]+([0-9.]+)[\s,]+([0-9.]+)\s*["']/i.exec(svgTag);
+            if (vb && Number(vb[1]) > 0 && Number(vb[2]) > 0) {
+                return { width: `${vb[1]}px`, height: `${vb[2]}px` };
+            }
+        } catch { /* ignore */ }
+        return null;
+    }
+    if (!isBase64) return null;
+    const bytes = decodeBase64PrefixBytes(body, 4096);
+    if (!bytes) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+        const w = view.getUint32(16, false);
+        const h = view.getUint32(20, false);
+        if (w > 0 && h > 0) return { width: `${w}px`, height: `${h}px` };
+    }
+    if (bytes.length >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+        const w = view.getUint16(6, true);
+        const h = view.getUint16(8, true);
+        if (w > 0 && h > 0) return { width: `${w}px`, height: `${h}px` };
+    }
+    if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+        let pos = 2;
+        while (pos + 9 < bytes.length) {
+            if (bytes[pos] !== 0xff) break;
+            const marker = bytes[pos + 1];
+            if (marker === 0xd9 || marker === 0xda) break;
+            const segLen = view.getUint16(pos + 2, false);
+            if (segLen < 2) break;
+            if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+                const h = view.getUint16(pos + 5, false);
+                const w = view.getUint16(pos + 7, false);
+                if (w > 0 && h > 0) return { width: `${w}px`, height: `${h}px` };
+                break;
+            }
+            pos += 2 + segLen;
+        }
+    }
+    if (bytes.length >= 30 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+        && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+        const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+        if (chunk === 'VP8X' && bytes.length >= 30) {
+            const w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+            const h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+            if (w > 0 && h > 0) return { width: `${w}px`, height: `${h}px` };
+        } else if (chunk === 'VP8L' && bytes.length >= 25 && bytes[20] === 0x2f) {
+            const bits = view.getUint32(21, true);
+            const w = (bits & 0x3fff) + 1;
+            const h = ((bits >> 14) & 0x3fff) + 1;
+            if (w > 0 && h > 0) return { width: `${w}px`, height: `${h}px` };
+        } else if (chunk === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+            const w = view.getUint16(26, true) & 0x3fff;
+            const h = view.getUint16(28, true) & 0x3fff;
+            if (w > 0 && h > 0) return { width: `${w}px`, height: `${h}px` };
+        }
+    }
+    return null;
+}
+
 export async function renderGraphvizDiagrams(
     roots: readonly Element[],
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
     outputDiv?: HTMLElement,
     protectSelection = false,
-    onDiagramMounted?: (el: Element) => void
+    onDiagramMounted?: (el: Element) => void,
+    options?: {
+        resolveImage?: (source: string) => { resolved: string; isSupported: boolean };
+    }
 ): Promise<void> {
     const dotBlocks = queryRoots(roots, 'pre.hljs > code.language-dot, pre.hljs > code.language-graphviz').filter(block => {
         const pre = block.parentElement;
@@ -1854,7 +2172,9 @@ export async function renderGraphvizDiagrams(
         try {
             const { Graphviz } = await import('@hpcc-js/wasm-graphviz');
             if (!isCurrent()) return;
-            graphvizInstance = await Graphviz.load() as unknown as { dot: (src: string) => string };
+            graphvizInstance = await Graphviz.load() as unknown as {
+                dot: (src: string, format?: string, options?: GraphvizDotOptions) => string;
+            };
             if (!isCurrent()) return;
         } catch {
             logToSwift('[Graphviz] Failed to load module');
@@ -1895,7 +2215,33 @@ export async function renderGraphvizDiagrams(
             continue;
         }
         try {
-            const svgStr = graphvizInstance.dot(src);
+            // R46 F-03: Supply image geometry to Graphviz WASM whenever the DOT source references
+            // `image="..."` or `<IMG SRC="...">` so image-only nodes emit real `<image>` elements
+            // for downstream resolution and packaging, and surface an explicit error if an image
+            // cannot be represented.
+            const dotImageRefs = extractGraphvizImageRefs(src);
+            let dotImages: Array<{ path: string; width: string; height: string }> | undefined;
+            if (dotImageRefs.length > 0) {
+                dotImages = [];
+                for (const ref of dotImageRefs) {
+                    const resolvedInfo = options?.resolveImage?.(ref);
+                    if (resolvedInfo && !resolvedInfo.isSupported) {
+                        throw new Error(`Unsupported Graphviz image reference: ${ref}`);
+                    }
+                    const resolvedUrl = resolvedInfo?.resolved ?? ref;
+                    const dims = /^data:image\//i.test(resolvedUrl)
+                        ? parseDataUriImageDimensions(resolvedUrl)
+                        : null;
+                    dotImages.push({
+                        path: ref,
+                        width: dims?.width ?? '48px',
+                        height: dims?.height ?? '48px',
+                    });
+                }
+            }
+            const svgStr = dotImages && dotImages.length > 0
+                ? graphvizInstance.dot(src, 'svg', { images: dotImages })
+                : graphvizInstance.dot(src);
             if (!isCurrent()) return;
             if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isCurrent)) return;
             if (!isCurrent()) return;
@@ -1918,6 +2264,9 @@ export async function renderGraphvizDiagrams(
                 markRendererOwned(errDiv, 'diagnostic-notice');
                 pre.insertAdjacentElement('afterend', errDiv);
                 continue;
+            }
+            if (dotImageRefs.length > 0 && gvSvg.querySelectorAll('image').length === 0) {
+                throw new Error(`Graphviz layout omitted referenced image(s): ${dotImageRefs.join(', ')}`);
             }
             namespaceGraphvizSVGIds(gvSvg, reservedGraphvizIds);
             transferAuthoredDiagramAttributes(pre, block, wrapper);

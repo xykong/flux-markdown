@@ -331,6 +331,143 @@ const TYPST_DELIMITER_CALLS: Record<string, [string, string]> = {
     ceil: ['\\left\\lceil', '\\right\\rceil'],
 };
 
+const TYPST_LR_DELIM_TO_TEX: Array<[string, string]> = [
+    ['bar.v.double', '\\|'],
+    ['chevron.l', '\\langle'],
+    ['chevron.r', '\\rangle'],
+    ['angle.l', '\\langle'],
+    ['angle.r', '\\rangle'],
+    ['floor.l', '\\lfloor'],
+    ['floor.r', '\\rfloor'],
+    ['ceil.l', '\\lceil'],
+    ['ceil.r', '\\rceil'],
+    ['bar.v', '|'],
+    ['||', '\\|'],
+    ['\\{', '\\{'],
+    ['\\}', '\\}'],
+    ['\\|', '\\|'],
+    ['\\(', '('],
+    ['\\)', ')'],
+    ['\\[', '['],
+    ['\\]', ']'],
+    ['(', '('],
+    [')', ')'],
+    ['[', '['],
+    [']', ']'],
+    ['{', '\\{'],
+    ['}', '\\}'],
+    ['|', '|'],
+    ['⟨', '\\langle'],
+    ['⟩', '\\rangle'],
+    ['⌊', '\\lfloor'],
+    ['⌋', '\\rfloor'],
+    ['⌈', '\\lceil'],
+    ['⌉', '\\rceil'],
+    ['‖', '\\|'],
+];
+
+function isBalancedGrouping(text: string): boolean {
+    let p = 0;
+    let b = 0;
+    let c = 0;
+    let inStr = false;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inStr) {
+            if (ch === '\\') { i++; continue; }
+            if (ch === '"') inStr = false;
+            continue;
+        }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === '\\') { i++; continue; }
+        if (ch === '(') p++;
+        else if (ch === ')') { if (--p < 0) return false; }
+        else if (ch === '[') b++;
+        else if (ch === ']') { if (--b < 0) return false; }
+        else if (ch === '{') c++;
+        else if (ch === '}') { if (--c < 0) return false; }
+    }
+    return !inStr && p === 0 && b === 0 && c === 0;
+}
+
+function parseTypstLrBody(rawBody: string): { left: string; right: string; inner: string } | null {
+    // Do not intercept named parameters such as `lr(size: ..., ...)` — let existing handling decide.
+    const trimmed = rawBody.trim();
+    if (!trimmed) return null;
+    if (/\bsize\s*:/.test(trimmed)) return null;
+
+    const matchLeadingDelim = (s: string): { raw: string; tex: string } | null => {
+        for (const [token, tex] of TYPST_LR_DELIM_TO_TEX) {
+            if (!s.startsWith(token)) continue;
+            if (/^[A-Za-z]/.test(token)) {
+                const next = s[token.length] ?? '';
+                if (/[A-Za-z0-9.]/.test(next)) continue;
+            }
+            return { raw: token, tex };
+        }
+        return null;
+    };
+    const matchTrailingDelim = (s: string): { raw: string; tex: string } | null => {
+        for (const [token, tex] of TYPST_LR_DELIM_TO_TEX) {
+            if (!s.endsWith(token)) continue;
+            if (/^[A-Za-z]/.test(token)) {
+                const prevIdx = s.length - token.length - 1;
+                const prev = prevIdx >= 0 ? s[prevIdx] : '';
+                if (/[A-Za-z0-9.]/.test(prev)) continue;
+            }
+            // Avoid mistaking escaped single chars when the preceding char is an odd backslash run.
+            if (!token.startsWith('\\')) {
+                let bs = 0;
+                for (let k = s.length - token.length - 1; k >= 0 && s[k] === '\\'; k--) bs++;
+                if (bs % 2 === 1) continue;
+            }
+            return { raw: token, tex };
+        }
+        return null;
+    };
+
+    const lead = matchLeadingDelim(trimmed);
+    const trail = matchTrailingDelim(trimmed);
+    if (lead && trail && lead.raw.length + trail.raw.length <= trimmed.length) {
+        const bothInner = trimmed.slice(lead.raw.length, trimmed.length - trail.raw.length);
+        if (isBalancedGrouping(bothInner)) {
+            return {
+                left: `\\left${lead.tex}`,
+                right: `\\right${trail.tex}`,
+                inner: bothInner,
+            };
+        }
+    }
+    if (lead && lead.raw.length < trimmed.length) {
+        const leadInner = trimmed.slice(lead.raw.length);
+        if (isBalancedGrouping(leadInner)) {
+            return {
+                left: `\\left${lead.tex}`,
+                right: '\\right.',
+                inner: leadInner,
+            };
+        }
+    }
+    if (trail && trail.raw.length < trimmed.length) {
+        const trailInner = trimmed.slice(0, trimmed.length - trail.raw.length);
+        if (isBalancedGrouping(trailInner)) {
+            return {
+                left: '\\left.',
+                right: `\\right${trail.tex}`,
+                inner: trailInner,
+            };
+        }
+    }
+    if (!lead && !trail && isBalancedGrouping(trimmed)) {
+        return {
+            left: '\\left.',
+            right: '\\right.',
+            inner: trimmed,
+        };
+    }
+    return null;
+}
+
 function makeUniqueTokenPrefix(source: string, base: string): string {
     let prefix = base;
     while (source.includes(prefix)) {
@@ -615,18 +752,34 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
         }
         let text = base.text;
         let cur = base.next;
+        // R46 F-01: Adjacent postfix factorial(s) (`!`, `!!`, with no intervening whitespace) bind
+        // to the script operand in native Typst (`x^n!` == `x^(n!)`, `x_n!` == `x_(n!)`), whereas
+        // spaced `x^n !` leaves `!` outside the script. Group factorial-bearing operands so
+        // `typst2tex` emits `x^{n!}` / `x_{n!}` rather than `x^n!`.
+        let hasAdjacentBang = false;
+        while (cur < tokens.length && tokens[cur].kind === 'bang') {
+            text += '!';
+            hasAdjacentBang = true;
+            cur++;
+        }
         // Attach following scripts; if the SAME script operator repeats (`x^2^3`, `a_b_c`),
         // right-associate into explicit parentheses matching native Typst.
         const look = skipWs(cur);
         if (look < tokens.length && tokens[look].kind === 'script') {
             const nextOp = tokens[look].text;
             const rhs = parseScriptOperand(look + 1, nextOp);
+            if (hasAdjacentBang) {
+                text = `(${text})`;
+                hasAdjacentBang = false;
+            }
             if (nextOp === parentOp) {
                 text = `(${text}${nextOp}${rhs.text})`;
             } else {
                 text = `${text}${nextOp}${rhs.text}`;
             }
             cur = rhs.next;
+        } else if (hasAdjacentBang) {
+            text = `(${text})`;
         }
         return { text, next: cur };
     };
@@ -822,7 +975,7 @@ function transpilePreparedTypst(cleaned: string): string {
                 const delims = Object.prototype.hasOwnProperty.call(TYPST_DELIMITER_CALLS, fnName)
                     ? TYPST_DELIMITER_CALLS[fnName]
                     : undefined;
-                if (delims && nameEnd < len && cleaned[nameEnd] === '(') {
+                if ((delims || fnName === 'lr') && nameEnd < len && cleaned[nameEnd] === '(') {
                     // Parse balanced argument list starting at `nameEnd`.
                     let depthParen = 0;
                     let depthBracket = 0;
@@ -841,16 +994,48 @@ function transpilePreparedTypst(cleaned: string): string {
                         if (c === '\\') { p++; continue; }
                         if (c === '(') depthParen++;
                         else if (c === ')') {
+                            if (fnName === 'lr' && depthParen === 1 && (depthBracket > 0 || depthBrace > 0)) {
+                                // Half-open interval delimiter inside `lr([a, b))` or `lr({a, b))`:
+                                // when another `)` immediately follows (ignoring whitespace), this `)`
+                                // closes the unmatched `[`/`{` delimiter rather than the outer `lr(...)`.
+                                let peek = p + 1;
+                                while (peek < len && /\s/.test(cleaned[peek])) peek++;
+                                if (peek < len && cleaned[peek] === ')') {
+                                    if (depthBracket > 0) depthBracket--;
+                                    else depthBrace--;
+                                    continue;
+                                }
+                            }
                             depthParen--;
-                            if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+                            if (depthParen === 0 && (fnName === 'lr' || (depthBracket === 0 && depthBrace === 0))) {
                                 closeIdx = p;
                                 break;
                             }
                         } else if (c === '[') depthBracket++;
-                        else if (c === ']' && depthBracket > 0) depthBracket--;
-                        else if (c === '{') depthBrace++;
-                        else if (c === '}' && depthBrace > 0) depthBrace--;
-                        else if (c === ',' && depthParen === 1 && depthBracket === 0 && depthBrace === 0) {
+                        else if (c === ']') {
+                            if (depthBracket > 0) {
+                                depthBracket--;
+                            } else if (fnName === 'lr' && depthParen === 2) {
+                                // Half-open interval delimiter inside `lr((a, b])`:
+                                // when `)` immediately follows, this `]` pairs with the leading `(`.
+                                let peek = p + 1;
+                                while (peek < len && /\s/.test(cleaned[peek])) peek++;
+                                if (peek < len && cleaned[peek] === ')') {
+                                    depthParen--;
+                                }
+                            }
+                        } else if (c === '{') depthBrace++;
+                        else if (c === '}') {
+                            if (depthBrace > 0) {
+                                depthBrace--;
+                            } else if (fnName === 'lr' && depthParen === 2) {
+                                let peek = p + 1;
+                                while (peek < len && /\s/.test(cleaned[peek])) peek++;
+                                if (peek < len && cleaned[peek] === ')') {
+                                    depthParen--;
+                                }
+                            }
+                        } else if (c === ',' && depthParen === 1 && depthBracket === 0 && depthBrace === 0) {
                             hasTopLevelComma = true;
                         }
                     }
@@ -861,16 +1046,34 @@ function transpilePreparedTypst(cleaned: string): string {
                     if (!innerRaw.trim()) {
                         throw new Error(`Typst syntax error: empty ${qualified ? 'math.' : ''}${fnName}() argument`);
                     }
-                    if (hasTopLevelComma) {
-                        throw new Error(`Typst transpilation does not support multi-argument ${qualified ? 'math.' : ''}${fnName}(...) calls`);
+                    if (fnName === 'lr') {
+                        // R46 F-11: Handle `lr(...)` explicitly so implicit empty delimiters emit
+                        // invisible `\left.` / `\right.` rather than letting `tex2typst` emit visible
+                        // `. x.` / `. 1, 2.` periods around short expressions, while preserving explicit
+                        // and one-sided delimiters (`lr((x))`, `lr([a, b))`, `lr(]a, b[)`, `lr(|x|)`, `lr(x|)`).
+                        const parsedLr = parseTypstLrBody(innerRaw);
+                        if (parsedLr !== null) {
+                            const innerTex = parsedLr.inner.trim()
+                                ? transpilePreparedTypst(parsedLr.inner).trim()
+                                : '';
+                            const token = `${callPrefix}${replacements.size}Z`;
+                            replacements.set(token, `{${parsedLr.left} ${innerTex} ${parsedLr.right}}`);
+                            out.push(`"${token}"`);
+                            i = closeIdx + 1;
+                            continue;
+                        }
+                    } else {
+                        if (hasTopLevelComma) {
+                            throw new Error(`Typst transpilation does not support multi-argument ${qualified ? 'math.' : ''}${fnName}(...) calls`);
+                        }
+                        const innerTex = transpilePreparedTypst(innerRaw).trim();
+                        const token = `${callPrefix}${replacements.size}Z`;
+                        const [leftDelim, rightDelim] = delims!;
+                        replacements.set(token, `{${leftDelim} ${innerTex} ${rightDelim}}`);
+                        out.push(`"${token}"`);
+                        i = closeIdx + 1;
+                        continue;
                     }
-                    const innerTex = transpilePreparedTypst(innerRaw).trim();
-                    const token = `${callPrefix}${replacements.size}Z`;
-                    const [leftDelim, rightDelim] = delims;
-                    replacements.set(token, `{${leftDelim} ${innerTex} ${rightDelim}}`);
-                    out.push(`"${token}"`);
-                    i = closeIdx + 1;
-                    continue;
                 }
             }
             // Advance past the rest of this identifier (excluding `_` which starts a subscript)
