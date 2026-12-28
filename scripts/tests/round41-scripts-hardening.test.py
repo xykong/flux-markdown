@@ -1147,7 +1147,7 @@ class Round41ScriptsHardeningTests(unittest.TestCase):
         doc = (ROOT / "docs" / "user" / "AUTO_UPDATE.md").read_text(encoding="utf-8")
         self.assertIn('./scripts/publish-release.sh --expected-version "$release_version"', doc)
         self.assertNotIn("v<version>/FluxMarkdown.dmg", doc)
-        self.assertIn('"build/artifacts/v${release_version}/FluxMarkdown.dmg"', doc)
+        self.assertIn('./scripts/generate-appcast.sh --from-tag --require-packaged-key "$dmg_path"', doc)
 
         with tempfile.TemporaryDirectory(prefix="flux-r41-f25-") as d:
             tmp = Path(d)

@@ -80,7 +80,17 @@ source "$SCRIPT_DIR/release-repo-guard.sh"
 if [ "$PUBLISH_MODE" = "finalize-homebrew" ]; then
     REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
     cd "$REPO_ROOT"
-    require_unredirected_release_checkout "$REPO_ROOT" "Homebrew checkpoint finalization"
+    require_unredirected_git_env "Homebrew checkpoint finalization"
+    require_default_git_index_for_repo "$REPO_ROOT" "Homebrew checkpoint finalization"
+    # If REPO_ROOT is inside a Git checkout, require REPO_ROOT to be that checkout's physical top-level.
+    if FINALIZE_REPO_GIT_TOP="$(git -C "$REPO_ROOT" rev-parse --show-toplevel 2>/dev/null)"; then
+        FINALIZE_PHYS_REPO="$(cd "$REPO_ROOT" && pwd -P)"
+        FINALIZE_PHYS_TOP="$(cd "$FINALIZE_REPO_GIT_TOP" && pwd -P)"
+        if [ "$FINALIZE_PHYS_TOP" != "$FINALIZE_PHYS_REPO" ]; then
+            echo "❌ Error: Git top-level (${FINALIZE_PHYS_TOP}) disagrees with checkout root (${FINALIZE_PHYS_REPO}) during Homebrew checkpoint finalization; refusing cross-checkout operation." >&2
+            exit 1
+        fi
+    fi
     if ! [[ "$FINALIZE_HOMEBREW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "❌ Invalid version for --finalize-homebrew: '$FINALIZE_HOMEBREW_VERSION'" >&2
         exit 1
@@ -101,7 +111,14 @@ if [ "$PUBLISH_MODE" = "finalize-homebrew" ]; then
         echo "❌ Error: Canonical homebrew-tap checkout required for formal finalization (not found at $FINALIZE_TAP_DIR)." >&2
         exit 1
     fi
-    require_default_git_index_for_repo "$REPO_ROOT" "Homebrew checkpoint finalization"
+    FINALIZE_TAP_TOP="$(git -C "$FINALIZE_TAP_DIR" rev-parse --show-toplevel 2>/dev/null)" || {
+        echo "❌ Error: Could not resolve Git top-level for homebrew-tap at $FINALIZE_TAP_DIR." >&2
+        exit 1
+    }
+    if [ "$(cd "$FINALIZE_TAP_TOP" && pwd -P)" != "$(cd "$FINALIZE_TAP_DIR" && pwd -P)" ]; then
+        echo "❌ Error: Homebrew tap Git top-level (${FINALIZE_TAP_TOP}) disagrees with tap directory (${FINALIZE_TAP_DIR})." >&2
+        exit 1
+    fi
     require_default_git_index_for_repo "$FINALIZE_TAP_DIR" "Homebrew checkpoint finalization (tap)"
     verify_origin_matches_target_repo "$CANONICAL_HOMEBREW_TAP_REPO" "$FINALIZE_TAP_DIR"
     acquire_checkout_release_lock ""

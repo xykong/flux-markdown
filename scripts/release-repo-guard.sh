@@ -2174,13 +2174,8 @@ PY_REQ_DEF_IDX
     fi
 }
 
-# R43 F-01: Reject inherited Git repository-redirection environment variables and bind physical
-# script root, current working directory, and `git rev-parse --show-toplevel` BEFORE any lock,
-# preflight read, or ref/file mutation so release preparation can never edit one checkout while
-# advancing another clone's Git state.
-require_unredirected_release_checkout() {
-    local expected_root="$1"
-    local context="${2:-release operation}"
+require_unredirected_git_env() {
+    local context="${1:-release operation}"
     local var_name
     for var_name in GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; do
         if [ "${!var_name+x}" = "x" ] && [ -n "${!var_name}" ]; then
@@ -2189,6 +2184,16 @@ require_unredirected_release_checkout() {
         fi
     done
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+}
+
+# R43 F-01: Reject inherited Git repository-redirection environment variables and bind physical
+# script root, current working directory, and `git rev-parse --show-toplevel` BEFORE any lock,
+# preflight read, or ref/file mutation so release preparation can never edit one checkout while
+# advancing another clone's Git state.
+require_unredirected_release_checkout() {
+    local expected_root="$1"
+    local context="${2:-release operation}"
+    require_unredirected_git_env "$context" || return 1
 
     # Validate non-default GIT_INDEX_FILE early against PWD (read-only) so invalid index overrides
     # always report a clear GIT_INDEX_FILE rejection before checkout-root validation.
