@@ -106,11 +106,11 @@ final class Round50SharedAndQuickLookTests: XCTestCase {
             XCTAssertTrue(localApplied.isEmpty, "\(label): Must not call applyLocalLanguage(system) on unavailable snapshot")
             XCTAssertTrue(observedApplied.isEmpty, "\(label): Must not call applyObservedLanguage(system) on unavailable snapshot")
 
-            // Diagnostic history must record an unavailable startup (`preferencesState: "invalid"`) rather than a normal "system" baseline.
+            // Diagnostic history must record an unavailable startup (`preferencesState: "unavailable"`) rather than a normal "system" baseline.
             history.flush()
             let historyJSON = try String(contentsOf: historyURL, encoding: .utf8)
             XCTAssertTrue(
-                historyJSON.contains("\"preferencesState\":\"invalid\""),
+                historyJSON.contains("\"preferencesState\":\"unavailable\""),
                 "\(label): Startup diagnostic history must mark damaged/oversized prefs unavailable; got: \(historyJSON)"
             )
             XCTAssertFalse(

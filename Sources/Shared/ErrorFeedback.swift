@@ -1149,7 +1149,7 @@ enum ErrorFeedback {
         let settings = [.attribution, .update, .browser, .link, .fileRead, .fileSave, .fileTooLarge].contains(kind)
             ? allSettings.filter { $0.key == "uiLanguage" } : allSettings
         let uiLanguage = useCachedPreferences ? preferences.cachedUILanguage : preferences.uiLanguage
-        let lang = DiagnosticEnvironment.current(languagePreference: uiLanguage)["languagePreference"] ?? "unknown"
+        let lang = DiagnosticSettings.value(uiLanguage, key: "uiLanguage")
         let pairs = settings.keys.sorted().map { "\($0)=\(settings[$0] ?? "")" }.joined(separator: ",")
         return "lang=\(lang);\(pairs)"
     }
@@ -1163,7 +1163,9 @@ enum ErrorFeedback {
         // without touching disk so a stalled home directory cannot freeze the UI.
         let preferences = preferenceProvider()
         let uiLanguage = frozenUILanguage ?? (useCachedPreferences ? preferences.cachedUILanguage : preferences.uiLanguage)
-        var environment = DiagnosticEnvironment.current(languagePreference: uiLanguage)
+        var environment = (useCachedPreferences || frozenUILanguage != nil || frozenSettings != nil)
+            ? DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: uiLanguage)
+            : DiagnosticEnvironment.current(languagePreference: uiLanguage)
         if let targetVersion { environment["targetVersion"] = targetVersion }
         var rawSettings = frozenSettings ?? (useCachedPreferences ? preferences.cachedDiagnosticSettings : preferences.diagnosticSettings)
         for (key, value) in settingsOverrides {

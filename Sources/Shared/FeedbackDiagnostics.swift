@@ -436,6 +436,35 @@ final class SettingsHistoryStore {
         stateLock.unlock()
     }
 
+    /// R51 Host F-01: Merges asynchronously refreshed environment fields (such as persistent
+    /// `AppleLanguages` or explicit `"unavailable"` timeout markers) into the current session's
+    /// recorded startup entry without blocking cold launch on the main thread.
+    func updateCurrentSessionStartupEnvironment(_ updates: [String: String]) {
+        let safeUpdates = DiagnosticEnvironment.sanitize(updates)
+        guard !safeUpdates.isEmpty else { return }
+        stateLock.lock()
+        var updated = false
+        if let idx = state.startups.lastIndex(where: { $0.session == session }) {
+            for (k, v) in safeUpdates {
+                state.startups[idx].environment[k] = v
+            }
+            updated = true
+        }
+        if let uIdx = uncommittedStartups.lastIndex(where: { $0.startup.session == session }) {
+            let existing = uncommittedStartups[uIdx]
+            var updatedStartup = existing.startup
+            for (k, v) in safeUpdates {
+                updatedStartup.environment[k] = v
+            }
+            uncommittedStartups[uIdx] = SequencedStartup(seq: existing.seq, startup: updatedStartup)
+            updated = true
+        }
+        if updated {
+            scheduleWriteLocked()
+        }
+        stateLock.unlock()
+    }
+
     private func scheduleWriteLocked() {
         scheduled?.cancel()
         hasDirtyState = true
@@ -842,7 +871,7 @@ enum DiagnosticEnvironment {
                 let text = String(item)
                 let safe = token(text)
                 guard safe != "invalid" else { return "invalid" }
-                if ["none", "unknown", "invalid"].contains(text) { return text }
+                if ["none", "unknown", "invalid", "unavailable"].contains(text) { return text }
                 let pattern: String
                 switch pair.key {
                 case "appVersion": pattern = #"^\d+(\.\d+){1,3}(-dev-[0-9-]+)?$"#
@@ -860,9 +889,48 @@ enum DiagnosticEnvironment {
         }
     }
 
+    /// Injectable persistent-domain reader for deterministic testing without touching live cfprefsd.
+    static var persistentDomainReaderForTesting: ((String) -> [String: Any]?)?
+    /// Injectable bounded timeout for async persistent-domain refreshes.
+    static var asyncRefreshTimeoutForTesting: TimeInterval?
+    private static let defaultAsyncRefreshTimeout: TimeInterval = 1.5
+    private static let domainCacheLock = NSLock()
+    private static var cachedDomains: (applicationLanguages: String, globalLanguages: String)?
+    private static let domainRefreshAdmission = BoundedProbeAdmission(maxActive: 2, maxStalledTotal: 8)
+    private static let domainRefreshQueue = DispatchQueue(
+        label: "com.xykong.Markdown.DiagnosticEnvironmentRefresh",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    static func resetCachedDomainsForTesting() {
+        domainCacheLock.lock()
+        cachedDomains = nil
+        domainCacheLock.unlock()
+    }
+
+    private static func readPersistentDomain(named name: String, defaults: UserDefaults) -> [String: Any]? {
+        if let reader = persistentDomainReaderForTesting {
+            return reader(name)
+        }
+        return defaults.persistentDomain(forName: name)
+    }
+
+    private static func formatLanguageList(_ strings: [String]?) -> String {
+        strings?.prefix(20).joined(separator: ",") ?? "none"
+    }
+
+    private static func kernelOSBuild() -> String {
+        var buildSize = 0
+        sysctlbyname("kern.osversion", nil, &buildSize, nil, 0)
+        var bytes = [CChar](repeating: 0, count: max(1, buildSize))
+        let readBuild = sysctlbyname("kern.osversion", &bytes, &buildSize, nil, 0) == 0
+        return readBuild ? String(cString: bytes) : "unknown"
+    }
+
     static func applicationLanguages(defaults: UserDefaults = .standard, bundle: Bundle = .main) -> String {
-        let domain = bundle.bundleIdentifier.flatMap { defaults.persistentDomain(forName: $0) }
-        return (domain?["AppleLanguages"] as? [String])?.prefix(20).joined(separator: ",") ?? "none"
+        let domain = bundle.bundleIdentifier.flatMap { readPersistentDomain(named: $0, defaults: defaults) }
+        return formatLanguageList(domain?["AppleLanguages"] as? [String])
     }
 
     /// Injectable fallback language provider used only when a caller does not explicitly pass
@@ -890,14 +958,133 @@ enum DiagnosticEnvironment {
         ])
     }
 
-    static func current(defaults: UserDefaults = .standard, bundle: Bundle = .main, languagePreference: String? = nil) -> [String: String] {
-        func list(_ strings: [String]?) -> String { strings?.prefix(20).joined(separator: ",") ?? "none" }
-        let appDomain = bundle.bundleIdentifier.flatMap { defaults.persistentDomain(forName: $0) } ?? [:]
+    /// Non-blocking main-actor-safe snapshot using only process-local/kernel fields plus any
+    /// previously cached persistent-domain values, performing ZERO synchronous `UserDefaults`
+    /// persistent-domain reads (R51 Host F-01).
+    static func cachedOrFastSnapshot(
+        languagePreference: String? = nil,
+        bundle: Bundle = .main,
+        unavailableFallback: Bool = false
+    ) -> [String: String] {
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        var buildSize = 0
-        sysctlbyname("kern.osversion", nil, &buildSize, nil, 0)
-        var bytes = [CChar](repeating: 0, count: max(1, buildSize))
-        let readBuild = sysctlbyname("kern.osversion", &bytes, &buildSize, nil, 0) == 0
+        #if arch(arm64)
+        let architecture = "arm64"
+        #else
+        let architecture = "x86_64"
+        #endif
+        domainCacheLock.lock()
+        let cached = cachedDomains
+        domainCacheLock.unlock()
+        let fallbackValue = unavailableFallback ? "unavailable" : "unknown"
+        let resolvedLang = languagePreference ?? "unknown"
+        return sanitize([
+            "appVersion": DisplayVersion.text(in: bundle) ?? "unknown",
+            "appBuild": bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
+            "macOS": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
+            "macOSBuild": kernelOSBuild(),
+            "architecture": architecture,
+            "globalLanguages": cached?.globalLanguages ?? fallbackValue,
+            "applicationLanguages": cached?.applicationLanguages ?? fallbackValue,
+            "preferredLanguages": formatLanguageList(Locale.preferredLanguages),
+            "bundleLocalizations": formatLanguageList(bundle.localizations),
+            "bundlePreferred": formatLanguageList(bundle.preferredLocalizations),
+            "activeLanguage": LocalizationManager.activeLanguage ?? "bundle-default",
+            "languagePreference": resolvedLang
+        ])
+    }
+
+    /// Refreshes persistent-domain environment fields off the main thread under a bounded deadline,
+    /// caching the result and delivering explicit `"unavailable"` domain markers if `cfprefsd` or
+    /// preference storage stalls past `timeout` (R51 Host F-01).
+    static func refreshAsync(
+        defaults: UserDefaults = .standard,
+        bundle: Bundle = .main,
+        languagePreference: String? = nil,
+        timeout: TimeInterval? = nil,
+        completion: @escaping ([String: String]) -> Void
+    ) {
+        let resolvedLang = languagePreference ?? "unknown"
+        let effectiveTimeout = max(0.02, timeout ?? asyncRefreshTimeoutForTesting ?? defaultAsyncRefreshTimeout)
+        guard let ticket = domainRefreshAdmission.tryAcquire() else {
+            let fallback = cachedOrFastSnapshot(
+                languagePreference: resolvedLang,
+                bundle: bundle,
+                unavailableFallback: true
+            )
+            DispatchQueue.main.async { completion(fallback) }
+            return
+        }
+        let settleLock = NSLock()
+        var settled = false
+        var timeoutItem: DispatchWorkItem?
+        func claim() -> Bool {
+            settleLock.lock()
+            defer { settleLock.unlock() }
+            guard !settled else { return false }
+            settled = true
+            let item = timeoutItem
+            timeoutItem = nil
+            item?.cancel()
+            return true
+        }
+        let work = DispatchWorkItem {
+            guard claim() else { return }
+            ticket.markTimedOut()
+            let fallback = cachedOrFastSnapshot(
+                languagePreference: resolvedLang,
+                bundle: bundle,
+                unavailableFallback: true
+            )
+            DispatchQueue.main.async { completion(fallback) }
+        }
+        settleLock.lock()
+        timeoutItem = work
+        settleLock.unlock()
+        domainRefreshQueue.asyncAfter(deadline: .now() + effectiveTimeout, execute: work)
+
+        domainRefreshQueue.async {
+            defer { ticket.finishPhysicalWork() }
+            let appDomain = bundle.bundleIdentifier.flatMap { readPersistentDomain(named: $0, defaults: defaults) } ?? [:]
+            let globalDomain = readPersistentDomain(named: UserDefaults.globalDomain, defaults: defaults) ?? [:]
+            let appLanguages = formatLanguageList(appDomain["AppleLanguages"] as? [String])
+            let globalLanguages = formatLanguageList(globalDomain["AppleLanguages"] as? [String])
+            domainCacheLock.lock()
+            cachedDomains = (applicationLanguages: appLanguages, globalLanguages: globalLanguages)
+            domainCacheLock.unlock()
+            guard claim() else { return }
+            let os = ProcessInfo.processInfo.operatingSystemVersion
+            #if arch(arm64)
+            let architecture = "arm64"
+            #else
+            let architecture = "x86_64"
+            #endif
+            let env = sanitize([
+                "appVersion": DisplayVersion.text(in: bundle) ?? "unknown",
+                "appBuild": bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
+                "macOS": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
+                "macOSBuild": kernelOSBuild(),
+                "architecture": architecture,
+                "globalLanguages": globalLanguages,
+                "applicationLanguages": appLanguages,
+                "preferredLanguages": formatLanguageList(Locale.preferredLanguages),
+                "bundleLocalizations": formatLanguageList(bundle.localizations),
+                "bundlePreferred": formatLanguageList(bundle.preferredLocalizations),
+                "activeLanguage": LocalizationManager.activeLanguage ?? "bundle-default",
+                "languagePreference": resolvedLang
+            ])
+            DispatchQueue.main.async { completion(env) }
+        }
+    }
+
+    static func current(defaults: UserDefaults = .standard, bundle: Bundle = .main, languagePreference: String? = nil) -> [String: String] {
+        let appDomain = bundle.bundleIdentifier.flatMap { readPersistentDomain(named: $0, defaults: defaults) } ?? [:]
+        let globalDomain = readPersistentDomain(named: UserDefaults.globalDomain, defaults: defaults) ?? [:]
+        let appLanguages = formatLanguageList(appDomain["AppleLanguages"] as? [String])
+        let globalLanguages = formatLanguageList(globalDomain["AppleLanguages"] as? [String])
+        domainCacheLock.lock()
+        cachedDomains = (applicationLanguages: appLanguages, globalLanguages: globalLanguages)
+        domainCacheLock.unlock()
+        let os = ProcessInfo.processInfo.operatingSystemVersion
         #if arch(arm64)
         let architecture = "arm64"
         #else
@@ -908,11 +1095,12 @@ enum DiagnosticEnvironment {
             "appVersion": DisplayVersion.text(in: bundle) ?? "unknown",
             "appBuild": bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
             "macOS": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
-            "macOSBuild": readBuild ? String(cString: bytes) : "unknown", "architecture": architecture,
-            "globalLanguages": list(defaults.persistentDomain(forName: UserDefaults.globalDomain)?["AppleLanguages"] as? [String]),
-            "applicationLanguages": list(appDomain["AppleLanguages"] as? [String]),
-            "preferredLanguages": list(Locale.preferredLanguages),
-            "bundleLocalizations": list(bundle.localizations), "bundlePreferred": list(bundle.preferredLocalizations),
+            "macOSBuild": kernelOSBuild(),
+            "architecture": architecture,
+            "globalLanguages": globalLanguages,
+            "applicationLanguages": appLanguages,
+            "preferredLanguages": formatLanguageList(Locale.preferredLanguages),
+            "bundleLocalizations": formatLanguageList(bundle.localizations), "bundlePreferred": formatLanguageList(bundle.preferredLocalizations),
             "activeLanguage": LocalizationManager.activeLanguage ?? "bundle-default",
             "languagePreference": resolvedLang
         ])

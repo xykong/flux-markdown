@@ -176,11 +176,10 @@ case .registerOnly:
     }
 
 case .gui:
-    let applicationLanguagesBeforeBootstrap = DiagnosticEnvironment.applicationLanguages()
-
-    // R42 Host F-09, R46 F-11 & F-12: Preserve the persisted `AppleLanguages` launch override
-    // while the deferred shared preference store is still uninitialized, and defer recording
-    // the startup diagnostic baseline until the first authoritative disk snapshot settles.
+    // R42 Host F-09, R46 F-11 & F-12, R51 Host F-01: Preserve the persisted `AppleLanguages`
+    // launch override while the deferred shared preference store is still uninitialized, avoid
+    // synchronous persistent-domain reads on cold launch, and refresh environment domains off-main
+    // under a bounded deadline so a slow preferences daemon never stalls GUI startup.
     let preference = AppearancePreference.shared
     let initialLanguage = preference.bootstrapUILanguage
     LocalizationManager.bootstrap(
@@ -190,8 +189,19 @@ case .gui:
 
     // Install the AppKit restore override before SwiftUI creates its application singleton.
     _ = LaunchRestorationApplication.shared
-    var environment = DiagnosticEnvironment.current(languagePreference: initialLanguage)
-    environment["applicationLanguagesBeforeBootstrap"] = applicationLanguagesBeforeBootstrap
+    var environment = DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: initialLanguage)
+    environment["applicationLanguagesBeforeBootstrap"] = "unknown"
     preference.startDiagnosticSession(environment: environment)
+    DiagnosticEnvironment.refreshAsync(languagePreference: initialLanguage) { refreshed in
+        var updates: [String: String] = [:]
+        if let appLangs = refreshed["applicationLanguages"] {
+            updates["applicationLanguages"] = appLangs
+            updates["applicationLanguagesBeforeBootstrap"] = appLangs
+        }
+        if let globalLangs = refreshed["globalLanguages"] {
+            updates["globalLanguages"] = globalLangs
+        }
+        preference.mergeStartupDiagnosticEnvironment(updates)
+    }
     MarkdownApp.main()
 }

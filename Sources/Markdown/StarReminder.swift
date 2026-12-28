@@ -4,37 +4,128 @@ import os.log
 
 /// All main-app windows share one serialized state and one visible invitation.
 final class StarReminderStore: ObservableObject {
-    static let shared = StarReminderStore()
+    static let shared = StarReminderStore(deferInitialLoad: true)
     static let key = "starReminderState.v1"
     @Published private(set) var state: StarReminderState
     @Published var owner: UUID?
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
+    private let deferInitialLoad: Bool
+    private let ioQueue: DispatchQueue?
+    private var isInitialLoadPending: Bool
+    private var hasExplicitLocalStopOrReenable = false
+    private var localReadingDatesBeforeHydration: [Date] = []
     private var readingDate: Date?
     private var readingSeconds: TimeInterval = 0
     private var observer: NSObjectProtocol?
+    internal var isInitialLoadPendingForTesting: Bool { isInitialLoadPending }
 
     init(
         defaults: UserDefaults = .standard,
         now: Date = Date(),
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        deferInitialLoad: Bool = false,
+        initialLoaderForTesting: (() -> Data?)? = nil,
+        initialLoadTimeoutForTesting: TimeInterval? = nil
     ) {
         self.defaults = defaults
         self.notificationCenter = notificationCenter
-        state = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(StarReminderState.self, from: $0) }
-            ?? StarReminderState(firstSeen: now)
-        save()
+        self.deferInitialLoad = deferInitialLoad
+        if deferInitialLoad {
+            let queue = DispatchQueue(label: "com.xykong.Markdown.StarReminderIO", qos: .utility)
+            self.ioQueue = queue
+            self.isInitialLoadPending = true
+            self.state = StarReminderState(firstSeen: now)
+            // R51 Host F-01: Hydrate persisted StarReminder state off the main thread under a
+            // bounded deadline so cold launch never blocks on UserDefaults / cfprefsd I/O.
+            let timeout = max(0.02, initialLoadTimeoutForTesting ?? 1.5)
+            let settleLock = NSLock()
+            var settled = false
+            var timeoutItem: DispatchWorkItem?
+            func claim() -> Bool {
+                settleLock.lock()
+                defer { settleLock.unlock() }
+                guard !settled else { return false }
+                settled = true
+                let item = timeoutItem
+                timeoutItem = nil
+                item?.cancel()
+                return true
+            }
+            let watchdog = DispatchWorkItem { [weak self] in
+                guard claim() else { return }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isInitialLoadPending = false
+                }
+            }
+            settleLock.lock()
+            timeoutItem = watchdog
+            settleLock.unlock()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
+            let loader = initialLoaderForTesting ?? { defaults.data(forKey: Self.key) }
+            queue.async { [weak self] in
+                let raw = loader()
+                let decoded = raw.flatMap { try? JSONDecoder().decode(StarReminderState.self, from: $0) }
+                let didSettle = claim()
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isInitialLoadPending = false
+                    if let loaded = decoded {
+                        var merged = loaded
+                        if self.hasExplicitLocalStopOrReenable {
+                            merged.stopReason = self.state.stopReason
+                            merged.cooldownUntil = self.state.cooldownUntil
+                        }
+                        for d in self.localReadingDatesBeforeHydration {
+                            merged.recordReading(at: d)
+                        }
+                        self.state = merged
+                        if self.hasExplicitLocalStopOrReenable || !self.localReadingDatesBeforeHydration.isEmpty {
+                            self.save()
+                        }
+                    } else if didSettle {
+                        self.save()
+                    }
+                    self.localReadingDatesBeforeHydration.removeAll()
+                }
+            }
+        } else {
+            self.ioQueue = nil
+            self.isInitialLoadPending = false
+            state = (initialLoaderForTesting?() ?? defaults.data(forKey: Self.key))
+                .flatMap { try? JSONDecoder().decode(StarReminderState.self, from: $0) }
+                ?? StarReminderState(firstSeen: now)
+            save()
+        }
         observer = notificationCenter.addObserver(forName: GitHubStar.didOpenRepository,
             object: nil, queue: .main) { [weak self] _ in self?.stop(.supportLinkOpened) }
     }
     deinit { if let observer { notificationCenter.removeObserver(observer) } }
-    private func save() { if let data = try? JSONEncoder().encode(state) { defaults.set(data, forKey: Self.key) } }
+    private func save() {
+        guard let data = try? JSONEncoder().encode(state) else { return }
+        if let ioQueue {
+            let targetDefaults = defaults
+            ioQueue.async {
+                targetDefaults.set(data, forKey: Self.key)
+            }
+        } else {
+            defaults.set(data, forKey: Self.key)
+        }
+    }
     var enabled: Bool { state.stopReason == nil }
     func setEnabled(_ enabled: Bool) {
         guard enabled != self.enabled else { return }
-        if enabled { state.reenable(at: Date()); save() } else { stop(.optedOut) }
+        if enabled {
+            if isInitialLoadPending { hasExplicitLocalStopOrReenable = true }
+            state.reenable(at: Date())
+            save()
+        } else {
+            stop(.optedOut)
+        }
     }
     func stop(_ reason: StarReminderState.StopReason) {
+        if isInitialLoadPending { hasExplicitLocalStopOrReenable = true }
         state.stopReason = reason; owner = nil; save()
     }
     func recordReading(seconds: TimeInterval, now: Date) {
@@ -42,11 +133,12 @@ final class StarReminderStore: ObservableObject {
         if readingDate != date { readingDate = date; readingSeconds = 0 }
         readingSeconds += seconds
         if readingSeconds >= 30, state.lastReadingDate.map({ date > $0 }) ?? true {
+            if isInitialLoadPending { localReadingDatesBeforeHydration.append(now) }
             state.recordReading(at: now); save()
         }
     }
     func claim(_ id: UUID, now: Date) -> Bool {
-        guard owner == nil, state.isEligible(at: now) else { return false }
+        guard !isInitialLoadPending, owner == nil, state.isEligible(at: now) else { return false }
         state.recordDisplay(at: now); save(); owner = id
         os_log("Star invitation displayed", log: .default, type: .info)
         return true

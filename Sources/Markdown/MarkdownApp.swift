@@ -1221,7 +1221,7 @@ struct MarkdownApp: App {
                     kind: .general,
                     source: .app,
                     phase: .failed,
-                    environment: DiagnosticEnvironment.current(languagePreference: ErrorFeedback.preferenceProvider().cachedUILanguage),
+                    environment: DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: ErrorFeedback.preferenceProvider().cachedUILanguage),
                     settings: DiagnosticSettings.sanitize(ErrorFeedback.preferenceProvider().cachedDiagnosticSettings),
                     stage: "history-clear"
                 )

@@ -403,6 +403,21 @@ public class AppearancePreference: ObservableObject {
         }
     }
 
+    /// R51 Host F-01: Merges asynchronously refreshed persistent-domain environment fields into
+    /// either the pending startup environment or the already-recorded current session startup.
+    func mergeStartupDiagnosticEnvironment(_ updates: [String: String]) {
+        let safe = DiagnosticEnvironment.sanitize(updates)
+        guard !safe.isEmpty else { return }
+        if var pending = pendingStartupSessionEnvironment {
+            for (k, v) in safe {
+                pending[k] = v
+            }
+            pendingStartupSessionEnvironment = pending
+        } else {
+            history?.updateCurrentSessionStartupEnvironment(safe)
+        }
+    }
+
     public var uiLanguage: String {
         get { Self.validatedUILanguage(sharedStore.object(forKey: uiLanguageKey) as? String) }
         set {

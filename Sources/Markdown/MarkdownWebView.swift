@@ -1362,10 +1362,17 @@ struct MarkdownWebView: NSViewRepresentable {
         /// an earlier destination commit can NEVER clear a newer export's cancellation handle or
         /// flush its deferred renders (H15-03).
         private var activePDFCaptureAttemptID: UUID?
-        /// Cancels/settles an in-flight PDF `prepareExport` on teardown or document URL change (H10-14).
-        private var activePDFPrepareCancel: (id: UUID, cancel: () -> Void)?
-        /// Cancels/settles an in-flight pre-commit PDF preflight/print on teardown, switch, or timeout (H12-05, H15-03).
-        private var activePDFPrintCancel: (id: UUID, cancel: (Bool) -> Void)?
+        private enum PDFCancelReason {
+            case teardown
+            case documentSwitch
+            case webContentTermination
+        }
+        /// Cancels/settles an in-flight PDF `prepareExport` on teardown, document URL change,
+        /// or WebContent process termination (H10-14, R51 Host F-02).
+        private var activePDFPrepareCancel: (id: UUID, cancel: (PDFCancelReason) -> Void)?
+        /// Cancels/settles an in-flight pre-commit PDF preflight/print on teardown, switch,
+        /// WebContent process termination, or timeout (H12-05, H15-03, R51 Host F-02).
+        private var activePDFPrintCancel: (id: UUID, cancel: (PDFCancelReason) -> Void)?
         private var nextExportAttemptSequence: UInt64 = 0
         private struct PDFPanelOriginSnapshot {
             weak var webView: WKWebView?
@@ -1443,6 +1450,7 @@ struct MarkdownWebView: NSViewRepresentable {
         internal var htmlVisibilityObserverCountForTesting: Int { htmlVisibilityObservers.count }
         internal var isRenderingPositionContentForTesting: Bool { renderingPositionContent }
         internal var isExportingPDFForTesting: Bool { isExportingPDF }
+        internal var hasActivePDFPrepareCancelForTesting: Bool { activePDFPrepareCancel != nil }
         internal var hasActivePDFPrintCancelForTesting: Bool { activePDFPrintCancel != nil }
         internal var hasDeferredRenderAfterPDFExportForTesting: Bool { deferredRenderAfterPDFExport != nil }
         internal var isRendererReadyForTesting: Bool { isWebViewLoaded }
@@ -4009,10 +4017,10 @@ struct MarkdownWebView: NSViewRepresentable {
             clearTrackedPendingPosition(discardPendingRequest: true)
             if let cancelPrepare = activePDFPrepareCancel {
                 activePDFPrepareCancel = nil
-                cancelPrepare.cancel()
+                cancelPrepare.cancel(.teardown)
             }
             if let cancelPrint = activePDFPrintCancel {
-                cancelPrint.cancel(true)
+                cancelPrint.cancel(.teardown)
             }
             activeHTMLPrepareAttemptToken?.cancel()
             activeHTMLPrepareAttemptToken = nil
@@ -4079,10 +4087,10 @@ struct MarkdownWebView: NSViewRepresentable {
                 currentHTMLPrepareID &+= 1
                 if let cancelPrepare = activePDFPrepareCancel {
                     activePDFPrepareCancel = nil
-                    cancelPrepare.cancel()
+                    cancelPrepare.cancel(.documentSwitch)
                 }
                 if let cancelPrint = activePDFPrintCancel {
-                    cancelPrint.cancel(false)
+                    cancelPrint.cancel(.documentSwitch)
                 }
                 if let deferred = deferredRenderAfterPDFExport {
                     deferredRenderAfterPDFExport = nil
@@ -5513,6 +5521,19 @@ struct MarkdownWebView: NSViewRepresentable {
                 deferred.forceFullRender = true
                 deferredRenderAfterPDFExport = deferred
             }
+            // R51 Host F-02: Cancel any active PDF prepare/print attempt immediately using detached
+            // settlement semantics so the dead WebView is never rendered into, the destination ticket
+            // settles once, `isExportingPDF` and cancel handles clear immediately (enabling Export
+            // Again right after recovery), and any PDF-deferred render is promoted into
+            // `pendingRenderRequest` for the replacement WebContent process.
+            if let cancelPrepare = activePDFPrepareCancel {
+                activePDFPrepareCancel = nil
+                cancelPrepare.cancel(.webContentTermination)
+            }
+            if let cancelPrint = activePDFPrintCancel {
+                activePDFPrintCancel = nil
+                cancelPrint.cancel(.webContentTermination)
+            }
             if var pending = pendingRenderRequest {
                 pending.forceFullRender = true
                 pendingRenderRequest = pending
@@ -6024,13 +6045,17 @@ struct MarkdownWebView: NSViewRepresentable {
             }
 
             // Own the confirmed PDF export through `prepareExport` so closing the window, releasing
-            // the coordinator, or changing `currentFileURL` delivers ONE cancellation/failure for the
-            // original scope with a reopen action instead of disappearing silently or attaching to
-            // a dying/switched view (H10-14).
-            let cancelDuringPrepare: () -> Void = { [weak self] in
+            // the coordinator, changing `currentFileURL`, or losing WebContent delivers ONE
+            // cancellation/failure for the original scope without touching a dead/switched view (H10-14, R51 Host F-02).
+            let cancelDuringPrepare: (PDFCancelReason) -> Void = { [weak self] reason in
                 guard claimPrepareSettlement() else { return }
-                DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .cancelled)
-                self?.clearPDFCaptureOwnership(forAttemptID: captureAttemptID, flushDeferred: false)
+                let outcome: DestinationPublicationQueue.PublicationOutcome = (reason == .webContentTermination) ? .failed : .cancelled
+                DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: outcome)
+                // On WebContent termination (`isWebViewLoaded == false`), promote any PDF-deferred
+                // render into `pendingRenderRequest` for the replacement WebContent process without
+                // ever flushing into the dead WebView (H23-06, R51 Host F-02).
+                let promoteDeferred = (reason == .webContentTermination)
+                self?.clearPDFCaptureOwnership(forAttemptID: captureAttemptID, flushDeferred: promoteDeferred)
                 Self.deliverTerminalPDFOutcome(
                     succeeded: false,
                     destinationName: destinationURL.lastPathComponent,
@@ -6039,7 +6064,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     frozenSettings: frozenSettings,
                     frozenUILanguage: frozenUILanguage,
                     attemptSequence: pdfAttemptSeq,
-                    coordinator: nil,
+                    coordinator: reason == .webContentTermination ? self : nil,
                     stage: "prepare-export",
                     reopenOriginalDocument: reopenOverride
                 )
@@ -6430,6 +6455,7 @@ struct MarkdownWebView: NSViewRepresentable {
             case inline
             case detachedLiveSwitch
             case detachedTeardown
+            case detachedWebContentTermination
         }
 
         private func runPrintOperation(
@@ -6514,6 +6540,28 @@ struct MarkdownWebView: NSViewRepresentable {
                             preservedConflict: conflictTuple,
                             reopenOriginalDocument: reopenOverride
                         )
+                    case .detachedWebContentTermination:
+                        // R51 Host F-02 & H23-06: Release export ownership synchronously on main
+                        // and promote any PDF-deferred render into `pendingRenderRequest` (while
+                        // `isWebViewLoaded == false`, never rendering into the dead WebView), then
+                        // deliver the inline/detached failure so recovery can immediately Export Again
+                        // without blocking the window on a modal alert.
+                        if let self, self.activePDFCaptureAttemptID == captureAttemptID {
+                            self.clearPDFCaptureOwnership(forAttemptID: captureAttemptID, flushDeferred: true)
+                        }
+                        Self.deliverTerminalPDFOutcome(
+                            succeeded: succeeded,
+                            destinationName: destinationURL.lastPathComponent,
+                            expectedFileURL: expectedFileURL,
+                            exportScope: exportScope,
+                            frozenSettings: frozenSettings,
+                            frozenUILanguage: resolvedFrozenLanguage,
+                            attemptSequence: attemptSequence,
+                            coordinator: self,
+                            stage: stage,
+                            preservedConflict: conflictTuple,
+                            reopenOriginalDocument: reopenOverride
+                        )
                     case .detachedLiveSwitch:
                         // Drain deferred renders for the new document on a still-live coordinator,
                         // while presenting the aborted original document A failure detached (H12-05).
@@ -6556,26 +6604,45 @@ struct MarkdownWebView: NSViewRepresentable {
             }
 
             // Retain an attempt-scoped pre-commit cancellation handle through the print callback so
-            // teardown, document switches, or stalled runners cancel pre-commit work, release the
-            // destination ticket, clear `isExportingPDF`, and handle teardown vs switch cleanly (H12-05, H13-10, H14-09, H15-03).
-            let cancelPrintAttempt: (Bool) -> Void = { [weak self] isTeardown in
-                let mode: PDFCancelDeliveryMode = isTeardown ? .detachedTeardown : .detachedLiveSwitch
+            // teardown, document switches, WebContent loss, or stalled runners cancel pre-commit work,
+            // release the destination ticket, clear `isExportingPDF`, and settle cleanly (H12-05, H13-10, H14-09, H15-03, R51 Host F-02).
+            let cancelPrintAttempt: (PDFCancelReason) -> Void = { [weak self] reason in
+                let mode: PDFCancelDeliveryMode
+                let cancelOutcome: DestinationPublicationQueue.PublicationOutcome
+                switch reason {
+                case .teardown:
+                    mode = .detachedTeardown
+                    cancelOutcome = .cancelled
+                case .documentSwitch:
+                    mode = .detachedLiveSwitch
+                    cancelOutcome = .cancelled
+                case .webContentTermination:
+                    mode = .detachedWebContentTermination
+                    cancelOutcome = .failed
+                }
                 switch arbiter.resolveExternalInterruptWithResult() {
                 case .cancelledBeforeCommit:
                     settleLock.lock()
                     let cancelFn = runnerCancel
                     runnerCancel = nil
                     settleLock.unlock()
-                    cancelFn?(.cancelled)
-                    DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: .cancelled)
+                    cancelFn?(cancelOutcome)
+                    DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: cancelOutcome)
                     settleOutcome(false, "print-pdf", mode, nil)
                 case .alreadyCompleted(let result):
                     settleOutcome(result.succeeded, "print-pdf", mode, result.preservedConflict)
                 case .commitInProgress:
                     // Print capture is already immutable; release THIS attempt's WebView capture
-                    // ownership so switching documents never freezes behind slow destination I/O (H14-09, H15-03).
-                    DispatchQueue.main.async {
-                        self?.clearPDFCaptureOwnership(forAttemptID: captureAttemptID, flushDeferred: !isTeardown)
+                    // ownership so switching documents or WebContent loss never freezes behind slow
+                    // destination I/O (H14-09, H15-03, R51 Host F-02).
+                    let flushDeferred = (reason != .teardown)
+                    let clearNow: () -> Void = {
+                        self?.clearPDFCaptureOwnership(forAttemptID: captureAttemptID, flushDeferred: flushDeferred)
+                    }
+                    if Thread.isMainThread {
+                        clearNow()
+                    } else {
+                        DispatchQueue.main.async(execute: clearNow)
                     }
                 case .alreadyCancelled:
                     break

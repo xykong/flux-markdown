@@ -1608,14 +1608,16 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     init(languagePreferenceProvider: @escaping () -> String? = { AppearancePreference.shared.cachedUILanguage }) {
         self.languagePreferenceProvider = languagePreferenceProvider
-        // Use in-memory language preference so opening or resetting general feedback never reads
-        // the preference file synchronously on the main thread (H9-38).
+        // Use purely in-memory cached snapshot so opening or resetting general feedback never reads
+        // preference domains synchronously on the main thread (H9-38, R51 Host F-01).
+        let initialLanguage = languagePreferenceProvider()
         self.trackingIncident = ErrorIncident(
             kind: .general,
             source: .app,
             phase: .started,
-            environment: DiagnosticEnvironment.current(languagePreference: languagePreferenceProvider())
+            environment: DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: initialLanguage)
         )
+        DiagnosticEnvironment.refreshAsync(languagePreference: initialLanguage) { _ in }
         self.languageCancellable = AppearancePreference.shared.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -4734,17 +4736,22 @@ final class GeneralFeedbackDraftStore: ObservableObject {
               diagnostics.isEmpty else { return }
         let capturedUserDiagRev = userDiagnosticsEditRevision
         let base: String
+        let shouldRefreshEnvAsync: Bool
+        let capturedLang = AppearancePreference.shared.cachedUILanguage
+        let capturedSettings = AppearancePreference.shared.cachedDiagnosticSettings
         if let customGen = recoveredDiagnosticsGeneratorForTesting {
             base = customGen()
+            shouldRefreshEnvAsync = false
         } else {
             let preference = AppearancePreference.shared
             var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
             if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
             base = FeedbackReport.markdown(
-                settings: preference.cachedDiagnosticSettings,
-                environment: DiagnosticEnvironment.current(languagePreference: preference.cachedUILanguage),
+                settings: capturedSettings,
+                environment: DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: capturedLang),
                 history: history
             ) + UpdateDiagnostics.shared.summary()
+            shouldRefreshEnvAsync = true
         }
         guard trackingIncident.id == incidentID,
               includeDiagnostics,
@@ -4752,6 +4759,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
               userDiagnosticsEditRevision == capturedUserDiagRev else { return }
         isApplyingGeneratedDiagnostics = true
         diagnosticRequestGeneration &+= 1
+        let capturedDiagGen = diagnosticRequestGeneration
         lastGeneratedDiagnostics = base
         diagnostics = base
         hasInitializedDiagnostics = true
@@ -4761,6 +4769,26 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
         isApplyingGeneratedDiagnostics = false
         notifyOpenMaterialsWindow()
+        if shouldRefreshEnvAsync {
+            DiagnosticEnvironment.refreshAsync(languagePreference: capturedLang) { [weak self] refreshedEnv in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let preference = AppearancePreference.shared
+                    var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
+                    if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
+                    let refreshedBase = FeedbackReport.markdown(
+                        settings: capturedSettings,
+                        environment: refreshedEnv,
+                        history: history
+                    ) + UpdateDiagnostics.shared.summary()
+                    self.replaceAsyncGeneratedDiagnosticsIfUnedited(
+                        refreshedBase,
+                        expectingIncidentID: incidentID,
+                        generation: capturedDiagGen
+                    )
+                }
+            }
+        }
     }
 
     /// Restores an unclaimed persisted general draft by adopting its original UUID so opening
@@ -4816,7 +4844,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         isRestoringOrResetting = true
         isApplyingGeneratedDiagnostics = true
         diagnosticRequestGeneration &+= 1
-        let restoredEnv = DiagnosticEnvironment.current(languagePreference: languagePreferenceProvider())
+        let restoredLang = languagePreferenceProvider()
+        let restoredEnv = DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: restoredLang)
+        DiagnosticEnvironment.refreshAsync(languagePreference: restoredLang) { _ in }
         trackingIncident = ErrorIncident.restoredGeneralDraft(id: incidentID, environment: restoredEnv)
         notes = ""
         diagnostics = ""
@@ -5146,7 +5176,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             return false
         }
         let originID = failedSave.originIncidentID
-        let restoredEnv = DiagnosticEnvironment.current(languagePreference: languagePreferenceProvider())
+        let restoredLang = languagePreferenceProvider()
+        let restoredEnv = DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: restoredLang)
+        DiagnosticEnvironment.refreshAsync(languagePreference: restoredLang) { _ in }
         let targetIncident = ErrorIncident.restoredGeneralDraft(id: originID, environment: restoredEnv)
         let matDraft = IncidentDraft(targetIncident)
         if let parentNotes = failedSave.parentNotesAtFailure {
@@ -7354,12 +7386,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 // Keep newer edits untouched under a fresh incident UUID so the
                                 // late callback can never clear edits made after thawing!
                                 self.isRestoringOrResetting = true
+                                let lang = self.languagePreferenceProvider()
                                 self.trackingIncident = ErrorIncident(
                                     kind: .general,
                                     source: .app,
                                     phase: .started,
-                                    environment: DiagnosticEnvironment.current(languagePreference: self.languagePreferenceProvider())
+                                    environment: DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: lang)
                                 )
+                                DiagnosticEnvironment.refreshAsync(languagePreference: lang) { _ in }
                                 self.currentDraftArchiveOrder = nil
                                 self.isRestoringOrResetting = false
                             }
@@ -7412,12 +7446,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         // Preserve newer user notes/diagnostics under a fresh incident UUID instead
                         // of wiping edits made while cleanup waited or after a prior failure (H17-03, H19-06).
                         self.isRestoringOrResetting = true
+                        let lang = self.languagePreferenceProvider()
                         self.trackingIncident = ErrorIncident(
                             kind: .general,
                             source: .app,
                             phase: .started,
-                            environment: DiagnosticEnvironment.current(languagePreference: self.languagePreferenceProvider())
+                            environment: DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: lang)
                         )
+                        DiagnosticEnvironment.refreshAsync(languagePreference: lang) { _ in }
                         self.currentDraftArchiveOrder = nil
                         self.isRestoringOrResetting = false
                         onFinished(false)
@@ -7968,12 +8004,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         diagnosticRequestGeneration &+= 1
         archiveMutationGeneration &+= 1
         includeDiagnostics = true
+        let resetLang = languagePreferenceProvider()
         trackingIncident = ErrorIncident(
             kind: .general,
             source: .app,
             phase: .started,
-            environment: DiagnosticEnvironment.current(languagePreference: languagePreferenceProvider())
+            environment: DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: resetLang)
         )
+        DiagnosticEnvironment.refreshAsync(languagePreference: resetLang) { _ in }
         notes = ""
         diagnostics = ""
         lastGeneratedDiagnostics = ""
@@ -9509,26 +9547,45 @@ struct FeedbackView: View {
         quickLookSummaryProvider: @escaping @Sendable (URL?) -> String = { QuickLookRegistration.diagnosticSummary(fileURL: $0) }
     ) {
         preference.flushSharedPreferencesAsync { _ in }
-        func buildBase(settings: [String: Any], language: String) -> String {
+        var latestSettings = preference.cachedDiagnosticSettings
+        var latestLanguage = preference.cachedUILanguage
+        var latestEnvironment = DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: latestLanguage)
+        func buildBase(settings: [String: Any], language: String, environment: [String: String]) -> String {
             var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
             if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
+            var mergedEnv = environment
+            mergedEnv["languagePreference"] = language
             return FeedbackReport.markdown(
                 settings: settings,
-                environment: DiagnosticEnvironment.current(languagePreference: language),
+                environment: mergedEnv,
                 history: history
             ) + UpdateDiagnostics.shared.summary()
         }
         var currentBase = buildBase(
-            settings: preference.cachedDiagnosticSettings,
-            language: preference.cachedUILanguage
+            settings: latestSettings,
+            language: latestLanguage,
+            environment: latestEnvironment
         )
         var latestQLSummary: String? = nil
         let requestToken = draft.applyGeneratedDiagnostics(currentBase)
+        DiagnosticEnvironment.refreshAsync(languagePreference: latestLanguage) { refreshedEnv in
+            Task { @MainActor in
+                latestEnvironment = refreshedEnv
+                let nextBase = buildBase(settings: latestSettings, language: latestLanguage, environment: latestEnvironment)
+                currentBase = nextBase
+                let combined = nextBase + (latestQLSummary ?? "")
+                draft.replaceAsyncGeneratedDiagnosticsIfUnedited(
+                    combined,
+                    expectingIncidentID: requestToken.incidentID,
+                    generation: requestToken.generation
+                )
+            }
+        }
         _ = preference.observePreferenceChangesNonBlockingWithRevision { refreshedSnap, _ in
             Task { @MainActor in
-                let refreshedSettings = AppearancePreference.diagnosticSettings(from: refreshedSnap)
-                let refreshedLang = AppearancePreference.validatedUILanguage(refreshedSnap["uiLanguage"] as? String)
-                let nextBase = buildBase(settings: refreshedSettings, language: refreshedLang)
+                latestSettings = AppearancePreference.diagnosticSettings(from: refreshedSnap)
+                latestLanguage = AppearancePreference.validatedUILanguage(refreshedSnap["uiLanguage"] as? String)
+                let nextBase = buildBase(settings: latestSettings, language: latestLanguage, environment: latestEnvironment)
                 currentBase = nextBase
                 let combined = nextBase + (latestQLSummary ?? "")
                 draft.replaceAsyncGeneratedDiagnosticsIfUnedited(

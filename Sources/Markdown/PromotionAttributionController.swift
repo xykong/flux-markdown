@@ -7,18 +7,33 @@ final class PromotionAttributionController {
     private weak var confirmation: NSAlert?
     private var observer: NSObjectProtocol?
     private var distributedObserver: NSObjectProtocol?
-    private lazy var client = PromotionClaimClient(
-        installation: Self.currentInstallation,
-        availabilityLookup: { UsageTelemetry.shared.availabilityState },
-        finalAvailabilityLookup: { UsageTelemetry.shared.readLockedAvailabilityState(lockTimeout: 2.0) },
-        authorizeResume: { installationID, resume in
-            UsageTelemetry.shared.authorizeAndResume(installationID: installationID, timeout: 2.0, resume: resume)
-        },
-        authorizeResumeDetailed: { installationID, resume in
-            UsageTelemetry.shared.authorizeAndResumeDetailed(installationID: installationID, timeout: 2.0, resume: resume)
-        },
-        clientVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
-    )
+    /// R51 Host F-03: Construct `PromotionClaimClient` only when actually redeeming a confirmed
+    /// claim so `cancel()` on the first URL or settings change is strictly side-effect-free on main.
+    private var activeClient: PromotionClaimClient?
+    internal var hasInitializedClientForTesting: Bool { activeClient != nil }
+    private func cancelActiveClient() {
+        activeClient?.cancel()
+    }
+    private func ensureClient() -> PromotionClaimClient {
+        if let existing = activeClient { return existing }
+        let created = PromotionClaimClient(
+            installation: Self.currentInstallation,
+            availabilityLookup: { UsageTelemetry.shared.availabilityState },
+            finalAvailabilityLookup: { UsageTelemetry.shared.readLockedAvailabilityState(lockTimeout: 2.0) },
+            authorizeResume: { installationID, resume in
+                UsageTelemetry.shared.authorizeAndResume(installationID: installationID, timeout: 2.0, resume: resume)
+            },
+            authorizeResumeDetailed: { installationID, resume in
+                UsageTelemetry.shared.authorizeAndResumeDetailed(installationID: installationID, timeout: 2.0, resume: resume)
+            },
+            clientVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+        )
+        activeClient = created
+        return created
+    }
+    static func makeIsolatedForTesting() -> PromotionAttributionController {
+        PromotionAttributionController(observeNotifications: false)
+    }
     /// Test hook allowing deterministic verification of promotion failure and retry handling (H10-52).
     var failurePresenterForTesting: ((PromotionClaimError, (() -> Void)?) -> Void)?
     /// Test hooks for pre-confirmation availability retry lifetime verification (H11-31).
@@ -30,13 +45,14 @@ final class PromotionAttributionController {
     /// open dialog can be verified without blocking on a real modal alert, H24-43).
     var confirmationModalRunnerForTesting: ((PromotionClaimRequest, String) -> Bool)?
     var redeemExecutorForTesting: ((PromotionClaimRequest, String) -> Void)?
-    private init() {
+    private init(observeNotifications: Bool = true) {
+        guard observeNotifications else { return }
         let handleSettingsChange: (Notification) -> Void = { [weak self] _ in
             guard let self else { return }
             UsageTelemetry.shared.readAvailabilityStateAsync { [weak self] availability in
                 guard let self else { return }
                 if case .enabled = availability { return }
-                self.generation = UUID(); self.client.cancel()
+                self.generation = UUID(); self.cancelActiveClient()
                 if let alert = self.confirmation, NSApp.modalWindow === alert.window { NSApp.abortModal() }
             }
         }
@@ -53,9 +69,10 @@ final class PromotionAttributionController {
         if let distributedObserver { DistributedNotificationCenter.default().removeObserver(distributedObserver) }
     }
     private static func currentInstallation() -> String? {
-        UsageTelemetry.shared.transaction(wait: true, lockTimeout: 2.0) { state -> String? in
-            state.enabled ? state.installationID : nil
-        } ?? nil
+        if case .enabled(let installationID, _) = UsageTelemetry.shared.readLockedAvailabilityState(lockTimeout: 2.0) {
+            return installationID
+        }
+        return nil
     }
     /// Evaluates telemetry availability before presenting a promotion prompt so unreadable state
     /// is never misreported as an explicit opt-out (H7-19).
@@ -78,7 +95,7 @@ final class PromotionAttributionController {
             guard let self else { return }
             guard let request else { self.showFailure(.invalidLink, retry: nil); return }
             self.generation = UUID(); let generation = self.generation
-            self.client.cancel()
+            self.cancelActiveClient()
             self.checkAvailabilityAndConfirm(request, generation: generation)
         }
         return true
@@ -168,7 +185,7 @@ final class PromotionAttributionController {
             executor(request, installation)
             return
         }
-        client.redeem(request,installationID:installation){[weak self] result in
+        ensureClient().redeem(request,installationID:installation){[weak self] result in
             guard let self,self.generation==generation else{return}
             switch result {
             case .success:
