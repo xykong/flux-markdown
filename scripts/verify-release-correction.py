@@ -348,7 +348,8 @@ def cmd_verify_appcast_invariance(args: argparse.Namespace) -> int:
 
     before_channel = before_root.find("./channel")
     after_channel = after_root.find("./channel")
-    assert before_channel is not None and after_channel is not None
+    if before_channel is None or after_channel is None:
+        _fail("Appcast XML missing required <channel> element")
 
     for ver in target_versions:
         try:
