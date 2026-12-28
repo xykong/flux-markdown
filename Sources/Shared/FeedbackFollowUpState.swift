@@ -1167,8 +1167,36 @@ struct FeedbackFollowUpState: Codable {
         }
     }
 
+    private static func isValidISO8601Timestamp(
+        _ raw: String,
+        standardFormatter: ISO8601DateFormatter,
+        fractionalFormatter: ISO8601DateFormatter
+    ) -> Bool {
+        guard !raw.isEmpty else { return false }
+        return standardFormatter.date(from: raw) != nil || fractionalFormatter.date(from: raw) != nil
+    }
+
+    private static func isValidDeferredDiscoveryBoundaryTuple(
+        _ dp: FeedbackDiscoveryProgress,
+        standardFormatter: ISO8601DateFormatter,
+        fractionalFormatter: ISO8601DateFormatter
+    ) -> Bool {
+        switch (dp.pendingBoundaryPage, dp.pendingBoundaryLastIssueNumber, dp.pendingBoundaryLastIssueUpdatedAt) {
+        case (nil, nil, nil):
+            return true
+        case (let page?, let issueNumber?, let updatedAt?):
+            return (1...Self.maxPersistedPaginationPage).contains(page)
+                && issueNumber > 0
+                && isValidISO8601Timestamp(updatedAt, standardFormatter: standardFormatter, fractionalFormatter: fractionalFormatter)
+        default:
+            return false
+        }
+    }
+
     func validateForStorage() throws {
         let iso = ISO8601DateFormatter()
+        let isoFractional = ISO8601DateFormatter()
+        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         // Enforce unique incident IDs AND unique primary Issue ownership across all reports so
         // persisted duplicates can never silently route replies to only the first report (Q22-46).
         let primaryIssueNumbers = reports.compactMap { $0.issue?.number }
@@ -1181,7 +1209,7 @@ struct FeedbackFollowUpState: Codable {
                         Set(report.replies.map(\.id)).count == report.replies.count,
                         report.replies.allSatisfy({ $0.id > 0 }) else { return false }
                   // Reject malformed pagination cursors / duplicate matched Issues so automatic
-                  // refresh can never trap in Dictionary(uniqueKeysWithValues:) or Int overflow (H10-35, H11-30).
+                  // refresh can never trap in Dictionary(uniqueKeysWithValues:) or Int overflow (H10-35, H11-30, R47 F-02).
                   if let dp = report.discoveryProgress {
                       guard dp.nextPage >= 1,
                             dp.nextPage <= Self.maxPersistedPaginationPage,
@@ -1192,7 +1220,8 @@ struct FeedbackFollowUpState: Codable {
                             (dp.scanGeneration == nil || (1...FeedbackDiscoveryProgress.maxScanGeneration).contains(dp.scanGeneration!)),
                             (dp.perPage == nil || (1...100).contains(dp.perPage!)),
                             dp.matchedIssues.allSatisfy({ $0.number > 0 }),
-                            Set(dp.matchedIssues.map(\.number)).count == dp.matchedIssues.count else {
+                            Set(dp.matchedIssues.map(\.number)).count == dp.matchedIssues.count,
+                            Self.isValidDeferredDiscoveryBoundaryTuple(dp, standardFormatter: iso, fractionalFormatter: isoFractional) else {
                           return false
                       }
                   }
@@ -1222,11 +1251,13 @@ struct FeedbackFollowUpState: Codable {
               }) else { throw FeedbackStateError.invalidData }
     }
 
-    /// H31-09 & R41 F-10: Reset unusable overflowing cursor generations and malformed deferred
-    /// boundary-check pairs (out-of-range page, non-positive ID, or half-present pair) during load
-    /// by restarting that comment scan from its original `sinceISO` without losing reports, replies,
-    /// or read flags.
+    /// H31-09, R41 F-10 & R47 F-02: Reset unusable overflowing cursor generations and malformed
+    /// deferred boundary-check tuples/pairs during load by restarting that scan from its original
+    /// `sinceISO` without losing reports, replies, or read flags.
     private mutating func normalizeOverflowingCursorGenerations() {
+        let iso = ISO8601DateFormatter()
+        let isoFractional = ISO8601DateFormatter()
+        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         for idx in reports.indices {
             if var cc = reports[idx].commentCursor {
                 if let gen = cc.scanGeneration, gen > FeedbackCommentCursor.maxScanGeneration {
@@ -1253,10 +1284,27 @@ struct FeedbackFollowUpState: Codable {
                     }
                 }
             }
-            if let dp = reports[idx].discoveryProgress,
-               let gen = dp.scanGeneration,
-               gen > FeedbackDiscoveryProgress.maxScanGeneration {
-                reports[idx].discoveryProgress = nil
+            if var dp = reports[idx].discoveryProgress {
+                if let gen = dp.scanGeneration, gen > FeedbackDiscoveryProgress.maxScanGeneration {
+                    reports[idx].discoveryProgress = nil
+                } else if dp.pendingBoundaryPage != nil
+                    || dp.pendingBoundaryLastIssueNumber != nil
+                    || dp.pendingBoundaryLastIssueUpdatedAt != nil,
+                    !Self.isValidDeferredDiscoveryBoundaryTuple(dp, standardFormatter: iso, fractionalFormatter: isoFractional) {
+                    dp.nextPage = 1
+                    dp.matchedIssues = []
+                    dp.ambiguous = false
+                    dp.overLimit = false
+                    dp.firstIssueNumber = nil
+                    dp.firstIssueUpdatedAt = nil
+                    dp.lastPageLastIssueNumber = nil
+                    dp.lastPageLastIssueUpdatedAt = nil
+                    dp.pendingBoundaryPage = nil
+                    dp.pendingBoundaryLastIssueNumber = nil
+                    dp.pendingBoundaryLastIssueUpdatedAt = nil
+                    dp.scanGeneration = FeedbackDiscoveryProgress.checkedNextScanGeneration(after: dp.effectiveScanGeneration)
+                    reports[idx].discoveryProgress = dp
+                }
             }
         }
     }

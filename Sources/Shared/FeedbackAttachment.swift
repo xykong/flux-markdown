@@ -2055,17 +2055,22 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         return removed
     }
 
-    /// R46 F-16: Verifies that `fd` still refers to the exact live inode at `url` (standard POSIX
-    /// lock-file unlink race protocol) so lock acquisition and lock retirement never race across processes.
+    /// R46 F-16 & R47 F-01: Verifies that `fd` still refers to the exact live regular-file inode
+    /// currently linked at `url` (`st_nlink > 0`, `S_ISREG`, matching `st_dev` & `st_ino`).
+    /// Both `SendLease.acquire` and `AssociationLease.acquire` re-run this check AFTER `flock`
+    /// returns and loop to re-open `url` on mismatch, so a waiter blocked on an unlinked inode
+    /// can never enter the critical section concurrently with a newer opener on a replacement inode.
     fileprivate static func fileDescriptorMatchesPath(_ fd: Int32, url: URL) -> Bool {
         var fdStat = stat()
-        guard Darwin.fstat(fd, &fdStat) == 0 else { return false }
+        guard Darwin.fstat(fd, &fdStat) == 0,
+              fdStat.st_nlink > 0,
+              (fdStat.st_mode & S_IFMT) == S_IFREG else { return false }
         var pathStat = stat()
         let ok: Bool = url.withUnsafeFileSystemRepresentation { path in
             guard let path else { return false }
             return Darwin.lstat(path, &pathStat) == 0
         }
-        guard ok else { return false }
+        guard ok, (pathStat.st_mode & S_IFMT) == S_IFREG else { return false }
         return fdStat.st_dev == pathStat.st_dev && fdStat.st_ino == pathStat.st_ino
     }
 
@@ -2116,7 +2121,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             let url = leaseURL(root: root, incident: incident)
             let flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW
             let op: Int32 = nonBlocking ? (LOCK_EX | LOCK_NB) : LOCK_EX
-            for _ in 0..<16 {
+            // R47 F-01: Generous retry bound for contended lock-unlink handoffs; any waiter waking
+            // on a retired inode fails `fileDescriptorMatchesPath` (`st_nlink == 0` / inode mismatch),
+            // releases the stale descriptor, and re-opens the live pathname before entering.
+            for _ in 0..<1024 {
                 let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
                     guard let path else { return -1 }
                     return Darwin.open(path, flags, mode_t(0o600))
@@ -2191,7 +2199,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             }
             try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let flags = O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW
-            for _ in 0..<16 {
+            // R47 F-01: Generous retry bound for contended lock-unlink handoffs; any waiter waking
+            // on a retired inode fails `fileDescriptorMatchesPath` (`st_nlink == 0` / inode mismatch),
+            // releases the stale descriptor, and re-opens the live pathname before entering.
+            for _ in 0..<1024 {
                 let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
                     guard let path else { return -1 }
                     return Darwin.open(path, flags, mode_t(0o600))
