@@ -12,8 +12,17 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     /// same generation, while retiring a generation isolates stalled reads from replacements (Q13-10, Q17-08).
     private var currentGenerationQueue = DispatchQueue(label: "com.xykong.Markdown.images.gen.0", qos: .userInitiated, attributes: .concurrent)
     private var activePhysicalReadCount = 0
+    private var stalledPhysicalReadCount = 0
     private var activePhysicalReadsByGeneration: [Int: Int] = [:]
     private let maxConcurrentPhysicalReads = 4
+    private let maxStalledPhysicalReads = 16
+    private enum PhysicalReadSlotState { case active, retiredStalled, finished }
+    private final class PhysicalReadSlotToken {
+        let generation: Int
+        var state: PhysicalReadSlotState = .active
+        init(generation: Int) { self.generation = generation }
+    }
+    private var physicalReadSlotTokensByGroup: [UUID: PhysicalReadSlotToken] = [:]
     private struct PendingPhysicalRead {
         let generation: Int
         let canonicalPath: String
@@ -174,24 +183,69 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         )
     }
 
-    private func tryAcquirePhysicalReadSlotLocked(for generation: Int) -> Bool {
+    private func tryAcquirePhysicalReadSlotLocked(for generation: Int, groupID: UUID) -> Bool {
         guard isGenerationLiveLocked(generation) else { return false }
+        guard stalledPhysicalReadCount < maxStalledPhysicalReads else { return false }
         // Allow up to `maxConcurrentPhysicalReads` (4) concurrent physical reads globally, PLUS
         // at most 1 reserve slot (hard ceiling = maxConcurrentPhysicalReads + 1 = 5) for a live
         // generation when all 4 normal slots are occupied by stalled retired reads so repeated
-        // generation rotations can never accumulate unbounded physical workers (Q13-10, Q17-08, Q18-08, Q23-11).
+        // generation rotations can never accumulate unbounded physical workers (Q13-10, Q17-08, Q18-08, Q23-11, R51 Q-01).
         if activePhysicalReadCount < maxConcurrentPhysicalReads {
             activePhysicalReadCount += 1
             activePhysicalReadsByGeneration[generation, default: 0] += 1
+            physicalReadSlotTokensByGroup[groupID] = PhysicalReadSlotToken(generation: generation)
             return true
         }
         let absolutePhysicalCeiling = maxConcurrentPhysicalReads + 1
         if (activePhysicalReadsByGeneration[generation] ?? 0) == 0 && activePhysicalReadCount < absolutePhysicalCeiling {
             activePhysicalReadCount += 1
             activePhysicalReadsByGeneration[generation, default: 0] += 1
+            physicalReadSlotTokensByGroup[groupID] = PhysicalReadSlotToken(generation: generation)
             return true
         }
         return false
+    }
+
+    private func retireActivePhysicalReadToStalledLocked(groupID: UUID) {
+        guard let token = physicalReadSlotTokensByGroup[groupID], token.state == .active else { return }
+        token.state = .retiredStalled
+        activePhysicalReadCount = max(0, activePhysicalReadCount - 1)
+        let rem = (activePhysicalReadsByGeneration[token.generation] ?? 1) - 1
+        if rem <= 0 {
+            activePhysicalReadsByGeneration.removeValue(forKey: token.generation)
+        } else {
+            activePhysicalReadsByGeneration[token.generation] = rem
+        }
+        stalledPhysicalReadCount += 1
+    }
+
+    private func finishPhysicalReadSlotLocked(groupID: UUID, generation: Int) {
+        if let token = physicalReadSlotTokensByGroup.removeValue(forKey: groupID) {
+            switch token.state {
+            case .active:
+                token.state = .finished
+                activePhysicalReadCount = max(0, activePhysicalReadCount - 1)
+                let rem = (activePhysicalReadsByGeneration[token.generation] ?? 1) - 1
+                if rem <= 0 {
+                    activePhysicalReadsByGeneration.removeValue(forKey: token.generation)
+                } else {
+                    activePhysicalReadsByGeneration[token.generation] = rem
+                }
+            case .retiredStalled:
+                token.state = .finished
+                stalledPhysicalReadCount = max(0, stalledPhysicalReadCount - 1)
+            case .finished:
+                break
+            }
+        } else {
+            activePhysicalReadCount = max(0, activePhysicalReadCount - 1)
+            let rem = (activePhysicalReadsByGeneration[generation] ?? 1) - 1
+            if rem <= 0 {
+                activePhysicalReadsByGeneration.removeValue(forKey: generation)
+            } else {
+                activePhysicalReadsByGeneration[generation] = rem
+            }
+        }
     }
 
     private func dequeueNextLivePendingReadLocked() -> PendingPhysicalRead? {
@@ -210,7 +264,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 pendingPhysicalReads.remove(at: index)
                 continue
             }
-            if tryAcquirePhysicalReadSlotLocked(for: candidate.generation) {
+            if tryAcquirePhysicalReadSlotLocked(for: candidate.generation, groupID: candidate.groupID) {
                 return pendingPhysicalReads.remove(at: index)
             }
             index += 1
@@ -758,13 +812,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             guard let self else { return }
             defer {
                 self.stateLock.lock()
-                self.activePhysicalReadCount = max(0, self.activePhysicalReadCount - 1)
-                let rem = (self.activePhysicalReadsByGeneration[generation] ?? 1) - 1
-                if rem <= 0 {
-                    self.activePhysicalReadsByGeneration.removeValue(forKey: generation)
-                } else {
-                    self.activePhysicalReadsByGeneration[generation] = rem
-                }
+                self.finishPhysicalReadSlotLocked(groupID: groupID, generation: generation)
                 let nextPending = self.dequeueNextLivePendingReadLocked()
                 self.stateLock.unlock()
                 if let nextPending {
@@ -877,7 +925,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             stateLock.unlock()
             return
         }
-        let startImmediately = tryAcquirePhysicalReadSlotLocked(for: generation)
+        let startImmediately = tryAcquirePhysicalReadSlotLocked(for: generation, groupID: groupID)
         if !startImmediately {
             pendingPhysicalReads.append(PendingPhysicalRead(
                 generation: generation,
@@ -911,6 +959,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         pendingPhysicalReads.removeAll {
             $0.generation == generation && $0.canonicalPath == canonicalPath && $0.groupID == groupID
         }
+        // R51 Q-01: Retire a stalled in-flight physical read to the bounded stalled quarantine so
+        // queued and subsequent healthy image reads are never starved by a hung volume!
+        retireActivePhysicalReadToStalledLocked(groupID: groupID)
         let waiters = group.waiters
         let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()
@@ -952,6 +1003,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         pendingPhysicalReads.removeAll {
             $0.generation == generation && $0.canonicalPath == canonicalPath && $0.groupID == groupID
         }
+        // R51 Q-01: Retire a stalled in-flight physical read to the bounded stalled quarantine so
+        // queued and subsequent healthy image reads are never starved by a hung volume!
+        retireActivePhysicalReadToStalledLocked(groupID: groupID)
         let waiters = group.waiters
         let readyPending = drainEligiblePendingReadsLocked()
         stateLock.unlock()

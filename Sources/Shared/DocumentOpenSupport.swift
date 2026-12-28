@@ -118,7 +118,7 @@ enum DocumentOpenSupport {
         qos: .userInitiated,
         attributes: .concurrent
     )
-    private static let concurrencySemaphore = DispatchSemaphore(value: 6)
+    private static let resolutionAdmission = BoundedProbeAdmission(maxActive: 6, maxStalledTotal: 24)
     private static let classificationSemaphore = DispatchSemaphore(value: 4)
     private static let maxResolutionHops = 16
     /// Injectable test overrides for per-resolution/classification timeouts and slow-mount simulation (H14-10, Q35-07, Q35-08).
@@ -268,6 +268,7 @@ enum DocumentOpenSupport {
         let settleLock = NSLock()
         var settled = false
         var timer: DispatchWorkItem?
+        var activeTicket: BoundedProbeAdmission.Ticket?
 
         func isExpiredOrSettled() -> Bool {
             settleLock.lock()
@@ -288,6 +289,10 @@ enum DocumentOpenSupport {
         }
 
         let timeoutWork = DispatchWorkItem {
+            settleLock.lock()
+            let ticketToRetire = activeTicket
+            settleLock.unlock()
+            ticketToRetire?.markTimedOut()
             finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
         }
         settleLock.lock()
@@ -300,12 +305,18 @@ enum DocumentOpenSupport {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
-            if concurrencySemaphore.wait(timeout: deadline) == .timedOut {
+            guard let ticket = resolutionAdmission.acquire(until: deadline, isCancelled: isExpiredOrSettled) else {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
-            defer { concurrencySemaphore.signal() }
-            if isExpiredOrSettled() {
+            defer { ticket.finishPhysicalWork() }
+            settleLock.lock()
+            let alreadySettled = settled
+            if !alreadySettled {
+                activeTicket = ticket
+            }
+            settleLock.unlock()
+            if alreadySettled || isExpiredOrSettled() {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
@@ -328,6 +339,7 @@ enum DocumentOpenSupport {
         let settleLock = NSLock()
         var settled = false
         var timer: DispatchWorkItem?
+        var activeTicket: BoundedProbeAdmission.Ticket?
 
         func isExpiredOrSettled() -> Bool {
             settleLock.lock()
@@ -348,6 +360,10 @@ enum DocumentOpenSupport {
         }
 
         let timeoutWork = DispatchWorkItem {
+            settleLock.lock()
+            let ticketToRetire = activeTicket
+            settleLock.unlock()
+            ticketToRetire?.markTimedOut()
             finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
         }
         settleLock.lock()
@@ -360,12 +376,18 @@ enum DocumentOpenSupport {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
-            if concurrencySemaphore.wait(timeout: deadline) == .timedOut {
+            guard let ticket = resolutionAdmission.acquire(until: deadline, isCancelled: isExpiredOrSettled) else {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }
-            defer { concurrencySemaphore.signal() }
-            if isExpiredOrSettled() {
+            defer { ticket.finishPhysicalWork() }
+            settleLock.lock()
+            let alreadySettled = settled
+            if !alreadySettled {
+                activeTicket = ticket
+            }
+            settleLock.unlock()
+            if alreadySettled || isExpiredOrSettled() {
                 finishOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
                 return
             }

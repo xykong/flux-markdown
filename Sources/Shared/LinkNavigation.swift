@@ -35,27 +35,15 @@ enum LinkNavigation {
         qos: .userInitiated,
         attributes: .concurrent
     )
-    private static let localProbeCapLock = NSLock()
-    private static var activeLocalProbes = 0
     private static let maxConcurrentLocalProbes = 4
+    private static let localProbeAdmission = BoundedProbeAdmission(
+        maxActive: maxConcurrentLocalProbes,
+        maxStalledTotal: maxConcurrentLocalProbes * 4
+    )
     static let defaultLocalProbeTimeout: TimeInterval = 5.0
     /// Test hooks for verifying non-blocking external clicks and bounded local probe timeouts (Q16-09).
     static var localProbeTimeoutForTesting: TimeInterval?
     static var localFileExistsForTesting: ((String) -> Bool)?
-
-    private static func tryAcquireLocalProbeSlot() -> Bool {
-        localProbeCapLock.lock()
-        defer { localProbeCapLock.unlock() }
-        guard activeLocalProbes < maxConcurrentLocalProbes else { return false }
-        activeLocalProbes += 1
-        return true
-    }
-
-    private static func releaseLocalProbeSlot() {
-        localProbeCapLock.lock()
-        activeLocalProbes = max(0, activeLocalProbes - 1)
-        localProbeCapLock.unlock()
-    }
 
     /// Document types that FluxMarkdown both hosts and can position inside.
     static let documentExtensions: Set<String> = ["md", "mdx", "markdown", "mdown", "mkd", "mkdn", "mkdown", "mdwn", "rmd", "qmd", "mdoc", "mdc", "mmd", "livemd", "tsv"]
@@ -131,7 +119,7 @@ enum LinkNavigation {
             }
             return
         }
-        guard tryAcquireLocalProbeSlot() else {
+        guard let probeTicket = localProbeAdmission.tryAcquire() else {
             DispatchQueue.main.async {
                 completion(.localProbeTimedOut(trimmed))
             }
@@ -158,6 +146,7 @@ enum LinkNavigation {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
         timer.schedule(deadline: .now() + effectiveTimeout)
         timer.setEventHandler {
+            probeTicket.markTimedOut()
             settleOnce(.localProbeTimedOut(trimmed))
         }
         settleLock.lock()
@@ -166,7 +155,7 @@ enum LinkNavigation {
         timer.resume()
 
         localProbeQueue.async {
-            defer { releaseLocalProbeSlot() }
+            defer { probeTicket.finishPhysicalWork() }
             let route: LinkDestinationRoute
             if let target = resolveLocalLink(href: trimmed, relativeTo: fileURL) {
                 route = .localLink(target)

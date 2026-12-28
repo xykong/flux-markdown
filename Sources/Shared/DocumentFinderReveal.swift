@@ -34,9 +34,11 @@ enum DocumentFinderReveal {
         qos: .userInitiated,
         attributes: .concurrent
     )
-    private static let probeLock = NSLock()
-    private static var activePhysicalProbes = 0
     private static let maxConcurrentPhysicalProbes = 4
+    private static let probeAdmission = BoundedProbeAdmission(
+        maxActive: maxConcurrentPhysicalProbes,
+        maxStalledTotal: maxConcurrentPhysicalProbes * 4
+    )
     /// Optional test override for bounded reveal inspection timeout (Q24-09).
     static var defaultTimeoutForTesting: TimeInterval?
     private static let defaultRevealTimeout: TimeInterval = 5.0
@@ -74,14 +76,7 @@ enum DocumentFinderReveal {
             }
             return
         }
-        let acquiredSlot: Bool = {
-            probeLock.lock()
-            defer { probeLock.unlock() }
-            guard activePhysicalProbes < maxConcurrentPhysicalProbes else { return false }
-            activePhysicalProbes += 1
-            return true
-        }()
-        guard acquiredSlot else {
+        guard let probeTicket = probeAdmission.tryAcquire() else {
             let busyErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
             DispatchQueue.main.async {
                 guard isCurrent() else { return }
@@ -102,6 +97,7 @@ enum DocumentFinderReveal {
 
         let effectiveTimeout = max(0.05, timeout ?? defaultTimeoutForTesting ?? defaultRevealTimeout)
         let timeoutWork = DispatchWorkItem {
+            probeTicket.markTimedOut()
             guard claimSettlement() else { return }
             guard isCurrent() else { return }
             let err = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
@@ -110,10 +106,8 @@ enum DocumentFinderReveal {
         DispatchQueue.main.asyncAfter(deadline: .now() + effectiveTimeout, execute: timeoutWork)
 
         ioQueue.async {
+            defer { probeTicket.finishPhysicalWork() }
             let inspection = inspector(url)
-            probeLock.lock()
-            activePhysicalProbes = max(0, activePhysicalProbes - 1)
-            probeLock.unlock()
             DispatchQueue.main.async {
                 timeoutWork.cancel()
                 guard claimSettlement() else { return }

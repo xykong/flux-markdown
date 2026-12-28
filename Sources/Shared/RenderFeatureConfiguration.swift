@@ -250,9 +250,10 @@ final class HostFileMonitor {
     private var pollingTimer: Timer?
     private var pendingRenameWorkItem: DispatchWorkItem?
     private var activePollToken: UUID?
+    private var activePollTicket: BoundedProbeAdmission.Ticket?
     private var activePollTimeoutWorkItem: DispatchWorkItem?
-    private var activePhysicalPollCount = 0
     private let maxPhysicalPollProbes = 2
+    private lazy var pollAdmission = BoundedProbeAdmission(maxActive: maxPhysicalPollProbes, maxStalledTotal: maxPhysicalPollProbes * 4)
     private var unavailableNotifiedInGeneration = false
     /// Shared bounded admission pool for initial monitor startup (`revisionProvider` + `openDescriptor`)
     /// so rapidly switching documents on slow storage never stacks unbounded blocked startup threads;
@@ -614,7 +615,7 @@ final class HostFileMonitor {
     ) {
         let targetGen = expectedGeneration ?? monitorGeneration
         guard !isPollProbeInFlight, monitorGeneration == targetGen, isStillActive() else { return }
-        if activePhysicalPollCount >= maxPhysicalPollProbes {
+        guard let pollTicket = pollAdmission.tryAcquire() else {
             if !unavailableNotifiedInGeneration {
                 unavailableNotifiedInGeneration = true
                 onPollUnavailable?()
@@ -630,17 +631,20 @@ final class HostFileMonitor {
         let pollToken = UUID()
         isPollProbeInFlight = true
         activePollToken = pollToken
-        activePhysicalPollCount += 1
+        activePollTicket = pollTicket
 
         // Expire a stalled poll owner after `pollTimeout` so monitoring never stays silenced
-        // for the rest of the session, while rejecting any late stale result from the expired probe (Q22-14).
+        // for the rest of the session, transferring physical ownership to the bounded stalled
+        // quarantine while rejecting any late stale result from the expired probe (Q22-14, R51 Q-01).
         let timeoutWork = DispatchWorkItem { [weak self] in
             guard let self,
                   self.monitorGeneration == targetGen,
                   self.activePollToken == pollToken else { return }
             self.activePollToken = nil
+            self.activePollTicket = nil
             self.activePollTimeoutWorkItem = nil
             self.isPollProbeInFlight = false
+            pollTicket.markTimedOut()
             // Q29-15: Check activity before latching or firing unavailable callback while keeping
             // token cleanup independent so reactivation resumes cleanly.
             guard isStillActive() else { return }
@@ -656,9 +660,9 @@ final class HostFileMonitor {
         let revProvider = revisionProvider
         queue.async { [weak self] in
             let rev = cancelToken.isCancelled ? nil : revProvider(url)
+            pollTicket.finishPhysicalWork()
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.activePhysicalPollCount = max(0, self.activePhysicalPollCount - 1)
                 // Only the current unexpired poll owner may clear `isPollProbeInFlight` or publish results (Q22-14).
                 guard self.monitorGeneration == targetGen,
                       self.activePollToken == pollToken,
@@ -666,6 +670,7 @@ final class HostFileMonitor {
                 self.activePollTimeoutWorkItem?.cancel()
                 self.activePollTimeoutWorkItem = nil
                 self.activePollToken = nil
+                self.activePollTicket = nil
                 self.isPollProbeInFlight = false
                 guard isStillActive() else { return }
                 guard let rev else {
@@ -712,6 +717,8 @@ final class HostFileMonitor {
         activePollTimeoutWorkItem?.cancel()
         activePollTimeoutWorkItem = nil
         activePollToken = nil
+        activePollTicket?.markTimedOut()
+        activePollTicket = nil
         startupFallbackActive = false
         didObserveFallbackPollRevision = false
         unavailableNotifiedInGeneration = false

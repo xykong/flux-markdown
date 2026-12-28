@@ -944,6 +944,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let pathKey: String
         let startReadEpoch: UInt64
         let startSizeEpoch: UInt64
+        var isRetiredToStalled = false
+        var isPhysicallyFinished = false
+        var onAllWaitersRetired: (() -> Void)?
         private var waiters: [WaiterEntry] = []
         init(docGen: Int, pathKey: String, startReadEpoch: UInt64, startSizeEpoch: UInt64) {
             self.docGen = docGen
@@ -966,6 +969,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let work = DispatchWorkItem { [weak self] in
                 guard let self, let idx = self.waiters.firstIndex(where: { $0.token == token }) else { return }
                 let entry = self.waiters.remove(at: idx)
+                if self.waiters.isEmpty {
+                    self.onAllWaitersRetired?()
+                }
                 entry.handler(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))), nil)
             }
             waiters.append(WaiterEntry(ownerKey: ownerKey, token: token, deadline: work, handler: handler))
@@ -985,6 +991,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             for entry in pending {
                 entry.deadline.cancel()
             }
+            onAllWaitersRetired?()
         }
         /// QS-09: Detaches ONLY the waiter matching `ownerKey` (and optional `token`), preserving
         /// concurrent independent waiters (e.g. diagram Save preflights) sharing the physical probe.
@@ -993,17 +1000,51 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 existing.deadline.cancel()
             }
             waiters.removeAll { $0.ownerKey == ownerKey && (token == nil || $0.token == token) }
+            if waiters.isEmpty {
+                onAllWaitersRetired?()
+            }
         }
     }
     private let readingLimitProbeCapLock = NSLock()
     private var activePhysicalReadingLimitProbesTotal = 0
+    private var stalledPhysicalReadingLimitProbesTotal = 0
     private var activePhysicalReadingLimitProbes: [ActivePhysicalReadingLimitProbe] = []
     internal var maxPhysicalReadingLimitProbesForTesting: Int?
     private let defaultMaxPhysicalReadingLimitProbes = 4
     internal var activePhysicalReadingLimitProbeCountForTesting: Int {
         readingLimitProbeCapLock.lock()
         defer { readingLimitProbeCapLock.unlock() }
-        return activePhysicalReadingLimitProbesTotal
+        return activePhysicalReadingLimitProbesTotal + stalledPhysicalReadingLimitProbesTotal
+    }
+    private func tryAcquireReadingLimitProbeSlot(maxCap: Int) -> Bool {
+        readingLimitProbeCapLock.lock()
+        defer { readingLimitProbeCapLock.unlock() }
+        guard activePhysicalReadingLimitProbesTotal < maxCap && stalledPhysicalReadingLimitProbesTotal < maxCap * 4 else {
+            return false
+        }
+        activePhysicalReadingLimitProbesTotal += 1
+        return true
+    }
+    private func retireReadingLimitProbeToStalled(_ probe: ActivePhysicalReadingLimitProbe) {
+        readingLimitProbeCapLock.lock()
+        if !probe.isRetiredToStalled && !probe.isPhysicallyFinished {
+            probe.isRetiredToStalled = true
+            activePhysicalReadingLimitProbesTotal = max(0, activePhysicalReadingLimitProbesTotal - 1)
+            stalledPhysicalReadingLimitProbesTotal += 1
+        }
+        readingLimitProbeCapLock.unlock()
+    }
+    private func finishReadingLimitProbeSlot(_ probe: ActivePhysicalReadingLimitProbe) {
+        readingLimitProbeCapLock.lock()
+        if !probe.isPhysicallyFinished {
+            probe.isPhysicallyFinished = true
+            if probe.isRetiredToStalled {
+                stalledPhysicalReadingLimitProbesTotal = max(0, stalledPhysicalReadingLimitProbesTotal - 1)
+            } else {
+                activePhysicalReadingLimitProbesTotal = max(0, activePhysicalReadingLimitProbesTotal - 1)
+            }
+        }
+        readingLimitProbeCapLock.unlock()
     }
     private struct SearchLaunchCoalesceKey: Equatable {
         let docGen: Int
@@ -1023,6 +1064,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let revision: PreviewFileRevision?
         let startReadEpoch: UInt64
         let startSizeEpoch: UInt64
+        var isRetiredToStalled = false
+        var isPhysicallyFinished = false
+        var onAllWaitersRetired: (() -> Void)?
         var waiterToken: UInt64?
         var waiterDeadline: DispatchWorkItem?
         var waiterHandler: ((Result<UInt64, Error>) -> Void)?
@@ -1043,6 +1087,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.waiterToken = nil
                 self.waiterDeadline = nil
                 self.waiterHandler = nil
+                self.onAllWaitersRetired?()
                 cb?(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
             }
             waiterDeadline = work
@@ -1061,10 +1106,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             waiterDeadline = nil
             waiterToken = nil
             waiterHandler = nil
+            onAllWaitersRetired?()
         }
     }
     private let searchSizeProbeCapLock = NSLock()
     private var activePhysicalSearchSizeProbesTotal = 0
+    private var stalledPhysicalSearchSizeProbesTotal = 0
     private var activePhysicalSearchSizeProbes: [ActivePhysicalSearchSizeProbe] = []
     internal var maxPhysicalSearchSizeProbesForTesting: Int?
     private let defaultMaxPhysicalSearchSizeProbes = 2
@@ -1076,7 +1123,37 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var activePhysicalSearchSizeProbeCountForTesting: Int {
         searchSizeProbeCapLock.lock()
         defer { searchSizeProbeCapLock.unlock() }
-        return activePhysicalSearchSizeProbesTotal
+        return activePhysicalSearchSizeProbesTotal + stalledPhysicalSearchSizeProbesTotal
+    }
+    private func tryAcquireSearchSizeProbeSlot(maxProbes: Int) -> Bool {
+        searchSizeProbeCapLock.lock()
+        defer { searchSizeProbeCapLock.unlock() }
+        guard activePhysicalSearchSizeProbesTotal < maxProbes && stalledPhysicalSearchSizeProbesTotal < maxProbes * 4 else {
+            return false
+        }
+        activePhysicalSearchSizeProbesTotal += 1
+        return true
+    }
+    private func retireSearchSizeProbeToStalled(_ probe: ActivePhysicalSearchSizeProbe) {
+        searchSizeProbeCapLock.lock()
+        if !probe.isRetiredToStalled && !probe.isPhysicallyFinished {
+            probe.isRetiredToStalled = true
+            activePhysicalSearchSizeProbesTotal = max(0, activePhysicalSearchSizeProbesTotal - 1)
+            stalledPhysicalSearchSizeProbesTotal += 1
+        }
+        searchSizeProbeCapLock.unlock()
+    }
+    private func finishSearchSizeProbeSlot(_ probe: ActivePhysicalSearchSizeProbe) {
+        searchSizeProbeCapLock.lock()
+        if !probe.isPhysicallyFinished {
+            probe.isPhysicallyFinished = true
+            if probe.isRetiredToStalled {
+                stalledPhysicalSearchSizeProbesTotal = max(0, stalledPhysicalSearchSizeProbesTotal - 1)
+            } else {
+                activePhysicalSearchSizeProbesTotal = max(0, activePhysicalSearchSizeProbesTotal - 1)
+            }
+        }
+        searchSizeProbeCapLock.unlock()
     }
     private var currentDocumentCanonicalPath: String?
     /// R41 F-09: Canonical path matching the currently committed WebView DOM identity.
@@ -2066,16 +2143,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 return
             }
             let maxCap = max(1, maxPhysicalReadingLimitProbesForTesting ?? defaultMaxPhysicalReadingLimitProbes)
-            readingLimitProbeCapLock.lock()
-            let admitted: Bool
-            if activePhysicalReadingLimitProbesTotal < maxCap {
-                activePhysicalReadingLimitProbesTotal += 1
-                admitted = true
-            } else {
-                admitted = false
-            }
-            readingLimitProbeCapLock.unlock()
-            guard admitted else {
+            guard tryAcquireReadingLimitProbeSlot(maxCap: maxCap) else {
                 finishRecheck(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))), nil)
                 return
             }
@@ -2085,9 +2153,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 startReadEpoch: capturedReadEpoch,
                 startSizeEpoch: capturedSizeEpoch
             )
+            probe.onAllWaitersRetired = { [weak self, weak probe] in
+                guard let self, let probe else { return }
+                self.retireReadingLimitProbeToStalled(probe)
+            }
             activePhysicalReadingLimitProbes.append(probe)
             probe.attachWaiter(ownerKey: "open-reading", token: recheckToken, timeout: timeoutSeconds, handler: finishRecheck)
-            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak probe] in
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let result = Result<UInt64, Error> {
                     if let revLookup {
                         return try revLookup(url)
@@ -2101,12 +2173,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
                 }
                 if let self {
-                    self.readingLimitProbeCapLock.lock()
-                    self.activePhysicalReadingLimitProbesTotal = max(0, self.activePhysicalReadingLimitProbesTotal - 1)
-                    self.readingLimitProbeCapLock.unlock()
+                    self.finishReadingLimitProbeSlot(probe)
                 }
                 DispatchQueue.main.async {
-                    guard let self, let probe else { return }
+                    guard let self else { return }
                     self.activePhysicalReadingLimitProbes.removeAll { $0 === probe }
                     probe.deliver(result, preDeliverySizeEpoch: self.previewSizeObservationEpoch)
                 }
@@ -2216,16 +2286,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         let maxCap = max(1, maxPhysicalReadingLimitProbesForTesting ?? defaultMaxPhysicalReadingLimitProbes)
-        readingLimitProbeCapLock.lock()
-        let admitted: Bool
-        if activePhysicalReadingLimitProbesTotal < maxCap {
-            activePhysicalReadingLimitProbesTotal += 1
-            admitted = true
-        } else {
-            admitted = false
-        }
-        readingLimitProbeCapLock.unlock()
-        guard admitted else {
+        guard tryAcquireReadingLimitProbeSlot(maxCap: maxCap) else {
             finish(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))), nil)
             return
         }
@@ -2235,9 +2296,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             startReadEpoch: capturedReadEpoch,
             startSizeEpoch: capturedSizeEpoch
         )
+        probe.onAllWaitersRetired = { [weak self, weak probe] in
+            guard let self, let probe else { return }
+            self.retireReadingLimitProbeToStalled(probe)
+        }
         activePhysicalReadingLimitProbes.append(probe)
         probe.attachWaiter(ownerKey: ownerKey, token: recheckToken, timeout: remainingTimeout, handler: finish)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak probe] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result<UInt64, Error> {
                 if let revLookup {
                     return try revLookup(url)
@@ -2251,12 +2316,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
             }
             if let self {
-                self.readingLimitProbeCapLock.lock()
-                self.activePhysicalReadingLimitProbesTotal = max(0, self.activePhysicalReadingLimitProbesTotal - 1)
-                self.readingLimitProbeCapLock.unlock()
+                self.finishReadingLimitProbeSlot(probe)
             }
             DispatchQueue.main.async {
-                guard let self, let probe else { return }
+                guard let self else { return }
                 self.activePhysicalReadingLimitProbes.removeAll { $0 === probe }
                 probe.deliver(result, preDeliverySizeEpoch: self.previewSizeObservationEpoch)
             }
@@ -4741,14 +4804,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         let maxProbes = max(1, maxPhysicalSearchSizeProbesForTesting ?? defaultMaxPhysicalSearchSizeProbes)
-        searchSizeProbeCapLock.lock()
-        guard activePhysicalSearchSizeProbesTotal < maxProbes else {
-            searchSizeProbeCapLock.unlock()
+        guard tryAcquireSearchSizeProbeSlot(maxProbes: maxProbes) else {
             finish(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))))
             return
         }
-        activePhysicalSearchSizeProbesTotal += 1
-        searchSizeProbeCapLock.unlock()
 
         let probe = ActivePhysicalSearchSizeProbe(
             docGen: capturedDocGen,
@@ -4757,6 +4816,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             startReadEpoch: startReadEpoch,
             startSizeEpoch: startSizeEpoch
         )
+        probe.onAllWaitersRetired = { [weak self, weak probe] in
+            guard let self, let probe else { return }
+            self.retireSearchSizeProbeToStalled(probe)
+        }
         probe.attachWaiter(token: recheckToken, timeout: timeoutSeconds, handler: finish)
         activePhysicalSearchSizeProbes.append(probe)
 
@@ -4774,9 +4837,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
             }
             if let self {
-                self.searchSizeProbeCapLock.lock()
-                self.activePhysicalSearchSizeProbesTotal = max(0, self.activePhysicalSearchSizeProbesTotal - 1)
-                self.searchSizeProbeCapLock.unlock()
+                self.finishSearchSizeProbeSlot(probe)
             }
             DispatchQueue.main.async {
                 if let self {
@@ -7797,16 +7858,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 return
             }
             let maxCap = max(1, maxPhysicalReadingLimitProbesForTesting ?? defaultMaxPhysicalReadingLimitProbes)
-            readingLimitProbeCapLock.lock()
-            let admitted: Bool
-            if activePhysicalReadingLimitProbesTotal < maxCap {
-                activePhysicalReadingLimitProbesTotal += 1
-                admitted = true
-            } else {
-                admitted = false
-            }
-            readingLimitProbeCapLock.unlock()
-            guard admitted else {
+            guard tryAcquireReadingLimitProbeSlot(maxCap: maxCap) else {
                 presentResolvedLinkFailure()
                 return
             }
@@ -7816,9 +7868,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 startReadEpoch: capturedReadEpoch,
                 startSizeEpoch: capturedSizeEpoch
             )
+            probe.onAllWaitersRetired = { [weak self, weak probe] in
+                guard let self, let probe else { return }
+                self.retireReadingLimitProbeToStalled(probe)
+            }
             activePhysicalReadingLimitProbes.append(probe)
             probe.attachWaiter(ownerKey: "link-recovery:\(recheckToken)", token: recheckToken, timeout: timeoutSeconds, handler: finishLinkSizeCheck)
-            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak probe] in
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let result = Result<UInt64, Error> {
                     if let revLookup {
                         return try revLookup(url)
@@ -7832,12 +7888,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
                 }
                 if let self {
-                    self.readingLimitProbeCapLock.lock()
-                    self.activePhysicalReadingLimitProbesTotal = max(0, self.activePhysicalReadingLimitProbesTotal - 1)
-                    self.readingLimitProbeCapLock.unlock()
+                    self.finishReadingLimitProbeSlot(probe)
                 }
                 DispatchQueue.main.async {
-                    guard let self, let probe else { return }
+                    guard let self else { return }
                     self.activePhysicalReadingLimitProbes.removeAll { $0 === probe }
                     probe.deliver(result, preDeliverySizeEpoch: self.previewSizeObservationEpoch)
                 }

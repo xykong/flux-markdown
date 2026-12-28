@@ -3775,3 +3775,103 @@ enum PreviewFileReader {
         return (decoded.text, truncated)
     }
 }
+
+/// Separates active logical probe admission from timed-out physical workers still blocked in the
+/// filesystem, preventing stalled mounted volumes from permanently starving healthy paths while
+/// enforcing a hard ceiling on quarantined physical workers (R51 Q-01).
+final class BoundedProbeAdmission: @unchecked Sendable {
+    final class Ticket: @unchecked Sendable {
+        fileprivate enum State { case active, retiredStalled, completed }
+        fileprivate var state: State = .active
+        fileprivate weak var owner: BoundedProbeAdmission?
+
+        fileprivate init(owner: BoundedProbeAdmission) {
+            self.owner = owner
+        }
+
+        /// Moves this ticket from active admission into the bounded stalled quarantine when its
+        /// logical deadline expires, freeing active admission for healthy callers at most once.
+        func markTimedOut() {
+            owner?.markTimedOut(self)
+        }
+
+        /// Releases whichever bucket (`active` or `retiredStalled`) this ticket occupies,
+        /// guaranteed at most once even under concurrent timeout and worker return.
+        func finishPhysicalWork() {
+            owner?.finishPhysicalWork(self)
+        }
+    }
+
+    private let condition = NSCondition()
+    private let maxActive: Int
+    private let maxStalledTotal: Int
+    private var activeCount = 0
+    private var stalledCount = 0
+
+    init(maxActive: Int, maxStalledTotal: Int? = nil) {
+        self.maxActive = max(1, maxActive)
+        self.maxStalledTotal = max(self.maxActive, maxStalledTotal ?? (self.maxActive * 4))
+    }
+
+    var counts: (active: Int, stalled: Int) {
+        condition.lock()
+        defer { condition.unlock() }
+        return (activeCount, stalledCount)
+    }
+
+    func tryAcquire() -> Ticket? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard activeCount < maxActive && stalledCount < maxStalledTotal else { return nil }
+        activeCount += 1
+        return Ticket(owner: self)
+    }
+
+    func acquire(until deadline: DispatchTime, isCancelled: () -> Bool = { false }) -> Ticket? {
+        condition.lock()
+        defer { condition.unlock() }
+        while true {
+            if isCancelled() { return nil }
+            if activeCount < maxActive && stalledCount < maxStalledTotal {
+                activeCount += 1
+                return Ticket(owner: self)
+            }
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            let deadlineNanos = deadline.uptimeNanoseconds
+            if nowNanos >= deadlineNanos {
+                return nil
+            }
+            let remainingSeconds = TimeInterval(deadlineNanos - nowNanos) / 1_000_000_000.0
+            let wakeDate = Date(timeIntervalSinceNow: min(remainingSeconds, 0.05))
+            _ = condition.wait(until: wakeDate)
+        }
+    }
+
+    fileprivate func markTimedOut(_ ticket: Ticket) {
+        condition.lock()
+        if ticket.state == .active {
+            ticket.state = .retiredStalled
+            activeCount = max(0, activeCount - 1)
+            stalledCount += 1
+            condition.broadcast()
+        }
+        condition.unlock()
+    }
+
+    fileprivate func finishPhysicalWork(_ ticket: Ticket) {
+        condition.lock()
+        switch ticket.state {
+        case .active:
+            ticket.state = .completed
+            activeCount = max(0, activeCount - 1)
+            condition.broadcast()
+        case .retiredStalled:
+            ticket.state = .completed
+            stalledCount = max(0, stalledCount - 1)
+            condition.broadcast()
+        case .completed:
+            break
+        }
+        condition.unlock()
+    }
+}
