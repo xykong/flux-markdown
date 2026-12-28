@@ -11,21 +11,73 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "RendererBundleSchemeHandler")
     private let rootDirectory: URL
     private let taskLock = NSLock()
-    private var activeTasks: [ObjectIdentifier: (token: UUID, timeoutWork: DispatchWorkItem?, ticket: BoundedProbeAdmission.Ticket?)] = [:]
-    /// Shared bounded admission pool across all handler instances (including WebView rebuilds)
-    /// with active/stalled quarantine and a serialized healthy reserve lane so stalled bundle
-    /// volumes cannot permanently starve healthy renderer loads (R42 F-13, R53 Q-04).
+    private var activeTasks: [ObjectIdentifier: (token: UUID, timeoutWork: DispatchWorkItem?, ticket: BundleReadAdmissionPool.Ticket?)] = [:]
+    /// Self-contained bounded admission pool shared across all handler instances (including WebView
+    /// rebuilds) with active/stalled quarantine and a serialized healthy reserve lane so stalled
+    /// bundle volumes cannot permanently starve healthy renderer loads (R42 F-13, R53 Q-04).
+    /// Kept strictly self-contained (zero cross-file Swift dependencies) so standalone probes
+    /// compiling `RendererBundleSchemeHandler.swift` directly always link cleanly.
     internal final class BundleReadAdmissionPool {
+        final class Ticket {
+            private let lock = NSLock()
+            private weak var pool: BundleReadAdmissionPool?
+            private let pathKey: String?
+            private let usesReserveLane: Bool
+            private var timedOut = false
+            private var finished = false
+
+            fileprivate init(pool: BundleReadAdmissionPool, pathKey: String?, usesReserveLane: Bool) {
+                self.pool = pool
+                self.pathKey = pathKey
+                self.usesReserveLane = usesReserveLane
+            }
+
+            func markTimedOut() {
+                lock.lock()
+                guard !timedOut, !finished else {
+                    lock.unlock()
+                    return
+                }
+                timedOut = true
+                let owner = pool
+                let key = pathKey
+                let reserve = usesReserveLane
+                lock.unlock()
+                owner?.transitionToStalled(pathKey: key, usesReserveLane: reserve)
+            }
+
+            func finishPhysicalWork() {
+                lock.lock()
+                guard !finished else {
+                    lock.unlock()
+                    return
+                }
+                let wasTimedOut = timedOut
+                finished = true
+                let owner = pool
+                let key = pathKey
+                let reserve = usesReserveLane
+                pool = nil
+                lock.unlock()
+                owner?.finishPhysical(wasTimedOut: wasTimedOut, pathKey: key, usesReserveLane: reserve)
+            }
+        }
+
         struct PendingRead {
             let key: ObjectIdentifier
             let token: UUID
             let pathKey: String
             weak var handler: RendererBundleSchemeHandler?
-            let work: (BoundedProbeAdmission.Ticket) -> Void
+            let work: (Ticket) -> Void
         }
         static let shared = BundleReadAdmissionPool(maxConcurrent: 4, maxStalledTotal: 16)
         private let lock = NSLock()
-        private let admission: BoundedProbeAdmission
+        private let maxActive: Int
+        private let maxStalledTotal: Int
+        private var activeCount = 0
+        private var stalledCount = 0
+        private var reserveActive = false
+        private var stalledByPath: [String: Int] = [:]
         private var pending: [PendingRead] = []
         private let ioQueue = DispatchQueue(
             label: "com.xykong.Markdown.RendererBundleScheme.IO",
@@ -34,7 +86,58 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         )
 
         init(maxConcurrent: Int, maxStalledTotal: Int? = nil) {
-            self.admission = BoundedProbeAdmission(maxActive: maxConcurrent, maxStalledTotal: maxStalledTotal)
+            let activeCap = max(1, maxConcurrent)
+            self.maxActive = activeCap
+            self.maxStalledTotal = max(activeCap, maxStalledTotal ?? (activeCap * 4))
+        }
+
+        private func tryAcquireLocked(pathKey: String?) -> Ticket? {
+            if let pathKey, (stalledByPath[pathKey] ?? 0) > 0 {
+                return nil
+            }
+            if activeCount < maxActive && (activeCount + stalledCount) < maxStalledTotal {
+                activeCount += 1
+                return Ticket(pool: self, pathKey: pathKey, usesReserveLane: false)
+            }
+            if let pathKey, !pathKey.isEmpty, (stalledByPath[pathKey] ?? 0) == 0,
+               !reserveActive, activeCount < maxActive, stalledCount > 0 {
+                reserveActive = true
+                return Ticket(pool: self, pathKey: pathKey, usesReserveLane: true)
+            }
+            return nil
+        }
+
+        fileprivate func transitionToStalled(pathKey: String?, usesReserveLane: Bool) {
+            lock.lock()
+            if usesReserveLane {
+                reserveActive = false
+            } else {
+                activeCount = max(0, activeCount - 1)
+            }
+            stalledCount += 1
+            if let pathKey {
+                stalledByPath[pathKey, default: 0] += 1
+            }
+            lock.unlock()
+        }
+
+        fileprivate func finishPhysical(wasTimedOut: Bool, pathKey: String?, usesReserveLane: Bool) {
+            lock.lock()
+            if wasTimedOut {
+                stalledCount = max(0, stalledCount - 1)
+                if let pathKey, let count = stalledByPath[pathKey] {
+                    if count <= 1 {
+                        stalledByPath.removeValue(forKey: pathKey)
+                    } else {
+                        stalledByPath[pathKey] = count - 1
+                    }
+                }
+            } else if usesReserveLane {
+                reserveActive = false
+            } else {
+                activeCount = max(0, activeCount - 1)
+            }
+            lock.unlock()
         }
 
         func enqueue(
@@ -42,11 +145,11 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             token: UUID,
             pathKey: String,
             handler: RendererBundleSchemeHandler,
-            work: @escaping (BoundedProbeAdmission.Ticket) -> Void
+            work: @escaping (Ticket) -> Void
         ) {
-            var immediate: (BoundedProbeAdmission.Ticket, (BoundedProbeAdmission.Ticket) -> Void)?
+            var immediate: (Ticket, (Ticket) -> Void)?
             lock.lock()
-            if let ticket = admission.tryAcquire(pathKey: pathKey) {
+            if let ticket = tryAcquireLocked(pathKey: pathKey) {
                 immediate = (ticket, work)
             } else {
                 pending.append(PendingRead(key: key, token: token, pathKey: pathKey, handler: handler, work: work))
@@ -57,7 +160,7 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             }
         }
 
-        func markTimedOut(_ ticket: BoundedProbeAdmission.Ticket) {
+        func markTimedOut(_ ticket: Ticket) {
             ticket.markTimedOut()
             drainPending()
         }
@@ -71,22 +174,23 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         var metricsForTesting: (active: Int, pending: Int) {
-            let c = admission.counts
             lock.lock()
+            let a = activeCount + (reserveActive ? 1 : 0)
             let p = pending.count
             lock.unlock()
-            return (c.active, p)
+            return (a, p)
         }
 
         var countsForTesting: (active: Int, stalled: Int, pending: Int) {
-            let c = admission.counts
             lock.lock()
+            let a = activeCount + (reserveActive ? 1 : 0)
+            let s = stalledCount
             let p = pending.count
             lock.unlock()
-            return (c.active, c.stalled, p)
+            return (a, s, p)
         }
 
-        private func dispatchWork(ticket: BoundedProbeAdmission.Ticket, work: @escaping (BoundedProbeAdmission.Ticket) -> Void) {
+        private func dispatchWork(ticket: Ticket, work: @escaping (Ticket) -> Void) {
             ioQueue.async { [weak self] in
                 defer {
                     ticket.finishPhysicalWork()
@@ -97,7 +201,7 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         private func drainPending() {
-            var toDispatch: [(BoundedProbeAdmission.Ticket, (BoundedProbeAdmission.Ticket) -> Void)] = []
+            var toDispatch: [(Ticket, (Ticket) -> Void)] = []
             lock.lock()
             var idx = 0
             while idx < pending.count {
@@ -106,7 +210,7 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
                     pending.remove(at: idx)
                     continue
                 }
-                if let ticket = admission.tryAcquire(pathKey: candidate.pathKey) {
+                if let ticket = tryAcquireLocked(pathKey: candidate.pathKey) {
                     pending.remove(at: idx)
                     toDispatch.append((ticket, candidate.work))
                 } else {
@@ -153,7 +257,7 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         return activeTasks[key]?.token == token
     }
 
-    private func attachTicket(_ ticket: BoundedProbeAdmission.Ticket, for key: ObjectIdentifier, token: UUID) -> Bool {
+    private func attachTicket(_ ticket: BundleReadAdmissionPool.Ticket, for key: ObjectIdentifier, token: UUID) -> Bool {
         taskLock.lock()
         defer { taskLock.unlock() }
         guard var entry = activeTasks[key], entry.token == token else { return false }
@@ -162,7 +266,7 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         return true
     }
 
-    private func claimTerminalDelivery(_ key: ObjectIdentifier, token: UUID) -> (claimed: Bool, ticket: BoundedProbeAdmission.Ticket?) {
+    private func claimTerminalDelivery(_ key: ObjectIdentifier, token: UUID) -> (claimed: Bool, ticket: BundleReadAdmissionPool.Ticket?) {
         taskLock.lock()
         defer { taskLock.unlock() }
         guard let entry = activeTasks[key], entry.token == token else { return (false, nil) }
