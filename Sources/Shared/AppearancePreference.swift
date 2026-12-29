@@ -564,13 +564,19 @@ public class AppearancePreference: ObservableObject {
             self.hasCachedSystemStyle = true
             self.localPrefsLock.unlock()
 
-            LocalizationManager.recordHydratedPersistedLaunchPreference(hydratedLaunchLang)
+            LocalizationManager.recordHydratedPersistedLaunchPreference(hydratedLaunchLang, defaults: self.localStore)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if !self.userEditedLanguageDuringBootstrap && !self.sharedStore.hasAuthoritativeDiskSnapshot {
                     self.lastObservedLanguage = hydratedLaunchLang
-                    LocalizationManager.reconcileDeferredLaunchPreference(hydratedLaunchLang)
+                    LocalizationManager.reconcileDeferredLaunchPreference(hydratedLaunchLang, defaults: self.localStore)
                 }
+                // R57 F-02: Publish a versioned local-preferences hydration event so host windows
+                // and Quick Look previews that opened with empty/default caches can re-apply saved
+                // frame, size, zoom, and system theme unless the user has already interacted.
+                self.localPreferencesHydrationRevision &+= 1
+                self.objectWillChange.send()
+                NotificationCenter.default.post(name: Self.localPreferencesHydratedNotification, object: self)
             }
 
             guard claim() else { return }
@@ -578,6 +584,25 @@ public class AppearancePreference: ObservableObject {
                 DispatchQueue.main.async(execute: completion)
             }
         }
+    }
+
+    /// Posted on the main thread once deferred local `UserDefaults` preferences (host frame,
+    /// Quick Look size/zoom/scroll, and system interface style) finish hydrating (R57 F-02).
+    public static let localPreferencesHydratedNotification = Notification.Name("AppearancePreference.localPreferencesHydrated")
+    /// Monotonic revision incremented on MainActor whenever deferred local preferences finish hydrating.
+    public private(set) var localPreferencesHydrationRevision: UInt64 = 0
+
+    /// True once deferred local preference caches have been populated from `localStore` (or when
+    /// local store I/O is non-deferred).
+    public var hasHydratedLocalPreferences: Bool {
+        if !deferLocalStoreIO { return true }
+        hostWindowFrameLock.lock()
+        let hostReady = hasCachedHostWindowFrame
+        hostWindowFrameLock.unlock()
+        localPrefsLock.lock()
+        let localReady = hasCachedQuickLookSize && hasCachedZoomLevel && hasCachedScrollPositions && hasCachedSystemStyle
+        localPrefsLock.unlock()
+        return hostReady && localReady
     }
 
     public var cachedSystemInterfaceStyle: String? {
@@ -874,7 +899,7 @@ public class AppearancePreference: ObservableObject {
         if sharedStore.hasAuthoritativeDiskSnapshot {
             return cachedUILanguage
         }
-        return LocalizationManager.persistedLaunchPreference()
+        return LocalizationManager.cachedPersistedLaunchPreference(defaults: localStore)
     }
 
     /// Starts the diagnostic history session using the first authoritative preference snapshot,

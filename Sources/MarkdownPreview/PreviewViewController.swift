@@ -3318,6 +3318,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             name: IncidentNotice.didChangeVisibilityNotification,
             object: self.view
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(localPreferencesDidHydrate(_:)),
+            name: AppearancePreference.localPreferencesHydratedNotification,
+            object: appearancePreferences
+        )
         installKeyDownMonitorIfNeeded()
         
         os_log("🔵 configuring WebView...", log: logger, type: .default)
@@ -4240,6 +4246,50 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var userInteractedReadingDocGen: Int = -1
     private var renderStartUserZoomRevisionForReading: UInt64 = 0
     internal var readingRestoreAppliedForTesting: ((ReadingSnapshot) -> Void)?
+
+    internal var localHydrationReappliedThemeForTesting: ((String) -> Void)?
+
+    /// R57 F-02: Re-applies deferred local Quick Look preferences (saved window size, zoom level,
+    /// and macOS system appearance) once off-main `UserDefaults` hydration finishes, strictly
+    /// preserving any user resize, zoom, or explicit session theme override performed beforehand.
+    @objc internal func localPreferencesDidHydrate(_ notification: Notification) {
+        if effectiveAppearanceMode == .system {
+            if isViewLoaded {
+                applySelectedAppearanceToView()
+            }
+            let hydratedTheme = currentThemeString()
+            if let hook = localHydrationReappliedThemeForTesting {
+                hook(hydratedTheme)
+            } else if isWebViewLoaded {
+                applyThemeToWebView()
+            }
+        }
+
+        if !didUserResizeSinceOpen {
+            if Self.shouldClearInvalidPersistedSize(appearancePreferences.quickLookSize) {
+                appearancePreferences.quickLookSize = nil
+            } else if let clampedSize = Self.clampPersistedSizeForRestore(appearancePreferences.quickLookSize) {
+                let targetScreen = getTargetScreen()
+                let constrainedSize = constrainSizeToScreen(clampedSize, screen: targetScreen)
+                preferredContentSize = NSSize(width: constrainedSize.width, height: constrainedSize.height)
+            }
+        }
+
+        if let activeWebView = webView,
+           activeWebView.userZoomRevision == renderStartUserZoomRevisionForReading,
+           appliedReadingSnapshotDocGen != documentGeneration {
+            let savedZoom = NativeMagnifyingWebView.initialReadingZoom(from: appearancePreferences)
+            if abs(activeWebView.readingZoom - savedZoom) > 0.001 {
+                if isWebViewLoaded {
+                    pendingZoomToApplyAfterHandshake = nil
+                    activeWebView.readingZoom = savedZoom
+                } else {
+                    pendingZoomToApplyAfterHandshake = savedZoom
+                    activeWebView.adoptReadingZoom(savedZoom)
+                }
+            }
+        }
+    }
 
     @objc private func readingJourneyDidChange(_ notification: Notification) {
         // R54 Q-03: If deferred ReadingJourneyStore hydration finishes after the first Quick Look

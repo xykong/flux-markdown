@@ -38,10 +38,24 @@ public enum LocalizationManager {
         return Locale.characterDirection(forLanguage: code) == .rightToLeft
     }
 
+    private final class LaunchPrefReadFlight {
+        let lock = NSLock()
+        var completed = false
+        var result: String = "system"
+        var semWaiters: [DispatchSemaphore] = []
+        var asyncWaiters: [(String) -> Void] = []
+    }
+
     private static let persistedLaunchPrefLock = NSLock()
-    private static var cachedPersistedLaunchPref: String?
-    private static var hasExplicitAppleLanguagesWrite = false
-    private static let persistedLaunchPrefIOQueue = DispatchQueue(label: "com.xykong.Markdown.LaunchLanguagePref", qos: .utility)
+    private static var cachedPersistedLaunchPrefByStore: [ObjectIdentifier: String] = [:]
+    private static var explicitWriteStores: Set<ObjectIdentifier> = []
+    private static var inFlightLaunchPrefReads: [ObjectIdentifier: LaunchPrefReadFlight] = [:]
+    private static let maxInFlightLaunchPrefReads = 4
+    private static let persistedLaunchPrefIOQueue = DispatchQueue(
+        label: "com.xykong.Markdown.LaunchLanguagePref",
+        qos: .utility,
+        attributes: .concurrent
+    )
 
     /// Injectable defaults backing store so tests can verify `bootstrap` / `bootstrapInProcess`
     /// without mutating `UserDefaults.standard` (B7-35).
@@ -61,8 +75,9 @@ public enum LocalizationManager {
         appleLanguagesReaderForTesting = nil
         resourceBundleProvider = { .main }
         persistedLaunchPrefLock.lock()
-        cachedPersistedLaunchPref = nil
-        hasExplicitAppleLanguagesWrite = false
+        cachedPersistedLaunchPrefByStore.removeAll()
+        explicitWriteStores.removeAll()
+        inFlightLaunchPrefReads.removeAll()
         persistedLaunchPrefLock.unlock()
         SwizzleBundleStorage.set(bundle: nil, language: nil)
     }
@@ -76,10 +91,11 @@ public enum LocalizationManager {
         }
     }
 
-    static func recordHydratedPersistedLaunchPreference(_ preference: String) {
+    static func recordHydratedPersistedLaunchPreference(_ preference: String, defaults: UserDefaults? = nil) {
+        let storeID = ObjectIdentifier(defaults ?? defaultsStore)
         persistedLaunchPrefLock.lock()
-        if !hasExplicitAppleLanguagesWrite {
-            cachedPersistedLaunchPref = preference
+        if !explicitWriteStores.contains(storeID) {
+            cachedPersistedLaunchPrefByStore[storeID] = preference
         }
         persistedLaunchPrefLock.unlock()
     }
@@ -87,9 +103,10 @@ public enum LocalizationManager {
     /// Reconciles the process launch preference and runtime sub-bundle after off-main
     /// `AppleLanguages` hydration completes during cold deferred startup without mutating
     /// persisted `AppleLanguages` (R55 Q-04).
-    static func reconcileDeferredLaunchPreference(_ preference: String) {
+    static func reconcileDeferredLaunchPreference(_ preference: String, defaults: UserDefaults? = nil) {
+        let storeID = ObjectIdentifier(defaults ?? defaultsStore)
         persistedLaunchPrefLock.lock()
-        let hadExplicitWrite = hasExplicitAppleLanguagesWrite
+        let hadExplicitWrite = explicitWriteStores.contains(storeID)
         persistedLaunchPrefLock.unlock()
         guard !hadExplicitWrite else { return }
         launchPreference = preference
@@ -98,9 +115,71 @@ public enum LocalizationManager {
         }
     }
 
+    private static func startOrJoinLaunchPrefRead(
+        for targetDefaults: UserDefaults,
+        semWaiter: DispatchSemaphore? = nil,
+        asyncWaiter: ((String) -> Void)? = nil
+    ) -> (cached: String?, flight: LaunchPrefReadFlight?) {
+        let storeID = ObjectIdentifier(targetDefaults)
+        persistedLaunchPrefLock.lock()
+        if let cached = cachedPersistedLaunchPrefByStore[storeID] {
+            persistedLaunchPrefLock.unlock()
+            return (cached, nil)
+        }
+        if let existing = inFlightLaunchPrefReads[storeID] {
+            existing.lock.lock()
+            if existing.completed {
+                let value = existing.result
+                existing.lock.unlock()
+                persistedLaunchPrefLock.unlock()
+                return (value, nil)
+            }
+            if let semWaiter { existing.semWaiters.append(semWaiter) }
+            if let asyncWaiter { existing.asyncWaiters.append(asyncWaiter) }
+            existing.lock.unlock()
+            persistedLaunchPrefLock.unlock()
+            return (nil, existing)
+        }
+        if inFlightLaunchPrefReads.count >= maxInFlightLaunchPrefReads {
+            persistedLaunchPrefLock.unlock()
+            return (nil, nil)
+        }
+        let flight = LaunchPrefReadFlight()
+        if let semWaiter { flight.semWaiters.append(semWaiter) }
+        if let asyncWaiter { flight.asyncWaiters.append(asyncWaiter) }
+        inFlightLaunchPrefReads[storeID] = flight
+        persistedLaunchPrefLock.unlock()
+
+        let reader = appleLanguagesReaderForTesting
+        persistedLaunchPrefIOQueue.async {
+            let langs = reader?(targetDefaults) ?? targetDefaults.stringArray(forKey: "AppleLanguages")
+            let normalized = normalizeAppleLanguages(langs)
+            recordHydratedPersistedLaunchPreference(normalized, defaults: targetDefaults)
+
+            persistedLaunchPrefLock.lock()
+            if inFlightLaunchPrefReads[storeID] === flight {
+                inFlightLaunchPrefReads.removeValue(forKey: storeID)
+            }
+            persistedLaunchPrefLock.unlock()
+
+            flight.lock.lock()
+            flight.result = normalized
+            flight.completed = true
+            let sems = flight.semWaiters
+            let callbacks = flight.asyncWaiters
+            flight.semWaiters.removeAll()
+            flight.asyncWaiters.removeAll()
+            flight.lock.unlock()
+
+            for sem in sems { sem.signal() }
+            for cb in callbacks { cb(normalized) }
+        }
+        return (nil, flight)
+    }
+
     /// Reads `AppleLanguages` once off the main thread under a bounded monotonic deadline,
-    /// caching the validated result for `persistedLaunchPreference()` so cold GUI startup
-    /// and bootstrap retries never block the main thread on `UserDefaults` (R55 Q-04).
+    /// caching the validated result per store so cold GUI startup and bootstrap retries never
+    /// perform synchronous main-thread `UserDefaults` I/O (R55 Q-04, R57 F-01/F-04).
     public static func hydratePersistedLaunchPreferenceAsync(
         defaults: UserDefaults? = nil,
         timeout: TimeInterval = 0.25,
@@ -120,38 +199,105 @@ public enum LocalizationManager {
             item?.cancel()
             return true
         }
-        let timer = DispatchWorkItem {
+        let deliver: (String) -> Void = { value in
             guard claim() else { return }
-            let fallback = persistedLaunchPreference()
             if let completion {
-                DispatchQueue.main.async { completion(fallback) }
+                DispatchQueue.main.async { completion(value) }
             }
+        }
+
+        let joined = startOrJoinLaunchPrefRead(for: targetDefaults, asyncWaiter: deliver)
+        if let cached = joined.cached {
+            deliver(cached)
+            return
+        }
+        guard joined.flight != nil else {
+            deliver(cachedPersistedLaunchPreference(defaults: targetDefaults))
+            return
+        }
+
+        let timer = DispatchWorkItem {
+            deliver(cachedPersistedLaunchPreference(defaults: targetDefaults))
         }
         settleLock.lock()
         watchdog = timer
         settleLock.unlock()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.02, timeout), execute: timer)
-
-        persistedLaunchPrefIOQueue.async {
-            let langs = appleLanguagesReaderForTesting?(targetDefaults) ?? targetDefaults.stringArray(forKey: "AppleLanguages")
-            let normalized = normalizeAppleLanguages(langs)
-            recordHydratedPersistedLaunchPreference(normalized)
-            guard claim() else { return }
-            if let completion {
-                DispatchQueue.main.async { completion(normalized) }
-            }
-        }
     }
 
-    /// Returns the cached `AppleLanguages` launch override populated by bounded off-main
-    /// hydration or explicit `applyAppleLanguages` writes without performing any synchronous
-    /// `UserDefaults` I/O on the main thread (R46 F-11, R55 Q-04).
-    public static func persistedLaunchPreference(defaults: UserDefaults? = nil) -> String {
-        _ = defaults
+    /// Awaits ONE bounded off-main `AppleLanguages` read for `defaults` (single-flight per store)
+    /// so cold GUI launch and explicit-store callers observe the saved language override before
+    /// AppKit/SwiftUI menus are constructed while remaining bounded if `cfprefsd` stalls (R57 F-01/F-04).
+    public static func hydratePersistedLaunchPreferenceSync(
+        defaults: UserDefaults? = nil,
+        timeout: TimeInterval = 0.2
+    ) -> String {
+        let targetDefaults = defaults ?? defaultsStore
+        let sem = DispatchSemaphore(value: 0)
+        let joined = startOrJoinLaunchPrefRead(for: targetDefaults, semWaiter: sem)
+        if let cached = joined.cached {
+            return cached
+        }
+        guard let flight = joined.flight else {
+            return cachedPersistedLaunchPreference(defaults: targetDefaults)
+        }
+        let waitResult = sem.wait(timeout: .now() + max(0.02, timeout))
+        if waitResult == .success {
+            flight.lock.lock()
+            let value = flight.result
+            flight.lock.unlock()
+            return value
+        }
+        flight.lock.lock()
+        flight.semWaiters.removeAll { $0 === sem }
+        flight.lock.unlock()
+        return cachedPersistedLaunchPreference(defaults: targetDefaults)
+    }
+
+    /// Purely in-memory cache lookup for `defaults` (never blocks or dispatches I/O).
+    static func cachedPersistedLaunchPreference(defaults: UserDefaults? = nil) -> String {
+        let storeID = ObjectIdentifier(defaults ?? defaultsStore)
         persistedLaunchPrefLock.lock()
-        let cached = cachedPersistedLaunchPref
+        let cached = cachedPersistedLaunchPrefByStore[storeID]
         persistedLaunchPrefLock.unlock()
         return cached ?? "system"
+    }
+
+    /// Resolves the cold GUI launch bootstrap language before `MarkdownApp.main()` constructs
+    /// menus: uses the authoritative shared preference when ready, otherwise waits boundedly
+    /// off-main for the persisted `AppleLanguages` override (R57 F-01).
+    static func resolveColdLaunchBootstrapLanguage(
+        preference: AppearancePreference,
+        defaults: UserDefaults? = nil,
+        timeout: TimeInterval = 0.2
+    ) -> String {
+        if preference.hasAuthoritativeDiskSnapshot {
+            return preference.bootstrapUILanguage
+        }
+        let targetDefaults = defaults ?? defaultsStore
+        let hydrated = hydratePersistedLaunchPreferenceSync(defaults: targetDefaults, timeout: timeout)
+        if preference.hasAuthoritativeDiskSnapshot {
+            return preference.bootstrapUILanguage
+        }
+        return hydrated
+    }
+
+    /// Returns the persisted `AppleLanguages` launch override for `defaults`.
+    /// When `defaults` is `nil`, returns the process-global cached value without blocking.
+    /// When an explicit `UserDefaults` store is supplied and not yet cached, performs one bounded
+    /// off-main single-flight read so isolated suites are honored instead of ignored (R55 Q-04, R57 F-04).
+    public static func persistedLaunchPreference(defaults: UserDefaults? = nil) -> String {
+        guard let explicitDefaults = defaults else {
+            return cachedPersistedLaunchPreference(defaults: nil)
+        }
+        let storeID = ObjectIdentifier(explicitDefaults)
+        persistedLaunchPrefLock.lock()
+        let cached = cachedPersistedLaunchPrefByStore[storeID]
+        persistedLaunchPrefLock.unlock()
+        if let cached {
+            return cached
+        }
+        return hydratePersistedLaunchPreferenceSync(defaults: explicitDefaults, timeout: 0.15)
     }
 
     /// Install the bundle subclass, persist `AppleLanguages` so AppKit /
@@ -164,7 +310,7 @@ public enum LocalizationManager {
     /// without clearing it or performing synchronous `UserDefaults` I/O so subsequent async
     /// bootstrap can reconcile cleanly (R46 F-11, R55 Q-04).
     public static func bootstrap(initialPreference: String, preservePersistedOverride: Bool = false) {
-        let effectiveInitial = preservePersistedOverride ? persistedLaunchPreference() : initialPreference
+        let effectiveInitial = preservePersistedOverride ? cachedPersistedLaunchPreference() : initialPreference
         if !didBootstrap {
             didBootstrap = true
             launchPreference = effectiveInitial
@@ -194,9 +340,10 @@ public enum LocalizationManager {
     public static func applyAppleLanguages(for preference: String, defaults: UserDefaults? = nil) {
         let key = "AppleLanguages"
         let targetDefaults = defaults ?? defaultsStore
+        let storeID = ObjectIdentifier(targetDefaults)
         persistedLaunchPrefLock.lock()
-        cachedPersistedLaunchPref = preference
-        hasExplicitAppleLanguagesWrite = true
+        cachedPersistedLaunchPrefByStore[storeID] = preference
+        explicitWriteStores.insert(storeID)
         persistedLaunchPrefLock.unlock()
         if let dir = lprojName(for: preference) {
             targetDefaults.set([dir], forKey: key)

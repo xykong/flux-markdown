@@ -199,12 +199,15 @@ case .registerOnly:
     }
 
 case .gui:
-    // R42 Host F-09, R46 F-11 & F-12, R51 Host F-01: Preserve the persisted `AppleLanguages`
-    // launch override while the deferred shared preference store is still uninitialized, avoid
-    // synchronous persistent-domain reads on cold launch, and refresh environment domains off-main
-    // under a bounded deadline so a slow preferences daemon never stalls GUI startup.
+    // R42 Host F-09, R46 F-11 & F-12, R51 Host F-01, R57 F-01: Await one bounded off-main
+    // `AppleLanguages` hydration before creating the SwiftUI/AppKit application so launch-time
+    // menus honor a persisted language override without blocking indefinitely if `cfprefsd` stalls.
     let preference = AppearancePreference.shared
-    let initialLanguage = preference.bootstrapUILanguage
+    let initialLanguage = LocalizationManager.resolveColdLaunchBootstrapLanguage(
+        preference: preference,
+        defaults: .standard,
+        timeout: 0.2
+    )
     LocalizationManager.bootstrap(
         initialPreference: initialLanguage,
         preservePersistedOverride: !preference.hasAuthoritativeDiskSnapshot

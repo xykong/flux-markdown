@@ -464,6 +464,7 @@ struct WindowAccessor: NSViewRepresentable {
             let preAttachFrame = Self.takePreAttachSearchFrame(for: window)
 
             let startupPhase: Coordinator.StartupPhase
+            var awaitingLocalFrameHydration = false
             let cachedCanon = latestURL.flatMap { Self.cachedCanonicalPath(for: window, url: $0) }
             if let latestURL, let frame = Self.applyPendingSearchPlacement(to: window, for: latestURL, canonicalPath: cachedCanon, allowBlockingSymlinkResolution: false, ownerID: coordinator.attachmentID) {
                 startupPhase = .restoring(targetFrame: frame)
@@ -487,13 +488,19 @@ struct WindowAccessor: NSViewRepresentable {
                     Self.applyDefaultFrame(to: window)
                 }
             } else {
+                awaitingLocalFrameHydration = !AppearancePreference.shared.hasHydratedLocalPreferences
                 startupPhase = .applyingDefault
                 Self.applyDefaultFrame(to: window)
             }
             // Capture the active frame version owned by this attachment so close/dismantle cancels
             // only this coordinator's delayed reapplications without breaking a newer owner (H11-34).
             let attachedFrameVersion = Self.frameVersions.object(forKey: window)
-            coordinator.monitor(window: window, startupPhase: startupPhase, ownedFrameVersion: attachedFrameVersion)
+            coordinator.monitor(
+                window: window,
+                startupPhase: startupPhase,
+                ownedFrameVersion: attachedFrameVersion,
+                awaitingLocalFrameHydration: awaitingLocalFrameHydration
+            )
             if let latestURL, cachedCanon == nil {
                 Self.scheduleAsyncPlacementLookupIfNeeded(for: window, url: latestURL, coordinator: coordinator)
             }
@@ -821,6 +828,11 @@ struct WindowAccessor: NSViewRepresentable {
         private var frameBeforeScreenMove: CGRect?
         private var screenBeforeMoveID: UInt32?
         private var isRestoringCrossScreenSize = false
+        /// R57 F-02: Tracks whether this window fell back to the default frame before deferred
+        /// local `UserDefaults` hydration completed, and whether the user manually moved/resized it.
+        private var awaitingLocalFrameHydration = false
+        private var didUserAdjustFrame = false
+        private var observedPreferences: AppearancePreference = .shared
         
         deinit {
             stopMonitoring()
@@ -854,23 +866,83 @@ struct WindowAccessor: NSViewRepresentable {
             frameBeforeScreenMove = nil
             screenBeforeMoveID = nil
             isRestoringCrossScreenSize = false
+            awaitingLocalFrameHydration = false
+            didUserAdjustFrame = false
             window = nil
         }
+
+        /// R57 F-02: Re-applies the hydrated `hostWindowFrame` once after deferred local preference
+        /// hydration completes, strictly guarding against overwriting any user interaction, full-screen,
+        /// multi-tab, or search-placement frame.
+        @discardableResult
+        func applyHydratedHostWindowFrameIfEligible(
+            preferences: AppearancePreference? = nil,
+            visibleFramesProvider: (() -> [CGRect])? = nil
+        ) -> Bool {
+            let prefs = preferences ?? observedPreferences
+            guard awaitingLocalFrameHydration,
+                  !didUserAdjustFrame,
+                  let window,
+                  !window.inLiveResize,
+                  !WindowAccessor.isInFullScreenContext(window),
+                  !WindowAccessor.isInMultiTabGroup(window),
+                  WindowAccessor.deferredSearchPlacements.object(forKey: window) == nil,
+                  WindowAccessor.retiredPlacementSequence(for: window, store: .shared) == 0 else {
+                awaitingLocalFrameHydration = false
+                return false
+            }
+            awaitingLocalFrameHydration = false
+            guard let savedFrame = prefs.hostWindowFrame else { return false }
+            let visibleFrames = visibleFramesProvider?() ?? WindowAccessor.currentVisibleFrames()
+            guard WindowAccessor.isFrameRestorable(savedFrame, visibleFrames: visibleFrames) else {
+                prefs.hostWindowFrame = nil
+                return false
+            }
+            WindowAccessor.applyFrameApplications(to: window, targetFrame: savedFrame, visibleFrames: visibleFrames)
+            adoptOwnedFrameVersion(WindowAccessor.frameVersions.object(forKey: window))
+            startupPhase = .restoring(targetFrame: savedFrame)
+            let settleDelay = WindowAccessor.startupPersistenceSettlementDelayForTesting ?? 1.0
+            settleStartupPersistenceGate(after: settleDelay, for: window, epoch: attachmentEpoch)
+            return true
+        }
         
-        func monitor(window: NSWindow, startupPhase: StartupPhase, ownedFrameVersion: NSUUID? = nil) {
+        func monitor(
+            window: NSWindow,
+            startupPhase: StartupPhase,
+            ownedFrameVersion: NSUUID? = nil,
+            awaitingLocalFrameHydration: Bool = false,
+            preferences: AppearancePreference = .shared
+        ) {
             stopMonitoring()
             attachmentEpoch &+= 1
             self.window = window
             self.ownedFrameVersion = ownedFrameVersion ?? WindowAccessor.frameVersions.object(forKey: window)
             self.startupPhase = startupPhase
+            self.awaitingLocalFrameHydration = awaitingLocalFrameHydration
+            self.didUserAdjustFrame = false
+            self.observedPreferences = preferences
             self.lastScreenID = WindowAccessor.screenIdentifier(for: window.screen)
             WindowAccessor.adoptDeferredSearchPlacementOwner(attachmentID, for: window, fileURL: currentFileURL)
             
             let center = NotificationCenter.default
+
+            if awaitingLocalFrameHydration {
+                observers.append(center.addObserver(
+                    forName: AppearancePreference.localPreferencesHydratedNotification,
+                    object: preferences,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        _ = self?.applyHydratedHostWindowFrameIfEligible(preferences: preferences)
+                    }
+                })
+            }
             
             observers.append(center.addObserver(forName: NSWindow.willStartLiveResizeNotification, object: window, queue: .main) { [weak self, weak window] _ in
                 MainActor.assumeIsolated {
                     guard let self, let window else { return }
+                    self.didUserAdjustFrame = true
+                    self.awaitingLocalFrameHydration = false
                     WindowAccessor.recordUserPlacementInteraction(for: window)
                     self.startupPhase = .settled
                 }
@@ -881,6 +953,8 @@ struct WindowAccessor: NSViewRepresentable {
                     if let window {
                         WindowAccessor.recordUserPlacementInteraction(for: window)
                     }
+                    self?.didUserAdjustFrame = true
+                    self?.awaitingLocalFrameHydration = false
                     self?.startupPhase = .settled
                     self?.saveFrame()
                 }
@@ -899,6 +973,8 @@ struct WindowAccessor: NSViewRepresentable {
                 MainActor.assumeIsolated {
                     guard let self, let window else { return }
                     if !WindowAccessor.isProgrammaticFrameChange(for: window) && !self.isRestoringCrossScreenSize {
+                        self.didUserAdjustFrame = true
+                        self.awaitingLocalFrameHydration = false
                         WindowAccessor.recordUserPlacementInteraction(for: window)
                         self.startupPhase = .settled
                     }

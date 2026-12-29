@@ -398,48 +398,115 @@ public class SharedPreferenceStore {
         self.init(fileURL: url, alwaysReload: alwaysReload, deferInitialDiskLoad: deferInitialDiskLoad)
     }
 
+    private final class ReadOnlySnapshotFlight {
+        let lock = NSLock()
+        var completed = false
+        var result: [String: Any] = [:]
+        var waiters: [DispatchSemaphore] = []
+    }
+
     private static let readOnlySnapshotQueue = DispatchQueue(
         label: "com.xykong.Markdown.SharedPreferenceStore.ReadOnly",
         qos: .utility,
         attributes: .concurrent
     )
-    /// Optional test seams for bounded read-only CLI preference snapshot lookups (R53 Host F-02).
+    private static let readOnlySnapshotStateLock = NSLock()
+    private static var inFlightReadOnlySnapshots: [String: ReadOnlySnapshotFlight] = [:]
+    /// Maximum number of distinct stalled read-only snapshot URLs allowed to occupy background
+    /// utility workers simultaneously (R57 F-03).
+    static let maxInFlightReadOnlySnapshots = 2
+    /// Optional test seams for bounded read-only CLI preference snapshot lookups (R53 Host F-02, R57 F-03).
     static var readOnlySnapshotTimeoutForTesting: TimeInterval?
     static var readOnlySnapshotReaderForTesting: ((URL) -> [String: Any])?
+    static func resetReadOnlySnapshotPoolForTesting() {
+        readOnlySnapshotStateLock.lock()
+        inFlightReadOnlySnapshots.removeAll()
+        readOnlySnapshotStateLock.unlock()
+    }
+    static var inFlightReadOnlySnapshotCountForTesting: Int {
+        readOnlySnapshotStateLock.lock()
+        defer { readOnlySnapshotStateLock.unlock() }
+        return inFlightReadOnlySnapshots.count
+    }
 
     /// Reads an existing shared-preferences plist snapshot WITHOUT creating directories,
-    /// acquiring write locks, or running App Group migration, bounded by `timeout` on a
-    /// background utility queue so stalled storage can never hang non-export CLI modes (B7-33, R53 H-02).
+    /// acquiring write locks, or running App Group migration, using single-flight admission per URL
+    /// and a bounded worker cap so bursts of timed-out calls never accumulate blocked workers (B7-33, R53 H-02, R57 F-03).
     public static func readOnlySnapshot(from fileURL: URL? = nil, timeout: TimeInterval? = nil) -> [String: Any] {
         let targetURL = fileURL ?? defaultFileURL()
+        let key = targetURL.standardizedFileURL.path
         let effectiveTimeout = max(0.03, timeout ?? readOnlySnapshotTimeoutForTesting ?? 0.75)
         let customReader = readOnlySnapshotReaderForTesting
         let done = DispatchSemaphore(value: 0)
-        let boxLock = NSLock()
-        var result: [String: Any] = [:]
 
-        readOnlySnapshotQueue.async {
-            let loaded: [String: Any]
-            if let customReader {
-                loaded = customReader(targetURL)
-            } else if FileManager.default.fileExists(atPath: targetURL.path),
-                      case .valid(let dict, _) = loadValidatedSnapshot(from: targetURL) {
-                loaded = dict
-            } else {
-                loaded = [:]
+        let flight: ReadOnlySnapshotFlight
+        var shouldStartReader = false
+
+        readOnlySnapshotStateLock.lock()
+        if let existing = inFlightReadOnlySnapshots[key] {
+            existing.lock.lock()
+            if existing.completed {
+                let loaded = existing.result
+                existing.lock.unlock()
+                readOnlySnapshotStateLock.unlock()
+                return loaded
             }
-            boxLock.lock()
-            result = loaded
-            boxLock.unlock()
-            done.signal()
+            existing.waiters.append(done)
+            existing.lock.unlock()
+            flight = existing
+            readOnlySnapshotStateLock.unlock()
+        } else if inFlightReadOnlySnapshots.count >= maxInFlightReadOnlySnapshots {
+            readOnlySnapshotStateLock.unlock()
+            return [:]
+        } else {
+            let created = ReadOnlySnapshotFlight()
+            created.waiters.append(done)
+            inFlightReadOnlySnapshots[key] = created
+            flight = created
+            shouldStartReader = true
+            readOnlySnapshotStateLock.unlock()
+        }
+
+        if shouldStartReader {
+            readOnlySnapshotQueue.async {
+                let loaded: [String: Any]
+                if let customReader {
+                    loaded = customReader(targetURL)
+                } else if FileManager.default.fileExists(atPath: targetURL.path),
+                          case .valid(let dict, _) = loadValidatedSnapshot(from: targetURL) {
+                    loaded = dict
+                } else {
+                    loaded = [:]
+                }
+
+                readOnlySnapshotStateLock.lock()
+                if inFlightReadOnlySnapshots[key] === flight {
+                    inFlightReadOnlySnapshots.removeValue(forKey: key)
+                }
+                readOnlySnapshotStateLock.unlock()
+
+                flight.lock.lock()
+                flight.result = loaded
+                flight.completed = true
+                let waiters = flight.waiters
+                flight.waiters.removeAll()
+                flight.lock.unlock()
+
+                for waiter in waiters {
+                    waiter.signal()
+                }
+            }
         }
 
         guard done.wait(timeout: .now() + effectiveTimeout) == .success else {
+            flight.lock.lock()
+            flight.waiters.removeAll { $0 === done }
+            flight.lock.unlock()
             return [:]
         }
-        boxLock.lock()
-        defer { boxLock.unlock() }
-        return result
+        flight.lock.lock()
+        defer { flight.lock.unlock() }
+        return flight.result
     }
 
     /// Creates a store backed by a specific file URL (for testing).
