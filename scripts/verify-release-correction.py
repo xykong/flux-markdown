@@ -28,8 +28,16 @@ RELEASE_METADATA_FIELDS = (
 )
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def _atomic_write_text(dest: Path, text: str) -> None:
-    """B-02: Write UTF-8 text atomically via temp file + fsync + replace."""
+    """B-02 & R55 B-01: Write UTF-8 text atomically via temp file + fsync + replace + parent-dir fsync."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
     try:
@@ -44,6 +52,7 @@ def _atomic_write_text(dest: Path, text: str) -> None:
         except OSError:
             pass
         raise
+    _fsync_dir(dest.parent)
 
 
 def _require_positive_release_id(release: dict, label: str) -> int:

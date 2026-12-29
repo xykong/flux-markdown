@@ -1226,9 +1226,18 @@ def validate_default_git_index(repo_dir: str | Path, *, env: dict[str, str] | No
     return default_idx
 
 
-def _record_displaced_index_cleanup(lock_path: Path, displaced_identity: tuple[int, int], reason: str, marker_hint: str | Path | None) -> Path | None:
-    """B32-13: Persist a cleanup record when a displaced old Git index cannot be unlinked from
-    `index.lock` after a Darwin RENAME_SWAP."""
+def _fsync_dir_checked(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _record_displaced_index_cleanup(lock_path: Path, displaced_identity: tuple[int, int], reason: str, marker_hint: str | Path | None) -> Path:
+    """B32-13 & R55 B-03: Persist a cleanup record durably (including parent-directory fsync)
+    when a displaced old Git index cannot be unlinked from `index.lock` after a Darwin
+    RENAME_SWAP, failing closed if the cleanup record or directory sync cannot be persisted."""
     rec_path = lock_path.parent / f".{lock_path.name}.displaced-cleanup.json"
     payload = json.dumps(
         {
@@ -1241,23 +1250,21 @@ def _record_displaced_index_cleanup(lock_path: Path, displaced_identity: tuple[i
         indent=2,
         sort_keys=True,
     ) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=f".{rec_path.name}.", suffix=".tmp", dir=str(rec_path.parent))
     try:
-        fd, tmp = tempfile.mkstemp(prefix=f".{rec_path.name}.", suffix=".tmp", dir=str(rec_path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, rec_path)
+    except BaseException:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, rec_path)
-            return rec_path
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except OSError:
-        return None
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir_checked(rec_path.parent)
+    return rec_path
 
 
 def _publish_owned_lock_over_index(
@@ -1401,13 +1408,28 @@ def _publish_owned_lock_over_index(
                 # Verified: `index_path` now holds our exact `lock_identity`! Remove displaced old index
                 # ONLY if `lock_path` still holds `orig_idx_id`. Handle missing path separately from
                 # read/unlink errors so a surviving displaced index at `index.lock` NEVER retires the
-                # sync journal silently (B32-13)!
+                # sync journal silently (B32-13), and fsync the index parent directory before returning
+                # success so the published entry is crash-durable (R55 B-03)!
                 try:
                     disp_st = os.lstat(lock_path)
                 except FileNotFoundError:
+                    try:
+                        _fsync_dir_checked(index_path.parent)
+                    except OSError as sync_err:
+                        sys.stderr.write(
+                            f"❌ Published Git index at {index_path}, but parent directory fsync failed ({sync_err}){hint}.\n"
+                        )
+                        return False
                     return True
                 except OSError as stat_err:
-                    rec_p = _record_displaced_index_cleanup(lock_path, orig_idx_id, f"lstat failed: {stat_err}", marker_hint)
+                    try:
+                        rec_p = _record_displaced_index_cleanup(lock_path, orig_idx_id, f"lstat failed: {stat_err}", marker_hint)
+                    except OSError as rec_err:
+                        sys.stderr.write(
+                            f"❌ Published new Git index, failed to inspect displaced {lock_path} ({stat_err}), "
+                            f"AND failed to persist cleanup record ({rec_err}){hint}.\n"
+                        )
+                        return False
                     sys.stderr.write(
                         f"❌ Published new Git index, but could not inspect displaced old index at {lock_path} "
                         f"(expected displaced identity={orig_idx_id}: {stat_err}); "
@@ -1420,18 +1442,36 @@ def _publish_owned_lock_over_index(
                             raise OSError(errno.EIO, "Injected displaced index.lock unlink failure")
                         os.unlink(lock_path)
                     except FileNotFoundError:
-                        return True
+                        pass
                     except OSError as unlink_err:
-                        rec_p = _record_displaced_index_cleanup(lock_path, orig_idx_id, f"unlink failed: {unlink_err}", marker_hint)
+                        try:
+                            rec_p = _record_displaced_index_cleanup(lock_path, orig_idx_id, f"unlink failed: {unlink_err}", marker_hint)
+                        except OSError as rec_err:
+                            sys.stderr.write(
+                                f"❌ Published new Git index, failed to remove displaced {lock_path} ({unlink_err}), "
+                                f"AND failed to persist cleanup record ({rec_err}){hint}.\n"
+                            )
+                            return False
                         sys.stderr.write(
                             f"❌ Published new Git index, but failed to remove displaced old index at {lock_path} "
                             f"(displaced identity={orig_idx_id}: {unlink_err}); remove {lock_path} only after "
                             f"confirming its dev:ino matches {orig_idx_id} (cleanup record={rec_p}){hint}.\n"
                         )
                         return False
+                try:
+                    _fsync_dir_checked(index_path.parent)
+                except OSError as sync_err:
+                    sys.stderr.write(
+                        f"❌ Published Git index at {index_path}, but parent directory fsync failed ({sync_err}){hint}.\n"
+                    )
+                    return False
                 return True
-        except OSError:
-            pass
+        except OSError as swap_err:
+            if used_checked_swap:
+                sys.stderr.write(
+                    f"❌ Git index publication failed after Darwin RENAME_SWAP ({swap_err}){hint}.\n"
+                )
+                return False
 
     if not used_checked_swap:
         if not _verify_lock_path_identity():
@@ -1440,6 +1480,13 @@ def _publish_owned_lock_over_index(
             )
             return False
         os.replace(lock_path, index_path)
+        try:
+            _fsync_dir_checked(index_path.parent)
+        except OSError as sync_err:
+            sys.stderr.write(
+                f"❌ Published Git index at {index_path}, but parent directory fsync failed ({sync_err}){hint}.\n"
+            )
+            return False
     return True
 
 
@@ -1741,14 +1788,14 @@ def advance_branch_ref_checked(
                     ref_slot[0] = (None, ref_slot[0][1])
             finally:
                 _ref_defer_depth[0] -= 1
+            # R55 B-04: Parent-directory fsync is mandatory for branch-ref crash durability;
+            # fail closed on EIO/ENOSPC instead of swallowing OSError and reporting success!
             try:
-                dfd = os.open(str(ref_path.parent), os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-            except OSError:
-                pass
+                _fsync_dir_checked(ref_path.parent)
+            except OSError as sync_exc:
+                raise RuntimeError(
+                    f"Advanced {expected_branch_ref} to {new_commit[:12]}, but parent directory fsync failed ({sync_exc})"
+                ) from sync_exc
 
             # Best-effort Git reflog update matching Git's format while still holding HEAD.lock.
             ident_res = subprocess.run(

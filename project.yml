@@ -72,6 +72,7 @@ targets:
       - name: Strip Host-Only Typst WASM & Fonts from QuickLook Extension
         basedOnDependencyAnalysis: false
         script: |
+          set -euo pipefail
           RESOURCES_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
           if [ -L "$RESOURCES_DIR" ] || [ ! -d "$RESOURCES_DIR" ]; then
             echo "error: QuickLook Resources directory is missing or symlinked: $RESOURCES_DIR" >&2
@@ -106,13 +107,45 @@ targets:
             exit 1
           fi
           for ASSETS_DIR in "${FOUND_ROOTS[@]}"; do
+            # R55 B-02: Reject any symlink matching host-only Typst assets BEFORE stripping,
+            # delete matching regular files with checked exit status, and verify zero host-only
+            # entries (of any file type) survive afterward.
+            SYMLINK_HITS="$(find "$ASSETS_DIR" -type l \( \
+              -name 'typst_ts_*_bg-*.wasm' -o \
+              -name 'NewCM*.otf' -o \
+              -name 'typst-native-*.js' -o \
+              -name 'wasm-pack-shim-*.js' \
+            \) -print)"
+            if [ -n "$SYMLINK_HITS" ]; then
+              echo "error: Symlinked host-only QuickLook asset(s) are forbidden:" >&2
+              printf '%s\n' "$SYMLINK_HITS" >&2
+              exit 1
+            fi
             find "$ASSETS_DIR" -type f \( \
               -name 'typst_ts_*_bg-*.wasm' -o \
               -name 'NewCM*.otf' -o \
               -name 'typst-native-*.js' -o \
               -name 'wasm-pack-shim-*.js' \
             \) -delete
+            SURVIVING_HITS="$(find "$ASSETS_DIR" \( \
+              -name 'typst_ts_*_bg-*.wasm' -o \
+              -name 'NewCM*.otf' -o \
+              -name 'typst-native-*.js' -o \
+              -name 'wasm-pack-shim-*.js' \
+            \) -print)"
+            if [ -n "$SURVIVING_HITS" ]; then
+              echo "error: Host-only Typst asset(s) survived QuickLook strip:" >&2
+              printf '%s\n' "$SURVIVING_HITS" >&2
+              exit 1
+            fi
           done
+          CLOSURE_SCRIPT="${SRCROOT}/scripts/issue64/asset-closure.py"
+          if [ ! -f "$CLOSURE_SCRIPT" ] || [ -L "$CLOSURE_SCRIPT" ]; then
+            echo "error: Missing QuickLook asset-closure verifier: $CLOSURE_SCRIPT" >&2
+            exit 1
+          fi
+          PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B "$CLOSURE_SCRIPT" \
+            --extension-bundle "${TARGET_BUILD_DIR}/${WRAPPER_NAME}" >/dev/null
 
   SearchLauncher:
     type: xpc-service

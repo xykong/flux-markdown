@@ -920,6 +920,7 @@ ensure_ql_user_commit_state_initialized() {
             $fh->flush() and defined($fh->sync()) or die "commit state fsync failed: $!\n";
             close($fh) or die "commit state close failed: $!\n";
             rename($tmp, $path) or do { unlink($tmp); die "commit state rename failed: $!\n"; };
+            { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($path), Fcntl::O_RDONLY()) or die "commit state dir open failed: $!\n"; defined($dfh->sync()) or die "commit state dir sync failed: $!\n"; close($dfh) or die "commit state dir close failed: $!\n"; }
             open(my $v, "<:raw", $path) or die "commit state readback open failed: $!\n";
             my $rb = do { local $/; <$v> };
             close($v);
@@ -980,6 +981,7 @@ record_ql_user_pending_commit() {
         $fh->flush() and defined($fh->sync()) or die "pending commit fsync failed: $!\n";
         close($fh) or die "pending commit close failed: $!\n";
         rename($tmp, $path) or do { unlink($tmp); die "pending commit rename failed: $!\n"; };
+        { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($path), Fcntl::O_RDONLY()) or die "pending commit dir open failed: $!\n"; defined($dfh->sync()) or die "pending commit dir sync failed: $!\n"; close($dfh) or die "pending commit dir close failed: $!\n"; }
         open(my $v, "<:raw", $path) or die "pending commit readback open failed: $!\n";
         my $rb = do { local $/; <$v> };
         close($v);
@@ -1010,6 +1012,7 @@ clear_ql_user_pending_commit() {
         $fh->flush() and defined($fh->sync()) or exit 1;
         close($fh) or exit 1;
         rename($tmp, $path) or do { unlink($tmp); exit 1; };
+        { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($path), Fcntl::O_RDONLY()) or exit 1; defined($dfh->sync()) or exit 1; close($dfh) or exit 1; }
     ' -- "$ql_user_commit_state_file" "$tx_id" 2>/dev/null || true
 }
 
@@ -1160,6 +1163,7 @@ reconcile_ql_user_pending_commit() {
         $fh->flush() and defined($fh->sync()) or die "reconcile commit state fsync failed: $!\n";
         close($fh) or die "reconcile commit state close failed: $!\n";
         rename($tmp, $path) or do { unlink($tmp); die "reconcile commit state rename failed: $!\n"; };
+        { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($path), Fcntl::O_RDONLY()) or die "reconcile commit state dir open failed: $!\n"; defined($dfh->sync()) or die "reconcile commit state dir sync failed: $!\n"; close($dfh) or die "reconcile commit state dir close failed: $!\n"; }
         open(my $v, "<:raw", $path) or die "reconcile commit state readback open failed: $!\n";
         my $rb = do { local $/; <$v> };
         close($v);
@@ -1269,6 +1273,7 @@ advance_ql_user_commit_seq() {
         $fh->flush() and defined($fh->sync()) or die "commit state fsync failed: $!\n";
         close($fh) or die "commit state close failed: $!\n";
         rename($tmp, $path) or do { unlink($tmp); die "commit state rename failed: $!\n"; };
+        { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($path), Fcntl::O_RDONLY()) or die "commit state dir open failed: $!\n"; defined($dfh->sync()) or die "commit state dir sync failed: $!\n"; close($dfh) or die "commit state dir close failed: $!\n"; }
         open(my $v, "<:raw", $path) or die "commit state readback open failed: $!\n";
         my $rb = do { local $/; <$v> };
         close($v);
@@ -1462,6 +1467,7 @@ remove_verified_bundle_quarantined() {
         $fh->flush() and defined($fh->sync()) or exit 1;
         close($fh) or exit 1;
         rename($tmp, $jpath) or do { unlink($tmp); exit 1; };
+        { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($jpath), Fcntl::O_RDONLY()) or exit 1; defined($dfh->sync()) or exit 1; close($dfh) or exit 1; }
     ' -- "$quarantine_journal_file" "$qdir" "$qdir_id" "$base_name" "$expected_id" "$parent_dir" "$parent_real_id" "$cur_uid_q"; then
         rmdir "$qdir" 2>/dev/null || true
         printf 'Failed to persist quarantine cleanup record for %s; preserving untouched.\n' "$bundle_path" >&2
@@ -2440,6 +2446,7 @@ write_install_txn_verified() {
         $fh->flush() and defined($fh->sync()) or die "txn fsync failed: $!\n";
         close($fh) or die "txn close failed: $!\n";
         rename($tmp, $txn) or do { unlink($tmp); die "txn rename failed: $!\n"; };
+        { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($txn), Fcntl::O_RDONLY()) or die "txn dir open failed: $!\n"; defined($dfh->sync()) or die "txn dir sync failed: $!\n"; close($dfh) or die "txn dir close failed: $!\n"; }
         open(my $rfh, "<:raw", $txn) or die "txn readback open failed: $!\n";
         my $rb = do { local $/; <$rfh> };
         close($rfh);
@@ -2493,6 +2500,7 @@ write_committed_txn_verified() {
         $fh->flush() and defined($fh->sync()) or do { close($fh); unlink($tmp); exit 2; };
         close($fh) or do { unlink($tmp); exit 2; };
         rename($tmp, $txn) or do { unlink($tmp); exit 2; };
+        { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($txn), Fcntl::O_RDONLY()) or exit 3; defined($dfh->sync()) or exit 3; close($dfh) or exit 3; }
         if (($ENV{FLUX_TEST_FAIL_COMMIT_TXN_READBACK} // "") eq "1") {
             exit 3;
         }
@@ -2591,6 +2599,7 @@ write_rollback_txn_verified() {
         $fh->flush() and defined($fh->sync()) or die "txn fsync failed: $!\n";
         close($fh) or die "txn close failed: $!\n";
         rename($tmp, $txn) or do { unlink($tmp); die "txn rename failed: $!\n"; };
+        { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($txn), Fcntl::O_RDONLY()) or die "txn dir open failed: $!\n"; defined($dfh->sync()) or die "txn dir sync failed: $!\n"; close($dfh) or die "txn dir close failed: $!\n"; }
         open(my $rfh, "<:raw", $txn) or die "txn readback open failed: $!\n";
         my $rb = do { local $/; <$rfh> };
         close($rfh);
@@ -3673,6 +3682,7 @@ JXA_TXN_RB_FB
                             $out->flush() and defined($out->sync()) or exit 1;
                             close($out) or exit 1;
                             rename($tmp, $path) or do { unlink($tmp); exit 1; };
+                            { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($path), Fcntl::O_RDONLY()) or exit 1; defined($dfh->sync()) or exit 1; close($dfh) or exit 1; }
                             exit 0;
                         ' -- "$rec_ql_ledger" || all_post_ok=false
                     fi
@@ -4065,6 +4075,7 @@ invalidate_ledger_editors_restored() {
         $out->flush() and defined($out->sync()) or exit 1;
         close($out) or exit 1;
         rename($tmp, $path) or do { unlink($tmp); exit 1; };
+        { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($path), Fcntl::O_RDONLY()) or exit 1; defined($dfh->sync()) or exit 1; close($dfh) or exit 1; }
         exit 0;
     ' -- "$ledger_path"
 }
@@ -4488,6 +4499,7 @@ reconcile_interrupted_editor_state() {
             $out->flush() and defined($out->sync()) or exit 1;
             close($out) or exit 1;
             rename($tmp, $path) or do { unlink($tmp); exit 1; };
+            { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($path), Fcntl::O_RDONLY()) or exit 1; defined($dfh->sync()) or exit 1; close($dfh) or exit 1; }
             exit 0;
         ' -- "$ed_baseline_file"; then
             printf 'Failed to persist editorsRestored=true checkpoint in %s; retaining %s.\n' "$ed_baseline_file" "$txn_file" >&2
@@ -6157,6 +6169,7 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                 $cfh->flush() and defined($cfh->sync()) or do { close($cfh); unlink($tmp); die "Cannot fsync ledger checkpoint: $!\n"; };
                 close($cfh) or do { unlink($tmp); die "Cannot close ledger checkpoint: $!\n"; };
                 rename($tmp, $ledger_path) or do { unlink($tmp); die "Cannot commit ledger checkpoint: $!\n"; };
+                { require Fcntl; require File::Basename; sysopen(my $dfh, File::Basename::dirname($ledger_path), Fcntl::O_RDONLY()) or die "Cannot open ledger dir: $!\n"; defined($dfh->sync()) or die "Cannot fsync ledger dir: $!\n"; close($dfh) or die "Cannot close ledger dir: $!\n"; }
             }
 
             sub unlink_same_tx {

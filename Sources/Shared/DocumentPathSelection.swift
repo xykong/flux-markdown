@@ -180,6 +180,13 @@ final class DocumentViewModeSelection: ObservableObject {
         if window.isKeyWindow || selectedWindow === window { select(window) }
     }
 
+    func unregister(_ window: NSWindow) {
+        entries.removeObject(forKey: window)
+        if selectedWindow === window {
+            select(nil)
+        }
+    }
+
     func select(_ window: NSWindow?) {
         selectedWindow = window
         let next = window.flatMap { entries.object(forKey: $0)?.isSource }

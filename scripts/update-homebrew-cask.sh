@@ -715,6 +715,11 @@ except BaseException:
     except OSError:
         pass
     raise
+_dfd = os.open(str(p.parent), os.O_RDONLY)
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 PY_REBIND_HANDOFF
     echo "✅ Refreshed pending manual handoff base for v$VERSION: ${EXPECTED_BASE_OID:0:12} -> ${REMOTE_MASTER_NOW:0:12} (fast-forward verified; both cask blobs and modes unchanged)."
     echo "   After fast-forwarding local master to origin/master while preserving both cask files, run:"
@@ -944,6 +949,11 @@ except BaseException:
     except OSError:
         pass
     raise
+_dfd = os.open(str(p.parent), os.O_RDONLY)
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 PY_WRITE_HB_REC
         if [ "$CANONICAL_TAP_VERIFIED" -ne 1 ]; then
             echo "ℹ️  Non-canonical or local-origin tap ($EXPECTED_TAP_REPO_LOWER, local=${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}) verified; wrote test receipt $receipt_file and left formal publication checkpoint unchanged." >&2
@@ -1134,6 +1144,13 @@ if not br_ok:
 git_dir = resolve_git_dir(tap_dir)
 sync_marker = git_dir / "flux-hb-index-sync.json"
 
+def _fsync_dir(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
 def _atomic_write_json(path: Path, payload: dict) -> None:
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -1148,6 +1165,7 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         except OSError:
             pass
         raise
+    _fsync_dir(path.parent)
 
 def verify_all_targets():
     captured = {}
@@ -1830,6 +1848,14 @@ def stage_temp_bytes(path: pathlib.Path, payload: bytes, mode: int) -> str:
         raise
 
 
+def _fsync_dir_path(dir_path: pathlib.Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def atomic_write_bytes(path: pathlib.Path, payload: bytes, mode: int) -> None:
     tmp_name = stage_temp_bytes(path, payload, mode)
     try:
@@ -1840,6 +1866,7 @@ def atomic_write_bytes(path: pathlib.Path, payload: bytes, mode: int) -> None:
         except OSError:
             pass
         raise
+    _fsync_dir_path(path.parent)
 
 template = pathlib.Path(template_snap_str).read_text(encoding="utf-8")
 expected_tap = template.replace("@VERSION@", version).replace("@SHA256@", checksum)
@@ -1959,6 +1986,15 @@ try:
         official_replaced = True
         if pathlib.Path(official_tmp).read_bytes() != original_official_bytes:
             raise ValueError(f"Concurrent edit detected on {official_path} during atomic exchange")
+    # R55 B-06: Sync containing directories after cask replacements before declaring committed!
+    synced_parents = set()
+    for p_dir in (
+        tap_path.parent if tap_tmp is not None else None,
+        official_path.parent if official_tmp is not None else None,
+    ):
+        if p_dir is not None and str(p_dir) not in synced_parents:
+            _fsync_dir_path(p_dir)
+            synced_parents.add(str(p_dir))
     # B17-11: Both replacements succeeded and displaced originals matched preflight bytes; declare the
     # transaction committed BEFORE removing displaced backups so a backup unlink error can NEVER roll
     # back only one cask and split the pair!
@@ -2297,6 +2333,13 @@ if not br_ok:
 git_dir = resolve_git_dir(tap_dir)
 sync_marker = git_dir / "flux-hb-index-sync.json"
 
+def _fsync_dir(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
 def _atomic_write_json(path: Path, payload: dict) -> None:
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -2311,6 +2354,7 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         except OSError:
             pass
         raise
+    _fsync_dir(path.parent)
 
 targets = (("TAP", c_rel, c_sha), ("OFF", o_rel, o_sha))
 def verify_targets():

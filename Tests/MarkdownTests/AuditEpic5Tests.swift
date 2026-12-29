@@ -224,16 +224,29 @@ final class AuditEpic5Tests: XCTestCase {
         let selection = DocumentViewModeSelection(observeWindows: false)
         let winA = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
         let winB = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        winA.isReleasedWhenClosed = false
+        winB.isReleasedWhenClosed = false
+        defer {
+            selection.select(nil)
+            selection.unregister(winA)
+            selection.unregister(winB)
+            winA.close()
+            winB.close()
+        }
 
         var modeA = false
         var modeB = true
-        selection.register(isSource: modeA, toggle: {
+        selection.register(isSource: modeA, toggle: { [weak selection, weak winA] in
             modeA.toggle()
-            selection.register(isSource: modeA, toggle: {}, for: winA)
+            if let selection, let winA {
+                selection.register(isSource: modeA, toggle: {}, for: winA)
+            }
         }, for: winA)
-        selection.register(isSource: modeB, toggle: {
+        selection.register(isSource: modeB, toggle: { [weak selection, weak winB] in
             modeB.toggle()
-            selection.register(isSource: modeB, toggle: {}, for: winB)
+            if let selection, let winB {
+                selection.register(isSource: modeB, toggle: {}, for: winB)
+            }
         }, for: winB)
 
         XCTAssertNil(selection.isSourceMode)

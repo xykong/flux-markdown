@@ -983,6 +983,11 @@ if need_write:
         except OSError:
             pass
         raise
+    _dfd = os.open(str(p.parent), os.O_RDONLY)
+    try:
+        os.fsync(_dfd)
+    finally:
+        os.close(_dfd)
     if json.loads(p.read_text(encoding="utf-8")) != payload:
         sys.exit("❌ Quick Look user commit state readback mismatch")
 print(f"{cur_seq}\t{epoch}")
@@ -1042,6 +1047,11 @@ except BaseException:
     except OSError:
         pass
     raise
+_dfd = os.open(str(p.parent), os.O_RDONLY)
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 if json.loads(p.read_text(encoding="utf-8")) != payload:
     sys.exit("❌ Quick Look pending commit readback mismatch")
 PY_QL_PC
@@ -1078,6 +1088,11 @@ except BaseException:
     except OSError:
         pass
     raise
+_dfd = os.open(str(p.parent), os.O_RDONLY)
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 PY_QL_CLR
 }
 
@@ -1221,6 +1236,11 @@ except BaseException:
     except OSError:
         pass
     raise
+_dfd = os.open(str(p.parent), os.O_RDONLY)
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 if json.loads(p.read_text(encoding="utf-8")) != payload:
     sys.exit("❌ Reconciled Quick Look user commit state readback mismatch")
 PY_QL_REC_PC
@@ -1313,6 +1333,11 @@ except BaseException:
     except OSError:
         pass
     raise
+_dfd = os.open(str(p.parent), os.O_RDONLY)
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 rb = json.loads(p.read_text(encoding="utf-8"))
 if rb != payload:
     sys.exit("❌ Quick Look user commit state readback mismatch")
@@ -1490,6 +1515,11 @@ def _write_qjournal() -> None:
         except OSError:
             pass
         raise
+    _dfd = os.open(os.path.dirname(qjournal), os.O_RDONLY)
+    try:
+        os.fsync(_dfd)
+    finally:
+        os.close(_dfd)
 
 try:
     _write_qjournal()
@@ -2451,6 +2481,11 @@ except BaseException:
     except OSError:
         pass
     raise
+_dfd = os.open(str(p.parent), os.O_RDONLY)
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 readback = json.loads(p.read_text(encoding="utf-8"))
 if readback != payload:
     raise SystemExit("install transaction readback mismatch")
@@ -2517,6 +2552,14 @@ try:
         raise
 except Exception:
     raise SystemExit(2)
+try:
+    _dfd = os.open(str(p.parent), os.O_RDONLY)
+    try:
+        os.fsync(_dfd)
+    finally:
+        os.close(_dfd)
+except Exception:
+    raise SystemExit(3)
 if os.environ.get("FLUX_TEST_FAIL_COMMIT_TXN_READBACK") == "1":
     raise SystemExit(3)
 try:
@@ -2648,6 +2691,11 @@ except BaseException:
     except OSError:
         pass
     raise
+_dfd = os.open(str(p.parent), os.O_RDONLY)
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 # Verify readback matches exact serialized rollback state before returning success (B16-02).
 readback = json.loads(p.read_text(encoding="utf-8"))
 if readback != payload:
@@ -3522,6 +3570,11 @@ if phase == "committed":
                     except OSError:
                         pass
                     raise
+                _dfd_cs = os.open(str(commit_state_path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(_dfd_cs)
+                finally:
+                    os.close(_dfd_cs)
     def _record_retained_stage_audit(retired_phase: str, clean_code: int) -> None:
         if os.environ.get("FLUX_TEST_FAIL_RETAINED_STAGE_RECORD") == "1":
             sys.exit(f"❌ Injected failure writing retained-staging audit record for {stage_dir}; retaining {txn_path}.")
@@ -3618,6 +3671,11 @@ def persist_updated_txn(updated: dict) -> None:
         except OSError:
             pass
         raise
+    _dfd_txn = os.open(str(txn_path.parent), os.O_RDONLY)
+    try:
+        os.fsync(_dfd_txn)
+    finally:
+        os.close(_dfd_txn)
 
 
 def resolve_verified_backup_source() -> str:
@@ -5014,6 +5072,11 @@ def persist_journal_checkpoint() -> bool:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, jp)
+        _dfd_jp = os.open(str(jp.parent), os.O_RDONLY)
+        try:
+            os.fsync(_dfd_jp)
+        finally:
+            os.close(_dfd_jp)
         return True
     except OSError:
         try:
@@ -6206,6 +6269,11 @@ def checkpoint_if_same_tx() -> None:
         if tmp_path.read_bytes() != encoded:
             raise OSError("checkpoint temporary file verification mismatch")
         os.replace(tmp_path, ledger_path)
+        _dfd_led = os.open(str(ledger_path.parent), os.O_RDONLY)
+        try:
+            os.fsync(_dfd_led)
+        finally:
+            os.close(_dfd_led)
     except OSError as exc:
         try:
             os.unlink(tmp_path)

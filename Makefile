@@ -42,6 +42,15 @@ app: check_toolchain generate
 	if ! xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration $(or $(CONFIGURATION),Release) -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) build -quiet 2>"$$err_log"; then \
 		cat "$$err_log" >&2; \
 		exit 1; \
+	fi; \
+	if [ -f scripts/issue64/asset-closure.py ]; then \
+		built_dir=$$(xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration $(or $(CONFIGURATION),Release) -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) -showBuildSettings 2>/dev/null | awk -F' = ' '/^[[:space:]]*BUILT_PRODUCTS_DIR = /{print $$2; exit}'); \
+		if [ -n "$$built_dir" ]; then \
+			app_bundle="$$built_dir/FluxMarkdown.app"; \
+			appex_bundle="$$app_bundle/Contents/PlugIns/MarkdownPreview.appex"; \
+			PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/issue64/asset-closure.py --extension-bundle "$$appex_bundle" >/dev/null || exit 1; \
+			PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/issue64/asset-closure.py "$$app_bundle" >/dev/null || exit 1; \
+		fi; \
 	fi
 	@echo "✅ Build completed: $(or $(CONFIGURATION),Release) configuration"
 
