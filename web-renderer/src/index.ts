@@ -6796,6 +6796,10 @@ window.requestZoomLevel = function (level: number, point?: ZoomPoint) {
     if (!Number.isFinite(level)) return;
     requestReadingZoom(level, point);
 };
+window.applyRestoredZoomLevel = function (level: number) {
+    if (!Number.isFinite(level)) return;
+    setReadingZoom(level, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
+};
 
 window.resetZoomAt = point => {
     helpOverlay?.cancelPendingHold();

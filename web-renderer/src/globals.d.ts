@@ -131,6 +131,7 @@ interface Window {
     applyPinchZoom: (base: number, delta: number, point: import('./reading-zoom').ZoomPoint) => number | null;
     requestPinchZoom: (base: number, delta: number, point: import('./reading-zoom').ZoomPoint) => number | null;
     requestZoomLevel: (level: number, point?: import('./reading-zoom').ZoomPoint) => void;
+    applyRestoredZoomLevel: (level: number) => void;
     stepReadingZoom: (delta: number | null) => number | null;
     closeDiagramFocus: (options?: { restoreState?: boolean }) => boolean;
     scrollReadingSurface: (deltaX: number, deltaY: number) => void;

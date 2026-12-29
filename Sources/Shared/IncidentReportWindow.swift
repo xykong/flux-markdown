@@ -113,11 +113,27 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var quickLookPayloadSizeViolation: ErrorFeedback.QuickLookPayloadLimitViolation?
     private let hostHandoffRetryButton = NSButton(title: ErrorFeedback.text("Continue in FluxMarkdown"), target: nil, action: nil)
     private var saveReportButton: NSButton?
-    private var preservedConflictRecoveryButton: NSButton?
-    private var preservedConflictActionHandler: (() -> Void)?
-    /// Optional testing seams for preserved-conflict report save recovery (R42 F-05).
+    private struct PreservedConflictEntry {
+        let id: UUID
+        let rowView: NSView
+        let recoveryButton: NSButton
+        let action: () -> Void
+    }
+    private let preservedConflictStack = NSStackView()
+    private var preservedConflictEntries: [PreservedConflictEntry] = []
+    /// Optional testing seams for preserved-conflict report save recovery (R42 F-05, R61 Q-F07).
     var preservedConflictObserverForTesting: ((URL, Bool, String, @escaping () -> Void) -> Void)?
     var revealPreservedFileHandlerForTesting: ((URL) -> Void)?
+    internal var preservedConflictRecoveryButtonsForTesting: [NSButton] {
+        preservedConflictEntries.map(\.recoveryButton)
+    }
+    internal var isPreservedConflictSectionVisibleForTesting: Bool {
+        !preservedConflictStack.isHidden && !preservedConflictEntries.isEmpty
+    }
+    internal func dismissPreservedConflictForTesting(at index: Int = 0) {
+        guard preservedConflictEntries.indices.contains(index) else { return }
+        removePreservedConflictEntry(id: preservedConflictEntries[index].id)
+    }
     private let manualCopyText = NSTextView()
     private var manualCopyBox: FeedbackTextEditorBox?
     internal var hostHandoffRetryButtonForTesting: NSButton { hostHandoffRetryButton }
@@ -744,6 +760,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         statusBanner = banner
         content.addArrangedSubview(banner)
 
+        // R61 Q-F07: Dedicated persistent recovery section for unresolved preserved conflict files,
+        // completely independent of prefill-length truncation and delivery-status visibility.
+        preservedConflictStack.orientation = .vertical
+        preservedConflictStack.alignment = .leading
+        preservedConflictStack.spacing = 6
+        preservedConflictStack.isHidden = true
+        content.addArrangedSubview(preservedConflictStack)
+        preservedConflictStack.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40).isActive = true
+
         // Selectable full-report fallback box shown only when Copy Report fails so the user can
         // select the exact attempted `finalReportText` (including notes & diagnostics choice) (Q25-07).
         let copyFallbackBox = FeedbackTextEditorBox(
@@ -1080,6 +1105,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         notes.string = archivedText
         draft.notes = archivedText
         draft.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
+        // R61 Q-F09: Keep displayedTextEditRevision synchronized with the newly installed archived
+        // notes so the very first Continue click proceeds immediately without being consumed.
+        displayedTextEditRevision = draft.textEditRevision
         pendingConsent = nil
         if draft.includeDiagnostics {
             cancelActivePrepare()
@@ -4132,8 +4160,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         self.statusErrorRevision &+= 1
                         if let pubErr = writeError as? DestinationPublicationError,
                            let preservedURL = pubErr.preservedConflictFileURL {
-                            // R42 F-05: Preserve direct recovery for a competing displaced file instead
-                            // of reducing it to a generic report save failure.
+                            // R42 F-05 & R61 Q-F07: Keep unresolved conflict recovery controls in a
+                            // persistent stack independent of prefill-length / delivery status so
+                            // shortening notes never hides Save Preserved Copy….
+                            let entryID = UUID()
                             let recovery = IncidentNotice.makePreservedConflictRecovery(
                                 preservedURL: preservedURL,
                                 isHidden: pubErr.isPreservedConflictHidden,
@@ -4143,15 +4173,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                                 hostWindow: self.window,
                                 onOutcome: { [weak self] outcome in
                                     guard let self, case .success = outcome, pubErr.isPreservedConflictHidden else { return }
-                                    if let btn = self.preservedConflictRecoveryButton {
-                                        self.failureActions.removeArrangedSubview(btn)
-                                        btn.removeFromSuperview()
-                                        self.preservedConflictRecoveryButton = nil
-                                    }
-                                    self.preservedConflictActionHandler = nil
+                                    self.removePreservedConflictEntry(id: entryID)
                                 }
                             )
-                            self.preservedConflictActionHandler = recovery.action
                             self.preservedConflictObserverForTesting?(
                                 preservedURL,
                                 pubErr.isPreservedConflictHidden,
@@ -4160,15 +4184,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                             )
                             self.status.stringValue = ErrorFeedback.text(recovery.guidance)
                             self.syncStatusBannerAppearance(for: self.status.stringValue)
-                            if let oldBtn = self.preservedConflictRecoveryButton {
-                                self.failureActions.removeArrangedSubview(oldBtn)
-                                oldBtn.removeFromSuperview()
-                            }
-                            let btn = NSButton(title: ErrorFeedback.text(recovery.title), target: self, action: #selector(self.recoverPreservedConflictCopy))
-                            btn.bezelStyle = .rounded
-                            self.preservedConflictRecoveryButton = btn
-                            self.failureActions.addArrangedSubview(btn)
-                            self.failureActions.isHidden = false
+                            self.addPreservedConflictEntry(
+                                id: entryID,
+                                guidance: ErrorFeedback.text(recovery.guidance),
+                                buttonTitle: ErrorFeedback.text(recovery.title),
+                                action: recovery.action
+                            )
                         } else {
                             self.status.stringValue = ErrorFeedback.text("Could not save the report. You can copy it instead.")
                             self.syncStatusBannerAppearance(for: self.status.stringValue)
@@ -4192,8 +4213,62 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             }
         }
     }
-    @objc private func recoverPreservedConflictCopy() {
-        preservedConflictActionHandler?()
+    private func addPreservedConflictEntry(
+        id: UUID,
+        guidance: String,
+        buttonTitle: String,
+        action: @escaping () -> Void
+    ) {
+        let row = NSStackView()
+        row.orientation = .vertical
+        row.alignment = .leading
+        row.spacing = 6
+        let label = NSTextField(wrappingLabelWithString: guidance)
+        label.font = .systemFont(ofSize: 11.5)
+        label.textColor = .secondaryLabelColor
+        let buttons = NSStackView()
+        buttons.orientation = .horizontal
+        buttons.alignment = .centerY
+        buttons.spacing = 8
+        let recoverBtn = NSButton(title: buttonTitle, target: self, action: #selector(recoverPreservedConflictCopy(_:)))
+        recoverBtn.bezelStyle = .rounded
+        recoverBtn.identifier = NSUserInterfaceItemIdentifier(id.uuidString)
+        let dismissBtn = NSButton(title: ErrorFeedback.text("Dismiss"), target: self, action: #selector(dismissPreservedConflictCopy(_:)))
+        dismissBtn.bezelStyle = .rounded
+        dismissBtn.identifier = NSUserInterfaceItemIdentifier(id.uuidString)
+        buttons.addArrangedSubview(recoverBtn)
+        buttons.addArrangedSubview(dismissBtn)
+        row.addArrangedSubview(label)
+        row.addArrangedSubview(buttons)
+        let entry = PreservedConflictEntry(id: id, rowView: row, recoveryButton: recoverBtn, action: action)
+        preservedConflictEntries.append(entry)
+        preservedConflictStack.addArrangedSubview(row)
+        preservedConflictStack.isHidden = false
+        fitWindowHeightToContent(animated: false)
+    }
+
+    private func removePreservedConflictEntry(id: UUID) {
+        guard let idx = preservedConflictEntries.firstIndex(where: { $0.id == id }) else { return }
+        let entry = preservedConflictEntries.remove(at: idx)
+        preservedConflictStack.removeArrangedSubview(entry.rowView)
+        entry.rowView.removeFromSuperview()
+        preservedConflictStack.isHidden = preservedConflictEntries.isEmpty
+        fitWindowHeightToContent(animated: false)
+    }
+
+    @objc private func recoverPreservedConflictCopy(_ sender: NSButton) {
+        guard let idStr = sender.identifier?.rawValue,
+              let entry = preservedConflictEntries.first(where: { $0.id.uuidString == idStr }) else {
+            preservedConflictEntries.first?.action()
+            return
+        }
+        entry.action()
+    }
+
+    @objc private func dismissPreservedConflictCopy(_ sender: NSButton) {
+        guard let idStr = sender.identifier?.rawValue,
+              let id = UUID(uuidString: idStr) else { return }
+        removePreservedConflictEntry(id: id)
     }
 
     func windowWillClose(_ notification: Notification) {

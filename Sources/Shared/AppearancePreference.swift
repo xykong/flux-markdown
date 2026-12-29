@@ -2096,15 +2096,33 @@ public class AppearancePreference: ObservableObject {
     }
     
     public func setScrollPosition(for filePath: String, value: Double) {
+        if deferLocalStoreIO {
+            // R61 Q-F06: Mutate the deferred scrollPositions cache and dirty flag inside ONE
+            // critical section shared with hydration so a close callback can never overwrite
+            // concurrently hydrated legacy positions from other documents.
+            localPrefsLock.lock()
+            var positions = cachedScrollPositions
+            positions.removeAll { $0.path == filePath }
+            positions.insert(ScrollPosition(path: filePath, scrollY: value), at: 0)
+            if positions.count > maxScrollPositions {
+                positions = Array(positions.prefix(maxScrollPositions))
+            }
+            cachedScrollPositions = positions
+            hasCachedScrollPositions = true
+            scrollPositionsDirty = true
+            localPrefsLock.unlock()
+            scheduleLocalScrollPositionsWrite(positions)
+            return
+        }
         var positions = scrollPositions
-        
+
         positions.removeAll { $0.path == filePath }
         positions.insert(ScrollPosition(path: filePath, scrollY: value), at: 0)
-        
+
         if positions.count > maxScrollPositions {
             positions = Array(positions.prefix(maxScrollPositions))
         }
-        
+
         scrollPositions = positions
     }
     

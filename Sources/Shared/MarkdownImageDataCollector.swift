@@ -3049,6 +3049,91 @@ enum MarkdownImageDataCollector {
             return nil
         }
 
+        // R61 Q-F05: Raw-text and escapable raw-text HTML elements whose inner characters are
+        // never parsed into child `<img>`/`<source>`/`<image>` elements in HTML5 (`textarea`,
+        // `title`, `script`, `style`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`).
+        // Ordinary containers like `<pre>` and `<code>` are NOT in this set because browsers DO
+        // parse child `<img>` elements inside them.
+        let rawTextTagUTF16: [[UInt16]] = [
+            Array("textarea".utf16),
+            Array("title".utf16),
+            Array("script".utf16),
+            Array("style".utf16),
+            Array("xmp".utf16),
+            Array("iframe".utf16),
+            Array("noembed".utf16),
+            Array("noframes".utf16),
+            Array("plaintext".utf16),
+        ]
+        let plaintextUTF16 = Array("plaintext".utf16)
+        let svgSelfClosingRawTextUTF16: [[UInt16]] = [
+            Array("title".utf16),
+            Array("style".utf16),
+            Array("script".utf16),
+        ]
+        func matchRawTextTagName(at pos: Int) -> [UInt16]? {
+            for target in rawTextTagUTF16 {
+                let tLen = target.count
+                guard pos + tLen <= len else { continue }
+                var matched = true
+                for k in 0..<tLen {
+                    if lowerASCII(units[pos + k]) != target[k] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    let next = pos + tLen
+                    if next < len && (isWSOrBQMarker(next) || units[next] == slash || units[next] == gt) {
+                        return target
+                    }
+                }
+            }
+            return nil
+        }
+        func isSelfClosingTag(endingAt afterGT: Int, openStart: Int) -> Bool {
+            var k = afterGT - 2
+            while k > openStart && isWSOrBQMarker(k) { k -= 1 }
+            return k > openStart && units[k] == slash
+        }
+        func skipRawTextBody(afterOpenTag: Int, tag: [UInt16]) -> Int {
+            if tag == plaintextUTF16 {
+                return len
+            }
+            let tLen = tag.count
+            var scan = afterOpenTag
+            while scan + 2 + tLen <= len {
+                if (ops & 0x3FFF) == 0, shouldCancel?() == true { return len }
+                ops += 1
+                if units[scan] == lt && units[scan + 1] == slash {
+                    var matched = true
+                    for k in 0..<tLen {
+                        if lowerASCII(units[scan + 2 + k]) != tag[k] {
+                            matched = false
+                            break
+                        }
+                    }
+                    if matched {
+                        let afterName = scan + 2 + tLen
+                        if afterName < len && (isWSOrBQMarker(afterName) || units[afterName] == slash || units[afterName] == gt) {
+                            var closePos = afterName
+                            while closePos < len {
+                                if (ops & 0x3FFF) == 0, shouldCancel?() == true { return len }
+                                ops += 1
+                                if units[closePos] == gt && !bqMarkers.contains(closePos) {
+                                    return closePos + 1
+                                }
+                                closePos += 1
+                            }
+                            return len
+                        }
+                    }
+                }
+                scan += 1
+            }
+            return len
+        }
+
         // Monotonic next-`>` cursor guarantees O(N) total work even on adversarial inputs
         // with thousands of unterminated `<img ` / `<source ` / `<image ` openers.
         var cachedGT = -1
@@ -3092,12 +3177,20 @@ enum MarkdownImageDataCollector {
                 continue
             }
             guard let (tagKind, afterName) = matchTagName(at: i + 1) else {
-                // Non-image HTML start tag (e.g. `<span title='Example <img src="sample.png">'>`):
-                // skip the entire outer tag including its quoted attributes so literal `<img ...>`
-                // inside another tag's attribute is never extracted as an image resource (Q22-27).
+                // Non-image HTML start tag (e.g. `<span title='Example <img src="sample.png">'>`
+                // or raw-text `<textarea>...</textarea>`): skip the entire outer tag including its
+                // quoted attributes, and for raw-text / escapable raw-text elements skip the entire
+                // literal body up to its matching closing tag so literal `<img ...>` examples never
+                // consume Quick Look image slots (Q22-27, R61 Q-F05).
+                let rawTextTag = matchRawTextTagName(at: i + 1)
                 if let r = matchedRawRange {
-                    i = r.upperBound
+                    var nextPos = r.upperBound
                     rawRangeIdx += 1
+                    if let rawTextTag,
+                       !(svgSelfClosingRawTextUTF16.contains(rawTextTag) && isSelfClosingTag(endingAt: nextPos, openStart: tagLocation)) {
+                        nextPos = skipRawTextBody(afterOpenTag: nextPos, tag: rawTextTag)
+                    }
+                    i = nextPos
                     continue
                 }
                 // Fallback attribute-aware skip for non-image tags not in rawHTMLTagRanges (e.g. multiline/BQ).
@@ -3136,7 +3229,12 @@ enum MarkdownImageDataCollector {
                         q += 1
                     }
                     if closedOuter {
-                        i = q
+                        var nextPos = q
+                        if let rawTextTag,
+                           !(svgSelfClosingRawTextUTF16.contains(rawTextTag) && isSelfClosingTag(endingAt: nextPos, openStart: tagLocation)) {
+                            nextPos = skipRawTextBody(afterOpenTag: nextPos, tag: rawTextTag)
+                        }
+                        i = nextPos
                         continue
                     }
                 }

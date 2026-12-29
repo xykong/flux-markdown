@@ -162,10 +162,20 @@ final class RecentDocumentHistory: ObservableObject {
                 if self.hasLocalWriteBeforeHydration {
                     let current = self.cachedPaths ?? []
                     if self.clearGeneration == 0, let baselinePaths, !baselinePaths.isEmpty {
-                        var seen = Set(current)
-                        let merged = Array((current + baselinePaths.filter {
-                            !removedBeforeHydration.contains($0) && seen.insert($0).inserted
-                        }).prefix(self.limit))
+                        // R61 Q-F08: Pass the full deduplicated merge (including any pending
+                        // overflow items) into the overflow-aware `savePaths` without pre-truncating
+                        // to `limit`, so an in-flight rename probe can still backfill entry #limit.
+                        var seen = Set<String>()
+                        var merged: [String] = []
+                        for path in current where seen.insert(path).inserted {
+                            merged.append(path)
+                        }
+                        for path in self.overflowPaths where !removedBeforeHydration.contains(path) && seen.insert(path).inserted {
+                            merged.append(path)
+                        }
+                        for path in baselinePaths where !removedBeforeHydration.contains(path) && seen.insert(path).inserted {
+                            merged.append(path)
+                        }
                         self.savePaths(merged)
                     } else {
                         // Persist the exact pre-hydration edit (e.g. Clear Menu `[]`, or `record(C)`

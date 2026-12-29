@@ -726,6 +726,13 @@ final class IncidentNotice: NSView {
                 }
             }
         }
+        let attemptDetachedCopyOrManualFallback: () -> Void = {
+            Self.performDetachedCopyWithManualFallback(
+                reportText: reportText,
+                copyWriter: copyWriter,
+                retrySave: retrySave
+            )
+        }
         if let pubErr = error as? DestinationPublicationError,
            let preservedURL = pubErr.preservedConflictFileURL {
             let recovery = makePreservedConflictRecovery(
@@ -737,6 +744,7 @@ final class IncidentNotice: NSView {
                 hostWindow: nil
             )
             preservedConflictObserverForTesting?(preservedURL, pubErr.isPreservedConflictHidden, recovery.title, recovery.action)
+            detachedConflictCopyActionObserverForTesting?(attemptDetachedCopyOrManualFallback)
             if let presenter = detachedPresenterOverride ?? detachedSaveFailurePresenterForTesting {
                 presenter(draft, reportText, destination, error, recovery.action)
                 return
@@ -755,7 +763,8 @@ final class IncidentNotice: NSView {
             } else if resp == .alertSecondButtonReturn {
                 retrySave()
             } else if resp == .alertThirdButtonReturn {
-                _ = copyWriter(reportText)
+                // R61 Q-F10: Reuse the selectable-text + save fallback when pasteboard write fails.
+                attemptDetachedCopyOrManualFallback()
             }
             return
         }
@@ -774,29 +783,48 @@ final class IncidentNotice: NSView {
         if response == .alertFirstButtonReturn {
             retrySave()
         } else if response == .alertSecondButtonReturn {
-            if !copyWriter(reportText) {
-                let fallbackAlert = NSAlert()
-                fallbackAlert.messageText = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
-                let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 460, height: 180))
-                let textView = NSTextView(frame: scroll.bounds)
-                textView.isEditable = false
-                textView.isSelectable = true
-                textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-                textView.string = reportText
-                scroll.documentView = textView
-                scroll.hasVerticalScroller = true
-                fallbackAlert.accessoryView = scroll
-                fallbackAlert.addButton(withTitle: ErrorFeedback.text("Save Report…"))
-                fallbackAlert.addButton(withTitle: ErrorFeedback.text("Close"))
-                if fallbackAlert.runModal() == .alertFirstButtonReturn {
-                    retrySave()
-                }
-            }
+            attemptDetachedCopyOrManualFallback()
         }
     }
 
-    /// Optional testing observers for preserved-conflict report save recovery (R42 F-05).
+    /// Executes a detached Copy Report attempt and presents the selectable frozen text + Save
+    /// Report fallback whenever the pasteboard write fails (shared across both ordinary and
+    /// preserved-conflict detached dialogs — R61 Q-F10).
+    internal static func performDetachedCopyWithManualFallback(
+        reportText: String,
+        copyWriter: (String) -> Bool,
+        retrySave: @escaping () -> Void
+    ) {
+        if copyWriter(reportText) {
+            return
+        }
+        if let presenter = detachedManualCopyFallbackPresenterForTesting {
+            presenter(reportText, retrySave)
+            return
+        }
+        guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
+        let fallbackAlert = NSAlert()
+        fallbackAlert.messageText = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 460, height: 180))
+        let textView = NSTextView(frame: scroll.bounds)
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        textView.string = reportText
+        scroll.documentView = textView
+        scroll.hasVerticalScroller = true
+        fallbackAlert.accessoryView = scroll
+        fallbackAlert.addButton(withTitle: ErrorFeedback.text("Save Report…"))
+        fallbackAlert.addButton(withTitle: ErrorFeedback.text("Close"))
+        if fallbackAlert.runModal() == .alertFirstButtonReturn {
+            retrySave()
+        }
+    }
+
+    /// Optional testing observers for preserved-conflict report save recovery (R42 F-05, R61 Q-F10).
     static var preservedConflictObserverForTesting: ((URL, Bool, String, @escaping () -> Void) -> Void)?
+    static var detachedConflictCopyActionObserverForTesting: ((@escaping () -> Void) -> Void)?
+    static var detachedManualCopyFallbackPresenterForTesting: ((String, @escaping () -> Void) -> Void)?
     static var revealPreservedFileHandlerForTesting: ((URL) -> Void)?
 
     /// Builds a Reveal / Save Preserved Copy action backed by non-blocking streaming copy for a

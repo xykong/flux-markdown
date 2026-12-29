@@ -379,7 +379,7 @@
 "Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder." = "No se pudo comprobar el tamaño del archivo antes de abrir FluxMarkdown. Inténtalo de nuevo o muestra el archivo en Finder.";
 
 /* Round 24 Quick Look feedback recovery */
-"Could not copy the report. Select the text below or choose Review Feedback." = "No se pudo copiar el informe. Seleccione el texto de abajo o elija «Revisar comentarios».";
+"Could not copy the report. Select the text below or choose Review Feedback." = "No se pudo copiar el informe. Seleccione el texto de abajo o elija «Revisar informe».";
 "Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "No se pudo abrir FluxMarkdown para revisar este informe. Seleccione el texto de abajo para copiarlo manualmente.";
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown no confirmó a tiempo la apertura de este informe. Si no se abrió la ventana de revisión, seleccione el texto de abajo para copiarlo manualmente.";
 "Opened FluxMarkdown to review this report." = "Se abrió FluxMarkdown para revisar este informe.";

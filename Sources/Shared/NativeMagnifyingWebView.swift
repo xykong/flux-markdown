@@ -80,6 +80,24 @@ class NativeMagnifyingWebView: WKWebView {
         syncingPinchResult=false
     }
 
+    /// Optional hook observing JavaScript evaluated by non-interactive zoom sync in tests (R61 Q-F02).
+    internal var zoomJavaScriptEvaluatorForTesting: ((String) -> Void)?
+
+    /// Applies a hydrated global zoom preference without bumping `userZoomRevision` and informs
+    /// the renderer that this zoom came from restoration so pending per-document reading snapshots
+    /// remain eligible until real user zoom/scroll input occurs (R61 Q-F02).
+    func applyHydratedGlobalZoom(_ value: CGFloat) {
+        guard value.isFinite else { return }
+        let clamped = min(3.0, max(0.5, value))
+        adoptReadingZoom(clamped, fromUserInteraction: false)
+        let js = "window.applyRestoredZoomLevel?.(\(clamped))"
+        if let evaluator = zoomJavaScriptEvaluatorForTesting {
+            evaluator(js)
+        } else {
+            evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
     /// Adopts a saved snapshot zoom from a completed render ONLY when no user zoom interaction
     /// occurred since that render started (H34-06).
     @discardableResult
