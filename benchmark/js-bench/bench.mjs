@@ -551,6 +551,8 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   const doRename = ioHooks.renameSync || renameSync;
   const doUnlink = ioHooks.unlinkSync || unlinkSync;
   const doLink = ioHooks.linkSync || linkSync;
+  const doLstat = ioHooks.lstatSync || lstatSync;
+  const doReadFile = ioHooks.readFileSync || readFileSync;
   const doFsyncDir = ioHooks.fsyncDirSync || fsyncDirectorySync;
 
   const writeCompleteTempFile = (tmpPath, bytesBuf = payloadBuf) => {
@@ -624,54 +626,158 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   // R54 B-05: Sync resultsDir after archive hard-link BEFORE mutating *-latest.json!
   doFsyncDir(resultsDir);
 
-  const latestPath = resolve(resultsDir, `${prefix}-latest.json`);
-  let hadPriorLatest = false;
-  let priorLatestBuf = null;
-  try {
-    const st = lstatSync(latestPath);
-    if (st.isFile() && !st.isSymbolicLink()) {
-      hadPriorLatest = true;
-      priorLatestBuf = readFileSync(latestPath);
-    }
-  } catch {}
-
-  const tmpLatest = resolve(resultsDir, `.${prefix}-latest.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
-  writeTempAndRename(tmpLatest, latestPath, payload);
-  try {
-    doFsyncDir(resultsDir);
-  } catch (err) {
-    // R56 F-02: Preserve previous latest report AND durably fsync resultsDir after the
-    // compensating rename/unlink; if rollback or its directory sync fails, retain an explicit
-    // unresolved rollback artifact and raise an unresolved durability error.
-    let rollbackErr = null;
+  // R59 B-F21: Serialize latest-report snapshot, replace, sync, and compensating rollback under
+  // a per-result advisory lockfile while also capturing our placed inode so an intervening
+  // writer's successful publication is NEVER undone by a failing rollback!
+  const latestLockPath = resolve(resultsDir, `.flux-bench-lock-${prefix}-latest.lock`);
+  const sleepArr = new Int32Array(new SharedArrayBuffer(4));
+  let lockOwnedStat = null;
+  const lockDeadline = Date.now() + 10_000;
+  while (true) {
     try {
-      if (hadPriorLatest && priorLatestBuf !== null) {
-        const rbTmp = resolve(resultsDir, `.${prefix}-latest-rb.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
-        const rbFd = openSync(rbTmp, 'wx', 0o644);
-        try {
-          writeAllAndFsyncSync(rbFd, priorLatestBuf);
-        } finally {
-          closeSync(rbFd);
-        }
-        try {
-          renameSync(rbTmp, latestPath);
-        } catch (renameErr) {
-          try { unlinkSync(rbTmp); } catch {}
-          throw renameErr;
-        }
-      } else if (!hadPriorLatest) {
-        unlinkSync(latestPath);
-      }
-      doFsyncDir(resultsDir);
-    } catch (rbErr) {
-      rollbackErr = rbErr;
-    }
-    if (rollbackErr) {
-      const unresolvedPath = resolve(
-        resultsDir,
-        `.${prefix}-latest-rollback-unresolved.${process.pid}.${randomBytes(4).toString('hex')}.json`
-      );
+      const lfd = openSync(latestLockPath, 'wx', 0o600);
       try {
+        writeSync(lfd, `${process.pid}\n`);
+      } finally {
+        closeSync(lfd);
+      }
+      lockOwnedStat = lstatSync(latestLockPath);
+      break;
+    } catch (lockErr) {
+      if (lockErr && lockErr.code === 'EEXIST') {
+        // Reclaim lock only if owning PID is confirmed dead and lock identity is unchanged.
+        try {
+          const stBefore = lstatSync(latestLockPath);
+          const ownerPid = parseInt(readFileSync(latestLockPath, 'utf8').trim(), 10);
+          let ownerAlive = true;
+          if (Number.isInteger(ownerPid) && ownerPid > 1) {
+            try {
+              process.kill(ownerPid, 0);
+            } catch (killErr) {
+              if (killErr && killErr.code === 'ESRCH') ownerAlive = false;
+            }
+          }
+          if (!ownerAlive) {
+            const stCheck = lstatSync(latestLockPath);
+            if (stCheck.dev === stBefore.dev && stCheck.ino === stBefore.ino) {
+              try { unlinkSync(latestLockPath); } catch {}
+              continue;
+            }
+          }
+        } catch {}
+        if (Date.now() >= lockDeadline) {
+          throw new Error(`Timed out waiting for latest benchmark report lock ${latestLockPath}`);
+        }
+        Atomics.wait(sleepArr, 0, 0, 10);
+        continue;
+      }
+      throw lockErr;
+    }
+  }
+
+  const latestPath = resolve(resultsDir, `${prefix}-latest.json`);
+  try {
+    // R59 B-F20: Treat ONLY confirmed ENOENT as absent; abort BEFORE replacing latestPath if the
+    // incumbent cannot be inspected, is not a regular file, or cannot be fully read!
+    let hadPriorLatest = false;
+    let priorLatestBuf = null;
+    try {
+      const st = doLstat(latestPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Existing latest benchmark report at ${latestPath} is not a regular file; refusing replacement`);
+      }
+      hadPriorLatest = true;
+      priorLatestBuf = doReadFile(latestPath);
+    } catch (snapErr) {
+      if (!snapErr || snapErr.code !== 'ENOENT') {
+        throw snapErr;
+      }
+    }
+
+    const tmpLatest = resolve(resultsDir, `.${prefix}-latest.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+    let placedIdentity = null;
+    if (ioHooks.writeTempAndRename) {
+      writeTempAndRename(tmpLatest, latestPath, payload);
+      try {
+        const pst = doLstat(latestPath);
+        placedIdentity = { dev: pst.dev, ino: pst.ino };
+      } catch {}
+    } else {
+      writeCompleteTempFile(tmpLatest);
+      try {
+        const tst = doLstat(tmpLatest);
+        placedIdentity = { dev: tst.dev, ino: tst.ino };
+      } catch {}
+      try {
+        doRename(tmpLatest, latestPath);
+      } catch (err) {
+        try { doUnlink(tmpLatest); } catch {}
+        throw err;
+      }
+    }
+
+    try {
+      doFsyncDir(resultsDir);
+    } catch (err) {
+      // R56 F-02, R59 B-F21 & B-F22: Before destructive compensation, confirm live `latestPath`
+      // still belongs to THIS run (same dev/ino); preserve any intervening writer untouched!
+      let interveningWriterPreserved = false;
+      try {
+        const liveSt = doLstat(latestPath);
+        if (placedIdentity && (liveSt.dev !== placedIdentity.dev || liveSt.ino !== placedIdentity.ino)) {
+          interveningWriterPreserved = true;
+        }
+      } catch (liveErr) {
+        if (liveErr && liveErr.code === 'ENOENT') {
+          interveningWriterPreserved = true;
+        }
+      }
+      if (interveningWriterPreserved) {
+        const preservedErr = new Error(
+          `Latest report directory sync failed (${err?.message || String(err)}); intervening writer replaced ${latestPath} so rollback was skipped to preserve newer publication`
+        );
+        preservedErr.code = err?.code || 'EIO';
+        preservedErr.interveningWriterPreserved = true;
+        preservedErr.cause = err;
+        throw preservedErr;
+      }
+
+      let rollbackErr = null;
+      try {
+        if (hadPriorLatest && priorLatestBuf !== null) {
+          const rbTmp = resolve(resultsDir, `.${prefix}-latest-rb.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+          const rbFd = doOpen(rbTmp, 'wx', 0o644);
+          try {
+            writeAllAndFsyncSync(rbFd, priorLatestBuf, ioHooks);
+          } catch (rbWriteErr) {
+            try { doClose(rbFd); } catch {}
+            try { doUnlink(rbTmp); } catch {}
+            throw rbWriteErr;
+          }
+          try {
+            doClose(rbFd);
+          } catch (rbCloseErr) {
+            try { doUnlink(rbTmp); } catch {}
+            throw rbCloseErr;
+          }
+          try {
+            doRename(rbTmp, latestPath);
+          } catch (renameErr) {
+            try { doUnlink(rbTmp); } catch {}
+            throw renameErr;
+          }
+        } else if (!hadPriorLatest) {
+          doUnlink(latestPath);
+        }
+        doFsyncDir(resultsDir);
+      } catch (rbErr) {
+        rollbackErr = rbErr;
+      }
+      if (rollbackErr) {
+        const unresolvedPath = resolve(
+          resultsDir,
+          `.${prefix}-latest-rollback-unresolved.${process.pid}.${randomBytes(4).toString('hex')}.json`
+        );
         const artifactBuf = Buffer.from(
           JSON.stringify({
             status: 'rollback-durability-unresolved',
@@ -682,22 +788,82 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
           }, null, 2) + '\n',
           'utf8'
         );
-        const afd = openSync(unresolvedPath, 'wx', 0o644);
+        // R59 B-F22: Report artifact as retained ONLY after checked write, fsync, close, AND
+        // parent-directory sync; otherwise surface the creation/sync error explicitly!
+        let artifactWriteErr = null;
+        let artifactDirSyncErr = null;
+        let artifactFileWritten = false;
+        let afd = null;
         try {
-          writeAllAndFsyncSync(afd, artifactBuf);
-        } finally {
-          closeSync(afd);
+          afd = doOpen(unresolvedPath, 'wx', 0o644);
+          try {
+            writeAllAndFsyncSync(afd, artifactBuf, ioHooks);
+          } catch (wErr) {
+            try { doClose(afd); } catch {}
+            afd = null;
+            try { doUnlink(unresolvedPath); } catch {}
+            throw wErr;
+          }
+          const closeFd = afd;
+          afd = null;
+          try {
+            doClose(closeFd);
+          } catch (cErr) {
+            try { doUnlink(unresolvedPath); } catch {}
+            throw cErr;
+          }
+          artifactFileWritten = true;
+          try {
+            doFsyncDir(resultsDir);
+          } catch (dsErr) {
+            artifactDirSyncErr = dsErr;
+          }
+        } catch (createErr) {
+          if (afd !== null) {
+            try { doClose(afd); } catch {}
+            try { doUnlink(unresolvedPath); } catch {}
+          }
+          artifactWriteErr = createErr;
+        }
+        const rbMsg = rollbackErr?.message || String(rollbackErr);
+        let detail;
+        let reportedArtifactPath = null;
+        let durabilityConfirmed = false;
+        if (artifactFileWritten && !artifactDirSyncErr) {
+          reportedArtifactPath = unresolvedPath;
+          durabilityConfirmed = true;
+          detail = `retained unresolved rollback artifact ${unresolvedPath}`;
+        } else if (artifactFileWritten && artifactDirSyncErr) {
+          reportedArtifactPath = unresolvedPath;
+          durabilityConfirmed = false;
+          detail = `wrote unresolved rollback artifact at ${unresolvedPath} (directory sync unconfirmed: ${artifactDirSyncErr?.message || String(artifactDirSyncErr)})`;
+        } else {
+          reportedArtifactPath = null;
+          durabilityConfirmed = false;
+          detail = `unresolved rollback artifact unavailable (${artifactWriteErr?.message || String(artifactWriteErr)})`;
+        }
+        const unresolved = new Error(
+          `Latest report directory sync failed and rollback durability sync failed (${rbMsg}); ${detail}`
+        );
+        unresolved.code = err?.code || rollbackErr?.code || 'EIO';
+        unresolved.unresolvedRollbackArtifact = reportedArtifactPath;
+        unresolved.unresolvedRollbackArtifactDurabilityConfirmed = durabilityConfirmed;
+        if (artifactWriteErr) unresolved.unresolvedRollbackArtifactError = artifactWriteErr;
+        else if (artifactDirSyncErr) unresolved.unresolvedRollbackArtifactError = artifactDirSyncErr;
+        unresolved.cause = err;
+        throw unresolved;
+      }
+      throw err;
+    }
+  } finally {
+    if (lockOwnedStat) {
+      try {
+        const curLockSt = lstatSync(latestLockPath);
+        if (curLockSt.dev === lockOwnedStat.dev && curLockSt.ino === lockOwnedStat.ino) {
+          unlinkSync(latestLockPath);
         }
       } catch {}
-      const unresolved = new Error(
-        `Latest report directory sync failed and rollback durability sync failed (${rollbackErr?.message || String(rollbackErr)}); retained unresolved rollback artifact ${unresolvedPath}`
-      );
-      unresolved.code = err?.code || rollbackErr?.code || 'EIO';
-      unresolved.unresolvedRollbackArtifact = unresolvedPath;
-      unresolved.cause = err;
-      throw unresolved;
     }
-    throw err;
   }
   return { outPath, latestPath };
 }

@@ -1036,6 +1036,89 @@ NONEMPTY_ASSET_SUFFIXES = frozenset({
 })
 
 
+FROZEN_MATHJAX_GLYPH_INVENTORY_NAME = '.mathjax-dynamic-glyphs.json'
+
+
+def _load_expected_glyph_names(renderer: Path) -> tuple[list[str], bool]:
+    """Load the expected upstream MathJax dynamic SVG glyph filenames.
+
+    Returns `(expected_glyph_names, used_live_node_modules)`.
+    In source checkouts with `node_modules` installed, enumerates the live upstream
+    `@mathjax/mathjax-newcm-font/mjs/svg/dynamic/*.js` directory. In offline source
+    archives (e.g. MacPorts tarballs created after building `web-renderer/dist` and
+    stripping `node_modules`), validates and loads the frozen inventory generated at
+    export time (`web-renderer/.mathjax-dynamic-glyphs.json`)."""
+    dynamic = renderer / 'node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic'
+    if dynamic.is_symlink():
+        raise ValueError(f'Upstream dynamic glyph directory must not be a symlink: {dynamic}')
+    if dynamic.is_dir():
+        present_glyph_names = {
+            p.name for p in dynamic.glob('*.js') if p.is_file() and not p.is_symlink()
+        }
+        missing_mandatory_glyphs = sorted(MANDATORY_MATHJAX_GLYPH_MODULES - present_glyph_names)
+        if missing_mandatory_glyphs:
+            raise ValueError(
+                f'Mandatory upstream MathJax SVG glyph module(s) missing from {dynamic}: '
+                f'{", ".join(missing_mandatory_glyphs)}'
+            )
+        return sorted(present_glyph_names | MANDATORY_MATHJAX_GLYPH_MODULES), True
+
+    frozen = renderer / FROZEN_MATHJAX_GLYPH_INVENTORY_NAME
+    if frozen.is_symlink():
+        raise ValueError(f'Frozen upstream dynamic glyph inventory must not be a symlink: {frozen}')
+    if frozen.is_file():
+        try:
+            payload = json.loads(frozen.read_text(encoding='utf-8'))
+        except Exception as exc:
+            raise ValueError(f'Unreadable frozen upstream dynamic glyph inventory {frozen}: {exc}') from exc
+        if (
+            not isinstance(payload, dict)
+            or payload.get('version') != 1
+            or payload.get('source') != '@mathjax/mathjax-newcm-font/mjs/svg/dynamic'
+            or not isinstance(payload.get('modules'), list)
+            or not payload['modules']
+        ):
+            raise ValueError(f'Invalid frozen upstream dynamic glyph inventory schema: {frozen}')
+        seen: set[str] = set()
+        for entry in payload['modules']:
+            if (
+                not isinstance(entry, str)
+                or not entry.endswith('.js')
+                or '/' in entry
+                or '\\' in entry
+                or entry in ('.js', '..js')
+                or '..' in entry
+                or Path(entry).name != entry
+            ):
+                raise ValueError(f'Invalid module name {entry!r} in frozen glyph inventory {frozen}')
+            if entry in seen:
+                raise ValueError(f'Duplicate module name {entry!r} in frozen glyph inventory {frozen}')
+            seen.add(entry)
+        missing_mandatory_glyphs = sorted(MANDATORY_MATHJAX_GLYPH_MODULES - seen)
+        if missing_mandatory_glyphs:
+            raise ValueError(
+                f'Mandatory upstream MathJax SVG glyph module(s) missing from {frozen}: '
+                f'{", ".join(missing_mandatory_glyphs)}'
+            )
+        return sorted(seen | MANDATORY_MATHJAX_GLYPH_MODULES), False
+
+    raise ValueError(f'Missing upstream dynamic glyph directory: {dynamic}')
+
+
+def _write_frozen_glyph_inventory(output_path: Path, glyph_names: list[str]) -> None:
+    if output_path.is_symlink():
+        raise ValueError(f'Refusing to write frozen glyph inventory through symlink: {output_path}')
+    payload = {
+        'version': 1,
+        'source': '@mathjax/mathjax-newcm-font/mjs/svg/dynamic',
+        'modules': sorted(glyph_names),
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_name(f'.{output_path.name}.tmp.{os.getpid()}')
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    os.replace(tmp_path, output_path)
+
+
 def verify_bundle(
     bundle: Path,
     renderer: Path,
@@ -1369,17 +1452,7 @@ def verify_bundle(
                 continue
             rstack.append(dep)
 
-    dynamic = renderer / 'node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic'
-    if not dynamic.is_dir():
-        raise ValueError(f'Missing upstream dynamic glyph directory: {dynamic}')
-    present_glyph_names = {p.name for p in dynamic.glob('*.js') if p.is_file()}
-    missing_mandatory_glyphs = sorted(MANDATORY_MATHJAX_GLYPH_MODULES - present_glyph_names)
-    if missing_mandatory_glyphs:
-        raise ValueError(
-            f'Mandatory upstream MathJax SVG glyph module(s) missing from {dynamic}: '
-            f'{", ".join(missing_mandatory_glyphs)}'
-        )
-    expected_glyph_names = sorted(present_glyph_names | MANDATORY_MATHJAX_GLYPH_MODULES)
+    expected_glyph_names, _used_live_node_modules = _load_expected_glyph_names(renderer)
     modules = []
     glyph_module_map = {}
     seen_glyph_files = {}
@@ -1569,6 +1642,7 @@ def main(argv=None):
     parser.add_argument('--extension-bundle', help='Optional path to QuickLook extension WebRenderer, Contents/Resources, or .appex bundle')
     parser.add_argument('--renderer-dir', help='Explicit path to web-renderer source directory (for snapshotted invocations)')
     parser.add_argument('--reference-dist', help='Explicit path to tested production web-renderer/dist for byte-hash verification of packaged bundles')
+    parser.add_argument('--write-glyph-inventory', help='Freeze validated live node_modules MathJax dynamic glyph inventory to this JSON path')
     parser.add_argument('--resolve-root-only', action='store_true', help='Print resolved single renderer root path and exit')
     args = parser.parse_args(argv)
 
@@ -1583,11 +1657,19 @@ def main(argv=None):
     else:
         default_dist = renderer / 'dist'
         ref_dist = default_dist.resolve() if default_dist.is_dir() and not default_dist.is_symlink() else None
+    if args.write_glyph_inventory:
+        _live_names, used_live = _load_expected_glyph_names(renderer)
+        if not used_live:
+            raise ValueError(
+                'Refusing --write-glyph-inventory without live node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic'
+            )
     result = verify_bundle(host_bundle, renderer, extension_mode=False, reference_dist=ref_dist)
     if args.extension_bundle:
         ext_bundle = resolve_renderer_root(Path(args.extension_bundle))
         ext_ref = ref_dist if ref_dist is not None else host_bundle
         result['extension'] = verify_bundle(ext_bundle, renderer, extension_mode=True, reference_dist=ext_ref)
+    if args.write_glyph_inventory:
+        _write_frozen_glyph_inventory(Path(args.write_glyph_inventory), result['glyphModuleNames'])
     print(json.dumps(result, indent=2))
 
 

@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import plistlib
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -16,12 +17,16 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 class InstallerTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='flux-installer-tests-')
+        # R59 B-F16: Own temporary fixture lifecycle via mkdtemp (NO TemporaryDirectory weakref
+        # finalizer!) so setting `_retain_temp_dir = True` on unresolved process ownership reliably
+        # preserves the evidence directory across garbage collection and interpreter shutdown on
+        # both Python 3.9 and 3.14.
+        self.temp_dir = tempfile.mkdtemp(prefix='flux-installer-tests-')
         self._retain_temp_dir = False
         # B28-62: Register temp-dir and env cleanups via addCleanup BEFORE mutating global env so a
         # mid-setUp exception never leaks temporary directories or process-wide FLUX_QL_USER_* vars!
         self.addCleanup(self._cleanup_temp_dir)
-        self.base = pathlib.Path(self.temp.name)
+        self.base = pathlib.Path(self.temp_dir)
         self.apps = self.base / 'Applications'
         self.apps.mkdir()
         (self.apps / 'untouched.txt').write_text('keep')
@@ -152,15 +157,104 @@ elif cmd == "delete":
     def _cleanup_temp_dir(self):
         if self._retain_temp_dir:
             return
-        self.temp.cleanup()
+        if os.path.exists(self.temp_dir):
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def _terminate_process_group(self, proc, term_grace=2.0, kill_grace=2.0):
-        """Terminate and verify an entire isolated subprocess process group (session leader pgid == proc.pid)."""
-        pgid = proc.pid
-
-        def _group_gone():
+    def _collect_fixture_helper_pgids(self, extra_owner_files=None):
+        """R59 B-F17: Discover detached helper process groups recorded by PERL_GROUP_SUPERVISOR
+        inside this fixture's `*.unresolved-owner` markers. Returns `(pgids, bad_markers)`."""
+        candidates = [
+            self.apps / '.flux-install.unresolved-owner',
+            self.ql_user_unresolved_file,
+            pathlib.Path(f'{self.ql_user_lock_file}.unresolved-owner'),
+        ]
+        if extra_owner_files:
+            candidates.extend(pathlib.Path(p) for p in extra_owner_files)
+        try:
+            for p in self.base.rglob('*.unresolved-owner'):
+                candidates.append(p)
+        except OSError:
+            pass
+        seen_paths = set()
+        pgids = []
+        bad_markers = []
+        own_pgid = os.getpgrp()
+        for p in candidates:
+            key = str(p)
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            if not os.path.lexists(p):
+                continue
+            if p.is_symlink() or not p.is_file():
+                bad_markers.append(f'{p} (non-regular)')
+                continue
             try:
-                os.killpg(pgid, 0)
+                raw = p.read_text(encoding='utf-8').strip()
+                val = int(raw)
+                if val <= 1 or val == own_pgid:
+                    bad_markers.append(f'{p} (invalid pgid {raw!r})')
+                    continue
+                if val not in pgids:
+                    pgids.append(val)
+            except (OSError, ValueError) as exc:
+                bad_markers.append(f'{p} ({exc})')
+        return pgids, bad_markers
+
+    def _terminate_pgids(self, pgids, term_grace=2.0, kill_grace=2.0):
+        """Terminate and confirm quiescence of one or more distinct process groups."""
+        def _alive_set(ids):
+            alive = []
+            for g in ids:
+                try:
+                    os.killpg(g, 0)
+                    alive.append(g)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    alive.append(g)
+            return alive
+
+        remaining = _alive_set(pgids)
+        if not remaining:
+            return []
+        for g in remaining:
+            try:
+                os.killpg(g, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        dl = time.monotonic() + term_grace
+        while remaining and time.monotonic() < dl:
+            remaining = _alive_set(remaining)
+            if remaining:
+                time.sleep(0.02)
+        if remaining:
+            for g in remaining:
+                try:
+                    os.killpg(g, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            dl = time.monotonic() + kill_grace
+            while remaining and time.monotonic() < dl:
+                remaining = _alive_set(remaining)
+                if remaining:
+                    time.sleep(0.02)
+        return _alive_set(remaining)
+
+    def _terminate_process_group(self, proc, term_grace=2.0, kill_grace=2.0, extra_owner_files=None, terminate_helper_groups=True):
+        """Terminate and verify an entire isolated subprocess process group AND any detached
+        fixture helper process groups recorded in `*.unresolved-owner` markers (R59 B-F17)."""
+        pgid = proc.pid
+        helper_pgids = []
+        bad_markers = []
+        if terminate_helper_groups:
+            h_before, b_before = self._collect_fixture_helper_pgids(extra_owner_files)
+            helper_pgids.extend(h_before)
+            bad_markers.extend(b_before)
+
+        def _group_gone(g=pgid):
+            try:
+                os.killpg(g, 0)
                 return False
             except ProcessLookupError:
                 return True
@@ -204,9 +298,29 @@ elif cmd == "delete":
                     stream.close()
                 except OSError:
                     pass
-        if proc.poll() is None or not _group_gone():
+
+        still_alive_helpers = []
+        if terminate_helper_groups:
+            h_after, b_after = self._collect_fixture_helper_pgids(extra_owner_files)
+            for g in h_after:
+                if g not in helper_pgids and g != pgid:
+                    helper_pgids.append(g)
+            for b in b_after:
+                if b not in bad_markers:
+                    bad_markers.append(b)
+            distinct_helpers = [g for g in helper_pgids if g != pgid]
+            if distinct_helpers:
+                still_alive_helpers = self._terminate_pgids(
+                    distinct_helpers, term_grace=term_grace, kill_grace=kill_grace
+                )
+
+        if proc.poll() is None or not _group_gone() or still_alive_helpers or bad_markers:
             self._retain_temp_dir = True
-            raise RuntimeError(f'Installer process group {pgid} did not terminate cleanly; retaining {self.base}')
+            raise RuntimeError(
+                f'Installer process group {pgid} or fixture helper groups did not terminate cleanly '
+                f'(leader_rc={proc.poll()}, outer_gone={_group_gone()}, '
+                f'alive_helpers={still_alive_helpers}, bad_markers={bad_markers}); retaining {self.base}'
+            )
 
     def tearDown(self):
         pass
@@ -394,7 +508,7 @@ elif cmd == "delete":
                 env[k] = str(v)
         return env
 
-    def invoke(self, source, receipt_name='receipt', extra_env=None):
+    def invoke(self, source, receipt_name='receipt', extra_env=None, timeout=30):
         env = self.child_env(
             FLUX_TEST_RECEIPT=str(self.base / receipt_name),
             FLUX_DEFAULTS_BIN=str(self.defaults_shim),
@@ -402,10 +516,20 @@ elif cmd == "delete":
             FLUX_PLUGINKIT_BIN=str(self.noop_shim),
             **(extra_env or {}),
         )
-        return subprocess.run(
-            ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(source), '--appdir', str(self.apps)],
-            env=env, capture_output=True, text=True, timeout=30
+        cmd = ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(source), '--appdir', str(self.apps)]
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
         )
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        finally:
+            self._terminate_process_group(proc)
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
     def test_success_and_reinstall_preserve_editor_and_other_files(self):
         source = self.app(self.base / 'source', 'new')
@@ -618,6 +742,11 @@ elif cmd == "delete":
                 never_release.write_text('release', encoding='utf-8')
             except OSError:
                 pass
+            h_pgids, bad = self._collect_fixture_helper_pgids()
+            alive = self._terminate_pgids(h_pgids, term_grace=1.5, kill_grace=2.0) if h_pgids else []
+            if alive or bad:
+                self._retain_temp_dir = True
+                raise RuntimeError(f'Detached helper group did not quiesce (alive={alive}, bad={bad}); retaining {self.base}')
             if owner_marker.is_file():
                 try:
                     raw_pgid = owner_marker.read_text(encoding='utf-8').strip()

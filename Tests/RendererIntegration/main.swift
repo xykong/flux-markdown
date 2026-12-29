@@ -167,14 +167,50 @@ private func hasPaintableSVGPoints(_ points: String?) -> Bool {
     return finiteCount >= 4
 }
 
+private struct SVGPaintState {
+    var fill: String = "black"
+    var stroke: String = "none"
+    var fillOpacity: Double = 1.0
+    var strokeOpacity: Double = 1.0
+
+    var hasVisibleFill: Bool {
+        fill != "none" && fill != "transparent" && fillOpacity > 0.0
+    }
+
+    var hasVisibleStroke: Bool {
+        stroke != "none" && stroke != "transparent" && strokeOpacity > 0.0
+    }
+
+    var isPainted: Bool {
+        hasVisibleFill || hasVisibleStroke
+    }
+
+    func resolving(_ el: XMLElement, styleProps: [String: String]) -> SVGPaintState {
+        var next = self
+        if let rawFill = (styleProps["fill"] ?? el.attribute(forName: "fill")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+           !rawFill.isEmpty, rawFill != "inherit" {
+            next.fill = rawFill
+        }
+        if let rawStroke = (styleProps["stroke"] ?? el.attribute(forName: "stroke")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+           !rawStroke.isEmpty, rawStroke != "inherit" {
+            next.stroke = rawStroke
+        }
+        if let rawFillOp = (styleProps["fill-opacity"] ?? el.attribute(forName: "fill-opacity")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)),
+           !rawFillOp.isEmpty, rawFillOp.lowercased() != "inherit",
+           let parsed = Double(rawFillOp), parsed.isFinite {
+            next.fillOpacity = parsed
+        }
+        if let rawStrokeOp = (styleProps["stroke-opacity"] ?? el.attribute(forName: "stroke-opacity")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)),
+           !rawStrokeOp.isEmpty, rawStrokeOp.lowercased() != "inherit",
+           let parsed = Double(rawStrokeOp), parsed.isFinite {
+            next.strokeOpacity = parsed
+        }
+        return next
+    }
+}
+
 private func svgElementPaintDisabled(_ el: XMLElement, styleProps: [String: String]) -> Bool {
-    let fillVal = (styleProps["fill"] ?? el.attribute(forName: "fill")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-    let strokeVal = (styleProps["stroke"] ?? el.attribute(forName: "stroke")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-    let fillOp = parseSVGPositiveDimension(styleProps["fill-opacity"] ?? el.attribute(forName: "fill-opacity")?.stringValue)
-    let strokeOp = parseSVGPositiveDimension(styleProps["stroke-opacity"] ?? el.attribute(forName: "stroke-opacity")?.stringValue)
-    let fillNone = (fillVal == "none") || (fillOp != nil && fillOp! <= 0.0)
-    let strokeNone = (strokeVal == "none") || (strokeOp != nil && strokeOp! <= 0.0)
-    return fillNone && strokeNone
+    !SVGPaintState().resolving(el, styleProps: styleProps).isPainted
 }
 
 private func svgDimension(_ el: XMLElement, name: String, styleProps: [String: String]) -> Double? {
@@ -253,15 +289,17 @@ private func validateExportedDiagramArtifacts(
     var visibleDrawableCount = 0
     var visibleTextChunks: [String] = []
 
-    // R44 F-26: Collect text STRICTLY from renderable SVG text contexts (`<text>`, `<tspan>`,
-    // `<textPath>`) or positive-dimensioned visible `<foreignObject>` subtrees, and count a
-    // drawable element ONLY when it carries actual paintable geometry (never raw `<g>text</g>`
-    // or empty `<path d=""/>`).
+    // R44 F-26 & R59 B-F12: Collect text STRICTLY from renderable SVG text contexts (`<text>`,
+    // `<tspan>`, `<textPath>`) with effective visible paint (carrying inherited fill/stroke/opacity
+    // and allowing child `<tspan>` overrides) or positive-dimensioned visible `<foreignObject>`
+    // subtrees, and count a drawable element ONLY when it actually paints visible geometry or text!
     func walkRendered(
         _ el: XMLElement,
         inheritedVisible: Bool,
+        inheritedPaint: SVGPaintState,
         inReferencedSubtree: Bool,
         inTextContext: Bool,
+        inForeignObject: Bool,
         visitedUseIDs: Set<String>
     ) -> Bool {
         let tag = el.localName?.lowercased() ?? ""
@@ -286,6 +324,7 @@ private func validateExportedDiagramArtifacts(
         } else {
             isVisible = inheritedVisible
         }
+        let effectivePaint = inheritedPaint.resolving(el, styleProps: styleProps)
 
         if tag == "use" {
             let href = el.attribute(forName: "href")?.stringValue
@@ -299,8 +338,10 @@ private func validateExportedDiagramArtifacts(
                     return walkRendered(
                         targetEl,
                         inheritedVisible: isVisible,
+                        inheritedPaint: effectivePaint,
                         inReferencedSubtree: true,
                         inTextContext: inTextContext,
+                        inForeignObject: inForeignObject,
                         visitedUseIDs: nextVisited
                     )
                 }
@@ -318,7 +359,15 @@ private func validateExportedDiagramArtifacts(
             var hadVisibleContent = false
             for node in el.children ?? [] {
                 if let childEl = node as? XMLElement {
-                    if walkRendered(childEl, inheritedVisible: isVisible, inReferencedSubtree: false, inTextContext: true, visitedUseIDs: visitedUseIDs) {
+                    if walkRendered(
+                        childEl,
+                        inheritedVisible: isVisible,
+                        inheritedPaint: effectivePaint,
+                        inReferencedSubtree: false,
+                        inTextContext: true,
+                        inForeignObject: true,
+                        visitedUseIDs: visitedUseIDs
+                    ) {
                         hadVisibleContent = true
                     }
                 } else if isVisible && node.kind == .text, let txt = node.stringValue, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -333,7 +382,7 @@ private func validateExportedDiagramArtifacts(
         }
 
         var hasPaintableGeometry = false
-        if isVisible && !svgElementPaintDisabled(el, styleProps: styleProps) {
+        if isVisible && effectivePaint.isPainted {
             switch tag {
             case "path":
                 hasPaintableGeometry = hasPaintableSVGPathData(el.attribute(forName: "d")?.stringValue)
@@ -353,8 +402,7 @@ private func validateExportedDiagramArtifacts(
                 let y1 = svgDimension(el, name: "y1", styleProps: styleProps) ?? 0
                 let x2 = svgDimension(el, name: "x2", styleProps: styleProps) ?? 0
                 let y2 = svgDimension(el, name: "y2", styleProps: styleProps) ?? 0
-                let strokeVal = styleProps["stroke"] ?? el.attribute(forName: "stroke")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                hasPaintableGeometry = (strokeVal != "none") && (x1 != x2 || y1 != y2)
+                hasPaintableGeometry = effectivePaint.hasVisibleStroke && (x1 != x2 || y1 != y2)
             case "polygon", "polyline":
                 hasPaintableGeometry = hasPaintableSVGPoints(el.attribute(forName: "points")?.stringValue)
             case "image":
@@ -374,19 +422,22 @@ private func validateExportedDiagramArtifacts(
         }
 
         let childTextContext = inTextContext || renderableTextContainers.contains(tag)
+        let canPaintTextHere = isVisible && childTextContext && (inForeignObject || effectivePaint.isPainted)
         var subtreeProducedText = false
         for node in el.children ?? [] {
             if let childEl = node as? XMLElement {
                 if walkRendered(
                     childEl,
                     inheritedVisible: isVisible,
+                    inheritedPaint: effectivePaint,
                     inReferencedSubtree: false,
                     inTextContext: childTextContext,
+                    inForeignObject: inForeignObject,
                     visitedUseIDs: visitedUseIDs
                 ) {
                     subtreeProducedText = true
                 }
-            } else if isVisible && childTextContext && node.kind == .text, let txt = node.stringValue, !txt.isEmpty {
+            } else if canPaintTextHere && node.kind == .text, let txt = node.stringValue, !txt.isEmpty {
                 visibleTextChunks.append(txt)
                 if !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     subtreeProducedText = true
@@ -399,7 +450,15 @@ private func validateExportedDiagramArtifacts(
         return hasPaintableGeometry || subtreeProducedText
     }
 
-    _ = walkRendered(root, inheritedVisible: true, inReferencedSubtree: false, inTextContext: false, visitedUseIDs: [])
+    _ = walkRendered(
+        root,
+        inheritedVisible: true,
+        inheritedPaint: SVGPaintState(),
+        inReferencedSubtree: false,
+        inTextContext: false,
+        inForeignObject: false,
+        visitedUseIDs: []
+    )
     guard visibleDrawableCount > 0 else {
         return "exported SVG contains no visible drawable elements"
     }

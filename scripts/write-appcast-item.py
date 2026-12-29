@@ -254,8 +254,11 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
 
             try:
                 os.rename(path, recovery_path)
-                _fsync_dir(path.parent)
+                # R59 B-F04: Record live displacement IMMEDIATELY after rename succeeds (before the
+                # first fallible `_fsync_dir`) so an error during directory sync triggers verified
+                # no-replace restoration instead of leaving `appcast.xml` missing!
                 moved_live = True
+                _fsync_dir(path.parent)
                 displaced_bytes = recovery_path.read_bytes()
                 if displaced_bytes != expected_prior_bytes:
                     # Concurrent external save (atomic OR in-place!) captured safely in recovery_path.
@@ -312,11 +315,14 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
                     os.unlink(recovery_name)
                 except OSError:
                     pass
-            except BaseException:
+            except BaseException as exc:
                 if moved_live and recovery_path.exists():
                     restored_ok, rest_detail = _restore_recovery_no_replace()
                     if not restored_ok:
                         sys.stderr.write(f'⚠️  Fallback appcast rollback could not replace {path}: {rest_detail}\n')
+                        raise OSError(
+                            f'Fallback appcast publication failed ({exc}); {rest_detail}'
+                        ) from exc
                 raise
     except BaseException:
         if not preserve_tmp_path and tmp_path.exists():

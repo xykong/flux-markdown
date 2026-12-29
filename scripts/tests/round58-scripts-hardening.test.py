@@ -96,24 +96,28 @@ class Round58ScriptsHardeningTests(unittest.TestCase):
 
         mod = _load_module("tvi_r58", tvi_path)
         inst = mod.InstallerTests("test_signals_at_all_three_boundaries_restores_previous_app_for_both_installers")
+        # R59 B-F18: Register `inst.doCleanups` BEFORE `inst.setUp()` so all environment overrides
+        # (`_restore_ql_env`) and temp dirs are always restored, and guard `proc` immediately in
+        # try/finally so early assertion/PID failures still reap the entire process group!
+        self.addCleanup(inst.doCleanups)
         inst.setUp()
+        child_pid_file = inst.base / "descendant.pid"
+        # Leader spawns a SIGTERM-ignoring descendant in the same session, then hangs.
+        shim = inst.base / "forking-shim.py"
+        shim.write_text(
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid))\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(shim)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
         try:
-            child_pid_file = inst.base / "descendant.pid"
-            # Leader spawns a SIGTERM-ignoring descendant in the same session, then hangs.
-            shim = inst.base / "forking-shim.py"
-            shim.write_text(
-                "import os, pathlib, signal, subprocess, sys, time\n"
-                "child = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
-                f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid))\n"
-                "time.sleep(30)\n",
-                encoding="utf-8",
-            )
-            proc = subprocess.Popen(
-                [sys.executable, "-B", str(shim)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
             dl = time.monotonic() + 5.0
             while not child_pid_file.exists() and time.monotonic() < dl:
                 time.sleep(0.02)
@@ -128,7 +132,7 @@ class Round58ScriptsHardeningTests(unittest.TestCase):
                 os.kill(desc_pid, 0)
             self.assertFalse(inst._retain_temp_dir)
         finally:
-            inst._cleanup_temp_dir()
+            inst._terminate_process_group(proc, term_grace=0.2, kill_grace=2.0)
 
     # F-04 (P2): ql-bench.sh drain receipts fsync parent directory and fail unresolved (125) on error
     def test_f04_ql_bench_drain_receipt_fsyncs_parent_dir_and_marks_unresolved_on_error(self):

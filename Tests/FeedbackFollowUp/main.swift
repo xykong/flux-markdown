@@ -57,6 +57,7 @@ private func waitForBoundedProcess(
     var rawStatus: Int32 = 0
     var timedOut = false
     var interruptedSig: Int32 = 0
+    var forcedCleanup = false
 
     func pollOnce() -> Bool {
         if reaped { return true }
@@ -89,6 +90,23 @@ private func waitForBoundedProcess(
         sleepStep(0.01)
     }
 
+    // R59 B-F19: If the leader exited cleanly before deadline while descendants still occupy the
+    // process group, allow a tiny bounded natural teardown grace (capped at mainDl) and then mark
+    // `forcedCleanup = true` before sending TERM/KILL so a zero-exit leader with leaked children
+    // can NEVER report status 0!
+    if reaped && !timedOut && interruptedSig == 0 && groupAlive() {
+        let naturalGrace = min(offsetDeadline(0.02), mainDl)
+        while groupAlive() && nowNanos() < naturalGrace {
+            sleepStep(0.005)
+        }
+        let afterGrace = nowNanos()
+        if afterGrace > mainDl || (groupAlive() && afterGrace >= mainDl) {
+            timedOut = true
+        } else if groupAlive() {
+            forcedCleanup = true
+        }
+    }
+
     if !reaped || groupAlive() {
         sendTerm()
         let termDl = offsetDeadline(1.0)
@@ -114,6 +132,9 @@ private func waitForBoundedProcess(
     }
     if !reapedStatusValid {
         return (125, false, false)
+    }
+    if forcedCleanup {
+        return (126, false, false)
     }
     let low7 = rawStatus & 0x7f
     let exitCode: Int32 = (low7 == 0) ? ((rawStatus >> 8) & 0xff) : (128 + low7)
@@ -391,6 +412,26 @@ private func runFeedbackFollowUpChecks() throws {
             isInterrupted: { SIGTERM }
         )
         try check(stuckRes.status == 125 && stuckRes.unresolved, "unreapable interrupted group must return status=125 unresolved=true")
+
+        // R59 B-F19: A zero-exit leader whose surviving descendants required forced TERM cleanup
+        // must return distinct nonzero status 126 instead of reporting exit 0!
+        var forcedClock: UInt64 = 1_000_000_000
+        var descendantAlive = true
+        var forcedTerms = 0
+        let forcedRes = waitForBoundedProcess(
+            deadlineNanos: forcedClock + 5_000_000_000,
+            nowNanos: { forcedClock },
+            sleepStep: { forcedClock += UInt64($0 * 1_000_000_000.0) },
+            pollReap: { (true, true, 0) },
+            groupAlive: { descendantAlive },
+            sendTerm: { forcedTerms += 1; descendantAlive = false },
+            sendKill: { },
+            isInterrupted: { 0 }
+        )
+        try check(
+            forcedTerms == 1 && forcedRes.status == 126 && !forcedRes.timedOut && !forcedRes.unresolved,
+            "zero-exit leader with surviving descendants requiring forced cleanup must return status=126"
+        )
     }
 
     let unzipBin = env["FLUX_TEST_FEEDBACK_FOLLOWUP_UNZIP_BIN"].flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/bin/unzip"

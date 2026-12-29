@@ -86,10 +86,7 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
 
-        // Occupy latest destination with a directory to force rename failure (EISDIR) after close.
-        let latestDir = tmpDir.appendingPathComponent("swift-bench-latest.json", isDirectory: true)
-        try FileManager.default.createDirectory(at: latestDir, withIntermediateDirectories: true)
-
+        // Inject a failing rename after close (EISDIR/EIO) without tripping B-F20 pre-rename directory refusal.
         var totalCloseCalls = 0
         var closeCallsDuringOrAfterRename = 0
         var renameAttempted = false
@@ -105,9 +102,10 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
                 }
                 return Darwin.close(fd)
             },
-            renamePath: { src, dst in
+            renamePath: { _, _ in
                 renameAttempted = true
-                return Darwin.rename(src, dst)
+                errno = EISDIR
+                return -1
             }
         ))
         XCTAssertTrue(renameAttempted, "B22: Rename must have been attempted")
@@ -544,10 +542,141 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
         } catch let err as NSError {
             caughtDoubleError = err
         }
-        XCTAssertEqual(doubleFailCalls, 3, "R56 F-02: Must attempt 3rd dir sync during rollback before failing unresolved")
+        XCTAssertEqual(doubleFailCalls, 4, "R56 F-02 & R59 B-F22: Must attempt 3rd dir sync during rollback and 4th for unresolved artifact")
         XCTAssertEqual(caughtDoubleError?.domain, "Benchmark")
         XCTAssertEqual(caughtDoubleError?.code, 12)
+        XCTAssertEqual(caughtDoubleError?.userInfo["unresolvedRollbackArtifactDurabilityConfirmed"] as? Bool, false)
         let artifactPath = try XCTUnwrap(caughtDoubleError?.userInfo["unresolvedRollbackArtifactPath"] as? String)
         XCTAssertTrue(FileManager.default.fileExists(atPath: artifactPath), "R56 F-02: Must retain explicit unresolved rollback artifact")
+    }
+
+    // MARK: - R59 B-F20, B-F21, B-F22, B-F23: Swift benchmark writer durability & standalone image budget
+
+    func testR59_B20_B21_B22_B23_SwiftBenchmarkWriterHardeningAndStandaloneImageBudget() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-r59-swift-bench-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpDir.path)
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // B-F20: Unreadable incumbent `swift-bench-latest.json` MUST abort BEFORE replacement!
+        let latestURL = tmpDir.appendingPathComponent("swift-bench-latest.json")
+        let priorData = Data("{\"run\":\"unreadable-prior\"}\n".utf8)
+        try priorData.write(to: latestURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: latestURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: latestURL.path) }
+
+        if geteuid() != 0 {
+            XCTAssertThrowsError(try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+                data: Data("{\"run\":\"replacement-should-abort\"}\n".utf8),
+                resultsDir: tmpDir,
+                prefix: "swift-bench",
+                timestamp: "2026-12-29_11-00-00"
+            ))
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: latestURL.path)
+            XCTAssertEqual(try Data(contentsOf: latestURL), priorData,
+                           "B-F20: Unreadable prior latest must abort BEFORE replacing swift-bench-latest.json")
+        } else {
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: latestURL.path)
+        }
+
+        // B-F21 (case 1: existing prior latest): Intervening writer B replaces latest before A's failed sync -> A MUST preserve B!
+        let interveningB1 = Data("{\"run\":\"writer-B-wins-existing\"}\n".utf8)
+        var syncCalls1 = 0
+        XCTAssertThrowsError(try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+            data: Data("{\"run\":\"writer-A-fails\"}\n".utf8),
+            resultsDir: tmpDir,
+            prefix: "swift-bench",
+            timestamp: "2026-12-29_11-01-00",
+            fsyncDir: { _ in
+                syncCalls1 += 1
+                if syncCalls1 == 2 {
+                    let bTmp = tmpDir.appendingPathComponent(".b1.tmp")
+                    try? interveningB1.write(to: bTmp)
+                    _ = Darwin.rename(bTmp.path, latestURL.path)
+                    errno = EIO
+                    return -1
+                }
+                return 0
+            }
+        ))
+        XCTAssertEqual(try Data(contentsOf: latestURL), interveningB1,
+                       "B-F21: Failing run A must preserve intervening writer B's replacement when prior latest existed")
+
+        // B-F21 (case 2: initially absent latest): Intervening writer B replaces latest before A's failed sync -> A MUST NOT unlink B!
+        try FileManager.default.removeItem(at: latestURL)
+        let interveningB2 = Data("{\"run\":\"writer-B-wins-absent\"}\n".utf8)
+        var syncCalls2 = 0
+        XCTAssertThrowsError(try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+            data: Data("{\"run\":\"writer-A-fails-absent\"}\n".utf8),
+            resultsDir: tmpDir,
+            prefix: "swift-bench",
+            timestamp: "2026-12-29_11-02-00",
+            fsyncDir: { _ in
+                syncCalls2 += 1
+                if syncCalls2 == 2 {
+                    let bTmp = tmpDir.appendingPathComponent(".b2.tmp")
+                    try? interveningB2.write(to: bTmp)
+                    _ = Darwin.rename(bTmp.path, latestURL.path)
+                    errno = EIO
+                    return -1
+                }
+                return 0
+            }
+        ))
+        XCTAssertEqual(try Data(contentsOf: latestURL), interveningB2,
+                       "B-F21: Failing run A must NOT unlink intervening writer B when latest was initially absent")
+
+        // B-F22: When creating `.rollback-unresolved` fails at open (read-only resultsDir), error MUST NOT claim a retained artifact!
+        if geteuid() != 0 {
+            let roDir = tmpDir.appendingPathComponent("b22-ro", isDirectory: true)
+            try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path) }
+            let seed = try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+                data: Data("{\"run\":\"seed\"}\n".utf8),
+                resultsDir: roDir,
+                prefix: "swift-bench",
+                timestamp: "2026-12-29_11-03-00"
+            )
+            XCTAssertTrue(FileManager.default.fileExists(atPath: seed.latestURL.path))
+            var roSyncCalls = 0
+            var caughtRO: NSError?
+            do {
+                _ = try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+                    data: Data("{\"run\":\"fail-artifact-open\"}\n".utf8),
+                    resultsDir: roDir,
+                    prefix: "swift-bench",
+                    timestamp: "2026-12-29_11-04-00",
+                    fsyncDir: { _ in
+                        roSyncCalls += 1
+                        if roSyncCalls == 2 {
+                            // Make directory read-only so BOTH rollback temp AND unresolved artifact open fail!
+                            try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
+                            errno = EIO
+                            return -1
+                        }
+                        return 0
+                    }
+                )
+                XCTFail("Expected unresolved rollback error when directory becomes read-only")
+            } catch let err as NSError {
+                caughtRO = err
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path)
+            XCTAssertEqual(caughtRO?.domain, "Benchmark")
+            XCTAssertEqual(caughtRO?.code, 12)
+            XCTAssertNil(caughtRO?.userInfo["unresolvedRollbackArtifactPath"],
+                         "B-F22: Must NOT report an artifact path when creation failed")
+            XCTAssertEqual(caughtRO?.userInfo["unresolvedRollbackArtifactDurabilityConfirmed"] as? Bool, false)
+            XCTAssertTrue(caughtRO?.localizedDescription.contains("unavailable") == true,
+                          "B-F22: Error message must report artifact unavailable, got: \(caughtRO?.localizedDescription ?? "")")
+        }
+
+        // B-F23: Standalone image benchmark honors BENCH_ITERATIONS=1 and validates malformed values!
+        let singleCounts = try RenderBenchmarkTests.configuredRunCounts(env: ["BENCH_ITERATIONS": "1"])
+        XCTAssertEqual(singleCounts.iterations, 1)
+        XCTAssertThrowsError(try RenderBenchmarkTests.configuredRunCounts(env: ["BENCH_ITERATIONS": "not-a-number"]))
     }
 }

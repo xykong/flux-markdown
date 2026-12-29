@@ -725,10 +725,15 @@ def _fsync_dir(dir_path: Path) -> None:
         os.close(dfd)
 
 
+class _DmgReceiptDirSyncError(OSError):
+    """Raised when parent-directory fsync fails AFTER placing the DMG digest receipt (R59 B-F05).
+    Outer recovery MUST NOT infer confirmed durability or discard backup DMG / publication intent."""
+
+
 def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, payload_bytes: bytes) -> None:
-    """B30-16, B31-03 & R57 F-01: Takes EXCLUSIVE ownership of `rtmp_path` before publishing DMG
-    digest receipt via exclusive insertion when absent or reversible RENAME_SWAP with displaced
-    identity+bytes verification when pre-existing, followed by checked parent-directory fsync."""
+    """B30-16, B31-03, R57 F-01 & R59 B-F05: Takes EXCLUSIVE ownership of `rtmp_path` before
+    publishing DMG digest receipt via exclusive insertion when absent or reversible RENAME_SWAP
+    with displaced identity+bytes verification when pre-existing, followed by checked parent-dir fsync."""
     try:
         st_r = os.lstat(rtmp_path)
         rtmp_id = (st_r.st_dev, st_r.st_ino)
@@ -745,7 +750,12 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
             except OSError:
                 pass
             raise OSError(f"Concurrent file appeared at FLUX_DMG_DIGEST_OUT ({target_dp}) before commit")
-        _fsync_dir(target_dp.parent)
+        try:
+            _fsync_dir(target_dp.parent)
+        except OSError as sync_err:
+            raise _DmgReceiptDirSyncError(
+                f"Receipt parent-directory fsync failed for {target_dp}: {sync_err}"
+            ) from sync_err
         return
     if not _rename_swap(rtmp_path, str(target_dp)):
         try:
@@ -797,8 +807,13 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
                 + (f"; preserved competing copy at {rtmp_path}" if preserve_rtmp else "; restored competing copy untouched")
             )
         # Displaced file positively verified identical to `orig_snap`! Durably sync parent dir
-        # BEFORE retiring `rtmp_path` so final receipt placement is crash-durable (R57 F-01).
-        _fsync_dir(target_dp.parent)
+        # BEFORE retiring `rtmp_path` so final receipt placement is crash-durable (R57 F-01, R59 B-F05).
+        try:
+            _fsync_dir(target_dp.parent)
+        except OSError as sync_err:
+            raise _DmgReceiptDirSyncError(
+                f"Receipt parent-directory fsync failed for {target_dp} (displaced receipt preserved at {rtmp_path}): {sync_err}"
+            ) from sync_err
         preserve_rtmp = False
     finally:
         if not preserve_rtmp:
@@ -1028,6 +1043,20 @@ if pub_intent_candidate.is_file():
             )
 
     if live_dst_matches_old and live_dp_matches_old:
+        # R59 B-F05: Ensure both DMG and receipt parent directories are durably synced BEFORE
+        # retiring the prior DMG backup and publication intent (recovering from any earlier
+        # `_DmgReceiptDirSyncError`).
+        try:
+            _fsync_dir(dst_p.parent)
+            if isinstance(old_dp, str) and old_dp:
+                _fsync_dir(Path(old_dp).parent)
+        except OSError as rec_sync_err:
+            _remove_verified_unused_candidate()
+            sys.stderr.write(
+                f"❌ Committed DMG and receipt pair is readable, but directory fsync failed during recovery "
+                f"({rec_sync_err}); keeping prior backup and publication intent {pub_intent_candidate} intact.\n"
+            )
+            raise SystemExit(1)
         bak_cleaned, bak_err = _cleanup_verified_old_prev()
         if not bak_cleaned:
             _remove_verified_unused_candidate()
@@ -1385,7 +1414,21 @@ try:
                     pass
     else:
         publication_committed = True
-except BaseException:
+except BaseException as outer_exc:
+    # R59 B-F05: Distinguish a known post-placement receipt parent-directory sync failure from an
+    # interruption after a confirmed durable commit! NEVER infer `publication_committed` or discard
+    # `prev_backup` / `pub_intent_path` when `_fsync_dir(target_dp.parent)` failed!
+    if isinstance(outer_exc, _DmgReceiptDirSyncError):
+        if dtmp is not None:
+            try:
+                os.unlink(dtmp)
+            except OSError:
+                pass
+        sys.stderr.write(
+            f"⚠️  DMG receipt directory sync failed ({outer_exc}); keeping live DMG ({dst}), "
+            f"receipt ({dp}), prior backup ({prev_backup}), and publication intent ({pub_intent_path}) intact.\n"
+        )
+        raise
     # B35-09 & R42 F-05: Before rolling back the DMG on an ambiguous exception, inspect BOTH the
     # live receipt and live DMG together under the lock — limit the inner try/except strictly to
     # inspection OSError, and NEVER let a bare `raise` re-enter pre-commit rollback once the pair

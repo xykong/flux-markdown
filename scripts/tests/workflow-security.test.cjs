@@ -1537,4 +1537,12 @@ test('R40 F-08: label-merged-pr checks uncertainty qualifiers on both sides befo
   assert.deepEqual(await runBody('We need a follow-up PR to fix #17. Fixes #27.'), [27]);
   assert.deepEqual(await runBody('TODO: fix #9; Fixes #27.'), [27]);
   assert.deepEqual(await runBody('A future PR will fix #55, but this PR fixes #27.'), [27]);
+
+  // R59 B-F11: Outstanding obligations (`still need to`, `have yet to`) and trailing conditions
+  // (`only if`, `provided that`, `assuming that`) must NOT mark unfinished/conditional issues as
+  // pending release while keeping adjacent affirmative closing sentences eligible!
+  assert.deepEqual(await runBody('Fixes #22. We still need to fix #23.'), [22]);
+  assert.deepEqual(await runBody('This PR fixes #31 only if the next patch lands. Fixes #32.'), [32]);
+  assert.deepEqual(await runBody('We have yet to resolve #40. Closes #41.'), [41]);
+  assert.deepEqual(await runBody('Resolves #50 provided that the follow-up merges. Fixes #51.'), [51]);
 });

@@ -44,13 +44,22 @@ app: check_toolchain generate
 		exit 1; \
 	fi; \
 	if [ -f scripts/issue64/asset-closure.py ]; then \
-		built_dir=$$(xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration $(or $(CONFIGURATION),Release) -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) -showBuildSettings 2>/dev/null | awk -F' = ' '/^[[:space:]]*BUILT_PRODUCTS_DIR = /{print $$2; exit}'); \
-		if [ -n "$$built_dir" ]; then \
-			app_bundle="$$built_dir/FluxMarkdown.app"; \
-			appex_bundle="$$app_bundle/Contents/PlugIns/MarkdownPreview.appex"; \
-			PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/issue64/asset-closure.py --extension-bundle "$$appex_bundle" >/dev/null || exit 1; \
-			PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/issue64/asset-closure.py "$$app_bundle" >/dev/null || exit 1; \
+		settings_out=$$(mktemp "$${TMPDIR:-/tmp}/flux-build-settings.XXXXXX") || exit 1; \
+		trap 'rm -f "$$err_log" "$$settings_out"' EXIT INT TERM HUP; \
+		if ! xcodebuild -project FluxMarkdown.xcodeproj -target Markdown -configuration $(or $(CONFIGURATION),Release) -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) -showBuildSettings >"$$settings_out" 2>"$$err_log"; then \
+			cat "$$err_log" >&2; \
+			echo "Error: failed to read Markdown build settings for packaged renderer verification." >&2; \
+			exit 1; \
 		fi; \
+		built_dir=$$(awk -F' = ' '/^[[:space:]]*BUILT_PRODUCTS_DIR = /{print $$2; exit}' "$$settings_out"); \
+		if [ -z "$$built_dir" ]; then \
+			echo "Error: BUILT_PRODUCTS_DIR missing from Markdown build settings; refusing to skip packaged renderer verification." >&2; \
+			exit 1; \
+		fi; \
+		app_bundle="$$built_dir/FluxMarkdown.app"; \
+		appex_bundle="$$app_bundle/Contents/PlugIns/MarkdownPreview.appex"; \
+		PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/issue64/asset-closure.py --extension-bundle "$$appex_bundle" >/dev/null || exit 1; \
+		PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/issue64/asset-closure.py "$$app_bundle" >/dev/null || exit 1; \
 	fi
 	@echo "✅ Build completed: $(or $(CONFIGURATION),Release) configuration"
 

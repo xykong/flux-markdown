@@ -1214,7 +1214,7 @@ TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
 LATEST_FILE="$RESULTS_DIR/ql-bench-latest.json"
 
 OUT_FILE=$(QL_BENCH_WARMUP_RUNS="$WARMUP_RUNS" QL_BENCH_COLD_WARMUP_RUNS="$COLD_WARMUP_RUNS" QL_BENCH_COLD_BENCH_RUNS="$COLD_BENCH_RUNS" python3 - "$RESULTS_DIR" "$TIMESTAMP" "$LATEST_FILE" "$BENCH_RUNS" "${fixture_row_files[@]}" <<'PYEOF'
-import datetime, errno, json, os, secrets, sys, tempfile
+import datetime, errno, fcntl, json, os, secrets, stat, sys, tempfile
 from pathlib import Path
 
 results_dir = Path(sys.argv[1])
@@ -1317,75 +1317,142 @@ def publish_exclusive_archive(parent: Path, stem: str, data: bytes) -> Path:
     return out_path
 
 def write_atomic(target: Path, data: bytes) -> None:
-    had_prior = False
-    prior_bytes = None
+    # R59 B-F21: Serialize snapshot, replacement, directory sync, and rollback under a per-result
+    # advisory lock file so concurrent writers cannot undo each other's publications!
+    lock_path = target.parent / f".flux-bench-lock-{target.name}.lock"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
-        if target.is_file() and not target.is_symlink():
-            had_prior = True
-            prior_bytes = target.read_bytes()
-    except OSError:
-        pass
-    tmp = write_temp_synced(target.parent, f".{target.name}.", data)
-    try:
-        os.replace(tmp, target)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    try:
-        fsync_dir(target.parent)
-    except BaseException as primary_exc:
-        # R56 F-02: Restore previous latest (or remove newly created latest) AND durably fsync
-        # parent directory after rollback; if rollback or its directory sync fails, retain an
-        # explicit unresolved rollback artifact and raise an unresolved durability error.
-        rollback_exc = None
-        try:
-            if had_prior and prior_bytes is not None:
-                rb_tmp = write_temp_synced(target.parent, f".{target.name}.rb.", prior_bytes)
-                try:
-                    os.replace(rb_tmp, target)
-                except BaseException:
-                    try:
-                        os.unlink(rb_tmp)
-                    except OSError:
-                        pass
-                    raise
-            elif not had_prior:
-                target.unlink(missing_ok=True)
-            fsync_dir(target.parent)
-        except BaseException as rb_err:
-            rollback_exc = rb_err
-        if rollback_exc is not None:
-            unresolved_path = target.parent / f".{target.name}.rollback-unresolved.{os.getpid()}.{secrets.token_hex(4)}.json"
+        while True:
             try:
-                artifact_bytes = (json.dumps({
-                    "status": "rollback-durability-unresolved",
-                    "latest_path": str(target),
-                    "had_prior": had_prior,
-                    "primary_error": str(primary_exc),
-                    "rollback_error": str(rollback_exc),
-                }, indent=2, sort_keys=True) + "\n").encode("utf-8")
-                afd = os.open(str(unresolved_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                break
+            except InterruptedError:
+                continue
+            except OSError as lock_err:
+                if lock_err.errno == errno.EINTR:
+                    continue
+                raise
+        try:
+            # R59 B-F20: Treat ONLY confirmed ENOENT as absent; abort BEFORE replacing target if
+            # inspecting or reading the incumbent fails or it is not a regular file!
+            had_prior = False
+            prior_bytes = None
+            try:
+                st_prior = os.lstat(target)
+            except FileNotFoundError:
+                st_prior = None
+            if st_prior is not None:
+                if stat.S_ISLNK(st_prior.st_mode) or not stat.S_ISREG(st_prior.st_mode):
+                    raise OSError(errno.EINVAL, f"Existing latest report {target} is not a regular file")
+                had_prior = True
+                prior_bytes = target.read_bytes()
+
+            tmp = write_temp_synced(target.parent, f".{target.name}.", data)
+            placed_st = os.lstat(tmp)
+            placed_id = (placed_st.st_dev, placed_st.st_ino)
+            try:
+                os.replace(tmp, target)
+            except BaseException:
                 try:
-                    with os.fdopen(afd, "wb") as afh:
-                        afh.write(artifact_bytes)
-                        afh.flush()
-                        os.fsync(afh.fileno())
-                except BaseException:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            try:
+                fsync_dir(target.parent)
+            except BaseException as primary_exc:
+                # R56 F-02, R59 B-F21 & B-F22: Verify live `target` STILL belongs to THIS run
+                # before destructive rollback so an intervening writer's publication is NEVER undone!
+                intervening = False
+                try:
+                    live_st = os.lstat(target)
+                    if (live_st.st_dev, live_st.st_ino) != placed_id:
+                        intervening = True
+                except FileNotFoundError:
+                    intervening = True
+                except OSError:
+                    intervening = False
+                if intervening:
+                    raise RuntimeError(
+                        f"Latest report directory sync failed ({primary_exc}); intervening writer replaced {target} "
+                        "so rollback was skipped to preserve newer publication"
+                    ) from primary_exc
+
+                rollback_exc = None
+                try:
+                    if had_prior and prior_bytes is not None:
+                        rb_tmp = write_temp_synced(target.parent, f".{target.name}.rb.", prior_bytes)
+                        try:
+                            os.replace(rb_tmp, target)
+                        except BaseException:
+                            try:
+                                os.unlink(rb_tmp)
+                            except OSError:
+                                pass
+                            raise
+                    elif not had_prior:
+                        target.unlink(missing_ok=True)
+                    fsync_dir(target.parent)
+                except BaseException as rb_err:
+                    rollback_exc = rb_err
+                if rollback_exc is not None:
+                    unresolved_path = target.parent / f".{target.name}.rollback-unresolved.{os.getpid()}.{secrets.token_hex(4)}.json"
+                    artifact_bytes = (json.dumps({
+                        "status": "rollback-durability-unresolved",
+                        "latest_path": str(target),
+                        "had_prior": had_prior,
+                        "primary_error": str(primary_exc),
+                        "rollback_error": str(rollback_exc),
+                    }, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                    artifact_written = False
+                    artifact_write_err = None
+                    artifact_dir_sync_err = None
                     try:
-                        os.close(afd)
-                    except OSError:
-                        pass
-                    raise
+                        afd = os.open(str(unresolved_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                        try:
+                            with os.fdopen(afd, "wb") as afh:
+                                afd = -1
+                                afh.write(artifact_bytes)
+                                afh.flush()
+                                os.fsync(afh.fileno())
+                        except BaseException:
+                            if afd >= 0:
+                                try:
+                                    os.close(afd)
+                                except OSError:
+                                    pass
+                            try:
+                                os.unlink(unresolved_path)
+                            except OSError:
+                                pass
+                            raise
+                        artifact_written = True
+                        try:
+                            fsync_dir(target.parent)
+                        except OSError as ds_err:
+                            artifact_dir_sync_err = ds_err
+                    except OSError as create_err:
+                        artifact_write_err = create_err
+                    if artifact_written and artifact_dir_sync_err is None:
+                        detail = f"retained unresolved rollback artifact {unresolved_path}"
+                    elif artifact_written and artifact_dir_sync_err is not None:
+                        detail = (
+                            f"wrote unresolved rollback artifact at {unresolved_path} "
+                            f"(directory sync unconfirmed: {artifact_dir_sync_err})"
+                        )
+                    else:
+                        detail = f"unresolved rollback artifact unavailable ({artifact_write_err})"
+                    raise RuntimeError(
+                        f"Latest report directory sync failed and rollback durability sync failed ({rollback_exc}); {detail}"
+                    ) from primary_exc
+                raise
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
             except OSError:
                 pass
-            raise RuntimeError(
-                f"Latest report directory sync failed and rollback durability sync failed ({rollback_exc}); "
-                f"retained unresolved rollback artifact {unresolved_path}"
-            ) from primary_exc
-        raise
+    finally:
+        os.close(lock_fd)
 
 archive_path = publish_exclusive_archive(results_dir, f"ql-bench-{ts}", payload)
 write_atomic(latest_file, payload)

@@ -1,7 +1,7 @@
 # Definition lists, abbreviations and inserted text
 
-These additions are currently in development builds, not the public v1.44.761.
-They render in the app, full Quick Look and Finder preview, and remain in HTML/PDF
+Available since v1.45.774.
+These additions render in the app, full Quick Look and Finder preview, and remain in HTML/PDF
 output. Source view retains the original Markdown.
 
 ## Definition lists

@@ -6627,6 +6627,34 @@ perform_verified_uninstall() {
         release_lock
         return 0
     fi
+    # R59 B-F03: Reconcile any pending Quick Look commit, quarantine cleanup, or interrupted
+    # install transaction under the acquired locks BEFORE deciding what to uninstall so removing
+    # the live app never strands a pending journal behind a missing backup!
+    local rec_commit_rc=0
+    reconcile_ql_user_pending_commit || rec_commit_rc=$?
+    if [ "$rec_commit_rc" -ne 0 ]; then
+        printf 'Refusing to uninstall %s: pending Quick Look commit reconciliation failed (rc=%d); resolve the pending installation before uninstalling.\n' "$target" "$rec_commit_rc" >&2
+        release_lock
+        return "$rec_commit_rc"
+    fi
+    local rec_q_rc=0
+    reconcile_pending_quarantine_cleanup || rec_q_rc=$?
+    if [ "$rec_q_rc" -ne 0 ]; then
+        printf 'Refusing to uninstall %s: pending quarantine cleanup reconciliation failed (rc=%d); resolve the pending cleanup before uninstalling.\n' "$target" "$rec_q_rc" >&2
+        release_lock
+        return "$rec_q_rc"
+    fi
+    local rec_txn_rc=0
+    reconcile_interrupted_install_txn || rec_txn_rc=$?
+    if [ "$rec_txn_rc" -ne 0 ]; then
+        printf 'Refusing to uninstall %s: interrupted installation transaction could not be reconciled (rc=%d); re-run the installer or inspect %s before retrying uninstall.\n' "$target" "$rec_txn_rc" "$app_dir" >&2
+        if [ "$rec_txn_rc" -eq 125 ]; then
+            unresolved_child_ownership=true
+            keep_work_on_exit=true
+        fi
+        release_lock
+        return "$rec_txn_rc"
+    fi
     local dst="$target"
     if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
         if [ -f "$placement_receipt_file" ] && [ ! -L "$placement_receipt_file" ]; then
@@ -6697,9 +6725,16 @@ perform_verified_uninstall() {
         release_lock
         return 1
     fi
+    # R59 B-F09: Validate staging directory allocation explicitly (perform_verified_uninstall runs
+    # inside `||`, where Bash suppresses errexit) so a failed mktemp never passes `/FluxMarkdown.app`.
     local qdir=""
-    qdir=$(umask 077 && mktemp -d "$app_dir/.flux-uninstall.XXXXXX")
-    if ! /usr/bin/perl -e '
+    if ! qdir=$(umask 077 && mktemp -d "$app_dir/.flux-uninstall.XXXXXX") || [ -z "$qdir" ] || [ -L "$qdir" ] || [ ! -d "$qdir" ]; then
+        printf 'Refusing to uninstall %s: could not allocate uninstall staging directory in %s; preserving untouched.\n' "$dst" "$app_dir" >&2
+        release_lock
+        return 1
+    fi
+    local q_rc=0
+    /usr/bin/perl -e '
         use strict; use warnings;
         my ($src, $dst_q, $expected_id) = @ARGV;
         my @st = lstat($src);
@@ -6708,9 +6743,27 @@ perform_verified_uninstall() {
         my @qst = lstat($dst_q);
         exit 4 unless @qst && !-l $dst_q && -d _ && "$qst[0]:$qst[1]" eq $expected_id;
         exit 0;
-    ' -- "$dst" "$qdir/FluxMarkdown.app" "$pre_id"; then
-        rm -rf "$qdir" 2>/dev/null || true
-        printf 'Refusing to uninstall %s: quarantined identity check failed; preserving untouched.\n' "$dst" >&2
+    ' -- "$dst" "$qdir/FluxMarkdown.app" "$pre_id" || q_rc=$?
+    if [ "$q_rc" -ne 0 ]; then
+        # R59 B-F02: NEVER `rm -rf "$qdir"` when identity verification fails! If a concurrent
+        # replacement was moved into `$qdir/FluxMarkdown.app`, restore it exclusively via
+        # RENAME_EXCL when `$dst` is vacant, or retain it untouched and report its exact location.
+        if [ -e "$qdir/FluxMarkdown.app" ] || [ -L "$qdir/FluxMarkdown.app" ]; then
+            if /usr/bin/osascript -l JavaScript - "$qdir/FluxMarkdown.app" "$dst" <<'JXA_UNINST_RESTORE' >/dev/null 2>&1; then
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    if ($.renameatx_np(-2, argv[0], -2, argv[1], 4) !== 0) $.exit(1);
+}
+JXA_UNINST_RESTORE
+                rmdir "$qdir" 2>/dev/null || true
+                printf 'Refusing to uninstall %s: quarantined identity check failed (rc=%d); restored moved item untouched to %s.\n' "$dst" "$q_rc" "$dst" >&2
+            else
+                printf 'Refusing to uninstall %s: quarantined identity check failed (rc=%d) and %s could not be restored exclusively; preserved moved item untouched at %s.\n' "$dst" "$q_rc" "$dst" "$qdir/FluxMarkdown.app" >&2
+            fi
+        else
+            rmdir "$qdir" 2>/dev/null || true
+            printf 'Refusing to uninstall %s: quarantined identity check failed (rc=%d); preserving untouched.\n' "$dst" "$q_rc" >&2
+        fi
         release_lock
         return 1
     fi

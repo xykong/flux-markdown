@@ -80,8 +80,16 @@ class _SupervisorInterrupted(BaseException):
         super().__init__(f"interrupted by signal {signum}")
         self.signum = signum
 
+# R59 B-F10: Latch incoming termination signals during Popen launch and PGID binding so a signal
+# arriving right after child creation or during the post-exit group drain ALWAYS reaps the
+# process group inside one unified cleanup scope!
+pending_signals: list[int] = []
+raise_on_signal = [False]
+
 def _on_signal(signum, _frame):
-    raise _SupervisorInterrupted(signum)
+    pending_signals.append(signum)
+    if raise_on_signal[0]:
+        raise _SupervisorInterrupted(signum)
 
 for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     try:
@@ -130,6 +138,10 @@ def mark_quiesced() -> None:
 env = dict(os.environ)
 env["FLUX_RECENT_DOC_PROBE_TIMEOUT_SECONDS"] = str(timeout_s)
 deadline = time.monotonic() + timeout_s
+if pending_signals:
+    mark_quiesced()
+    raise SystemExit(128 + pending_signals[0])
+
 proc = subprocess.Popen(
     cmd,
     stdout=subprocess.PIPE,
@@ -139,10 +151,32 @@ proc = subprocess.Popen(
     start_new_session=True,
 )
 pgid = proc.pid
+out = ""
+err = ""
 try:
+    if pending_signals:
+        raise _SupervisorInterrupted(pending_signals[0])
+    raise_on_signal[0] = True
     rem = max(0.01, deadline - time.monotonic())
     out, err = proc.communicate(timeout=rem)
+    if group_alive(pgid):
+        grace_end = min(deadline, time.monotonic() + 0.15)
+        while group_alive(pgid) and time.monotonic() < grace_end:
+            if pending_signals:
+                raise _SupervisorInterrupted(pending_signals[0])
+            time.sleep(0.02)
+        if group_alive(pgid):
+            raise_on_signal[0] = False
+            quiesced = reap_group(proc, pgid)
+            if err:
+                sys.stderr.write(err)
+            sys.stderr.write(f"FAIL recent-document probe left lingering process group (quiesced={quiesced})\n")
+            if quiesced:
+                mark_quiesced()
+                raise SystemExit(124 if time.monotonic() >= deadline else 126)
+            raise SystemExit(125)
 except subprocess.TimeoutExpired:
+    raise_on_signal[0] = False
     quiesced = reap_group(proc, pgid)
     try:
         _, err = proc.communicate(timeout=0.3) if quiesced else ("", "")
@@ -156,6 +190,7 @@ except subprocess.TimeoutExpired:
         raise SystemExit(124)
     raise SystemExit(125)
 except (KeyboardInterrupt, _SupervisorInterrupted) as exc:
+    raise_on_signal[0] = False
     signum = exc.signum if isinstance(exc, _SupervisorInterrupted) else signal.SIGINT
     quiesced = reap_group(proc, pgid)
     sys.stderr.write(f"FAIL recent-document probe interrupted by signal {signum} (quiesced={quiesced})\n")
@@ -164,23 +199,14 @@ except (KeyboardInterrupt, _SupervisorInterrupted) as exc:
         raise SystemExit(128 + signum)
     raise SystemExit(125)
 except BaseException:
-    quiesced = reap_group(proc, pgid)
-    if quiesced:
-        mark_quiesced()
-    raise
-
-if group_alive(pgid):
-    grace_end = min(deadline, time.monotonic() + 0.15)
-    while group_alive(pgid) and time.monotonic() < grace_end:
-        time.sleep(0.02)
-    if group_alive(pgid):
+    raise_on_signal[0] = False
+    if proc.poll() is None or group_alive(pgid):
         quiesced = reap_group(proc, pgid)
-        if err:
-            sys.stderr.write(err)
-        sys.stderr.write(f"FAIL recent-document probe left lingering process group (quiesced={quiesced})\n")
         if quiesced:
             mark_quiesced()
-        raise SystemExit(124 if (quiesced and time.monotonic() >= deadline) else 125)
+    raise
+finally:
+    raise_on_signal[0] = False
 
 if proc.poll() is not None and not group_alive(pgid):
     mark_quiesced()

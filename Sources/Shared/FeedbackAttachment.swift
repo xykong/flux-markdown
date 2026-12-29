@@ -2191,6 +2191,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
 
         /// Test seam to simulate open/flock failures on the per-receipt association lease (R41 F-03).
         static var shouldFailAcquireForTesting: ((URL, String) -> Bool)?
+        /// R59 B-F13: Deterministic test barriers observing the opened inode before `flock` and
+        /// retired-inode rejection before re-opening the replacement pathname.
+        static var onOpenedBeforeFlockForTesting: ((URL, UInt64) -> Void)?
+        static var onRetiredInodeRejectedForTesting: ((URL, UInt64) -> Void)?
 
         static func acquire(root: URL, receiptID: String) -> AssociationLease? {
             let url = leaseURL(root: root, receiptID: receiptID)
@@ -2208,6 +2212,14 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                     return Darwin.open(path, flags, mode_t(0o600))
                 }
                 guard fd >= 0 else { return nil }
+                var openedIno: UInt64 = 0
+                if onOpenedBeforeFlockForTesting != nil || onRetiredInodeRejectedForTesting != nil {
+                    var st = stat()
+                    if Darwin.fstat(fd, &st) == 0 {
+                        openedIno = UInt64(st.st_ino)
+                    }
+                    onOpenedBeforeFlockForTesting?(url, openedIno)
+                }
                 var locked = false
                 while true {
                     if flock(fd, LOCK_EX) == 0 {
@@ -2226,6 +2238,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 }
                 _ = flock(fd, LOCK_UN)
                 Darwin.close(fd)
+                onRetiredInodeRejectedForTesting?(url, openedIno)
             }
             return nil
         }

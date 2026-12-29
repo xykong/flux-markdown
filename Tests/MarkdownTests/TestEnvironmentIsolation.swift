@@ -187,6 +187,9 @@ struct BoundedSubprocessResult {
     let preservedEvidenceDirectory: URL?
     let leaderReaped: Bool
     let statusUnavailable: Bool
+    let stdoutExceededLimit: Bool
+    let stderrExceededLimit: Bool
+    let outputReadError: String?
 
     init(
         terminationStatus: Int32,
@@ -197,7 +200,10 @@ struct BoundedSubprocessResult {
         unresolvedOwnership: Bool = false,
         preservedEvidenceDirectory: URL? = nil,
         leaderReaped: Bool = true,
-        statusUnavailable: Bool = false
+        statusUnavailable: Bool = false,
+        stdoutExceededLimit: Bool = false,
+        stderrExceededLimit: Bool = false,
+        outputReadError: String? = nil
     ) {
         self.terminationStatus = terminationStatus
         self.timedOut = timedOut
@@ -208,6 +214,9 @@ struct BoundedSubprocessResult {
         self.preservedEvidenceDirectory = preservedEvidenceDirectory
         self.leaderReaped = leaderReaped
         self.statusUnavailable = statusUnavailable
+        self.stdoutExceededLimit = stdoutExceededLimit
+        self.stderrExceededLimit = stderrExceededLimit
+        self.outputReadError = outputReadError
     }
 
     var stdoutString: String { String(decoding: stdout, as: UTF8.self) }
@@ -476,28 +485,25 @@ func runBoundedSubprocess(
     termGrace: TimeInterval = 1.0,
     killGrace: TimeInterval = 1.5,
     temporaryParentDirectory: URL? = nil,
-    writeStdin: ((Data, URL) throws -> Void)? = nil
+    writeStdin: ((Data, URL) throws -> Void)? = nil,
+    maxStdoutBytes: Int? = nil,
+    maxStderrBytes: Int? = nil
 ) throws -> BoundedSubprocessResult {
-    // B24-43 & B33-46: Compute ONE absolute monotonic deadline BEFORE spawning (saturating safely)!
+    // B24-43, B33-46 & R59 B-F15: Compute ONE absolute monotonic deadline BEFORE spawning and
+    // enforce optional stdout/stderr byte budgets DURING execution via nonblocking pipes so an
+    // oversized writer is terminated and reaped immediately instead of exhausting disk or RAM!
     let mainDeadline = monotonicDeadlineNanos(after: max(0.05, timeout))
     let parentDir = temporaryParentDirectory ?? FileManager.default.temporaryDirectory
     let tmpDir = parentDir
         .appendingPathComponent("flux-subproc-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-    // B33-36: Install cleanup defer IMMEDIATELY after creating tmpDir so any setup failure
-    // (including `stdinData.write` throwing) cleans up tmpDir; disable ONLY when returning
-    // preserved evidence for unresolved ownership!
     var preserveTmpDir = false
     defer {
         if !preserveTmpDir {
             try? FileManager.default.removeItem(at: tmpDir)
         }
     }
-    let outURL = tmpDir.appendingPathComponent("stdout.bin")
-    let errURL = tmpDir.appendingPathComponent("stderr.bin")
     let inURL = tmpDir.appendingPathComponent("stdin.bin")
-    FileManager.default.createFile(atPath: outURL.path, contents: Data())
-    FileManager.default.createFile(atPath: errURL.path, contents: Data())
     let stdinPath: String
     if let stdinData {
         if let writeStdin {
@@ -510,6 +516,36 @@ func runBoundedSubprocess(
         stdinPath = "/dev/null"
     }
 
+    var outPipe: [Int32] = [-1, -1]
+    var errPipe: [Int32] = [-1, -1]
+    guard Darwin.pipe(&outPipe) == 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    guard Darwin.pipe(&errPipe) == 0 else {
+        let code = errno
+        Darwin.close(outPipe[0]); Darwin.close(outPipe[1])
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+    func closePipeEnd(_ fd: inout Int32) {
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+    defer {
+        closePipeEnd(&outPipe[0]); closePipeEnd(&outPipe[1])
+        closePipeEnd(&errPipe[0]); closePipeEnd(&errPipe[1])
+    }
+    for fd in [outPipe[0], outPipe[1], errPipe[0], errPipe[1]] {
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+    }
+    for readFD in [outPipe[0], errPipe[0]] {
+        let curFlags = fcntl(readFD, F_GETFL)
+        if curFlags >= 0 {
+            _ = fcntl(readFD, F_SETFL, curFlags | O_NONBLOCK)
+        }
+    }
+
     var fileActions: posix_spawn_file_actions_t?
     guard posix_spawn_file_actions_init(&fileActions) == 0 else {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -517,10 +553,10 @@ func runBoundedSubprocess(
     defer { posix_spawn_file_actions_destroy(&fileActions) }
 
     let openInRc = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, stdinPath, O_RDONLY, 0)
-    let openOutRc = posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, outURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-    let openErrRc = posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, errURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-    if openInRc != 0 || openOutRc != 0 || openErrRc != 0 {
-        throw NSError(domain: NSPOSIXErrorDomain, code: Int(openInRc != 0 ? openInRc : (openOutRc != 0 ? openOutRc : openErrRc)))
+    let dupOutRc = posix_spawn_file_actions_adddup2(&fileActions, outPipe[1], STDOUT_FILENO)
+    let dupErrRc = posix_spawn_file_actions_adddup2(&fileActions, errPipe[1], STDERR_FILENO)
+    if openInRc != 0 || dupOutRc != 0 || dupErrRc != 0 {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(openInRc != 0 ? openInRc : (dupOutRc != 0 ? dupOutRc : dupErrRc)))
     }
     if let currentDirectory {
         let chdirRc = posix_spawn_file_actions_addchdir_np(&fileActions, currentDirectory.path)
@@ -553,8 +589,6 @@ func runBoundedSubprocess(
         for ptr in envPointers { if let ptr { free(ptr) } }
     }
 
-    // B34-28: Recheck monotonic deadline immediately before `posix_spawn` so slow setup (such as
-    // a delayed `writeStdin` or slow temp volume) never spawns a child with zero remaining budget.
     if DispatchTime.now().uptimeNanoseconds >= mainDeadline {
         return BoundedSubprocessResult(
             terminationStatus: 124,
@@ -574,30 +608,156 @@ func runBoundedSubprocess(
     guard spawnRc == 0, childPid > 0 else {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(spawnRc))
     }
+    // Close write ends in the parent immediately so EOF is observed as soon as the child group exits!
+    closePipeEnd(&outPipe[1])
+    closePipeEnd(&errPipe[1])
 
-    let outcome = evaluateBoundedSubprocessWaitDetailed(
-        mainDeadline: mainDeadline,
-        termGrace: termGrace,
-        killGrace: killGrace,
-        nowNanos: { DispatchTime.now().uptimeNanoseconds },
-        sleepSeconds: { Thread.sleep(forTimeInterval: $0) },
-        pollLeader: { pollLeaderReaped(childPid) },
-        isGroupAlive: { processGroupIsAlive(childPid) },
-        sendTerm: { _ = kill(-childPid, SIGTERM) },
-        sendKill: { _ = kill(-childPid, SIGKILL) }
-    )
+    var outData = Data()
+    var errData = Data()
+    var stdoutOverflow = false
+    var stderrOverflow = false
+    var readErrorMsg: String?
+    var chunk = [UInt8](repeating: 0, count: 65_536)
 
-    let outData = (try? Data(contentsOf: outURL)) ?? Data()
-    let errData = (try? Data(contentsOf: errURL)) ?? Data()
+    func drainFD(_ fd: inout Int32, into buffer: inout Data, limit: Int?, overflowFlag: inout Bool, label: String) {
+        guard fd >= 0 else { return }
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n > 0 {
+                if let limit {
+                    if buffer.count + n > limit {
+                        overflowFlag = true
+                        closePipeEnd(&fd)
+                        return
+                    }
+                }
+                buffer.append(chunk, count: n)
+            } else if n == 0 {
+                closePipeEnd(&fd)
+                return
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { return }
+                if readErrorMsg == nil {
+                    readErrorMsg = "\(label) read failed (errno=\(err))"
+                }
+                closePipeEnd(&fd)
+                return
+            }
+        }
+    }
 
-    if outcome.unresolvedOwnership {
+    func drainPipes() {
+        drainFD(&outPipe[0], into: &outData, limit: maxStdoutBytes, overflowFlag: &stdoutOverflow, label: "stdout")
+        drainFD(&errPipe[0], into: &errData, limit: maxStderrBytes, overflowFlag: &stderrOverflow, label: "stderr")
+    }
+
+    var leaderReaped = false
+    var statusObtained = false
+    var statusUnavailable = false
+    var rawStatus: Int32 = 0
+    var timedOut = false
+    var killedSurvivingDescendants = false
+    var unresolvedOwnership = false
+    var abortedForOutputOverflow = false
+
+    func checkLeader() -> Bool {
+        if leaderReaped { return true }
+        switch pollLeaderReaped(childPid) {
+        case .running:
+            return false
+        case .exited(let st):
+            rawStatus = st
+            leaderReaped = true
+            statusObtained = true
+            return true
+        case .statusUnavailable:
+            leaderReaped = true
+            statusObtained = false
+            statusUnavailable = true
+            return true
+        }
+    }
+
+    while true {
+        drainPipes()
+        if stdoutOverflow || stderrOverflow {
+            abortedForOutputOverflow = true
+            closePipeEnd(&outPipe[0])
+            closePipeEnd(&errPipe[0])
+            break
+        }
+        if checkLeader() {
+            if DispatchTime.now().uptimeNanoseconds > mainDeadline {
+                timedOut = true
+            }
+            break
+        }
+        if DispatchTime.now().uptimeNanoseconds >= mainDeadline {
+            timedOut = true
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+
+    if !abortedForOutputOverflow && leaderReaped && !timedOut && processGroupIsAlive(childPid) {
+        let rawGrace = monotonicDeadlineNanos(after: 0.02, from: DispatchTime.now().uptimeNanoseconds)
+        let exitTeardownGrace = min(rawGrace, mainDeadline)
+        while processGroupIsAlive(childPid) && DispatchTime.now().uptimeNanoseconds < exitTeardownGrace {
+            drainPipes()
+            if stdoutOverflow || stderrOverflow {
+                abortedForOutputOverflow = true
+                closePipeEnd(&outPipe[0])
+                closePipeEnd(&errPipe[0])
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        let afterDrain = DispatchTime.now().uptimeNanoseconds
+        if !abortedForOutputOverflow {
+            if afterDrain > mainDeadline || (processGroupIsAlive(childPid) && afterDrain >= mainDeadline) {
+                timedOut = true
+            } else if processGroupIsAlive(childPid) {
+                killedSurvivingDescendants = true
+            }
+        }
+    }
+
+    if abortedForOutputOverflow || !leaderReaped || processGroupIsAlive(childPid) {
+        _ = kill(-childPid, SIGTERM)
+        let termDeadline = monotonicDeadlineNanos(after: max(0.05, termGrace), from: DispatchTime.now().uptimeNanoseconds)
+        while (!checkLeader() || processGroupIsAlive(childPid)) && DispatchTime.now().uptimeNanoseconds < termDeadline {
+            if !abortedForOutputOverflow { drainPipes() }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if !leaderReaped || processGroupIsAlive(childPid) {
+            _ = kill(-childPid, SIGKILL)
+            let killDeadline = monotonicDeadlineNanos(after: max(0.05, killGrace), from: DispatchTime.now().uptimeNanoseconds)
+            while (!checkLeader() || processGroupIsAlive(childPid)) && DispatchTime.now().uptimeNanoseconds < killDeadline {
+                if !abortedForOutputOverflow { drainPipes() }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+        if !leaderReaped || processGroupIsAlive(childPid) {
+            unresolvedOwnership = true
+        }
+    }
+
+    if !abortedForOutputOverflow {
+        drainPipes()
+    }
+
+    if unresolvedOwnership {
         preserveTmpDir = true
+        try? outData.write(to: tmpDir.appendingPathComponent("stdout.bin"))
+        try? errData.write(to: tmpDir.appendingPathComponent("stderr.bin"))
         let record: [String: Any] = [
             "executable": executable,
             "pid": Int(childPid),
             "pgid": Int(childPid),
-            "timedOut": outcome.timedOut,
-            "leaderReaped": outcome.leaderReaped,
+            "timedOut": timedOut,
+            "leaderReaped": leaderReaped,
             "groupAlive": processGroupIsAlive(childPid),
         ]
         if let jsonData = try? JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]) {
@@ -605,32 +765,90 @@ func runBoundedSubprocess(
         }
         return BoundedSubprocessResult(
             terminationStatus: 125,
-            timedOut: outcome.timedOut,
+            timedOut: timedOut,
             stdout: outData,
             stderr: errData,
-            killedSurvivingDescendants: outcome.killedSurvivingDescendants,
+            killedSurvivingDescendants: killedSurvivingDescendants,
             unresolvedOwnership: true,
             preservedEvidenceDirectory: tmpDir,
-            leaderReaped: outcome.leaderReaped,
-            statusUnavailable: outcome.statusUnavailable
+            leaderReaped: leaderReaped,
+            statusUnavailable: statusUnavailable,
+            stdoutExceededLimit: stdoutOverflow,
+            stderrExceededLimit: stderrOverflow,
+            outputReadError: readErrorMsg
+        )
+    }
+
+    if stdoutOverflow || stderrOverflow {
+        return BoundedSubprocessResult(
+            terminationStatus: 2,
+            timedOut: false,
+            stdout: outData,
+            stderr: errData,
+            killedSurvivingDescendants: killedSurvivingDescendants,
+            unresolvedOwnership: false,
+            preservedEvidenceDirectory: nil,
+            leaderReaped: leaderReaped,
+            statusUnavailable: statusUnavailable,
+            stdoutExceededLimit: stdoutOverflow,
+            stderrExceededLimit: stderrOverflow,
+            outputReadError: readErrorMsg
+        )
+    }
+
+    if timedOut {
+        return BoundedSubprocessResult(
+            terminationStatus: 124,
+            timedOut: true,
+            stdout: outData,
+            stderr: errData,
+            killedSurvivingDescendants: killedSurvivingDescendants,
+            unresolvedOwnership: false,
+            preservedEvidenceDirectory: nil,
+            leaderReaped: leaderReaped,
+            statusUnavailable: statusUnavailable,
+            stdoutExceededLimit: false,
+            stderrExceededLimit: false,
+            outputReadError: readErrorMsg
+        )
+    }
+
+    if statusUnavailable || !statusObtained {
+        return BoundedSubprocessResult(
+            terminationStatus: 125,
+            timedOut: false,
+            stdout: outData,
+            stderr: errData,
+            killedSurvivingDescendants: killedSurvivingDescendants,
+            unresolvedOwnership: false,
+            preservedEvidenceDirectory: nil,
+            leaderReaped: leaderReaped,
+            statusUnavailable: true,
+            stdoutExceededLimit: false,
+            stderrExceededLimit: false,
+            outputReadError: readErrorMsg
         )
     }
 
     return BoundedSubprocessResult(
-        terminationStatus: outcome.terminationStatus,
-        timedOut: outcome.timedOut,
+        terminationStatus: decodeWaitStatus(rawStatus),
+        timedOut: false,
         stdout: outData,
         stderr: errData,
-        killedSurvivingDescendants: outcome.killedSurvivingDescendants,
+        killedSurvivingDescendants: killedSurvivingDescendants,
         unresolvedOwnership: false,
         preservedEvidenceDirectory: nil,
-        leaderReaped: outcome.leaderReaped,
-        statusUnavailable: outcome.statusUnavailable
+        leaderReaped: leaderReaped,
+        statusUnavailable: false,
+        stdoutExceededLimit: false,
+        stderrExceededLimit: false,
+        outputReadError: readErrorMsg
     )
 }
 
-/// R43 F-16: Shared bounded ZIP extraction helper built on `runBoundedSubprocess` so test suites
-/// never deadlock on undrained stderr pipes or hang indefinitely behind stalled children/descendants.
+/// R43 F-16 & R59 B-F15: Shared bounded ZIP extraction helper built on `runBoundedSubprocess` that
+/// enforces `maxBytes` and a bounded stderr diagnostic cap DURING subprocess execution, terminates
+/// and reaps the group immediately on overflow, and surfaces pipe read errors instead of returning empty `Data()`.
 func extractZIPEntryBytesBounded(
     from zipURL: URL,
     entry: String,
@@ -641,13 +859,36 @@ func extractZIPEntryBytesBounded(
     let result = try runBoundedSubprocess(
         executable: executable,
         arguments: ["-p", zipURL.path, entry],
-        timeout: timeout
+        timeout: timeout,
+        maxStdoutBytes: maxBytes,
+        maxStderrBytes: 256 * 1024
     )
     if result.unresolvedOwnership {
         throw NSError(
             domain: "ZIPExtract",
             code: 125,
             userInfo: [NSLocalizedDescriptionKey: "unzip -p left unresolved child ownership for '\(entry)'"]
+        )
+    }
+    if result.stdoutExceededLimit {
+        throw NSError(
+            domain: "ZIPExtract",
+            code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "Entry '\(entry)' exceeded \(maxBytes)-byte limit during streaming extraction"]
+        )
+    }
+    if result.stderrExceededLimit {
+        throw NSError(
+            domain: "ZIPExtract",
+            code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "unzip -p stderr exceeded diagnostic byte limit for '\(entry)'"]
+        )
+    }
+    if let readErr = result.outputReadError {
+        throw NSError(
+            domain: "ZIPExtract",
+            code: 4,
+            userInfo: [NSLocalizedDescriptionKey: "unzip -p output read failed for '\(entry)': \(readErr)"]
         )
     }
     if result.timedOut {

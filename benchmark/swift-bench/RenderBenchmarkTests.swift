@@ -494,6 +494,13 @@ final class RenderBenchmarkTests: XCTestCase {
     var benchRuns: Int { activeRunCounts.iterations }
     var coldRuns: Int { activeRunCounts.cold }    // full WebView teardown + reload between runs
 
+    // R59 B-F23: Resolve and validate configured run counts in setUpWithError so standalone
+    // selection of `testBenchmarkLocalImageCollection` honors BENCH_ITERATIONS and rejects invalid values!
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        activeRunCounts = try Self.configuredRunCounts()
+    }
+
     var fixturesDir: URL {
         let env = ProcessInfo.processInfo.environment
         if let srcRoot = env["TEST_RUNNER_SRCROOT"] ?? env["SRCROOT"] {
@@ -658,6 +665,7 @@ final class RenderBenchmarkTests: XCTestCase {
     // MarkdownTests/RenderBenchmarkTests) always execute them (B33-41).
 
     func testBenchmarkLocalImageCollection() throws {
+        activeRunCounts = try Self.configuredRunCounts()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bench-imgs-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -680,7 +688,8 @@ final class RenderBenchmarkTests: XCTestCase {
             samples.append(dt)
         }
         let s = stats(samples)
-        print(String(format: "  local-images (5 SVGs) T5 median=%.3fms p95=%.3fms", s["median"] ?? 0, s["p95"] ?? 0))
+        XCTAssertEqual(samples.count, benchRuns)
+        print(String(format: "  local-images (5 SVGs, n=%d) T5 median=%.3fms p95=%.3fms", samples.count, s["median"] ?? 0, s["p95"] ?? 0))
     }
 
     // MARK: - Output helpers
@@ -817,16 +826,44 @@ final class RenderBenchmarkTests: XCTestCase {
         // R54 B-05: Sync parent directory after archive hard-link BEFORE touching latest!
         try fsyncResultsDir()
 
+        // R59 B-F21: Serialize snapshot, latest replacement, directory sync, and compensating
+        // rollback under a per-result advisory flock so concurrent runs never undo each other!
+        let lockURL = resultsDir.appendingPathComponent(".flux-bench-lock-\(prefix)-latest.lock")
+        let lockFD = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(lockFD) }
+        while flock(lockFD, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { _ = flock(lockFD, LOCK_UN) }
+
         let latestURL = resultsDir.appendingPathComponent("\(prefix)-latest.json")
+        // R59 B-F20: Treat ONLY confirmed ENOENT as absent; abort BEFORE replacement when the
+        // incumbent cannot be inspected, is not a regular file, or cannot be fully read!
         var priorLatestBytes: Data? = nil
         var hadPriorLatest = false
         var latestStat = stat()
-        if Darwin.lstat(latestURL.path, &latestStat) == 0 && (latestStat.st_mode & S_IFMT) == S_IFREG {
+        if Darwin.lstat(latestURL.path, &latestStat) == 0 {
+            guard (latestStat.st_mode & S_IFMT) == S_IFREG else {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(EINVAL),
+                    userInfo: [NSLocalizedDescriptionKey: "Existing latest benchmark report at \(latestURL.path) is not a regular file"]
+                )
+            }
             hadPriorLatest = true
-            priorLatestBytes = try? Data(contentsOf: latestURL)
+            priorLatestBytes = try Data(contentsOf: latestURL)
+        } else if errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
+
         let tmpLatestURL = resultsDir.appendingPathComponent(".\(prefix)-latest.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
         try writeSyncedFileExclusively(at: tmpLatestURL)
+        var placedStat = stat()
+        let hasPlacedStat = (Darwin.lstat(tmpLatestURL.path, &placedStat) == 0)
         if doRename(tmpLatestURL.path, latestURL.path) != 0 {
             let errCode = errno
             try? fm.removeItem(at: tmpLatestURL)
@@ -835,10 +872,33 @@ final class RenderBenchmarkTests: XCTestCase {
         do {
             try fsyncResultsDir()
         } catch {
-            // R56 F-02: Restore previous latest report (or remove newly created latest) AND
-            // durably fsync resultsDir after the compensating rename/unlink. If rollback or its
-            // directory sync fails, retain an explicit unresolved rollback artifact and throw a
-            // distinct unresolved durability error instead of claiming preservation.
+            // R59 B-F21: Confirm live `latestURL` still belongs to THIS run before destructive
+            // rollback so an intervening writer's publication is preserved untouched!
+            var interveningPreserved = false
+            var liveStat = stat()
+            if Darwin.lstat(latestURL.path, &liveStat) == 0 {
+                if hasPlacedStat && (liveStat.st_dev != placedStat.st_dev || liveStat.st_ino != placedStat.st_ino) {
+                    interveningPreserved = true
+                }
+            } else if errno == ENOENT {
+                interveningPreserved = true
+            }
+            if interveningPreserved {
+                throw NSError(
+                    domain: "Benchmark",
+                    code: 13,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Latest report directory sync failed (\(error.localizedDescription)); intervening writer replaced \(latestURL.path) so rollback was skipped to preserve newer publication",
+                        NSUnderlyingErrorKey: error,
+                        "interveningWriterPreserved": true,
+                    ]
+                )
+            }
+
+            // R56 F-02 & R59 B-F22: Restore previous latest report (or remove newly created latest)
+            // AND durably fsync resultsDir after the compensating rename/unlink. If rollback or its
+            // directory sync fails, write + fsync + close + dir-sync an explicit unresolved rollback
+            // artifact and report retention ONLY when every step succeeds!
             var rollbackError: Error? = nil
             do {
                 if hadPriorLatest, let priorBytes = priorLatestBytes {
@@ -865,18 +925,41 @@ final class RenderBenchmarkTests: XCTestCase {
                     "primaryError": error.localizedDescription,
                     "rollbackError": rollbackError.localizedDescription,
                 ]
-                if let artifactData = try? JSONSerialization.data(withJSONObject: artifactDict, options: [.prettyPrinted, .sortedKeys]) {
-                    try? writeSyncedFileExclusively(at: artifactURL, bytes: artifactData)
+                var artifactFileWritten = false
+                var artifactWriteErr: Error? = nil
+                var artifactDirSyncErr: Error? = nil
+                do {
+                    let artifactData = try JSONSerialization.data(withJSONObject: artifactDict, options: [.prettyPrinted, .sortedKeys])
+                    try writeSyncedFileExclusively(at: artifactURL, bytes: artifactData)
+                    artifactFileWritten = true
+                    do {
+                        try fsyncResultsDir()
+                    } catch {
+                        artifactDirSyncErr = error
+                    }
+                } catch {
+                    artifactWriteErr = error
                 }
-                throw NSError(
-                    domain: "Benchmark",
-                    code: 12,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: "Latest report directory sync failed and rollback durability sync failed (\(rollbackError.localizedDescription)); retained unresolved rollback artifact at \(artifactURL.path)",
-                        NSUnderlyingErrorKey: rollbackError,
-                        "unresolvedRollbackArtifactPath": artifactURL.path,
-                    ]
-                )
+
+                var userInfo: [String: Any] = [
+                    NSUnderlyingErrorKey: rollbackError,
+                    "unresolvedRollbackArtifactDurabilityConfirmed": (artifactFileWritten && artifactDirSyncErr == nil),
+                ]
+                let detail: String
+                if artifactFileWritten && artifactDirSyncErr == nil {
+                    userInfo["unresolvedRollbackArtifactPath"] = artifactURL.path
+                    detail = "retained unresolved rollback artifact at \(artifactURL.path)"
+                } else if artifactFileWritten, let dsErr = artifactDirSyncErr {
+                    userInfo["unresolvedRollbackArtifactPath"] = artifactURL.path
+                    userInfo["unresolvedRollbackArtifactError"] = dsErr.localizedDescription
+                    detail = "wrote unresolved rollback artifact at \(artifactURL.path) (directory sync unconfirmed: \(dsErr.localizedDescription))"
+                } else {
+                    let wErrDesc = artifactWriteErr?.localizedDescription ?? "unknown error"
+                    userInfo["unresolvedRollbackArtifactError"] = wErrDesc
+                    detail = "unresolved rollback artifact unavailable (\(wErrDesc))"
+                }
+                userInfo[NSLocalizedDescriptionKey] = "Latest report directory sync failed and rollback durability sync failed (\(rollbackError.localizedDescription)); \(detail)"
+                throw NSError(domain: "Benchmark", code: 12, userInfo: userInfo)
             }
             throw error
         }

@@ -182,9 +182,10 @@ try {{
     caught = e;
   }}
   assert.ok(caught, 'Must throw on double dir sync failure');
-  assert.strictEqual(doubleCalls, 3);
+  assert.strictEqual(doubleCalls, 4); // 1: archive, 2: latest, 3: rollback, 4: unresolved artifact dir sync (R59 B-F22)
   assert.match(caught.message, /rollback durability sync failed/i);
   assert.ok(caught.unresolvedRollbackArtifact && fs.existsSync(caught.unresolvedRollbackArtifact), 'Must retain unresolved rollback artifact');
+  assert.strictEqual(caught.unresolvedRollbackArtifactDurabilityConfirmed, false, 'Failed artifact dir sync must mark durability unconfirmed');
 }} finally {{
   fs.rmSync(dir, {{ recursive: true, force: true }});
 }}
@@ -253,8 +254,9 @@ try {{
                 env={**env_base, "R56_FAIL_MODE": "second_and_third"},
             )
             self.assertNotEqual(r3.returncode, 0)
-            self.assertEqual(int(count_file.read_text(encoding="utf-8")), 3)
+            self.assertEqual(int(count_file.read_text(encoding="utf-8")), 4)  # 1: archive, 2: latest, 3: rollback, 4: artifact dir sync (R59 B-F22)
             self.assertIn("rollback durability sync failed", r3.stderr.lower())
+            self.assertIn("directory sync unconfirmed", r3.stderr.lower())
             artifacts = list(results_dir.glob(".ql-bench-latest.json.rollback-unresolved.*.json"))
             self.assertEqual(len(artifacts), 1, "Must retain explicit unresolved rollback artifact")
 

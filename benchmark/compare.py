@@ -23,6 +23,13 @@ def parse_iso8601_utc_timestamp(ts: object, label: str) -> str:
     if not m:
         raise ValueError(f"{label}: malformed ISO-8601 'meta.timestamp': {ts!r}")
     base, frac, tz = m.groups()
+    if tz != "Z":
+        # R59 B-F24: Strictly validate timezone offset hours (00-23) and minutes (00-59) BEFORE
+        # datetime.fromisoformat (which on Python 3.14 normalizes e.g. +00:99 into the previous day!).
+        tz_hours = int(tz[1:3])
+        tz_minutes = int(tz[4:6])
+        if tz_hours > 23 or tz_minutes > 59:
+            raise ValueError(f"{label}: invalid timezone offset in 'meta.timestamp': {ts!r}")
     frac_part = f".{(frac + '000000')[:6]}" if frac else ""
     tz_part = "+00:00" if tz == "Z" else tz
     try:
@@ -42,7 +49,10 @@ def load(path: Path) -> dict:
 def _positive_finite_float(val) -> Optional[float]:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    f = float(val)
+    try:
+        f = float(val)
+    except (OverflowError, ValueError):
+        return None
     if not math.isfinite(f) or f <= 0:
         return None
     return f

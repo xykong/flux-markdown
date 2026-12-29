@@ -325,7 +325,18 @@ echo "🔨 Building web-renderer inside isolated tag staging..."
     cd "$STAGING_DIR/web-renderer"
     npm ci --no-audit --no-fund --loglevel=warn
     npm run build
+    # R59 B-F01: Freeze validated upstream MathJax dynamic glyph inventory before removing
+    # node_modules so offline MacPorts Xcode builds run MarkdownPreview's asset-closure.py
+    # post-build verification without requiring node_modules.
+    PYTHONDONTWRITEBYTECODE=1 python3 -B "$STAGING_DIR/scripts/issue64/asset-closure.py" \
+        --renderer-dir "$STAGING_DIR/web-renderer" \
+        --write-glyph-inventory "$STAGING_DIR/web-renderer/.mathjax-dynamic-glyphs.json" \
+        "$STAGING_DIR/web-renderer/dist" >/dev/null
     rm -rf node_modules
+    # Self-verify offline asset-closure right after stripping node_modules.
+    PYTHONDONTWRITEBYTECODE=1 python3 -B "$STAGING_DIR/scripts/issue64/asset-closure.py" \
+        --renderer-dir "$STAGING_DIR/web-renderer" \
+        "$STAGING_DIR/web-renderer/dist" >/dev/null
 )
 
 # ── 3. Strip Sparkle AND Sparkle-dependent MarkdownTests target from project.yml ──
@@ -993,6 +1004,12 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
         tar_replaced = False
         placed_tar_dev_ino = None
         portfile_swapped = False
+        digest_placed = False
+        digest_dp: Path | None = None
+        placed_digest_dev_ino: tuple[int, int] | None = None
+        placed_digest_bytes: bytes | None = None
+        digest_displaced_tmp: str | None = None
+        preserve_digest_displaced = False
         retain_export_intent = False
         export_intent_path = None
         intent_installed_by_this_run = False
@@ -1243,11 +1260,14 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
             if deferred_sig:
                 raise SystemExit(128 + deferred_sig[0])
 
-            # B21-12, B22-36, B25-14: Place final tarball using exclusive RENAME_EXCL when absent
-            # or atomic RENAME_SWAP with displaced-occupant verification when pre-existing so a
-            # tarball created or modified after staging began is NEVER silently overwritten!
+            # B21-12, B22-36, B25-14 & R59 B-F06: Capture staged tarball inode BEFORE renaming and
+            # place final tarball using exclusive RENAME_EXCL when absent or atomic RENAME_SWAP with
+            # displaced-occupant verification when pre-existing so a post-rename _fsync_dir failure
+            # always knows the placed inode for verified rollback!
             staged_tar_recorded_path = tmp_tar
             _verify_tarball_matches_digests(Path(tmp_tar), "pre-replace")
+            staged_tar_st = os.lstat(tmp_tar)
+            staged_tar_dev_ino = f"{staged_tar_st.st_dev}:{staged_tar_st.st_ino}"
             if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_REPLACE") == "1":
                 raise OSError("injected tarball replace failure")
             if not had_existing_tar:
@@ -1258,9 +1278,8 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                     )
                 tmp_tar = None
                 tar_replaced = True
+                placed_tar_dev_ino = staged_tar_dev_ino
                 _fsync_dir(final_tarball.parent)
-                pst = os.lstat(final_tarball)
-                placed_tar_dev_ino = f"{pst.st_dev}:{pst.st_ino}"
             else:
                 if not _rename_swap(tmp_tar, str(final_tarball)):
                     raise OSError(f"Atomic RENAME_SWAP failed for {final_tarball} (destination may have been removed concurrently)")
@@ -1268,14 +1287,10 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                 # fallible lstat/read! If inspecting `tmp_tar` raises EIO/OSError, BOTH the displaced
                 # file at `tmp_tar` AND the installed tarball + intent + backup stay preserved!
                 tar_replaced = True
+                placed_tar_dev_ino = staged_tar_dev_ino
                 preserve_tmp_tar = True
                 preserve_tar_backup = True
                 retain_export_intent = True
-                try:
-                    pst = os.lstat(final_tarball)
-                    placed_tar_dev_ino = f"{pst.st_dev}:{pst.st_ino}"
-                except OSError:
-                    placed_tar_dev_ino = None
                 displaced_tar_st = os.lstat(tmp_tar)
                 displaced_tar_id = f"{displaced_tar_st.st_dev}:{displaced_tar_st.st_ino}"
                 displaced_tar_bytes = Path(tmp_tar).read_bytes()
@@ -1428,9 +1443,11 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
             if os.environ.get("FLUX_TEST_MACPORTS_KILL_AFTER_TARBALL_REPLACE") == "1":
                 os._exit(137)
 
-            # B12-14, B25-13 & B30-16: Freeze exact verified rendered Portfile digest using
-            # exclusive insertion when absent or reversible verified exchange when pre-existing so
-            # concurrent edits at `FLUX_PORTFILE_DIGEST_OUT` are NEVER overwritten!
+            # B12-14, B25-13, B30-16 & R59 B-F07: Freeze exact verified rendered Portfile digest
+            # inside the SAME transaction as Portfile + tarball using exclusive insertion when absent
+            # or reversible verified exchange when pre-existing so any pre-commit failure (including
+            # `_fsync_dir(dp.parent)` or intent retirement) rolls back or preserves digest state
+            # symmetrically with the archive and Portfile!
             if digest_out:
                 dp = Path(digest_out)
                 _validate_aux_output_path(dp, "FLUX_PORTFILE_DIGEST_OUT")
@@ -1452,14 +1469,25 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                             raise ValueError(
                                 f"Concurrent file appeared at FLUX_PORTFILE_DIGEST_OUT ({dp}); preserving competing file untouched."
                             )
+                        digest_placed = True
+                        digest_dp = dp
+                        placed_digest_dev_ino = dtmp_id
+                        placed_digest_bytes = digest_payload
+                        dtmp = None
                         _fsync_dir(dp.parent)
                     else:
                         if not _rename_swap(dtmp, str(dp)):
                             raise OSError(f"Atomic RENAME_SWAP failed for FLUX_PORTFILE_DIGEST_OUT ({dp})")
-                        # B31-12: Swap succeeded — `dtmp` now holds the displaced prior receipt!
-                        # Default `preserve_dtmp = True` IMMEDIATELY before any fallible lstat/read
-                        # so an inspection error can NEVER discard the displaced receipt!
+                        # B31-12 & R59 B-F07: Swap succeeded — `dtmp` now holds the displaced prior
+                        # receipt! Record ownership immediately and keep `digest_displaced_tmp` until
+                        # the entire export commits so any subsequent failure can restore the prior digest!
                         preserve_dtmp = True
+                        digest_placed = True
+                        digest_dp = dp
+                        placed_digest_dev_ino = dtmp_id
+                        placed_digest_bytes = digest_payload
+                        digest_displaced_tmp = dtmp
+                        preserve_digest_displaced = True
                         try:
                             disp_d_st = os.lstat(dtmp)
                             disp_d_bytes = Path(dtmp).read_bytes()
@@ -1472,9 +1500,15 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                         if Path(dtmp).read_bytes() == digest_payload:
                                             _fsync_dir(dp.parent)
                                             preserve_dtmp = False
+                                            digest_placed = False
+                                            digest_displaced_tmp = None
+                                            preserve_digest_displaced = False
                                             rev_d_ok = True
                             except OSError:
                                 rev_d_ok = False
+                            if not rev_d_ok:
+                                retain_export_intent = True
+                                digest_placed = False
                             raise ValueError(
                                 f"Could not inspect displaced FLUX_PORTFILE_DIGEST_OUT ({dp}: {inspect_d_err})"
                                 + ("; restored original digest untouched" if rev_d_ok else f"; preserved displaced copy at {dtmp}")
@@ -1491,21 +1525,25 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                     if Path(dtmp).read_bytes() == digest_payload:
                                         _fsync_dir(dp.parent)
                                         preserve_dtmp = False
+                                        digest_placed = False
+                                        digest_displaced_tmp = None
+                                        preserve_digest_displaced = False
                                 except OSError:
                                     preserve_dtmp = True
+                                    retain_export_intent = True
+                                    digest_placed = False
+                            else:
+                                retain_export_intent = True
+                                digest_placed = False
                             raise ValueError(
                                 f"Concurrent replacement detected at FLUX_PORTFILE_DIGEST_OUT ({dp}); preserving competing file untouched"
                                 + (f" (preserved competing copy at {dtmp})" if preserve_dtmp else "")
                             )
                         # Displaced receipt positively verified identical to `digest_orig_snap`!
                         _fsync_dir(dp.parent)
-                        preserve_dtmp = False
-                        try:
-                            os.unlink(dtmp)
-                        except OSError:
-                            pass
+                        dtmp = None
                 except BaseException:
-                    if not preserve_dtmp:
+                    if dtmp is not None and not preserve_dtmp:
                         try:
                             os.unlink(dtmp)
                         except OSError:
@@ -1544,6 +1582,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                 preserved_ptmp_loc = ptmp
                 portfile_swapped = False
                 tar_replaced = False
+                digest_placed = False
                 retain_export_intent = True
                 preserve_tar_backup = True
                 ptmp = None
@@ -1574,6 +1613,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
             except OSError as unlink_err:
                 portfile_swapped = False
                 tar_replaced = False
+                digest_placed = False
                 retain_export_intent = True
                 ptmp = None
                 preserve_tar_backup = True
@@ -1582,6 +1622,13 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                     f"retaining displaced original Portfile and verified receipt for --resume.\n"
                 )
                 raise SystemExit(1)
+            if digest_displaced_tmp is not None:
+                try:
+                    os.unlink(digest_displaced_tmp)
+                except OSError:
+                    pass
+                digest_displaced_tmp = None
+                preserve_digest_displaced = False
             try:
                 os.unlink(ptmp)
             except OSError:
@@ -1736,23 +1783,33 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                 f"backup preserved at: {tar_backup} and recovery intent retained at: {export_intent_path}\n"
                             )
                 else:
-                    # B25-14 & B28-21: Only unlink newly created tarball if it STILL matches our
-                    # placed (dev:ino) and sha256; if removal fails, retain export_intent_path with
-                    # `tarball_rollback_pending` so retry can finish restoring a consistent state!
+                    # B25-14, B28-21 & R59 B-F06: Only unlink newly created tarball if it STILL
+                    # matches our placed (dev:ino) and sha256; if identity verification or removal
+                    # durability fails, retain export_intent_path so no silent divergence occurs!
                     try:
-                        if final_tarball.is_file() and not final_tarball.is_symlink():
-                            cur_st = os.lstat(final_tarball)
-                            if (
-                                f"{cur_st.st_dev}:{cur_st.st_ino}" == placed_tar_dev_ino
-                                and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == sha256
-                            ):
-                                if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") == "1":
-                                    raise OSError("injected tarball rollback unlink failure")
-                                os.unlink(final_tarball)
-                                _fsync_dir(final_tarball.parent)
+                        if os.path.lexists(final_tarball):
+                            if final_tarball.is_file() and not final_tarball.is_symlink():
+                                cur_st = os.lstat(final_tarball)
+                                if (
+                                    placed_tar_dev_ino is not None
+                                    and f"{cur_st.st_dev}:{cur_st.st_ino}" == placed_tar_dev_ino
+                                    and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == sha256
+                                ):
+                                    if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") == "1":
+                                        raise OSError("injected tarball rollback unlink failure")
+                                    os.unlink(final_tarball)
+                                    _fsync_dir(final_tarball.parent)
+                                else:
+                                    retain_export_intent = True
+                                    sys.stderr.write(
+                                        f"⚠️  {final_tarball} changed after placement; preserving concurrent occupant "
+                                        f"untouched and retaining export intent at {export_intent_path}.\n"
+                                    )
                             else:
+                                retain_export_intent = True
                                 sys.stderr.write(
-                                    f"⚠️  {final_tarball} changed after placement; preserving concurrent occupant untouched.\n"
+                                    f"⚠️  {final_tarball} changed type after placement; preserving untouched "
+                                    f"and retaining export intent at {export_intent_path}.\n"
                                 )
                     except OSError as rm_err:
                         retain_export_intent = True
@@ -1767,6 +1824,64 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                         sys.stderr.write(
                             f"⚠️  Failed to remove newly created tarball {final_tarball} after Portfile failure ({rm_err}); "
                             f"retained recovery intent at {export_intent_path}.\n"
+                        )
+            # R59 B-F07: Roll back newly placed or swapped Portfile digest inside the same
+            # transaction so an abandoned export NEVER leaves a contradictory digest receipt behind!
+            if digest_placed and digest_dp is not None:
+                if digest_orig_snap is None:
+                    try:
+                        if os.path.lexists(digest_dp):
+                            if digest_dp.is_file() and not digest_dp.is_symlink():
+                                cur_dst = os.lstat(digest_dp)
+                                if (
+                                    placed_digest_dev_ino is not None
+                                    and (cur_dst.st_dev, cur_dst.st_ino) == placed_digest_dev_ino
+                                    and digest_dp.read_bytes() == placed_digest_bytes
+                                ):
+                                    os.unlink(digest_dp)
+                                    _fsync_dir(digest_dp.parent)
+                                else:
+                                    retain_export_intent = True
+                                    sys.stderr.write(
+                                        f"⚠️  {digest_dp} changed after placement during rollback; preserving occupant "
+                                        f"and retaining export intent at {export_intent_path}.\n"
+                                    )
+                            else:
+                                retain_export_intent = True
+                    except OSError as d_rm_err:
+                        retain_export_intent = True
+                        sys.stderr.write(
+                            f"⚠️  Failed to remove newly created Portfile digest {digest_dp} during rollback ({d_rm_err}); "
+                            f"retaining recovery intent at {export_intent_path}.\n"
+                        )
+                elif digest_displaced_tmp is not None and os.path.exists(digest_displaced_tmp):
+                    restored_digest_ok = False
+                    try:
+                        if digest_dp.is_file() and not digest_dp.is_symlink():
+                            cur_dst = os.lstat(digest_dp)
+                            if (
+                                placed_digest_dev_ino is not None
+                                and (cur_dst.st_dev, cur_dst.st_ino) == placed_digest_dev_ino
+                                and digest_dp.read_bytes() == placed_digest_bytes
+                                and _rename_swap(digest_displaced_tmp, str(digest_dp))
+                            ):
+                                if Path(digest_displaced_tmp).read_bytes() == placed_digest_bytes:
+                                    _fsync_dir(digest_dp.parent)
+                                    preserve_digest_displaced = False
+                                    try:
+                                        os.unlink(digest_displaced_tmp)
+                                    except OSError:
+                                        pass
+                                    digest_displaced_tmp = None
+                                    restored_digest_ok = True
+                    except OSError:
+                        restored_digest_ok = False
+                    if not restored_digest_ok:
+                        retain_export_intent = True
+                        preserve_digest_displaced = True
+                        sys.stderr.write(
+                            f"⚠️  Failed to restore previous Portfile digest {digest_dp} during rollback; "
+                            f"preserved prior digest at {digest_displaced_tmp} and retained intent at {export_intent_path}.\n"
                         )
             # B26-03: Retire export intent ONLY if THIS execution actually installed that exact
             # inode AND Portfile was rolled back cleanly (never unlink a rejected or pre-existing file!).
