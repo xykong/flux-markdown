@@ -255,7 +255,8 @@ import base64, sys
 from pathlib import Path
 der = Path(sys.argv[1]).read_bytes()
 prefix = bytes.fromhex("302a300506032b6570032100")
-assert len(der) == 44 and der.startswith(prefix)
+if len(der) != 44 or not der.startswith(prefix):
+    sys.exit(f"❌ Invalid Ed25519 public key DER in {sys.argv[1]} (len={len(der)})")
 print(base64.b64encode(der[len(prefix):]).decode("ascii"))
 PY
 )

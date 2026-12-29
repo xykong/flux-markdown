@@ -126,9 +126,12 @@ while True:
 PY_RECHK_PARENT
 stage_dir=""
 entitlements=""
+keep_stage_on_exit=0
 cleanup() {
     [ -n "$entitlements" ] && rm -f "$entitlements" || true
-    [ -n "$stage_dir" ] && rm -rf "$stage_dir" || true
+    if [ "$keep_stage_on_exit" -eq 0 ] && [ -n "$stage_dir" ]; then
+        rm -rf "$stage_dir" || true
+    fi
 }
 trap cleanup EXIT
 stage_dir=$(umask 077 && mktemp -d "$output_parent/.flux-acceptance-stage.XXXXXX")
@@ -177,6 +180,30 @@ launcher="$staged_app/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCService
 /usr/bin/codesign --force --sign - --entitlements "$app_entitlements" "$staged_app"
 /usr/bin/codesign --verify --deep --strict "$staged_app"
 
+python3 - "$staged_app" <<'PY_FSYNC_STAGE'
+import os, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+o_dir = getattr(os, "O_DIRECTORY", 0)
+o_nofol = getattr(os, "O_NOFOLLOW", 0)
+for dirpath, _dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+    for name in filenames:
+        fpath = os.path.join(dirpath, name)
+        if os.path.islink(fpath):
+            continue
+        fd = os.open(fpath, os.O_RDONLY | o_nofol)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    dfd = os.open(dirpath, os.O_RDONLY | o_dir | o_nofol)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+PY_FSYNC_STAGE
+
 if ! /usr/bin/osascript -l JavaScript - "$staged_app" "$output_app" <<'JXA_PLACE'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
@@ -190,5 +217,24 @@ JXA_PLACE
 then
     echo 'Output already exists or exclusive placement failed' >&2
     exit 2
+fi
+
+if ! python3 - "$output_parent" <<'PY_FSYNC_PARENT'
+import os, sys
+from pathlib import Path
+
+parent_dir = Path(sys.argv[1]).resolve()
+if os.environ.get("FLUX_TEST_FAIL_ACCEPTANCE_PARENT_FSYNC") == "1":
+    raise OSError("injected acceptance parent-directory fsync failure")
+dfd = os.open(str(parent_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+PY_FSYNC_PARENT
+then
+    keep_stage_on_exit=1
+    echo 'Failed to fsync destination parent directory after acceptance bundle placement' >&2
+    exit 1
 fi
 printf '%s\n' "$display"

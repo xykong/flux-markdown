@@ -17,9 +17,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='flux-installer-tests-')
+        self._retain_temp_dir = False
         # B28-62: Register temp-dir and env cleanups via addCleanup BEFORE mutating global env so a
         # mid-setUp exception never leaks temporary directories or process-wide FLUX_QL_USER_* vars!
-        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(self._cleanup_temp_dir)
         self.base = pathlib.Path(self.temp.name)
         self.apps = self.base / 'Applications'
         self.apps.mkdir()
@@ -147,6 +148,65 @@ elif cmd == "delete":
             stub.write_text(f'#!/bin/bash\nprintf "%s\\n" "{tool}" >> "{self.blocked_calls_log}"\nexit 99\n')
             stub.chmod(0o755)
         self.safe_dev_path = f'{self.blocked_tools_dir}:/usr/bin:/bin:/usr/sbin:/sbin'
+
+    def _cleanup_temp_dir(self):
+        if self._retain_temp_dir:
+            return
+        self.temp.cleanup()
+
+    def _terminate_process_group(self, proc, term_grace=2.0, kill_grace=2.0):
+        """Terminate and verify an entire isolated subprocess process group (session leader pgid == proc.pid)."""
+        pgid = proc.pid
+
+        def _group_gone():
+            try:
+                os.killpg(pgid, 0)
+                return False
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+
+        def _reap_leader(wait_s):
+            if proc.poll() is not None:
+                return True
+            try:
+                proc.wait(timeout=wait_s)
+                return True
+            except subprocess.TimeoutExpired:
+                return False
+
+        if proc.poll() is None or not _group_gone():
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            dl = time.monotonic() + term_grace
+            while time.monotonic() < dl:
+                _reap_leader(0.05)
+                if proc.poll() is not None and _group_gone():
+                    break
+                time.sleep(0.02)
+            if proc.poll() is None or not _group_gone():
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                dl = time.monotonic() + kill_grace
+                while time.monotonic() < dl:
+                    _reap_leader(0.05)
+                    if proc.poll() is not None and _group_gone():
+                        break
+                    time.sleep(0.02)
+        for stream in (proc.stdout, proc.stderr, proc.stdin):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if proc.poll() is None or not _group_gone():
+            self._retain_temp_dir = True
+            raise RuntimeError(f'Installer process group {pgid} did not terminate cleanly; retaining {self.base}')
 
     def tearDown(self):
         pass
@@ -713,16 +773,22 @@ elif cmd == "delete":
                             if installer == 'vendor'
                             else ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)]
                         )
-                        proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        proc = subprocess.Popen(
+                            cmd,
+                            cwd=ROOT,
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            start_new_session=True,
+                        )
                         try:
                             pid_tmp = sig_dir / 'installer.pid.tmp'
                             pid_tmp.write_text(str(proc.pid))
                             pid_tmp.replace(pid_file)
                             out, err = proc.communicate(timeout=45)
                         finally:
-                            if proc.poll() is None:
-                                proc.kill()
-                                proc.wait(timeout=5)
+                            self._terminate_process_group(proc)
                         # Require the exact signal boundary to have fired AND exact 128 + sig exit code (B5-07)!
                         self.assertTrue(fired_flag.exists(), f'{sig_name}/{installer}/{boundary} never reached signal boundary! rc={proc.returncode} err={err}')
                         self.assertEqual(proc.returncode, 128 + int(sig_num), f'{sig_name}/{installer}/{boundary} expected {128 + int(sig_num)}, got {proc.returncode}: {out}{err}')
@@ -1010,15 +1076,14 @@ elif cmd == "delete":
         )
         proc = subprocess.Popen(
             ['/bin/bash', str(ROOT / 'scripts/install.sh'), '--set-default-editor', 'Release', 'true', 'release', str(src)],
-            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
         )
         try:
             pid_file.write_text(str(proc.pid))
             out, err = proc.communicate(timeout=20)
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+            self._terminate_process_group(proc)
         self.assertEqual(proc.returncode, 128 + int(signal.SIGINT), out + err)
         self.assertTrue(duti_log.exists())
         # App was already committed BEFORE duti ran, so it stays 'new' instead of rolling back while leaving a dangling handler!

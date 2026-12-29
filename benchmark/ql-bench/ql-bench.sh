@@ -304,11 +304,35 @@ def quiesce_group(proc: subprocess.Popen, natural_grace_s: float = 0.05) -> str:
 
 def write_drained() -> None:
     tmp = drained_receipt + f".tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as df:
-        df.write("drained\n")
-        df.flush()
-        os.fsync(df.fileno())
-    os.replace(tmp, drained_receipt)
+    try:
+        with open(tmp, "w", encoding="utf-8") as df:
+            df.write("drained\n")
+            df.flush()
+            os.fsync(df.fileno())
+        os.replace(tmp, drained_receipt)
+        if os.environ.get("FLUX_TEST_FAIL_QL_DRAIN_DIR_FSYNC") == "1":
+            raise OSError("injected drained receipt parent-directory fsync failure")
+        dfd = os.open(os.path.dirname(os.path.abspath(drained_receipt)), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        try:
+            os.unlink(drained_receipt)
+        except OSError:
+            pass
+        try:
+            with open(unresolved_marker, "w", encoding="utf-8") as mf:
+                mf.write(f"reason=drained_receipt_sync_failed\nerror={exc}\n")
+        except OSError:
+            pass
+        sys.stderr.write(f"ERROR: failed to durably sync drain receipt {drained_receipt}: {exc}\n")
+        raise SystemExit(125)
 
 def run_bounded(argv: list[str], label: str) -> None:
     global _in_launch, _launch_state
@@ -521,11 +545,35 @@ def quiesce_group(proc: subprocess.Popen, natural_grace_s: float = 0.05) -> str:
 
 def write_drained() -> None:
     tmp = drained_receipt + f".tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as df:
-        df.write("drained\n")
-        df.flush()
-        os.fsync(df.fileno())
-    os.replace(tmp, drained_receipt)
+    try:
+        with open(tmp, "w", encoding="utf-8") as df:
+            df.write("drained\n")
+            df.flush()
+            os.fsync(df.fileno())
+        os.replace(tmp, drained_receipt)
+        if os.environ.get("FLUX_TEST_FAIL_QL_DRAIN_DIR_FSYNC") == "1":
+            raise OSError("injected drained receipt parent-directory fsync failure")
+        dfd = os.open(os.path.dirname(os.path.abspath(drained_receipt)), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        try:
+            os.unlink(drained_receipt)
+        except OSError:
+            pass
+        try:
+            with open(unresolved_marker, "w", encoding="utf-8") as mf:
+                mf.write(f"reason=drained_receipt_sync_failed\nerror={exc}\n")
+        except OSError:
+            pass
+        sys.stderr.write(f"ERROR: failed to durably sync drain receipt {drained_receipt}: {exc}\n")
+        raise SystemExit(125)
 
 proc = None
 _in_launch = False

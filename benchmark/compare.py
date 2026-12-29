@@ -67,7 +67,12 @@ def fmt_delta(before: Optional[float], after: Optional[float]) -> str:
         return "N/A"
     delta = after - before
     pct = delta / before * 100
-    arrow = "▲" if delta > 0 else "▼"
+    if delta > 0:
+        arrow = "▲"
+    elif delta < 0:
+        arrow = "▼"
+    else:
+        return "0.0% (0.0ms)"
     return f"{arrow}{abs(pct):.1f}% ({delta:+.1f}ms)"
 
 
