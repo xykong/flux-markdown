@@ -4,8 +4,28 @@ import AppKit
 /// and route Control-Tab MRU tab cycling ahead of menu and WKWebView dispatch.
 @objc(LaunchRestorationApplication)
 final class LaunchRestorationApplication: NSApplication {
-    /// R55 Q-03: Purely in-memory fast path with bounded off-main fallback so AppKit's
-    /// `restoreWindow` callback never performs a synchronous `UserDefaults` read on the main thread.
+    private static let launchRestorationStateLock = NSLock()
+    private static var _didDeclineRestoreWindowDuringLaunch = false
+
+    /// Records whether AppKit's launch-time `restoreWindow` gate declined saved-window restoration
+    /// (including due to a bounded preference-read timeout) so the host Welcome fallback stays
+    /// consistent with the gate instead of leaving zero windows (R58 H-03).
+    static var didDeclineRestoreWindowDuringLaunch: Bool {
+        get {
+            launchRestorationStateLock.lock()
+            defer { launchRestorationStateLock.unlock() }
+            return _didDeclineRestoreWindowDuringLaunch
+        }
+        set {
+            launchRestorationStateLock.lock()
+            _didDeclineRestoreWindowDuringLaunch = newValue
+            launchRestorationStateLock.unlock()
+        }
+    }
+
+    /// R55 Q-03 & R58 H-03: Purely in-memory fast path with bounded off-main fallback so AppKit's
+    /// `restoreWindow` callback never performs a synchronous `UserDefaults` read on the main thread
+    /// and records when restoration was declined so Welcome fallback can honor the same decision.
     static func evaluateRestoreWindowGate(
         store: UserDefaults = .standard,
         timeout: TimeInterval = 0.25,
@@ -13,7 +33,10 @@ final class LaunchRestorationApplication: NSApplication {
         completionHandler: @escaping (NSWindow?, Error?) -> Void
     ) -> Bool {
         if let cached = LaunchDocumentRestoration.cachedEnabled {
-            guard cached else { return false }
+            guard cached else {
+                didDeclineRestoreWindowDuringLaunch = true
+                return false
+            }
             return performSuperRestore()
         }
         LaunchDocumentRestoration.readEnabledAsync(
@@ -22,6 +45,7 @@ final class LaunchRestorationApplication: NSApplication {
             fallback: false
         ) { enabled in
             guard enabled else {
+                didDeclineRestoreWindowDuringLaunch = true
                 completionHandler(nil, nil)
                 return
             }

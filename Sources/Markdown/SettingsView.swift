@@ -222,8 +222,8 @@ struct GeneralSettingsView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-            .onChange(of: switchTabsInRecentlyUsedOrder) { _ in
-                NotificationCenter.default.post(name: TabMRUSwitching.preferenceChangedNotification, object: nil)
+            .onChange(of: switchTabsInRecentlyUsedOrder) { newValue in
+                TabMRUSwitching.setEnabled(newValue)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -540,6 +540,158 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private let now: () -> Date
     private let file: URL
     private let defaults: UserDefaults
+    private let deferDefaultsIO: Bool
+    private let followRepliesPrefReadQueue = DispatchQueue(label: "com.xykong.Markdown.FollowRepliesPrefRead", qos: .utility)
+    private let followRepliesPrefWriteQueue = DispatchQueue(label: "com.xykong.Markdown.FollowRepliesPrefWrite", qos: .utility)
+    private nonisolated let followRepliesPrefLock = NSLock()
+    private nonisolated(unsafe) var cachedFollowRepliesEnabledStorage: Bool = true
+    private var hasExplicitLocalFollowRepliesWrite = false
+    private var followRepliesHydrationInFlight = false
+    private nonisolated(unsafe) var pendingFollowRepliesPrefWriteSeq: UInt64 = 0
+    private nonisolated(unsafe) var completedFollowRepliesPrefWriteSeq: UInt64 = 0
+    private nonisolated(unsafe) var followRepliesPrefFlushWaiters: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
+    private var cachedPersistedNotificationOwners: [String: String] = [:]
+    private var cachedNotifiedLog: [String] = []
+    private var hasLocalNotificationOwnerMutation = false
+    private var hasLocalNotifiedLogMutation = false
+    /// Test seams for verifying off-main follow-replies preference hydration/persistence (R58 H-01).
+    internal var followRepliesReaderForTesting: (() -> Bool?)?
+    internal var followRepliesWriterForTesting: ((Bool) -> Void)?
+    internal var followRepliesHydrationTimeoutForTesting: TimeInterval?
+
+    /// Thread-safe, purely in-memory snapshot of the reply-tracking preference so `ErrorFeedback`
+    /// and incident UI construction never perform synchronous `UserDefaults` I/O on the main actor (R58 H-01).
+    nonisolated var cachedFollowRepliesEnabledSnapshot: Bool {
+        followRepliesPrefLock.lock()
+        defer { followRepliesPrefLock.unlock() }
+        return cachedFollowRepliesEnabledStorage
+    }
+
+    nonisolated var hasPendingFollowRepliesPrefWrite: Bool {
+        followRepliesPrefLock.lock()
+        defer { followRepliesPrefLock.unlock() }
+        return pendingFollowRepliesPrefWriteSeq > completedFollowRepliesPrefWriteSeq
+    }
+
+    private func updateCachedFollowRepliesEnabled(_ value: Bool) {
+        followRepliesPrefLock.lock()
+        cachedFollowRepliesEnabledStorage = value
+        followRepliesPrefLock.unlock()
+    }
+
+    private func waitForPendingFollowRepliesPrefWriteAsync(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
+        followRepliesPrefLock.lock()
+        let targetSeq = pendingFollowRepliesPrefWriteSeq
+        if completedFollowRepliesPrefWriteSeq >= targetSeq {
+            followRepliesPrefLock.unlock()
+            DispatchQueue.main.async { completion(true) }
+            return
+        }
+        let settleLock = NSLock()
+        var settled = false
+        var timer: DispatchWorkItem?
+        func finish(_ ok: Bool) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let t = timer
+            timer = nil
+            settleLock.unlock()
+            t?.cancel()
+            DispatchQueue.main.async { completion(ok) }
+        }
+        followRepliesPrefFlushWaiters.append((targetSeq: targetSeq, completion: finish))
+        followRepliesPrefLock.unlock()
+
+        let work = DispatchWorkItem { finish(false) }
+        settleLock.lock()
+        if !settled {
+            timer = work
+            settleLock.unlock()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.02, timeout), execute: work)
+        } else {
+            settleLock.unlock()
+        }
+    }
+
+    /// Bounded off-main refresh of `feedback.followReplies` (and initial notification-owner /
+    /// notified-log caches when launched deferred) so launch, activation, and error UI never
+    /// perform synchronous `UserDefaults` I/O on the main actor (R58 H-01).
+    func refreshFollowRepliesPreferenceAsync(includeCaches: Bool = false, completion: (() -> Void)? = nil) {
+        if followRepliesHydrationInFlight {
+            if let completion { DispatchQueue.main.async(execute: completion) }
+            return
+        }
+        followRepliesHydrationInFlight = true
+        let targetDefaults = defaults
+        let reader = followRepliesReaderForTesting
+        let timeout = max(0.02, followRepliesHydrationTimeoutForTesting ?? 0.5)
+        let settleLock = NSLock()
+        var settled = false
+        var watchdog: DispatchWorkItem?
+        func claim() -> Bool {
+            settleLock.lock()
+            defer { settleLock.unlock() }
+            guard !settled else { return false }
+            settled = true
+            let t = watchdog
+            watchdog = nil
+            t?.cancel()
+            return true
+        }
+        let timer = DispatchWorkItem { [weak self] in
+            guard claim() else { return }
+            Task { @MainActor [weak self] in
+                self?.followRepliesHydrationInFlight = false
+                completion?()
+            }
+        }
+        settleLock.lock()
+        watchdog = timer
+        settleLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
+
+        followRepliesPrefReadQueue.async { [weak self] in
+            if reader == nil {
+                targetDefaults.register(defaults: ["feedback.followReplies": true])
+            }
+            let readEnabled: Bool
+            if let reader {
+                readEnabled = reader() ?? true
+            } else {
+                readEnabled = (targetDefaults.object(forKey: "feedback.followReplies") as? Bool) ?? true
+            }
+            let owners: [String: String]? = includeCaches
+                ? ((targetDefaults.dictionary(forKey: Self.activeNotificationOwnersDefaultsKey) as? [String: String]) ?? [:])
+                : nil
+            let logEntries: [String]? = includeCaches
+                ? (targetDefaults.stringArray(forKey: "feedback.notifiedReplies") ?? [])
+                : nil
+            guard claim() else { return }
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion?()
+                    return
+                }
+                self.followRepliesHydrationInFlight = false
+                if !self.hasExplicitLocalFollowRepliesWrite {
+                    self.updateCachedFollowRepliesEnabled(readEnabled)
+                    if self.followRepliesEnabled != readEnabled {
+                        self.followRepliesEnabled = readEnabled
+                    }
+                }
+                if let owners, !self.hasLocalNotificationOwnerMutation {
+                    self.cachedPersistedNotificationOwners = owners
+                    self.restorePersistedNotificationOwners()
+                }
+                if let logEntries, !self.hasLocalNotifiedLogMutation {
+                    self.cachedNotifiedLog = logEntries
+                }
+                completion?()
+            }
+        }
+    }
+
     private let directRegistrationDirectory: URL
     private let sharedPreference: AppearancePreference?
     private let attachmentScanProvider: () -> FeedbackAttachmentMetadataScanResult
@@ -943,12 +1095,31 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     var deliveredNotificationOwnersProviderForTesting: (() -> [Int: String])? = nil
 
     private var persistedNotificationOwners: [String: String] {
-        get { (defaults.dictionary(forKey: Self.activeNotificationOwnersDefaultsKey) as? [String: String]) ?? [:] }
+        get {
+            if deferDefaultsIO {
+                return cachedPersistedNotificationOwners
+            }
+            return (defaults.dictionary(forKey: Self.activeNotificationOwnersDefaultsKey) as? [String: String]) ?? [:]
+        }
         set {
-            if newValue.isEmpty {
-                defaults.removeObject(forKey: Self.activeNotificationOwnersDefaultsKey)
+            cachedPersistedNotificationOwners = newValue
+            hasLocalNotificationOwnerMutation = true
+            if deferDefaultsIO {
+                let targetDefaults = defaults
+                let storageKey = Self.activeNotificationOwnersDefaultsKey
+                followRepliesPrefWriteQueue.async {
+                    if newValue.isEmpty {
+                        targetDefaults.removeObject(forKey: storageKey)
+                    } else {
+                        targetDefaults.set(newValue, forKey: storageKey)
+                    }
+                }
             } else {
-                defaults.set(newValue, forKey: Self.activeNotificationOwnersDefaultsKey)
+                if newValue.isEmpty {
+                    defaults.removeObject(forKey: Self.activeNotificationOwnersDefaultsKey)
+                } else {
+                    defaults.set(newValue, forKey: Self.activeNotificationOwnersDefaultsKey)
+                }
             }
         }
     }
@@ -1073,9 +1244,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     var windowForTesting: NSWindow? { window }
 
     /// True when actual history writes are in flight OR accepted session mutations have not yet
-    /// been durably persisted on disk—even when initial history load failed (`historyUnavailable == true`) (H9-30, H10-20, H12-12).
+    /// been durably persisted on disk—even when initial history load failed (`historyUnavailable == true`) (H9-30, H10-20, H12-12, R58 H-01).
     var hasPendingTerminationPersistence: Bool {
-        inFlightWriteCount > 0 || hasUnsavedSessionChanges || persistRevision != lastPersistedRevision
+        inFlightWriteCount > 0 || hasUnsavedSessionChanges || persistRevision != lastPersistedRevision || hasPendingFollowRepliesPrefWrite
     }
     var isRefreshingForTesting: Bool { activeRefreshTask != nil }
     var isFrozenForTerminationForTesting: Bool { freezingMergesForTermination }
@@ -1254,14 +1425,29 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     private var notifiedLog: [String] {
-        get { defaults.stringArray(forKey: "feedback.notifiedReplies") ?? [] }
-        set { defaults.set(Array(newValue.suffix(1000)), forKey: "feedback.notifiedReplies") }
+        get {
+            if deferDefaultsIO {
+                return cachedNotifiedLog
+            }
+            return defaults.stringArray(forKey: "feedback.notifiedReplies") ?? []
+        }
+        set {
+            let trimmed = Array(newValue.suffix(1000))
+            cachedNotifiedLog = trimmed
+            hasLocalNotifiedLogMutation = true
+            if deferDefaultsIO {
+                let targetDefaults = defaults
+                followRepliesPrefWriteQueue.async {
+                    targetDefaults.set(trimmed, forKey: "feedback.notifiedReplies")
+                }
+            } else {
+                defaults.set(trimmed, forKey: "feedback.notifiedReplies")
+            }
+        }
     }
 
     private var effectiveEnabled: Bool {
-        let current = defaults.bool(forKey: "feedback.followReplies")
-        if current != followRepliesEnabled { followRepliesEnabled = current }
-        return current
+        followRepliesEnabled
     }
 
     var unreadCount: Int { state.unread.count }
@@ -1298,6 +1484,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     ) {
         self.file = file
         self.defaults = defaults
+        self.deferDefaultsIO = deferInitialLoad
         if let directRegistrationDirectory {
             self.directRegistrationDirectory = directRegistrationDirectory
         } else if FeedbackPanelStyle.isRunningUnderXCTest {
@@ -1327,12 +1514,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         self.now = now
         self.systemNotificationsAvailable = Bundle.main.bundleIdentifier == "com.xykong.Markdown"
         super.init()
-        defaults.register(defaults: ["feedback.followReplies": true])
-        followRepliesEnabled = defaults.bool(forKey: "feedback.followReplies")
-        restorePersistedNotificationOwners()
         if deferInitialLoad {
+            // R58 H-01: Keep main-actor startup free of synchronous UserDefaults I/O; hydrate
+            // `feedback.followReplies`, notification owners, and notified log boundedly off-main.
+            followRepliesEnabled = true
+            updateCachedFollowRepliesEnabled(true)
+            refreshFollowRepliesPreferenceAsync(includeCaches: true)
             loadInitialStateAsync()
         } else {
+            defaults.register(defaults: ["feedback.followReplies": true])
+            let initialEnabled = defaults.bool(forKey: "feedback.followReplies")
+            followRepliesEnabled = initialEnabled
+            updateCachedFollowRepliesEnabled(initialEnabled)
+            restorePersistedNotificationOwners()
             do {
                 if let loaded = try FeedbackFollowUpState.loadIfPresent(from: file) {
                     state = loaded
@@ -2267,11 +2461,49 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     func enable(_ value: Bool) {
-        let currentStored = defaults.bool(forKey: "feedback.followReplies")
-        if value == followRepliesEnabled && value == currentStored {
+        if value == followRepliesEnabled && hasExplicitLocalFollowRepliesWrite {
             return
         }
-        defaults.set(value, forKey: "feedback.followReplies")
+        hasExplicitLocalFollowRepliesWrite = true
+        updateCachedFollowRepliesEnabled(value)
+        if deferDefaultsIO {
+            followRepliesPrefLock.lock()
+            pendingFollowRepliesPrefWriteSeq &+= 1
+            let seq = pendingFollowRepliesPrefWriteSeq
+            followRepliesPrefLock.unlock()
+            let targetDefaults = defaults
+            let writer = followRepliesWriterForTesting
+            followRepliesPrefWriteQueue.async { [weak self] in
+                if let writer {
+                    writer(value)
+                } else {
+                    targetDefaults.set(value, forKey: "feedback.followReplies")
+                }
+                guard let self else { return }
+                var toNotify: [(Bool) -> Void] = []
+                self.followRepliesPrefLock.lock()
+                if seq > self.completedFollowRepliesPrefWriteSeq {
+                    self.completedFollowRepliesPrefWriteSeq = seq
+                }
+                var remaining: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
+                for w in self.followRepliesPrefFlushWaiters {
+                    if self.completedFollowRepliesPrefWriteSeq >= w.targetSeq {
+                        toNotify.append(w.completion)
+                    } else {
+                        remaining.append(w)
+                    }
+                }
+                self.followRepliesPrefFlushWaiters = remaining
+                self.followRepliesPrefLock.unlock()
+                for cb in toNotify { cb(true) }
+            }
+        } else {
+            if let writer = followRepliesWriterForTesting {
+                writer(value)
+            } else {
+                defaults.set(value, forKey: "feedback.followReplies")
+            }
+        }
         sharedPreference?.feedbackFollowRepliesEnabled = value
         followRepliesEnabled = value
         activeRefreshTask?.cancel()
@@ -2530,19 +2762,36 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             finish(true)
             return
         }
+        let needsHistoryFlush = inFlightWriteCount > 0 || hasUnsavedSessionChanges || persistRevision != lastPersistedRevision
+        let needsPrefWriteFlush = hasPendingFollowRepliesPrefWrite
+        if !needsHistoryFlush && needsPrefWriteFlush {
+            waitForPendingFollowRepliesPrefWriteAsync(timeout: timeout) { ok in
+                finish(ok)
+            }
+            return
+        }
+        let combinedFinish: (Bool) -> Void = { [weak self] historyOK in
+            guard let self, needsPrefWriteFlush else {
+                finish(historyOK)
+                return
+            }
+            self.waitForPendingFollowRepliesPrefWriteAsync(timeout: max(0.05, timeout * 0.5)) { prefOK in
+                finish(historyOK && prefOK)
+            }
+        }
         if historyUnavailable {
             var settled = false
             let timer = DispatchWorkItem {
                 guard !settled else { return }
                 settled = true
-                finish(false)
+                combinedFinish(false)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout), execute: timer)
             retryLoadHistoryAndMergeAsync { ok in
                 guard !settled else { return }
                 settled = true
                 timer.cancel()
-                finish(ok)
+                combinedFinish(ok)
             }
             return
         }
@@ -2558,7 +2807,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 entry.completion(false)
             }
         }
-        terminationFlushWaiters.append((id: waiterID, timer: timer, completion: finish))
+        terminationFlushWaiters.append((id: waiterID, timer: timer, completion: combinedFinish))
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout), execute: timer)
     }
 
@@ -3602,6 +3851,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     func refresh(force: Bool = false) {
         guard !freezingMergesForTermination else { return }
+        if deferDefaultsIO {
+            refreshFollowRepliesPreferenceAsync()
+        }
         if !effectiveEnabled {
             consumePendingDirectRegistrations()
             return

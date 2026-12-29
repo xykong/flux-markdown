@@ -12,6 +12,11 @@ final class StarReminderStore: ObservableObject {
     private let notificationCenter: NotificationCenter
     private let deferInitialLoad: Bool
     private let ioQueue: DispatchQueue?
+    private let persistenceLock = NSLock()
+    private var latestEncodedSnapshot: Data?
+    private var pendingWriteSequence: UInt64 = 0
+    private var completedWriteSequence: UInt64 = 0
+    private var flushWaiters: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
     private var isInitialLoadPending: Bool
     private var hasExplicitLocalStopOrReenable = false
     private var localReadingDatesBeforeHydration: [Date] = []
@@ -19,6 +24,50 @@ final class StarReminderStore: ObservableObject {
     private var readingSeconds: TimeInterval = 0
     private var observer: NSObjectProtocol?
     internal var isInitialLoadPendingForTesting: Bool { isInitialLoadPending }
+    internal var writerForTesting: ((Data) -> Void)?
+
+    /// True while an asynchronous Star reminder preference write has not yet settled on `ioQueue` (R58 H-02).
+    var hasPendingPersistence: Bool {
+        persistenceLock.lock()
+        defer { persistenceLock.unlock() }
+        return pendingWriteSequence > completedWriteSequence
+    }
+
+    /// Waits boundedly for all currently queued Star reminder writes to settle off-main before quit (R58 H-02).
+    func waitForPendingPersistenceAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
+        persistenceLock.lock()
+        let targetSeq = pendingWriteSequence
+        if completedWriteSequence >= targetSeq {
+            persistenceLock.unlock()
+            DispatchQueue.main.async { completion(true) }
+            return
+        }
+        let settleLock = NSLock()
+        var settled = false
+        var timer: DispatchWorkItem?
+        func finish(_ ok: Bool) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let t = timer
+            timer = nil
+            settleLock.unlock()
+            t?.cancel()
+            DispatchQueue.main.async { completion(ok) }
+        }
+        flushWaiters.append((targetSeq: targetSeq, completion: finish))
+        persistenceLock.unlock()
+
+        let work = DispatchWorkItem { finish(false) }
+        settleLock.lock()
+        if !settled {
+            timer = work
+            settleLock.unlock()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.02, timeout), execute: work)
+        } else {
+            settleLock.unlock()
+        }
+    }
 
     init(
         defaults: UserDefaults = .standard,
@@ -111,12 +160,51 @@ final class StarReminderStore: ObservableObject {
     private func save() {
         guard let data = try? JSONEncoder().encode(state) else { return }
         if let ioQueue {
+            persistenceLock.lock()
+            latestEncodedSnapshot = data
+            pendingWriteSequence &+= 1
+            let seq = pendingWriteSequence
+            persistenceLock.unlock()
             let targetDefaults = defaults
-            ioQueue.async {
-                targetDefaults.set(data, forKey: Self.key)
+            ioQueue.async { [weak self] in
+                guard let self else {
+                    targetDefaults.set(data, forKey: Self.key)
+                    return
+                }
+                self.persistenceLock.lock()
+                let latestData = self.latestEncodedSnapshot ?? data
+                let latestSeq = self.pendingWriteSequence
+                let writer = self.writerForTesting
+                self.persistenceLock.unlock()
+                if let writer {
+                    writer(latestData)
+                } else {
+                    targetDefaults.set(latestData, forKey: Self.key)
+                }
+                let settledSeq = max(seq, latestSeq)
+                var toNotify: [(Bool) -> Void] = []
+                self.persistenceLock.lock()
+                if settledSeq > self.completedWriteSequence {
+                    self.completedWriteSequence = settledSeq
+                }
+                var remaining: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
+                for waiter in self.flushWaiters {
+                    if self.completedWriteSequence >= waiter.targetSeq {
+                        toNotify.append(waiter.completion)
+                    } else {
+                        remaining.append(waiter)
+                    }
+                }
+                self.flushWaiters = remaining
+                self.persistenceLock.unlock()
+                for cb in toNotify { cb(true) }
             }
         } else {
-            defaults.set(data, forKey: Self.key)
+            if let writer = writerForTesting {
+                writer(data)
+            } else {
+                defaults.set(data, forKey: Self.key)
+            }
         }
     }
     var enabled: Bool { state.stopReason == nil }

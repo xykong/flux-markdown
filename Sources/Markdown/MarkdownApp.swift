@@ -43,7 +43,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ErrorFeedback.showFollowUp = {
             Task { @MainActor in FeedbackFollowUpController.shared.show() }
         }
-        ErrorFeedback.followRepliesEnabled = { UserDefaults.standard.bool(forKey: "feedback.followReplies") }
+        // R58 H-01: Read the cached in-memory reply-tracking flag instead of blocking the main
+        // thread with a synchronous `UserDefaults.standard.bool` read during error UI construction.
+        ErrorFeedback.followRepliesEnabled = { FeedbackFollowUpController.shared.cachedFollowRepliesEnabledSnapshot }
         ErrorFeedback.setFollowReplies = { enabled in
             Task { @MainActor in FeedbackFollowUpController.shared.enable(enabled) }
         }
@@ -144,39 +146,55 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         showWelcomeIfRestorationWasSkipped()
     }
 
-    private func showWelcomeIfRestorationWasSkipped() {
-        guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
-
-        // R54 Q-04: Read `reopenDocumentsOnLaunch` off the main thread under a bounded deadline so
-        // cold host launch never blocks AppKit startup on stalled `UserDefaults` / `cfprefsd`.
-        LaunchDocumentRestoration.readEnabledAsync(in: .standard) { [weak self] enabled in
-            guard let self, !enabled else { return }
+    /// Evaluates whether the launch-time fallback Welcome window should be presented, keeping the
+    /// preference-read timeout fallback (`false`) aligned with `LaunchRestorationApplication` so a
+    /// slow preference read can never both decline saved-window restoration and suppress Welcome (R58 H-03).
+    static func evaluateWelcomeFallbackAfterLaunch(
+        store: UserDefaults = .standard,
+        timeout: TimeInterval = 0.25,
+        delay: TimeInterval = 0.25,
+        hasOpenDocuments: @escaping () -> Bool = { !NSDocumentController.shared.documents.isEmpty },
+        hasVisibleMainWindow: @escaping () -> Bool = { NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) },
+        presentWelcome: @escaping () -> Void
+    ) {
+        LaunchDocumentRestoration.readEnabledAsync(in: store, timeout: timeout, fallback: false) { enabled in
+            guard !enabled || LaunchRestorationApplication.didDeclineRestoreWindowDuringLaunch else { return }
 
             // In a Resume launch, SwiftUI on some macOS versions doesn't create its
             // WindowGroup when AppKit declines the saved window. Let SwiftUI and any
             // explicit open event run first, then supply the same welcome view if needed.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                guard let self else { return }
-                LaunchDocumentRestoration.readEnabledAsync(in: .standard, fallback: false) { [weak self] stillEnabled in
-                    guard let self,
-                          !stillEnabled,
-                          NSDocumentController.shared.documents.isEmpty,
-                          !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) else { return }
-                    let window = NSWindow(
-                        contentRect: NSRect(x: 0, y: 0, width: 720, height: 620),
-                        styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                        backing: .buffered,
-                        defer: false
-                    )
-                    window.title = "FluxMarkdown"
-                    window.isRestorable = false
-                    window.contentViewController = NSHostingController(rootView: WelcomeView())
-                    window.center()
-                    let controller = NSWindowController(window: window)
-                    self.launchWelcomeWindow = controller
-                    controller.showWindow(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.0, delay)) {
+                LaunchDocumentRestoration.readEnabledAsync(in: store, timeout: timeout, fallback: false) { stillEnabled in
+                    guard (!stillEnabled || LaunchRestorationApplication.didDeclineRestoreWindowDuringLaunch),
+                          !hasOpenDocuments(),
+                          !hasVisibleMainWindow() else { return }
+                    presentWelcome()
                 }
             }
+        }
+    }
+
+    private func showWelcomeIfRestorationWasSkipped() {
+        guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
+
+        // R54 Q-04 & R58 H-03: Read `reopenDocumentsOnLaunch` off the main thread under a bounded
+        // deadline with explicit `fallback: false` matching `LaunchRestorationApplication` so cold
+        // launch neither blocks on `cfprefsd` nor leaves the app with zero windows on timeout.
+        Self.evaluateWelcomeFallbackAfterLaunch(store: .standard) { [weak self] in
+            guard let self else { return }
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 720, height: 620),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "FluxMarkdown"
+            window.isRestorable = false
+            window.contentViewController = NSHostingController(rootView: WelcomeView())
+            window.center()
+            let controller = NSWindowController(window: window)
+            self.launchWelcomeWindow = controller
+            controller.showWindow(nil)
         }
     }
 
@@ -563,11 +581,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     static var terminationQuickLookRepairFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationErrorHistoryClearFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationMaterialSpillFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
+    static var terminationLocalStateFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationNeedsFlushOverrideForTesting: (prefs: Bool, followUp: Bool, telemetry: Bool)?
     static var terminationNeedsPublicationFlushOverrideForTesting: Bool?
     static var terminationNeedsQuickLookRepairFlushOverrideForTesting: Bool?
     static var terminationNeedsErrorHistoryClearFlushOverrideForTesting: Bool?
     static var terminationNeedsMaterialSpillFlushOverrideForTesting: Bool?
+    static var terminationNeedsLocalStateFlushOverrideForTesting: Bool?
     /// Test hook inspecting the exact quit warning message, informative text, and captured incident stage (H14-06, H14-25).
     static var terminationWarningAlertPresenterForTesting: ((NSAlert, ErrorIncident) -> NSApplication.ModalResponse)?
 
@@ -632,7 +652,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return GeneralFeedbackDraftStore.shared.hasPendingRecoveryPersistence
         }()
-        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || needsMaterialSpillFlush || needsFailedSaveRecoveryFlush || hasPendingRelaunch
+        // R58 H-02 & Q-04: Defer quit while asynchronous Star reminder, recent-document history,
+        // or Control-Tab MRU preference writes are still pending off-main so opt-outs and recent
+        // history changes survive immediate Cmd-Q.
+        let needsLocalStateFlush: Bool = {
+            if let explicit = Self.terminationNeedsLocalStateFlushOverrideForTesting { return explicit }
+            if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
+            return StarReminderStore.shared.hasPendingPersistence
+                || RecentDocumentHistory.shared.hasPendingPersistence
+                || TabMRUSwitching.hasPendingPersistence
+        }()
+        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || needsMaterialSpillFlush || needsFailedSaveRecoveryFlush || needsLocalStateFlush || hasPendingRelaunch
         guard willDeferTermination else {
             return .terminateNow
         }
@@ -667,6 +697,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var errorHistoryClearSaved = !needsErrorHistoryClearFlush
         var materialSpillSaved = !needsMaterialSpillFlush
         var failedSaveRecoverySaved = !needsFailedSaveRecoveryFlush
+        var localStateSaved = !needsLocalStateFlush
         var remainingTasks = (needsPrefFlush ? 1 : 0)
             + (needsFollowUpFlush ? 1 : 0)
             + (needsTelemetryFlush ? 1 : 0)
@@ -675,6 +706,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             + (needsErrorHistoryClearFlush ? 1 : 0)
             + (needsMaterialSpillFlush ? 1 : 0)
             + (needsFailedSaveRecoveryFlush ? 1 : 0)
+            + (needsLocalStateFlush ? 1 : 0)
         var outerTimer: DispatchSourceTimer?
 
         func finalizeDecision() {
@@ -689,6 +721,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let clearDone = errorHistoryClearSaved
             let spillDone = materialSpillSaved
             let recoveryDone = failedSaveRecoverySaved
+            let localDone = localStateSaved
             let timer = outerTimer
             outerTimer = nil
             settleLock.unlock()
@@ -734,15 +767,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         : false
                     let effectiveSpillDone = spillDone && !hasUnresolvedSpillFailureOrProbe
                     let effectivePubDone = pubSaved && finalRecoverySaved
-                    let pSaved = pResult.preferencesSaved
+                    let pSaved = pResult.preferencesSaved && localDone
                     let hSaved = pResult.historySaved
                     if pSaved && hSaved && finalFollowUpSaved && tSaved && effectivePubDone && repairDone && clearDone && effectiveSpillDone {
                         finishReply(true)
                         return
                     }
                     let allAuxSaved = tSaved && effectivePubDone && repairDone && clearDone && effectiveSpillDone
+                    let effectivePrefResult = AppearancePreference.SharedPreferenceFlushResult(
+                        preferencesSaved: pSaved,
+                        historySaved: hSaved,
+                        historyUnreadableOnDisk: pResult.historyUnreadableOnDisk
+                    )
                     if let fullDecider = Self.terminationFailureDeciderFullForTesting {
-                        finishReply(fullDecider(pResult, finalFollowUpSaved, allAuxSaved))
+                        finishReply(fullDecider(effectivePrefResult, finalFollowUpSaved, allAuxSaved))
                         return
                     }
                     if let detailedDecider = Self.terminationFailureDeciderDetailedForTesting {
@@ -999,6 +1037,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if needsFailedSaveRecoveryFlush {
             GeneralFeedbackDraftStore.shared.waitForPendingRecoveryPersistenceAsync(timeout: timeout) { ok in
                 completeSubtask { failedSaveRecoverySaved = ok }
+            }
+        }
+        if needsLocalStateFlush {
+            let flush: (TimeInterval, @escaping (Bool) -> Void) -> Void = Self.terminationLocalStateFlusherForTesting ?? { t, cb in
+                let groupLock = NSLock()
+                var pending = 3
+                var allOK = true
+                func done(_ ok: Bool) {
+                    groupLock.lock()
+                    if !ok { allOK = false }
+                    pending -= 1
+                    let finished = (pending == 0)
+                    let result = allOK
+                    groupLock.unlock()
+                    if finished { cb(result) }
+                }
+                StarReminderStore.shared.waitForPendingPersistenceAsync(timeout: t, completion: done)
+                RecentDocumentHistory.shared.waitForPendingPersistenceAsync(timeout: t, completion: done)
+                TabMRUSwitching.waitForPendingPersistenceAsync(timeout: t, completion: done)
+            }
+            flush(timeout) { ok in
+                completeSubtask { localStateSaved = ok }
             }
         }
         return .terminateLater
