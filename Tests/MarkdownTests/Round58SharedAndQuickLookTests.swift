@@ -295,6 +295,10 @@ final class Round58SharedAndQuickLookTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         // 1. RecentDocumentHistory with deferred IO: zero main-thread UserDefaults writes + quit drain!
+        // `.shared` opts into deferred off-main I/O, while direct instances default to synchronous persistence
+        // for isolated tests and short-lived CLI integration probes.
+        XCTAssertTrue(RecentDocumentHistory.shared.usesDeferredDefaultsIOForTesting)
+        XCTAssertFalse(RecentDocumentHistory(defaults: defaults).usesDeferredDefaultsIOForTesting)
         let writeGate = DispatchSemaphore(value: 0)
         defer { for _ in 0..<4 { writeGate.signal() } }
         let writeLock = NSLock()

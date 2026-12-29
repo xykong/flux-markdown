@@ -162,6 +162,7 @@ final class Round58HostAppTests: XCTestCase {
         writeLock.unlock()
 
         // Verify AppDelegate.applicationShouldTerminate defers quit when local-state flush is pending!
+        let app = NSApplication.shared
         AppDelegate.terminationNeedsFlushOverrideForTesting = (prefs: false, followUp: false, telemetry: false)
         AppDelegate.terminationNeedsLocalStateFlushOverrideForTesting = true
         var flusherInvoked = false
@@ -170,15 +171,17 @@ final class Round58HostAppTests: XCTestCase {
             flusherInvoked = true
             finishFlush = cb
         }
+        var deciderCalled = false
         AppDelegate.terminationFailureDeciderFullForTesting = { prefRes, _, _ in
             XCTAssertFalse(prefRes.preferencesSaved, "Local-state flush failure must surface in preferencesSaved")
+            deciderCalled = true
             return false
         }
-        let reply = AppDelegate().applicationShouldTerminate(NSApp)
+        let reply = AppDelegate().applicationShouldTerminate(app)
         XCTAssertEqual(reply, .terminateLater, "Pending Star reminder/local state write must defer termination")
         XCTAssertTrue(flusherInvoked)
         finishFlush?(false)
-        XCTAssertTrue(waitUntil(timeout: 1.0) { true })
+        XCTAssertTrue(waitUntil(timeout: 2.0) { deciderCalled }, "Termination failure decider must run before teardown")
     }
 
     // MARK: - H58-03 (P2): Timed-out restoration preference still presents fallback Welcome window

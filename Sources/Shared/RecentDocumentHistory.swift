@@ -30,16 +30,17 @@ final class RecentDocumentHistory: ObservableObject {
     private var preProbeBaselinePaths: [String] = []
     /// Exposed for regression testing bounded sequence-map retention (Q29-30).
     internal var recordedSequenceKeyCountForTesting: Int { lastRecordedSequenceByPath.count }
+    /// Exposed for regression testing whether this instance defers UserDefaults I/O off-main (R58 Q-04).
+    internal var usesDeferredDefaultsIOForTesting: Bool { deferDefaultsIO }
     /// Optional test seams for off-main hydration & persistence verification (R58 Q-04).
     internal var defaultsReaderForTesting: (() -> [String]?)?
     internal var defaultsWriterForTesting: (([String]) -> Void)?
 
-    init(defaults: UserDefaults = .standard, limit: Int = 20, deferDefaultsIO: Bool? = nil) {
+    init(defaults: UserDefaults = .standard, limit: Int = 20, deferDefaultsIO: Bool = false) {
         self.defaults = defaults
         self.limit = max(1, limit)
-        let shouldDefer = deferDefaultsIO ?? (defaults === UserDefaults.standard)
-        self.deferDefaultsIO = shouldDefer
-        if shouldDefer {
+        self.deferDefaultsIO = deferDefaultsIO
+        if deferDefaultsIO {
             self.cachedPaths = []
             hydrateFromDefaultsAsync()
         }
