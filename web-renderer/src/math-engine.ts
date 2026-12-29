@@ -27,14 +27,60 @@ export interface MathEngineResult {
     css: string;
 }
 
+export const DEFAULT_MATH_TIMEOUT_MS = 15000;
+let defaultMathTimeoutMs = DEFAULT_MATH_TIMEOUT_MS;
+
+export function setMathRenderTimeoutForTesting(ms: number | null): void {
+    defaultMathTimeoutMs = (ms !== null && Number.isFinite(ms) && ms > 0) ? ms : DEFAULT_MATH_TIMEOUT_MS;
+}
+
+export class MathCancelledError extends Error {
+    constructor() {
+        super('Mathematical render superseded');
+        this.name = 'MathCancelledError';
+    }
+}
+
+export class MathTimeoutError extends Error {
+    constructor(timeoutMs: number) {
+        super(`Mathematical rendering timed out after ${Math.round(timeoutMs)}ms`);
+        this.name = 'MathTimeoutError';
+    }
+}
+
+export interface MathRenderOptions {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    /** Optional test hook replacing the `doc.findMath` + `doc.renderPromise` await step. */
+    renderDoc?: (
+        doc: { findMath: (opts: { elements: HTMLElement[] }) => void; renderPromise: () => Promise<unknown> },
+        stage: HTMLElement
+    ) => Promise<unknown>;
+}
+
 /** One isolated semantic document; the caller owns publication/generation checks. */
-export async function renderMathSources(sources: readonly MathSource[], namespace: string, host?: HTMLElement, isCurrent: () => boolean = () => true): Promise<MathEngineResult> {
-    const checkCurrent = () => { if (!isCurrent()) throw new Error('Mathematical render superseded'); };
+export async function renderMathSources(
+    sources: readonly MathSource[],
+    namespace: string,
+    host?: HTMLElement,
+    isCurrent: () => boolean = () => true,
+    options?: MathRenderOptions
+): Promise<MathEngineResult> {
+    const signal = options?.signal;
+    const effectiveTimeoutMs = options?.timeoutMs ?? defaultMathTimeoutMs;
+    const deadlineAt = Date.now() + Math.max(1, effectiveTimeoutMs);
+    const isStillActive = () => isCurrent() && !signal?.aborted;
+    const checkCurrent = () => { if (!isStillActive()) throw new MathCancelledError(); };
     checkCurrent();
     ensureMathCompatibility();
     const { accepted, rejected, limitKinds } = partitionMathSources(sources);
     if (rejected.length) {
-        const result = accepted.length ? await renderMathSources(accepted, namespace, host, isCurrent) : { items: [], errors: [], css: '' } satisfies MathEngineResult;
+        const result = accepted.length
+            ? await renderMathSources(accepted, namespace, host, isCurrent, {
+                ...options,
+                timeoutMs: Math.max(1, deadlineAt - Date.now()),
+            })
+            : { items: [], errors: [], css: '' } satisfies MathEngineResult;
         const rendered = new Map(result.items.map(item => [item.id, item.html]));
         for (const source of rejected) {
             const text = document.createElement('span');
@@ -86,9 +132,84 @@ export async function renderMathSources(sources: readonly MathSource[], namespac
         },
     });
     document.body.appendChild(stage);
+    let cleanedUp = false;
+    const cleanupStageAndSheet = () => {
+        if (cleanedUp) {
+            // Even after initial cleanup, remove any late stylesheet inserted if a timed-out
+            // MathJax promise settles asynchronously after the race rejected.
+            const lateSheet = svg.styleSheet(doc);
+            if (lateSheet.parentNode) lateSheet.remove();
+            if (stage.parentNode) stage.remove();
+            return;
+        }
+        cleanedUp = true;
+        // HTMLDocument installs the output stylesheet in the shared document.
+        // The caller publishes the returned CSS only after its generation check.
+        // Remove this exact session's sheet, never a newer session's replacement.
+        const sheet = svg.styleSheet(doc);
+        if (sheet.parentNode) sheet.remove();
+        // The returned output consists of sanitized strings, not these staging
+        // elements. Break their native descendant graphs before dropping the
+        // MathJax list; delayed collection of a wrapper must not retain its SVG.
+        for (const item of doc.math) {
+            if (item.typesetRoot instanceof Element) item.typesetRoot.replaceChildren();
+        }
+        for (const node of nodes) node.replaceChildren();
+        stage.replaceChildren();
+        doc.clear();
+        stage.remove();
+    };
     try {
-        doc.findMath({ elements: [stage] });
-        await doc.renderPromise();
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+            throw new MathTimeoutError(effectiveTimeoutMs);
+        }
+        const renderOp = options?.renderDoc
+            ? Promise.resolve().then(() => options.renderDoc!(doc, stage))
+            : Promise.resolve().then(() => {
+                doc.findMath({ elements: [stage] });
+                return doc.renderPromise();
+            });
+        // Silence late rejections and scrub any late DOM/stylesheet mutations if timeout/abort wins.
+        renderOp.catch(() => {}).finally(() => {
+            if (cleanedUp) {
+                try { cleanupStageAndSheet(); } catch { /* ignore */ }
+            }
+        });
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let livenessPoll: ReturnType<typeof setInterval> | undefined;
+        let onAbort: (() => void) | undefined;
+        const clearRaceGuards = () => {
+            if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+            if (livenessPoll !== undefined) { clearInterval(livenessPoll); livenessPoll = undefined; }
+            if (onAbort && signal) { signal.removeEventListener('abort', onAbort); onAbort = undefined; }
+        };
+        const raceGuard = new Promise<never>((_, reject) => {
+            if (signal) {
+                onAbort = () => {
+                    clearRaceGuards();
+                    reject(new MathCancelledError());
+                };
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+            timer = setTimeout(() => {
+                clearRaceGuards();
+                reject(new MathTimeoutError(effectiveTimeoutMs));
+            }, remainingMs);
+            livenessPoll = setInterval(() => {
+                if (!isStillActive()) {
+                    clearRaceGuards();
+                    reject(new MathCancelledError());
+                }
+            }, 25);
+        });
+
+        try {
+            await Promise.race([renderOp, raceGuard]);
+        } finally {
+            clearRaceGuards();
+        }
         checkCurrent();
         // Verify MathJax fully consumed each input into a single mjx-container with no stray
         // unconsumed delimiter text (e.g. `$x^{$`, `$$\frac{1}{2$$`, trailing `\`) (W6-02).
@@ -217,20 +338,6 @@ export async function renderMathSources(sources: readonly MathSource[], namespac
             css: adaptor.textContent(svg.styleSheet(doc)),
         };
     } finally {
-        // HTMLDocument installs the output stylesheet in the shared document.
-        // The caller publishes the returned CSS only after its generation check.
-        // Remove this exact session's sheet, never a newer session's replacement.
-        const sheet = svg.styleSheet(doc);
-        if (sheet.parentNode) sheet.remove();
-        // The returned output consists of sanitized strings, not these staging
-        // elements. Break their native descendant graphs before dropping the
-        // MathJax list; delayed collection of a wrapper must not retain its SVG.
-        for (const item of doc.math) {
-            if (item.typesetRoot instanceof Element) item.typesetRoot.replaceChildren();
-        }
-        for (const node of nodes) node.replaceChildren();
-        stage.replaceChildren();
-        doc.clear();
-        stage.remove();
+        cleanupStageAndSheet();
     }
 }

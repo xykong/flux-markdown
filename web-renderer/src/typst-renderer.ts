@@ -1950,7 +1950,8 @@ export async function renderTypstViaTranspilation(
         [{ id, kind: 'tex', raw: typstCode, payload: latex, display: true, firstLine: 1, lastLine: 1 }],
         `typst-${typstTranspileCounter}`,
         host,
-        isStillActive
+        isStillActive,
+        { signal }
     );
     if (!isStillActive()) return '';
     ensureMathStylesheet(result.css, false);

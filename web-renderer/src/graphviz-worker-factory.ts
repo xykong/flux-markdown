@@ -6,13 +6,32 @@ export interface GraphvizWorkerLike {
 }
 
 type GraphvizWorkerConstructor = new () => GraphvizWorkerLike;
+type GraphvizWorkerImporter = () => Promise<{ default?: unknown }>;
+
 let cachedCtorPromise: Promise<GraphvizWorkerConstructor | null> | null = null;
+let importerOverrideForTesting: GraphvizWorkerImporter | null = null;
 
 export async function createDefaultGraphvizWorker(): Promise<GraphvizWorkerLike | null> {
     if (!cachedCtorPromise) {
-        cachedCtorPromise = import('./graphviz-worker?worker')
-            .then(mod => (typeof mod.default === 'function' ? (mod.default as unknown as GraphvizWorkerConstructor) : null))
-            .catch(() => null);
+        const importer = importerOverrideForTesting ?? (() => import('./graphviz-worker?worker'));
+        const pending = Promise.resolve()
+            .then(() => importer())
+            .then(mod => {
+                const ctor = typeof mod?.default === 'function'
+                    ? (mod.default as unknown as GraphvizWorkerConstructor)
+                    : null;
+                if (!ctor && cachedCtorPromise === pending) {
+                    cachedCtorPromise = null;
+                }
+                return ctor;
+            })
+            .catch(() => {
+                if (cachedCtorPromise === pending) {
+                    cachedCtorPromise = null;
+                }
+                return null;
+            });
+        cachedCtorPromise = pending;
     }
     const Ctor = await cachedCtorPromise;
     if (!Ctor) return null;
@@ -23,6 +42,12 @@ export async function createDefaultGraphvizWorker(): Promise<GraphvizWorkerLike 
     }
 }
 
+export function setGraphvizWorkerImporterForTesting(importer: GraphvizWorkerImporter | null): void {
+    importerOverrideForTesting = importer;
+    cachedCtorPromise = null;
+}
+
 export function resetGraphvizWorkerFactoryForTesting(): void {
     cachedCtorPromise = null;
+    importerOverrideForTesting = null;
 }

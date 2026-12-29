@@ -1661,6 +1661,70 @@ async function renderMonitoredVegaSVG(
     }
 }
 
+function raceWithVegaDeadline<T>(
+    operation: () => Promise<T>,
+    isCurrent: () => boolean,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    timeoutMessage = 'Vega rendering timed out'
+): Promise<T> {
+    if (!isCurrent() || signal?.aborted) {
+        return Promise.reject(new VegaAbortedError());
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return Promise.reject(new Error(timeoutMessage));
+    }
+    let opPromise: Promise<T>;
+    try {
+        opPromise = Promise.resolve(operation());
+    } catch (err) {
+        return Promise.reject(err);
+    }
+    opPromise.catch(() => {});
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let livenessPoll: ReturnType<typeof setInterval> | undefined;
+    let onAbort: (() => void) | undefined;
+
+    const cleanup = () => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+        if (livenessPoll !== undefined) { clearInterval(livenessPoll); livenessPoll = undefined; }
+        if (onAbort && signal) { signal.removeEventListener('abort', onAbort); onAbort = undefined; }
+    };
+
+    const guardPromise = new Promise<never>((_, reject) => {
+        if (signal) {
+            onAbort = () => {
+                cleanup();
+                reject(new VegaAbortedError());
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => {
+            cleanup();
+            reject(new Error(timeoutMessage));
+        }, timeoutMs);
+        livenessPoll = setInterval(() => {
+            if (!isCurrent() || signal?.aborted) {
+                cleanup();
+                reject(new VegaAbortedError());
+            }
+        }, 25);
+    });
+
+    return Promise.race([opPromise, guardPromise]).then(
+        val => {
+            cleanup();
+            if (!isCurrent() || signal?.aborted) throw new VegaAbortedError();
+            return val;
+        },
+        err => {
+            cleanup();
+            throw err;
+        }
+    );
+}
+
 export async function renderVegaDiagrams(
     roots: readonly Element[],
     theme: string,
@@ -1669,7 +1733,12 @@ export async function renderVegaDiagrams(
     outputDiv?: HTMLElement,
     protectSelection = false,
     onDiagramMounted?: (el: Element) => void,
-    options?: { signal?: AbortSignal; timeoutMs?: number }
+    options?: {
+        signal?: AbortSignal;
+        timeoutMs?: number;
+        loadVega?: () => Promise<typeof import('vega')>;
+        loadVegaLite?: () => Promise<typeof import('vega-lite')>;
+    }
 ): Promise<void> {
     const vegaBlocks = queryRoots(roots, 'pre.hljs > code.language-vega, pre.hljs > code.language-vega-lite').filter(block => {
         const pre = block.parentElement;
@@ -1677,17 +1746,28 @@ export async function renderVegaDiagrams(
     });
     if (vegaBlocks.length === 0) return;
     const signal = options?.signal;
-    const timeoutMs = options?.timeoutMs ?? defaultVegaTimeoutMs;
+    const totalBudgetMs = options?.timeoutMs ?? defaultVegaTimeoutMs;
+    const stageDeadline = Date.now() + Math.max(1, totalBudgetMs);
+    const loadVega = options?.loadVega ?? (() => import('vega'));
+    const loadVegaLite = options?.loadVegaLite ?? (() => import('vega-lite'));
 
     const needsVegaLite = vegaBlocks.some(block => block.classList.contains('language-vega-lite'));
     let vegaModule: typeof import('vega') | null = null;
     let vegaLiteModule: typeof import('vega-lite') | null = null;
 
-    // Load plain Vega independently from Vega-Lite so a Vega-Lite failure never blocks plain Vega charts.
+    // R55 W-02: Bound both Vega/Vega-Lite dynamic imports and all blocks under one shared
+    // stage deadline so stalled imports or multi-chart batches cannot multiply timeouts.
     try {
-        vegaModule = await import('vega');
+        vegaModule = await raceWithVegaDeadline(
+            loadVega,
+            isCurrent,
+            signal,
+            stageDeadline - Date.now(),
+            'Vega module load timed out'
+        );
         if (!isCurrent() || signal?.aborted) return;
-    } catch {
+    } catch (err) {
+        if (err instanceof VegaAbortedError || !isCurrent() || signal?.aborted) return;
         logToSwift('[Vega] Failed to load vega module');
         if (isCurrent() && !signal?.aborted) {
             vegaBlocks.forEach(block => {
@@ -1703,9 +1783,16 @@ export async function renderVegaDiagrams(
 
     if (needsVegaLite) {
         try {
-            vegaLiteModule = await import('vega-lite');
+            vegaLiteModule = await raceWithVegaDeadline(
+                loadVegaLite,
+                isCurrent,
+                signal,
+                stageDeadline - Date.now(),
+                'Vega-Lite module load timed out'
+            );
             if (!isCurrent() || signal?.aborted) return;
-        } catch {
+        } catch (err) {
+            if (err instanceof VegaAbortedError || !isCurrent() || signal?.aborted) return;
             logToSwift('[Vega] Failed to load vega-lite module');
             if (!isCurrent() || signal?.aborted) return;
             vegaBlocks.forEach(block => {
@@ -1726,6 +1813,10 @@ export async function renderVegaDiagrams(
         if (isVegaLite && !vegaLiteModule) continue;
         const src = extractCodeElementText(block);
         try {
+            const remainingForBlock = stageDeadline - Date.now();
+            if (remainingForBlock <= 0) {
+                throw new Error('Vega rendering timed out');
+            }
             const rawSpec = JSON.parse(src);
             const isDark = theme === 'dark';
             let sharedLoader = createSharedVegaLoaderSession(vegaModule!, signal);
@@ -1739,10 +1830,14 @@ export async function renderVegaDiagrams(
                     vegaLiteModule,
                     isDark,
                     signal,
-                    timeoutMs,
+                    remainingForBlock,
                     sharedLoader
                 );
                 if (!isCurrent() || signal?.aborted) return;
+                const remainingForSvg = stageDeadline - Date.now();
+                if (remainingForSvg <= 0) {
+                    throw new Error('Vega rendering timed out');
+                }
                 if (sharedLoader?.isAborted()) {
                     sharedLoader = createSharedVegaLoaderSession(vegaModule!, signal);
                 }
@@ -1750,7 +1845,7 @@ export async function renderVegaDiagrams(
                 const vegaSpec = isVegaLite ? vegaLiteModule!.compile(compiledInput as never).spec : rawSpec;
                 applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
                 const runtime = vegaModule!.parse(vegaSpec);
-                svgStr = await renderMonitoredVegaSVG(vegaModule!, runtime, signal, timeoutMs, sharedLoader);
+                svgStr = await renderMonitoredVegaSVG(vegaModule!, runtime, signal, remainingForSvg, sharedLoader);
             } finally {
                 sharedLoader?.abort();
             }
@@ -1978,11 +2073,26 @@ export async function refreshThemeDependentDiagrams(
     const vegaDivs = queryRoots(scopeRoots, '.vega-diagram')
         .filter((div): div is HTMLElement => div instanceof HTMLElement && !!originalDiagramSource(div));
     if (failedTargets.length === 0 && vegaDivs.length > 0) {
+        const vegaThemeDeadline = Date.now() + Math.max(1, vegaTimeoutMs);
         try {
-            const vegaModule = await import('vega');
+            const vegaModule = await raceWithVegaDeadline(
+                () => import('vega'),
+                stillActive,
+                signal,
+                vegaThemeDeadline - Date.now(),
+                'Vega module load timed out'
+            );
             if (!stillActive()) return 'stale';
             const needsVL = vegaDivs.some(d => (originalDiagramSource(d)?.language ?? d.getAttribute('data-vega-kind')) === 'vega-lite');
-            const vegaLiteModule = needsVL ? await import('vega-lite') : null;
+            const vegaLiteModule = needsVL
+                ? await raceWithVegaDeadline(
+                    () => import('vega-lite'),
+                    stillActive,
+                    signal,
+                    vegaThemeDeadline - Date.now(),
+                    'Vega-Lite module load timed out'
+                )
+                : null;
             if (!stillActive()) return 'stale';
             const isDark = theme === 'dark';
             const reservedVegaThemeIds = collectReservedDocumentIds(scopeRoots);
@@ -1993,6 +2103,10 @@ export async function refreshThemeDependentDiagrams(
                 if (!src) continue;
                 const isVL = (stored?.language ?? div.getAttribute('data-vega-kind')) === 'vega-lite';
                 try {
+                    const remainingForDiv = vegaThemeDeadline - Date.now();
+                    if (remainingForDiv <= 0) {
+                        throw new Error('Vega rendering timed out');
+                    }
                     const rawSpec = JSON.parse(src);
                     let sharedLoader = createSharedVegaLoaderSession(vegaModule, signal);
                     let authorBg: VegaBackgroundPolicy;
@@ -2005,10 +2119,14 @@ export async function refreshThemeDependentDiagrams(
                             vegaLiteModule,
                             isDark,
                             signal,
-                            vegaTimeoutMs,
+                            remainingForDiv,
                             sharedLoader
                         );
                         if (!stillActive() || !div.isConnected) return 'stale';
+                        const remainingForSvg = vegaThemeDeadline - Date.now();
+                        if (remainingForSvg <= 0) {
+                            throw new Error('Vega rendering timed out');
+                        }
                         if (sharedLoader?.isAborted()) {
                             sharedLoader = createSharedVegaLoaderSession(vegaModule, signal);
                         }
@@ -2016,7 +2134,7 @@ export async function refreshThemeDependentDiagrams(
                         const vegaSpec = isVL && vegaLiteModule ? vegaLiteModule.compile(compiledInput as never).spec : rawSpec;
                         applyVegaThemeConfig(vegaSpec as Record<string, unknown>, isDark, authorBg);
                         const runtime = vegaModule.parse(vegaSpec);
-                        svgStr = await renderMonitoredVegaSVG(vegaModule, runtime, signal, vegaTimeoutMs, sharedLoader);
+                        svgStr = await renderMonitoredVegaSVG(vegaModule, runtime, signal, remainingForSvg, sharedLoader);
                     } finally {
                         sharedLoader?.abort();
                     }
@@ -2651,18 +2769,85 @@ async function executeGraphvizInWorker(
         throw new Error('Graphviz layout timed out');
     }
 
+    const deadlineAt = Date.now() + Math.max(1, timeoutMs);
+
     let worker: GraphvizWorkerLike | null = null;
     let isSharedReusable = false;
     if (!workerFactory && activeGraphvizWorker && !graphvizWorkerBusy) {
         worker = activeGraphvizWorker;
         isSharedReusable = true;
     } else {
+        // R55 W-01: Race worker acquisition against the remaining render deadline and abort signal,
+        // and immediately terminate any late-resolved worker if acquisition finishes after expiry.
+        const acquireRemainingMs = deadlineAt - Date.now();
+        if (acquireRemainingMs <= 0) {
+            throw new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`);
+        }
+        let acquireSettled = false;
+        let acquireTimer: ReturnType<typeof setTimeout> | undefined;
+        let acquirePoll: ReturnType<typeof setInterval> | undefined;
+        let onAcquireAbort: (() => void) | undefined;
+
+        const clearAcquireGuards = () => {
+            if (acquireTimer !== undefined) { clearTimeout(acquireTimer); acquireTimer = undefined; }
+            if (acquirePoll !== undefined) { clearInterval(acquirePoll); acquirePoll = undefined; }
+            if (onAcquireAbort && signal) { signal.removeEventListener('abort', onAcquireAbort); onAcquireAbort = undefined; }
+        };
+
+        let rawAcquire: Promise<GraphvizWorkerLike | null>;
         try {
-            worker = workerFactory
-                ? await workerFactory()
-                : await createDefaultGraphvizWorker();
+            rawAcquire = Promise.resolve(
+                workerFactory ? workerFactory() : createDefaultGraphvizWorker()
+            );
         } catch {
-            worker = null;
+            rawAcquire = Promise.resolve(null);
+        }
+        const safeAcquire = rawAcquire.then(
+            acquired => {
+                if (acquireSettled) {
+                    if (acquired) {
+                        try { acquired.terminate(); } catch { /* ignore */ }
+                    }
+                    return null;
+                }
+                return acquired;
+            },
+            () => null
+        );
+
+        const acquireGuard = new Promise<never>((_, reject) => {
+            if (signal) {
+                onAcquireAbort = () => {
+                    if (acquireSettled) return;
+                    acquireSettled = true;
+                    clearAcquireGuards();
+                    reject(new GraphvizCancelledError());
+                };
+                signal.addEventListener('abort', onAcquireAbort, { once: true });
+            }
+            acquireTimer = setTimeout(() => {
+                if (acquireSettled) return;
+                acquireSettled = true;
+                clearAcquireGuards();
+                reject(new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`));
+            }, acquireRemainingMs);
+            acquirePoll = setInterval(() => {
+                if (!acquireSettled && (!isCurrent() || signal?.aborted)) {
+                    acquireSettled = true;
+                    clearAcquireGuards();
+                    reject(new GraphvizCancelledError());
+                }
+            }, 25);
+        });
+
+        try {
+            worker = await Promise.race([safeAcquire, acquireGuard]);
+            acquireSettled = true;
+            clearAcquireGuards();
+        } catch (err) {
+            acquireSettled = true;
+            clearAcquireGuards();
+            throw err;
         }
         if (!worker) {
             return { usedWorker: false };
@@ -2678,6 +2863,14 @@ async function executeGraphvizInWorker(
             try { worker.terminate(); } catch { /* ignore */ }
         }
         throw new GraphvizCancelledError();
+    }
+
+    const layoutTimeoutMs = deadlineAt - Date.now();
+    if (layoutTimeoutMs <= 0) {
+        if (!isSharedReusable) {
+            try { worker.terminate(); } catch { /* ignore */ }
+        }
+        throw new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`);
     }
 
     if (isSharedReusable) {
@@ -2766,7 +2959,7 @@ async function executeGraphvizInWorker(
             settled = true;
             cleanup(false);
             reject(new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`));
-        }, timeoutMs);
+        }, layoutTimeoutMs);
         livenessPoll = setInterval(() => {
             if (!settled && (!isCurrent() || signal?.aborted)) {
                 onAbort();

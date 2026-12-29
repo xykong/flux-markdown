@@ -5032,10 +5032,17 @@ async function renderMarkdownImpl(
             const sourceById = new Map(activeMathSources.map(source => [source.id, source]));
             if (activeMathSources.length > 0) {
                 try {
-                    const { renderMathSources } = await import('./math-engine');
-                    if (!isCurrent()) return;
-                    const result = await renderMathSources(activeMathSources, mathNamespace, outputDiv, isCurrent);
-                    if (!isCurrent()) return;
+                    const { renderMathSources, MathCancelledError } = await import('./math-engine');
+                    if (!isCurrent() || renderSignal.aborted) return;
+                    const result = await renderMathSources(
+                        activeMathSources,
+                        mathNamespace,
+                        outputDiv,
+                        isCurrent,
+                        { signal: renderSignal }
+                    );
+                    if (!isCurrent() || renderSignal.aborted) return;
+                    void MathCancelledError;
                     // Stage stylesheet update locally until DOM commit so pre-commit cancellations
                     // or Follow exits never mutate the published document's math CSS (W28-08).
                     pendingMathCssAction = { kind: 'set', css: result.css };
@@ -5094,14 +5101,18 @@ async function renderMarkdownImpl(
                             }
                         }
                     }
-                } catch {
-                    if (!isCurrent()) return;
-                    logToSwift('Math module/render failed');
-                    // W31-10: Preserve each formula's exact validated source line range on module import failure.
+                } catch (mathErr) {
+                    if (!isCurrent() || renderSignal.aborted || (mathErr instanceof Error && mathErr.name === 'MathCancelledError')) return;
+                    const isMathTimeout = mathErr instanceof Error && mathErr.name === 'MathTimeoutError';
+                    logToSwift(isMathTimeout ? 'Math rendering timed out' : 'Math module/render failed');
+                    // W31-10 & R55 W-03: Preserve each formula's exact validated source line range on module/timeout failure.
                     for (const [sourceId, target] of placeholders.entries()) {
                         if (target) {
                             target.classList.add('math-error', 'module-load-error');
                             markRendererOwned(target, 'error-node');
+                            if (isMathTimeout) {
+                                target.setAttribute('data-math-failure', 'timeout');
+                            }
                             const failedSource = sourceById.get(sourceId);
                             if (failedSource && !unknownLineOffset && failedSource.firstLine > 0 && failedSource.lastLine >= failedSource.firstLine) {
                                 target.setAttribute('data-math-first', String(failedSource.firstLine));
