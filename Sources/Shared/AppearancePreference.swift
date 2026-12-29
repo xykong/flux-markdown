@@ -431,11 +431,10 @@ public class AppearancePreference: ObservableObject {
     }
 
     public var cachedSystemInterfaceStyle: String? {
-        localPrefsLock.lock()
-        let cached = hasCachedSystemStyle ? cachedSystemStyle : nil
-        let hasValue = hasCachedSystemStyle
-        localPrefsLock.unlock()
-        if hasValue || deferLocalStoreIO {
+        if deferLocalStoreIO {
+            localPrefsLock.lock()
+            let cached = hasCachedSystemStyle ? cachedSystemStyle : nil
+            localPrefsLock.unlock()
             return cached
         }
         let fresh = localStoreStringReaderForTesting?("AppleInterfaceStyle") ?? localStore.string(forKey: "AppleInterfaceStyle")
@@ -484,13 +483,12 @@ public class AppearancePreference: ObservableObject {
 
     public var quickLookSize: CGSize? {
         get {
-            localPrefsLock.lock()
-            if hasCachedQuickLookSize || deferLocalStoreIO {
+            if deferLocalStoreIO {
+                localPrefsLock.lock()
                 let v = cachedQuickLookSize
                 localPrefsLock.unlock()
                 return v
             }
-            localPrefsLock.unlock()
 
             let decoded = decodeQuickLookSize(from: localStoreDictionaryReaderForTesting?(quickLookSizeKey) ?? localStore.dictionary(forKey: quickLookSizeKey))
             if decoded.hadInvalidStoredValue {
@@ -533,13 +531,12 @@ public class AppearancePreference: ObservableObject {
 
     public var zoomLevel: Double {
         get {
-            localPrefsLock.lock()
-            if hasCachedZoomLevel || deferLocalStoreIO {
+            if deferLocalStoreIO {
+                localPrefsLock.lock()
                 let v = cachedZoomLevel
                 localPrefsLock.unlock()
                 return v
             }
-            localPrefsLock.unlock()
 
             let level = localStoreDoubleReaderForTesting?(zoomLevelKey) ?? localStore.double(forKey: zoomLevelKey)
             let valid = (level.isFinite && level >= 0.5 && level <= 3.0) ? level : 1.0
@@ -1518,13 +1515,12 @@ public class AppearancePreference: ObservableObject {
     
     private var scrollPositions: [ScrollPosition] {
         get {
-            localPrefsLock.lock()
-            if hasCachedScrollPositions || deferLocalStoreIO {
+            if deferLocalStoreIO {
+                localPrefsLock.lock()
                 let v = cachedScrollPositions
                 localPrefsLock.unlock()
                 return v
             }
-            localPrefsLock.unlock()
 
             let array = (localStoreArrayReaderForTesting?(scrollPositionsKey) ?? localStore.array(forKey: scrollPositionsKey)) as? [[String: Any]] ?? []
             let parsed = array.compactMap { ScrollPosition(dict: $0) }
