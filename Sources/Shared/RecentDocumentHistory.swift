@@ -364,8 +364,9 @@ final class RecentDocumentHistory: ObservableObject {
 
     /// Self-contained bounded concurrent admission pool for move probes (R59 Q-F11) so a single
     /// stalled `lstat` on an unavailable volume never blocks unrelated local document move checks
-    /// or causes unbounded queue/bookkeeping growth, while keeping `RecentDocumentHistory.swift`
-    /// standalone-compilable for `Tests/RecentDocumentIntegration/main.swift`.
+    /// or causes unbounded queue/bookkeeping growth, while healthy burst renames queue boundedly
+    /// up to `maxPending` instead of being silently dropped when `maxActive` workers are busy.
+    /// Keeps `RecentDocumentHistory.swift` standalone-compilable for `Tests/RecentDocumentIntegration/main.swift`.
     private final class MoveProbeAdmission {
         final class Ticket {
             fileprivate weak var pool: MoveProbeAdmission?
@@ -379,26 +380,77 @@ final class RecentDocumentHistory: ObservableObject {
             func markTimedOut() { pool?.markTimedOut(self) }
             func finishPhysicalWork() { pool?.finishPhysicalWork(self) }
         }
-        static let shared = MoveProbeAdmission(maxActive: 4, maxStalledTotal: 8)
+        private struct PendingProbe {
+            let pathKey: String
+            let onAdmitted: (Ticket) -> Void
+            let onRejected: () -> Void
+        }
+        static let shared = MoveProbeAdmission(maxActive: 4, maxStalledTotal: 8, maxPending: 64)
         private let lock = NSLock()
         private let maxActive: Int
         private let maxStalledTotal: Int
+        private let maxPending: Int
         private var activeCount = 0
         private var stalledCount = 0
         private var stalledByPath: [String: Int] = [:]
+        private var pending: [PendingProbe] = []
 
-        init(maxActive: Int, maxStalledTotal: Int) {
+        init(maxActive: Int, maxStalledTotal: Int, maxPending: Int = 64) {
             self.maxActive = max(1, maxActive)
             self.maxStalledTotal = max(self.maxActive, maxStalledTotal)
+            self.maxPending = max(0, maxPending)
         }
 
-        func tryAcquire(pathKey: String) -> Ticket? {
+        enum SubmitOutcome {
+            case admitted(Ticket)
+            case queued
+            case rejected
+        }
+
+        func submit(
+            pathKey: String,
+            onAdmitted: @escaping (Ticket) -> Void,
+            onRejected: @escaping () -> Void
+        ) -> SubmitOutcome {
             lock.lock()
             defer { lock.unlock() }
-            if (stalledByPath[pathKey] ?? 0) > 0 { return nil }
-            guard activeCount < maxActive && (activeCount + stalledCount) < maxStalledTotal else { return nil }
-            activeCount += 1
-            return Ticket(pool: self, pathKey: pathKey)
+            if (stalledByPath[pathKey] ?? 0) > 0 || stalledCount >= maxStalledTotal {
+                return .rejected
+            }
+            if activeCount < maxActive && (activeCount + stalledCount) < maxStalledTotal {
+                activeCount += 1
+                return .admitted(Ticket(pool: self, pathKey: pathKey))
+            }
+            guard pending.count < maxPending else {
+                return .rejected
+            }
+            pending.append(PendingProbe(pathKey: pathKey, onAdmitted: onAdmitted, onRejected: onRejected))
+            return .queued
+        }
+
+        private func drainPendingLocked() -> (admitted: [(Ticket, (Ticket) -> Void)], rejected: [() -> Void]) {
+            guard !pending.isEmpty else { return ([], []) }
+            var admitted: [(Ticket, (Ticket) -> Void)] = []
+            var rejected: [() -> Void] = []
+            if stalledCount >= maxStalledTotal {
+                rejected = pending.map(\.onRejected)
+                pending.removeAll()
+                return (admitted, rejected)
+            }
+            var remaining: [PendingProbe] = []
+            remaining.reserveCapacity(pending.count)
+            for item in pending {
+                if (stalledByPath[item.pathKey] ?? 0) > 0 {
+                    rejected.append(item.onRejected)
+                } else if activeCount < maxActive && (activeCount + stalledCount) < maxStalledTotal {
+                    activeCount += 1
+                    admitted.append((Ticket(pool: self, pathKey: item.pathKey), item.onAdmitted))
+                } else {
+                    remaining.append(item)
+                }
+            }
+            pending = remaining
+            return (admitted, rejected)
         }
 
         fileprivate func markTimedOut(_ ticket: Ticket) {
@@ -408,7 +460,10 @@ final class RecentDocumentHistory: ObservableObject {
             activeCount = max(0, activeCount - 1)
             stalledCount += 1
             stalledByPath[ticket.pathKey, default: 0] += 1
+            let drained = drainPendingLocked()
             lock.unlock()
+            for reject in drained.rejected { reject() }
+            for (nextTicket, start) in drained.admitted { start(nextTicket) }
         }
 
         fileprivate func finishPhysicalWork(_ ticket: Ticket) {
@@ -426,7 +481,10 @@ final class RecentDocumentHistory: ObservableObject {
             } else {
                 activeCount = max(0, activeCount - 1)
             }
+            let drained = drainPendingLocked()
             lock.unlock()
+            for reject in drained.rejected { reject() }
+            for (nextTicket, start) in drained.admitted { start(nextTicket) }
         }
     }
 
@@ -461,37 +519,24 @@ final class RecentDocumentHistory: ObservableObject {
             return
         }
 
-        // Acquire bounded concurrent move-probe slot BEFORE installing provisional bookkeeping so
-        // stalled paths or exhausted capacity fail fast without unbounded bookkeeping growth.
-        guard let ticket = MoveProbeAdmission.shared.tryAcquire(pathKey: previousPath) else {
-            record(newURL)
-            completion?()
-            return
-        }
-
-        if pendingMoveProbeCount == 0 {
-            preProbeBaselinePaths = urls.map { $0.standardizedFileURL.path }
-        }
-        pendingMoveProbeCount += 1
-        activeMoveProbePaths[previousPath, default: 0] += 1
-        record(newURL)
         let expectedClearGen = clearGeneration
         let timeout = max(0.05, Self.moveProbeTimeoutForTesting ?? 5.0)
+        let classifier = Self.mountedMoveClassifierForTesting ?? Self.isConfirmedFileMoveOffMain
 
         let settleLock = NSLock()
         var settled = false
         var watchdog: DispatchWorkItem?
+        var activeTicket: MoveProbeAdmission.Ticket?
         func settleOnce(moved: Bool, timedOut: Bool) {
             settleLock.lock()
             guard !settled else { settleLock.unlock(); return }
             settled = true
             let item = watchdog
             watchdog = nil
+            let ticketToMark = timedOut ? activeTicket : nil
             settleLock.unlock()
             item?.cancel()
-            if timedOut {
-                ticket.markTimedOut()
-            }
+            ticketToMark?.markTimedOut()
             DispatchQueue.main.async { [weak self] in
                 if let self, self.clearGeneration == expectedClearGen {
                     if moved, self.lastRecordedSequenceByPath[previousPath] == expectedPreviousSeq {
@@ -515,20 +560,53 @@ final class RecentDocumentHistory: ObservableObject {
             }
         }
 
-        let timer = DispatchWorkItem {
-            settleOnce(moved: false, timedOut: true)
+        func startProbe(with ticket: MoveProbeAdmission.Ticket) {
+            let timer = DispatchWorkItem {
+                settleOnce(moved: false, timedOut: true)
+            }
+            settleLock.lock()
+            if settled {
+                settleLock.unlock()
+                ticket.finishPhysicalWork()
+                return
+            }
+            activeTicket = ticket
+            watchdog = timer
+            settleLock.unlock()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
+            Self.moveProbeQueue.async {
+                defer { ticket.finishPhysicalWork() }
+                let moved = classifier(previousURL, newURL)
+                settleOnce(moved: moved, timedOut: false)
+            }
         }
-        settleLock.lock()
-        watchdog = timer
-        settleLock.unlock()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
 
-        let classifier = Self.mountedMoveClassifierForTesting ?? Self.isConfirmedFileMoveOffMain
-        Self.moveProbeQueue.async {
-            defer { ticket.finishPhysicalWork() }
-            let moved = classifier(previousURL, newURL)
-            settleOnce(moved: moved, timedOut: false)
+        // Acquire a bounded concurrent move-probe slot (or bounded wait-queue spot) BEFORE
+        // installing provisional bookkeeping so stalled paths or exhausted capacity fail fast
+        // without unbounded bookkeeping growth, while healthy burst renames still complete cleanly.
+        let outcome = MoveProbeAdmission.shared.submit(
+            pathKey: previousPath,
+            onAdmitted: { ticket in
+                startProbe(with: ticket)
+            },
+            onRejected: {
+                settleOnce(moved: false, timedOut: false)
+            }
+        )
+        guard case .rejected = outcome else {
+            if pendingMoveProbeCount == 0 {
+                preProbeBaselinePaths = urls.map { $0.standardizedFileURL.path }
+            }
+            pendingMoveProbeCount += 1
+            activeMoveProbePaths[previousPath, default: 0] += 1
+            record(newURL)
+            if case .admitted(let ticket) = outcome {
+                startProbe(with: ticket)
+            }
+            return
         }
+        record(newURL)
+        completion?()
     }
 
     private static func isConfirmedFileMoveOffMain(from oldURL: URL, to newURL: URL) -> Bool {

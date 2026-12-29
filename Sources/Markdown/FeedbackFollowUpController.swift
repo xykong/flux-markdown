@@ -5867,7 +5867,21 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
-    private nonisolated static func date(_ value: Any?) -> Date? { (value as? String).flatMap { ISO8601DateFormatter().date(from: $0) } }
+    private nonisolated static let threadLocalISO8601FormatterKey = "com.xykong.Markdown.FeedbackFollowUpController.iso8601Formatter"
+
+    private nonisolated static func date(_ value: Any?) -> Date? {
+        guard let str = value as? String, !str.isEmpty else { return nil }
+        let dict = Thread.current.threadDictionary
+        let formatter: ISO8601DateFormatter
+        if let existing = dict[threadLocalISO8601FormatterKey] as? ISO8601DateFormatter {
+            formatter = existing
+        } else {
+            let created = ISO8601DateFormatter()
+            dict[threadLocalISO8601FormatterKey] = created
+            formatter = created
+        }
+        return formatter.date(from: str)
+    }
 
     private nonisolated static func extractIncidentMarkers(from body: String) -> Set<UUID> {
         var found = Set<UUID>()

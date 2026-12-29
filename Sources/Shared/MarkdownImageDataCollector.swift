@@ -2584,6 +2584,24 @@ enum MarkdownImageDataCollector {
         stripLeadingFrontMatter: Bool = true,
         shouldCancel: (() -> Bool)?
     ) -> ScanStats {
+        // Fast path: every Markdown (`![...]`) and HTML/SVG (`<img`, `<source`, `<image`) image
+        // syntax requires either ASCII `!` (0x21) or `<` (0x3C). Checking contiguous UTF-8 bytes
+        // with `memchr` avoids a 40 MB UTF-16 copy and full CommonMark scan on large prose files.
+        let mayContainImageSyntax: Bool = {
+            if let fastResult = content.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+                guard let base = buf.baseAddress, buf.count > 0 else { return false }
+                return memchr(base, 0x21, buf.count) != nil || memchr(base, 0x3C, buf.count) != nil
+            }) {
+                return fastResult
+            }
+            for byte in content.utf8 {
+                if byte == 0x21 || byte == 0x3C { return true }
+            }
+            return false
+        }()
+        if !mayContainImageSyntax {
+            return ScanStats(matches: [], operations: 0)
+        }
         let maskResult = maskCodeAndCommentsWithStats(
             content,
             stripLeadingFrontMatter: stripLeadingFrontMatter,
