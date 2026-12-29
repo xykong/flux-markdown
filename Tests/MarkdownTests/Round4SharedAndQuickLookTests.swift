@@ -740,6 +740,12 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
         controller.preparePreviewOfFile(at: doc) { _ in prepared.fulfill() }
         wait(for: [prepared], timeout: 5)
 
+        // preparePreviewOfFile refreshes shared preferences asynchronously off-main (Q22-15),
+        // so allow the async refresh callback to settle on the main RunLoop after file read completes.
+        let deadline = Date().addingTimeInterval(2.0)
+        while controller.effectiveAppearanceModeForTesting != .system && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
         XCTAssertEqual(controller.effectiveAppearanceModeForTesting, AppearanceMode.system, "Reuse must reflect host preference update")
     }
 
