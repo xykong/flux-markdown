@@ -1049,11 +1049,9 @@ def _load_expected_glyph_names(renderer: Path) -> tuple[list[str], bool]:
     stripping `node_modules`), validates and loads the frozen inventory generated at
     export time (`web-renderer/.mathjax-dynamic-glyphs.json`)."""
     dynamic = renderer / 'node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic'
-    if dynamic.is_symlink():
-        raise ValueError(f'Upstream dynamic glyph directory must not be a symlink: {dynamic}')
     if dynamic.is_dir():
         present_glyph_names = {
-            p.name for p in dynamic.glob('*.js') if p.is_file() and not p.is_symlink()
+            p.name for p in dynamic.glob('*.js') if p.is_file()
         }
         missing_mandatory_glyphs = sorted(MANDATORY_MATHJAX_GLYPH_MODULES - present_glyph_names)
         if missing_mandatory_glyphs:

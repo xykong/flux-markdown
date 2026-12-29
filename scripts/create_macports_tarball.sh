@@ -327,16 +327,26 @@ echo "🔨 Building web-renderer inside isolated tag staging..."
     npm run build
     # R59 B-F01: Freeze validated upstream MathJax dynamic glyph inventory before removing
     # node_modules so offline MacPorts Xcode builds run MarkdownPreview's asset-closure.py
-    # post-build verification without requiring node_modules.
-    PYTHONDONTWRITEBYTECODE=1 python3 -B "$STAGING_DIR/scripts/issue64/asset-closure.py" \
-        --renderer-dir "$STAGING_DIR/web-renderer" \
-        --write-glyph-inventory "$STAGING_DIR/web-renderer/.mathjax-dynamic-glyphs.json" \
-        "$STAGING_DIR/web-renderer/dist" >/dev/null
-    rm -rf node_modules
-    # Self-verify offline asset-closure right after stripping node_modules.
-    PYTHONDONTWRITEBYTECODE=1 python3 -B "$STAGING_DIR/scripts/issue64/asset-closure.py" \
-        --renderer-dir "$STAGING_DIR/web-renderer" \
-        "$STAGING_DIR/web-renderer/dist" >/dev/null
+    # post-build verification without requiring node_modules. Require the freeze + offline
+    # self-check whenever the archived commit ships scripts/issue64/asset-closure.py or its
+    # project.yml invokes asset-closure.py.
+    if [ -f "$STAGING_DIR/scripts/issue64/asset-closure.py" ] || { [ -f "$STAGING_DIR/project.yml" ] && grep -q 'asset-closure\.py' "$STAGING_DIR/project.yml"; }; then
+        if [ ! -f "$STAGING_DIR/scripts/issue64/asset-closure.py" ]; then
+            echo "❌ Archived project.yml references asset-closure.py, but scripts/issue64/asset-closure.py is missing from commit ${ARCHIVE_COMMIT}." >&2
+            exit 1
+        fi
+        PYTHONDONTWRITEBYTECODE=1 python3 -B "$STAGING_DIR/scripts/issue64/asset-closure.py" \
+            --renderer-dir "$STAGING_DIR/web-renderer" \
+            --write-glyph-inventory "$STAGING_DIR/web-renderer/.mathjax-dynamic-glyphs.json" \
+            "$STAGING_DIR/web-renderer/dist" >/dev/null
+        rm -rf node_modules
+        # Self-verify offline asset-closure right after stripping node_modules.
+        PYTHONDONTWRITEBYTECODE=1 python3 -B "$STAGING_DIR/scripts/issue64/asset-closure.py" \
+            --renderer-dir "$STAGING_DIR/web-renderer" \
+            "$STAGING_DIR/web-renderer/dist" >/dev/null
+    else
+        rm -rf node_modules
+    fi
 )
 
 # ── 3. Strip Sparkle AND Sparkle-dependent MarkdownTests target from project.yml ──
@@ -1478,10 +1488,9 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                     else:
                         if not _rename_swap(dtmp, str(dp)):
                             raise OSError(f"Atomic RENAME_SWAP failed for FLUX_PORTFILE_DIGEST_OUT ({dp})")
-                        # B31-12 & R59 B-F07: Swap succeeded — `dtmp` now holds the displaced prior
-                        # receipt! Record ownership immediately and keep `digest_displaced_tmp` until
-                        # the entire export commits so any subsequent failure can restore the prior digest!
                         preserve_dtmp = True
+                        # B31-12 & R59 B-F07: Swap succeeded — `dtmp` holds the displaced prior
+                        # receipt; retain `digest_displaced_tmp` until commit so failures restore it.
                         digest_placed = True
                         digest_dp = dp
                         placed_digest_dev_ino = dtmp_id
