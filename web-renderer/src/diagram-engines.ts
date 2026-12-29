@@ -22,6 +22,10 @@ let vegaRenderCounter = 0;
 type GraphvizDotOptions = { images?: Array<{ path: string; width: string; height: string }> };
 let defaultVegaTimeoutMs = 15000;
 let defaultMermaidTimeoutMs = 15000;
+let defaultTypstTimeoutMs = 15000;
+let mermaidKatexLoaderForTesting: (() => Promise<unknown>) | null = null;
+let mermaidFontPreloaderForTesting: ((timeoutMs?: number) => Promise<boolean>) | null = null;
+let typstRendererLoaderForTesting: (() => Promise<typeof import('./typst-renderer')>) | null = null;
 const MERMAID_MAX_TEXT_SIZE = 50000;
 const MERMAID_TEXT_LIMIT_SENTINEL = 'Maximum text size in diagram exceeded';
 
@@ -32,6 +36,27 @@ export function setVegaRenderTimeoutForTesting(ms: number): void {
 /** Test-only override for Mermaid render timeout so regression tests don't wait 15s (R54 W-01). */
 export function setMermaidRenderTimeoutForTesting(ms: number): void {
     defaultMermaidTimeoutMs = Math.max(1, ms);
+}
+
+/** Test-only override for Typst stage timeout so regression tests don't wait 15s (R56 F-01). */
+export function setTypstStageTimeoutForTesting(ms: number | null): void {
+    defaultTypstTimeoutMs = (ms !== null && Number.isFinite(ms) && ms > 0) ? ms : 15000;
+}
+
+export function setMermaidKatexLoaderForTesting(loader: (() => Promise<unknown>) | null): void {
+    mermaidKatexLoaderForTesting = loader;
+}
+
+export function setMermaidFontPreloaderForTesting(
+    preloader: ((timeoutMs?: number) => Promise<boolean>) | null
+): void {
+    mermaidFontPreloaderForTesting = preloader;
+}
+
+export function setTypstRendererLoaderForTesting(
+    loader: (() => Promise<typeof import('./typst-renderer')>) | null
+): void {
+    typstRendererLoaderForTesting = loader;
 }
 
 class MermaidCancelledError extends Error {
@@ -1404,13 +1429,33 @@ export async function renderMermaidDiagrams(
         let katexCssFailed = false;
         const needsKatex = mermaidDivs.some(div => (originalDiagramSource(div)?.source ?? div.textContent ?? '').includes('$$'));
         if (needsKatex) {
+            const loadKatexCss = mermaidKatexLoaderForTesting ?? (() => import('katex/dist/katex.min.css'));
+            const loadFonts = mermaidFontPreloaderForTesting ?? preloadBundledWebFonts;
             try {
-                await import('katex/dist/katex.min.css');
+                await raceWithMermaidDeadline(
+                    loadKatexCss,
+                    isStillActive,
+                    signal,
+                    deadlineAt - Date.now()
+                );
                 if (!isStillActive()) return;
                 // Best-effort cache of bundled KaTeX WOFF2 fonts for standalone SVG/sync HTML exports (W22-19, W22-20).
-                await preloadBundledWebFonts().catch(() => false);
+                // Cap font preloading to a bounded sub-budget so it never starves Mermaid SVG rendering (R56 F-01).
+                const fontBudgetMs = Math.min(Math.floor(Math.max(0, deadlineAt - Date.now()) / 4), 2000);
+                if (fontBudgetMs > 0) {
+                    await raceWithMermaidDeadline(
+                        () => loadFonts(fontBudgetMs).catch(() => false),
+                        isStillActive,
+                        signal,
+                        fontBudgetMs
+                    ).catch(fontErr => {
+                        if (fontErr instanceof MermaidCancelledError || !isStillActive()) throw fontErr;
+                        return false;
+                    });
+                }
                 if (!isStillActive()) return;
-            } catch {
+            } catch (katexErr) {
+                if (katexErr instanceof MermaidCancelledError || !isStillActive()) return;
                 logToSwift('JS Error loading katex stylesheet for mermaid');
                 if (!isStillActive()) return;
                 katexCssFailed = true;
@@ -2008,12 +2053,31 @@ export async function refreshThemeDependentDiagrams(
             let katexCssFailed = false;
             const needsKatex = mermaidDivs.some(div => (originalDiagramSource(div)?.source || '').includes('$$'));
             if (needsKatex) {
+                const loadKatexCss = mermaidKatexLoaderForTesting ?? (() => import('katex/dist/katex.min.css'));
+                const loadFonts = mermaidFontPreloaderForTesting ?? preloadBundledWebFonts;
                 try {
-                    await import('katex/dist/katex.min.css');
+                    await raceWithMermaidDeadline(
+                        loadKatexCss,
+                        stillActive,
+                        signal,
+                        mermaidDeadlineAt - Date.now()
+                    );
                     if (!stillActive()) return 'stale';
-                    await preloadBundledWebFonts().catch(() => false);
+                    const fontBudgetMs = Math.min(Math.floor(Math.max(0, mermaidDeadlineAt - Date.now()) / 4), 2000);
+                    if (fontBudgetMs > 0) {
+                        await raceWithMermaidDeadline(
+                            () => loadFonts(fontBudgetMs).catch(() => false),
+                            stillActive,
+                            signal,
+                            fontBudgetMs
+                        ).catch(fontErr => {
+                            if (fontErr instanceof MermaidCancelledError || !stillActive()) throw fontErr;
+                            return false;
+                        });
+                    }
                     if (!stillActive()) return 'stale';
-                } catch {
+                } catch (katexErr) {
+                    if (katexErr instanceof MermaidCancelledError || !stillActive()) return 'stale';
                     logToSwift('JS Error loading katex stylesheet for mermaid');
                     if (!stillActive()) return 'stale';
                     katexCssFailed = true;
@@ -3247,7 +3311,12 @@ export async function renderTypstDiagrams(
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
     onDiagramMounted?: (el: Element) => void,
-    options?: { signal?: AbortSignal; typstSources?: ReadonlyMap<string, string>; onlyRegisteredPlaceholders?: boolean }
+    options?: {
+        signal?: AbortSignal;
+        typstSources?: ReadonlyMap<string, string>;
+        onlyRegisteredPlaceholders?: boolean;
+        timeoutMs?: number;
+    }
 ): Promise<void> {
     const isAdmittedPlaceholder = (el: Element): boolean => {
         if (options?.onlyRegisteredPlaceholders) {
@@ -3297,11 +3366,21 @@ export async function renderTypstDiagrams(
     };
 
     const signal = options?.signal;
+    const totalBudgetMs = options?.timeoutMs ?? defaultTypstTimeoutMs;
+    const stageDeadline = Date.now() + Math.max(1, totalBudgetMs);
     const isStillActive = () => isCurrent() && !signal?.aborted;
     if (!isStillActive()) return;
 
+    const loadTypstRenderer = typstRendererLoaderForTesting ?? (() => import('./typst-renderer'));
     try {
-        const { renderTypstBlock } = await import('./typst-renderer');
+        // R56 F-01: Bound lazy typst-renderer chunk loading and all Typst blocks under one shared
+        // stage deadline + AbortSignal so stalled chunk fetches never leave renders pending.
+        const { renderTypstBlock } = await raceWithMermaidDeadline(
+            loadTypstRenderer,
+            isStillActive,
+            signal,
+            stageDeadline - Date.now()
+        );
         if (!isStillActive()) return;
         for (const placeholder of typstPlaceholders) {
             if (!isStillActive()) return;
@@ -3328,7 +3407,11 @@ export async function renderTypstDiagrams(
             }
             const source = resolved.source;
             try {
-                const rendered = await renderTypstBlock(source, context, outputDiv, isStillActive, signal);
+                const remainingForBlock = stageDeadline - Date.now();
+                if (remainingForBlock <= 0) {
+                    throw new Error(`Typst rendering timed out after ${Math.round(totalBudgetMs)}ms`);
+                }
+                const rendered = await renderTypstBlock(source, context, outputDiv, isStillActive, signal, remainingForBlock);
                 // R53 W-02: Treat `signal.aborted` as a strict publication fence and never replace
                 // a live placeholder with empty or canceled Typst output.
                 if (!isStillActive()) return;
@@ -3381,8 +3464,8 @@ export async function renderTypstDiagrams(
                 }
             }
         }
-    } catch {
-        if (!isStillActive()) return;
+    } catch (loadErr) {
+        if (loadErr instanceof MermaidCancelledError || !isStillActive()) return;
         logToSwift('JS Error loading typst-renderer');
         const getRemainingTargets = (): HTMLElement[] => {
             const set = new Set<HTMLElement>();

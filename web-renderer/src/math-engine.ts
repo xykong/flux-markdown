@@ -30,6 +30,10 @@ export interface MathEngineResult {
 export const DEFAULT_MATH_TIMEOUT_MS = 15000;
 let defaultMathTimeoutMs = DEFAULT_MATH_TIMEOUT_MS;
 
+export function getMathRenderTimeoutMs(): number {
+    return defaultMathTimeoutMs;
+}
+
 export function setMathRenderTimeoutForTesting(ms: number | null): void {
     defaultMathTimeoutMs = (ms !== null && Number.isFinite(ms) && ms > 0) ? ms : DEFAULT_MATH_TIMEOUT_MS;
 }

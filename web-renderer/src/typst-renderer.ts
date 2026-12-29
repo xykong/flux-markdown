@@ -1930,6 +1930,91 @@ function formatTypstError(typstCode: string, err: unknown): string {
         </div>`;
 }
 
+const DEFAULT_TYPST_RENDER_TIMEOUT_MS = 15_000;
+let typstMathEngineLoaderForTesting: (() => Promise<typeof import('./math-engine')>) | null = null;
+let typstNativeLoaderForTesting: (() => Promise<typeof import('./typst-native')>) | null = null;
+
+export function setTypstMathEngineLoaderForTesting(
+    loader: (() => Promise<typeof import('./math-engine')>) | null
+): void {
+    typstMathEngineLoaderForTesting = loader;
+}
+
+export function setTypstNativeLoaderForTesting(
+    loader: (() => Promise<typeof import('./typst-native')>) | null
+): void {
+    typstNativeLoaderForTesting = loader;
+}
+
+class TypstStageCancelledError extends Error {
+    constructor() {
+        super('Typst render cancelled');
+        this.name = 'TypstStageCancelledError';
+    }
+}
+
+class TypstStageTimeoutError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'TypstStageTimeoutError';
+    }
+}
+
+function raceWithTypstDeadline<T>(
+    operation: () => Promise<T>,
+    isStillActive: () => boolean,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    timeoutMessage: string
+): Promise<T> {
+    if (!isStillActive() || signal?.aborted) {
+        return Promise.reject(new TypstStageCancelledError());
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return Promise.reject(new TypstStageTimeoutError(timeoutMessage));
+    }
+    let opPromise: Promise<T>;
+    try {
+        opPromise = Promise.resolve(operation());
+    } catch (syncErr) {
+        return Promise.reject(syncErr);
+    }
+    opPromise.catch(() => {});
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let livenessPoll: ReturnType<typeof setInterval> | undefined;
+    let onAbort: (() => void) | undefined;
+    const cleanup = (): void => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+        if (livenessPoll !== undefined) { clearInterval(livenessPoll); livenessPoll = undefined; }
+        if (onAbort && signal) { signal.removeEventListener('abort', onAbort); onAbort = undefined; }
+    };
+
+    const guardPromise = new Promise<never>((_, reject) => {
+        let settled = false;
+        const fail = (err: Error): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+        };
+        onAbort = () => fail(new TypstStageCancelledError());
+        if (signal) {
+            if (signal.aborted) {
+                fail(new TypstStageCancelledError());
+                return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => fail(new TypstStageTimeoutError(timeoutMessage)), timeoutMs);
+        livenessPoll = setInterval(() => {
+            if (!isStillActive()) fail(new TypstStageCancelledError());
+        }, 25);
+    });
+
+    return Promise.race([opPromise, guardPromise]).finally(cleanup);
+}
+
 /**
  * Render a Typst math block using transpilation → MathJax 4 SVG.
  * Used in QuickLook/Finder context without requiring Typst WASM or KaTeX fonts.
@@ -1938,20 +2023,40 @@ export async function renderTypstViaTranspilation(
     typstCode: string,
     host?: HTMLElement,
     isCurrent: () => boolean = () => true,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs?: number
 ): Promise<string> {
     const isStillActive = () => isCurrent() && !signal?.aborted;
     if (!isStillActive()) return '';
+    const budgetMs = timeoutMs ?? DEFAULT_TYPST_RENDER_TIMEOUT_MS;
+    const deadlineAt = Date.now() + Math.max(1, budgetMs);
     const latex = transpileTypstToLatex(typstCode);
-    const { renderMathSources } = await import('./math-engine');
+    const loadMathEngine = typstMathEngineLoaderForTesting ?? (() => import('./math-engine'));
+    let mathMod: typeof import('./math-engine');
+    try {
+        mathMod = await raceWithTypstDeadline(
+            loadMathEngine,
+            isStillActive,
+            signal,
+            deadlineAt - Date.now(),
+            'Typst math engine load timed out'
+        );
+    } catch (err) {
+        if (err instanceof TypstStageCancelledError || !isStillActive()) return '';
+        throw err;
+    }
     if (!isStillActive()) return '';
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+        throw new TypstStageTimeoutError('Typst transpilation math render timed out');
+    }
     const id = `typst-transpile-${++typstTranspileCounter}`;
-    const result = await renderMathSources(
+    const result = await mathMod.renderMathSources(
         [{ id, kind: 'tex', raw: typstCode, payload: latex, display: true, firstLine: 1, lastLine: 1 }],
         `typst-${typstTranspileCounter}`,
         host,
         isStillActive,
-        { signal }
+        { signal, timeoutMs: Math.min(remainingMs, mathMod.getMathRenderTimeoutMs()) }
     );
     if (!isStillActive()) return '';
     ensureMathStylesheet(result.css, false);
@@ -1967,12 +2072,33 @@ export async function renderTypstViaTranspilation(
 export async function renderTypstViaNative(
     typstCode: string,
     isCurrent: () => boolean = () => true,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs?: number
 ): Promise<string> {
-    if (!isCurrent() || signal?.aborted) return '';
-    const { renderTypstViaNative: renderNative } = await import('./typst-native');
-    if (!isCurrent() || signal?.aborted) return '';
-    return renderNative(typstCode, isCurrent, signal);
+    const isStillActive = () => isCurrent() && !signal?.aborted;
+    if (!isStillActive()) return '';
+    const budgetMs = timeoutMs ?? DEFAULT_TYPST_RENDER_TIMEOUT_MS;
+    const deadlineAt = Date.now() + Math.max(1, budgetMs);
+    const loadTypstNative = typstNativeLoaderForTesting ?? (() => import('./typst-native'));
+    let nativeMod: typeof import('./typst-native');
+    try {
+        nativeMod = await raceWithTypstDeadline(
+            loadTypstNative,
+            isStillActive,
+            signal,
+            deadlineAt - Date.now(),
+            'Typst native module load timed out'
+        );
+    } catch (err) {
+        if (err instanceof TypstStageCancelledError || !isStillActive()) return '';
+        throw err;
+    }
+    if (!isStillActive()) return '';
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+        throw new TypstStageTimeoutError('Typst native render timed out');
+    }
+    return nativeMod.renderTypstViaNative(typstCode, isStillActive, signal, { timeoutMs: remainingMs });
 }
 
 /**
@@ -1988,18 +2114,24 @@ export async function renderTypstBlock(
     context: string,
     host?: HTMLElement,
     isCurrent: () => boolean = () => true,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs?: number
 ): Promise<string> {
     const isStillActive = () => isCurrent() && !signal?.aborted;
     if (!isStillActive()) return '';
+    const deadlineAt = timeoutMs !== undefined ? Date.now() + Math.max(1, timeoutMs) : null;
     if (context === 'app') {
         try {
-            const nativeHtml = await renderTypstViaNative(typstCode, isStillActive, signal);
+            const nativeBudget = deadlineAt !== null ? deadlineAt - Date.now() : undefined;
+            const nativeHtml = await renderTypstViaNative(typstCode, isStillActive, signal, nativeBudget);
             if (!isStillActive()) return '';
             return nativeHtml;
         } catch (err) {
-            if (!isStillActive()) return '';
+            if (err instanceof TypstStageCancelledError || !isStillActive()) return '';
             if (err instanceof Error && err.name === 'TypstCompileError') {
+                return formatTypstError(typstCode, err);
+            }
+            if (deadlineAt !== null && deadlineAt - Date.now() <= 0) {
                 return formatTypstError(typstCode, err);
             }
             // Fallback to transpilation ONLY when WASM runtime/module fails to load.
@@ -2011,11 +2143,12 @@ export async function renderTypstBlock(
     }
     if (!isStillActive()) return '';
     try {
-        const html = await renderTypstViaTranspilation(typstCode, host, isStillActive, signal);
+        const transpileBudget = deadlineAt !== null ? deadlineAt - Date.now() : undefined;
+        const html = await renderTypstViaTranspilation(typstCode, host, isStillActive, signal, transpileBudget);
         if (!isStillActive()) return '';
         return `<div class="typst-math-block typst-transpiled">${html}</div>`;
     } catch (err) {
-        if (!isStillActive()) return '';
+        if (err instanceof TypstStageCancelledError || !isStillActive()) return '';
         return formatTypstError(typstCode, err);
     }
 }

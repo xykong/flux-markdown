@@ -575,6 +575,87 @@ window.onerror = function (_message, _source, lineno) {
 
 logToSwift('JS: index.ts loaded, starting execution...');
 
+const DEFAULT_MATH_STAGE_TIMEOUT_MS = 15_000;
+let mathStageTimeoutOverrideMs: number | null = null;
+let mathEngineLoaderForTesting: (() => Promise<typeof import('./math-engine')>) | null = null;
+
+/** Test-only override for the lazy math-engine import + render stage timeout (R56 F-01). */
+export function setMathStageTimeoutForTesting(ms: number | null): void {
+    mathStageTimeoutOverrideMs = (ms !== null && Number.isFinite(ms) && ms > 0) ? ms : null;
+}
+
+/** Test-only override for the dynamic `import('./math-engine')` chunk loader (R56 F-01). */
+export function setMathModuleLoaderForTesting(
+    loader: (() => Promise<typeof import('./math-engine')>) | null
+): void {
+    mathEngineLoaderForTesting = loader;
+}
+
+function makeMathNamedError(name: 'MathCancelledError' | 'MathTimeoutError', message: string): Error {
+    const err = new Error(message);
+    err.name = name;
+    return err;
+}
+
+function raceWithMathStageDeadline<T>(
+    operation: () => Promise<T>,
+    isCurrent: () => boolean,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    budgetMs: number
+): Promise<T> {
+    const isStillActive = () => isCurrent() && !signal?.aborted;
+    if (!isStillActive()) {
+        return Promise.reject(makeMathNamedError('MathCancelledError', 'Mathematical render superseded'));
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return Promise.reject(makeMathNamedError('MathTimeoutError', `Mathematical rendering timed out after ${Math.round(budgetMs)}ms`));
+    }
+    let opPromise: Promise<T>;
+    try {
+        opPromise = Promise.resolve(operation());
+    } catch (syncErr) {
+        return Promise.reject(syncErr);
+    }
+    opPromise.catch(() => {});
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let livenessPoll: ReturnType<typeof setInterval> | undefined;
+    let onAbort: (() => void) | undefined;
+    const cleanup = (): void => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+        if (livenessPoll !== undefined) { clearInterval(livenessPoll); livenessPoll = undefined; }
+        if (onAbort && signal) { signal.removeEventListener('abort', onAbort); onAbort = undefined; }
+    };
+
+    const guardPromise = new Promise<never>((_, reject) => {
+        let settled = false;
+        const fail = (err: Error): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+        };
+        onAbort = () => fail(makeMathNamedError('MathCancelledError', 'Mathematical render superseded'));
+        if (signal) {
+            if (signal.aborted) {
+                fail(makeMathNamedError('MathCancelledError', 'Mathematical render superseded'));
+                return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(
+            () => fail(makeMathNamedError('MathTimeoutError', `Mathematical rendering timed out after ${Math.round(budgetMs)}ms`)),
+            timeoutMs
+        );
+        livenessPoll = setInterval(() => {
+            if (!isStillActive()) fail(makeMathNamedError('MathCancelledError', 'Mathematical render superseded'));
+        }, 25);
+    });
+
+    return Promise.race([opPromise, guardPromise]).finally(cleanup);
+}
+
 const HTML_VOID_ELEMENTS = new Set([
     'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
 ]);
@@ -5032,17 +5113,31 @@ async function renderMarkdownImpl(
             const sourceById = new Map(activeMathSources.map(source => [source.id, source]));
             if (activeMathSources.length > 0) {
                 try {
-                    const { renderMathSources, MathCancelledError } = await import('./math-engine');
+                    // R56 F-01: Bound lazy math-engine chunk loading and rendering under one shared
+                    // deadline + AbortSignal so stalled chunk loads never strand `currentRender`.
+                    const mathStageBudgetMs = mathStageTimeoutOverrideMs ?? DEFAULT_MATH_STAGE_TIMEOUT_MS;
+                    const mathDeadlineAt = Date.now() + Math.max(1, mathStageBudgetMs);
+                    const loadMathEngine = mathEngineLoaderForTesting ?? (() => import('./math-engine'));
+                    const mathMod = await raceWithMathStageDeadline(
+                        loadMathEngine,
+                        isCurrent,
+                        renderSignal,
+                        mathDeadlineAt - Date.now(),
+                        mathStageBudgetMs
+                    );
                     if (!isCurrent() || renderSignal.aborted) return;
-                    const result = await renderMathSources(
+                    const remainingMathMs = mathDeadlineAt - Date.now();
+                    if (remainingMathMs <= 0) {
+                        throw makeMathNamedError('MathTimeoutError', `Mathematical rendering timed out after ${Math.round(mathStageBudgetMs)}ms`);
+                    }
+                    const result = await mathMod.renderMathSources(
                         activeMathSources,
                         mathNamespace,
                         outputDiv,
                         isCurrent,
-                        { signal: renderSignal }
+                        { signal: renderSignal, timeoutMs: Math.min(remainingMathMs, mathMod.getMathRenderTimeoutMs()) }
                     );
                     if (!isCurrent() || renderSignal.aborted) return;
-                    void MathCancelledError;
                     // Stage stylesheet update locally until DOM commit so pre-commit cancellations
                     // or Follow exits never mutate the published document's math CSS (W28-08).
                     pendingMathCssAction = { kind: 'set', css: result.css };

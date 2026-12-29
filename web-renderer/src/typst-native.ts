@@ -115,10 +115,20 @@ function retireSlot(slot: TypstNativeSlot): void {
 
 function acquireSlotWorker(
     slot: TypstNativeSlot,
-    workerFactory?: () => TypstNativeWorkerLike | null | Promise<TypstNativeWorkerLike | null>
+    workerFactory?: () => TypstNativeWorkerLike | null | Promise<TypstNativeWorkerLike | null>,
+    shouldDiscard?: () => boolean
 ): Promise<TypstNativeWorkerLike | null> {
     if (workerFactory) {
-        return Promise.resolve().then(() => workerFactory()).catch(() => null);
+        return Promise.resolve().then(() => workerFactory()).then(
+            worker => {
+                if (slot.retired || shouldDiscard?.()) {
+                    terminateWorkerSafe(worker);
+                    return null;
+                }
+                return worker;
+            },
+            () => null
+        );
     }
     if (slot.worker) {
         return Promise.resolve(slot.worker);
@@ -151,6 +161,7 @@ function acquireSlotWorker(
 
 export interface RenderTypstNativeOptions {
     workerFactory?: () => TypstNativeWorkerLike | null | Promise<TypstNativeWorkerLike | null>;
+    timeoutMs?: number;
 }
 
 /**
@@ -203,7 +214,11 @@ export async function renderTypstViaNative(
         };
         signal?.addEventListener('abort', onSignalAbort, { once: true });
 
-        const deadlineAt = Date.now() + nativeTypstTimeoutMs;
+        const effectiveTimeoutMs =
+            options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+                ? Math.min(options.timeoutMs, nativeTypstTimeoutMs)
+                : nativeTypstTimeoutMs;
+        const deadlineAt = Date.now() + Math.max(1, effectiveTimeoutMs);
         let customWorker: TypstNativeWorkerLike | null = null;
 
         const awaitWithDeadline = <T>(start: () => Promise<T>): Promise<T> => {
@@ -272,7 +287,14 @@ export async function renderTypstViaNative(
         try {
             let worker: TypstNativeWorkerLike | null;
             try {
-                worker = await awaitWithDeadline(() => acquireSlotWorker(slot, options?.workerFactory));
+                let acquireSettled = false;
+                try {
+                    worker = await awaitWithDeadline(() =>
+                        acquireSlotWorker(slot, options?.workerFactory, () => acquireSettled || !checkAlive())
+                    );
+                } finally {
+                    acquireSettled = true;
+                }
             } catch (error) {
                 if (error instanceof TypstCancelledError || !isCurrent() || signal?.aborted) return '';
                 throw error;
