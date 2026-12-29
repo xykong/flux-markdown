@@ -254,6 +254,7 @@ export function resyncScrollPosition(): void {
     if (resyncFrameId !== null) { cancelAnimationFrame(resyncFrameId); resyncFrameId = null; }
     const expectedEpoch = readingEpoch;
     const expectedDocId = documentId;
+    const expectedNavRev = readingNavigationRevision;
     const y=window.scrollY, x=window.scrollX;
     const nudgeY = y > 0 ? y - 1 : y + 1;
     resyncing = true;
@@ -269,7 +270,7 @@ export function resyncScrollPosition(): void {
     resyncing = false;
     resyncFrameId = requestAnimationFrame(()=>{
         resyncFrameId = null;
-        if (readingEpoch !== expectedEpoch || documentId !== expectedDocId) return;
+        if (readingEpoch !== expectedEpoch || documentId !== expectedDocId || readingNavigationRevision !== expectedNavRev) return;
         resyncing = true;
         window.scrollTo({top:y,left:x,behavior:'instant' as ScrollBehavior});
         expectedProgrammaticScroll = {
@@ -310,7 +311,7 @@ function isElementVisibleInLayout(el: Element, root: HTMLElement | null): boolea
 
 export function restoreReadingState(
     state: ReadingState,
-    options?: { preserveQueuedZoom?: boolean; skipZoom?: boolean }
+    options?: { preserveQueuedZoom?: boolean; skipZoom?: boolean; automaticSave?: boolean; skipSave?: boolean }
 ): boolean {
     if(!state || !Number.isFinite(state.zoom) || !Number.isFinite(state.top) || !Number.isInteger(state.index))return false;
     restoring=true;
@@ -467,6 +468,7 @@ export function restoreReadingState(
     clearScheduledScrollFrames();
     const expectedEpoch = readingEpoch;
     const expectedDocId = documentId;
+    const expectedNavRev = readingNavigationRevision;
     if(target)window.scrollBy({top:readingRect(target).top-state.top,left:0,behavior:'instant' as ScrollBehavior});
     else window.scrollTo({top:state.scrollY || 0,left:0,behavior:'instant' as ScrollBehavior});
     expectedProgrammaticScroll = {
@@ -479,16 +481,21 @@ export function restoreReadingState(
     };
     restoreOuterFrameId = requestAnimationFrame(()=>{
         restoreOuterFrameId = null;
-        if (readingEpoch !== expectedEpoch || documentId !== expectedDocId) return;
+        if (readingEpoch !== expectedEpoch || documentId !== expectedDocId || readingNavigationRevision !== expectedNavRev) return;
         restoreInnerFrameId = requestAnimationFrame(()=>{
             restoreInnerFrameId = null;
-            if (readingEpoch !== expectedEpoch || documentId !== expectedDocId) return;
+            if (readingEpoch !== expectedEpoch || documentId !== expectedDocId || readingNavigationRevision !== expectedNavRev) return;
             resyncScrollPosition();
         });
     });
     window.dispatchEvent(new Event('scroll'));
     restoring=false;
-    saveReadingState();return true;
+    if (!options?.skipSave) {
+        // R61 Q-F01 & H-F02: Preserve automatic origin on restoration saves so render-driven
+        // viewport preservation or deferred hydration never masquerades as user input.
+        saveReadingState(options?.automaticSave === false ? undefined : { automatic: true });
+    }
+    return true;
 }
 export function isHistorySurfaceCommitted(): boolean {
     if (isFeedbackCommitPending()) return false;
@@ -508,9 +515,10 @@ export function commitReadingSurface(): void {
     committedScrollX = window.scrollX;
 }
 
-/** Records an explicit user-driven navigation so a late diagram completion does not undo it (W22-09). */
+/** Records an explicit user-driven navigation so a late diagram completion or pending scroll resync does not undo it (W22-09, R61 W-F11). */
 export function markExplicitReadingNavigation(): void {
     ++readingNavigationRevision;
+    clearScheduledScrollFrames();
 }
 
 /**
@@ -931,7 +939,11 @@ export function finishReadingRender(
             }
         }
     } else if (nextState) {
-        const ok = restoreReadingState(nextState, { preserveQueuedZoom: zoomChangedDuringRender, skipZoom: zoomChangedDuringRender });
+        const ok = restoreReadingState(nextState, {
+            preserveQueuedZoom: zoomChangedDuringRender,
+            skipZoom: zoomChangedDuringRender,
+            skipSave: true,
+        });
         restoredPosition = ok;
         appliedZoom = ok && !zoomChangedDuringRender;
     } else if (!zoomChangedDuringRender && typeof initialZoom === 'number' && Number.isFinite(initialZoom)) {
@@ -1085,7 +1097,7 @@ export function navigateReadingHistory(direction: number): void {
     if(!localHistoryFallback && post('navigate',{direction,state:captureReadingState()}))return;
     const next=cursor+(direction<0?-1:1);
     if(next<0 || next>=history.length)return;
-    history[cursor]=captureReadingState();cursor=next;restoreReadingState(history[cursor]);updateNavigation();
+    history[cursor]=captureReadingState();cursor=next;restoreReadingState(history[cursor], { automaticSave: false });updateNavigation();
 }
 let navContainer: HTMLElement | null = null;
 let navBackButton: HTMLButtonElement | null = null;

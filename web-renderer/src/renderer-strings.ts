@@ -35,8 +35,12 @@ export type RendererLabels = {
     showSourceCode: string;
     graphvizError: string;
     graphvizErrorGuidance: string;
+    graphvizTimeoutError: string;
+    graphvizTimeoutGuidance: string;
     vegaError: string;
     vegaErrorGuidance: string;
+    vegaTimeoutError: string;
+    vegaTimeoutGuidance: string;
     emptyGraphvizSource: string;
     renderingError: string;
     renderingErrorGuidance: string;
@@ -105,8 +109,12 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         showSourceCode: 'Show source code',
         graphvizError: 'GraphViz error',
         graphvizErrorGuidance: 'This GraphViz diagram could not be rendered. Check the DOT syntax in the source or open Technical Details.',
+        graphvizTimeoutError: '⚠️ GraphViz Rendering Timed Out',
+        graphvizTimeoutGuidance: 'This GraphViz diagram did not finish rendering in time. Try again or reload the preview, or open Technical Details.',
         vegaError: 'Vega error',
         vegaErrorGuidance: 'This Vega chart could not be rendered. Check the chart specification in the source or open Technical Details.',
+        vegaTimeoutError: '⚠️ Vega Rendering Timed Out',
+        vegaTimeoutGuidance: 'This Vega chart did not finish rendering in time. Try again or reload the preview, or open Technical Details.',
         emptyGraphvizSource: 'empty diagram source',
         renderingError: 'Rendering Error',
         renderingErrorGuidance: 'This preview could not be rendered. Try reloading the document or reporting the problem.',
@@ -171,8 +179,12 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         showSourceCode: '显示源代码',
         graphvizError: 'GraphViz 错误',
         graphvizErrorGuidance: '无法渲染此 GraphViz 图表。请检查源码中的 DOT 语法，或展开“技术详情”查看具体原因。',
+        graphvizTimeoutError: '⚠️ GraphViz 渲染超时',
+        graphvizTimeoutGuidance: '此 GraphViz 图表未能在规定时间内完成渲染。请重试或重新加载预览，或展开“技术详情”查看原因。',
         vegaError: 'Vega 错误',
         vegaErrorGuidance: '无法渲染此 Vega 图表。请检查源码中的图表规范，或展开“技术详情”查看具体原因。',
+        vegaTimeoutError: '⚠️ Vega 渲染超时',
+        vegaTimeoutGuidance: '此 Vega 图表未能在规定时间内完成渲染。请重试或重新加载预览，或展开“技术详情”查看原因。',
         emptyGraphvizSource: '图表源为空',
         renderingError: '渲染错误',
         renderingErrorGuidance: '此预览未能完成渲染。请尝试重新加载文档或报告此问题。',
@@ -237,8 +249,12 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         showSourceCode: 'Quellcode anzeigen',
         graphvizError: 'GraphViz-Fehler',
         graphvizErrorGuidance: 'Dieses GraphViz-Diagramm konnte nicht gerendert werden. Prüfe die DOT-Syntax in der Quelle oder öffne „Technische Details“.',
+        graphvizTimeoutError: '⚠️ Zeitüberschreitung beim GraphViz-Rendering',
+        graphvizTimeoutGuidance: 'Dieses GraphViz-Diagramm konnte nicht rechtzeitig gerendert werden. Versuche es erneut, lade die Vorschau neu oder öffne „Technische Details“.',
         vegaError: 'Vega-Fehler',
         vegaErrorGuidance: 'Dieses Vega-Diagramm konnte nicht gerendert werden. Prüfe die Diagrammspezifikation in der Quelle oder öffne „Technische Details“.',
+        vegaTimeoutError: '⚠️ Zeitüberschreitung beim Vega-Rendering',
+        vegaTimeoutGuidance: 'Dieses Vega-Diagramm konnte nicht rechtzeitig gerendert werden. Versuche es erneut, lade die Vorschau neu oder öffne „Technische Details“.',
         emptyGraphvizSource: 'leere Diagrammquelle',
         renderingError: 'Renderfehler',
         renderingErrorGuidance: 'Diese Vorschau konnte nicht gerendert werden. Lade das Dokument neu oder melde das Problem.',
@@ -303,8 +319,12 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         showSourceCode: 'Afficher le code source',
         graphvizError: 'Erreur GraphViz',
         graphvizErrorGuidance: 'Impossible d’afficher ce diagramme GraphViz. Vérifiez la syntaxe DOT dans la source ou ouvrez « Détails techniques ».',
+        graphvizTimeoutError: '⚠️ Délai d’affichage GraphViz dépassé',
+        graphvizTimeoutGuidance: 'Ce diagramme GraphViz n’a pas terminé son rendu à temps. Réessayez, rechargez l’aperçu ou ouvrez « Détails techniques ».',
         vegaError: 'Erreur Vega',
         vegaErrorGuidance: 'Impossible d’afficher ce graphique Vega. Vérifiez sa spécification dans la source ou ouvrez « Détails techniques ».',
+        vegaTimeoutError: '⚠️ Délai d’affichage Vega dépassé',
+        vegaTimeoutGuidance: 'Ce graphique Vega n’a pas terminé son rendu à temps. Réessayez, rechargez l’aperçu ou ouvrez « Détails techniques ».',
         emptyGraphvizSource: 'source de diagramme vide',
         renderingError: 'Erreur de rendu',
         renderingErrorGuidance: 'Impossible d’afficher cet aperçu. Essayez de recharger le document ou de signaler le problème.',
@@ -369,8 +389,12 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         showSourceCode: 'Mostrar código fuente',
         graphvizError: 'Error de GraphViz',
         graphvizErrorGuidance: 'No se pudo renderizar este diagrama de GraphViz. Revisa la sintaxis DOT en el origen o abre «Detalles técnicos».',
+        graphvizTimeoutError: '⚠️ Tiempo agotado al renderizar GraphViz',
+        graphvizTimeoutGuidance: 'Este diagrama de GraphViz no terminó de renderizarse a tiempo. Inténtalo de nuevo, recarga la vista previa o abre «Detalles técnicos».',
         vegaError: 'Error de Vega',
         vegaErrorGuidance: 'No se pudo renderizar este gráfico de Vega. Revisa su especificación en el origen o abre «Detalles técnicos».',
+        vegaTimeoutError: '⚠️ Tiempo agotado al renderizar Vega',
+        vegaTimeoutGuidance: 'Este gráfico de Vega no terminó de renderizarse a tiempo. Inténtalo de nuevo, recarga la vista previa o abre «Detalles técnicos».',
         emptyGraphvizSource: 'fuente de diagrama vacía',
         renderingError: 'Error de renderizado',
         renderingErrorGuidance: 'No se pudo renderizar esta vista previa. Intenta recargar el documento o informar del problema.',
@@ -435,8 +459,12 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         showSourceCode: 'عرض الشيفرة المصدرية',
         graphvizError: 'خطأ GraphViz',
         graphvizErrorGuidance: 'تعذر عرض مخطط GraphViz هذا. راجع صياغة DOT في المصدر أو افتح «التفاصيل التقنية».',
+        graphvizTimeoutError: '⚠️ انتهت مهلة عرض مخطط GraphViz',
+        graphvizTimeoutGuidance: 'لم يكتمل عرض مخطط GraphViz هذا في الوقت المحدد. أعد المحاولة أو أعد تحميل المعاينة أو افتح «التفاصيل التقنية».',
         vegaError: 'خطأ Vega',
         vegaErrorGuidance: 'تعذر عرض رسم Vega البياني هذا. راجع مواصفات الرسم في المصدر أو افتح «التفاصيل التقنية».',
+        vegaTimeoutError: '⚠️ انتهت مهلة عرض رسم Vega',
+        vegaTimeoutGuidance: 'لم يكتمل عرض رسم Vega البياني هذا في الوقت المحدد. أعد المحاولة أو أعد تحميل المعاينة أو افتح «التفاصيل التقنية».',
         emptyGraphvizSource: 'مصدر المخطط فارغ',
         renderingError: 'خطأ في العرض',
         renderingErrorGuidance: 'تعذر عرض هذه المعاينة. جرّب إعادة تحميل المستند أو الإبلاغ عن المشكلة.',

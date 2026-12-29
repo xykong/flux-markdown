@@ -261,9 +261,10 @@ function decodeSVGDataURI(base: string): { svg: SVGSVGElement; viewIdMap: Map<st
             ? new TextDecoder().decode(Uint8Array.from(atob(base.slice(comma + 1)), c => c.charCodeAt(0)))
             : decodeURIComponent(base.slice(comma + 1));
         // Validate XML well-formedness, protect local IDs against DOMPurify clobbering drops,
-        // and refuse export if any `<use>` target was lost during sanitization (W18-12, R60 W-F03).
+        // and refuse export if any `<use>` target was lost or any stylesheet/ID reference could
+        // not be rewritten faithfully during sanitization (W18-12, R60 W-F03, R61 W-F09).
         const sanitized = sanitizeDetachedSVGDocument(xml);
-        if (!sanitized || sanitized.lostUseTargets) return null;
+        if (!sanitized || sanitized.lostUseTargets || sanitized.unrewritableIdReferences) return null;
         return { svg: sanitized.svg, viewIdMap: sanitized.viewIdMap };
     } catch {
         return null;

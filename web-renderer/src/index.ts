@@ -17,7 +17,13 @@ import { isAuthorHiddenElement } from './authored-visibility';
 import { resetWorkflowStatus } from './reading-workflow-ui';
 import { isCommandOrControlOnly } from './keyboard-shortcuts';
 import { installSelectionCopy } from './selection-copy';
-import { clearRenderedSource, copySelectionWithFormat, type DefaultCopyFormat, rememberRenderedSource } from './selection-content';
+import {
+    clearRenderedSource,
+    copySelectionWithFormat,
+    type DefaultCopyFormat,
+    type RelocatedFootnoteSpan,
+    rememberRenderedSource,
+} from './selection-content';
 import {
     eligiblePrecedingPictureSources,
     filePathToBaseHref,
@@ -142,7 +148,69 @@ import emoji from 'markdown-it-emoji';
 import { largePreviewEmoji } from './emoji';
 import { quickLookTokenBatches } from './quicklook-token-batches';
 import footnote from 'markdown-it-footnote';
-import taskLists from 'markdown-it-task-lists';
+/**
+ * R61 W-F04 & W-F05: Linear-time, pre-inline GFM task-list plugin replacing `markdown-it-task-lists`.
+ * Strips `[ ]` / `[x]` / `[X]` plus its space or tab separator BEFORE inline link resolution so
+ * shortcut reference definitions like `[x]: doc.md` never leak into checked task items, and tracks
+ * enclosing list tokens on a stack in O(n) instead of quadratic backward scans.
+ */
+function fluxTaskLists(md: MarkdownIt): void {
+    md.core.ruler.before('inline', 'flux-task-lists-pre', state => {
+        const tokens = state.tokens;
+        const listStack: typeof tokens = [];
+        const markedLists = new WeakSet<object>();
+        for (let i = 0; i < tokens.length; i++) {
+            const tok = tokens[i];
+            if (tok.type === 'bullet_list_open' || tok.type === 'ordered_list_open') {
+                listStack.push(tok);
+                continue;
+            }
+            if (tok.type === 'bullet_list_close' || tok.type === 'ordered_list_close') {
+                listStack.pop();
+                continue;
+            }
+            if (
+                i >= 2
+                && tok.type === 'inline'
+                && tokens[i - 1].type === 'paragraph_open'
+                && tokens[i - 2].type === 'list_item_open'
+            ) {
+                const match = /^\[([ xX])\][ \t]/.exec(tok.content);
+                if (!match) continue;
+                const checked = match[1] === 'x' || match[1] === 'X';
+                tok.content = ' ' + tok.content.slice(match[0].length);
+                tok.meta = Object.assign(tok.meta || {}, { taskListChecked: checked });
+                const listItem = tokens[i - 2];
+                const existingItemClass = listItem.attrGet('class') || '';
+                if (!existingItemClass.split(/\s+/).includes('task-list-item')) {
+                    listItem.attrJoin('class', 'task-list-item');
+                }
+                const parentList = listStack.length > 0 ? listStack[listStack.length - 1] : undefined;
+                if (parentList && !markedLists.has(parentList)) {
+                    markedLists.add(parentList);
+                    const existingListClass = parentList.attrGet('class') || '';
+                    if (!existingListClass.split(/\s+/).includes('contains-task-list')) {
+                        parentList.attrJoin('class', 'contains-task-list');
+                    }
+                }
+            }
+        }
+    });
+
+    md.core.ruler.after('inline', 'flux-task-lists-post', state => {
+        for (const tok of state.tokens) {
+            if (tok.type !== 'inline') continue;
+            const checked = (tok.meta as { taskListChecked?: boolean } | null)?.taskListChecked;
+            if (typeof checked !== 'boolean') continue;
+            const checkbox = new state.Token('html_inline', '', 0);
+            checkbox.content = checked
+                ? '<input class="task-list-item-checkbox" checked="" disabled="" type="checkbox">'
+                : '<input class="task-list-item-checkbox" disabled="" type="checkbox">';
+            if (!tok.children) tok.children = [];
+            tok.children.unshift(checkbox);
+        }
+    });
+}
 import mark from 'markdown-it-mark';
 import sub from 'markdown-it-sub';
 import sup from 'markdown-it-sup';
@@ -1174,7 +1242,46 @@ function buildMd(
 
     instance.use(preserveLetterSequences);
     instance.use(footnote);
-    instance.use(taskLists);
+    // R61 W-F03: Capture original source line spans of every parsed footnote definition BEFORE
+    // `footnote_tail` relocates or discards unreferenced definitions so containers (blockquotes,
+    // lists) never reuse raw lines covering a relocated footnote definition.
+    instance.core.ruler.before('footnote_tail', 'flux-record-footnote-defs', state => {
+        const env = state.env as {
+            relocatedFootnoteDefSpans?: RelocatedFootnoteSpan[];
+        };
+        const spans = env.relocatedFootnoteDefSpans ?? (env.relocatedFootnoteDefSpans = []);
+        let srcLines: string[] | null = null;
+        for (let i = 0; i < state.tokens.length; i++) {
+            const tok = state.tokens[i];
+            if (tok.type !== 'footnote_reference_open') continue;
+            let minStart = Number.POSITIVE_INFINITY;
+            let maxEnd = 0;
+            for (let j = i + 1; j < state.tokens.length && state.tokens[j].type !== 'footnote_reference_close'; j++) {
+                const child = state.tokens[j];
+                if (child.map && child.map.length >= 2) {
+                    if (child.map[0] < minStart) minStart = child.map[0];
+                    if (child.map[1] > maxEnd) maxEnd = child.map[1];
+                }
+            }
+            if (Number.isFinite(minStart) && maxEnd > minStart) {
+                const label = tok.meta?.label !== undefined ? String(tok.meta.label) : '';
+                if (label) {
+                    if (!srcLines) srcLines = state.src.split(/\r\n|\r|\n/);
+                    const escapedLabel = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    const headerRe = new RegExp(`^[ \\t>*-]*(?:\\d+[.)][ \\t]+)?\\[\\^${escapedLabel}\\]:`);
+                    if (!headerRe.test(srcLines[minStart] ?? '')) {
+                        let probe = minStart - 1;
+                        while (probe >= 0 && !(srcLines[probe] ?? '').replace(/^[ \t>]+/, '').trim()) probe--;
+                        if (probe >= 0 && headerRe.test(srcLines[probe] ?? '')) {
+                            minStart = probe;
+                        }
+                    }
+                }
+                spans.push({ start: minStart, end: maxEnd, nestedInContainer: tok.level > 0 });
+            }
+        }
+    });
+    instance.use(fluxTaskLists);
     instance.use(mark);
     instance.use(sub);
     instance.use(sup);
@@ -1575,10 +1682,10 @@ function buildMd(
                 if (!srcLines) srcLines = state.src.split(/\r\n|\r|\n/);
                 const label = String(tok.meta.label);
                 const escapedLabel = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const headerRe = new RegExp(`^ {0,3}\\[\\^${escapedLabel}\\]:`);
+                const headerRe = new RegExp(`^[ \\t>*-]*(?:\\d+[.)][ \\t]+)?\\[\\^${escapedLabel}\\]:`);
                 if (!headerRe.test(srcLines[minStart] ?? '')) {
                     let probe = minStart - 1;
-                    while (probe >= 0 && !(srcLines[probe] ?? '').trim()) probe--;
+                    while (probe >= 0 && !(srcLines[probe] ?? '').replace(/^[ \t>]+/, '').trim()) probe--;
                     if (probe >= 0 && headerRe.test(srcLines[probe] ?? '')) {
                         minStart = probe;
                     }
@@ -4677,6 +4784,7 @@ async function renderMarkdownImpl(
             explicitHtmlIds: new Set(seed?.explicitIds?.filter(entry => entry.line < lineOffset).map(entry => entry.id)),
             scannedExplicitIds: [] as Array<{ line: number; id: string }>,
             footnotes: undefined as unknown,
+            relocatedFootnoteDefSpans: [] as RelocatedFootnoteSpan[],
             mathmlBlocks: [] as MathMLBlockEntry[],
         });
         let previous = following
@@ -5412,7 +5520,19 @@ async function renderMarkdownImpl(
         document.documentElement.setAttribute('data-line-numbers-relative', unknownLineOffset ? 'true' : 'false');
         lastShowLineNumbers = showLineNumbers;
 
-        rememberRenderedSource(outputDiv, text, windowLine, Object.keys(environment.references).length > 0, true);
+        const relocatedFootnoteSpans: RelocatedFootnoteSpan[] = (environment.relocatedFootnoteDefSpans || []).map(span => ({
+            start: span.start + 1 + (previous ? restartLine! : sourceLineOffset),
+            end: span.end + (previous ? restartLine! : sourceLineOffset),
+            nestedInContainer: span.nestedInContainer,
+        }));
+        rememberRenderedSource(
+            outputDiv,
+            text,
+            windowLine,
+            Object.keys(environment.references).length > 0,
+            true,
+            relocatedFootnoteSpans
+        );
         if (keepExistingFeedbackUntilCommit && !protectSelection) {
             pruneDiagramActions(targetFeedbackGen);
         }

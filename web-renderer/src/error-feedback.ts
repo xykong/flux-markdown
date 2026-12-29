@@ -905,10 +905,12 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         if (reason === 'moduleUnavailable' || kind === 'renderer' || kind === 'source') {
             return { title: RETRY_TITLES[language] || RETRY_TITLES.en, mode: 'native', recoveryAction: 'retry' };
         }
-        // R59 W-F06 & W-F07: Timeout failures during diagram or math rendering offer Retry rather
-        // than sending the reader to edit valid source syntax.
+        // R59 W-F06 & W-F07, R61 W-F12: Timeout failures during diagram or math rendering offer Retry
+        // rather than sending the reader to edit valid source syntax.
         if (
             (kind === 'mermaid' && (element.classList.contains('mermaid-timeout-error') || element.getAttribute('data-mermaid-failure') === 'timeout'))
+            || (kind === 'graphviz' && (element.classList.contains('graphviz-timeout-error') || element.getAttribute('data-graphviz-failure') === 'timeout'))
+            || (kind === 'vega' && (element.classList.contains('vega-timeout-error') || element.getAttribute('data-vega-failure') === 'timeout'))
             || (kind === 'math' && element.getAttribute('data-math-failure') === 'timeout')
         ) {
             return { title: RETRY_TITLES[language] || RETRY_TITLES.en, mode: 'native', recoveryAction: 'retry' };

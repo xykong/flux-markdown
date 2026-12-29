@@ -971,7 +971,7 @@ function makeUniqueTokenPrefix(source: string, base: string): string {
 }
 
 interface TypstMathToken {
-    kind: 'ws' | 'str' | 'esc' | 'group' | 'atom' | 'op' | 'script' | 'slash' | 'bang' | 'prime';
+    kind: 'ws' | 'str' | 'esc' | 'group' | 'atom' | 'op' | 'script' | 'slash' | 'bang' | 'prime' | 'radical';
     text: string;
     open?: string;
     close?: string;
@@ -1120,6 +1120,11 @@ function tokenizePreparedTypst(source: string): TypstMathToken[] {
             i++;
             continue;
         }
+        if (ch === '\u221A' || ch === '\u221B' || ch === '\u221C') {
+            tokens.push({ kind: 'radical', text: ch });
+            i += step;
+            continue;
+        }
         if (ch === '/') {
             tokens.push({ kind: 'slash', text: ch });
             i++;
@@ -1212,29 +1217,148 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
         return !/^[\])},;&=<>|]$/.test(tok.text);
     };
 
-    const parseBaseAtom = (startIdx: number): { text: string; next: number; isNonParenGroup: boolean } | null => {
+    const hasTopLevelComma = (expr: string): boolean => {
+        let depthParen = 0;
+        let depthBracket = 0;
+        let depthBrace = 0;
+        let inStr = false;
+        for (let p = 0; p < expr.length; p++) {
+            const c = expr[p];
+            if (inStr) {
+                if (c === '\\') { p++; continue; }
+                if (c === '"') inStr = false;
+                continue;
+            }
+            if (c === '"') { inStr = true; continue; }
+            if (c === '\\') { p++; continue; }
+            if (c === '(') depthParen++;
+            else if (c === ')') { if (depthParen > 0) depthParen--; }
+            else if (c === '[') depthBracket++;
+            else if (c === ']') { if (depthBracket > 0) depthBracket--; }
+            else if (c === '{') depthBrace++;
+            else if (c === '}') { if (depthBrace > 0) depthBrace--; }
+            else if (c === ',' && depthParen === 0 && depthBracket === 0 && depthBrace === 0) return true;
+        }
+        return false;
+    };
+
+    const wrapRadicalCall = (radicalOp: string, operand: string): string => {
+        if (radicalOp === '\u221B') return `root(3, ${operand})`;
+        if (radicalOp === '\u221C') return `root(4, ${operand})`;
+        return `sqrt(${operand})`;
+    };
+
+    const parseBaseAtom = (startIdx: number): { text: string; next: number; isNonParenGroup: boolean; parenInner?: string } | null => {
         const tok = tokens[startIdx];
         if (!isOperandStart(tok)) return null;
         let text = tok.text;
         let next = startIdx + 1;
         let isNonParenGroup = tok.kind === 'group' && tok.open !== '(';
+        let parenInner: string | undefined = tok.kind === 'group' && tok.open === '(' ? tok.inner : undefined;
         // Function call atom like `sin(x)` or `f(n)` (no space between identifier and `(`).
         if (tok.kind === 'atom' && next < tokens.length && tokens[next].kind === 'group' && tokens[next].open === '(') {
             text += tokens[next].text;
             next++;
             isNonParenGroup = false;
+            parenInner = undefined;
         }
         // R45 F-03: Attach postfix primes (`x'`, `f''(x)`, `(a+b)'`) directly to the base expression
         // so subsequent scripts (`x'_1`, `x'^2`) bind cleanly instead of raising a missing-base error.
         while (next < tokens.length && tokens[next].kind === 'prime') {
             text += tokens[next].text;
             next++;
+            parenInner = undefined;
             if (next < tokens.length && tokens[next].kind === 'group' && tokens[next].open === '(') {
                 text += tokens[next].text;
                 next++;
             }
         }
-        return { text, next, isNonParenGroup };
+        return { text, next, isNonParenGroup, parenInner };
+    };
+
+    // R61 W-F02: Parse Unicode prefix radicals (`√`, `∛`, `∜`) together with their single operand
+    // (including nested radicals, scripts, and postfix factorials) before `/` and script attachment.
+    const parseRadicalExpr = (
+        radicalIdx: number,
+        parentFilledSlots?: ReadonlySet<string>
+    ): { text: string; next: number } => {
+        const radicalOp = tokens[radicalIdx].text;
+        const idx = skipWs(radicalIdx + 1);
+        if (idx >= tokens.length) {
+            throw new Error(`Typst syntax error: expected operand after ${radicalOp}`);
+        }
+        if (tokens[idx].kind === 'radical') {
+            const nested = parseRadicalExpr(idx, parentFilledSlots);
+            return { text: wrapRadicalCall(radicalOp, nested.text), next: nested.next };
+        }
+        const base = parseBaseAtom(idx);
+        if (!base) {
+            throw new Error(`Typst syntax error: unsupported operand after ${radicalOp}`);
+        }
+        let operandText = base.text;
+        let cur = base.next;
+        let consumedSuffix = false;
+        if (parentFilledSlots) {
+            // Inside a script operand (e.g. `x^√2_i` vs `x^√2^3`): adjacent factorials and
+            // repeated same-slot scripts bind to the radicand, while an unused opposite script
+            // slot remains attached to the outer base (`x`).
+            let hasAdjacentBang = false;
+            while (cur < tokens.length && tokens[cur].kind === 'bang') {
+                operandText += '!';
+                hasAdjacentBang = true;
+                consumedSuffix = true;
+                cur++;
+            }
+            const look = skipWs(cur);
+            if (look < tokens.length && tokens[look].kind === 'script' && parentFilledSlots.has(tokens[look].text)) {
+                const nextOp = tokens[look].text;
+                const rhs = parseScriptOperand(look + 1, nextOp, new Set<string>([nextOp]));
+                if (hasAdjacentBang) operandText = `(${operandText})`;
+                operandText = `${operandText}${nextOp}${rhs.text}`;
+                consumedSuffix = true;
+                cur = rhs.next;
+            }
+        } else {
+            let seenSup = false;
+            let seenSub = false;
+            while (true) {
+                const look = skipWs(cur);
+                if (look >= tokens.length || tokens[look].kind !== 'script') break;
+                const op = tokens[look].text;
+                const rhs = parseScriptOperand(look + 1, op);
+                if ((op === '^' && seenSup) || (op === '_' && seenSub)) {
+                    operandText = `(${operandText})${op}${rhs.text}`;
+                } else {
+                    operandText = `${operandText}${op}${rhs.text}`;
+                }
+                if (op === '^') seenSup = true;
+                else seenSub = true;
+                consumedSuffix = true;
+                cur = rhs.next;
+            }
+            let hasBang = false;
+            while (cur < tokens.length && tokens[cur].kind === 'bang') {
+                operandText += '!';
+                hasBang = true;
+                consumedSuffix = true;
+                cur++;
+            }
+            while (hasBang) {
+                const look = skipWs(cur);
+                if (look >= tokens.length || tokens[look].kind !== 'script') break;
+                const op = tokens[look].text;
+                const rhs = parseScriptOperand(look + 1, op);
+                operandText = `(${operandText})${op}${rhs.text}`;
+                consumedSuffix = true;
+                cur = rhs.next;
+            }
+        }
+        // Unwrap a single outer grouping parenthesis (e.g. `√(2/3)` -> `sqrt(2/3)`) unless it has
+        // attached suffixes (`√(x)^2` -> `sqrt((x)^2)`) or top-level commas (`√(a, b)` -> `sqrt((a, b))`).
+        if (!consumedSuffix && base.parenInner !== undefined && !hasTopLevelComma(base.parenInner)) {
+            operandText = base.parenInner;
+        }
+        return { text: wrapRadicalCall(radicalOp, operandText), next: cur };
     };
 
     const parseScriptOperand = (
@@ -1243,9 +1367,15 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
         filledAtLevel: ReadonlySet<string> = new Set([parentOp])
     ): { text: string; next: number } => {
         const idx = skipWs(startIdx);
-        let base = parseBaseAtom(idx);
-        if (!base && isScriptSymbolOperand(tokens[idx])) {
-            base = { text: tokens[idx].text, next: idx + 1, isNonParenGroup: false };
+        let base: { text: string; next: number; isNonParenGroup: boolean } | null = null;
+        if (idx < tokens.length && tokens[idx].kind === 'radical') {
+            const rad = parseRadicalExpr(idx, filledAtLevel);
+            base = { text: rad.text, next: rad.next, isNonParenGroup: false };
+        } else {
+            base = parseBaseAtom(idx);
+            if (!base && isScriptSymbolOperand(tokens[idx])) {
+                base = { text: tokens[idx].text, next: idx + 1, isNonParenGroup: false };
+            }
         }
         if (!base) {
             throw new Error(`Typst syntax error: expected operand after ${parentOp}`);
@@ -1269,6 +1399,8 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
         // Attach following scripts; if the script operator repeats ANY slot already filled at the
         // current attachment level (e.g. `x^2^3`, `a_b_c`, OR alternating `T^i_j^k` / `T_i^j_k`),
         // right-associate into explicit parentheses matching native Typst (R59 W-F09).
+        // R61 W-F01: When the opposite script slot on the base is still free (`T^[a+b]_i` or
+        // `T_[a+b]^i`), group ONLY the bracketed operand so the opposite script stays on the base.
         const look = skipWs(cur);
         if (look < tokens.length && tokens[look].kind === 'script') {
             const nextOp = tokens[look].text;
@@ -1281,8 +1413,10 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
                 text = `(${text})`;
                 hasAdjacentBang = false;
             }
-            if (slotAlreadyFilled || needsGroupWrap) {
+            if (slotAlreadyFilled) {
                 text = `(${text}${nextOp}${rhs.text})`;
+            } else if (needsGroupWrap) {
+                text = `(${text})${nextOp}${rhs.text}`;
             } else {
                 text = `${text}${nextOp}${rhs.text}`;
             }
@@ -1309,6 +1443,12 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
         }
         if (tok.kind === 'script') {
             throw new Error(`Typst syntax error: unexpected ${tok.text} without base expression`);
+        }
+        if (tok.kind === 'radical') {
+            const rad = parseRadicalExpr(i);
+            nodes.push({ kind: 'expr', text: rad.text, needsSlashGrouping: false });
+            i = rad.next;
+            continue;
         }
         const base = parseBaseAtom(i);
         if (!base) {
@@ -1934,8 +2074,25 @@ export function transpileTypstToLatex(typstCode: string): string {
     return tex;
 }
 
+export class TypstDependencyLoadError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'TypstDependencyLoadError';
+    }
+}
+
 function formatTypstError(typstCode: string, err: unknown): string {
     const lbl = rendererLabels();
+    if (err instanceof TypstDependencyLoadError) {
+        return `<div class="typst-math-block typst-error module-load-error">
+            <div class="typst-error-title">${escapeHtml(lbl.typstModuleUnavailable)}</div>
+            <p class="typst-error-guidance">${escapeHtml(lbl.diagramModuleUnavailableGuidance)}</p>
+            <details class="typst-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>
+            <pre class="typst-error-message">${escapeHtml(String(err))}</pre>
+            <pre class="typst-error-source">${escapeHtml(typstCode)}</pre>
+            </details>
+        </div>`;
+    }
     return `<div class="typst-math-block typst-error">
             <div class="typst-error-title">${escapeHtml(lbl.typstRenderError)}</div>
             <p class="typst-error-guidance">${escapeHtml(lbl.typstErrorGuidance)}</p>
@@ -2059,7 +2216,7 @@ export async function renderTypstViaTranspilation(
         );
     } catch (err) {
         if (err instanceof TypstStageCancelledError || !isStillActive()) return '';
-        throw err;
+        throw new TypstDependencyLoadError(err instanceof Error ? err.message : String(err));
     }
     if (!isStillActive()) return '';
     const remainingMs = deadlineAt - Date.now();
@@ -2111,7 +2268,7 @@ export async function renderTypstViaNative(
         );
     } catch (err) {
         if (err instanceof TypstStageCancelledError || !isStillActive()) return '';
-        throw err;
+        throw new TypstDependencyLoadError(err instanceof Error ? err.message : String(err));
     }
     if (!isStillActive()) return '';
     const remainingMs = deadlineAt - Date.now();

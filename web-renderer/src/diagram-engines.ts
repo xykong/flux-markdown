@@ -8,7 +8,12 @@ import { escapeHtml } from './frontmatter';
 import { preloadBundledWebFonts } from './html-export';
 import { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './mermaid-preprocess';
 import { rendererLabels } from './renderer-strings';
-import { sanitizeDiagramHTML } from './safe-html';
+import {
+    SVG_ARIA_IDREF_ATTRS,
+    decodeLocalSVGFragmentId,
+    rewriteSvgStylesheetIds,
+    sanitizeDiagramHTML,
+} from './safe-html';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { originalDiagramSource, rememberDiagramSource } from './diagram-source-store';
 import { soleCodeChild } from './block-copy';
@@ -179,6 +184,20 @@ class VegaAbortedError extends Error {
     constructor() {
         super('Vega render cancelled');
         this.name = 'VegaAbortedError';
+    }
+}
+
+class VegaTimeoutError extends Error {
+    constructor(message = 'Vega rendering timed out') {
+        super(message);
+        this.name = 'VegaTimeoutError';
+    }
+}
+
+class GraphvizTimeoutError extends Error {
+    constructor(message = 'Graphviz layout timed out') {
+        super(message);
+        this.name = 'GraphvizTimeoutError';
     }
 }
 
@@ -1273,48 +1292,35 @@ function collectReservedDocumentIds(roots: readonly Element[]): Set<string> {
 function rewriteSvgInternalIdReferences(
     svg: SVGSVGElement,
     idMap: Map<string, string>,
-    preservedDocumentAnchors?: ReadonlySet<string>
+    preservedDocumentAnchors?: { has(id: string): boolean }
 ): void {
     if (idMap.size === 0) return;
     const rewriteUrlRefs = (val: string): string =>
         val.replace(/url\(\s*(['"]?)#([^)'"]+)\1\s*\)/g, (match, quote: string, refId: string) => {
-            const mapped = idMap.get(refId);
+            let decoded = refId;
+            try { decoded = decodeURIComponent(refId); } catch { /* keep raw */ }
+            const mapped = idMap.get(decoded) ?? idMap.get(refId);
             return mapped ? `url(${quote}#${mapped}${quote})` : match;
         });
     const rewriteIdList = (val: string): string =>
-        val.split(/\s+/).map(tok => idMap.get(tok) ?? tok).join(' ');
+        val.split(/(\s+)/).map(tok => (!tok || /^\s+$/.test(tok) ? tok : (idMap.get(tok) ?? tok))).join('');
     const XLINK_NS = 'http://www.w3.org/1999/xlink';
     const allDescendants: Element[] = [svg, ...Array.from(svg.querySelectorAll('*'))];
     for (const el of allDescendants) {
         if (el.tagName.toLowerCase() === 'style' && el.textContent) {
-            let css = el.textContent;
-            let changed = false;
-            for (const [oldId, newId] of idMap.entries()) {
-                const escaped = oldId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const re = new RegExp(`#${escaped}(?=[^A-Za-z0-9_-]|$)`, 'g');
-                const next = css.replace(re, `#${newId}`);
-                if (next !== css) {
-                    css = next;
-                    changed = true;
-                }
-            }
-            const urlUpdated = rewriteUrlRefs(css);
-            if (urlUpdated !== css) {
-                css = urlUpdated;
-                changed = true;
-            }
-            if (changed) el.textContent = css;
+            const rewrittenCss = rewriteSvgStylesheetIds(el.textContent, idMap).css;
+            if (rewrittenCss !== el.textContent) el.textContent = rewrittenCss;
         }
         const isHyperlink = el.localName.toLowerCase() === 'a';
         for (const attr of Array.from(el.attributes)) {
             const name = attr.name;
+            const lname = attr.localName.toLowerCase();
             const val = attr.value;
             if (!val) continue;
             if (name === 'href' || name === 'xlink:href') {
                 if (val.startsWith('#')) {
                     const targetId = val.slice(1);
-                    let decodedTarget = targetId;
-                    try { decodedTarget = decodeURIComponent(targetId); } catch { /* keep raw */ }
+                    const decodedTarget = decodeLocalSVGFragmentId(val) ?? targetId;
                     // R46 F-09: Distinguish authored hyperlinks (`<a>`) from SVG structural
                     // references (`<use>`, `<textPath>`, gradients, etc.). Preserve fragment links
                     // targeting an existing document anchor rather than redirecting them to
@@ -1330,7 +1336,7 @@ function rewriteSvgInternalIdReferences(
                     ) {
                         continue;
                     }
-                    const mapped = idMap.get(targetId);
+                    const mapped = idMap.get(decodedTarget) ?? idMap.get(targetId);
                     if (mapped) {
                         if (attr.namespaceURI === XLINK_NS) {
                             el.setAttributeNS(XLINK_NS, 'xlink:href', `#${mapped}`);
@@ -1339,7 +1345,7 @@ function rewriteSvgInternalIdReferences(
                         }
                     }
                 }
-            } else if (name === 'aria-labelledby' || name === 'aria-describedby') {
+            } else if (SVG_ARIA_IDREF_ATTRS.has(lname)) {
                 const updated = rewriteIdList(val);
                 if (updated !== val) el.setAttribute(name, updated);
             } else if (val.includes('url(')) {
@@ -1352,37 +1358,49 @@ function rewriteSvgInternalIdReferences(
 
 /**
  * Ensures no `[id]` inside a sanitized SVG collides with surviving document IDs, heading aliases,
- * or earlier staged diagrams in the same batch, remapping internal references consistently (W21-06).
+ * or earlier staged diagrams in the same batch, remapping internal references consistently without
+ * copying the entire reserved-ID set per diagram (W21-06, R61 W-F14).
  */
 function ensureUniqueSvgIds(fragment: DocumentFragment, reservedIds: Set<string>, prefixBase: string): void {
-    const svg = fragment.querySelector('svg');
-    if (!svg) return;
-    const preExistingAnchors = new Set(reservedIds);
-    const allNodes: Element[] = [
-        ...(svg.hasAttribute('id') ? [svg] : []),
-        ...Array.from(svg.querySelectorAll('[id]')),
-    ];
-    const idMap = new Map<string, string>();
-    const seenInSvg = new Set<string>();
-    for (const el of allNodes) {
-        const oldId = el.getAttribute('id');
-        if (!oldId) continue;
-        if (reservedIds.has(oldId) || seenInSvg.has(oldId) || document.getElementById(oldId)) {
-            let suffix = 2;
-            let candidate = `${prefixBase}-${oldId}`;
-            while (reservedIds.has(candidate) || seenInSvg.has(candidate) || document.getElementById(candidate)) {
-                candidate = `${prefixBase}-${oldId}-${suffix++}`;
+    const svgs = Array.from(fragment.querySelectorAll('svg')).filter(s => !s.parentElement?.closest('svg'));
+    if (svgs.length === 0) return;
+    for (let svgIdx = 0; svgIdx < svgs.length; svgIdx++) {
+        const svg = svgs[svgIdx];
+        const svgPrefix = svgs.length > 1 ? `${prefixBase}-${svgIdx + 1}` : prefixBase;
+        const addedToReserved = new Set<string>();
+        const allNodes: Element[] = [
+            ...(svg.hasAttribute('id') ? [svg] : []),
+            ...Array.from(svg.querySelectorAll('[id]')),
+        ];
+        const idMap = new Map<string, string>();
+        const seenInSvg = new Set<string>();
+        for (const el of allNodes) {
+            const oldId = el.getAttribute('id');
+            if (!oldId) continue;
+            if (reservedIds.has(oldId) || seenInSvg.has(oldId) || document.getElementById(oldId)) {
+                let suffix = 2;
+                let candidate = `${svgPrefix}-${oldId}`;
+                while (reservedIds.has(candidate) || seenInSvg.has(candidate) || document.getElementById(candidate)) {
+                    candidate = `${svgPrefix}-${oldId}-${suffix++}`;
+                }
+                idMap.set(oldId, candidate);
+                el.setAttribute('id', candidate);
+                seenInSvg.add(candidate);
+                if (!reservedIds.has(candidate)) {
+                    reservedIds.add(candidate);
+                    addedToReserved.add(candidate);
+                }
+            } else {
+                seenInSvg.add(oldId);
+                reservedIds.add(oldId);
+                addedToReserved.add(oldId);
             }
-            idMap.set(oldId, candidate);
-            el.setAttribute('id', candidate);
-            seenInSvg.add(candidate);
-            reservedIds.add(candidate);
-        } else {
-            seenInSvg.add(oldId);
-            reservedIds.add(oldId);
         }
+        const preExistingAnchors = {
+            has: (id: string): boolean => reservedIds.has(id) && !addedToReserved.has(id),
+        };
+        rewriteSvgInternalIdReferences(svg, idMap, preExistingAnchors);
     }
-    rewriteSvgInternalIdReferences(svg, idMap, preExistingAnchors);
 }
 
 /**
@@ -1392,7 +1410,7 @@ function ensureUniqueSvgIds(fragment: DocumentFragment, reservedIds: Set<string>
 function namespaceGraphvizSVGIds(svg: SVGSVGElement, reservedIds: Set<string>): void {
     const elementsWithId = Array.from(svg.querySelectorAll('[id]'));
     if (elementsWithId.length === 0 && !svg.hasAttribute('id')) return;
-    const preExistingAnchors = new Set(reservedIds);
+    const addedToReserved = new Set<string>();
     const prefix = `flux-gv-${++graphvizRenderCounter}-`;
     const idMap = new Map<string, string>();
     const allNodes: Element[] = svg.hasAttribute('id') ? [svg, ...elementsWithId] : elementsWithId;
@@ -1404,10 +1422,16 @@ function namespaceGraphvizSVGIds(svg: SVGSVGElement, reservedIds: Set<string>): 
         while (reservedIds.has(newId) || document.getElementById(newId)) {
             newId = `${prefix}${oldId}-${suffix++}`;
         }
-        reservedIds.add(newId);
+        if (!reservedIds.has(newId)) {
+            reservedIds.add(newId);
+            addedToReserved.add(newId);
+        }
         idMap.set(oldId, newId);
         el.setAttribute('id', newId);
     }
+    const preExistingAnchors = {
+        has: (id: string): boolean => reservedIds.has(id) && !addedToReserved.has(id),
+    };
     rewriteSvgInternalIdReferences(svg, idMap, preExistingAnchors);
 }
 
@@ -1736,7 +1760,7 @@ async function renderMonitoredVegaSVG(
             racers.push(new Promise<never>((_, reject) => {
                 timer = setTimeout(() => {
                     finalizeOnce();
-                    reject(new Error('Vega rendering timed out'));
+                    reject(new VegaTimeoutError('Vega rendering timed out'));
                 }, timeoutMs);
             }));
         }
@@ -1766,7 +1790,7 @@ function raceWithVegaDeadline<T>(
         return Promise.reject(new VegaAbortedError());
     }
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        return Promise.reject(new Error(timeoutMessage));
+        return Promise.reject(new VegaTimeoutError(timeoutMessage));
     }
     let opPromise: Promise<T>;
     try {
@@ -1796,7 +1820,7 @@ function raceWithVegaDeadline<T>(
         }
         timer = setTimeout(() => {
             cleanup();
-            reject(new Error(timeoutMessage));
+            reject(new VegaTimeoutError(timeoutMessage));
         }, timeoutMs);
         livenessPoll = setInterval(() => {
             if (!isCurrent() || signal?.aborted) {
@@ -1910,7 +1934,7 @@ export async function renderVegaDiagrams(
         try {
             const remainingForBlock = stageDeadline - Date.now();
             if (remainingForBlock <= 0) {
-                throw new Error('Vega rendering timed out');
+                throw new VegaTimeoutError('Vega rendering timed out');
             }
             const rawSpec = JSON.parse(src);
             const isDark = theme === 'dark';
@@ -1934,7 +1958,7 @@ export async function renderVegaDiagrams(
                 if (!isCurrent() || signal?.aborted) return;
                 const remainingForSvg = stageDeadline - Date.now();
                 if (remainingForSvg <= 0) {
-                    throw new Error('Vega rendering timed out');
+                    throw new VegaTimeoutError('Vega rendering timed out');
                 }
                 if (sharedLoader?.isAborted()) {
                     sharedLoader = createSharedVegaLoaderSession(vegaModule!, signal);
@@ -1974,13 +1998,15 @@ export async function renderVegaDiagrams(
             if (err instanceof VegaAbortedError || !isCurrent() || signal?.aborted) return;
             if (protectSelection && outputDiv && !await waitForSafeTargetsCommitExcludingBudget(() => [pre as HTMLElement], () => isCurrent() && !signal?.aborted, extendVegaDeadline)) return;
             if (!isCurrent() || signal?.aborted || !pre.isConnected) continue;
+            const isTimeout = err instanceof VegaTimeoutError;
             const msg = err instanceof Error ? err.message : String(err);
-            logToSwift('[Vega] Render error');
+            logToSwift(isTimeout ? '[Vega] Render timed out' : '[Vega] Render error');
             const lbl = rendererLabels();
             const errDiv = document.createElement('div');
-            errDiv.className = 'vega-error';
-            errDiv.innerHTML = `<div class="vega-error-title">${escapeHtml(lbl.vegaError)}</div>` +
-                `<p class="vega-error-guidance">${escapeHtml(lbl.vegaErrorGuidance)}</p>` +
+            errDiv.className = isTimeout ? 'vega-error vega-timeout-error' : 'vega-error';
+            if (isTimeout) errDiv.setAttribute('data-vega-failure', 'timeout');
+            errDiv.innerHTML = `<div class="vega-error-title">${escapeHtml(isTimeout ? lbl.vegaTimeoutError : lbl.vegaError)}</div>` +
+                `<p class="vega-error-guidance">${escapeHtml(isTimeout ? lbl.vegaTimeoutGuidance : lbl.vegaErrorGuidance)}</p>` +
                 `<details class="vega-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>` +
                 `<pre class="vega-error-message">${escapeHtml(msg)}</pre></details>`;
             copySourceRange(pre, errDiv);
@@ -2366,16 +2392,21 @@ export async function refreshThemeDependentDiagrams(
     return 'committed';
 }
 
+interface GraphvizDotToken {
+    kind: 'ident' | 'quoted' | 'html' | 'punct' | 'edgeop';
+    value: string;
+    raw?: string;
+}
+
 /**
- * Extracts unique `image="..."` attributes and HTML-like `<IMG SRC="...">` references from
- * Graphviz DOT source with quote, HTML-label, and comment awareness (`/* ... *\/`, `// ...`,
- * `# ...` lines) so prose inside quoted labels (e.g. `label="an image=foo.png text"`) is never
- * misclassified as an image attribute (R46 F-03, R47 F-01).
+ * Analyzes Graphviz DOT image references, separating all candidate registrations (`candidateRefs`)
+ * from effective required images (`requiredRefs`) after evaluating node/edge/graph defaults,
+ * lexical subgraph scopes, and explicit overrides such as `a [image=""]` (R46 F-03, R47 F-01,
+ * R60 W-F04/W-F05, R61 W-F07/W-F08).
  */
-export function extractGraphvizImageRefs(src: string): string[] {
-    const refs = new Set<string>();
+export function analyzeGraphvizImageRefs(src: string): { candidateRefs: string[]; requiredRefs: string[] } {
+    const candidateRefs = new Set<string>();
     const len = src.length;
-    // R60 W-F05: Preserve spaces inside quoted fragments so `"foo " + "bar.png"` becomes `"foo bar.png"`.
     const unescapeDot = (s: string) => s.replace(/\\(.)/g, '$1');
     const decodeXmlEntitiesOnce = (raw: string): string =>
         raw.replace(/&(?:#x([0-9a-fA-F]+)|#([0-9]+)|(amp|lt|gt|quot|apos));/gi, (match, hex, dec, named) => {
@@ -2399,7 +2430,8 @@ export function extractGraphvizImageRefs(src: string): string[] {
 
     // R60 W-F04: Strip XML comments/CDATA inside HTML-like labels, honor attribute quotes only
     // inside tags, and decode XML entities once on `<IMG SRC="...">` values.
-    const scanHtmlLabel = (html: string): void => {
+    const extractHtmlLabelImageRefs = (html: string): string[] => {
+        const found: string[] = [];
         const inner = html.length >= 2 && html[0] === '<' && html[html.length - 1] === '>'
             ? html.slice(1, -1)
             : html;
@@ -2418,7 +2450,6 @@ export function extractGraphvizImageRefs(src: string): string[] {
                 idx = endCdata < 0 ? innerLen : endCdata + 3;
                 continue;
             }
-            // Scan to matching `>` while honoring attribute quotes inside the tag.
             let tagEnd = lt + 1;
             let attrQuote: '"' | "'" | '' = '';
             while (tagEnd < innerLen) {
@@ -2439,11 +2470,15 @@ export function extractGraphvizImageRefs(src: string): string[] {
                 while ((am = attrRe.exec(tagBody)) !== null) {
                     const rawVal = am[1] ?? am[2] ?? '';
                     const decoded = decodeXmlEntitiesOnce(rawVal);
-                    if (decoded.trim()) refs.add(decoded);
+                    if (decoded.trim()) {
+                        found.push(decoded);
+                        candidateRefs.add(decoded);
+                    }
                 }
             }
             idx = tagEnd < innerLen ? tagEnd + 1 : innerLen;
         }
+        return found;
     };
 
     const skipWsAndComments = (pos: number, lineStart: boolean): { pos: number; atLineStart: boolean } => {
@@ -2481,12 +2516,22 @@ export function extractGraphvizImageRefs(src: string): string[] {
         return { pos: i, atLineStart: atStart };
     };
 
+    // R61 W-F07: Splice DOT escaped line continuations (`\\\n` / `\\\r\n`) inside quoted strings
+    // BEFORE string concatenation so `"e\\\nf.svg"` resolves identically to `"ef.svg"`.
     const readQuotedString = (start: number): { value: string; nextPos: number } => {
         let i = start + 1;
         let raw = '';
         while (i < len) {
             const sc = src[i];
             if (sc === '\\' && i + 1 < len) {
+                if (src[i + 1] === '\n') {
+                    i += 2;
+                    continue;
+                }
+                if (src[i + 1] === '\r') {
+                    i += (i + 2 < len && src[i + 2] === '\n') ? 3 : 2;
+                    continue;
+                }
                 raw += sc + src[i + 1];
                 i += 2;
                 continue;
@@ -2565,93 +2610,346 @@ export function extractGraphvizImageRefs(src: string): string[] {
         return { html: src.slice(start, i), nextPos: i };
     };
 
+    const tokens: GraphvizDotToken[] = [];
     let i = 0;
     let atLineStart = true;
-    let prevWasEquals = false;
-
     while (i < len) {
         const skipped = skipWsAndComments(i, atLineStart);
         i = skipped.pos;
         atLineStart = skipped.atLineStart;
         if (i >= len) break;
-
         const ch = src[i];
         atLineStart = false;
-
         if (ch === '<') {
             const { html, nextPos } = readHtmlLikeString(i);
-            scanHtmlLabel(html);
+            const inner = html.length >= 2 && html[0] === '<' && html[html.length - 1] === '>'
+                ? html.slice(1, -1)
+                : html;
+            tokens.push({ kind: 'html', value: inner, raw: html });
             i = nextPos;
-            prevWasEquals = false;
             continue;
         }
-
-        if (ch === '"' || /[A-Za-z0-9_\u0080-\uffff.-]/.test(ch)) {
-            let identValue = '';
-            let nextPos = i;
-            if (ch === '"') {
-                const q = readConcatenatedQuotedString(i);
-                identValue = q.value;
-                nextPos = q.nextPos;
-            } else {
-                while (nextPos < len && !/[\s,\];"{}<>=\[]/.test(src[nextPos])) {
-                    if (src[nextPos] === '/' && (src[nextPos + 1] === '/' || src[nextPos + 1] === '*')) break;
-                    nextPos++;
-                }
-                identValue = src.slice(i, nextPos);
-            }
-
-            if (!prevWasEquals && identValue.toLowerCase() === 'image') {
-                const afterKey = skipWsAndComments(nextPos, false);
-                if (afterKey.pos < len && src[afterKey.pos] === '=') {
-                    const afterEq = skipWsAndComments(afterKey.pos + 1, false);
-                    if (afterEq.pos < len) {
-                        const vch = src[afterEq.pos];
-                        if (vch === '"') {
-                            const val = readConcatenatedQuotedString(afterEq.pos);
-                            if (val.value.trim()) refs.add(val.value);
-                            i = val.nextPos;
-                            prevWasEquals = false;
-                            continue;
-                        }
-                        if (vch === '<') {
-                            const { html, nextPos: htmlEnd } = readHtmlLikeString(afterEq.pos);
-                            scanHtmlLabel(html);
-                            i = htmlEnd;
-                            prevWasEquals = false;
-                            continue;
-                        }
-                        let valEnd = afterEq.pos;
-                        while (valEnd < len && !/[\s,\];"{}<>=]/.test(src[valEnd])) {
-                            if (src[valEnd] === '/' && (src[valEnd + 1] === '/' || src[valEnd + 1] === '*')) break;
-                            valEnd++;
-                        }
-                        const val = src.slice(afterEq.pos, valEnd).trim();
-                        if (val) refs.add(val);
-                        i = valEnd;
-                        prevWasEquals = false;
-                        continue;
-                    }
-                }
-            }
-
-            i = nextPos;
-            prevWasEquals = false;
+        if (ch === '"') {
+            const q = readConcatenatedQuotedString(i);
+            tokens.push({ kind: 'quoted', value: q.value });
+            i = q.nextPos;
             continue;
         }
-
-        prevWasEquals = ch === '=';
-        i++;
+        if ((ch === '-' && (src[i + 1] === '>' || src[i + 1] === '-'))) {
+            tokens.push({ kind: 'edgeop', value: src.slice(i, i + 2) });
+            i += 2;
+            continue;
+        }
+        if ('{}[];,=:'.includes(ch)) {
+            tokens.push({ kind: 'punct', value: ch });
+            i++;
+            continue;
+        }
+        let nextPos = i;
+        while (nextPos < len && !/[\s{}[\];,=:"<>]/.test(src[nextPos])) {
+            if (src[nextPos] === '/' && (src[nextPos + 1] === '/' || src[nextPos + 1] === '*')) break;
+            if (src[nextPos] === '-' && (src[nextPos + 1] === '>' || src[nextPos + 1] === '-')) break;
+            nextPos++;
+        }
+        if (nextPos === i) {
+            tokens.push({ kind: 'punct', value: ch });
+            i++;
+        } else {
+            tokens.push({ kind: 'ident', value: src.slice(i, nextPos) });
+            i = nextPos;
+        }
     }
 
-    return Array.from(refs);
+    const isIdToken = (t: GraphvizDotToken | undefined): t is GraphvizDotToken =>
+        t !== undefined && (t.kind === 'ident' || t.kind === 'quoted' || t.kind === 'html');
+
+    interface ParsedAttrs {
+        image?: string;
+        labelImages?: string[];
+        extraLabelImages: string[];
+    }
+    interface ScopeDefaults {
+        nodeImage: string;
+        nodeLabelImages: string[];
+        nodeExtraLabelImages: string[];
+        edgeLabelImages: string[];
+        edgeExtraLabelImages: string[];
+    }
+    const nodes = new Map<string, { image: string; labelImages: string[]; extraLabelImages: string[] }>();
+    const edgeImageSets: string[][] = [];
+    const graphLabelByScope = new Map<number, { labelImages: string[]; extraLabelImages: string[] }>();
+    let scopeCounter = 0;
+
+    const recordAttrAssignment = (keyRaw: string, valTok: GraphvizDotToken, target: ParsedAttrs): void => {
+        const key = keyRaw.toLowerCase();
+        if (key === 'image') {
+            // R61 W-F07: Angle-delimited DOT string (`image=<d.svg>`) carries the image filename directly.
+            const imagePath = valTok.value;
+            target.image = imagePath.trim() ? imagePath : '';
+            if (imagePath.trim()) candidateRefs.add(imagePath);
+            return;
+        }
+        if (key === 'label') {
+            target.labelImages = valTok.kind === 'html'
+                ? extractHtmlLabelImageRefs(valTok.raw ?? `<${valTok.value}>`)
+                : [];
+            return;
+        }
+        if (key === 'xlabel' || key === 'headlabel' || key === 'taillabel') {
+            if (valTok.kind === 'html') {
+                target.extraLabelImages.push(...extractHtmlLabelImageRefs(valTok.raw ?? `<${valTok.value}>`));
+            }
+            return;
+        }
+        if (valTok.kind === 'html') {
+            extractHtmlLabelImageRefs(valTok.raw ?? `<${valTok.value}>`);
+        }
+    };
+
+    let pos = 0;
+    const parseAttrLists = (): ParsedAttrs => {
+        const parsed: ParsedAttrs = { extraLabelImages: [] };
+        while (pos < tokens.length && tokens[pos].kind === 'punct' && tokens[pos].value === '[') {
+            pos++; // consume '['
+            while (pos < tokens.length && !(tokens[pos].kind === 'punct' && tokens[pos].value === ']')) {
+                const keyTok = tokens[pos];
+                if (keyTok.kind === 'punct' && (keyTok.value === ',' || keyTok.value === ';')) {
+                    pos++;
+                    continue;
+                }
+                if (isIdToken(keyTok) && tokens[pos + 1]?.kind === 'punct' && tokens[pos + 1].value === '=' && isIdToken(tokens[pos + 2])) {
+                    recordAttrAssignment(keyTok.value, tokens[pos + 2], parsed);
+                    pos += 3;
+                    continue;
+                }
+                if (keyTok.kind === 'html') {
+                    extractHtmlLabelImageRefs(keyTok.raw ?? `<${keyTok.value}>`);
+                }
+                pos++;
+            }
+            if (pos < tokens.length && tokens[pos].kind === 'punct' && tokens[pos].value === ']') {
+                pos++;
+            }
+        }
+        return parsed;
+    };
+
+    const ensureNode = (nodeId: string, scope: ScopeDefaults) => {
+        let entry = nodes.get(nodeId);
+        if (!entry) {
+            entry = {
+                image: scope.nodeImage,
+                labelImages: [...scope.nodeLabelImages],
+                extraLabelImages: [...scope.nodeExtraLabelImages],
+            };
+            nodes.set(nodeId, entry);
+        }
+        return entry;
+    };
+
+    const skipOptionalPort = (): void => {
+        if (pos < tokens.length && tokens[pos].kind === 'punct' && tokens[pos].value === ':') {
+            pos++;
+            if (pos < tokens.length && isIdToken(tokens[pos])) pos++;
+            if (pos < tokens.length && tokens[pos].kind === 'punct' && tokens[pos].value === ':') {
+                pos++;
+                if (pos < tokens.length && isIdToken(tokens[pos])) pos++;
+            }
+        }
+    };
+
+    const parseBlock = (parentScope: ScopeDefaults): void => {
+        const myScopeId = ++scopeCounter;
+        const scope: ScopeDefaults = {
+            nodeImage: parentScope.nodeImage,
+            nodeLabelImages: [...parentScope.nodeLabelImages],
+            nodeExtraLabelImages: [...parentScope.nodeExtraLabelImages],
+            edgeLabelImages: [...parentScope.edgeLabelImages],
+            edgeExtraLabelImages: [...parentScope.edgeExtraLabelImages],
+        };
+        const scopeGraphLabels = { labelImages: [] as string[], extraLabelImages: [] as string[] };
+        graphLabelByScope.set(myScopeId, scopeGraphLabels);
+
+        const parseSubgraphExpr = (): boolean => {
+            if (tokens[pos]?.kind === 'ident' && tokens[pos].value.toLowerCase() === 'subgraph') {
+                pos++;
+                if (pos < tokens.length && isIdToken(tokens[pos]) && tokens[pos + 1]?.kind === 'punct' && tokens[pos + 1].value === '{') {
+                    pos++;
+                }
+            }
+            if (tokens[pos]?.kind === 'punct' && tokens[pos].value === '{') {
+                pos++;
+                parseBlock(scope);
+                return true;
+            }
+            return false;
+        };
+
+        while (pos < tokens.length) {
+            const tok = tokens[pos];
+            if (tok.kind === 'punct' && tok.value === '}') {
+                pos++;
+                return;
+            }
+            if (tok.kind === 'punct' && (tok.value === ';' || tok.value === ',')) {
+                pos++;
+                continue;
+            }
+            // Subgraph or anonymous block (possibly followed by edgeop `->` / `--`)
+            if ((tok.kind === 'ident' && tok.value.toLowerCase() === 'subgraph') || (tok.kind === 'punct' && tok.value === '{')) {
+                if (parseSubgraphExpr()) {
+                    if (tokens[pos]?.kind === 'edgeop') {
+                        while (tokens[pos]?.kind === 'edgeop') {
+                            pos++;
+                            if ((tokens[pos]?.kind === 'ident' && tokens[pos].value.toLowerCase() === 'subgraph') || (tokens[pos]?.kind === 'punct' && tokens[pos].value === '{')) {
+                                parseSubgraphExpr();
+                            } else if (isIdToken(tokens[pos])) {
+                                ensureNode(tokens[pos].value, scope);
+                                pos++;
+                                skipOptionalPort();
+                            }
+                        }
+                        const edgeAttrs = parseAttrLists();
+                        edgeImageSets.push([
+                            ...(edgeAttrs.labelImages ?? scope.edgeLabelImages),
+                            ...scope.edgeExtraLabelImages,
+                            ...edgeAttrs.extraLabelImages,
+                        ]);
+                    }
+                    continue;
+                }
+            }
+            // Default attribute statements: `node [...]`, `edge [...]`, `graph [...]`
+            if (tok.kind === 'ident' && tokens[pos + 1]?.kind === 'punct' && tokens[pos + 1].value === '[') {
+                const kw = tok.value.toLowerCase();
+                if (kw === 'node' || kw === 'edge' || kw === 'graph') {
+                    pos++;
+                    const attrs = parseAttrLists();
+                    if (kw === 'node') {
+                        if (attrs.image !== undefined) scope.nodeImage = attrs.image;
+                        if (attrs.labelImages !== undefined) scope.nodeLabelImages = attrs.labelImages;
+                        if (attrs.extraLabelImages.length > 0) scope.nodeExtraLabelImages = attrs.extraLabelImages;
+                    } else if (kw === 'edge') {
+                        if (attrs.labelImages !== undefined) scope.edgeLabelImages = attrs.labelImages;
+                        if (attrs.extraLabelImages.length > 0) scope.edgeExtraLabelImages = attrs.extraLabelImages;
+                    } else {
+                        if (attrs.labelImages !== undefined) scopeGraphLabels.labelImages = attrs.labelImages;
+                        if (attrs.extraLabelImages.length > 0) scopeGraphLabels.extraLabelImages.push(...attrs.extraLabelImages);
+                    }
+                    continue;
+                }
+            }
+            // Graph-level `id = value` assignment
+            if (isIdToken(tok) && tokens[pos + 1]?.kind === 'punct' && tokens[pos + 1].value === '=' && isIdToken(tokens[pos + 2])) {
+                const parsed: ParsedAttrs = { extraLabelImages: [] };
+                recordAttrAssignment(tok.value, tokens[pos + 2], parsed);
+                if (parsed.labelImages !== undefined) scopeGraphLabels.labelImages = parsed.labelImages;
+                if (parsed.extraLabelImages.length > 0) scopeGraphLabels.extraLabelImages.push(...parsed.extraLabelImages);
+                pos += 3;
+                continue;
+            }
+            // Node or Edge statement
+            if (isIdToken(tok)) {
+                const firstNodeId = tok.value;
+                pos++;
+                skipOptionalPort();
+                if (tokens[pos]?.kind === 'edgeop') {
+                    ensureNode(firstNodeId, scope);
+                    while (tokens[pos]?.kind === 'edgeop') {
+                        pos++;
+                        if ((tokens[pos]?.kind === 'ident' && tokens[pos].value.toLowerCase() === 'subgraph') || (tokens[pos]?.kind === 'punct' && tokens[pos].value === '{')) {
+                            parseSubgraphExpr();
+                        } else if (isIdToken(tokens[pos])) {
+                            ensureNode(tokens[pos].value, scope);
+                            pos++;
+                            skipOptionalPort();
+                        }
+                    }
+                    const edgeAttrs = parseAttrLists();
+                    edgeImageSets.push([
+                        ...(edgeAttrs.labelImages ?? scope.edgeLabelImages),
+                        ...scope.edgeExtraLabelImages,
+                        ...edgeAttrs.extraLabelImages,
+                    ]);
+                } else {
+                    const nodeEntry = ensureNode(firstNodeId, scope);
+                    const nodeAttrs = parseAttrLists();
+                    if (nodeAttrs.image !== undefined) nodeEntry.image = nodeAttrs.image;
+                    if (nodeAttrs.labelImages !== undefined) nodeEntry.labelImages = nodeAttrs.labelImages;
+                    if (nodeAttrs.extraLabelImages.length > 0) nodeEntry.extraLabelImages.push(...nodeAttrs.extraLabelImages);
+                }
+                continue;
+            }
+            pos++;
+        }
+    };
+
+    // Skip optional `[strict] (graph|digraph) [id]` prelude to the root `{` block.
+    const rootScope: ScopeDefaults = {
+        nodeImage: '',
+        nodeLabelImages: [],
+        nodeExtraLabelImages: [],
+        edgeLabelImages: [],
+        edgeExtraLabelImages: [],
+    };
+    const braceIdx = tokens.findIndex(t => t.kind === 'punct' && t.value === '{');
+    if (braceIdx >= 0) {
+        pos = braceIdx + 1;
+        parseBlock(rootScope);
+    } else {
+        // Fallback scan for partial/malformed snippets without a root `{ ... }` block.
+        for (let t = 0; t < tokens.length; t++) {
+            const tk = tokens[t];
+            if (tk.kind === 'html') {
+                extractHtmlLabelImageRefs(tk.raw ?? `<${tk.value}>`);
+            } else if (isIdToken(tk) && tk.value.toLowerCase() === 'image' && tokens[t + 1]?.kind === 'punct' && tokens[t + 1].value === '=' && isIdToken(tokens[t + 2])) {
+                const v = tokens[t + 2].value;
+                if (v.trim()) candidateRefs.add(v);
+                t += 2;
+            }
+        }
+    }
+
+    const requiredRefs = new Set<string>();
+    for (const node of nodes.values()) {
+        if (node.image.trim()) requiredRefs.add(node.image);
+        for (const r of node.labelImages) if (r.trim()) requiredRefs.add(r);
+        for (const r of node.extraLabelImages) if (r.trim()) requiredRefs.add(r);
+    }
+    for (const edgeRefs of edgeImageSets) {
+        for (const r of edgeRefs) if (r.trim()) requiredRefs.add(r);
+    }
+    for (const gl of graphLabelByScope.values()) {
+        for (const r of gl.labelImages) if (r.trim()) requiredRefs.add(r);
+        for (const r of gl.extraLabelImages) if (r.trim()) requiredRefs.add(r);
+    }
+    return {
+        candidateRefs: Array.from(candidateRefs),
+        requiredRefs: Array.from(requiredRefs),
+    };
+}
+
+/**
+ * Extracts unique `image="..."` attributes and HTML-like `<IMG SRC="...">` references from
+ * Graphviz DOT source with quote, HTML-label, and comment awareness (`/* ... *\/`, `// ...`,
+ * `# ...` lines) so prose inside quoted labels (e.g. `label="an image=foo.png text"`) is never
+ * misclassified as an image attribute (R46 F-03, R47 F-01, R61 W-F07).
+ */
+export function extractGraphvizImageRefs(src: string): string[] {
+    return analyzeGraphvizImageRefs(src).candidateRefs;
 }
 
 function decodeBase64PrefixBytes(b64: string, maxBytes: number): Uint8Array | null {
     try {
         const clean = b64.replace(/\s+/g, '');
-        const neededChars = Math.min(clean.length, Math.ceil(maxBytes / 3) * 4);
-        const slice = clean.slice(0, neededChars - (neededChars % 4));
+        const maxChars = Math.ceil(maxBytes / 3) * 4;
+        let slice: string;
+        if (clean.length <= maxChars) {
+            const rem = clean.length % 4;
+            slice = rem === 0 ? clean : clean + '='.repeat(4 - rem);
+        } else {
+            slice = clean.slice(0, maxChars - (maxChars % 4));
+        }
         if (!slice) return null;
         if (typeof atob === 'function') {
             const bin = atob(slice);
@@ -2666,11 +2964,20 @@ function decodeBase64PrefixBytes(b64: string, maxBytes: number): Uint8Array | nu
 }
 
 function parseDataUriImageDimensions(dataUri: string): { width: string; height: string } | null {
-    const match = /^data:image\/([a-z0-9.+-]+)(?:;[^,]*)?(;base64)?,([\s\S]*)$/i.exec(dataUri.trim());
-    if (!match) return null;
-    const subtype = match[1].toLowerCase();
-    const isBase64 = !!match[2];
-    const body = match[3];
+    // R61 W-F06: Split at the first comma and parse MIME parameters separately from `;base64`
+    // so a greedy parameter match never consumes `;base64` and falls back to 48x48px.
+    const trimmed = dataUri.trim();
+    const commaIdx = trimmed.indexOf(',');
+    if (commaIdx < 0) return null;
+    const header = trimmed.slice(0, commaIdx);
+    const body = trimmed.slice(commaIdx + 1);
+    const headerMatch = /^data:image\/([a-z0-9.+-]+)((?:;[^;]*)*)$/i.exec(header);
+    if (!headerMatch) return null;
+    const subtype = headerMatch[1].toLowerCase();
+    const params = headerMatch[2]
+        ? headerMatch[2].slice(1).split(';').map(p => p.trim().toLowerCase())
+        : [];
+    const isBase64 = params.length > 0 && params[params.length - 1] === 'base64';
     if (subtype === 'svg+xml') {
         try {
             const decoded = isBase64
@@ -3103,7 +3410,7 @@ async function executeGraphvizInWorker(
         if (!isSharedReusable) {
             try { worker.terminate(); } catch { /* ignore */ }
         }
-        throw new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`);
+        throw new GraphvizTimeoutError(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`);
     }
 
     if (isSharedReusable) {
@@ -3191,7 +3498,7 @@ async function executeGraphvizInWorker(
             if (settled) return;
             settled = true;
             cleanup(false);
-            reject(new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`));
+            reject(new GraphvizTimeoutError(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`));
         }, layoutTimeoutMs);
         livenessPoll = setInterval(() => {
             if (!settled && (!isCurrent() || signal?.aborted)) {
@@ -3221,7 +3528,7 @@ function raceWithGraphvizDeadline<T>(
         return Promise.reject(new GraphvizCancelledError());
     }
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        return Promise.reject(new Error('Graphviz layout timed out'));
+        return Promise.reject(new GraphvizTimeoutError('Graphviz layout timed out'));
     }
     return new Promise<T>((resolve, reject) => {
         let settled = false;
@@ -3246,7 +3553,7 @@ function raceWithGraphvizDeadline<T>(
             if (settled) return;
             settled = true;
             cleanup();
-            reject(new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`));
+            reject(new GraphvizTimeoutError(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`));
         }, timeoutMs);
 
         Promise.resolve()
@@ -3325,15 +3632,21 @@ export async function renderGraphvizDiagrams(
     const isStillActive = () => isCurrent() && !signal?.aborted;
     const initialBlockIndex = Math.max(0, options?.initialBlockIndex ?? 0);
 
-    const mountGraphvizError = async (pre: HTMLElement, detailMessage: string): Promise<boolean> => {
+    const mountGraphvizError = async (
+        pre: HTMLElement,
+        detailMessage: string,
+        errorOptions?: { isTimeout?: boolean }
+    ): Promise<boolean> => {
         if (!isStillActive()) return false;
         if (protectSelection && outputDiv && !await waitForSafeTargetsCommitExcludingBudget(() => [pre], isStillActive, extendGraphvizDeadline)) return false;
         if (!isStillActive() || !pre.isConnected) return true;
+        const isTimeout = errorOptions?.isTimeout === true;
         const lbl = rendererLabels();
         const errDiv = document.createElement('div');
-        errDiv.className = 'graphviz-error';
-        errDiv.innerHTML = `<div class="graphviz-error-title">${escapeHtml(lbl.graphvizError)}</div>` +
-            `<p class="graphviz-error-guidance">${escapeHtml(lbl.graphvizErrorGuidance)}</p>` +
+        errDiv.className = isTimeout ? 'graphviz-error graphviz-timeout-error' : 'graphviz-error';
+        if (isTimeout) errDiv.setAttribute('data-graphviz-failure', 'timeout');
+        errDiv.innerHTML = `<div class="graphviz-error-title">${escapeHtml(isTimeout ? lbl.graphvizTimeoutError : lbl.graphvizError)}</div>` +
+            `<p class="graphviz-error-guidance">${escapeHtml(isTimeout ? lbl.graphvizTimeoutGuidance : lbl.graphvizErrorGuidance)}</p>` +
             `<details class="graphviz-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>` +
             `<pre class="graphviz-error-message">${escapeHtml(detailMessage)}</pre></details>`;
         copySourceRange(pre, errDiv);
@@ -3374,22 +3687,25 @@ export async function renderGraphvizDiagrams(
         const remainingMs = renderDeadline - Date.now();
         if (remainingMs <= 0) {
             logToSwift('[Graphviz] Layout deadline exceeded');
-            if (!(await mountGraphvizError(pre, `Graphviz layout timed out after ${Math.round(totalBudgetMs)}ms`))) return;
+            if (!(await mountGraphvizError(pre, `Graphviz layout timed out after ${Math.round(totalBudgetMs)}ms`, { isTimeout: true }))) return;
             continue;
         }
         try {
-            // R46 F-03: Supply image geometry to Graphviz WASM whenever the DOT source references
-            // `image="..."` or `<IMG SRC="...">` so image-only nodes emit real `<image>` elements
-            // for downstream resolution and packaging, and surface an explicit error if an image
-            // cannot be represented.
-            const dotImageRefs = extractGraphvizImageRefs(src);
+            // R46 F-03, R61 W-F07/W-F08: Supply image geometry to Graphviz WASM for referenced
+            // images while distinguishing candidate registrations from effective required images
+            // so overridden/unused defaults never reject valid graphs.
+            const { candidateRefs: dotCandidateRefs, requiredRefs: dotRequiredRefs } = analyzeGraphvizImageRefs(src);
+            const requiredSet = new Set(dotRequiredRefs);
             let dotImages: Array<{ path: string; width: string; height: string }> | undefined;
-            if (dotImageRefs.length > 0) {
+            if (dotCandidateRefs.length > 0) {
                 dotImages = [];
-                for (const ref of dotImageRefs) {
+                for (const ref of dotCandidateRefs) {
                     const resolvedInfo = options?.resolveImage?.(ref);
                     if (resolvedInfo && !resolvedInfo.isSupported) {
-                        throw new Error(`Unsupported Graphviz image reference: ${ref}`);
+                        if (requiredSet.has(ref)) {
+                            throw new Error(`Unsupported Graphviz image reference: ${ref}`);
+                        }
+                        continue;
                     }
                     const resolvedUrl = resolvedInfo?.resolved ?? ref;
                     const dims = /^data:image\//i.test(resolvedUrl)
@@ -3445,8 +3761,8 @@ export async function renderGraphvizDiagrams(
                 if (!(await mountGraphvizError(pre, lbl.emptyGraphvizSource))) return;
                 continue;
             }
-            if (dotImageRefs.length > 0 && gvSvg.querySelectorAll('image').length === 0) {
-                throw new Error(`Graphviz layout omitted referenced image(s): ${dotImageRefs.join(', ')}`);
+            if (dotRequiredRefs.length > 0 && gvSvg.querySelectorAll('image').length === 0) {
+                throw new Error(`Graphviz layout omitted referenced image(s): ${dotRequiredRefs.join(', ')}`);
             }
             namespaceGraphvizSVGIds(gvSvg, reservedGraphvizIds);
             transferAuthoredDiagramAttributes(pre, block, wrapper);
@@ -3462,9 +3778,10 @@ export async function renderGraphvizDiagrams(
                 markRendererOwned(pre, 'error-node');
                 continue;
             }
+            const isTimeout = err instanceof GraphvizTimeoutError;
             const msg = err instanceof Error ? err.message : String(err);
-            logToSwift('[Graphviz] Render error');
-            if (!(await mountGraphvizError(pre, msg))) return;
+            logToSwift(isTimeout ? '[Graphviz] Layout timed out' : '[Graphviz] Render error');
+            if (!(await mountGraphvizError(pre, msg, { isTimeout }))) return;
         }
     }
 }
@@ -3549,6 +3866,9 @@ export async function renderTypstDiagrams(
             stageDeadline - Date.now()
         );
         if (!isStillActive()) return;
+        // R61 W-F14: Collect reserved document IDs lazily ONCE per render pass and update
+        // incrementally as each Typst SVG mounts so N headings + N formulas stays O(N).
+        let reservedTypstIds: Set<string> | null = null;
         for (const placeholder of typstPlaceholders) {
             if (!isStillActive()) return;
             const resolved = resolvePlaceholderSource(placeholder);
@@ -3592,8 +3912,13 @@ export async function renderTypstDiagrams(
                 const typstTemplate = document.createElement('template');
                 typstTemplate.innerHTML = rendered;
                 if (typstTemplate.content.querySelector('svg')) {
-                    const usedIds = collectReservedDocumentIds([outputDiv]);
-                    ensureUniqueSvgIds(typstTemplate.content, usedIds, `flux-typst-${++typstSvgIdCounter}`);
+                    if (reservedTypstIds === null) {
+                        const focusDialogForTypst = document.querySelector('body > section#diagram-focus[role="dialog"]');
+                        reservedTypstIds = collectReservedDocumentIds(
+                            focusDialogForTypst ? [outputDiv, focusDialogForTypst] : [outputDiv]
+                        );
+                    }
+                    ensureUniqueSvgIds(typstTemplate.content, reservedTypstIds, `flux-typst-${++typstSvgIdCounter}`);
                 }
                 block.appendChild(typstTemplate.content);
                 block.querySelectorAll('.typst-error').forEach(el => {

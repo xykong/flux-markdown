@@ -94,9 +94,26 @@ function normalizeSVGAnchors(fragment: DocumentFragment): void {
 }
 
 /**
+ * Decodes a local SVG fragment reference (`#...`) once via `decodeURIComponent` for ID lookup
+ * and remapping, rejecting non-local, whitespace-containing, empty, or malformed percent-encoded
+ * fragments (R61 W-F10).
+ */
+export function decodeLocalSVGFragmentId(rawHref: string): string | null {
+    if (!rawHref || !/^#[^\s#]+$/.test(rawHref)) return null;
+    const rawFrag = rawHref.slice(1);
+    try {
+        const decoded = decodeURIComponent(rawFrag);
+        return decoded.length > 0 ? decoded : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Validates inline document SVG `<use>` references strictly to unambiguous, cycle-free local
- * geometry defined inside the same enclosing `<svg>` root (W13-06). Never allows external URLs.
- * Returns true if any `<use>` element was dropped due to a missing, ambiguous, cyclic, or external target.
+ * geometry defined inside the same enclosing `<svg>` root (W13-06, R61 W-F10). Never allows
+ * external URLs. Returns true if any `<use>` element was dropped due to a missing, ambiguous,
+ * malformed, cyclic, or external target.
  */
 function validateLocalSVGUseReferences(fragment: DocumentFragment): boolean {
     let removedAny = false;
@@ -117,16 +134,16 @@ function validateLocalSVGUseReferences(fragment: DocumentFragment): boolean {
             const rawHref = hasHref
                 ? node.getAttribute('href')
                 : (node.getAttributeNS(XLINK_NS, 'href') ?? node.getAttribute('xlink:href'));
-            // Reject any extra non-local href attribute regardless of precedence.
+            // Reject any extra non-local or malformed href attribute regardless of precedence.
             const allHrefs = Array.from(node.attributes)
                 .filter(attr => attr.localName === 'href')
                 .map(attr => attr.value);
-            if (!rawHref || !/^#[^\s#]+$/.test(rawHref) || allHrefs.some(v => !/^#[^\s#]+$/.test(v))) {
+            const targetId = rawHref ? decodeLocalSVGFragmentId(rawHref) : null;
+            if (!rawHref || targetId === null || allHrefs.some(v => decodeLocalSVGFragmentId(v) === null)) {
                 node.remove();
                 removedAny = true;
                 continue;
             }
-            const targetId = rawHref.slice(1);
             if (idCounts.get(targetId) !== 1) {
                 node.remove();
                 removedAny = true;
@@ -148,8 +165,8 @@ function validateLocalSVGUseReferences(fragment: DocumentFragment): boolean {
                 const nextRef = current.hasAttribute('href')
                     ? current.getAttribute('href')
                     : (current.getAttributeNS(XLINK_NS, 'href') ?? current.getAttribute('xlink:href'));
-                if (!nextRef || !/^#[^\s#]+$/.test(nextRef)) { validChain = false; break; }
-                const nextId = nextRef.slice(1);
+                const nextId = nextRef ? decodeLocalSVGFragmentId(nextRef) : null;
+                if (nextId === null) { validChain = false; break; }
                 if (idCounts.get(nextId) !== 1) { validChain = false; break; }
                 const nextEl = byId.get(nextId);
                 if (!nextEl || nextEl.contains(current)) { validChain = false; break; }
@@ -178,8 +195,19 @@ function validateLocalSVGUseReferences(fragment: DocumentFragment): boolean {
 
 const SVG_URL_REF_ATTRS = [
     'fill', 'stroke', 'clip-path', 'mask', 'filter',
-    'marker-start', 'marker-mid', 'marker-end', 'shape-inside', 'offset-path',
+    'marker-start', 'marker-mid', 'marker-end', 'shape-inside', 'offset-path', 'cursor',
 ];
+
+export const SVG_ARIA_IDREF_ATTRS = new Set([
+    'aria-labelledby',
+    'aria-describedby',
+    'aria-controls',
+    'aria-owns',
+    'aria-flowto',
+    'aria-activedescendant',
+    'aria-details',
+    'aria-errormessage',
+]);
 
 let domClobberProbeForm: HTMLFormElement | null | undefined;
 let svgSafeIdCounter = 0;
@@ -193,19 +221,311 @@ function isDomClobberingSVGId(id: string): boolean {
 }
 
 function rewriteUrlFragments(value: string, renameMap: ReadonlyMap<string, string>): string {
-    return value.replace(/url\(\s*(['"]?)#([^\s)'"]+)\1\s*\)/gi, (match, quote: string, id: string) => {
-        const mapped = renameMap.get(id);
+    return value.replace(/url\(\s*(['"]?)#([^\s)'"]+)\1\s*\)/gi, (match, quote: string, rawId: string) => {
+        let lookup = rawId;
+        try { lookup = decodeURIComponent(rawId); } catch { /* keep raw */ }
+        const mapped = renameMap.get(lookup) ?? renameMap.get(rawId);
         return mapped ? `url(${quote}#${mapped}${quote})` : match;
     });
+}
+
+const CSS_GROUP_AT_RULES = new Set([
+    'media', 'supports', 'layer', 'container', 'document', 'scope', 'starting-style',
+]);
+
+function readCssEscapedIdent(css: string, start: number): { decoded: string; nextPos: number; invalid: boolean } {
+    const len = css.length;
+    let i = start;
+    let decoded = '';
+    while (i < len) {
+        const ch = css[i];
+        if (ch === '\\') {
+            if (i + 1 >= len || css[i + 1] === '\n' || css[i + 1] === '\r' || css[i + 1] === '\f') {
+                return { decoded, nextPos: i, invalid: true };
+            }
+            const hexMatch = /^([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?/.exec(css.slice(i + 1));
+            if (hexMatch) {
+                const cp = parseInt(hexMatch[1], 16);
+                if (!Number.isFinite(cp) || cp === 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                    return { decoded, nextPos: i + 1 + hexMatch[0].length, invalid: true };
+                }
+                decoded += String.fromCodePoint(cp);
+                i += 1 + hexMatch[0].length;
+                continue;
+            }
+            const cp = css.codePointAt(i + 1)!;
+            const sym = String.fromCodePoint(cp);
+            decoded += sym;
+            i += 1 + sym.length;
+            continue;
+        }
+        const cp = css.codePointAt(i)!;
+        if (
+            (cp >= 0x30 && cp <= 0x39)
+            || (cp >= 0x41 && cp <= 0x5A)
+            || (cp >= 0x61 && cp <= 0x7A)
+            || cp === 0x2D
+            || cp === 0x5F
+            || cp >= 0x80
+        ) {
+            const sym = String.fromCodePoint(cp);
+            decoded += sym;
+            i += sym.length;
+            continue;
+        }
+        break;
+    }
+    return { decoded, nextPos: i, invalid: false };
+}
+
+function unescapeCssStringContent(raw: string): { decoded: string; invalid: boolean } {
+    let decoded = '';
+    for (let i = 0; i < raw.length;) {
+        if (raw[i] !== '\\') {
+            decoded += raw[i++];
+            continue;
+        }
+        if (i + 1 >= raw.length) return { decoded, invalid: true };
+        if (raw[i + 1] === '\n' || raw[i + 1] === '\f') {
+            i += 2;
+            continue;
+        }
+        if (raw[i + 1] === '\r') {
+            i += (raw[i + 2] === '\n') ? 3 : 2;
+            continue;
+        }
+        const hexMatch = /^([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?/.exec(raw.slice(i + 1));
+        if (hexMatch) {
+            const cp = parseInt(hexMatch[1], 16);
+            if (!Number.isFinite(cp) || cp === 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                return { decoded, invalid: true };
+            }
+            decoded += String.fromCodePoint(cp);
+            i += 1 + hexMatch[0].length;
+            continue;
+        }
+        const cp = raw.codePointAt(i + 1)!;
+        const sym = String.fromCodePoint(cp);
+        decoded += sym;
+        i += 1 + sym.length;
+    }
+    return { decoded, invalid: false };
+}
+
+/**
+ * Rewrites SVG `<style>` CSS `#id` selectors, `[id="..."]` attribute selectors, and local
+ * `url(#id)` references according to `renameMap` without mutating `#hex` color literals inside
+ * declaration blocks. Reports `unrewritable: true` when an ID selector/attribute rule or CSS
+ * construct cannot be rewritten faithfully (R61 W-F09).
+ */
+export function rewriteSvgStylesheetIds(
+    css: string,
+    renameMap: ReadonlyMap<string, string>
+): { css: string; unrewritable: boolean } {
+    if (!css || renameMap.size === 0) return { css, unrewritable: false };
+    const len = css.length;
+    const out: string[] = [];
+    const blockStack: Array<'group' | 'decl'> = [];
+    let currentAtRule = '';
+    let unrewritable = false;
+    let i = 0;
+
+    const inSelectorContext = (): boolean =>
+        blockStack.length === 0 || blockStack[blockStack.length - 1] === 'group';
+
+    const matchesRenamedAttrOp = (op: string, val: string, caseInsensitive: boolean): boolean => {
+        const needle = caseInsensitive ? val.toLowerCase() : val;
+        for (const oldId of renameMap.keys()) {
+            const hay = caseInsensitive ? oldId.toLowerCase() : oldId;
+            if (op === '=' && hay === needle) return true;
+            if (op === '^=' && needle.length > 0 && hay.startsWith(needle)) return true;
+            if (op === '$=' && needle.length > 0 && hay.endsWith(needle)) return true;
+            if (op === '*=' && needle.length > 0 && hay.includes(needle)) return true;
+            if (op === '~=' && needle.length > 0 && hay.split(/\s+/).includes(needle)) return true;
+            if (op === '|=' && (hay === needle || hay.startsWith(`${needle}-`))) return true;
+        }
+        return false;
+    };
+
+    while (i < len) {
+        const ch = css[i];
+        // CSS comments
+        if (ch === '/' && css[i + 1] === '*') {
+            const end = css.indexOf('*/', i + 2);
+            if (end < 0) {
+                unrewritable = true;
+                out.push(css.slice(i));
+                break;
+            }
+            out.push(css.slice(i, end + 2));
+            i = end + 2;
+            continue;
+        }
+        // CSS quoted strings
+        if (ch === '"' || ch === "'") {
+            let j = i + 1;
+            let closed = false;
+            while (j < len) {
+                if (css[j] === '\\') { j += 2; continue; }
+                if (css[j] === ch) { j++; closed = true; break; }
+                j++;
+            }
+            if (!closed) unrewritable = true;
+            out.push(css.slice(i, j));
+            i = j;
+            continue;
+        }
+        if (ch === '{') {
+            if (inSelectorContext()) {
+                blockStack.push(CSS_GROUP_AT_RULES.has(currentAtRule) ? 'group' : 'decl');
+            } else {
+                // Nested rule block inside a declaration block (CSS nesting): cannot safely
+                // guarantee `#id` selectors inside nested rules were rewritten.
+                unrewritable = true;
+                blockStack.push('decl');
+            }
+            currentAtRule = '';
+            out.push(ch);
+            i++;
+            continue;
+        }
+        if (ch === '}') {
+            if (blockStack.length > 0) blockStack.pop();
+            currentAtRule = '';
+            out.push(ch);
+            i++;
+            continue;
+        }
+        if (ch === ';') {
+            currentAtRule = '';
+            out.push(ch);
+            i++;
+            continue;
+        }
+        if (inSelectorContext()) {
+            if (ch === '@') {
+                const ident = readCssEscapedIdent(css, i + 1);
+                currentAtRule = ident.decoded.toLowerCase();
+                out.push(css.slice(i, ident.nextPos));
+                i = ident.nextPos;
+                continue;
+            }
+            if (ch === '#') {
+                const ident = readCssEscapedIdent(css, i + 1);
+                if (ident.invalid) {
+                    unrewritable = true;
+                    out.push(css.slice(i, Math.max(i + 1, ident.nextPos)));
+                    i = Math.max(i + 1, ident.nextPos);
+                    continue;
+                }
+                const mapped = ident.decoded ? renameMap.get(ident.decoded) : undefined;
+                if (mapped) {
+                    out.push(`#${mapped}`);
+                } else {
+                    out.push(css.slice(i, ident.nextPos));
+                }
+                i = ident.nextPos;
+                continue;
+            }
+            if (ch === '[') {
+                // Parse attribute selector `[ ... ]` in selector context.
+                let j = i + 1;
+                let strQuote: '"' | "'" | '' = '';
+                while (j < len) {
+                    const c = css[j];
+                    if (strQuote) {
+                        if (c === '\\') { j += 2; continue; }
+                        if (c === strQuote) strQuote = '';
+                        j++;
+                        continue;
+                    }
+                    if (c === '"' || c === "'") { strQuote = c; j++; continue; }
+                    if (c === ']') break;
+                    j++;
+                }
+                if (j >= len) {
+                    unrewritable = true;
+                    out.push(css.slice(i));
+                    break;
+                }
+                const rawAttrSelector = css.slice(i, j + 1);
+                const inner = css.slice(i + 1, j).trim();
+                const attrMatch = /^(?:([A-Za-z0-9_*-]*)\|)?([A-Za-z_-][A-Za-z0-9_-]*)(?:\s*([~|^$*]?=)\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s\]"'=<>`]+))(?:\s+([iIsS]))?)?$/s.exec(inner);
+                if (attrMatch && attrMatch[2].toLowerCase() === 'id') {
+                    const nsPrefix = attrMatch[1] !== undefined ? `${attrMatch[1]}|` : '';
+                    const op = attrMatch[3];
+                    if (op) {
+                        const rawVal = attrMatch[4] ?? attrMatch[5] ?? attrMatch[6] ?? '';
+                        const isQuoted = attrMatch[4] !== undefined || attrMatch[5] !== undefined;
+                        const parsedVal = isQuoted
+                            ? unescapeCssStringContent(rawVal)
+                            : readCssEscapedIdent(rawVal, 0);
+                        const caseInsensitive = attrMatch[7]?.toLowerCase() === 'i';
+                        if (parsedVal.invalid) {
+                            unrewritable = true;
+                            out.push(rawAttrSelector);
+                        } else if (op === '=' && !caseInsensitive) {
+                            const mapped = renameMap.get(parsedVal.decoded);
+                            out.push(mapped ? `[${nsPrefix}id="${mapped}"]` : rawAttrSelector);
+                        } else {
+                            if (matchesRenamedAttrOp(op, parsedVal.decoded, caseInsensitive)) {
+                                unrewritable = true;
+                            }
+                            out.push(rawAttrSelector);
+                        }
+                    } else {
+                        out.push(rawAttrSelector);
+                    }
+                } else {
+                    out.push(rawAttrSelector);
+                }
+                i = j + 1;
+                continue;
+            }
+            out.push(ch);
+            i++;
+            continue;
+        }
+        // Declaration context: rewrite `url(#...)` references while preserving `#hex` color literals.
+        if ((ch === 'u' || ch === 'U') && /^url\s*\(/i.test(css.slice(i, i + 12))) {
+            const openParen = css.indexOf('(', i);
+            let j = openParen + 1;
+            let strQuote: '"' | "'" | '' = '';
+            while (j < len) {
+                const c = css[j];
+                if (strQuote) {
+                    if (c === '\\') { j += 2; continue; }
+                    if (c === strQuote) strQuote = '';
+                    j++;
+                    continue;
+                }
+                if (c === '"' || c === "'") { strQuote = c; j++; continue; }
+                if (c === ')') { j++; break; }
+                j++;
+            }
+            const urlExpr = css.slice(i, j);
+            out.push(rewriteUrlFragments(urlExpr, renameMap));
+            i = j;
+            continue;
+        }
+        out.push(ch);
+        i++;
+    }
+    return { css: out.join(''), unrewritable };
 }
 
 /**
  * Renames unique SVG-local IDs that collide with DOMPurify's DOM-clobbering blocklist (such as
  * `id="title"` or `id="body"`) to safe, collision-free local IDs and updates matching in-SVG
- * `href`/`xlink:href` and `url(#...)` references before DOMPurify runs (R60 W-F03).
+ * `href`/`xlink:href`, `url(#...)`, `<style>` CSS selectors/URLs, and ARIA ID-reference lists
+ * before DOMPurify runs (R60 W-F03, R61 W-F09, R61 W-F10).
  */
-function rewriteClobberingLocalSVGIds(root: ParentNode, viewIdMap?: Map<string, string>): boolean {
+function rewriteClobberingLocalSVGIds(
+    root: ParentNode,
+    viewIdMap?: Map<string, string>
+): { rewritten: boolean; unrewritableIdReferences: boolean } {
     let rewritten = false;
+    let unrewritableIdReferences = false;
     const svgs = Array.from(root.querySelectorAll('svg'));
     for (const svg of svgs) {
         if (svg.parentElement?.closest('svg')) continue;
@@ -238,20 +558,39 @@ function rewriteClobberingLocalSVGIds(root: ParentNode, viewIdMap?: Map<string, 
         rewritten = true;
         const allNodes = [svg, ...Array.from(svg.querySelectorAll('*'))];
         for (const el of allNodes) {
+            if (el.localName.toLowerCase() === 'style' && el.textContent) {
+                const res = rewriteSvgStylesheetIds(el.textContent, renameMap);
+                if (res.unrewritable) unrewritableIdReferences = true;
+                if (res.css !== el.textContent) {
+                    el.textContent = res.css;
+                }
+            }
             for (const attr of Array.from(el.attributes)) {
                 const lname = attr.localName.toLowerCase();
                 if (lname === 'href') {
                     const val = attr.value.trim();
-                    if (val.startsWith('#') && val.length > 1) {
-                        const mapped = renameMap.get(val.slice(1));
-                        if (mapped) {
-                            if (attr.namespaceURI === XLINK_NS) {
-                                el.setAttributeNS(XLINK_NS, attr.name, `#${mapped}`);
-                            } else {
-                                el.setAttribute(attr.name, `#${mapped}`);
-                            }
+                    const decoded = decodeLocalSVGFragmentId(val);
+                    const mapped = decoded !== null ? renameMap.get(decoded) : undefined;
+                    if (mapped) {
+                        if (attr.namespaceURI === XLINK_NS) {
+                            el.setAttributeNS(XLINK_NS, attr.name, `#${mapped}`);
+                        } else {
+                            el.setAttribute(attr.name, `#${mapped}`);
                         }
                     }
+                } else if (SVG_ARIA_IDREF_ATTRS.has(lname)) {
+                    const tokens = attr.value.split(/(\s+)/);
+                    let changed = false;
+                    const updated = tokens.map(tok => {
+                        if (!tok || /^\s+$/.test(tok)) return tok;
+                        const mapped = renameMap.get(tok);
+                        if (mapped) {
+                            changed = true;
+                            return mapped;
+                        }
+                        return tok;
+                    }).join('');
+                    if (changed) el.setAttribute(attr.name, updated);
                 } else if (lname === 'style' || SVG_URL_REF_ATTRS.includes(lname)) {
                     if (attr.value.includes('#')) {
                         const updated = rewriteUrlFragments(attr.value, renameMap);
@@ -259,11 +598,19 @@ function rewriteClobberingLocalSVGIds(root: ParentNode, viewIdMap?: Map<string, 
                             el.setAttribute(attr.name, updated);
                         }
                     }
+                } else if (lname === 'begin' || lname === 'end') {
+                    for (const oldId of renameMap.keys()) {
+                        const escaped = oldId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                        if (new RegExp(`(?:^|[;\\s])${escaped}\\.`, 'i').test(attr.value)) {
+                            unrewritableIdReferences = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
-    return rewritten;
+    return { rewritten, unrewritableIdReferences };
 }
 
 function preprocessSVGClobberingIdsInHTML(html: string): string {
@@ -272,7 +619,7 @@ function preprocessSVGClobberingIdsInHTML(html: string): string {
     }
     const tpl = document.createElement('template');
     tpl.innerHTML = html;
-    return rewriteClobberingLocalSVGIds(tpl.content) ? tpl.innerHTML : html;
+    return rewriteClobberingLocalSVGIds(tpl.content).rewritten ? tpl.innerHTML : html;
 }
 
 const documentPolicy = {
@@ -387,6 +734,7 @@ export function sanitizeDetachedSVGDocument(xml: string): {
     svg: SVGSVGElement;
     viewIdMap: Map<string, string>;
     lostUseTargets: boolean;
+    unrewritableIdReferences: boolean;
 } | null {
     const xmlDoc = new DOMParser().parseFromString(xml, 'image/svg+xml');
     if (xmlDoc.querySelector('parsererror') || xmlDoc.documentElement.localName !== 'svg') {
@@ -394,7 +742,7 @@ export function sanitizeDetachedSVGDocument(xml: string): {
     }
     const viewIdMap = new Map<string, string>();
     const preUseCount = xmlDoc.querySelectorAll('use').length;
-    rewriteClobberingLocalSVGIds(xmlDoc, viewIdMap);
+    const { unrewritableIdReferences } = rewriteClobberingLocalSVGIds(xmlDoc, viewIdMap);
     const serialized = new XMLSerializer().serializeToString(xmlDoc.documentElement);
     const fragment = DOMPurify.sanitize(serialized, diagramPolicy) ?? document.createDocumentFragment();
     const removedInvalidUse = validateLocalSVGUseReferences(fragment);
@@ -408,6 +756,7 @@ export function sanitizeDetachedSVGDocument(xml: string): {
         svg: rootSvg as unknown as SVGSVGElement,
         viewIdMap,
         lostUseTargets: removedInvalidUse || (preUseCount > 0 && postUseCount < preUseCount),
+        unrewritableIdReferences,
     };
 }
 

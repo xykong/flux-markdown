@@ -107,16 +107,29 @@ converter.escape = (text: string): string => {
     return out;
 };
 
+export interface RelocatedFootnoteSpan {
+    start: number;
+    end: number;
+    nestedInContainer?: boolean;
+}
+
 /** The text each root shows, and the file line just before its first line (non-zero for a tail window). */
-const renderedSource = new WeakMap<Element, { text: string; firstLine: number; hasReferences: boolean; requireOwnedSourceRange: boolean }>();
+const renderedSource = new WeakMap<Element, {
+    text: string;
+    firstLine: number;
+    hasReferences: boolean;
+    requireOwnedSourceRange: boolean;
+    relocatedFootnoteSpans: readonly RelocatedFootnoteSpan[];
+}>();
 export function rememberRenderedSource(
     root: Element,
     text: string,
     firstLine: number,
     hasReferences = false,
-    requireOwnedSourceRange = false
+    requireOwnedSourceRange = false,
+    relocatedFootnoteSpans: readonly RelocatedFootnoteSpan[] = []
 ): void {
-    renderedSource.set(root, { text, firstLine, hasReferences, requireOwnedSourceRange });
+    renderedSource.set(root, { text, firstLine, hasReferences, requireOwnedSourceRange, relocatedFootnoteSpans });
 }
 export function clearRenderedSource(root: Element): void {
     renderedSource.delete(root);
@@ -555,6 +568,45 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
         return blockLines.slice(0, lastNonBlank).join('\n');
     }
 
+    // R61 W-F03: Collect all relocated named footnote definition source line spans (both from the
+    // parser record, covering unreferenced definitions, and from rendered footnote items) so
+    // full-container raw source reuse never leaks unselected relocated definitions or duplicates
+    // them on Select All.
+    let cachedRelocatedFootnoteSpans: RelocatedFootnoteSpan[] | null = null;
+    const getRelocatedFootnoteSpans = (): readonly RelocatedFootnoteSpan[] => {
+        if (cachedRelocatedFootnoteSpans !== null) return cachedRelocatedFootnoteSpans;
+        const spans: RelocatedFootnoteSpan[] = [];
+        if (rendered?.relocatedFootnoteSpans.length) {
+            for (const s of rendered.relocatedFootnoteSpans) {
+                if (Number.isInteger(s.start) && Number.isInteger(s.end) && s.end >= s.start) {
+                    spans.push(s);
+                }
+            }
+        }
+        ensureFootnoteIndex();
+        for (const item of footnoteItemById.values()) {
+            if (item.getAttribute('data-footnote-inline') === 'true') continue;
+            let minStart = Number.POSITIVE_INFINITY;
+            let maxEnd = 0;
+            const candidates: Element[] = item.hasAttribute('data-source-line')
+                ? [item]
+                : Array.from(item.querySelectorAll('[data-source-line]'));
+            for (const el of candidates) {
+                const s = Number(el.getAttribute('data-source-line'));
+                const e = Number(el.getAttribute('data-source-line-end') || s);
+                if (Number.isInteger(s) && Number.isInteger(e) && s > (rendered?.firstLine ?? 0) && e >= s) {
+                    if (s < minStart) minStart = s;
+                    if (e > maxEnd) maxEnd = e;
+                }
+            }
+            if (Number.isFinite(minStart) && maxEnd >= minStart) {
+                spans.push({ start: minStart, end: maxEnd });
+            }
+        }
+        cachedRelocatedFootnoteSpans = spans;
+        return spans;
+    };
+
     /** The source lines of a whole top-level block, which keep its exact Markdown. Memoized per call (WR-09). */
     const blockSourceCache = new WeakMap<Element, string | null>();
     function blockSource(node: Element): string | undefined {
@@ -568,6 +620,13 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
             if (rendered.requireOwnedSourceRange && !isRendererOwned(node, 'source-range')) return undefined;
             const start = Number(node.getAttribute('data-source-line')), end = Number(node.getAttribute('data-source-line-end'));
             if (!Number.isInteger(start) || !Number.isInteger(end) || start <= rendered.firstLine || end < start || end - rendered.firstLine > lines.length) return undefined;
+            // R61 W-F03: Bypass raw source restoration when any relocated footnote definition overlaps
+            // this container's source line span (e.g. a footnote defined inside a blockquote or list).
+            for (const fnSpan of getRelocatedFootnoteSpans()) {
+                if (fnSpan.start <= end && fnSpan.end >= start) {
+                    return undefined;
+                }
+            }
             // If multiple sibling top-level elements share the same source range (e.g. a multi-root HTML block),
             // do not attribute the entire multi-element source range to a single element.
             const parent = node.parentElement;
@@ -798,8 +857,21 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
                                 if (rawFn) {
                                     // Apply the same hidden-descendant, pre-coverage, and external-reference
                                     // eligibility checks as `blockSource` before restoring raw footnote lines (W9-05, W22-26).
+                                    // R61 W-F03: Also convert from DOM when the footnote definition originally
+                                    // lived inside a container (e.g. `> [^x]: ...` or nested list) so container
+                                    // markers are never copied into a standalone footnote definition.
+                                    const fnLabel = item.getAttribute('data-footnote-label') ?? '';
+                                    const escapedFnLabel = fnLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                                    const hasTopLevelHeader = fnLabel.length > 0
+                                        ? new RegExp(`^ {0,3}\\[\\^${escapedFnLabel}\\]:`).test(rawFn)
+                                        : /^ {0,3}\[\^[^\s\]]+\]:/.test(rawFn);
+                                    const nestedInContainer = rendered.relocatedFootnoteSpans.some(
+                                        s => s.nestedInContainer === true && s.start <= span.end && s.end >= span.start
+                                    );
                                     const preFullySelected = Array.from(item.querySelectorAll('pre')).every(pre => whollyPre(pre));
-                                    const mustConvertFromDom = hasAuthoredHiddenDescendant(item)
+                                    const mustConvertFromDom = nestedInContainer
+                                        || !hasTopLevelHeader
+                                        || hasAuthoredHiddenDescendant(item)
                                         || !preFullySelected
                                         || hasExternalReferenceDependency(item, rawFn);
                                     if (mustConvertFromDom) {
@@ -889,7 +961,14 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
                             const clonedPart = clone(tChild, true);
                             if (clonedPart) titleClone.append(clonedPart);
                         }
-                        visibleCustomTitle = blockPlainText(titleClone).replace(/\s+/g, ' ').trim();
+                        // R61 W-F15: Escape HTML-sensitive characters in the reconstructed visible
+                        // alert title so literal tags (e.g. `Custom <client>`) survive re-rendering.
+                        visibleCustomTitle = blockPlainText(titleClone)
+                            .replace(/\s+/g, ' ')
+                            .trim()
+                            .replace(/&/g, '&amp;')
+                            .replace(/</g, '&lt;')
+                            .replace(/>/g, '&gt;');
                     }
                     continue;
                 }
