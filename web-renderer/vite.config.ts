@@ -22,6 +22,14 @@ export default defineConfig({
       },
     },
   ],
+  worker: {
+    format: 'iife',
+    rollupOptions: {
+      output: {
+        inlineDynamicImports: true,
+      },
+    },
+  },
   build: {
     manifest: true,
     target: 'safari14',

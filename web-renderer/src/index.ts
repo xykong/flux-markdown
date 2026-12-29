@@ -2299,7 +2299,11 @@ function restorePublishedSurface(
                     }
                     committedThemeRevision = myThemeRev;
                     lastCommittedTheme = targetTheme;
+                    lastThemeReconcileFailed = false;
+                    renderFailedOnlyDueToTheme = false;
                     if (followSnapshot) followSnapshot.renderedTheme = targetTheme;
+                } else if (outcome === 'failed' && isCurrent()) {
+                    lastThemeReconcileFailed = true;
                 }
                 if (isCurrent()) {
                     rearmPreservedSearch(myThemeRev);
@@ -2308,6 +2312,8 @@ function restorePublishedSurface(
         } else {
             committedThemeRevision = themeRevision;
             lastCommittedTheme = activeTheme;
+            lastThemeReconcileFailed = false;
+            renderFailedOnlyDueToTheme = false;
             currentThemeRefreshOwnerRender = null;
             currentThemeRefresh = Promise.resolve();
             currentThemeRefreshGen = restoredGen;
@@ -2349,6 +2355,8 @@ function abortStaleExportWaits(): void {
 let lastTsvLimited = false;
 let lastTsvTruncated = false;
 let lastFrontMatterTruncated = false;
+let lastThemeReconcileFailed = false;
+let renderFailedOnlyDueToTheme = false;
 
 window.lastRenderStatus = (): RenderStatusSnapshot => ({
     status: renderStatus,
@@ -2359,6 +2367,8 @@ window.lastRenderStatus = (): RenderStatusSnapshot => ({
     tsvLimited: lastTsvLimited,
     tsvTruncated: lastTsvTruncated,
     frontMatterTruncated: lastFrontMatterTruncated,
+    themePending: committedThemeRevision !== themeRevision,
+    themeError: lastThemeReconcileFailed,
 });
 
 function cancelUnpromotedDeferredRender(pending: PendingDeferredRender): void {
@@ -2661,7 +2671,10 @@ window.waitForRenderComplete = async () => {
         throw new Error('Document changed during export');
     }
     if (currentRenderStatus() === 'failed') {
-        throw new Error('Document rendering failed');
+        throw new Error(lastThemeReconcileFailed ? 'Diagram theme refresh failed' : 'Document rendering failed');
+    }
+    if (lastThemeReconcileFailed) {
+        throw new Error('Diagram theme refresh failed');
     }
     if (currentRenderStatus() !== 'completed' || completedRenderGeneration !== generation) {
         throw new Error('Document rendering did not complete');
@@ -4223,6 +4236,8 @@ async function renderMarkdownImpl(
         renderSignal = activeRenderAbort.signal;
         abortStaleExportWaits();
         renderStatus = 'pending';
+        lastThemeReconcileFailed = false;
+        renderFailedOnlyDueToTheme = false;
         renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
         renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
         if (protectSelection) {
@@ -4353,6 +4368,8 @@ async function renderMarkdownImpl(
             localIdentity: documentIdentity,
         });
         renderStatus = 'pending';
+        lastThemeReconcileFailed = false;
+        renderFailedOnlyDueToTheme = false;
         renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
         renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
     };
@@ -5670,7 +5687,10 @@ async function renderMarkdownImpl(
 
         if (mermaidBlocks.length > 0) {
             logToSwift(`[renderMarkdown:${callId}] MERMAID START count=${mermaidBlocks.length}`);
-            await renderMermaidDiagrams(roots, outputDiv, mermaidTheme, protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted, { onlyRegisteredHosts: true });
+            await renderMermaidDiagrams(roots, outputDiv, mermaidTheme, protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted, {
+                onlyRegisteredHosts: true,
+                signal: renderSignal,
+            });
             if (!isCurrent()) return;
             logToSwift(`[renderMarkdown:${callId}] MERMAID COMPLETE`);
         }
@@ -5785,9 +5805,20 @@ async function renderMarkdownImpl(
                 || !!(focusedHost && hasRegisteredThemeDiagramsIn(focusedHost));
             updateDiagramThemeRefreshCache(options, hasThemeDiagrams);
         }
-        if (!themeReconcileFailed && renderedDiagramThemeRev === themeRevision) {
+        if (themeReconcileFailed) {
+            lastThemeReconcileFailed = true;
+            renderFailedOnlyDueToTheme = true;
+            renderStatus = 'failed';
+            renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
+            renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
+            logToSwift(`[renderMarkdown:${callId}] COMPLETE WITH THEME RECONCILE FAILURE`);
+            return;
+        }
+        if (renderedDiagramThemeRev === themeRevision) {
             committedThemeRevision = themeRevision;
             lastCommittedTheme = activeTheme;
+            lastThemeReconcileFailed = false;
+            renderFailedOnlyDueToTheme = false;
         }
         completedRenderGeneration = callId;
         renderStatus = 'completed';
@@ -6213,6 +6244,12 @@ window.updateTheme = function (theme: string) {
                 // onto the new theme revision so it is never silently cancelled (W16-14).
                 committedThemeRevision = myThemeRev;
                 lastCommittedTheme = activeTheme;
+                lastThemeReconcileFailed = false;
+                if (renderFailedOnlyDueToTheme && gen === renderGeneration) {
+                    renderFailedOnlyDueToTheme = false;
+                    completedRenderGeneration = gen;
+                    renderStatus = 'completed';
+                }
                 currentThemeRefresh = Promise.resolve();
                 if (followSnapshot) followSnapshot.renderedTheme = activeTheme;
                 if (deferredSearchRefresh && deferredSearchRefresh.generation === gen && deferredSearchRefresh.feedbackEpoch === feedbackEpoch) {
@@ -6268,7 +6305,15 @@ window.updateTheme = function (theme: string) {
                     }
                     committedThemeRevision = myThemeRev;
                     lastCommittedTheme = activeTheme;
+                    lastThemeReconcileFailed = false;
+                    if (renderFailedOnlyDueToTheme && gen === renderGeneration) {
+                        renderFailedOnlyDueToTheme = false;
+                        completedRenderGeneration = gen;
+                        renderStatus = 'completed';
+                    }
                     if (followSnapshot) followSnapshot.renderedTheme = activeTheme;
+                } else if (outcome === 'failed' && isCurrent()) {
+                    lastThemeReconcileFailed = true;
                 }
                 // Run selection-sensitive Find refresh independently AFTER resolving currentThemeRefresh
                 // so an unrelated text selection never blocks or times out export readiness (W15-09, W15-10).
@@ -6288,6 +6333,8 @@ window.updateTheme = function (theme: string) {
     } else {
         committedThemeRevision = myThemeRev;
         lastCommittedTheme = activeTheme;
+        lastThemeReconcileFailed = false;
+        renderFailedOnlyDueToTheme = false;
         currentThemeRefreshOwnerRender = null;
         currentThemeRefresh = Promise.resolve();
         currentThemeRefreshGen = renderGeneration;

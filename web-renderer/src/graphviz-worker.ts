@@ -16,6 +16,7 @@ interface GraphvizWorkerResponse {
     ok: boolean;
     svg?: string;
     error?: string;
+    errorKind?: 'load' | 'render';
 }
 
 type LoadedGraphviz = {
@@ -45,15 +46,21 @@ const workerScope = self as unknown as {
 workerScope.onmessage = (event: MessageEvent<GraphvizWorkerRequest>) => {
     const req = event.data;
     if (!req || typeof req.id !== 'number' || typeof req.src !== 'string') return;
-    getGraphviz()
-        .then(graphviz => {
-            const svg = req.dotOptions
-                ? graphviz.dot(req.src, req.format || 'svg', req.dotOptions)
-                : graphviz.dot(req.src);
-            workerScope.postMessage({ id: req.id, ok: true, svg });
-        })
-        .catch((err: unknown) => {
+    getGraphviz().then(
+        graphviz => {
+            try {
+                const svg = req.dotOptions
+                    ? graphviz.dot(req.src, req.format || 'svg', req.dotOptions)
+                    : graphviz.dot(req.src);
+                workerScope.postMessage({ id: req.id, ok: true, svg });
+            } catch (err: unknown) {
+                const message = err instanceof Error ? err.message : String(err);
+                workerScope.postMessage({ id: req.id, ok: false, error: message, errorKind: 'render' });
+            }
+        },
+        (err: unknown) => {
             const message = err instanceof Error ? err.message : String(err);
-            workerScope.postMessage({ id: req.id, ok: false, error: message });
-        });
+            workerScope.postMessage({ id: req.id, ok: false, error: message, errorKind: 'load' });
+        }
+    );
 };

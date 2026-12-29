@@ -20,13 +20,87 @@ let graphvizRenderCounter = 0;
 let typstSvgIdCounter = 0;
 let vegaRenderCounter = 0;
 type GraphvizDotOptions = { images?: Array<{ path: string; width: string; height: string }> };
-let graphvizInstance: { dot: (src: string, format?: string, options?: GraphvizDotOptions) => string } | null = null;
 let defaultVegaTimeoutMs = 15000;
+let defaultMermaidTimeoutMs = 15000;
 const MERMAID_MAX_TEXT_SIZE = 50000;
 const MERMAID_TEXT_LIMIT_SENTINEL = 'Maximum text size in diagram exceeded';
 
 export function setVegaRenderTimeoutForTesting(ms: number): void {
     defaultVegaTimeoutMs = ms;
+}
+
+/** Test-only override for Mermaid render timeout so regression tests don't wait 15s (R54 W-01). */
+export function setMermaidRenderTimeoutForTesting(ms: number): void {
+    defaultMermaidTimeoutMs = Math.max(1, ms);
+}
+
+class MermaidCancelledError extends Error {
+    constructor() {
+        super('Mermaid render cancelled');
+        this.name = 'MermaidCancelledError';
+    }
+}
+
+function raceWithMermaidDeadline<T>(
+    operation: () => Promise<T>,
+    isStillActive: () => boolean,
+    signal?: AbortSignal,
+    timeoutMs: number = defaultMermaidTimeoutMs
+): Promise<T> {
+    if (!isStillActive() || signal?.aborted) {
+        return Promise.reject(new MermaidCancelledError());
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return Promise.reject(new Error('Mermaid render timed out'));
+    }
+    let opPromise: Promise<T>;
+    try {
+        opPromise = Promise.resolve(operation());
+    } catch (syncErr) {
+        return Promise.reject(syncErr);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let livenessPoll: ReturnType<typeof setInterval> | undefined;
+    let onAbort: (() => void) | undefined;
+    const cleanup = () => {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+        }
+        if (livenessPoll !== undefined) {
+            clearInterval(livenessPoll);
+            livenessPoll = undefined;
+        }
+        if (onAbort) {
+            signal?.removeEventListener('abort', onAbort);
+            onAbort = undefined;
+        }
+    };
+    const guardPromise = new Promise<never>((_, reject) => {
+        let settled = false;
+        const fail = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            void opPromise.catch(() => {});
+            reject(err);
+        };
+        onAbort = () => fail(new MermaidCancelledError());
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => {
+            fail(new Error(`Mermaid render timed out after ${Math.round(timeoutMs)}ms`));
+        }, timeoutMs);
+        livenessPoll = setInterval(() => {
+            if (!settled && (!isStillActive() || signal?.aborted)) {
+                fail(new MermaidCancelledError());
+            }
+        }, 25);
+    });
+    const raced = Promise.race([opPromise, guardPromise]);
+    raced.then(cleanup, cleanup);
+    return raced;
 }
 
 /** Test seam exposing the exact Vega/Vega-Lite dark-mode backdrop & foreground policy (W14-15). */
@@ -1292,7 +1366,7 @@ export async function renderMermaidDiagrams(
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
     onDiagramMounted?: (el: Element) => void,
-    options?: { onlyRegisteredHosts?: boolean }
+    options?: { onlyRegisteredHosts?: boolean; signal?: AbortSignal; timeoutMs?: number }
 ): Promise<void> {
     // When invoked from the Markdown render pipeline (`onlyRegisteredHosts: true`), process ONLY
     // fenced Mermaid hosts registered during conversion so raw HTML `<div class="mermaid">`
@@ -1303,10 +1377,22 @@ export async function renderMermaidDiagrams(
         : allMermaidDivs;
     if (mermaidDivs.length === 0) return;
 
+    const signal = options?.signal;
+    const totalBudgetMs = options?.timeoutMs ?? defaultMermaidTimeoutMs;
+    const deadlineAt = Date.now() + Math.max(1, totalBudgetMs);
+    const isStillActive = () => isCurrent() && !signal?.aborted;
+    if (!isStillActive()) return;
+
     try {
         if (!mermaidInstance) {
-            const mermaidModule = await import('mermaid');
-            if (!isCurrent()) return;
+            const remainingLoadMs = deadlineAt - Date.now();
+            const mermaidModule = await raceWithMermaidDeadline(
+                () => import('mermaid'),
+                isStillActive,
+                signal,
+                remainingLoadMs
+            );
+            if (!isStillActive()) return;
             mermaidInstance = mermaidModule.default;
         }
         const mermaid = mermaidInstance;
@@ -1320,13 +1406,13 @@ export async function renderMermaidDiagrams(
         if (needsKatex) {
             try {
                 await import('katex/dist/katex.min.css');
-                if (!isCurrent()) return;
+                if (!isStillActive()) return;
                 // Best-effort cache of bundled KaTeX WOFF2 fonts for standalone SVG/sync HTML exports (W22-19, W22-20).
                 await preloadBundledWebFonts().catch(() => false);
-                if (!isCurrent()) return;
+                if (!isStillActive()) return;
             } catch {
                 logToSwift('JS Error loading katex stylesheet for mermaid');
-                if (!isCurrent()) return;
+                if (!isStillActive()) return;
                 katexCssFailed = true;
             }
         }
@@ -1345,14 +1431,14 @@ export async function renderMermaidDiagrams(
         };
 
         for (const div of mermaidDivs) {
-            if (!isCurrent()) return;
+            if (!isStillActive()) return;
             const stored = originalDiagramSource(div);
             const code = stored?.source ?? (div.textContent || '');
             rememberDiagramSource(div, 'mermaid', code);
             const targetHost = div as HTMLElement;
             if (katexCssFailed && code.includes('$$')) {
-                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isCurrent)) return;
-                if (!isCurrent() || !div.isConnected) continue;
+                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isStillActive)) return;
+                if (!isStillActive() || !div.isConnected) continue;
                 div.classList.add('mermaid-error', 'module-load-error');
                 markRendererOwned(div, 'error-node');
                 continue;
@@ -1363,8 +1449,17 @@ export async function renderMermaidDiagrams(
             const baseId = div.getAttribute('data-mermaid-render-id') || div.id || `flux-mermaid-${++mermaidRenderCounter}`;
             const svgRenderId = allocateMermaidSvgId(baseId);
             try {
-                const { svg } = await mermaid.render(svgRenderId, processedCode);
-                if (!isCurrent()) return;
+                const remainingMs = deadlineAt - Date.now();
+                if (remainingMs <= 0) {
+                    throw new Error(`Mermaid render timed out after ${Math.round(totalBudgetMs)}ms`);
+                }
+                const { svg } = await raceWithMermaidDeadline(
+                    () => mermaid.render(svgRenderId, processedCode),
+                    isStillActive,
+                    signal,
+                    remainingMs
+                );
+                if (!isStillActive()) return;
                 const sanitized = sanitizeDiagramHTML(svg);
                 const verifyTemplate = document.createElement('template');
                 verifyTemplate.innerHTML = sanitized;
@@ -1372,8 +1467,8 @@ export async function renderMermaidDiagrams(
                     throw new Error('Mermaid returned no SVG');
                 }
                 if (isMermaidTextLimitFallbackSVG(verifyTemplate.content, processedCode)) {
-                    if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isCurrent)) return;
-                    if (!isCurrent() || !div.isConnected) continue;
+                    if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isStillActive)) return;
+                    if (!isStillActive() || !div.isConnected) continue;
                     logToSwift('JS Mermaid text size limit exceeded');
                     const lbl = rendererLabels();
                     div.innerHTML = `<div class="mermaid-error mermaid-size-limit-error">
@@ -1391,18 +1486,18 @@ export async function renderMermaidDiagrams(
                     }
                     continue;
                 }
-                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isCurrent)) return;
-                if (!isCurrent() || !div.isConnected) continue;
+                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isStillActive)) return;
+                if (!isStillActive() || !div.isConnected) continue;
                 ensureUniqueSvgIds(verifyTemplate.content, usedIds, svgRenderId);
                 div.innerHTML = verifyTemplate.innerHTML;
                 syncAuthoredSecondaryAnchor(div);
                 markOwnedMermaidKatexErrors(div, code);
                 onDiagramMounted?.(div);
             } catch (renderErr: unknown) {
-                if (!isCurrent()) return;
+                if (renderErr instanceof MermaidCancelledError || !isStillActive()) return;
                 // Preserve live Quick Look selection/copy on this diagram host even on Mermaid error replacement (W8-12, W23-06).
-                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isCurrent)) return;
-                if (!isCurrent() || !div.isConnected) continue;
+                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isStillActive)) return;
+                if (!isStillActive() || !div.isConnected) continue;
                 const errorMessage = renderErr instanceof Error ? renderErr.message : String(renderErr);
                 logToSwift('JS Mermaid render error');
                 const lbl = rendererLabels();
@@ -1424,14 +1519,15 @@ export async function renderMermaidDiagrams(
                 }
             }
         }
-    } catch {
+    } catch (err: unknown) {
+        if (err instanceof MermaidCancelledError || !isStillActive()) return;
         logToSwift('JS Error loading/running mermaid');
-        if (!isCurrent()) return;
+        if (!isStillActive()) return;
         if (protectSelection && !await waitForSafeTargetsCommit(
             () => mermaidDivs.filter((block): block is HTMLElement => block instanceof HTMLElement && block.isConnected && !block.querySelector('svg')),
-            isCurrent
+            isStillActive
         )) return;
-        if (isCurrent()) {
+        if (isStillActive()) {
             // Only mark pending Mermaid blocks from THIS batch (never already-rendered diagrams in Follow, W10-04).
             mermaidDivs.forEach(block => {
                 if (!block.isConnected || block.querySelector('svg')) return;
@@ -1774,12 +1870,14 @@ export async function refreshThemeDependentDiagrams(
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
     onDiagramMounted?: (el: Element) => void,
-    options?: { protectSelection?: boolean; signal?: AbortSignal; vegaTimeoutMs?: number }
+    options?: { protectSelection?: boolean; signal?: AbortSignal; vegaTimeoutMs?: number; mermaidTimeoutMs?: number }
 ): Promise<ThemeRefreshOutcome> {
     const mermaidTheme: 'dark' | 'default' = theme === 'dark' ? 'dark' : 'default';
     const signal = options?.signal;
     const protectSelection = options?.protectSelection === true;
     const vegaTimeoutMs = options?.vegaTimeoutMs ?? defaultVegaTimeoutMs;
+    const mermaidTimeoutMs = options?.mermaidTimeoutMs ?? defaultMermaidTimeoutMs;
+    const mermaidDeadlineAt = Date.now() + Math.max(1, mermaidTimeoutMs);
     const stillActive = () => isCurrent() && !signal?.aborted;
     // Also check a focused diagram host moved out of `#markdown-preview` into the real focus dialog.
     const scopeRoots: Element[] = [outputDiv];
@@ -1795,7 +1893,12 @@ export async function refreshThemeDependentDiagrams(
     if (mermaidDivs.length > 0) {
         try {
             if (!mermaidInstance) {
-                const mermaidModule = await import('mermaid');
+                const mermaidModule = await raceWithMermaidDeadline(
+                    () => import('mermaid'),
+                    stillActive,
+                    signal,
+                    mermaidDeadlineAt - Date.now()
+                );
                 if (!stillActive()) return 'stale';
                 mermaidInstance = mermaidModule.default;
             }
@@ -1835,7 +1938,17 @@ export async function refreshThemeDependentDiagrams(
                     freshRenderId = `mermaid-theme-${++mermaidRenderCounter}`;
                 } while (reservedThemeIds.has(freshRenderId) || document.getElementById(freshRenderId));
                 try {
-                    const { svg } = await mermaidInstance.render(freshRenderId, processedCode);
+                    const remainingMs = mermaidDeadlineAt - Date.now();
+                    if (remainingMs <= 0) {
+                        throw new Error(`Mermaid theme refresh timed out after ${Math.round(mermaidTimeoutMs)}ms`);
+                    }
+                    const activeMermaid = mermaidInstance;
+                    const { svg } = await raceWithMermaidDeadline(
+                        () => activeMermaid.render(freshRenderId, processedCode),
+                        stillActive,
+                        signal,
+                        remainingMs
+                    );
                     if (!stillActive() || !div.isConnected) return 'stale';
                     const sanitized = sanitizeDiagramHTML(svg);
                     const verifyTemplate = document.createElement('template');
@@ -1848,15 +1961,15 @@ export async function refreshThemeDependentDiagrams(
                     }
                     ensureUniqueSvgIds(verifyTemplate.content, reservedThemeIds, freshRenderId);
                     stagedMermaid.push({ div, sanitized: verifyTemplate.innerHTML, code });
-                } catch {
-                    if (!stillActive()) return 'stale';
+                } catch (err: unknown) {
+                    if (err instanceof MermaidCancelledError || !stillActive()) return 'stale';
                     logToSwift('[Mermaid] Theme refresh failed; preserving previous batch');
                     failedTargets.push({ div, kind: 'mermaid' });
                     break;
                 }
             }
-        } catch {
-            if (!stillActive()) return 'stale';
+        } catch (err: unknown) {
+            if (err instanceof MermaidCancelledError || !stillActive()) return 'stale';
             logToSwift('[Mermaid] Theme refresh module unavailable; preserving previous batch');
             failedTargets.push({ div: mermaidDivs[0], kind: 'mermaid' });
         }
@@ -2496,6 +2609,13 @@ class GraphvizCancelledError extends Error {
     }
 }
 
+class GraphvizModuleLoadError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'GraphvizModuleLoadError';
+    }
+}
+
 let activeGraphvizWorker: GraphvizWorkerLike | null = null;
 let graphvizWorkerBusy = false;
 let graphvizWorkerReqId = 0;
@@ -2610,17 +2730,19 @@ async function executeGraphvizInWorker(
 
         const onMessage: EventListener = (evt: Event) => {
             if (settled) return;
-            const data = (evt as MessageEvent<{ id?: number; ok?: boolean; svg?: string; error?: string }>).data;
+            const data = (evt as MessageEvent<{ id?: number; ok?: boolean; svg?: string; error?: string; errorKind?: 'load' | 'render' }>).data;
             if (!data || data.id !== reqId) return;
             settled = true;
             const stillLive = isCurrent() && !signal?.aborted;
-            cleanup(stillLive);
+            cleanup(stillLive && data.errorKind !== 'load');
             if (!stillLive) {
                 reject(new GraphvizCancelledError());
                 return;
             }
             if (data.ok && typeof data.svg === 'string') {
                 resolve({ usedWorker: true, svg: data.svg });
+            } else if (data.errorKind === 'load') {
+                reject(new GraphvizModuleLoadError(data.error || 'Failed to load Graphviz module'));
             } else {
                 reject(new Error(data.error || 'Graphviz worker layout failed'));
             }
@@ -2773,7 +2895,6 @@ export async function renderGraphvizDiagrams(
     const totalBudgetMs = options?.timeoutMs ?? GRAPHVIZ_BUDGET.defaultTimeoutMs;
     const renderDeadline = Date.now() + Math.max(1, totalBudgetMs);
     const isStillActive = () => isCurrent() && !signal?.aborted;
-    const canUseWorker = !options?.dotExecutor && (typeof options?.workerFactory === 'function' || typeof Worker === 'function');
 
     const mountGraphvizError = async (pre: HTMLElement, detailMessage: string): Promise<boolean> => {
         if (!isStillActive()) return false;
@@ -2793,42 +2914,6 @@ export async function renderGraphvizDiagrams(
         return true;
     };
 
-    const ensureMainThreadGraphvizLoaded = async (): Promise<boolean> => {
-        if (graphvizInstance) return true;
-        try {
-            const remainingLoadMs = Math.max(1, renderDeadline - Date.now());
-            const loaded = await raceWithGraphvizDeadline(
-                async () => {
-                    const { Graphviz } = await import('@hpcc-js/wasm-graphviz');
-                    return await Graphviz.load() as unknown as {
-                        dot: (src: string, format?: string, options?: GraphvizDotOptions) => string;
-                    };
-                },
-                isStillActive,
-                signal,
-                remainingLoadMs
-            );
-            graphvizInstance = loaded;
-            return isStillActive();
-        } catch (err: unknown) {
-            if (err instanceof GraphvizCancelledError || !isStillActive()) return false;
-            logToSwift('[Graphviz] Failed to load module');
-            if (isStillActive()) {
-                dotBlocks.forEach(block => {
-                    if (block.parentElement) {
-                        block.parentElement.classList.add('graphviz-error', 'module-load-error');
-                        markRendererOwned(block.parentElement, 'error-node');
-                    }
-                });
-            }
-            return false;
-        }
-    };
-
-    if (!options?.dotExecutor && !canUseWorker) {
-        if (!(await ensureMainThreadGraphvizLoaded())) return;
-    }
-
     const reservedGraphvizIds = collectReservedDocumentIds(outputDiv ? [outputDiv] : roots);
     for (let blockIdx = 0; blockIdx < dotBlocks.length; blockIdx++) {
         const block = dotBlocks[blockIdx];
@@ -2846,18 +2931,12 @@ export async function renderGraphvizDiagrams(
             if (!(await mountGraphvizError(pre, lbl.emptyGraphvizSource))) return;
             continue;
         }
-        const activeBlockCap = (options?.dotExecutor || canUseWorker)
-            ? GRAPHVIZ_BUDGET.maxBlocksPerRender
-            : GRAPHVIZ_SYNC_FALLBACK_BUDGET.maxBlocksPerRender;
-        if (blockIdx >= activeBlockCap) {
+        if (blockIdx >= GRAPHVIZ_BUDGET.maxBlocksPerRender) {
             logToSwift('[Graphviz] Block count budget exceeded');
-            if (!(await mountGraphvizError(pre, `Graphviz diagram exceeds ${activeBlockCap} diagrams per document budget.`))) return;
+            if (!(await mountGraphvizError(pre, `Graphviz diagram exceeds ${GRAPHVIZ_BUDGET.maxBlocksPerRender} diagrams per document budget.`))) return;
             continue;
         }
-        const activeComplexityBudget = (options?.dotExecutor || canUseWorker)
-            ? GRAPHVIZ_BUDGET
-            : GRAPHVIZ_SYNC_FALLBACK_BUDGET;
-        const budgetViolation = validateGraphvizDotBudget(src, activeComplexityBudget);
+        const budgetViolation = validateGraphvizDotBudget(src, GRAPHVIZ_BUDGET);
         if (budgetViolation) {
             logToSwift('[Graphviz] Layout complexity budget exceeded');
             if (!(await mountGraphvizError(pre, budgetViolation))) return;
@@ -2907,33 +2986,21 @@ export async function renderGraphvizDiagrams(
                     remainingMs
                 );
             } else {
-                const workerOutcome = canUseWorker
-                    ? await executeGraphvizInWorker(
-                        src,
-                        dotOpts,
-                        isStillActive,
-                        signal,
-                        remainingMs,
-                        options?.workerFactory
-                    )
-                    : { usedWorker: false as const };
-                if (workerOutcome.usedWorker) {
-                    svgStr = workerOutcome.svg;
-                } else {
-                    // Synchronous fallback when Web Workers are unavailable (e.g. non-worker hosts):
-                    // enforce tighter pre-layout structural limits before calling WASM synchronously.
-                    const syncBudgetViolation = validateGraphvizDotBudget(src, GRAPHVIZ_SYNC_FALLBACK_BUDGET);
-                    if (syncBudgetViolation) {
-                        throw new Error(syncBudgetViolation);
-                    }
-                    if (!(await ensureMainThreadGraphvizLoaded())) return;
-                    if (!graphvizInstance) {
-                        throw new Error('Graphviz runtime unavailable');
-                    }
-                    svgStr = dotOpts
-                        ? graphvizInstance.dot(src, 'svg', dotOpts)
-                        : graphvizInstance.dot(src);
+                // R54 W-03: Never execute uninterruptible synchronous Graphviz WASM on the UI
+                // thread when a terminateable Web Worker cannot be created; fail with a bounded,
+                // actionable renderer error instead so the deadline can never be bypassed.
+                const workerOutcome = await executeGraphvizInWorker(
+                    src,
+                    dotOpts,
+                    isStillActive,
+                    signal,
+                    remainingMs,
+                    options?.workerFactory
+                );
+                if (!workerOutcome.usedWorker) {
+                    throw new Error('Graphviz diagram rendering requires Web Worker support to stay responsive.');
                 }
+                svgStr = workerOutcome.svg;
             }
             if (!isStillActive()) return;
             if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isStillActive)) return;
@@ -2958,6 +3025,14 @@ export async function renderGraphvizDiagrams(
             onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
             if (err instanceof GraphvizCancelledError || !isStillActive()) return;
+            if (err instanceof GraphvizModuleLoadError) {
+                logToSwift('[Graphviz] Failed to load module');
+                if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre], isStillActive)) return;
+                if (!isStillActive() || !pre.isConnected) continue;
+                pre.classList.add('graphviz-error', 'module-load-error');
+                markRendererOwned(pre, 'error-node');
+                continue;
+            }
             const msg = err instanceof Error ? err.message : String(err);
             logToSwift('[Graphviz] Render error');
             if (!(await mountGraphvizError(pre, msg))) return;

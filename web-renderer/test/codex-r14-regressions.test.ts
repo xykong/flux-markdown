@@ -109,7 +109,8 @@ describe('Round 14 web-renderer regressions', () => {
         });
         expect(await window.prepareExport()).toEqual({ status: 'ready' });
         renderMock.mockResolvedValueOnce({ svg: limitSvg });
-        await window.updateTheme('dark');
+        window.updateTheme('dark');
+        await new Promise(r => setTimeout(r, 0));
         expect(root.querySelector('.mermaid .diagram-theme-error')).toBeInstanceOf(HTMLElement);
         expect(root.querySelector('.mermaid svg')?.textContent).toContain('Station 0');
         expect(await window.prepareExport()).toEqual({ status: 'diagram', engine: 'mermaid' });

@@ -59,6 +59,8 @@ export interface RenderStatusSnapshot {
     tsvLimited?: boolean;
     tsvTruncated?: boolean;
     frontMatterTruncated?: boolean;
+    themePending?: boolean;
+    themeError?: boolean;
 }
 
 export interface ExportImageCandidate {

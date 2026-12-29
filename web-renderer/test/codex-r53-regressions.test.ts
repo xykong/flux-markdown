@@ -119,13 +119,14 @@ describe('Round 53 Web Renderer regressions', () => {
         expect(root.querySelector('.graphviz-error')).toBeNull();
     });
 
-    test('F-01: synchronous non-worker fallback enforces stricter pre-layout budget', async () => {
+    test('F-01: unavailable Graphviz worker fails closed with bounded error instead of main-thread WASM', async () => {
         const root = document.getElementById('markdown-preview')!;
         const edges = Array.from({ length: GRAPHVIZ_SYNC_FALLBACK_BUDGET.maxEdgeOps + 5 }, (_, i) => `n${i} -> n${i + 1};`).join('\n');
         root.innerHTML = `<pre class="hljs"><code class="language-dot">digraph {\n${edges}\n}</code></pre>`;
 
         await renderGraphvizDiagrams([root], () => true, () => {}, root, false, undefined, {
             timeoutMs: 2000,
+            workerFactory: () => null,
         });
         expect(root.querySelector('.graphviz-error')).not.toBeNull();
         expect(root.querySelector('.graphviz-diagram')).toBeNull();

@@ -9,9 +9,6 @@ type GraphvizWorkerConstructor = new () => GraphvizWorkerLike;
 let cachedCtorPromise: Promise<GraphvizWorkerConstructor | null> | null = null;
 
 export async function createDefaultGraphvizWorker(): Promise<GraphvizWorkerLike | null> {
-    if (typeof Worker !== 'function') {
-        return null;
-    }
     if (!cachedCtorPromise) {
         cachedCtorPromise = import('./graphviz-worker?worker')
             .then(mod => (typeof mod.default === 'function' ? (mod.default as unknown as GraphvizWorkerConstructor) : null))
@@ -19,5 +16,13 @@ export async function createDefaultGraphvizWorker(): Promise<GraphvizWorkerLike 
     }
     const Ctor = await cachedCtorPromise;
     if (!Ctor) return null;
-    return new Ctor();
+    try {
+        return new Ctor();
+    } catch {
+        return null;
+    }
+}
+
+export function resetGraphvizWorkerFactoryForTesting(): void {
+    cachedCtorPromise = null;
 }

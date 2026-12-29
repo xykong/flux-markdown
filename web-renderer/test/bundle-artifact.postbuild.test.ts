@@ -64,7 +64,8 @@ export async function verifyPackagedTypstArtifacts(
         throw new Error('Math and text OTF font bytes must be distinct');
     }
 
-    const typstChunk = assets.find(name => /typst-native.*\.js$/i.test(name));
+    const typstChunk = assets.find(name => /^typst-native-(?!worker-).*\.js$/i.test(name))
+        ?? assets.find(name => /typst-native.*\.js$/i.test(name));
     if (!typstChunk) {
         throw new Error('Missing typst-native JS chunk');
     }
@@ -207,6 +208,209 @@ export async function verifyPackagedTypstArtifacts(
         }
     };
 
+    const createVmWorkerClass = () => {
+        return class EmittedTypstVmWorker {
+            private terminated = false;
+            private readonly listeners: Record<string, Set<(evt: unknown) => void>> = {
+                message: new Set(),
+                error: new Set(),
+            };
+            private readonly workerSelf: Record<string, unknown>;
+            private readonly fetchedUrls: string[] = [];
+
+            constructor(scriptUrlInput: unknown) {
+                const rawUrl = String(scriptUrlInput ?? '');
+                const parsed = new URL(rawUrl, chunkBaseUrl);
+                if (parsed.origin !== 'https://bundle.test' || !parsed.pathname.startsWith('/assets/')) {
+                    throw new Error(`Worker script escaped assets directory: ${rawUrl}`);
+                }
+                const workerRel = parsed.pathname.slice('/assets/'.length);
+                const workerPath = path.join(assetsDir, workerRel);
+                if (!fs.existsSync(workerPath) || !fs.statSync(workerPath).isFile()) {
+                    throw new Error(`Emitted worker bundle does not exist: ${workerRel}`);
+                }
+                const workerSource = fs.readFileSync(workerPath, 'utf8');
+                const emitToHost = (type: 'message' | 'error', evt: unknown) => {
+                    if (this.terminated) return;
+                    for (const fn of Array.from(this.listeners[type])) {
+                        fn(evt);
+                    }
+                };
+                class VmResponse {
+                    readonly ok = true;
+                    readonly status = 200;
+                    readonly url: string;
+                    readonly headers: { get: (name: string) => string | null };
+                    private readonly rawBytes: Buffer;
+                    constructor(rawBytes: Buffer, url: string, contentType: string) {
+                        this.rawBytes = rawBytes;
+                        this.url = url;
+                        const map = new Map<string, string>([['content-type', contentType]]);
+                        this.headers = { get: (name: string) => map.get(name.toLowerCase()) ?? null };
+                    }
+                    async arrayBuffer(): Promise<ArrayBuffer> {
+                        return this.rawBytes.buffer.slice(
+                            this.rawBytes.byteOffset,
+                            this.rawBytes.byteOffset + this.rawBytes.byteLength
+                        ) as ArrayBuffer;
+                    }
+                    async bytes(): Promise<Uint8Array> {
+                        return new Uint8Array(await this.arrayBuffer());
+                    }
+                    async text(): Promise<string> {
+                        return this.rawBytes.toString('utf8');
+                    }
+                }
+                const workerFetch = async (input: unknown): Promise<VmResponse> => {
+                    const urlStr = typeof input === 'string'
+                        ? input
+                        : (input instanceof URL ? input.href : String((input as { url?: unknown })?.url ?? input));
+                    this.fetchedUrls.push(urlStr);
+                    const reqUrl = new URL(urlStr, parsed.href);
+                    if (reqUrl.origin !== 'https://bundle.test' || !reqUrl.pathname.startsWith('/assets/')) {
+                        throw new Error(`Unexpected external fetch inside emitted Typst worker: ${urlStr}`);
+                    }
+                    const rel = reqUrl.pathname.slice('/assets/'.length);
+                    const filePath = path.join(assetsDir, rel);
+                    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+                        throw new Error(`Missing local asset fetched by Typst worker: ${rel}`);
+                    }
+                    const bytes = fs.readFileSync(filePath);
+                    const contentType = rel.endsWith('.wasm')
+                        ? 'application/wasm'
+                        : (rel.endsWith('.otf') ? 'font/otf' : 'application/octet-stream');
+                    return new VmResponse(bytes, reqUrl.href, contentType);
+                };
+
+                const workerSelf: Record<string, unknown> = {
+                    location: { href: parsed.href },
+                    onmessage: null,
+                    postMessage: (payload: unknown) => {
+                        emitToHost('message', { data: payload });
+                    },
+                };
+                this.workerSelf = workerSelf;
+                const workerWebAssembly = {
+                    Module: WebAssembly.Module,
+                    Instance: WebAssembly.Instance,
+                    Memory: WebAssembly.Memory,
+                    Table: WebAssembly.Table,
+                    Global: WebAssembly.Global,
+                    CompileError: WebAssembly.CompileError,
+                    LinkError: WebAssembly.LinkError,
+                    RuntimeError: WebAssembly.RuntimeError,
+                    validate: WebAssembly.validate.bind(WebAssembly),
+                    compile: WebAssembly.compile.bind(WebAssembly),
+                    instantiate: WebAssembly.instantiate.bind(WebAssembly),
+                    compileStreaming: async (src: Promise<VmResponse> | VmResponse) =>
+                        WebAssembly.compile(await (await src).arrayBuffer()),
+                    instantiateStreaming: async (src: Promise<VmResponse> | VmResponse, imports?: WebAssembly.Imports) =>
+                        WebAssembly.instantiate(await (await src).arrayBuffer(), imports),
+                };
+                const workerContext: Record<string, unknown> = {
+                    self: workerSelf,
+                    globalThis: undefined,
+                    URL,
+                    Response: VmResponse,
+                    WebAssembly: workerWebAssembly,
+                    Promise,
+                    Error,
+                    TypeError,
+                    RangeError,
+                    Number,
+                    String,
+                    Boolean,
+                    Array,
+                    Object,
+                    Map,
+                    Set,
+                    WeakMap,
+                    WeakSet,
+                    Symbol,
+                    Reflect,
+                    Math,
+                    Date,
+                    JSON,
+                    RegExp,
+                    Uint8Array,
+                    Int8Array,
+                    Uint16Array,
+                    Int16Array,
+                    Uint32Array,
+                    Int32Array,
+                    Float32Array,
+                    Float64Array,
+                    BigInt64Array,
+                    BigUint64Array,
+                    DataView,
+                    ArrayBuffer,
+                    TextEncoder,
+                    TextDecoder,
+                    AbortController,
+                    console,
+                    setTimeout,
+                    clearTimeout,
+                    setInterval,
+                    clearInterval,
+                    performance: globalThis.performance,
+                    crypto: globalThis.crypto ?? { getRandomValues: (arr: NodeJS.ArrayBufferView) => crypto.randomFillSync(arr) },
+                    fetch: workerFetch,
+                };
+                workerContext.globalThis = workerContext;
+                vm.runInNewContext(workerSource, workerContext, { timeout: 10_000, filename: workerRel });
+                if (typeof workerSelf.onmessage !== 'function') {
+                    throw new Error(`Emitted Typst worker ${workerRel} did not register self.onmessage`);
+                }
+            }
+
+            addEventListener(type: string, listener: (evt: unknown) => void): void {
+                this.listeners[type]?.add(listener);
+            }
+
+            removeEventListener(type: string, listener: (evt: unknown) => void): void {
+                this.listeners[type]?.delete(listener);
+            }
+
+            terminate(): void {
+                this.terminated = true;
+            }
+
+            postMessage(message: unknown): void {
+                if (this.terminated) return;
+                const req = message as {
+                    id?: number;
+                    compilerWasmUrl?: string;
+                    rendererWasmUrl?: string;
+                    mathFontUrl?: string;
+                    textFontUrl?: string;
+                };
+                const origPost = this.workerSelf.postMessage as (payload: unknown) => void;
+                this.workerSelf.postMessage = (payload: unknown) => {
+                    const res = payload as { ok?: boolean; svg?: string };
+                    if (res?.ok && typeof res.svg === 'string') {
+                        const fetchedPaths = new Set(this.fetchedUrls.map(u => resolveAssetPathname(u, docBaseUrl)));
+                        const usedOnlyLocalAssets = this.fetchedUrls.every(
+                            u => resolveAssetPathname(u, docBaseUrl)?.startsWith('/assets/')
+                        );
+                        const fetchedCompiler = fetchedPaths.has(resolveAssetPathname(req.compilerWasmUrl, docBaseUrl));
+                        const fetchedRenderer = fetchedPaths.has(resolveAssetPathname(req.rendererWasmUrl, docBaseUrl));
+                        const fetchedMath = fetchedPaths.has(resolveAssetPathname(req.mathFontUrl, docBaseUrl));
+                        const fetchedText = fetchedPaths.has(resolveAssetPathname(req.textFontUrl, docBaseUrl));
+                        svgSnapshots.push({
+                            compiler: fetchedCompiler ? req.compilerWasmUrl : undefined,
+                            renderer: fetchedRenderer ? req.rendererWasmUrl : undefined,
+                            usedDisableDefaultFonts: usedOnlyLocalAssets && this.fetchedUrls.length >= 4,
+                            usedPreloadFonts: (fetchedMath && fetchedText) ? [[req.mathFontUrl, req.textFontUrl]] : [],
+                        });
+                    }
+                    origPost(payload);
+                };
+                (this.workerSelf.onmessage as (evt: { data: unknown }) => void)({ data: message });
+            }
+        };
+    };
+    const EmittedTypstVmWorker = createVmWorkerClass();
+
     const evaluatedDepCache = new Map<string, Record<string, unknown>>();
     const evaluateEmittedAssetModule = (relName: string): Record<string, unknown> => {
         const cached = evaluatedDepCache.get(relName);
@@ -267,6 +471,9 @@ export async function verifyPackagedTypstArtifacts(
             console,
             setTimeout,
             clearTimeout,
+            setInterval,
+            clearInterval,
+            Worker: EmittedTypstVmWorker,
             window: {},
             self: {},
             globalThis: undefined,
@@ -322,6 +529,9 @@ export async function verifyPackagedTypstArtifacts(
             }
         }
         if (Object.keys(mod).length === 0) {
+            if (typeof evaluated.default === 'function') {
+                return { default: evaluated.default };
+            }
             throw new Error(`Dynamic import target ${relName} does not export TypstSnippet`);
         }
         return mod;
@@ -372,7 +582,11 @@ export async function verifyPackagedTypstArtifacts(
         AbortController,
         setTimeout,
         clearTimeout,
-        document: createMinimalSvgDocument(),
+        setInterval,
+        clearInterval,
+        Worker: EmittedTypstVmWorker,
+        document: { ...createMinimalSvgDocument(), baseURI: docBaseUrl },
+        window: { location: { href: docBaseUrl } },
         __fluxExports: fluxExports,
         __fluxDynImport: resolveDynamicImport,
     };
