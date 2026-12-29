@@ -518,22 +518,141 @@ def _receipt_recovery_path(out_sha_target: Path) -> Path:
     return out_sha_target.parent / f'.{out_sha_target.name}.recovery.json'
 
 
-def _write_receipt_recovery(rec_map_path: Path, payload: dict) -> None:
+def _encode_receipt_recovery(payload: dict) -> bytes:
+    return (json.dumps(payload, indent=2, sort_keys=True) + '\n').encode('utf-8')
+
+
+def _write_receipt_recovery_exclusive(
+    rec_map_path: Path,
+    out_sha_target: Path,
+    payload: dict,
+) -> tuple[tuple[int, int], bytes]:
+    """R60 B-F03: Reconcile any pre-existing `.recovery.json` under the feed lock BEFORE claiming
+    the name, rejecting symlinks, non-regular files, unrecognized sentinels, or recognized records
+    with a surviving separate displaced backup. Creates the new mapping exclusively via `os.link`
+    and returns its owned `(dev, ino)` identity and exact bytes for checked updates/retirement."""
     rec_map_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(rec_map_path):
+        if rec_map_path.is_symlink() or not rec_map_path.is_file():
+            raise ValueError(
+                f'Refusing to overwrite non-regular recovery path {rec_map_path}; '
+                f'resolve manually before updating {out_sha_target}'
+            )
+        try:
+            existing_raw = rec_map_path.read_bytes()
+            existing_st = os.lstat(rec_map_path)
+            existing_info = json.loads(existing_raw.decode('utf-8'))
+        except Exception as exc:
+            raise ValueError(
+                f'Refusing to overwrite unreadable or non-JSON file at {rec_map_path} ({exc}); '
+                f'preserving existing file untouched'
+            ) from exc
+        if not _is_valid_receipt_recovery_record(existing_info, out_sha_target):
+            raise ValueError(
+                f'Refusing to overwrite unrecognized file at {rec_map_path}; '
+                f'preserving existing file untouched'
+            )
+        disp_raw = existing_info.get('displaced_path')
+        if isinstance(disp_raw, str) and disp_raw and disp_raw != str(out_sha_target) and os.path.lexists(disp_raw):
+            raise ValueError(
+                f'Unresolved prior receipt recovery record at {rec_map_path} references surviving '
+                f'displaced backup {disp_raw}; preserving both untouched'
+            )
+        # Recognized prior diagnostic-only record with NO surviving separate displaced backup:
+        # verify identity/bytes remained unchanged before clearing so exclusive link can claim it.
+        cur_st = os.lstat(rec_map_path)
+        if (cur_st.st_dev, cur_st.st_ino) != (existing_st.st_dev, existing_st.st_ino) or rec_map_path.read_bytes() != existing_raw:
+            raise ValueError(
+                f'Recovery record {rec_map_path} changed concurrently before claim; preserving untouched'
+            )
+        rec_map_path.unlink()
+        _fsync_dir(rec_map_path.parent)
+
+    payload_bytes = _encode_receipt_recovery(payload)
     rfd, rtmp = tempfile.mkstemp(prefix=f'.{rec_map_path.name}.', suffix='.tmp', dir=str(rec_map_path.parent))
     try:
-        with os.fdopen(rfd, 'w', encoding='utf-8') as rfh:
-            rfh.write(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+        with os.fdopen(rfd, 'wb') as rfh:
+            rfh.write(payload_bytes)
             rfh.flush()
             os.fsync(rfh.fileno())
-        os.replace(rtmp, rec_map_path)
+        st_new = os.lstat(rtmp)
+        new_id = (st_new.st_dev, st_new.st_ino)
+        try:
+            os.link(rtmp, str(rec_map_path))
+        except FileExistsError as exists_err:
+            raise ValueError(
+                f'Concurrent file appeared at recovery path {rec_map_path}; preserving existing file untouched'
+            ) from exists_err
         _fsync_dir(rec_map_path.parent)
+        try:
+            os.unlink(rtmp)
+        except OSError:
+            pass
+        return new_id, payload_bytes
     except BaseException:
         try:
             os.unlink(rtmp)
         except OSError:
             pass
         raise
+
+
+def _update_owned_receipt_recovery(
+    rec_map_path: Path,
+    owned_state: tuple[tuple[int, int], bytes],
+    payload: dict,
+) -> tuple[tuple[int, int], bytes]:
+    """R60 B-F03: Update an owned `.recovery.json` ONLY after confirming its live `(dev, ino)` and
+    exact bytes still match this run's previously written record (never clobbering another occupant)."""
+    expected_id, expected_bytes = owned_state
+    if rec_map_path.is_symlink() or not rec_map_path.is_file():
+        raise ValueError(f'Owned recovery record {rec_map_path} changed type before update; preserving untouched')
+    cur_st = os.lstat(rec_map_path)
+    if (cur_st.st_dev, cur_st.st_ino) != expected_id or rec_map_path.read_bytes() != expected_bytes:
+        raise ValueError(f'Owned recovery record {rec_map_path} was modified concurrently before update; preserving untouched')
+    payload_bytes = _encode_receipt_recovery(payload)
+    rfd, rtmp = tempfile.mkstemp(prefix=f'.{rec_map_path.name}.', suffix='.tmp', dir=str(rec_map_path.parent))
+    try:
+        with os.fdopen(rfd, 'wb') as rfh:
+            rfh.write(payload_bytes)
+            rfh.flush()
+            os.fsync(rfh.fileno())
+        st_new = os.lstat(rtmp)
+        new_id = (st_new.st_dev, st_new.st_ino)
+        os.replace(rtmp, rec_map_path)
+        _fsync_dir(rec_map_path.parent)
+        return new_id, payload_bytes
+    except BaseException:
+        try:
+            os.unlink(rtmp)
+        except OSError:
+            pass
+        raise
+
+
+def _retire_owned_receipt_recovery(
+    rec_map_path: Path,
+    owned_state: tuple[tuple[int, int], bytes],
+) -> None:
+    """R60 B-F03: Unlink `.recovery.json` ONLY when its live `(dev, ino)` and bytes still match
+    this run's owned record."""
+    expected_id, expected_bytes = owned_state
+    if not os.path.lexists(rec_map_path) or rec_map_path.is_symlink() or not rec_map_path.is_file():
+        return
+    try:
+        cur_st = os.lstat(rec_map_path)
+        if (cur_st.st_dev, cur_st.st_ino) == expected_id and rec_map_path.read_bytes() == expected_bytes:
+            rec_map_path.unlink(missing_ok=True)
+            _fsync_dir(rec_map_path.parent)
+    except OSError:
+        pass
+
+
+def _write_receipt_recovery(rec_map_path: Path, payload: dict) -> None:
+    """Compatibility helper; delegates to checked exclusive write when target receipt is in payload."""
+    target_raw = payload.get('receipt_path') if isinstance(payload, dict) else None
+    target_p = Path(target_raw) if isinstance(target_raw, str) and target_raw else rec_map_path
+    _write_receipt_recovery_exclusive(rec_map_path, target_p, payload)
 
 
 _RECOGNIZED_RECEIPT_RECOVERY_STATUSES = {
@@ -657,17 +776,21 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                     f'(computed appcast sha256={written_sha}); preserving competing file untouched'
                 )
             except OSError as link_err:
-                _write_receipt_recovery(rec_map_path, {
-                    'status': 'new-receipt-link-failed',
-                    'receipt_path': str(out_sha_target),
-                    'appcast_sha256': written_sha,
-                    'prior_sha256': None,
-                    'displaced_path': None,
-                    'error': str(link_err),
-                })
+                rec_detail = f'recorded in {rec_map_path}'
+                try:
+                    _write_receipt_recovery_exclusive(rec_map_path, out_sha_target, {
+                        'status': 'new-receipt-link-failed',
+                        'receipt_path': str(out_sha_target),
+                        'appcast_sha256': written_sha,
+                        'prior_sha256': None,
+                        'displaced_path': None,
+                        'error': str(link_err),
+                    })
+                except ValueError as rec_err:
+                    rec_detail = f'could not record recovery mapping ({rec_err})'
                 raise ValueError(
                     f'Receipt placement failed for {out_sha_target} ({link_err}); '
-                    f'computed appcast sha256={written_sha} recorded in {rec_map_path}'
+                    f'computed appcast sha256={written_sha} ({rec_detail})'
                 ) from link_err
             try:
                 os.unlink(tmp_name)
@@ -766,24 +889,55 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
         else:
             prior_sha_text = snap['bytes'].decode('utf-8', errors='replace').strip()
             prior_dev_ino_list = [snap['dev_ino'][0], snap['dev_ino'][1]] if snap['dev_ino'] else None
+            # R60 B-F03: Reconcile and validate any pre-existing `.recovery.json` BEFORE probing or
+            # displacing the live receipt so neither an unrelated file nor an unresolved earlier
+            # mapping with a surviving backup is ever overwritten or unlinked!
+            if os.path.lexists(rec_map_path):
+                if rec_map_path.is_symlink() or not rec_map_path.is_file():
+                    raise ValueError(
+                        f'Refusing to overwrite non-regular recovery path {rec_map_path}; '
+                        f'prior receipt left untouched at {out_sha_target}'
+                    )
+                try:
+                    pre_rec_info = json.loads(rec_map_path.read_text(encoding='utf-8'))
+                except Exception as pre_rec_err:
+                    raise ValueError(
+                        f'Refusing to overwrite unreadable or non-JSON file at {rec_map_path} ({pre_rec_err}); '
+                        f'prior receipt left untouched at {out_sha_target}'
+                    ) from pre_rec_err
+                if not _is_valid_receipt_recovery_record(pre_rec_info, out_sha_target):
+                    raise ValueError(
+                        f'Refusing to overwrite unrecognized file at {rec_map_path}; '
+                        f'prior receipt left untouched at {out_sha_target}'
+                    )
+                pre_disp_raw = pre_rec_info.get('displaced_path')
+                if isinstance(pre_disp_raw, str) and pre_disp_raw and pre_disp_raw != str(out_sha_target) and os.path.lexists(pre_disp_raw):
+                    raise ValueError(
+                        f'Unresolved prior receipt recovery record at {rec_map_path} references surviving '
+                        f'displaced backup {pre_disp_raw}; preserving both and leaving {out_sha_target} untouched'
+                    )
             # B26-15: Preflight hard-link placement capability BEFORE displacing the live receipt!
             probe_link = str(out_sha_target.parent / f'.{out_sha_target.name}.linkprobe.{os.getpid()}.{time.time_ns()}')
             try:
                 os.link(tmp_name, probe_link)
             except OSError as preflight_err:
-                _write_receipt_recovery(rec_map_path, {
-                    'status': 'preflight-link-unavailable',
-                    'receipt_path': str(out_sha_target),
-                    'appcast_sha256': written_sha,
-                    'prior_sha256': prior_sha_text,
-                    'prior_dev_ino': prior_dev_ino_list,
-                    'displaced_path': str(out_sha_target),
-                    'error': str(preflight_err),
-                })
+                rec_detail = f'recorded in {rec_map_path}'
+                try:
+                    _write_receipt_recovery_exclusive(rec_map_path, out_sha_target, {
+                        'status': 'preflight-link-unavailable',
+                        'receipt_path': str(out_sha_target),
+                        'appcast_sha256': written_sha,
+                        'prior_sha256': prior_sha_text,
+                        'prior_dev_ino': prior_dev_ino_list,
+                        'displaced_path': str(out_sha_target),
+                        'error': str(preflight_err),
+                    })
+                except ValueError as rec_err:
+                    rec_detail = f'could not record recovery mapping ({rec_err})'
                 raise ValueError(
                     f'Receipt fallback cannot hard-link onto {out_sha_target} ({preflight_err}); '
                     f'prior receipt left untouched at {out_sha_target} and computed appcast sha256={written_sha} '
-                    f'recorded in {rec_map_path}'
+                    f'({rec_detail})'
                 ) from preflight_err
             else:
                 try:
@@ -793,9 +947,9 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
 
             rec_name = str(out_sha_target.parent / f'.{out_sha_target.name}.displaced.{os.getpid()}.{time.time_ns()}.bak')
             rec_path = Path(rec_name)
-            # Persist durable recovery mapping BEFORE displacing live receipt so neither EIO nor EPERM
-            # can ever strand the prior receipt without a recorded recovery path and both digests!
-            _write_receipt_recovery(rec_map_path, {
+            # Persist durable recovery mapping EXCLUSIVELY BEFORE displacing live receipt and bind
+            # all later updates/retirement to this run's owned `(dev, ino)` & bytes (R60 B-F03)!
+            owned_rec = _write_receipt_recovery_exclusive(rec_map_path, out_sha_target, {
                 'status': 'displaced',
                 'receipt_path': str(out_sha_target),
                 'appcast_sha256': written_sha,
@@ -807,6 +961,7 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
             _fsync_dir(out_sha_target.parent)
 
             def _restore_displaced_or_record(reason_label: str, exc_obj: BaseException) -> None:
+                nonlocal owned_rec
                 restored_loc = rec_name
                 status_label = f'displaced-preserved-{reason_label}'
                 try:
@@ -824,15 +979,18 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                     status_label = f'concurrent-occupant-{reason_label}'
                 except OSError:
                     pass
-                _write_receipt_recovery(rec_map_path, {
-                    'status': status_label,
-                    'receipt_path': str(out_sha_target),
-                    'appcast_sha256': written_sha,
-                    'prior_sha256': prior_sha_text,
-                    'prior_dev_ino': prior_dev_ino_list,
-                    'displaced_path': restored_loc,
-                    'error': str(exc_obj),
-                })
+                try:
+                    owned_rec = _update_owned_receipt_recovery(rec_map_path, owned_rec, {
+                        'status': status_label,
+                        'receipt_path': str(out_sha_target),
+                        'appcast_sha256': written_sha,
+                        'prior_sha256': prior_sha_text,
+                        'prior_dev_ino': prior_dev_ino_list,
+                        'displaced_path': restored_loc,
+                        'error': str(exc_obj),
+                    })
+                except ValueError:
+                    pass
                 raise ValueError(
                     f'Receipt fallback failed ({reason_label}: {exc_obj}); '
                     f'prior receipt preserved at {restored_loc}, computed appcast sha256={written_sha}, '
@@ -850,16 +1008,19 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                     os.link(rec_name, str(out_sha_target))
                     _fsync_dir(out_sha_target.parent)
                     os.unlink(rec_name)
-                    rec_map_path.unlink(missing_ok=True)
+                    _retire_owned_receipt_recovery(rec_map_path, owned_rec)
                 except OSError:
-                    _write_receipt_recovery(rec_map_path, {
-                        'status': 'concurrent-conflict-preserved',
-                        'receipt_path': str(out_sha_target),
-                        'appcast_sha256': written_sha,
-                        'prior_sha256': prior_sha_text,
-                        'prior_dev_ino': prior_dev_ino_list,
-                        'displaced_path': rec_name,
-                    })
+                    try:
+                        owned_rec = _update_owned_receipt_recovery(rec_map_path, owned_rec, {
+                            'status': 'concurrent-conflict-preserved',
+                            'receipt_path': str(out_sha_target),
+                            'appcast_sha256': written_sha,
+                            'prior_sha256': prior_sha_text,
+                            'prior_dev_ino': prior_dev_ino_list,
+                            'displaced_path': rec_name,
+                        })
+                    except ValueError:
+                        pass
                     raise ValueError(
                         f'Receipt conflict: {out_sha_target} changed concurrently '
                         f'(computed appcast sha256={written_sha}); competing file preserved at {rec_path} '
@@ -876,7 +1037,7 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                     os.unlink(rec_name)
                 except OSError:
                     pass
-                rec_map_path.unlink(missing_ok=True)
+                _retire_owned_receipt_recovery(rec_map_path, owned_rec)
                 raise ValueError(
                     f'Receipt conflict: {out_sha_target} was recreated concurrently after feed update '
                     f'(computed appcast sha256={written_sha}); preserving competing file untouched'
@@ -894,10 +1055,7 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                 os.unlink(rec_name)
             except OSError:
                 pass
-            try:
-                rec_map_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _retire_owned_receipt_recovery(rec_map_path, owned_rec)
             _reconcile_prior_receipt_recovery(out_sha_target)
     finally:
         if not preserve_tmp and tmp_path.exists():

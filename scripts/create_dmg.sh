@@ -1043,13 +1043,15 @@ if pub_intent_candidate.is_file():
             )
 
     if live_dst_matches_old and live_dp_matches_old:
-        # R59 B-F05: Ensure both DMG and receipt parent directories are durably synced BEFORE
-        # retiring the prior DMG backup and publication intent (recovering from any earlier
-        # `_DmgReceiptDirSyncError`).
+        # R59 B-F05 & R60 B-F02: Ensure both DMG and receipt parent directories are durably synced
+        # BEFORE retiring the prior DMG backup and publication intent (recovering from any earlier
+        # `_DmgReceiptDirSyncError`). `old_dp` is already a Path (or None), never a str!
         try:
             _fsync_dir(dst_p.parent)
-            if isinstance(old_dp, str) and old_dp:
-                _fsync_dir(Path(old_dp).parent)
+            if old_dp is not None:
+                old_dp_parent = Path(old_dp).parent
+                if not _same_target(_canonical_path(str(old_dp_parent)), _canonical_path(str(dst_p.parent))):
+                    _fsync_dir(old_dp_parent)
         except OSError as rec_sync_err:
             _remove_verified_unused_candidate()
             sys.stderr.write(
@@ -1240,7 +1242,10 @@ receipt_payload_bytes: bytes | None = None
 commit_deferred_sigs: list[int] = []
 try:
     dst_p.parent.mkdir(parents=True, exist_ok=True)
-    if os.path.lexists(dst) and dp is not None:
+    # R60 B-F01: Preserve any pre-existing destination DMG via an exclusive backup INDEPENDENTLY
+    # of optional `FLUX_DMG_DIGEST_OUT` so a post-replace verification or directory-fsync failure
+    # in standalone `make dmg` / `--output` restores the original image cleanly instead of deleting both!
+    if os.path.lexists(dst):
         st_prev = os.lstat(dst)
         prev_backup_dev_ino = (st_prev.st_dev, st_prev.st_ino)
         bfd, prev_backup = tempfile.mkstemp(prefix=".dmg-prev.", suffix=".bak", dir=str(dst_p.parent))
@@ -1341,21 +1346,16 @@ try:
                     pass
             raise RuntimeError(
                 f"Displaced previous DMG identity changed and exclusive restore to {dst} failed (destination occupied); "
-                f"preserving live occupant at {dst}, displaced replacement at {prev_backup}, "
-                f"and conflict record at {pub_intent_path}"
+                f"preserving live occupant at {dst}, displaced replacement at {prev_backup}"
+                + (f", and conflict record at {pub_intent_path}" if pub_intent_path is not None else "")
             )
         if os.environ.get("FLUX_TEST_STOP_AFTER_DMG_BACKUP") == "1":
             os._exit(98)
 
-    if dp is not None:
-        if not _rename_excl(src, dst):
-            raise OSError(f"Refusing to overwrite concurrent DMG occupant at {dst}")
-        dmg_replaced = True
-        _fsync_dir(dst_p.parent)
-    else:
-        os.replace(src, dst)
-        dmg_replaced = True
-        _fsync_dir(dst_p.parent)
+    if not _rename_excl(src, dst):
+        raise OSError(f"Refusing to overwrite concurrent DMG occupant at {dst}")
+    dmg_replaced = True
+    _fsync_dir(dst_p.parent)
 
     if os.environ.get("FLUX_TEST_DMG_READY_FILE"):
         Path(os.environ["FLUX_TEST_DMG_READY_FILE"]).write_text("ready\n", encoding="utf-8")
@@ -1547,7 +1547,7 @@ except BaseException as outer_exc:
                             pub_intent_path = None
                     else:
                         raise OSError("restored DMG identity verification mismatch")
-                elif dp is not None:
+                else:
                     _fsync_dir(dst_p.parent)
                     rollback_verified = not os.path.lexists(dst)
                     if rollback_verified and intent_installed_by_this_run and pub_intent_path is not None:
@@ -1649,11 +1649,17 @@ if publication_committed:
                 raise OSError("injected DMG backup unlink failure")
             os.unlink(prev_backup)
         except OSError as bak_rm_exc:
-            sys.stderr.write(
-                f"❌ DMG and receipt were committed and verified, but failed to remove prior DMG backup "
-                f"{prev_backup} ({bak_rm_exc}); keeping verified pair intact and retaining publication intent "
-                f"{pub_intent_path} for cleanup-only retry.\n"
-            )
+            if dp is not None:
+                sys.stderr.write(
+                    f"❌ DMG and receipt were committed and verified, but failed to remove prior DMG backup "
+                    f"{prev_backup} ({bak_rm_exc}); keeping verified pair intact and retaining publication intent "
+                    f"{pub_intent_path} for cleanup-only retry.\n"
+                )
+            else:
+                sys.stderr.write(
+                    f"❌ DMG was committed and verified at {dst}, but failed to remove prior DMG backup "
+                    f"{prev_backup} ({bak_rm_exc}); keeping committed DMG and prior backup intact.\n"
+                )
             raise SystemExit(1)
     if intent_installed_by_this_run and pub_intent_path is not None:
         try:

@@ -6573,10 +6573,15 @@ write_install_receipt_verified() {
     local bver="" sver=""
     bver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$dst/Contents/Info.plist" 2>/dev/null || true)
     sver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$dst/Contents/Info.plist" 2>/dev/null || true)
-    /usr/bin/perl -MJSON::PP -MIO::Handle -MFcntl -MFile::Basename -e '
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -MFcntl -MFile::Basename -e '
         use strict; use warnings;
         my ($rpath, $dst, $obj_id, $bver, $sver, $uid) = @ARGV;
         exit 1 if -l $rpath || (-e $rpath && !-f $rpath);
+        my $dst_str = eval { Encode::decode("UTF-8", $dst, Encode::FB_CROAK | Encode::LEAVE_SRC) }; exit 1 if $@;
+        my $obj_str = eval { Encode::decode("UTF-8", $obj_id, Encode::FB_CROAK | Encode::LEAVE_SRC) }; exit 1 if $@;
+        my $bver_str = eval { Encode::decode("UTF-8", $bver, Encode::FB_CROAK | Encode::LEAVE_SRC) }; exit 1 if $@;
+        my $sver_str = eval { Encode::decode("UTF-8", $sver, Encode::FB_CROAK | Encode::LEAVE_SRC) }; exit 1 if $@;
+        my $uid_str = eval { Encode::decode("UTF-8", $uid, Encode::FB_CROAK | Encode::LEAVE_SRC) }; exit 1 if $@;
         my $dir = dirname($rpath);
         my $rand_hex = sprintf("%06x%06x", int(rand(0x1000000)), int(rand(0x1000000)));
         my $tmp = "$dir/.flux-placement-receipt.$$.$rand_hex.tmp";
@@ -6584,13 +6589,13 @@ write_install_receipt_verified() {
         sysopen(my $fh, $tmp, $flags, 0600) or exit 1;
         binmode($fh);
         my $obj = {
-            schema_version => 1,
+            schema_version => 2,
             bundle_identifier => "com.xykong.Markdown",
-            target => $dst,
-            installed_object_id => $obj_id,
-            bundle_version => $bver,
-            short_version => $sver,
-            user_uid => $uid,
+            target => $dst_str,
+            installed_object_id => $obj_str,
+            bundle_version => $bver_str,
+            short_version => $sver_str,
+            user_uid => $uid_str,
         };
         print $fh JSON::PP->new->utf8->canonical->encode($obj), "\n" or do { close($fh); unlink($tmp); exit 1; };
         $fh->flush() and defined($fh->sync()) or do { close($fh); unlink($tmp); exit 1; };
@@ -6684,7 +6689,7 @@ perform_verified_uninstall() {
     fi
     local receipt_matches_inode=false
     if [ -f "$placement_receipt_file" ] && [ ! -L "$placement_receipt_file" ]; then
-        if /usr/bin/perl -MB -MJSON::PP -MCwd=abs_path -MFile::Basename -e '
+        if /usr/bin/perl -MB -MEncode -MJSON::PP -MCwd=abs_path -MFile::Basename -e '
             use strict; use warnings;
             my ($rpath, $dst, $cur_id) = @ARGV;
             sub is_json_str {
@@ -6692,19 +6697,37 @@ perform_verified_uninstall() {
                 return 0 unless defined($v) && !ref($v) && !JSON::PP::is_bool($v);
                 return (B::svref_2object(\$v)->FLAGS & B::SVf_POK) ? 1 : 0;
             }
+            sub matches_target_bytes {
+                my ($cand_bytes, $dst_bytes) = @_;
+                return 0 unless defined($cand_bytes) && $cand_bytes ne "";
+                my $rp = abs_path(dirname($cand_bytes)) // "";
+                my $dp = abs_path(dirname($dst_bytes)) // "";
+                return 0 unless $rp ne "" && $rp eq $dp;
+                return 1 if basename($cand_bytes) eq basename($dst_bytes);
+                my $full_r = abs_path($cand_bytes) // "";
+                my $full_d = abs_path($dst_bytes) // "";
+                return ($full_r ne "" && $full_r eq $full_d) ? 1 : 0;
+            }
             open(my $fh, "<:raw", $rpath) or exit 1;
             local $/ = undef; my $raw = <$fh>; close($fh);
             my $o = eval { JSON::PP->new->utf8->decode($raw) };
             exit 1 unless ref($o) eq "HASH";
             my $sv = $o->{schema_version};
-            exit 1 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && $sv == 1;
+            exit 1 unless defined($sv) && !ref($sv) && !JSON::PP::is_bool($sv) && ($sv == 1 || $sv == 2);
             exit 1 unless is_json_str($o->{bundle_identifier}) && $o->{bundle_identifier} eq "com.xykong.Markdown";
             exit 1 unless is_json_str($o->{installed_object_id}) && $o->{installed_object_id} eq $cur_id;
             exit 1 unless is_json_str($o->{target});
-            my $rp = abs_path(dirname($o->{target})) // "";
-            my $dp = abs_path(dirname($dst)) // "";
-            exit 1 unless $rp ne "" && $rp eq $dp && basename($o->{target}) eq basename($dst);
-            exit 0;
+            my $target_utf8 = eval { Encode::encode("UTF-8", $o->{target}, Encode::FB_CROAK | Encode::LEAVE_SRC) };
+            exit 1 if $@;
+            exit 0 if matches_target_bytes($target_utf8, $dst);
+            if ($sv == 1 && $o->{target} !~ /[^\x00-\xFF]/) {
+                my $legacy_raw = Encode::encode("ISO-8859-1", $o->{target}, Encode::FB_CROAK | Encode::LEAVE_SRC);
+                my $legacy_valid = eval { Encode::decode("UTF-8", $legacy_raw, Encode::FB_CROAK | Encode::LEAVE_SRC); 1 };
+                if ($legacy_valid && matches_target_bytes($legacy_raw, $dst)) {
+                    exit 0;
+                }
+            }
+            exit 1;
         ' -- "$placement_receipt_file" "$dst" "$pre_id" 2>/dev/null; then
             receipt_matches_inode=true
         fi

@@ -1317,12 +1317,18 @@ def publish_exclusive_archive(parent: Path, stem: str, data: bytes) -> Path:
     return out_path
 
 def write_atomic(target: Path, data: bytes) -> None:
-    # R59 B-F21: Serialize snapshot, replacement, directory sync, and rollback under a per-result
-    # advisory lock file in TMPDIR (keyed by canonical target path so tracked benchmark/results/
-    # stays completely free of stray lockfiles!).
+    # R59 B-F21 & R60 B-F08: Serialize snapshot, replacement, directory sync, and rollback under a
+    # canonical UID-scoped lock directory INDEPENDENT of per-job TMPDIR (under canonical /tmp so
+    # tracked benchmark/results/ stays clean while runs with different TMPDIRs share the same lock!).
     canonical_key = os.path.realpath(str(target.parent)) + "\0" + target.name
     lock_hash = hashlib.sha256(canonical_key.encode("utf-8")).hexdigest()[:16]
-    lock_path = Path(tempfile.gettempdir()) / f"flux-bench-lock-{lock_hash}.lock"
+    lock_base = os.path.realpath("/tmp") if os.path.isdir("/tmp") else tempfile.gettempdir()
+    lock_dir = Path(lock_base) / f"flux-markdown-bench-locks-{os.getuid()}"
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ld_st = os.lstat(lock_dir)
+    if stat.S_ISLNK(ld_st.st_mode) or not stat.S_ISDIR(ld_st.st_mode) or ld_st.st_uid != os.getuid():
+        raise OSError(errno.EPERM, f"Unsafe benchmark lock directory {lock_dir}")
+    lock_path = lock_dir / f"flux-bench-lock-{lock_hash}.lock"
     lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
         while True:
@@ -1351,8 +1357,15 @@ def write_atomic(target: Path, data: bytes) -> None:
                 prior_bytes = target.read_bytes()
 
             tmp = write_temp_synced(target.parent, f".{target.name}.", data)
-            placed_st = os.lstat(tmp)
-            placed_id = (placed_st.st_dev, placed_st.st_ino)
+            try:
+                placed_st = os.lstat(tmp)
+                placed_id = (placed_st.st_dev, placed_st.st_ino)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
             try:
                 os.replace(tmp, target)
             except BaseException:
@@ -1364,40 +1377,110 @@ def write_atomic(target: Path, data: bytes) -> None:
             try:
                 fsync_dir(target.parent)
             except BaseException as primary_exc:
-                # R56 F-02, R59 B-F21 & B-F22: Verify live `target` STILL belongs to THIS run
-                # before destructive rollback so an intervening writer's publication is NEVER undone!
+                # R56 F-02, R59 B-F21/B-F22 & R60 B-F08: Fail CLOSED on ANY unreadable live stat
+                # error (not just ENOENT), and quarantine + verify the displaced inode before
+                # placing prior bytes exclusively via os.link or unlinking our displaced file!
                 intervening = False
+                live_unreadable = None
                 try:
                     live_st = os.lstat(target)
                     if (live_st.st_dev, live_st.st_ino) != placed_id:
                         intervening = True
                 except FileNotFoundError:
                     intervening = True
-                except OSError:
-                    intervening = False
+                except OSError as live_err:
+                    intervening = True
+                    live_unreadable = live_err
                 if intervening:
+                    detail = (
+                        f"live report identity at {target} could not be verified ({live_unreadable})"
+                        if live_unreadable is not None
+                        else f"intervening writer replaced {target}"
+                    )
                     raise RuntimeError(
-                        f"Latest report directory sync failed ({primary_exc}); intervening writer replaced {target} "
+                        f"Latest report directory sync failed ({primary_exc}); {detail} "
                         "so rollback was skipped to preserve newer publication"
                     ) from primary_exc
 
                 rollback_exc = None
+                race_preserved = False
+                preserved_competing = None
                 try:
+                    rb_tmp = None
                     if had_prior and prior_bytes is not None:
                         rb_tmp = write_temp_synced(target.parent, f".{target.name}.rb.", prior_bytes)
-                        try:
-                            os.replace(rb_tmp, target)
-                        except BaseException:
+                    q_path = target.parent / f".{target.name}.q.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+                    try:
+                        os.rename(target, q_path)
+                    except FileNotFoundError:
+                        if rb_tmp:
                             try:
                                 os.unlink(rb_tmp)
                             except OSError:
                                 pass
-                            raise
-                    elif not had_prior:
-                        target.unlink(missing_ok=True)
-                    fsync_dir(target.parent)
+                        race_preserved = True
+                    if not race_preserved:
+                        q_matches = False
+                        try:
+                            q_st = os.lstat(q_path)
+                            q_matches = ((q_st.st_dev, q_st.st_ino) == placed_id)
+                        except OSError:
+                            q_matches = False
+                        if not q_matches:
+                            if rb_tmp:
+                                try:
+                                    os.unlink(rb_tmp)
+                                except OSError:
+                                    pass
+                            try:
+                                os.link(q_path, target)
+                                try:
+                                    os.unlink(q_path)
+                                except OSError:
+                                    pass
+                                try:
+                                    fsync_dir(target.parent)
+                                except OSError:
+                                    pass
+                            except OSError:
+                                preserved_competing = q_path
+                            race_preserved = True
+                        elif had_prior and rb_tmp:
+                            try:
+                                os.link(rb_tmp, target)
+                            except FileExistsError:
+                                try:
+                                    os.unlink(rb_tmp)
+                                except OSError:
+                                    pass
+                                try:
+                                    os.unlink(q_path)
+                                except OSError:
+                                    pass
+                                race_preserved = True
+                            else:
+                                try:
+                                    os.unlink(rb_tmp)
+                                except OSError:
+                                    pass
+                                try:
+                                    os.unlink(q_path)
+                                except OSError:
+                                    pass
+                                fsync_dir(target.parent)
+                        else:
+                            try:
+                                os.unlink(q_path)
+                            except OSError:
+                                pass
+                            fsync_dir(target.parent)
                 except BaseException as rb_err:
                     rollback_exc = rb_err
+                if race_preserved:
+                    raise RuntimeError(
+                        f"Latest report directory sync failed ({primary_exc}); competing writer raced before rollback "
+                        + (f"and was preserved at {preserved_competing}" if preserved_competing else f"and was preserved untouched at {target}")
+                    ) from primary_exc
                 if rollback_exc is not None:
                     unresolved_path = target.parent / f".{target.name}.rollback-unresolved.{os.getpid()}.{secrets.token_hex(4)}.json"
                     artifact_bytes = (json.dumps({

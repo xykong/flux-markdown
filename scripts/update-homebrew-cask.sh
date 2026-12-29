@@ -1897,6 +1897,10 @@ if not allow_dirty:
             f"preserving working edits untouched and aborting."
         )
 
+original_tap_stat = os.lstat(tap_path)
+original_official_stat = os.lstat(official_path)
+original_tap_id = (original_tap_stat.st_dev, original_tap_stat.st_ino)
+original_official_id = (original_official_stat.st_dev, original_official_stat.st_ino)
 original_tap_bytes = tap_path.read_bytes()
 original_official_bytes = official_path.read_bytes()
 if hashlib.sha256(original_tap_bytes).hexdigest() != preflight_tap_sha:
@@ -1907,8 +1911,8 @@ if hashlib.sha256(original_official_bytes).hexdigest() != preflight_official_sha
     sys.exit(
         f"❌ Detected concurrent edit to {official_path} during preflight/fetch; preserving your edit untouched and aborting."
     )
-original_tap_mode = stat.S_IMODE(tap_path.stat().st_mode)
-original_official_mode = stat.S_IMODE(official_path.stat().st_mode)
+original_tap_mode = stat.S_IMODE(original_tap_stat.st_mode)
+original_official_mode = stat.S_IMODE(original_official_stat.st_mode)
 original_tap = original_tap_bytes.decode("utf-8")
 original_official = preflight_official_bytes.decode("utf-8")
 
@@ -1976,7 +1980,8 @@ try:
         if not _swap_files(tap_tmp, str(tap_path)):
             raise OSError(f"Atomic RENAME_SWAP failed for {tap_path}")
         tap_replaced = True
-        if pathlib.Path(tap_tmp).read_bytes() != original_tap_bytes:
+        disp_tap_st = os.lstat(tap_tmp)
+        if (disp_tap_st.st_dev, disp_tap_st.st_ino) != original_tap_id or pathlib.Path(tap_tmp).read_bytes() != original_tap_bytes:
             raise ValueError(f"Concurrent edit detected on {tap_path} during atomic exchange")
     if deferred_sig and official_tmp is not None:
         raise SystemExit(128 + deferred_sig[0])
@@ -1984,7 +1989,8 @@ try:
         if not _swap_files(official_tmp, str(official_path)):
             raise OSError(f"Atomic RENAME_SWAP failed for {official_path}")
         official_replaced = True
-        if pathlib.Path(official_tmp).read_bytes() != original_official_bytes:
+        disp_off_st = os.lstat(official_tmp)
+        if (disp_off_st.st_dev, disp_off_st.st_ino) != original_official_id or pathlib.Path(official_tmp).read_bytes() != original_official_bytes:
             raise ValueError(f"Concurrent edit detected on {official_path} during atomic exchange")
     # R55 B-06: Sync containing directories after cask replacements before declaring committed!
     synced_parents = set()
@@ -1995,15 +2001,43 @@ try:
         if p_dir is not None and str(p_dir) not in synced_parents:
             _fsync_dir_path(p_dir)
             synced_parents.add(str(p_dir))
-    # B17-11: Both replacements succeeded and displaced originals matched preflight bytes; declare the
-    # transaction committed BEFORE removing displaced backups so a backup unlink error can NEVER roll
-    # back only one cask and split the pair!
+    # B17-11 & R60 B-F05: Both replacements succeeded and parent dirs are synced; declare committed
+    # so cleanup cannot half-rollback one cask, AND re-verify each displaced original's identity,
+    # mode, and exact bytes immediately before unlinking so edits saved through a pre-swap open fd
+    # are NEVER silently deleted — preserve any changed/unreadable copy and fail on conflict!
     committed = True
     if os.environ.get("FLUX_TEST_HOMEBREW_SIGNAL_AFTER_SECOND_SWAP") == "1":
         os.kill(os.getpid(), signal.SIGTERM)
-    for label, leftover_name in (("tap", "tap_tmp"), ("official", "official_tmp")):
+    displaced_conflicts: list[str] = []
+    for label, leftover_name, exp_id, exp_mode, exp_bytes in (
+        ("tap", "tap_tmp", original_tap_id, original_tap_mode, original_tap_bytes),
+        ("official", "official_tmp", original_official_id, original_official_mode, original_official_bytes),
+    ):
         leftover_path = tap_tmp if leftover_name == "tap_tmp" else official_tmp
         if leftover_path is None:
+            continue
+        conflict_reason = None
+        try:
+            if os.path.islink(leftover_path) or not os.path.isfile(leftover_path):
+                conflict_reason = "displaced backup is missing or non-regular"
+            else:
+                final_st = os.lstat(leftover_path)
+                final_bytes = pathlib.Path(leftover_path).read_bytes()
+                if (final_st.st_dev, final_st.st_ino) != exp_id:
+                    conflict_reason = f"identity changed ({(final_st.st_dev, final_st.st_ino)} != {exp_id})"
+                elif stat.S_IMODE(final_st.st_mode) != exp_mode:
+                    conflict_reason = f"mode changed ({oct(stat.S_IMODE(final_st.st_mode))} != {oct(exp_mode)})"
+                elif final_bytes != exp_bytes:
+                    conflict_reason = "bytes changed after exchange (open-descriptor edit detected)"
+        except OSError as inspect_err:
+            conflict_reason = f"could not verify displaced backup ({inspect_err})"
+        if conflict_reason is not None:
+            # Preserve the modified/unverified displaced file untouched (clear var so `finally` never unlinks it!).
+            displaced_conflicts.append(f"{label} ({leftover_path}): {conflict_reason}")
+            if leftover_name == "tap_tmp":
+                tap_tmp = None
+            else:
+                official_tmp = None
             continue
         try:
             if label == "official" and os.environ.get("FLUX_TEST_FAIL_OFFICIAL_BACKUP_UNLINK") == "1":
@@ -2022,6 +2056,14 @@ try:
                 tap_tmp = None
             else:
                 official_tmp = None
+    if displaced_conflicts:
+        sys.stderr.write(
+            "❌ Conflict detected on displaced Homebrew cask backup(s) before cleanup; "
+            "preserved modified copy/copies untouched:\n  - "
+            + "\n  - ".join(displaced_conflicts)
+            + "\n"
+        )
+        raise SystemExit(1)
 except BaseException:
     if not committed:
         # B19-03 (P1): After ANY compensating reverse swap, verify displaced temp bytes match the

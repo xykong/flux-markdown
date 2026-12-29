@@ -679,4 +679,127 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
         XCTAssertEqual(singleCounts.iterations, 1)
         XCTAssertThrowsError(try RenderBenchmarkTests.configuredRunCounts(env: ["BENCH_ITERATIONS": "not-a-number"]))
     }
+
+    // MARK: - R60 B-F08, B-F12 & B-F14: Swift benchmark fail-closed rollback, bounded subprocess fairness, & RecentDocumentHistory isolation
+
+    func testR60_BF08_BF12_BF14_SwiftRollbackFailClosed_SubprocessDeadlineFairness_AndRecentHistoryIsolation() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-r60-harness-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // 1. B-F08 (Swift): Pause Writer A AFTER ownership check while Writer B publishes -> B survives for both initial states!
+        let latestURL = tmpDir.appendingPathComponent("swift-bench-latest.json")
+        for hadPrior in [true, false] {
+            if hadPrior {
+                _ = try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+                    data: Data("{\"run\":\"prior\"}\n".utf8),
+                    resultsDir: tmpDir,
+                    prefix: "swift-bench",
+                    timestamp: "2026-12-30_01-00-00"
+                )
+            } else {
+                try? FileManager.default.removeItem(at: latestURL)
+            }
+            let bBytes = Data("{\"run\":\"writer-B-\(hadPrior)\"}\n".utf8)
+            var syncCount = 0
+            XCTAssertThrowsError(try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+                data: Data("{\"run\":\"writer-A-\(hadPrior)\"}\n".utf8),
+                resultsDir: tmpDir,
+                prefix: "swift-bench",
+                timestamp: "2026-12-30_01-01-00",
+                fsyncDir: { _ in
+                    syncCount += 1
+                    if syncCount == 2 { errno = EIO; return -1 }
+                    return 0
+                },
+                afterRollbackOwnershipCheck: { lp in
+                    let bTmp = tmpDir.appendingPathComponent(".b-race-\(UUID().uuidString).tmp")
+                    try? bBytes.write(to: bTmp)
+                    _ = Darwin.rename(bTmp.path, lp.path)
+                }
+            ))
+            XCTAssertEqual(try Data(contentsOf: latestURL), bBytes,
+                           "B-F08 (hadPrior=\(hadPrior)): Competing writer B arriving after ownership check must survive")
+        }
+
+        // 2. B-F08 (Swift): Live lstat EIO during rollback fails closed for BOTH initial states!
+        for hadPrior in [true, false] {
+            if hadPrior {
+                _ = try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+                    data: Data("{\"run\":\"prior-eio\"}\n".utf8),
+                    resultsDir: tmpDir,
+                    prefix: "swift-bench",
+                    timestamp: "2026-12-30_01-02-00"
+                )
+            } else {
+                try? FileManager.default.removeItem(at: latestURL)
+            }
+            var syncCount = 0
+            var caught: NSError?
+            do {
+                _ = try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+                    data: Data("{\"run\":\"live-eio-\(hadPrior)\"}\n".utf8),
+                    resultsDir: tmpDir,
+                    prefix: "swift-bench",
+                    timestamp: "2026-12-30_01-03-00",
+                    fsyncDir: { _ in
+                        syncCount += 1
+                        if syncCount == 2 { errno = EIO; return -1 }
+                        return 0
+                    },
+                    lstatFile: { _, _ in
+                        errno = EIO
+                        return -1
+                    }
+                )
+                XCTFail("Expected fail-closed error on unreadable live lstat")
+            } catch let err as NSError {
+                caught = err
+            }
+            XCTAssertEqual(caught?.domain, "Benchmark")
+            XCTAssertEqual(caught?.code, 13)
+            XCTAssertEqual(caught?.userInfo["liveIdentityUnreadable"] as? Bool, true)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: latestURL.path),
+                          "B-F08 (hadPrior=\(hadPrior)): Unreadable live lstat must NOT delete or overwrite latest")
+        }
+
+        // 3. B-F12: Failing nonblocking setup aborts BEFORE posix_spawn!
+        XCTAssertThrowsError(try runBoundedSubprocess(
+            executable: "/bin/sh",
+            arguments: ["-c", "echo should-never-run"],
+            timeout: 1.0,
+            configureNonblockingFD: { _ in EIO }
+        )) { err in
+            let nsErr = err as NSError
+            XCTAssertEqual(nsErr.domain, NSPOSIXErrorDomain)
+            XCTAssertEqual(nsErr.code, Int(EIO))
+        }
+
+        // 4. B-F12: Continuously streaming stdout child STILL services stderr fairly and terminates promptly at deadline!
+        let start = Date()
+        let floodRes = try runBoundedSubprocess(
+            executable: "/bin/sh",
+            arguments: ["-c", "echo STDERR_SENTINEL >&2; yes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+            timeout: 0.25,
+            termGrace: 0.2,
+            killGrace: 0.3,
+            maxStdoutBytes: 2 * 1024 * 1024,
+            maxStderrBytes: 64 * 1024,
+            maxBytesPerDrainPass: 16 * 1024
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 2.5, "B-F12: Continuously streaming child must terminate promptly within deadline/budget")
+        XCTAssertFalse(floodRes.unresolvedOwnership)
+        let stderrStr = String(data: floodRes.stderr, encoding: .utf8) ?? ""
+        XCTAssertTrue(stderrStr.contains("STDERR_SENTINEL"),
+                      "B-F12: Per-pass stdout budget must service stderr fairly while stdout is continuously ready")
+
+        // 5. B-F14: TestEnvironmentIsolationGuard isolates RecentDocumentHistory.shared cleanly!
+        XCTAssertTrue(RecentDocumentHistory.defaultSharedUsesDeferredDefaultsIO)
+        let iso = try TestEnvironmentIsolationGuard(label: "bf14-recent")
+        defer { iso.tearDown() }
+        XCTAssertTrue(RecentDocumentHistory.shared === iso.recentDocumentHistory,
+                      "B-F14: TestEnvironmentIsolationGuard must redirect RecentDocumentHistory.shared to isolated defaults")
+    }
 }

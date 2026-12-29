@@ -969,6 +969,77 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                 sys.stderr.write(f"ℹ️  Completed pending MacPorts archive rollback from {_pre_intent_path}.\n")
                 if os.environ.get("FLUX_TEST_MACPORTS_RECONCILE_ONLY") == "1":
                     raise SystemExit(0)
+            elif (
+                isinstance(_pre_intent_obj, dict)
+                and _pre_intent_obj.get("version") == version
+                and not _pre_intent_obj.get("rollback_phase")
+            ):
+                # R60 B-F04: Reconcile a retained pre-tarball-replace export intent left after an
+                # unsynced Portfile reverse swap (when the original Portfile is visible and the
+                # destination archive still reflects its pre-swap state): sync `portfile.parent`
+                # durably FIRST, then clean verified displaced/staged artifacts and retire intent!
+                _orig_pf_sha_u = str(_pre_intent_obj.get("original_portfile_sha256") or "")
+                _rend_pf_sha_u = str(_pre_intent_obj.get("rendered_portfile_sha256") or "")
+                _cur_pf_sha_u = hashlib.sha256(portfile.read_bytes()).hexdigest() if (portfile.is_file() and not portfile.is_symlink()) else ""
+                _u_had_existing = (_pre_intent_obj.get("had_existing_tar") is True)
+                _u_orig_tar_sha = str(_pre_intent_obj.get("original_tarball_sha256") or "")
+                _u_staged_sha = str(_pre_intent_obj.get("staged_tarball_sha256") or "")
+                _u_disp_pf = str(_pre_intent_obj.get("displaced_portfile_path") or "")
+                _u_staged_tar = str(_pre_intent_obj.get("staged_tarball_path") or "")
+                _u_bak_tar = str(_pre_intent_obj.get("tarball_backup_path") or "")
+                _tar_matches_pre = (
+                    (
+                        _u_had_existing
+                        and final_tarball.is_file()
+                        and not final_tarball.is_symlink()
+                        and re.fullmatch(r"[0-9a-f]{64}", _u_orig_tar_sha) is not None
+                        and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == _u_orig_tar_sha
+                    )
+                    or (
+                        not _u_had_existing
+                        and not os.path.lexists(final_tarball)
+                    )
+                )
+                _disp_pf_ok = (
+                    bool(_u_disp_pf)
+                    and Path(_u_disp_pf).is_file()
+                    and not Path(_u_disp_pf).is_symlink()
+                    and re.fullmatch(r"[0-9a-f]{64}", _rend_pf_sha_u) is not None
+                    and hashlib.sha256(Path(_u_disp_pf).read_bytes()).hexdigest() == _rend_pf_sha_u
+                )
+                if (
+                    re.fullmatch(r"[0-9a-f]{64}", _orig_pf_sha_u)
+                    and _cur_pf_sha_u == _orig_pf_sha_u
+                    and _tar_matches_pre
+                    and _disp_pf_ok
+                ):
+                    try:
+                        _fsync_dir(portfile.parent)
+                    except OSError as _sync_rec_err:
+                        sys.exit(
+                            f"❌ Cannot retire retained MacPorts export intent {_pre_intent_path}: "
+                            f"Portfile parent directory sync failed ({_sync_rec_err}); keeping intent and staged inputs intact."
+                        )
+                    try:
+                        Path(_u_disp_pf).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if _u_staged_tar and Path(_u_staged_tar).is_file() and not Path(_u_staged_tar).is_symlink():
+                        try:
+                            if re.fullmatch(r"[0-9a-f]{64}", _u_staged_sha) and hashlib.sha256(Path(_u_staged_tar).read_bytes()).hexdigest() == _u_staged_sha:
+                                Path(_u_staged_tar).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    if _u_bak_tar and Path(_u_bak_tar).is_file() and not Path(_u_bak_tar).is_symlink():
+                        try:
+                            if re.fullmatch(r"[0-9a-f]{64}", _u_orig_tar_sha) and hashlib.sha256(Path(_u_bak_tar).read_bytes()).hexdigest() == _u_orig_tar_sha:
+                                Path(_u_bak_tar).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    _pre_intent_path.unlink(missing_ok=True)
+                    sys.stderr.write(f"ℹ️  Completed pending MacPorts Portfile rollback sync from {_pre_intent_path}.\n")
+                    if os.environ.get("FLUX_TEST_MACPORTS_RECONCILE_ONLY") == "1":
+                        raise SystemExit(0)
 
         pfd, ptmp = tempfile.mkstemp(prefix=".Portfile.", suffix=".tmp", dir=str(portfile.parent))
         try:
@@ -1663,25 +1734,42 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                     and _rename_swap(ptmp, str(portfile))
                 )
                 if rollback_swap_ok:
-                    portfile_swapped = False
-                    # B19-03 (P1): Verify displaced bytes in ptmp match the exact rendered Portfile
-                    # we placed BEFORE allowing `finally` to unlink ptmp! If a user saved a
-                    # concurrent edit to macports/Portfile before failure, retain ptmp and report it!
+                    # B19-03 & R60 B-F04: Keep `portfile_swapped = True` until BOTH displaced-byte
+                    # inspection AND `_fsync_dir(portfile.parent)` succeed! Retain the export intent
+                    # and all staged/backup inputs on either inspection failure or directory-sync
+                    # failure, reporting distinct diagnostics for each.
                     try:
-                        if Path(ptmp).read_bytes() != text.encode("utf-8"):
+                        displaced_rb_bytes = Path(ptmp).read_bytes()
+                    except OSError as read_err:
+                        retain_export_intent = True
+                        preserve_tmp_tar = True
+                        preserve_tar_backup = True
+                        sys.stderr.write(
+                            f"⚠️  Could not inspect displaced macports/Portfile temp after rollback ({read_err}); "
+                            f"preserved untouched at {ptmp} and retained export intent at {export_intent_path}\n"
+                        )
+                        ptmp = None
+                    else:
+                        is_concurrent_pf_edit = (displaced_rb_bytes != text.encode("utf-8"))
+                        try:
+                            _fsync_dir(portfile.parent)
+                        except OSError as sync_err:
+                            retain_export_intent = True
+                            preserve_tmp_tar = True
+                            preserve_tar_backup = True
                             sys.stderr.write(
-                                f"⚠️  Concurrent edit displaced from macports/Portfile during rollback; "
-                                f"preserved untouched at {ptmp}\n"
+                                f"⚠️  Restored macports/Portfile during rollback, but parent directory sync failed ({sync_err}); "
+                                f"preserved displaced temp at {ptmp} and retained export intent at {export_intent_path}\n"
                             )
                             ptmp = None
                         else:
-                            _fsync_dir(portfile.parent)
-                    except OSError as read_err:
-                        sys.stderr.write(
-                            f"⚠️  Could not verify displaced macports/Portfile temp after rollback ({read_err}); "
-                            f"preserved untouched at {ptmp}\n"
-                        )
-                        ptmp = None
+                            portfile_swapped = False
+                            if is_concurrent_pf_edit:
+                                sys.stderr.write(
+                                    f"⚠️  Concurrent edit displaced from macports/Portfile during rollback; "
+                                    f"preserved untouched at {ptmp}\n"
+                                )
+                                ptmp = None
                 else:
                     # B21-11: When rolling back macports/Portfile fails, the export intent stays
                     # outstanding; preserve BOTH the displaced Portfile (`ptmp`), the staged

@@ -1102,6 +1102,28 @@ jobs:
               }
               return /^(?:\s+[^.;!?,]{0,120})?(?:(?:,\s*)?\b(?:that|which|who)\b(?:\s+[^.;!?,]{0,40})?|:)?\s*$/i.test(afterRevert);
             };
+            const isGovernedByPassiveRevert = (clausePrefix, matchedText, clauseSuffix) => {
+              // R60 B-F11: Exclude bounded passive revert predicates in the same clause when the
+              // matched closing verb modifies the withdrawn change (`The change that fixes #42 has
+              // been reverted.`, `The commit fixing #42 was rolled back in this PR.`), while
+              // keeping independent clauses (`The unrelated change was reverted; this PR fixes #42.`)
+              // and subordinate temporal clauses (`Fixes #42 after the broken change was reverted.`).
+              const passiveMatch = clauseSuffix.match(
+                /^([\s\S]{0,60}?)\b(?:(?:has|have|had)\s+(?:(?:now|just|already|also|completely|fully|temporarily|here)\s+){0,2}been|(?:is|are|was|were|got|gets|being|(?:will|should|must|to)\s+be))\s+(?:(?:now|just|already|also|completely|fully|temporarily|here|being)\s+){0,2}(?:reverted|undone|rolled\s+back|backed\s+out)\b/i
+              );
+              if (!passiveMatch) return false;
+              const between = passiveMatch[1];
+              // Do not cross sentence/clause boundaries or subordinating conjunctions introducing a separate event.
+              if (/[.;!?。；！？]|\b(?:after|before|because|since|when|once|while|whereas|although|though|if|unless|but|however|instead|rather|and|or)\b/i.test(between)) {
+                return false;
+              }
+              const trimmedPrefix = clausePrefix.replace(/\([^()]{1,80}\)/g, ' ').trim();
+              const matchedVerb = (matchedText.match(/^([a-z]+)/i)?.[1] || '').toLowerCase();
+              const isParticiple = matchedVerb.endsWith('ing');
+              const hasRelativeLead = /\b(?:that|which|who)(?:\s+(?:also|currently|originally|previously|earlier|partially|fully)){0,2}$/i.test(trimmedPrefix);
+              const hasNominalLead = /\b(?:the|this|that|a|an|our|previous|earlier|prior|original|above)\s+[^.;!?,]{0,60}$/i.test(trimmedPrefix);
+              return hasRelativeLead || (isParticiple && hasNominalLead);
+            };
             const issueSet = new Set();
             for (const rawParagraph of proseParagraphs) {
               const paragraph = rawParagraph
@@ -1134,19 +1156,45 @@ jobs:
                   } while (out !== prev);
                   return out;
                 };
-                const rawPrefixProtected = protectNonSentenceDots(rawPrefix
-                  .replace(
-                    /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
-                    '#$1'
-                  )
-                  .replace(/[ \t]{2,}/g, ' '));
-                const tokenizedPrefix = protectNonSentenceDots(rawPrefix
-                  .replace(
-                    /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
-                    '#$1'
-                  )
-                  .replace(/\([^()]{1,80}\)/g, m => (/#\d+\b/.test(m) ? m : ' '))
-                  .replace(/[ \t]{2,}/g, ' '));
+                // R60 B-F10: Tokenize complete URLs (including query `?foo=bar` and fragment `#...`)
+                // while leaving trailing prose punctuation outside the URL visible, so `?` inside a
+                // URL query string never masquerades as a sentence-ending question mark!
+                const tokenizeProseUrls = (str, stripLeadingUrlQuery = false) => {
+                  let out = str;
+                  if (stripLeadingUrlQuery) {
+                    // When the matched issue reference was an https://.../issues/<num> URL, mask
+                    // any attached query (`?foo=bar`) or fragment (`#section`) continuation while
+                    // preserving trailing sentence punctuation (e.g. trailing bare `?` or `.`!).
+                    out = out.replace(/^(?:\?[^\s<>)\]]+|#[^\s<>)\]]*)/, (m) => {
+                      const trimmed = m.replace(/[.;!?,:]+$/, '');
+                      const trailing = m.slice(trimmed.length);
+                      return (trimmed.length > 1 || trimmed.startsWith('#')) ? (' ' + trailing) : m;
+                    });
+                  }
+                  out = out.replace(
+                    /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)(?:[?#][^\s<>)\]]*)?/gi,
+                    (m, num) => {
+                      const trailingMatch = m.match(/[.;!?,:]+$/);
+                      const trailing = trailingMatch ? trailingMatch[0] : '';
+                      return `#${num}${trailing}`;
+                    }
+                  );
+                  out = out.replace(/https?:\/\/[^\s<>)\]]+/gi, (m) => {
+                    const trailingMatch = m.match(/[.;!?,:]+$/);
+                    const trailing = trailingMatch ? trailingMatch[0] : '';
+                    return `URL_TOKEN${trailing}`;
+                  });
+                  return out;
+                };
+                const matchedIsFullUrl = /^[^\s]+\s+https:\/\//i.test(match[0]);
+                const rawPrefixProtected = protectNonSentenceDots(
+                  tokenizeProseUrls(rawPrefix, false).replace(/[ \t]{2,}/g, ' ')
+                );
+                const tokenizedPrefix = protectNonSentenceDots(
+                  tokenizeProseUrls(rawPrefix, false)
+                    .replace(/\([^()]{1,80}\)/g, m => (/#\d+\b/.test(m) ? m : ' '))
+                    .replace(/[ \t]{2,}/g, ' ')
+                );
                 // Restrict negation check to the current sentence/clause (splitting on `.`, `;`, `!`, `?`
                 // and full-width `。`, `；`, `！`, `？`, with numeric/filename/abbreviation dots protected).
                 // Comma-separated medial items (`does not fix #10, resolve #11, or close #12`) inherit
@@ -1169,19 +1217,14 @@ jobs:
                 const rawClauseSep = lastSentenceBoundary(rawPrefixProtected);
                 const rawSentencePrefix = rawClauseSep >= 0 ? rawPrefixProtected.slice(rawClauseSep + 1) : rawPrefixProtected;
                 const rawSuffix = paragraph.slice(match.index + match[0].length, match.index + match[0].length + 240);
-                const rawSuffixProtected = protectNonSentenceDots(rawSuffix
-                  .replace(
-                    /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
-                    '#$1'
-                  )
-                  .replace(/[ \t]{2,}/g, ' '));
-                const tokenizedSuffix = protectNonSentenceDots(rawSuffix
-                  .replace(
-                    /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
-                    '#$1'
-                  )
-                  .replace(/\([^()]{1,80}\)/g, m => (/#\d+\b/.test(m) ? m : ' '))
-                  .replace(/[ \t]{2,}/g, ' '));
+                const rawSuffixProtected = protectNonSentenceDots(
+                  tokenizeProseUrls(rawSuffix, matchedIsFullUrl).replace(/[ \t]{2,}/g, ' ')
+                );
+                const tokenizedSuffix = protectNonSentenceDots(
+                  tokenizeProseUrls(rawSuffix, matchedIsFullUrl)
+                    .replace(/\([^()]{1,80}\)/g, m => (/#\d+\b/.test(m) ? m : ' '))
+                    .replace(/[ \t]{2,}/g, ' ')
+                );
                 const suffixEnd = tokenizedSuffix.search(/[.;!?。；！？]/);
                 const sentenceSuffix = suffixEnd >= 0 ? tokenizedSuffix.slice(0, suffixEnd) : tokenizedSuffix;
                 const sentenceTerminator = suffixEnd >= 0 ? tokenizedSuffix[suffixEnd] : '';
@@ -1253,10 +1296,12 @@ jobs:
                 if (interrogativeOrUncertainRe.test(uncertainClausePrefix) || trailingUncertainRe.test(uncertainClauseSuffix)) {
                   continue;
                 }
-                // R43 F-13 & R44 F-17: Exclude closing verbs governed by an unquoted revert clause
-                // (including `, which fixed #47`), while preserving independent coordinated predicates
-                // (`reverts a commit fixing #23 and fixes #24`) and contrast clauses (`but`).
-                if (isGovernedByUnquotedRevert(uncertainClausePrefix, match[0])) {
+                // R43 F-13, R44 F-17 & R60 B-F11: Exclude closing verbs governed by either an
+                // unquoted active revert clause or a bounded passive revert predicate in the same clause.
+                if (
+                  isGovernedByUnquotedRevert(uncertainClausePrefix, match[0])
+                  || isGovernedByPassiveRevert(uncertainClausePrefix, match[0], uncertainClauseSuffix)
+                ) {
                   continue;
                 }
                 // B21-18: Handle affirmative paired additive clauses (`not only fixes #12 but also resolves #13`)

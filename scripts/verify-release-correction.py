@@ -403,8 +403,12 @@ def cmd_verify_appcast_invariance(args: argparse.Namespace) -> int:
 _ASSET_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
 
 
-def _load_verified_asset_files(entries: list[str] | None) -> dict[str, tuple[int, str]]:
-    verified: dict[str, tuple[int, str]] = {}
+def _load_verified_asset_file_records(
+    entries: list[str] | None,
+) -> dict[str, tuple[int, str, int, int, str]]:
+    """Load verified local asset files with `(size, sha256, st_dev, st_ino, canonical_path)` so
+    caller checks can reject same-file / path-alias / hard-link reuse across current & baseline sets (R60 B-F06)."""
+    verified: dict[str, tuple[int, str, int, int, str]] = {}
     for raw in entries or []:
         if "=" not in raw:
             _fail(f"Invalid --verified-asset-file value (expected NAME=PATH): {raw!r}")
@@ -417,9 +421,62 @@ def _load_verified_asset_files(entries: list[str] | None) -> dict[str, tuple[int
         p = Path(raw_path)
         if not p.is_file() or p.is_symlink():
             _fail(f"Verified asset file for {name!r} is missing or not a regular file: {p}")
+        st = os.lstat(p)
+        canon = os.path.realpath(str(p))
         data = p.read_bytes()
-        verified[name] = (len(data), hashlib.sha256(data).hexdigest())
+        verified[name] = (len(data), hashlib.sha256(data).hexdigest(), st.st_dev, st.st_ino, canon)
     return verified
+
+
+def _load_verified_asset_files(entries: list[str] | None) -> dict[str, tuple[int, str]]:
+    return {
+        name: (size, sha)
+        for name, (size, sha, _dev, _ino, _canon) in _load_verified_asset_file_records(entries).items()
+    }
+
+
+def _reject_verified_asset_aliases(
+    current_records: dict[str, tuple[int, str, int, int, str]],
+    baseline_records: dict[str, tuple[int, str, int, int, str]],
+) -> None:
+    """R60 B-F06: Reject identical paths, path aliases, or hard links between `--verified-asset-file`
+    and `--verified-baseline-asset-file` so one file can never certify itself as unchanged."""
+    for name, cur_rec in current_records.items():
+        base_rec = baseline_records.get(name)
+        if base_rec is None:
+            continue
+        _cs, _ch, cur_dev, cur_ino, cur_canon = cur_rec
+        _bs, _bh, base_dev, base_ino, base_canon = base_rec
+        if (cur_dev, cur_ino) == (base_dev, base_ino) or cur_canon == base_canon:
+            _fail(
+                f"Refusing aliased --verified-asset-file and --verified-baseline-asset-file for {name!r}: "
+                f"both resolve to the same file/inode ({cur_canon!r} vs {base_canon!r}); "
+                "supply independent baseline evidence"
+            )
+
+
+def _verify_explicit_baseline_matches_frozen(
+    frozen_path: Path,
+    release_id: int,
+    frozen_map: dict[str, tuple[int, str]],
+    explicit_map: dict[str, tuple[int, str]],
+) -> None:
+    """R60 B-F06: When a frozen baseline already exists for `release_id`, require any explicit
+    `--verified-baseline-asset-file` entries to agree byte-for-byte with that frozen baseline."""
+    for name, (f_size, f_sha) in frozen_map.items():
+        if name not in explicit_map:
+            _fail(
+                f"Explicit --verified-baseline-asset-file is missing asset {name!r} present in existing "
+                f"frozen baseline {frozen_path} for release {release_id}"
+            )
+        e_size, e_sha = explicit_map[name]
+        if (e_size, e_sha) != (f_size, f_sha):
+            _fail(
+                f"Explicit --verified-baseline-asset-file for {name!r} disagrees with existing frozen "
+                f"baseline {frozen_path} for release {release_id} "
+                f"(explicit={e_size}/{e_sha[:12]}, frozen={f_size}/{f_sha[:12]}); "
+                "refusing to overwrite or override frozen baseline evidence"
+            )
 
 
 def _normalized_assets(
@@ -584,7 +641,8 @@ def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
         _fail(f"Missing notes-after.md in {root}")
 
     allow_unavail = bool(getattr(args, "allow_unavailable_digest", False))
-    verified_files = _load_verified_asset_files(getattr(args, "verified_asset_file", None))
+    verified_records = _load_verified_asset_file_records(getattr(args, "verified_asset_file", None))
+    verified_files = {name: (size, sha) for name, (size, sha, _d, _i, _c) in verified_records.items()}
     explicit_baseline_entries = getattr(args, "verified_baseline_asset_file", None) or []
     old_id = _require_positive_release_id(old, "release-before.json")
     _require_positive_release_id(current, "release-current.json")
@@ -594,19 +652,25 @@ def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
         if current.get(field) != old.get(field):
             _fail(f"Concurrent release metadata change in field {field!r}: {old.get(field)!r} -> {current.get(field)!r}")
 
-    # R46 F-18: Never silently compare one mutable local file with itself across baseline and
-    # current/post-PATCH observations. When explicit baseline files or an existing frozen baseline
-    # record exist, compare current verified bytes strictly against that baseline; when establishing
-    # a new baseline in prepare-release-patch, atomically freeze each null-digest asset's
-    # `(release_id, asset_id, size, sha256)` into `verified-baseline-assets.json` for readback!
+    # R46 F-18 & R60 B-F06: Never compare one file/inode with itself across current and baseline
+    # inputs, and NEVER overwrite an already-frozen baseline during routine prepare-release-patch!
     baseline_files = verified_files
     frozen_path = root / _BASELINE_ASSETS_FILENAME
     need_freeze = False
     if allow_unavail and (_has_null_asset_digest(old) or _has_null_asset_digest(current)):
+        has_existing_frozen = frozen_path.exists() or frozen_path.is_symlink()
         if explicit_baseline_entries:
-            baseline_files = _load_verified_asset_files(explicit_baseline_entries)
-            need_freeze = True
-        elif frozen_path.exists() or frozen_path.is_symlink():
+            baseline_records = _load_verified_asset_file_records(explicit_baseline_entries)
+            _reject_verified_asset_aliases(verified_records, baseline_records)
+            baseline_files = {name: (size, sha) for name, (size, sha, _d, _i, _c) in baseline_records.items()}
+            if has_existing_frozen:
+                frozen = _load_frozen_baseline_assets(root, old_id)
+                frozen_map = _baseline_map_from_frozen(old, frozen, "release-before.json")
+                _verify_explicit_baseline_matches_frozen(frozen_path, old_id, frozen_map, baseline_files)
+                need_freeze = False
+            else:
+                need_freeze = True
+        elif has_existing_frozen:
             frozen = _load_frozen_baseline_assets(root, old_id)
             baseline_files = _baseline_map_from_frozen(old, frozen, "release-before.json")
         else:
@@ -652,7 +716,8 @@ def cmd_verify_release_readback(args: argparse.Namespace) -> int:
         _fail("Refusing release readback verification for an empty or whitespace-only notes-after.md")
 
     allow_unavail = bool(getattr(args, "allow_unavailable_digest", False))
-    verified_files = _load_verified_asset_files(getattr(args, "verified_asset_file", None))
+    verified_records = _load_verified_asset_file_records(getattr(args, "verified_asset_file", None))
+    verified_files = {name: (size, sha) for name, (size, sha, _d, _i, _c) in verified_records.items()}
     explicit_baseline_entries = getattr(args, "verified_baseline_asset_file", None) or []
     old_id = _require_positive_release_id(old, "release-before.json")
     _require_positive_release_id(new, "release-after.json")
@@ -665,13 +730,21 @@ def cmd_verify_release_readback(args: argparse.Namespace) -> int:
         if new.get(field) != old.get(field):
             _fail(f"Post-PATCH metadata field {field!r} changed unexpectedly: {old.get(field)!r} -> {new.get(field)!r}")
 
-    # R46 F-18: Readback MUST compare fresh post-PATCH `--verified-asset-file` bytes against
-    # independent baseline evidence (explicit `--verified-baseline-asset-file` or frozen
-    # `verified-baseline-assets.json` written by `prepare-release-patch`) — NEVER against itself!
+    # R46 F-18 & R60 B-F06: Readback MUST compare fresh post-PATCH `--verified-asset-file` bytes
+    # against independent baseline evidence — rejecting path/hard-link aliases AND requiring any
+    # explicit `--verified-baseline-asset-file` to agree with an existing frozen baseline!
     baseline_files: dict[str, tuple[int, str]] = {}
+    frozen_path = root / _BASELINE_ASSETS_FILENAME
     if allow_unavail and (_has_null_asset_digest(old) or _has_null_asset_digest(new)):
+        has_existing_frozen = frozen_path.exists() or frozen_path.is_symlink()
         if explicit_baseline_entries:
-            baseline_files = _load_verified_asset_files(explicit_baseline_entries)
+            baseline_records = _load_verified_asset_file_records(explicit_baseline_entries)
+            _reject_verified_asset_aliases(verified_records, baseline_records)
+            baseline_files = {name: (size, sha) for name, (size, sha, _d, _i, _c) in baseline_records.items()}
+            if has_existing_frozen:
+                frozen = _load_frozen_baseline_assets(root, old_id)
+                frozen_map = _baseline_map_from_frozen(old, frozen, "release-before.json")
+                _verify_explicit_baseline_matches_frozen(frozen_path, old_id, frozen_map, baseline_files)
         else:
             frozen = _load_frozen_baseline_assets(root, old_id)
             baseline_files = _baseline_map_from_frozen(old, frozen, "release-before.json")

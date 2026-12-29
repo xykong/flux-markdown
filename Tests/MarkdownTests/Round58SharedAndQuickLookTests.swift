@@ -296,8 +296,9 @@ final class Round58SharedAndQuickLookTests: XCTestCase {
 
         // 1. RecentDocumentHistory with deferred IO: zero main-thread UserDefaults writes + quit drain!
         // `.shared` opts into deferred off-main I/O, while direct instances default to synchronous persistence
-        // for isolated tests and short-lived CLI integration probes.
-        XCTAssertTrue(RecentDocumentHistory.shared.usesDeferredDefaultsIOForTesting)
+        // for isolated tests and short-lived CLI integration probes (R60 B-F14: inspect side-effect-free
+        // construction policy without touching process-wide `.standard` defaults).
+        XCTAssertTrue(RecentDocumentHistory.defaultSharedUsesDeferredDefaultsIO)
         XCTAssertFalse(RecentDocumentHistory(defaults: defaults).usesDeferredDefaultsIOForTesting)
         let writeGate = DispatchSemaphore(value: 0)
         defer { for _ in 0..<4 { writeGate.signal() } }

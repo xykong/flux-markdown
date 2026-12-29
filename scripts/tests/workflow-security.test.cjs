@@ -1545,4 +1545,20 @@ test('R40 F-08: label-merged-pr checks uncertainty qualifiers on both sides befo
   assert.deepEqual(await runBody('This PR fixes #31 only if the next patch lands. Fixes #32.'), [32]);
   assert.deepEqual(await runBody('We have yet to resolve #40. Closes #41.'), [41]);
   assert.deepEqual(await runBody('Resolves #50 provided that the follow-up merges. Fixes #51.'), [51]);
+
+  // R60 B-F10: Question marks inside URL query strings (autolink or separate URL in same clause)
+  // must NOT suppress affirmative issue references, while genuine questions remain unlabelled!
+  assert.deepEqual(await runBody('Fixes <https://github.com/xykong/flux-markdown/issues/42?foo=bar>'), [42]);
+  assert.deepEqual(await runBody('Fixes https://github.com/xykong/flux-markdown/issues/42?foo=bar.'), [42]);
+  assert.deepEqual(await runBody('Fixes #42, see https://example.com/a?b=c.'), [42]);
+  assert.deepEqual(await runBody('Fixes #42?'), []);
+  assert.deepEqual(await runBody('Fixes <https://github.com/xykong/flux-markdown/issues/42?foo=bar>?'), []);
+
+  // R60 B-F11: Passive revert predicates in the same clause withdraw the modified fix while
+  // preserving independent subsequent fixes and positive controls where an unrelated change was reverted!
+  assert.deepEqual(await runBody('The change that fixes #42 has been reverted. Fixes #43.'), [43]);
+  assert.deepEqual(await runBody('The change that fixes #42 was rolled back in this PR.'), []);
+  assert.deepEqual(await runBody('The commit fixing #42 was reverted.'), []);
+  assert.deepEqual(await runBody('The unrelated change was reverted; this PR fixes #42.'), [42]);
+  assert.deepEqual(await runBody('Fixes #42 after the broken change was reverted.'), [42]);
 });

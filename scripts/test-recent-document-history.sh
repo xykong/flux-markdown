@@ -244,12 +244,20 @@ check() {
  result=$(tr -d '\r\n' < "$out_file")
  [[ "$result" == "recent-count=$expected" ]] || { echo "FAIL expected=$expected actual=$result"; exit 1; }
 }
+BACKEND_LABEL="mock"
+if [ "${FLUX_RECENT_DOC_LIVE_SYSTEM:-0}" = "1" ]; then
+  BACKEND_LABEL="live"
+fi
 write_info "$ID.system" 1
 check 1 --system-only --add "$WORK/sample.md"
 check 1 --system-only
 write_info "$ID.system" 2
 check 0 --system-only
-echo 'PASS reproduced system history loss after signing identity change'
+if [ "$BACKEND_LABEL" = "live" ]; then
+  echo 'PASS [backend=live] reproduced system history loss after signing identity change'
+else
+  echo 'PASS [backend=mock] simulated system history loss via mock store after signing identity change'
+fi
 write_info "$ID" 1
 check 1 --system-only --add "$WORK/sample.md"
 check 1 # migrate existing system history
@@ -260,4 +268,4 @@ check 1 # disconnected/missing files must remain
 check 0 --clear
 write_info "$ID" 3
 check 0
-echo 'PASS migration, changed identity, unavailable file and explicit clear'
+echo "PASS [backend=$BACKEND_LABEL] migration, changed identity, unavailable file and explicit clear"

@@ -724,7 +724,9 @@ final class RenderBenchmarkTests: XCTestCase {
         closeFD: ((Int32) -> Int32)? = nil,
         renamePath: ((String, String) -> Int32)? = nil,
         linkPath: ((String, String) -> Int32)? = nil,
-        fsyncDir: ((String) -> Int32)? = nil
+        fsyncDir: ((String) -> Int32)? = nil,
+        lstatFile: ((String, UnsafeMutablePointer<stat>) -> Int32)? = nil,
+        afterRollbackOwnershipCheck: ((URL) -> Void)? = nil
     ) throws -> (archiveURL: URL, latestURL: URL) {
         let fm = FileManager.default
         try fm.createDirectory(at: resultsDir, withIntermediateDirectories: true)
@@ -827,16 +829,30 @@ final class RenderBenchmarkTests: XCTestCase {
         // R54 B-05: Sync parent directory after archive hard-link BEFORE touching latest!
         try fsyncResultsDir()
 
-        // R59 B-F21: Serialize snapshot, latest replacement, directory sync, and compensating
-        // rollback under a per-result advisory flock in temporaryDirectory (keyed by canonical
-        // resultsDir + prefix so tracked benchmark/results/ stays free of stray lockfiles!).
+        // R59 B-F21 & R60 B-F08: Serialize snapshot, latest replacement, directory sync, and
+        // compensating rollback under a canonical UID-scoped flock directory INDEPENDENT of per-job
+        // TMPDIR (under canonical /tmp so tracked benchmark/results/ stays clean while processes
+        // with different TMPDIRs share the exact same lock!).
+        let doLstat = lstatFile ?? { path, st in Darwin.lstat(path, st) }
         let canonicalDir = resultsDir.standardizedFileURL.resolvingSymlinksInPath().path
         let lockDigest = SHA256.hash(data: Data("\(canonicalDir)\0\(prefix)".utf8))
             .prefix(8)
             .map { String(format: "%02x", $0) }
             .joined()
-        let lockURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("flux-bench-lock-\(prefix)-\(lockDigest).lock")
+        let baseTmp = URL(fileURLWithPath: "/tmp").resolvingSymlinksInPath()
+        let lockDirURL = baseTmp.appendingPathComponent("flux-markdown-bench-locks-\(getuid())", isDirectory: true)
+        try fm.createDirectory(at: lockDirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var lockDirStat = stat()
+        guard Darwin.lstat(lockDirURL.path, &lockDirStat) == 0,
+              (lockDirStat.st_mode & S_IFMT) == S_IFDIR,
+              lockDirStat.st_uid == getuid() else {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(EPERM),
+                userInfo: [NSLocalizedDescriptionKey: "Unsafe benchmark lock directory at \(lockDirURL.path)"]
+            )
+        }
+        let lockURL = lockDirURL.appendingPathComponent("flux-bench-lock-\(prefix)-\(lockDigest).lock")
         let lockFD = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard lockFD >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -871,7 +887,11 @@ final class RenderBenchmarkTests: XCTestCase {
         let tmpLatestURL = resultsDir.appendingPathComponent(".\(prefix)-latest.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
         try writeSyncedFileExclusively(at: tmpLatestURL)
         var placedStat = stat()
-        let hasPlacedStat = (Darwin.lstat(tmpLatestURL.path, &placedStat) == 0)
+        guard Darwin.lstat(tmpLatestURL.path, &placedStat) == 0 else {
+            let errCode = errno
+            try? fm.removeItem(at: tmpLatestURL)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errCode))
+        }
         if doRename(tmpLatestURL.path, latestURL.path) != 0 {
             let errCode = errno
             try? fm.removeItem(at: tmpLatestURL)
@@ -880,49 +900,110 @@ final class RenderBenchmarkTests: XCTestCase {
         do {
             try fsyncResultsDir()
         } catch {
-            // R59 B-F21: Confirm live `latestURL` still belongs to THIS run before destructive
-            // rollback so an intervening writer's publication is preserved untouched!
+            // R59 B-F21 & R60 B-F08: Fail CLOSED on ANY unreadable live stat error (not just ENOENT),
+            // and quarantine + verify the displaced inode before exclusive link restore or unlink so
+            // a racing writer B is NEVER overwritten or unlinked!
             var interveningPreserved = false
+            var liveIdentityUnreadable = false
             var liveStat = stat()
-            if Darwin.lstat(latestURL.path, &liveStat) == 0 {
-                if hasPlacedStat && (liveStat.st_dev != placedStat.st_dev || liveStat.st_ino != placedStat.st_ino) {
+            if doLstat(latestURL.path, &liveStat) == 0 {
+                if liveStat.st_dev != placedStat.st_dev || liveStat.st_ino != placedStat.st_ino {
                     interveningPreserved = true
                 }
-            } else if errno == ENOENT {
+            } else {
+                let stErr = errno
                 interveningPreserved = true
+                if stErr != ENOENT {
+                    liveIdentityUnreadable = true
+                }
             }
             if interveningPreserved {
+                let detail = liveIdentityUnreadable
+                    ? "live report identity at \(latestURL.path) could not be verified so rollback was skipped to avoid clobbering a newer publication"
+                    : "intervening writer replaced \(latestURL.path) so rollback was skipped to preserve newer publication"
                 throw NSError(
                     domain: "Benchmark",
                     code: 13,
                     userInfo: [
-                        NSLocalizedDescriptionKey: "Latest report directory sync failed (\(error.localizedDescription)); intervening writer replaced \(latestURL.path) so rollback was skipped to preserve newer publication",
+                        NSLocalizedDescriptionKey: "Latest report directory sync failed (\(error.localizedDescription)); \(detail)",
                         NSUnderlyingErrorKey: error,
                         "interveningWriterPreserved": true,
+                        "liveIdentityUnreadable": liveIdentityUnreadable,
                     ]
                 )
             }
 
-            // R56 F-02 & R59 B-F22: Restore previous latest report (or remove newly created latest)
-            // AND durably fsync resultsDir after the compensating rename/unlink. If rollback or its
-            // directory sync fails, write + fsync + close + dir-sync an explicit unresolved rollback
-            // artifact and report retention ONLY when every step succeeds!
+            afterRollbackOwnershipCheck?(latestURL)
+
+            // R56 F-02, R59 B-F22 & R60 B-F08: Quarantine live `latestURL`, verify its inode matches
+            // `placedStat`, restore previous latest exclusively via `Darwin.link` (or leave absent),
+            // and durably fsync resultsDir.
             var rollbackError: Error? = nil
+            var racePreservedCompeting = false
+            var preservedCompetingPath: String? = nil
             do {
+                var rollbackTmp: URL? = nil
                 if hadPriorLatest, let priorBytes = priorLatestBytes {
-                    let rollbackTmp = resultsDir.appendingPathComponent(".\(prefix)-latest-rb.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
-                    try writeSyncedFileExclusively(at: rollbackTmp, bytes: priorBytes)
-                    if Darwin.rename(rollbackTmp.path, latestURL.path) != 0 {
-                        let rbErrno = errno
-                        try? fm.removeItem(at: rollbackTmp)
-                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(rbErrno))
-                    }
-                } else if !hadPriorLatest {
-                    try fm.removeItem(at: latestURL)
+                    let rbURL = resultsDir.appendingPathComponent(".\(prefix)-latest-rb.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
+                    try writeSyncedFileExclusively(at: rbURL, bytes: priorBytes)
+                    rollbackTmp = rbURL
                 }
-                try fsyncResultsDir()
+                let qURL = resultsDir.appendingPathComponent(".\(prefix)-latest-q.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
+                if Darwin.rename(latestURL.path, qURL.path) != 0 {
+                    let qErr = errno
+                    if let rb = rollbackTmp { try? fm.removeItem(at: rb) }
+                    if qErr == ENOENT {
+                        racePreservedCompeting = true
+                    } else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(qErr))
+                    }
+                }
+                if !racePreservedCompeting {
+                    var qStat = stat()
+                    let qMatches = (Darwin.lstat(qURL.path, &qStat) == 0)
+                        && (qStat.st_dev == placedStat.st_dev && qStat.st_ino == placedStat.st_ino)
+                    if !qMatches {
+                        if let rb = rollbackTmp { try? fm.removeItem(at: rb) }
+                        if Darwin.link(qURL.path, latestURL.path) == 0 {
+                            try? fm.removeItem(at: qURL)
+                            try? fsyncResultsDir()
+                        } else {
+                            preservedCompetingPath = qURL.path
+                        }
+                        racePreservedCompeting = true
+                    } else if hadPriorLatest, let rb = rollbackTmp {
+                        if Darwin.link(rb.path, latestURL.path) != 0 {
+                            let linkErr = errno
+                            try? fm.removeItem(at: rb)
+                            try? fm.removeItem(at: qURL)
+                            if linkErr == EEXIST {
+                                racePreservedCompeting = true
+                            } else {
+                                throw NSError(domain: NSPOSIXErrorDomain, code: Int(linkErr))
+                            }
+                        } else {
+                            try? fm.removeItem(at: rb)
+                            try? fm.removeItem(at: qURL)
+                            try fsyncResultsDir()
+                        }
+                    } else {
+                        try? fm.removeItem(at: qURL)
+                        try fsyncResultsDir()
+                    }
+                }
             } catch let rbErr {
                 rollbackError = rbErr
+            }
+            if racePreservedCompeting {
+                var info: [String: Any] = [
+                    NSLocalizedDescriptionKey: "Latest report directory sync failed (\(error.localizedDescription)); competing writer raced before rollback and was preserved untouched",
+                    NSUnderlyingErrorKey: error,
+                    "interveningWriterPreserved": true,
+                ]
+                if let preservedCompetingPath {
+                    info["preservedCompetingPath"] = preservedCompetingPath
+                }
+                throw NSError(domain: "Benchmark", code: 13, userInfo: info)
             }
             if let rollbackError {
                 let artifactURL = resultsDir.appendingPathComponent(".\(prefix)-latest-rollback-unresolved.\(pid).\(UUID().uuidString.prefix(8).lowercased()).json")

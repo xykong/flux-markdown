@@ -21,6 +21,7 @@ import { createServer } from 'http';
 import { createHash, randomBytes } from 'crypto';
 import { readFileSync, readdirSync, realpathSync, statSync, lstatSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, linkSync } from 'fs';
 import { tmpdir } from 'os';
+import { performance } from 'perf_hooks';
 import { resolve, dirname, extname, relative, isAbsolute, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
@@ -627,60 +628,133 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   // R54 B-05: Sync resultsDir after archive hard-link BEFORE mutating *-latest.json!
   doFsyncDir(resultsDir);
 
-  // R59 B-F21: Serialize latest-report snapshot, replace, sync, and compensating rollback under
-  // a per-result advisory lockfile in tmpdir (keyed by canonical resultsDir + prefix so tracked
-  // benchmark/results/ stays free of stray lockfiles) while also capturing our placed inode!
+  // R59 B-F21 & R60 B-F08/B-F09: Serialize latest-report snapshot, replace, sync, and compensating
+  // rollback under a canonical lock directory INDEPENDENT of per-job TMPDIR (under canonical /tmp
+  // scoped by UID so tracked benchmark/results/ stays clean while processes with different TMPDIRs
+  // share the exact same lock!). Stage the complete PID file first (handling short writes) and
+  // acquire atomically via `linkSync` so a crash before/during write NEVER leaves a 0-byte lock,
+  // clean up ONLY the owned inode, and enforce a monotonic deadline on EVERY retry iteration!
   let canonicalResultsDir = resolve(resultsDir);
   try { canonicalResultsDir = realpathSync(resultsDir); } catch {}
   const lockHash = createHash('sha256').update(canonicalResultsDir).update('\0').update(prefix).digest('hex').slice(0, 16);
-  const latestLockPath = resolve(tmpdir(), `flux-bench-lock-${prefix}-${lockHash}.lock`);
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : null;
+  let commonLockDir = ioHooks.lockDir;
+  if (!commonLockDir) {
+    let baseTmp = '/tmp';
+    try { baseTmp = realpathSync('/tmp'); } catch { baseTmp = tmpdir(); }
+    const uidSuffix = currentUid !== null ? `-${currentUid}` : '';
+    commonLockDir = resolve(baseTmp, `flux-markdown-bench-locks${uidSuffix}`);
+    mkdirSync(commonLockDir, { recursive: true, mode: 0o700 });
+    const dirSt = lstatSync(commonLockDir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory() || (currentUid !== null && dirSt.uid !== currentUid)) {
+      throw new Error(`Unsafe benchmark lock directory at ${commonLockDir}`);
+    }
+  } else {
+    mkdirSync(commonLockDir, { recursive: true, mode: 0o700 });
+  }
+  const latestLockPath = resolve(commonLockDir, `flux-bench-lock-${prefix}-${lockHash}.lock`);
+  const doLockOpen = ioHooks.lockOpenSync || openSync;
+  const doLockWrite = ioHooks.lockWriteSync || writeSync;
+  const doLockFsync = ioHooks.lockFsyncSync || fsyncSync;
+  const doLockClose = ioHooks.lockCloseSync || closeSync;
+  const doLockLink = ioHooks.lockLinkSync || linkSync;
+  const doLockLstat = ioHooks.lockLstatSync || lstatSync;
+  const doLockReadFile = ioHooks.lockReadFileSync || readFileSync;
+  const doLockUnlink = ioHooks.lockUnlinkSync || unlinkSync;
+  const doKill = ioHooks.killProcess || ((pid, sig) => process.kill(pid, sig));
+  const monoNow = ioHooks.monotonicNow || (() => performance.now());
+  const wallNow = ioHooks.wallClockNow || (() => Date.now());
+  const lockTimeoutMs = Number.isFinite(ioHooks.lockTimeoutMs) && ioHooks.lockTimeoutMs >= 0 ? ioHooks.lockTimeoutMs : 10_000;
+  const emptyLockGraceMs = Number.isFinite(ioHooks.emptyLockGraceMs) && ioHooks.emptyLockGraceMs >= 0 ? ioHooks.emptyLockGraceMs : 250;
   const sleepArr = new Int32Array(new SharedArrayBuffer(4));
+  const doLockSleep = ioHooks.sleepMs || ((ms) => {
+    if (ms > 0) Atomics.wait(sleepArr, 0, 0, Math.ceil(ms));
+  });
+
+  const tmpLockPath = resolve(commonLockDir, `.flux-bench-lock-${prefix}-${lockHash}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
   let lockOwnedStat = null;
-  const lockDeadline = Date.now() + 10_000;
-  while (true) {
+  const latestPath = resolve(resultsDir, `${prefix}-latest.json`);
+  try {
+    // Stage complete PID payload into private temp file before atomic `linkSync` acquisition!
+    const pidBuf = Buffer.from(`${process.pid}\n`, 'utf8');
+    let lfd = doLockOpen(tmpLockPath, 'wx', 0o600);
     try {
-      const lfd = openSync(latestLockPath, 'wx', 0o600);
-      try {
-        writeSync(lfd, `${process.pid}\n`);
-      } finally {
-        closeSync(lfd);
+      let writtenTotal = 0;
+      while (writtenTotal < pidBuf.length) {
+        const n = doLockWrite(lfd, pidBuf, writtenTotal, pidBuf.length - writtenTotal);
+        if (!Number.isInteger(n) || n <= 0) {
+          throw new Error(`Short/zero-progress writeSync while staging benchmark lock ${tmpLockPath}`);
+        }
+        writtenTotal += n;
       }
-      lockOwnedStat = lstatSync(latestLockPath);
-      break;
-    } catch (lockErr) {
-      if (lockErr && lockErr.code === 'EEXIST') {
-        // Reclaim lock only if owning PID is confirmed dead and lock identity is unchanged.
+      doLockFsync(lfd);
+    } catch (stageErr) {
+      try { doLockClose(lfd); } catch {}
+      lfd = null;
+      throw stageErr;
+    }
+    const closeLfd = lfd;
+    lfd = null;
+    doLockClose(closeLfd);
+    const stagedLockStat = doLockLstat(tmpLockPath);
+
+    const lockDeadline = monoNow() + lockTimeoutMs;
+    while (true) {
+      try {
+        doLockLink(tmpLockPath, latestLockPath);
+        lockOwnedStat = { dev: stagedLockStat.dev, ino: stagedLockStat.ino };
+        break;
+      } catch (lockErr) {
+        if (!lockErr || lockErr.code !== 'EEXIST') {
+          throw lockErr;
+        }
+        // Reclaim ONLY if owning PID is confirmed dead OR an empty/corrupt lock is older than grace;
+        // NEVER disturb an active owner, and ALWAYS enforce the monotonic deadline on EVERY retry!
+        let unlinkedStale = false;
         try {
-          const stBefore = lstatSync(latestLockPath);
-          const ownerPid = parseInt(readFileSync(latestLockPath, 'utf8').trim(), 10);
-          let ownerAlive = true;
-          if (Number.isInteger(ownerPid) && ownerPid > 1) {
+          const stBefore = doLockLstat(latestLockPath);
+          const rawOwner = String(doLockReadFile(latestLockPath, 'utf8')).trim();
+          const parsedPid = /^\d+$/.test(rawOwner) ? Number.parseInt(rawOwner, 10) : Number.NaN;
+          let canReclaim = false;
+          if (Number.isInteger(parsedPid) && parsedPid > 1) {
             try {
-              process.kill(ownerPid, 0);
+              doKill(parsedPid, 0);
             } catch (killErr) {
-              if (killErr && killErr.code === 'ESRCH') ownerAlive = false;
+              if (killErr && killErr.code === 'ESRCH') {
+                canReclaim = true;
+              }
+            }
+          } else {
+            const ageMs = wallNow() - (stBefore.mtimeMs ?? 0);
+            if (ageMs >= emptyLockGraceMs) {
+              canReclaim = true;
             }
           }
-          if (!ownerAlive) {
-            const stCheck = lstatSync(latestLockPath);
+          if (canReclaim) {
+            const stCheck = doLockLstat(latestLockPath);
             if (stCheck.dev === stBefore.dev && stCheck.ino === stBefore.ino) {
-              try { unlinkSync(latestLockPath); } catch {}
-              continue;
+              try {
+                doLockUnlink(latestLockPath);
+                unlinkedStale = true;
+              } catch {
+                unlinkedStale = false;
+              }
             }
           }
         } catch {}
-        if (Date.now() >= lockDeadline) {
+        const remainingMs = lockDeadline - monoNow();
+        if (remainingMs <= 0) {
           throw new Error(`Timed out waiting for latest benchmark report lock ${latestLockPath}`);
         }
-        Atomics.wait(sleepArr, 0, 0, 10);
-        continue;
+        if (!unlinkedStale) {
+          doLockSleep(Math.min(10, remainingMs));
+          if (monoNow() >= lockDeadline) {
+            throw new Error(`Timed out waiting for latest benchmark report lock ${latestLockPath}`);
+          }
+        }
       }
-      throw lockErr;
     }
-  }
 
-  const latestPath = resolve(resultsDir, `${prefix}-latest.json`);
-  try {
     // R59 B-F20: Treat ONLY confirmed ENOENT as absent; abort BEFORE replacing latestPath if the
     // incumbent cannot be inspected, is not a regular file, or cannot be fully read!
     let hadPriorLatest = false;
@@ -711,7 +785,10 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
       try {
         const tst = doLstat(tmpLatest);
         placedIdentity = { dev: tst.dev, ino: tst.ino };
-      } catch {}
+      } catch (statErr) {
+        try { doUnlink(tmpLatest); } catch {}
+        throw statErr;
+      }
       try {
         doRename(tmpLatest, latestPath);
       } catch (err) {
@@ -723,33 +800,55 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
     try {
       doFsyncDir(resultsDir);
     } catch (err) {
-      // R56 F-02, R59 B-F21 & B-F22: Before destructive compensation, confirm live `latestPath`
-      // still belongs to THIS run (same dev/ino); preserve any intervening writer untouched!
+      // R56 F-02, R59 B-F21/B-F22 & R60 B-F08: Require a verified placement identity AND confirm
+      // live `latestPath` STILL matches our inode before compensation (failing CLOSED on ANY
+      // unreadable live stat error!), then quarantine + verify displaced inode before replacing
+      // exclusively with `linkSync` so a racing writer B is NEVER overwritten or unlinked!
       let interveningWriterPreserved = false;
-      try {
-        const liveSt = doLstat(latestPath);
-        if (placedIdentity && (liveSt.dev !== placedIdentity.dev || liveSt.ino !== placedIdentity.ino)) {
+      let liveIdentityUnreadable = false;
+      let liveStatErr = null;
+      if (!placedIdentity) {
+        interveningWriterPreserved = true;
+        liveIdentityUnreadable = true;
+      } else {
+        try {
+          const liveSt = doLstat(latestPath);
+          if (liveSt.dev !== placedIdentity.dev || liveSt.ino !== placedIdentity.ino) {
+            interveningWriterPreserved = true;
+          }
+        } catch (liveErr) {
           interveningWriterPreserved = true;
-        }
-      } catch (liveErr) {
-        if (liveErr && liveErr.code === 'ENOENT') {
-          interveningWriterPreserved = true;
+          if (!liveErr || liveErr.code !== 'ENOENT') {
+            liveIdentityUnreadable = true;
+            liveStatErr = liveErr;
+          }
         }
       }
       if (interveningWriterPreserved) {
+        const detail = liveIdentityUnreadable
+          ? `live report identity at ${latestPath} could not be verified (${liveStatErr?.message || 'missing placed identity'}) so rollback was skipped to avoid clobbering a newer publication`
+          : `intervening writer replaced ${latestPath} so rollback was skipped to preserve newer publication`;
         const preservedErr = new Error(
-          `Latest report directory sync failed (${err?.message || String(err)}); intervening writer replaced ${latestPath} so rollback was skipped to preserve newer publication`
+          `Latest report directory sync failed (${err?.message || String(err)}); ${detail}`
         );
         preservedErr.code = err?.code || 'EIO';
         preservedErr.interveningWriterPreserved = true;
+        if (liveIdentityUnreadable) preservedErr.liveIdentityUnreadable = true;
         preservedErr.cause = err;
         throw preservedErr;
       }
 
+      if (typeof ioHooks.afterRollbackOwnershipCheck === 'function') {
+        ioHooks.afterRollbackOwnershipCheck(latestPath);
+      }
+
       let rollbackErr = null;
+      let racePreservedCompeting = false;
+      let preservedCompetingPath = null;
       try {
+        let rbTmp = null;
         if (hadPriorLatest && priorLatestBuf !== null) {
-          const rbTmp = resolve(resultsDir, `.${prefix}-latest-rb.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+          rbTmp = resolve(resultsDir, `.${prefix}-latest-rb.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
           const rbFd = doOpen(rbTmp, 'wx', 0o644);
           try {
             writeAllAndFsyncSync(rbFd, priorLatestBuf, ioHooks);
@@ -764,18 +863,76 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
             try { doUnlink(rbTmp); } catch {}
             throw rbCloseErr;
           }
-          try {
-            doRename(rbTmp, latestPath);
-          } catch (renameErr) {
-            try { doUnlink(rbTmp); } catch {}
-            throw renameErr;
-          }
-        } else if (!hadPriorLatest) {
-          doUnlink(latestPath);
         }
-        doFsyncDir(resultsDir);
+
+        // Quarantine whatever currently occupies `latestPath` and verify its inode BEFORE restoring
+        // `rbTmp` exclusively or unlinking our displaced file!
+        const qPath = resolve(resultsDir, `.${prefix}-latest-q.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+        try {
+          doRename(latestPath, qPath);
+        } catch (qRenameErr) {
+          if (rbTmp) { try { doUnlink(rbTmp); } catch {} }
+          if (qRenameErr && qRenameErr.code === 'ENOENT') {
+            racePreservedCompeting = true;
+          } else {
+            throw qRenameErr;
+          }
+        }
+
+        if (!racePreservedCompeting) {
+          let qMatchesOurs = false;
+          try {
+            const qSt = doLstat(qPath);
+            qMatchesOurs = (qSt.dev === placedIdentity.dev && qSt.ino === placedIdentity.ino);
+          } catch {
+            qMatchesOurs = false;
+          }
+          if (!qMatchesOurs) {
+            // Racing writer B replaced `latestPath` AFTER our pre-check! Restore B exclusively!
+            if (rbTmp) { try { doUnlink(rbTmp); } catch {} }
+            try {
+              doLink(qPath, latestPath);
+              try { doUnlink(qPath); } catch {}
+              try { doFsyncDir(resultsDir); } catch {}
+            } catch {
+              preservedCompetingPath = qPath;
+            }
+            racePreservedCompeting = true;
+          } else if (hadPriorLatest && rbTmp) {
+            try {
+              doLink(rbTmp, latestPath);
+            } catch (rbLinkErr) {
+              try { doUnlink(rbTmp); } catch {}
+              try { doUnlink(qPath); } catch {}
+              if (rbLinkErr && rbLinkErr.code === 'EEXIST') {
+                racePreservedCompeting = true;
+              } else {
+                throw rbLinkErr;
+              }
+            }
+            if (!racePreservedCompeting) {
+              try { doUnlink(rbTmp); } catch {}
+              try { doUnlink(qPath); } catch {}
+              doFsyncDir(resultsDir);
+            }
+          } else {
+            try { doUnlink(qPath); } catch {}
+            doFsyncDir(resultsDir);
+          }
+        }
       } catch (rbErr) {
         rollbackErr = rbErr;
+      }
+      if (racePreservedCompeting) {
+        const preservedErr = new Error(
+          `Latest report directory sync failed (${err?.message || String(err)}); competing writer raced before rollback ` +
+          (preservedCompetingPath ? `and was preserved at ${preservedCompetingPath}` : `and was preserved untouched at ${latestPath}`)
+        );
+        preservedErr.code = err?.code || 'EIO';
+        preservedErr.interveningWriterPreserved = true;
+        if (preservedCompetingPath) preservedErr.preservedCompetingPath = preservedCompetingPath;
+        preservedErr.cause = err;
+        throw preservedErr;
       }
       if (rollbackErr) {
         const unresolvedPath = resolve(
@@ -860,11 +1017,12 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
       throw err;
     }
   } finally {
+    try { doLockUnlink(tmpLockPath); } catch {}
     if (lockOwnedStat) {
       try {
-        const curLockSt = lstatSync(latestLockPath);
+        const curLockSt = doLockLstat(latestLockPath);
         if (curLockSt.dev === lockOwnedStat.dev && curLockSt.ino === lockOwnedStat.ino) {
-          unlinkSync(latestLockPath);
+          doLockUnlink(latestLockPath);
         }
       } catch {}
     }

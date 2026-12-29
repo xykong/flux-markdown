@@ -43,7 +43,10 @@ Issue / PR / 普通评论由 `feishu-notify.yml` 直接处理。审核及代码�
 `feishu-upstream-watch.yml` 复用本仓库机器人和 @ 配置，每 5 分钟检查
 `jenkins-infra/repository-permissions-updater#5412`。Actions 排队可能延迟通知。
 只读取该公开申请，不修改上游；转发新评论、评论编辑和标题/状态/标签变化。
-首次运行仅建立基线，不补发历史。手动运行可选择发送连接测试。
+首次启用前，需先人工核对当前上游申请状态及基线将吸收的历史评论，然后手动执行一次 `workflow_dispatch`
+并设置 `initialize_baseline=true` 与 `resolve_pending=none` 建立初始基线（不补发历史）；
+未完成该首次手动初始化前，定时运行（`initialize_baseline=false`）会因空缓存直接失败而不会自动建基线。
+手动运行可选择发送连接测试。
 通知带原始链接，并保留 `flux-markdown` 路由标识以兼容现有机器人关键词。
 
 游标通过 Actions cache 保存，并结合不可驱逐的 generation artifact 校验代数，串行运行防止并发重复。

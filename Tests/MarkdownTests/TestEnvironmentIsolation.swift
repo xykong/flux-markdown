@@ -28,6 +28,8 @@ final class TestEnvironmentIsolationGuard {
     private let savedQLGlobalLockURL: URL?
     private let savedMaterialSpillDir: URL?
     private let savedReadingJourneyStore: ReadingJourneyStore?
+    private let savedRecentDocumentHistory: RecentDocumentHistory?
+    let recentDocumentHistory: RecentDocumentHistory
 
     enum IsolationSetupError: Error, Equatable {
         case directoryCreationFailed(String)
@@ -97,6 +99,8 @@ final class TestEnvironmentIsolationGuard {
         self.updateDiagnostics = UpdateDiagnostics(defaults: localDefaults)
         let journeyStore = ReadingJourneyStore(defaults: localDefaults)
         self.readingJourneyStore = journeyStore
+        let recentHistory = RecentDocumentHistory(defaults: localDefaults)
+        self.recentDocumentHistory = recentHistory
 
         self.savedPrefProvider = ErrorFeedback.preferenceProvider
         self.savedLanguageProvider = DiagnosticEnvironment.defaultLanguageProvider
@@ -111,6 +115,7 @@ final class TestEnvironmentIsolationGuard {
         self.savedQLGlobalLockURL = QuickLookRegistration.globalRepairLockURLForTesting
         self.savedMaterialSpillDir = FeedbackMaterialWindow.spillDirectoryForTesting
         self.savedReadingJourneyStore = ReadingJourneyStore.sharedOverrideForTesting
+        self.savedRecentDocumentHistory = RecentDocumentHistory.sharedOverrideForTesting
 
         ErrorFeedback.preferenceProvider = { pref }
         DiagnosticEnvironment.defaultLanguageProvider = { pref.uiLanguage }
@@ -127,6 +132,7 @@ final class TestEnvironmentIsolationGuard {
         QuickLookRegistration.globalRepairLockURLForTesting = root.appendingPathComponent("QuickLookRepairGlobal.lock")
         FeedbackMaterialWindow.spillDirectoryForTesting = root.appendingPathComponent("FeedbackMaterialSpill", isDirectory: true)
         ReadingJourneyStore.sharedOverrideForTesting = journeyStore
+        RecentDocumentHistory.sharedOverrideForTesting = recentHistory
     }
 
     func tearDown() {
@@ -147,6 +153,7 @@ final class TestEnvironmentIsolationGuard {
         QuickLookRegistration.globalRepairLockURLForTesting = savedQLGlobalLockURL
         FeedbackMaterialWindow.spillDirectoryForTesting = savedMaterialSpillDir
         ReadingJourneyStore.sharedOverrideForTesting = savedReadingJourneyStore
+        RecentDocumentHistory.sharedOverrideForTesting = savedRecentDocumentHistory
         defaults.removePersistentDomain(forName: suiteName)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
         try? FileManager.default.removeItem(at: rootDirectory)
@@ -486,8 +493,10 @@ func runBoundedSubprocess(
     killGrace: TimeInterval = 1.5,
     temporaryParentDirectory: URL? = nil,
     writeStdin: ((Data, URL) throws -> Void)? = nil,
-    maxStdoutBytes: Int? = nil,
-    maxStderrBytes: Int? = nil
+    maxStdoutBytes: Int? = 8 * 1024 * 1024,
+    maxStderrBytes: Int? = 8 * 1024 * 1024,
+    maxBytesPerDrainPass: Int = 256 * 1024,
+    configureNonblockingFD: ((Int32) -> Int32)? = nil
 ) throws -> BoundedSubprocessResult {
     // B24-43, B33-46 & R59 B-F15: Compute ONE absolute monotonic deadline BEFORE spawning and
     // enforce optional stdout/stderr byte budgets DURING execution via nonblocking pipes so an
@@ -537,12 +546,24 @@ func runBoundedSubprocess(
         closePipeEnd(&errPipe[0]); closePipeEnd(&errPipe[1])
     }
     for fd in [outPipe[0], outPipe[1], errPipe[0], errPipe[1]] {
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) != -1 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+    // R60 B-F12: Require nonblocking setup to succeed BEFORE spawning so a silent child can never
+    // block the first `read()` indefinitely!
+    let setupNonblocking: (Int32) -> Int32 = configureNonblockingFD ?? { readFD in
+        let curFlags = fcntl(readFD, F_GETFL)
+        if curFlags < 0 { return errno == 0 ? EBADF : errno }
+        if fcntl(readFD, F_SETFL, curFlags | O_NONBLOCK) < 0 {
+            return errno == 0 ? EIO : errno
+        }
+        return 0
     }
     for readFD in [outPipe[0], errPipe[0]] {
-        let curFlags = fcntl(readFD, F_GETFL)
-        if curFlags >= 0 {
-            _ = fcntl(readFD, F_SETFL, curFlags | O_NONBLOCK)
+        let nbErr = setupNonblocking(readFD)
+        if nbErr != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(nbErr))
         }
     }
 
@@ -619,10 +640,28 @@ func runBoundedSubprocess(
     var readErrorMsg: String?
     var chunk = [UInt8](repeating: 0, count: 65_536)
 
-    func drainFD(_ fd: inout Int32, into buffer: inout Data, limit: Int?, overflowFlag: inout Bool, label: String) {
+    let passBudget = max(4096, maxBytesPerDrainPass)
+
+    // R60 B-F12: Enforce a per-pass byte budget AND check the active phase's absolute monotonic
+    // deadline inside `drainFD` (including on `EINTR`) so a continuously readable stdout can NEVER
+    // starve stderr or bypass the phase deadline!
+    func drainFD(
+        _ fd: inout Int32,
+        into buffer: inout Data,
+        limit: Int?,
+        overflowFlag: inout Bool,
+        label: String,
+        deadline: UInt64
+    ) {
         guard fd >= 0 else { return }
-        while true {
-            let n = Darwin.read(fd, &chunk, chunk.count)
+        var passBytes = 0
+        while passBytes < passBudget {
+            if DispatchTime.now().uptimeNanoseconds >= deadline {
+                return
+            }
+            let remainingPass = passBudget - passBytes
+            let toRead = min(chunk.count, remainingPass)
+            let n = Darwin.read(fd, &chunk, toRead)
             if n > 0 {
                 if let limit {
                     if buffer.count + n > limit {
@@ -632,12 +671,18 @@ func runBoundedSubprocess(
                     }
                 }
                 buffer.append(chunk, count: n)
+                passBytes += n
             } else if n == 0 {
                 closePipeEnd(&fd)
                 return
             } else {
                 let err = errno
-                if err == EINTR { continue }
+                if err == EINTR {
+                    if DispatchTime.now().uptimeNanoseconds >= deadline {
+                        return
+                    }
+                    continue
+                }
                 if err == EAGAIN || err == EWOULDBLOCK { return }
                 if readErrorMsg == nil {
                     readErrorMsg = "\(label) read failed (errno=\(err))"
@@ -648,9 +693,9 @@ func runBoundedSubprocess(
         }
     }
 
-    func drainPipes() {
-        drainFD(&outPipe[0], into: &outData, limit: maxStdoutBytes, overflowFlag: &stdoutOverflow, label: "stdout")
-        drainFD(&errPipe[0], into: &errData, limit: maxStderrBytes, overflowFlag: &stderrOverflow, label: "stderr")
+    func drainPipes(deadline: UInt64) {
+        drainFD(&outPipe[0], into: &outData, limit: maxStdoutBytes, overflowFlag: &stdoutOverflow, label: "stdout", deadline: deadline)
+        drainFD(&errPipe[0], into: &errData, limit: maxStderrBytes, overflowFlag: &stderrOverflow, label: "stderr", deadline: deadline)
     }
 
     var leaderReaped = false
@@ -681,7 +726,7 @@ func runBoundedSubprocess(
     }
 
     while true {
-        drainPipes()
+        drainPipes(deadline: mainDeadline)
         if stdoutOverflow || stderrOverflow {
             abortedForOutputOverflow = true
             closePipeEnd(&outPipe[0])
@@ -705,7 +750,7 @@ func runBoundedSubprocess(
         let rawGrace = monotonicDeadlineNanos(after: 0.02, from: DispatchTime.now().uptimeNanoseconds)
         let exitTeardownGrace = min(rawGrace, mainDeadline)
         while processGroupIsAlive(childPid) && DispatchTime.now().uptimeNanoseconds < exitTeardownGrace {
-            drainPipes()
+            drainPipes(deadline: exitTeardownGrace)
             if stdoutOverflow || stderrOverflow {
                 abortedForOutputOverflow = true
                 closePipeEnd(&outPipe[0])
@@ -728,14 +773,14 @@ func runBoundedSubprocess(
         _ = kill(-childPid, SIGTERM)
         let termDeadline = monotonicDeadlineNanos(after: max(0.05, termGrace), from: DispatchTime.now().uptimeNanoseconds)
         while (!checkLeader() || processGroupIsAlive(childPid)) && DispatchTime.now().uptimeNanoseconds < termDeadline {
-            if !abortedForOutputOverflow { drainPipes() }
+            if !abortedForOutputOverflow { drainPipes(deadline: termDeadline) }
             Thread.sleep(forTimeInterval: 0.01)
         }
         if !leaderReaped || processGroupIsAlive(childPid) {
             _ = kill(-childPid, SIGKILL)
             let killDeadline = monotonicDeadlineNanos(after: max(0.05, killGrace), from: DispatchTime.now().uptimeNanoseconds)
             while (!checkLeader() || processGroupIsAlive(childPid)) && DispatchTime.now().uptimeNanoseconds < killDeadline {
-                if !abortedForOutputOverflow { drainPipes() }
+                if !abortedForOutputOverflow { drainPipes(deadline: killDeadline) }
                 Thread.sleep(forTimeInterval: 0.01)
             }
         }
@@ -745,7 +790,21 @@ func runBoundedSubprocess(
     }
 
     if !abortedForOutputOverflow {
-        drainPipes()
+        let finalDrainDeadline = monotonicDeadlineNanos(after: 0.25, from: DispatchTime.now().uptimeNanoseconds)
+        while (outPipe[0] >= 0 || errPipe[0] >= 0) && DispatchTime.now().uptimeNanoseconds < finalDrainDeadline {
+            let beforeOut = outData.count
+            let beforeErr = errData.count
+            drainPipes(deadline: finalDrainDeadline)
+            if stdoutOverflow || stderrOverflow {
+                abortedForOutputOverflow = true
+                closePipeEnd(&outPipe[0])
+                closePipeEnd(&errPipe[0])
+                break
+            }
+            if outData.count == beforeOut && errData.count == beforeErr {
+                break
+            }
+        }
     }
 
     if unresolvedOwnership {

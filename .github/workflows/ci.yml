@@ -227,6 +227,7 @@ jobs:
             scripts/tests/round57-scripts-hardening.test.py
             scripts/tests/round58-scripts-hardening.test.py
             scripts/tests/round59-scripts-hardening.test.py
+            scripts/tests/round60-scripts-hardening.test.py
           )
           for suite in "${ALL_PY_SUITES[@]}"; do
             if [ "$suite" = "scripts/tests/release-publication.test.py" ]; then
