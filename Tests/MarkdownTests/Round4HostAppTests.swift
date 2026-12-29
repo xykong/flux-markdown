@@ -23,6 +23,9 @@ private final class R4HostAttachmentProtocol: URLProtocol {
         lock.unlock()
     }
 
+    private let stateLock = NSLock()
+    private var isStopped = false
+
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.host == "t.xykong.cc"
     }
@@ -41,10 +44,7 @@ private final class R4HostAttachmentProtocol: URLProtocol {
         Self.lock.unlock()
 
         if method == "POST" {
-            entered?.fulfill()
-            if let gate {
-                _ = gate.wait(timeout: .now() + 5)
-            }
+            let url = request.url!
             let uploadBody: Data = {
                 if let direct = request.httpBody { return direct }
                 guard let stream = request.httpBodyStream else { return Data() }
@@ -59,20 +59,30 @@ private final class R4HostAttachmentProtocol: URLProtocol {
                 }
                 return data
             }()
-            let r = receipt ?? FeedbackAttachmentReceipt(
-                id: String(repeating: "1", count: 64),
-                url: nil,
-                size: uploadBody.count,
-                sha256: FeedbackAttachmentClient.digest(uploadBody),
-                delete_token: String(repeating: "2", count: 64),
-                expires_at: Int(Date().addingTimeInterval(86400).timeIntervalSince1970),
-                visibility: "private"
-            )
-            let body = (try? JSONEncoder().encode(r)) ?? Data()
-            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!
-            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: body)
-            client?.urlProtocolDidFinishLoading(self)
+            DispatchQueue.global(qos: .userInitiated).async {
+                entered?.fulfill()
+                if let gate {
+                    _ = gate.wait(timeout: .now() + 5)
+                }
+                self.stateLock.lock()
+                let stopped = self.isStopped
+                self.stateLock.unlock()
+                guard !stopped else { return }
+                let r = receipt ?? FeedbackAttachmentReceipt(
+                    id: String(repeating: "1", count: 64),
+                    url: nil,
+                    size: uploadBody.count,
+                    sha256: FeedbackAttachmentClient.digest(uploadBody),
+                    delete_token: String(repeating: "2", count: 64),
+                    expires_at: Int(Date().addingTimeInterval(86400).timeIntervalSince1970),
+                    visibility: "private"
+                )
+                let body = (try? JSONEncoder().encode(r)) ?? Data()
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [:])!
+                self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: body)
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
             return
         }
 
@@ -83,7 +93,11 @@ private final class R4HostAttachmentProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        stateLock.lock()
+        isStopped = true
+        stateLock.unlock()
+    }
 }
 
 final class Round4HostAppTests: XCTestCase {

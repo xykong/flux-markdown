@@ -24,6 +24,9 @@ private final class R9AttachmentURLProtocol: URLProtocol {
         lock.unlock()
     }
 
+    private let stateLock = NSLock()
+    private var isStopped = false
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
@@ -43,44 +46,50 @@ private final class R9AttachmentURLProtocol: URLProtocol {
 
         let method = (request.httpMethod ?? "GET").uppercased()
         if method == "POST" && url.path.hasSuffix("/uploads") {
-            hook?()
-            if let gate {
-                _ = gate.wait(timeout: .now() + 5)
-            }
-            let body: Data
-            if upload == 200 {
-                let reqSHA = request.value(forHTTPHeaderField: "X-Content-SHA256") ?? String(repeating: "a", count: 64)
-                var bodyBytes = request.httpBody ?? Data()
-                if bodyBytes.isEmpty, let stream = request.httpBodyStream {
-                    stream.open()
-                    defer { stream.close() }
-                    var buf = [UInt8](repeating: 0, count: 4096)
-                    while stream.hasBytesAvailable {
-                        let n = stream.read(&buf, maxLength: buf.count)
-                        if n <= 0 { break }
-                        bodyBytes.append(buf, count: n)
-                    }
+            let reqSHA = request.value(forHTTPHeaderField: "X-Content-SHA256") ?? String(repeating: "a", count: 64)
+            var bodyBytes = request.httpBody ?? Data()
+            if bodyBytes.isEmpty, let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    if n <= 0 { break }
+                    bodyBytes.append(buf, count: n)
                 }
-                let reqSize = bodyBytes.count > 0 ? bodyBytes.count : (Int(request.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 128)
-                let idHex = String(repeating: "1", count: 64)
-                let delHex = String(repeating: "2", count: 64)
-                let json: [String: Any] = [
-                    "id": idHex,
-                    "size": reqSize,
-                    "sha256": reqSHA,
-                    "delete_token": delHex,
-                    "expires_at": Int(Date().addingTimeInterval(3600).timeIntervalSince1970),
-                    "visibility": "private",
-                    "schema_version": 2,
-                ]
-                body = (try? JSONSerialization.data(withJSONObject: json)) ?? Data()
-            } else {
-                body = Data()
             }
-            let resp = HTTPURLResponse(url: url, statusCode: upload, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
-            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: body)
-            client?.urlProtocolDidFinishLoading(self)
+            let reqSize = bodyBytes.count > 0 ? bodyBytes.count : (Int(request.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 128)
+            DispatchQueue.global(qos: .userInitiated).async {
+                hook?()
+                if let gate {
+                    _ = gate.wait(timeout: .now() + 5)
+                }
+                self.stateLock.lock()
+                let stopped = self.isStopped
+                self.stateLock.unlock()
+                guard !stopped else { return }
+                let body: Data
+                if upload == 200 {
+                    let idHex = String(repeating: "1", count: 64)
+                    let delHex = String(repeating: "2", count: 64)
+                    let json: [String: Any] = [
+                        "id": idHex,
+                        "size": reqSize,
+                        "sha256": reqSHA,
+                        "delete_token": delHex,
+                        "expires_at": Int(Date().addingTimeInterval(3600).timeIntervalSince1970),
+                        "visibility": "private",
+                        "schema_version": 2,
+                    ]
+                    body = (try? JSONSerialization.data(withJSONObject: json)) ?? Data()
+                } else {
+                    body = Data()
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: upload, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: body)
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
         } else if method == "DELETE" {
             let resp = HTTPURLResponse(url: url, statusCode: del, httpVersion: "HTTP/1.1", headerFields: nil)!
             client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
@@ -93,7 +102,11 @@ private final class R9AttachmentURLProtocol: URLProtocol {
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        stateLock.lock()
+        isStopped = true
+        stateLock.unlock()
+    }
 }
 
 /// Mock `DocumentOpening` controller for `UpdateRestorationManager` tests (Q9-25).
