@@ -7014,11 +7014,12 @@ except OSError:
         raise SystemExit(4)
     raise SystemExit(3)
 try:
-    _pfd = os.open(os.path.dirname(prev_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(_pfd)
-    finally:
-        os.close(_pfd)
+    for _sync_dir in dict.fromkeys((os.path.dirname(prev_path), os.path.dirname(target))):
+        _pfd = os.open(_sync_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(_pfd)
+        finally:
+            os.close(_pfd)
 except OSError:
     if libc.renameatx_np(-2, os.fsencode(prev_path), -2, os.fsencode(target), RENAME_SWAP) != 0:
         raise SystemExit(4)
@@ -7212,6 +7213,11 @@ if rc != 0:
     err = ctypes.get_errno()
     sys.stderr.write(f"❌ Atomic exclusive placement of {sys.argv[2]} failed ({os.strerror(err)}, errno={err}); aborting.\n")
     raise SystemExit(1)
+_tfd = os.open(os.path.dirname(sys.argv[2]), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    os.fsync(_tfd)
+finally:
+    os.close(_tfd)
 PY
 then
     exit 1

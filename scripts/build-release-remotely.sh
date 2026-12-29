@@ -1308,6 +1308,11 @@ def _recover_interrupted_promotions(
                         raise OSError('injected promotion restore failure')
                     if not _rec_rename_excl(prev_loc, output_dir):
                         raise OSError(f'exclusive restore from {prev_loc} to {output_dir} failed (destination may be occupied)')
+                    _rec_dfd = os.open(str(output_dir.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+                    try:
+                        os.fsync(_rec_dfd)
+                    finally:
+                        os.close(_rec_dfd)
                     if _dir_identity_or_none(output_dir) != prev_dev_ino:
                         raise RuntimeError(f'restored output {output_dir} identity mismatch after restore')
                     restored_or_prev_live = True
@@ -2036,6 +2041,7 @@ def _run_remote_build() -> None:
                             # post-swap I/O error or mismatch reverses safely or preserves the
                             # displaced previous extraction untouched (excluded from finally cleanup)!
                             swapped_with_prev = True
+                            _fsync_dir(output_dir.parent)
                             if os.environ.get('FLUX_TEST_FAIL_POST_SWAP_CHECK') == '1':
                                 raise OSError('injected post-swap verification I/O error')
                             if _dir_identity_or_none(output_dir) != verified_cand_dev_ino or _bundle_tree_inventory_sha_or_none(output_dir) != verified_cand_tree_sha:
@@ -2045,7 +2051,8 @@ def _run_remote_build() -> None:
                             # B30-04 & B35-19: Move verified displaced previous output into the
                             # pre-created quarantine dir and verify its exact `(dev:ino)` matches
                             # `prev_dev_ino` before deleting and retiring `promo_state_path`!
-                            assert q_disp_dir is not None and q_disp_prev is not None
+                            if q_disp_dir is None or q_disp_prev is None:
+                                raise RuntimeError('Missing pre-created quarantine directory after atomic exchange')
                             if not _rename_excl_dirs(extract_dir, q_disp_prev):
                                 try:
                                     os.rmdir(q_disp_dir)
@@ -2192,6 +2199,7 @@ def _run_remote_build() -> None:
                                 )
                             if not _rename_excl_dirs(extract_dir, output_dir):
                                 raise OSError(f'exclusive placement of candidate into {output_dir} failed (destination occupied)')
+                            _fsync_dir(output_dir.parent)
                             if (
                                 _dir_identity_or_none(output_dir) != cand_dev_ino
                                 or _bundle_plist_sha_or_none(output_dir) != cand_plist_sha
@@ -2217,6 +2225,7 @@ def _run_remote_build() -> None:
                             )
                         if not _rename_excl_dirs(extract_dir, output_dir):
                             raise OSError(f'exclusive placement of candidate into {output_dir} failed (destination occupied)')
+                        _fsync_dir(output_dir.parent)
                         if (
                             _dir_identity_or_none(output_dir) != verified_cand_dev_ino
                             or _bundle_tree_inventory_sha_or_none(output_dir) != verified_cand_tree_sha
@@ -2247,6 +2256,7 @@ def _run_remote_build() -> None:
                             and _dir_identity_or_none(output_dir) == prev_dev_ino
                             and _dir_identity_or_none(extract_dir) == verified_cand_dev_ino
                         ):
+                            _fsync_dir(output_dir.parent)
                             swapped_with_prev = False
                             sys.stderr.write(
                                 f'⚠️  Post-swap verification failed for {output_dir}; reversed atomic exchange and restored previous extraction.\n'
@@ -2279,6 +2289,7 @@ def _run_remote_build() -> None:
                                     raise RuntimeError('displaced previous directory identity mismatch before restore')
                                 if not _rename_excl_dirs(stale_dir / 'prev', output_dir):
                                     raise OSError(f'exclusive restore from {stale_dir / "prev"} to {output_dir} failed')
+                                _fsync_dir(output_dir.parent)
                                 restored_prev = (_dir_identity_or_none(output_dir) == prev_dev_ino) and not (stale_dir / 'prev').exists()
                                 if restored_prev:
                                     _cleanup_verified_stale_under_lock(remove_prev=False)

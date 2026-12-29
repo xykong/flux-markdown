@@ -2031,6 +2031,10 @@ except BaseException:
             if _swap_files(official_tmp, str(official_path)):
                 official_replaced = False
                 try:
+                    _fsync_dir_path(official_path.parent)
+                except OSError:
+                    pass
+                try:
                     if pathlib.Path(official_tmp).read_bytes() != updated_official_bytes:
                         sys.stderr.write(f"⚠️  Concurrent edit displaced from {official_path} during rollback; preserved untouched at {official_tmp}\n")
                         official_tmp = None
@@ -2043,6 +2047,10 @@ except BaseException:
         if tap_replaced and tap_tmp is not None:
             if _swap_files(tap_tmp, str(tap_path)):
                 tap_replaced = False
+                try:
+                    _fsync_dir_path(tap_path.parent)
+                except OSError:
+                    pass
                 try:
                     if pathlib.Path(tap_tmp).read_bytes() != expected_tap_bytes:
                         sys.stderr.write(f"⚠️  Concurrent edit displaced from {tap_path} during rollback; preserved untouched at {tap_tmp}\n")
@@ -2271,6 +2279,11 @@ try:
         os.fsync(fh.fileno())
     if _libc.renameatx_np(-2, os.fsencode(tmp), -2, os.fsencode(str(out_p)), 0x00000004) != 0:
         raise FileExistsError(f"Concurrent pending manual handoff appeared at {out_p}")
+    _dfd_pend = os.open(str(out_p.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(_dfd_pend)
+    finally:
+        os.close(_dfd_pend)
 except BaseException:
     try:
         os.unlink(tmp)

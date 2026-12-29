@@ -211,6 +211,12 @@ def _reconcile_clean_tree_macports_intent() -> None:
         _libc_rb = _ct_rb.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
         _libc_rb.renameatx_np.argtypes = [_ct_rb.c_int, _ct_rb.c_char_p, _ct_rb.c_int, _ct_rb.c_char_p, _ct_rb.c_uint]
         _libc_rb.renameatx_np.restype = _ct_rb.c_int
+        def _fsync_dir_rb(dir_path: Path) -> None:
+            dfd_rb = os.open(str(dir_path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(dfd_rb)
+            finally:
+                os.close(dfd_rb)
         placed_id = str(exp_intent.get('placed_tarball_dev_ino') or '')
         if had_existing:
             live_tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest() if (tar_path.is_file() and not tar_path.is_symlink()) else ''
@@ -221,12 +227,14 @@ def _reconcile_clean_tree_macports_intent() -> None:
                 if not os.path.lexists(tar_path):
                     if _libc_rb.renameatx_np(-2, os.fsencode(str(bak_p)), -2, os.fsencode(str(tar_path)), 0x00000004) != 0:
                         sys.exit(f'❌ Failed to restore backup archive to {tar_path}; preserving {export_intent_path}.')
+                    _fsync_dir_rb(tar_path.parent)
                 else:
                     lst = os.lstat(tar_path)
                     if os.path.islink(tar_path) or not tar_path.is_file() or (placed_id and f'{lst.st_dev}:{lst.st_ino}' != placed_id) or (staged_tar_sha and live_tar_sha != staged_tar_sha):
                         sys.exit(f'❌ Live tarball {tar_path} changed during pending tarball rollback; preserving occupant and {export_intent_path}.')
                     if _libc_rb.renameatx_np(-2, os.fsencode(str(bak_p)), -2, os.fsencode(str(tar_path)), 0x00000002) != 0:
                         sys.exit(f'❌ Atomic swap restore failed for {tar_path}; preserving {bak_p} and {export_intent_path}.')
+                    _fsync_dir_rb(tar_path.parent)
                     if hashlib.sha256(bak_p.read_bytes()).hexdigest() == staged_tar_sha:
                         bak_p.unlink(missing_ok=True)
             elif bak_tar_raw and Path(bak_tar_raw).is_file() and not Path(bak_tar_raw).is_symlink():
@@ -242,6 +250,7 @@ def _reconcile_clean_tree_macports_intent() -> None:
                 live_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
                 if placed_id and re.fullmatch(r'[0-9a-f]{64}', staged_tar_sha) and f'{lst.st_dev}:{lst.st_ino}' == placed_id and live_sha == staged_tar_sha:
                     tar_path.unlink()
+                    _fsync_dir_rb(tar_path.parent)
                 else:
                     sys.exit(f'❌ Live tarball {tar_path} diverged from pending rollback intent; preserving occupant and {export_intent_path}.')
         if staged_tar_raw and Path(staged_tar_raw).is_file() and not Path(staged_tar_raw).is_symlink():
@@ -491,6 +500,13 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
     _libc_ps.renameatx_np.restype = _ct_ps.c_int
     _RENAME_SWAP_PS = 0x00000002
 
+    def _fsync_dir_ps(dir_p: Path) -> None:
+        _dfd = os.open(str(dir_p), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(_dfd)
+        finally:
+            os.close(_dfd)
+
     def _swap_ps(a: str, b: str) -> bool:
         return _libc_ps.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), _RENAME_SWAP_PS) == 0
 
@@ -503,6 +519,7 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
             if Path(swap_s).read_bytes() != expected_new_bytes:
                 sys.stderr.write(f'⚠️  Concurrent edit displaced during {label} rollback; preserved untouched at {swap_s}\n')
                 return False
+            _fsync_dir_ps(dst_p.parent)
         except OSError as _rerr:
             sys.stderr.write(f'⚠️  Could not verify displaced {label} rollback temp ({_rerr}); preserved untouched at {swap_s}\n')
             return False
@@ -521,6 +538,7 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
         disp_ver_sha = hashlib.sha256(Path(ver_swap_s).read_bytes()).hexdigest()
         if disp_ver_sha != _ps_base_ver_sha or _st_ps.S_IMODE(disp_ver_st.st_mode) != ver_mode:
             raise ValueError('concurrent edit or mode change detected on .version during pre-swap resume')
+        _fsync_dir_ps(ver_p.parent)
         _ps_upd['version_displaced_verified'] = True
         _persist_ps_intent(_ps_upd)
         if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_VERSION_VERIFIED') == '1':
@@ -543,6 +561,7 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
         disp_cl_sha = hashlib.sha256(Path(cl_swap_s).read_bytes()).hexdigest()
         if disp_cl_sha != _ps_base_cl_sha or _st_ps.S_IMODE(disp_cl_st.st_mode) != cl_mode:
             raise ValueError('concurrent edit or mode change detected on CHANGELOG.md during pre-swap resume')
+        _fsync_dir_ps(cl_p.parent)
         _ps_upd['changelog_displaced_verified'] = True
         _persist_ps_intent(_ps_upd)
         if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_CHANGELOG_VERIFIED') == '1':
@@ -1071,6 +1090,12 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                 if libc.renameatx_np(-2, os.fsencode(cl_tmp), -2, os.fsencode(str(cl_path)), 0x00000002) != 0:
                     raise OSError('RENAME_SWAP failed while completing interrupted CHANGELOG.md swap')
                 cl_tmp_safe_to_unlink = False
+                def _fsync_cl_dir(dir_path: Path) -> None:
+                    dfd_cl = os.open(str(dir_path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+                    try:
+                        os.fsync(dfd_cl)
+                    finally:
+                        os.close(dfd_cl)
                 try:
                     displaced_cl_bytes = Path(cl_tmp).read_bytes()
                 except OSError as read_err:
@@ -1081,6 +1106,7 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                 if hashlib.sha256(displaced_cl_bytes).hexdigest() != expected_base_cl_sha:
                     rev_rc = libc.renameatx_np(-2, os.fsencode(cl_tmp), -2, os.fsencode(str(cl_path)), 0x00000002)
                     if rev_rc == 0:
+                        _fsync_cl_dir(cl_path.parent)
                         try:
                             restored_live = cl_path.read_bytes()
                             restored_tmp = Path(cl_tmp).read_bytes()
@@ -1094,6 +1120,7 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                         f'❌ Concurrent edit detected on CHANGELOG.md and reverse swap could not be confirmed; '
                         f'preserving displaced edits untouched at {cl_tmp}.'
                     )
+                _fsync_cl_dir(cl_path.parent)
                 intent = dict(intent)
                 intent['changelog_displaced_verified'] = True
                 persist_intent_update(intent)
@@ -1392,6 +1419,12 @@ if dirty_paths == {'macports/Portfile'}:
                     return _libc_mp.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), 0x00000002) == 0
                 def _mp_excl(a: str, b: str) -> bool:
                     return _libc_mp.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), 0x00000004) == 0
+                def _mp_fsync_dir(dir_path: Path) -> None:
+                    dfd_mp = os.open(str(dir_path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+                    try:
+                        os.fsync(dfd_mp)
+                    finally:
+                        os.close(dfd_mp)
 
                 had_existing_rec = exp_intent.get('had_existing_tar')
                 orig_tar_sha_rec = str(exp_intent.get('original_tarball_sha256') or '')
@@ -1411,6 +1444,7 @@ if dirty_paths == {'macports/Portfile'}:
                                 '(expected absent destination); preserving occupant and export intent untouched.'
                             )
                         ttmp = None
+                        _mp_fsync_dir(tarball_path.parent)
                     else:
                         if os.path.islink(tarball_path) or os.path.isdir(tarball_path):
                             sys.exit(f'❌ Refusing --resume tarball replace over symlink/directory {tarball_path}.')
@@ -1450,11 +1484,13 @@ if dirty_paths == {'macports/Portfile'}:
                                     f'❌ Concurrent tarball detected at {tarball_path} during --resume and safe reverse-swap failed; '
                                     f'preserved concurrent tarball untouched at {ttmp_keep} and kept intent.'
                                 )
+                            _mp_fsync_dir(tarball_path.parent)
                             preserve_ttmp = False
                             sys.exit(
                                 f'❌ Concurrent tarball replacement detected at {tarball_path} during --resume '
                                 f'(sha={disp_sha[:12]} expected {orig_tar_sha_rec[:12]}); restored concurrent file and kept intent.'
                             )
+                        _mp_fsync_dir(tarball_path.parent)
                         preserve_ttmp = False
                         try:
                             os.unlink(ttmp)
@@ -2352,6 +2388,14 @@ libc.renameatx_np.restype = ctypes.c_int
 RENAME_SWAP = 0x00000002
 
 
+def _fsync_dir(dir_p: Path) -> None:
+    dfd = os.open(str(dir_p), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def swap_pair(a: str, b: str) -> bool:
     return libc.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), RENAME_SWAP) == 0
 
@@ -2364,6 +2408,7 @@ try:
     ver_swapped = True
     if hashlib.sha256(Path(ver_stage).read_bytes()).hexdigest() != exp_ver_sha:
         raise ValueError('concurrent edit detected on .version during atomic swap')
+    _fsync_dir(ver_path.parent)
     update_intent_durable(version_displaced_verified=True)
     if os.environ.get('FLUX_TEST_KILL_AFTER_VERSION_SWAP') == '1':
         for leftover in (ver_stage, cl_stage):
@@ -2385,6 +2430,7 @@ try:
     post_idx = subprocess.check_output(['git', 'diff', '--cached', '--name-only'], text=True).strip()
     if post_head != base_commit or post_idx:
         raise ValueError('git HEAD or index mutated during atomic bump exchange')
+    _fsync_dir(cl_path.parent)
     update_intent_durable(changelog_displaced_verified=True)
 except BaseException as exc:
     # B19-03 (P1): After ANY compensating reverse swap, verify the displaced bytes in the temp file
@@ -2398,6 +2444,8 @@ except BaseException as exc:
                 if Path(cl_stage).read_bytes() != new_cl_bytes:
                     sys.stderr.write(f"⚠️  Concurrent edit displaced during CHANGELOG.md rollback; preserved untouched at {cl_stage}\n")
                     cl_stage = None
+                else:
+                    _fsync_dir(cl_path.parent)
             except OSError as read_err:
                 sys.stderr.write(f"⚠️  Could not verify displaced CHANGELOG.md rollback temp ({read_err}); preserved at {cl_stage}\n")
                 cl_stage = None
@@ -2410,6 +2458,8 @@ except BaseException as exc:
                 if Path(ver_stage).read_bytes() != new_ver_bytes:
                     sys.stderr.write(f"⚠️  Concurrent edit displaced during .version rollback; preserved untouched at {ver_stage}\n")
                     ver_stage = None
+                else:
+                    _fsync_dir(ver_path.parent)
             except OSError as read_err:
                 sys.stderr.write(f"⚠️  Could not verify displaced .version rollback temp ({read_err}); preserved at {ver_stage}\n")
                 ver_stage = None

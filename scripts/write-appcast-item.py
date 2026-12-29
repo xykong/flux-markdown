@@ -194,6 +194,7 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
                         'Second concurrent external edit to appcast.xml detected during rollback reversal; '
                         f'first edit restored at {path} and second concurrent edit preserved untouched at {tmp_path}'
                     )
+                _fsync_dir(path.parent)
                 try:
                     os.unlink(tmp_name)
                 except OSError:
@@ -202,6 +203,7 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
                     'Concurrent external edit to appcast.xml detected during publication; '
                     'restored concurrent edits untouched'
                 )
+            _fsync_dir(path.parent)
             try:
                 os.unlink(tmp_name)
             except OSError:
@@ -231,6 +233,7 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
                 concurrently saved feed at `path` can NEVER be overwritten."""
                 try:
                     os.link(recovery_name, str(path))
+                    _fsync_dir(path.parent)
                 except FileExistsError:
                     return (
                         False,
@@ -297,7 +300,9 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
                         f'Fallback appcast placement cannot preserve concurrent edits safely ({link_err}); '
                         f'{rest_detail}'
                     ) from link_err
-                # Exclusive placement succeeded; remove staged temp and verified prior backup.
+                # Exclusive placement succeeded; durably fsync parent dir BEFORE unlinking
+                # staged temp and verified prior backup so final public placement is crash-durable (R57 F-01).
+                _fsync_dir(path.parent)
                 moved_live = False
                 try:
                     os.unlink(tmp_name)
@@ -639,6 +644,7 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
         if not snap['existed']:
             try:
                 os.link(tmp_name, str(out_sha_target))
+                _fsync_dir(out_sha_target.parent)
             except FileExistsError:
                 raise ValueError(
                     f'Receipt conflict: {out_sha_target} was created concurrently after feed update '
@@ -737,10 +743,15 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                         f'during rollback; preserved swapped-out live file at {tmp_path} (id={rev_id!r}) and '
                         f'restored file at {out_sha_target} (id={disp_id!r}; computed appcast sha256={written_sha})'
                     )
+                try:
+                    _fsync_dir(out_sha_target.parent)
+                except OSError:
+                    preserve_tmp = True
                 raise ValueError(
                     f'Receipt conflict: {out_sha_target} was replaced concurrently after feed update '
                     f'(computed appcast sha256={written_sha}); restored competing file untouched'
                 )
+            _fsync_dir(out_sha_target.parent)
             try:
                 os.unlink(tmp_name)
             except OSError:
@@ -794,6 +805,7 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                 status_label = f'displaced-preserved-{reason_label}'
                 try:
                     os.link(rec_name, str(out_sha_target))
+                    _fsync_dir(out_sha_target.parent)
                     st_r = os.lstat(out_sha_target)
                     if snap['dev_ino'] is None or (st_r.st_dev, st_r.st_ino) == snap['dev_ino']:
                         try:
@@ -830,6 +842,7 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
             if (disp_st.st_dev, disp_st.st_ino) != snap['dev_ino'] or disp_bytes != snap['bytes']:
                 try:
                     os.link(rec_name, str(out_sha_target))
+                    _fsync_dir(out_sha_target.parent)
                     os.unlink(rec_name)
                     rec_map_path.unlink(missing_ok=True)
                 except OSError:
@@ -864,6 +877,9 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                 )
             except OSError as link_err:
                 _restore_displaced_or_record('candidate-link-error', link_err)
+            # R57 F-01: Durably fsync parent directory after final public receipt link BEFORE
+            # removing backup/recovery mapping so an unresolved dir-sync retains recovery state.
+            _fsync_dir(out_sha_target.parent)
             try:
                 os.unlink(tmp_name)
             except OSError:

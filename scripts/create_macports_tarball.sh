@@ -841,6 +841,13 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
         def _rename_excl(src: str, dst: str) -> bool:
             return _libc.renameatx_np(-2, os.fsencode(src), -2, os.fsencode(dst), 0x00000004) == 0
 
+        def _fsync_dir(dir_path: Path) -> None:
+            dfd = os.open(str(dir_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+
         _pre_intent_raw = os.environ.get("FLUX_PORTFILE_INTENT_OUT", "").strip()
         _pre_intent_path = (
             Path(_pre_intent_raw)
@@ -880,6 +887,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                         if _cur_live_st is None:
                             if not _rename_excl(str(_bak_p), str(final_tarball)):
                                 sys.exit(f"❌ Could not restore backup archive into {final_tarball}; preserving {_pre_intent_path}.")
+                            _fsync_dir(final_tarball.parent)
                         else:
                             if (
                                 os.path.islink(final_tarball)
@@ -890,6 +898,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                 sys.exit(f"❌ Live tarball {final_tarball} changed during pending tarball rollback; preserving occupant and {_pre_intent_path}.")
                             if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") == "1" or not _rename_swap(str(_bak_p), str(final_tarball)):
                                 sys.exit(f"❌ Failed to restore backup archive into {final_tarball}; preserving {_bak_p} and {_pre_intent_path}.")
+                            _fsync_dir(final_tarball.parent)
                             try:
                                 if hashlib.sha256(_bak_p.read_bytes()).hexdigest() == _rb_staged_sha:
                                     _bak_p.unlink(missing_ok=True)
@@ -1016,11 +1025,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                     ufh.flush()
                     os.fsync(ufh.fileno())
                 os.replace(utmp, path_obj)
-                _udfd = os.open(str(path_obj.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-                try:
-                    os.fsync(_udfd)
-                finally:
-                    os.close(_udfd)
+                _fsync_dir(path_obj.parent)
             except BaseException:
                 try:
                     os.unlink(utmp)
@@ -1230,6 +1235,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                 or idx_after.stdout.strip()
             ):
                 raise ValueError("Concurrent edit to macports/Portfile detected during atomic exchange")
+            _fsync_dir(portfile.parent)
 
             if os.environ.get("FLUX_TEST_MACPORTS_KILL_AFTER_PORTFILE_SWAP") == "1":
                 os._exit(137)
@@ -1252,6 +1258,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                     )
                 tmp_tar = None
                 tar_replaced = True
+                _fsync_dir(final_tarball.parent)
                 pst = os.lstat(final_tarball)
                 placed_tar_dev_ino = f"{pst.st_dev}:{pst.st_ino}"
             else:
@@ -1312,10 +1319,17 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                             rev_tmp_ok = False
                             rev_live_ok = False
                         if rev_tmp_ok and rev_live_ok:
-                            tar_replaced = False
-                            preserve_tmp_tar = False
-                            preserve_tar_backup = False
-                            retain_export_intent = False
+                            try:
+                                _fsync_dir(final_tarball.parent)
+                            except OSError:
+                                preserve_tmp_tar = True
+                                preserve_tar_backup = True
+                                retain_export_intent = True
+                            else:
+                                tar_replaced = False
+                                preserve_tmp_tar = False
+                                preserve_tar_backup = False
+                                retain_export_intent = False
                         else:
                             # Second concurrent save landed in `tmp_tar` (or verification failed):
                             # preserve `tmp_tar`, `tar_backup`, and updated intent without clobbering `final_tarball`!
@@ -1347,8 +1361,9 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                         f"Concurrent replacement detected at {final_tarball} during atomic exchange "
                         f"(id={displaced_tar_id} expected {orig_tar_dev_ino}); preserved concurrent file."
                     )
-                # Displaced file verified as exact recorded original; retire the duplicate displaced
-                # swap temp (tar_backup still holds our verified backup until commit!).
+                # Displaced file verified as exact recorded original; durably fsync final_tarball
+                # parent directory BEFORE retiring swap temp and clearing preservation flags (R57 F-01).
+                _fsync_dir(final_tarball.parent)
                 preserve_tmp_tar = False
                 preserve_tar_backup = False
                 retain_export_intent = False
@@ -1437,6 +1452,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                             raise ValueError(
                                 f"Concurrent file appeared at FLUX_PORTFILE_DIGEST_OUT ({dp}); preserving competing file untouched."
                             )
+                        _fsync_dir(dp.parent)
                     else:
                         if not _rename_swap(dtmp, str(dp)):
                             raise OSError(f"Atomic RENAME_SWAP failed for FLUX_PORTFILE_DIGEST_OUT ({dp})")
@@ -1454,6 +1470,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                 if (ld_st.st_dev, ld_st.st_ino) == dtmp_id and dp.read_bytes() == digest_payload:
                                     if _rename_swap(dtmp, str(dp)):
                                         if Path(dtmp).read_bytes() == digest_payload:
+                                            _fsync_dir(dp.parent)
                                             preserve_dtmp = False
                                             rev_d_ok = True
                             except OSError:
@@ -1472,6 +1489,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                             if live_d_ok and _rename_swap(dtmp, str(dp)):
                                 try:
                                     if Path(dtmp).read_bytes() == digest_payload:
+                                        _fsync_dir(dp.parent)
                                         preserve_dtmp = False
                                 except OSError:
                                     preserve_dtmp = True
@@ -1480,6 +1498,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                 + (f" (preserved competing copy at {dtmp})" if preserve_dtmp else "")
                             )
                         # Displaced receipt positively verified identical to `digest_orig_snap`!
+                        _fsync_dir(dp.parent)
                         preserve_dtmp = False
                         try:
                             os.unlink(dtmp)
@@ -1599,6 +1618,8 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                 f"preserved untouched at {ptmp}\n"
                             )
                             ptmp = None
+                        else:
+                            _fsync_dir(portfile.parent)
                     except OSError as read_err:
                         sys.stderr.write(
                             f"⚠️  Could not verify displaced macports/Portfile temp after rollback ({read_err}); "
@@ -1660,6 +1681,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                     f"destination {final_tarball} was occupied concurrently; preserving occupant and backup at {tar_backup}.\n"
                                 )
                             else:
+                                _fsync_dir(final_tarball.parent)
                                 rst_rb = os.lstat(final_tarball)
                                 restored_dev_ino = f"{rst_rb.st_dev}:{rst_rb.st_ino}"
                                 if export_intent_path is not None and intent_installed_by_this_run:
@@ -1694,8 +1716,10 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                         f"⚠️  Concurrent tarball edit displaced from {final_tarball} during rollback; "
                                         f"preserved untouched at {tar_backup}\n"
                                     )
+                                _fsync_dir(final_tarball.parent)
                             except OSError:
                                 preserve_tar_backup = True
+                                retain_export_intent = True
                         else:
                             preserve_tar_backup = True
                             retain_export_intent = True
@@ -1725,6 +1749,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                 if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") == "1":
                                     raise OSError("injected tarball rollback unlink failure")
                                 os.unlink(final_tarball)
+                                _fsync_dir(final_tarball.parent)
                             else:
                                 sys.stderr.write(
                                     f"⚠️  {final_tarball} changed after placement; preserving concurrent occupant untouched.\n"

@@ -90,6 +90,8 @@ published = False
 try:
     with os.fdopen(fd, "wb") as fh:
         write_all(fh)
+        fh.flush()
+        os.fsync(fh.fileno())
         final_size = os.fstat(fh.fileno()).st_size
     if final_size < min_bytes:
         sys.stderr.write(
@@ -113,6 +115,11 @@ try:
                 os.unlink(tmp_name)
             except OSError:
                 pass
+    _dfd_gen = os.open(str(output_path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(_dfd_gen)
+    finally:
+        os.close(_dfd_gen)
 finally:
     if not published:
         try:

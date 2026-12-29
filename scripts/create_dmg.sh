@@ -717,12 +717,18 @@ def _same_target(p1: Path, p2: Path) -> bool:
         pass
     return False
 
+def _fsync_dir(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, payload_bytes: bytes) -> None:
-    """B30-16 & B31-03: Takes EXCLUSIVE ownership of `rtmp_path` before publishing DMG digest receipt
-    via exclusive insertion when absent or reversible RENAME_SWAP with displaced identity+bytes
-    verification when pre-existing. Once swapped, `preserve_rtmp` defaults to True and is cleared
-    ONLY after positive verification of displaced bytes so reverse-swap or inspection errors NEVER
-    unlink a competing receipt."""
+    """B30-16, B31-03 & R57 F-01: Takes EXCLUSIVE ownership of `rtmp_path` before publishing DMG
+    digest receipt via exclusive insertion when absent or reversible RENAME_SWAP with displaced
+    identity+bytes verification when pre-existing, followed by checked parent-directory fsync."""
     try:
         st_r = os.lstat(rtmp_path)
         rtmp_id = (st_r.st_dev, st_r.st_ino)
@@ -739,6 +745,7 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
             except OSError:
                 pass
             raise OSError(f"Concurrent file appeared at FLUX_DMG_DIGEST_OUT ({target_dp}) before commit")
+        _fsync_dir(target_dp.parent)
         return
     if not _rename_swap(rtmp_path, str(target_dp)):
         try:
@@ -762,6 +769,7 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
                 if (ls.st_dev, ls.st_ino) == rtmp_id and target_dp.read_bytes() == payload_bytes:
                     if _rename_swap(rtmp_path, str(target_dp)):
                         if Path(rtmp_path).read_bytes() == payload_bytes:
+                            _fsync_dir(target_dp.parent)
                             preserve_rtmp = False
                             rev_ok = True
             except OSError:
@@ -780,6 +788,7 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
             if live_ok and _rename_swap(rtmp_path, str(target_dp)):
                 try:
                     if Path(rtmp_path).read_bytes() == payload_bytes:
+                        _fsync_dir(target_dp.parent)
                         preserve_rtmp = False
                 except OSError:
                     preserve_rtmp = True
@@ -787,7 +796,9 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
                 f"Pre-existing DMG receipt {target_dp} was modified concurrently before commit"
                 + (f"; preserved competing copy at {rtmp_path}" if preserve_rtmp else "; restored competing copy untouched")
             )
-        # Displaced file positively verified identical to `orig_snap`! Safe to remove `rtmp_path`.
+        # Displaced file positively verified identical to `orig_snap`! Durably sync parent dir
+        # BEFORE retiring `rtmp_path` so final receipt placement is crash-durable (R57 F-01).
+        _fsync_dir(target_dp.parent)
         preserve_rtmp = False
     finally:
         if not preserve_rtmp:
@@ -796,14 +807,6 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
                     os.unlink(rtmp_path)
             except OSError:
                 pass
-
-
-def _fsync_dir(dir_path: Path) -> None:
-    dfd = os.open(str(dir_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
 
 
 def _write_pub_intent_atomic(target: Path, payload: dict) -> None:
@@ -1072,6 +1075,7 @@ if pub_intent_candidate.is_file():
             sys.exit(f"❌ Prior DMG backup {old_prev} identity mismatch during intent recovery; preserving untouched.")
         if not _rename_excl(old_prev, str(dst_p)):
             sys.exit(f"❌ Could not restore prior DMG backup {old_prev} to {dst_p} during intent recovery; preserving untouched.")
+        _fsync_dir(dst_p.parent)
         _cleanup_verified_planned_stage_artifacts()
         pub_intent_candidate.unlink(missing_ok=True)
     elif (
@@ -1147,13 +1151,21 @@ if pub_intent_candidate.is_file():
             sys.exit(f"❌ Could not quarantine uncommitted DMG {dst_p} during intent recovery; preserving untouched.")
         st_q = os.lstat(q_file)
         if (st_q.st_dev, st_q.st_ino) != (old_stg_dev, old_stg_ino) or _file_sha256(q_file) != old_sha:
-            _rename_excl(str(q_file), str(dst_p))
+            if _rename_excl(str(q_file), str(dst_p)):
+                _fsync_dir(dst_p.parent)
             sys.exit(f"❌ Live DMG at {dst_p} changed during intent recovery; preserving untouched.")
         if old_had_prev:
-            assert isinstance(old_prev, str)
+            if not isinstance(old_prev, str):
+                if _rename_excl(str(q_file), str(dst_p)):
+                    _fsync_dir(dst_p.parent)
+                sys.exit(f"❌ Missing prior DMG backup path for {dst_p}; preserving untouched.")
             if not _rename_excl(old_prev, str(dst_p)):
-                _rename_excl(str(q_file), str(dst_p))
+                if _rename_excl(str(q_file), str(dst_p)):
+                    _fsync_dir(dst_p.parent)
                 sys.exit(f"❌ Could not restore prior DMG backup {old_prev} to {dst_p}; preserving untouched.")
+            _fsync_dir(dst_p.parent)
+        else:
+            _fsync_dir(dst_p.parent)
         try:
             q_file.unlink(missing_ok=True)
             q_dir.rmdir()
@@ -1252,6 +1264,7 @@ try:
         # B30-11: Mark displacement IMMEDIATELY after the backup move so no exception path can
         # drop the recovery intent while a displaced DMG exists at `prev_backup`!
         prev_displaced = True
+        _fsync_dir(dst_p.parent)
         st_bak = os.lstat(prev_backup)
         actual_bak_id = (st_bak.st_dev, st_bak.st_ino)
         if prev_backup_dev_ino is not None and actual_bak_id != prev_backup_dev_ino:
@@ -1261,6 +1274,7 @@ try:
             restored_id_ok = False
             if restored_excl:
                 try:
+                    _fsync_dir(dst_p.parent)
                     st_rest = os.lstat(dst)
                     restored_id_ok = (st_rest.st_dev, st_rest.st_ino) == actual_bak_id
                 except OSError:
@@ -1307,10 +1321,12 @@ try:
     if dp is not None:
         if not _rename_excl(src, dst):
             raise OSError(f"Refusing to overwrite concurrent DMG occupant at {dst}")
+        dmg_replaced = True
+        _fsync_dir(dst_p.parent)
     else:
         os.replace(src, dst)
+        dmg_replaced = True
         _fsync_dir(dst_p.parent)
-    dmg_replaced = True
 
     if os.environ.get("FLUX_TEST_DMG_READY_FILE"):
         Path(os.environ["FLUX_TEST_DMG_READY_FILE"]).write_text("ready\n", encoding="utf-8")
@@ -1472,11 +1488,13 @@ except BaseException:
                 q_dir = None
                 q_file = None
                 if prev_displaced:
-                    assert prev_backup is not None
+                    if prev_backup is None:
+                        raise OSError("Missing displaced previous DMG backup path during rollback")
                     if os.environ.get("FLUX_TEST_FAIL_DMG_ROLLBACK_RESTORE") == "1":
                         raise OSError("injected DMG rollback restore failure")
                     if not _rename_excl(prev_backup, dst):
                         raise OSError(f"Destination {dst} reoccupied concurrently before backup restore")
+                    _fsync_dir(dst_p.parent)
                     st_restored = os.lstat(dst)
                     if prev_backup_dev_ino is None or (st_restored.st_dev, st_restored.st_ino) == prev_backup_dev_ino:
                         rollback_verified = True
@@ -1487,6 +1505,7 @@ except BaseException:
                     else:
                         raise OSError("restored DMG identity verification mismatch")
                 elif dp is not None:
+                    _fsync_dir(dst_p.parent)
                     rollback_verified = not os.path.lexists(dst)
                     if rollback_verified and intent_installed_by_this_run and pub_intent_path is not None:
                         pub_intent_path.unlink(missing_ok=True)
@@ -1495,6 +1514,10 @@ except BaseException:
                 # B26-02: Foreign replacement by another writer! Restore it to `dst` without
                 # overwriting any third occupant; if `dst` is already reoccupied, preserve it in `q_file`!
                 if _rename_excl(str(q_file), dst):
+                    try:
+                        _fsync_dir(dst_p.parent)
+                    except OSError:
+                        pass
                     try:
                         q_dir.rmdir()
                     except OSError:
@@ -1510,6 +1533,10 @@ except BaseException:
         except OSError as rb_exc:
             if q_file is not None and q_file.exists():
                 if _rename_excl(str(q_file), dst):
+                    try:
+                        _fsync_dir(dst_p.parent)
+                    except OSError:
+                        pass
                     try:
                         if q_dir is not None:
                             q_dir.rmdir()
@@ -1531,6 +1558,7 @@ except BaseException:
                 raise OSError("injected DMG rollback restore failure")
             if not _rename_excl(prev_backup, dst):
                 raise OSError(f"Destination {dst} occupied before backup restore")
+            _fsync_dir(dst_p.parent)
             st_restored = os.lstat(dst)
             if prev_backup_dev_ino is None or (st_restored.st_dev, st_restored.st_ino) == prev_backup_dev_ino:
                 rollback_verified = True
