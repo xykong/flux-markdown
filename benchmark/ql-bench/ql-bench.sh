@@ -1214,7 +1214,7 @@ TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
 LATEST_FILE="$RESULTS_DIR/ql-bench-latest.json"
 
 OUT_FILE=$(QL_BENCH_WARMUP_RUNS="$WARMUP_RUNS" QL_BENCH_COLD_WARMUP_RUNS="$COLD_WARMUP_RUNS" QL_BENCH_COLD_BENCH_RUNS="$COLD_BENCH_RUNS" python3 - "$RESULTS_DIR" "$TIMESTAMP" "$LATEST_FILE" "$BENCH_RUNS" "${fixture_row_files[@]}" <<'PYEOF'
-import datetime, errno, fcntl, json, os, secrets, stat, sys, tempfile
+import datetime, errno, fcntl, hashlib, json, os, secrets, stat, sys, tempfile
 from pathlib import Path
 
 results_dir = Path(sys.argv[1])
@@ -1318,8 +1318,11 @@ def publish_exclusive_archive(parent: Path, stem: str, data: bytes) -> Path:
 
 def write_atomic(target: Path, data: bytes) -> None:
     # R59 B-F21: Serialize snapshot, replacement, directory sync, and rollback under a per-result
-    # advisory lock file so concurrent writers cannot undo each other's publications!
-    lock_path = target.parent / f".flux-bench-lock-{target.name}.lock"
+    # advisory lock file in TMPDIR (keyed by canonical target path so tracked benchmark/results/
+    # stays completely free of stray lockfiles!).
+    canonical_key = os.path.realpath(str(target.parent)) + "\0" + target.name
+    lock_hash = hashlib.sha256(canonical_key.encode("utf-8")).hexdigest()[:16]
+    lock_path = Path(tempfile.gettempdir()) / f"flux-bench-lock-{lock_hash}.lock"
     lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
         while True:

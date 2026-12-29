@@ -114,7 +114,7 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         let reqB = DiagramExportRequest(id: "1", generation: genB, action: "png", svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><circle cx=\"50\" cy=\"50\" r=\"40\"/></svg>")
 
         bridgeA.handleRequest(reqA, webView: webView, generation: genA, fileURL: nil, quickLook: false, isCurrent: { true }, reload: {})
-        XCTAssertEqual(aEntered.wait(timeout: .now() + 3), .success)
+        XCTAssertTrue(waitUntil(timeout: 3.0) { aEntered.wait(timeout: .now()) == .success })
 
         // Confirm B to the exact same destination while A is still rasterizing.
         bridgeB.handleRequest(reqB, webView: webView, generation: genB, fileURL: nil, quickLook: false, isCurrent: { true }, reload: {})

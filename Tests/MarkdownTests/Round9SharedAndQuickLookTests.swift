@@ -592,7 +592,12 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
         ], generation: scope1))
 
         bridge.handleRequest(req1, webView: webView, generation: scope1, fileURL: nil, quickLook: false, isCurrent: { scopeCurrent }, reload: {})
-        XCTAssertEqual(firstWriteEntered.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(waitUntil(timeout: 5.0) {
+            writeLock.lock()
+            let entered = writtenURLs.contains(file1)
+            writeLock.unlock()
+            return entered
+        })
 
         // Queue second SVG save while first is paused inside fileWriter, then switch documents (`cancelAll`).
         bridge.handleRequest(req2, webView: webView, generation: scope1, fileURL: nil, quickLook: false, isCurrent: { scopeCurrent }, reload: {})

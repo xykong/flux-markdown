@@ -15,6 +15,7 @@
  * Results are written to benchmark/results/swift-bench-TIMESTAMP.json
  */
 
+import CryptoKit
 import XCTest
 import WebKit
 
@@ -827,8 +828,15 @@ final class RenderBenchmarkTests: XCTestCase {
         try fsyncResultsDir()
 
         // R59 B-F21: Serialize snapshot, latest replacement, directory sync, and compensating
-        // rollback under a per-result advisory flock so concurrent runs never undo each other!
-        let lockURL = resultsDir.appendingPathComponent(".flux-bench-lock-\(prefix)-latest.lock")
+        // rollback under a per-result advisory flock in temporaryDirectory (keyed by canonical
+        // resultsDir + prefix so tracked benchmark/results/ stays free of stray lockfiles!).
+        let canonicalDir = resultsDir.standardizedFileURL.resolvingSymlinksInPath().path
+        let lockDigest = SHA256.hash(data: Data("\(canonicalDir)\0\(prefix)".utf8))
+            .prefix(8)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let lockURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-bench-lock-\(prefix)-\(lockDigest).lock")
         let lockFD = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard lockFD >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))

@@ -587,6 +587,7 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
         let visibleNotice = hostView.subviews.compactMap({ $0 as? IncidentNotice }).first(where: { !$0.isHidden })
         XCTAssertNotNil(visibleNotice)
         visibleNotice?.performPrimaryRecoveryForTesting()
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !rasterizedSVGs.isEmpty })
         XCTAssertEqual(rasterizedSVGs, [svgB], "Visible Copy PNG recovery must target newer diagram B, not stale diagram A")
     }
 

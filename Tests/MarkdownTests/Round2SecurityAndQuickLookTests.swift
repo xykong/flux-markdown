@@ -354,11 +354,20 @@ final class Round2SecurityAndQuickLookTests: XCTestCase {
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
         let gen = UUID().uuidString
 
+        func waitForCallbacks(_ expected: Int) {
+            let dl = Date().addingTimeInterval(3.0)
+            while callbacks.count < expected && Date() < dl {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertEqual(callbacks.count, expected)
+        }
+
         let reqA = DiagramExportRequest(id: "1", generation: gen, action: "copy", svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>")
         let reqB = DiagramExportRequest(id: "2", generation: gen, action: "copy", svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"/>")
         bridge.handleRequest(reqA, webView: webView, generation: gen, fileURL: nil, quickLook: false, isCurrent: { true }, reload: {})
+        waitForCallbacks(1)
         bridge.handleRequest(reqB, webView: webView, generation: gen, fileURL: nil, quickLook: false, isCurrent: { true }, reload: {})
-        XCTAssertEqual(callbacks.count, 2)
+        waitForCallbacks(2)
 
         // Newer B succeeds first, then stale A fails later.
         callbacks[1](.success(Data([0x89, 0x50, 0x4E, 0x47])))

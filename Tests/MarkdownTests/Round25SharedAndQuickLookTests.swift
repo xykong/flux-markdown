@@ -531,7 +531,7 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
             isCurrent: { true },
             reload: {}
         )
-        XCTAssertTrue(waitUntil { replies.contains { $0.id == "10" && $0.status == "acknowledged" } })
+        XCTAssertTrue(waitUntil { replies.contains { $0.id == "10" && $0.status == "acknowledged" } && finishRasterize != nil })
         XCTAssertFalse(replies.contains { $0.id == "10" && $0.status == "copied" })
         finishRasterize?(Data([0x89, 0x50, 0x4E, 0x47]))
         XCTAssertTrue(waitUntil { replies.contains { $0.id == "10" && $0.status == "copied" } })

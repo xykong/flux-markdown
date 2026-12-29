@@ -400,8 +400,8 @@ final class Round8HostAppTests: XCTestCase {
         )
         bridge.handleRequest(req, webView: webView, generation: gen, fileURL: nil, quickLook: false, isCurrent: { true }, reload: {})
 
-        // Wait until background file writer is paused; verify main runloop stays responsive!
-        XCTAssertEqual(enteredWrite.wait(timeout: .now() + 5), .success)
+        // Wait until background file writer is paused; pump main runloop so off-main SVG validation delivers to main!
+        XCTAssertTrue(waitUntil(timeout: 5.0) { enteredWrite.wait(timeout: .now()) == .success })
         XCTAssertFalse(writerRanOnMain, "Diagram file write must execute off the main thread")
 
         var mainThreadEventHandled = false

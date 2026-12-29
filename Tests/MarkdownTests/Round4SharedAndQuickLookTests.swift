@@ -1283,6 +1283,11 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
             "id": "1", "generation": "gen-C", "action": "copy", "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"></svg>"
         ], generation: "gen-C"))
         bridge.handleRequest(copyReq, webView: webView, generation: "gen-C", fileURL: URL(fileURLWithPath: "/tmp/a.md"), quickLook: false, isCurrent: { currentGen == "gen-C" }, reload: {})
+        let rasterDeadline = Date().addingTimeInterval(3.0)
+        while capturedRasterDone == nil && Date() < rasterDeadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertNotNil(capturedRasterDone, "Off-main SVG validation must dispatch rasterization")
         currentGen = "gen-D"
         capturedRasterDone?(.failure(NSError(domain: "DiagramExport", code: 2, userInfo: nil)))
         XCTAssertEqual(replies.last?.status, "cancelled", "Stale non-cancellation raster failure must emit 'cancelled'")

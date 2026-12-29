@@ -245,11 +245,20 @@ final class QuickLookLifecycleSecurityTests: XCTestCase {
         let svg = #"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#
         var current = true
 
+        func waitForCallbacks(_ expected: Int) {
+            let dl = Date().addingTimeInterval(3.0)
+            while pendingCallbacks.count < expected && Date() < dl {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertEqual(pendingCallbacks.count, expected)
+        }
+
         let req1 = DiagramExportRequest(id: "1", generation: "genA", action: "copy", svg: svg)
         let req2 = DiagramExportRequest(id: "2", generation: "genA", action: "copy", svg: svg)
         bridge.handleRequest(req1, webView: webView, generation: "genA", fileURL: nil, quickLook: true, isCurrent: { current }, reload: {})
+        waitForCallbacks(1)
         bridge.handleRequest(req2, webView: webView, generation: "genA", fileURL: nil, quickLook: true, isCurrent: { current }, reload: {})
-        XCTAssertEqual(pendingCallbacks.count, 2)
+        waitForCallbacks(2)
 
         // Complete request 2 first, then stale request 1 later.
         let png2 = Data("PNG_TWO".utf8)
@@ -263,7 +272,7 @@ final class QuickLookLifecycleSecurityTests: XCTestCase {
         // External clipboard change while diagram 3 is rasterizing must not be overwritten.
         let req3 = DiagramExportRequest(id: "3", generation: "genA", action: "copy", svg: svg)
         bridge.handleRequest(req3, webView: webView, generation: "genA", fileURL: nil, quickLook: true, isCurrent: { current }, reload: {})
-        XCTAssertEqual(pendingCallbacks.count, 3)
+        waitForCallbacks(3)
 
         pasteboard.clearContents()
         pasteboard.setString("User copied text", forType: .string)
@@ -274,6 +283,7 @@ final class QuickLookLifecycleSecurityTests: XCTestCase {
         // Generation change prevents late completion from touching pasteboard.
         let req4 = DiagramExportRequest(id: "4", generation: "genA", action: "copy", svg: svg)
         bridge.handleRequest(req4, webView: webView, generation: "genA", fileURL: nil, quickLook: true, isCurrent: { current }, reload: {})
+        waitForCallbacks(4)
         current = false
         pendingCallbacks[3](.success(Data("PNG_FOUR".utf8)))
         XCTAssertEqual(pasteboard.string(forType: .string), "User copied text")

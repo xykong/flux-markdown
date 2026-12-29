@@ -18,8 +18,9 @@
  */
 
 import { createServer } from 'http';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { readFileSync, readdirSync, realpathSync, statSync, lstatSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, linkSync } from 'fs';
+import { tmpdir } from 'os';
 import { resolve, dirname, extname, relative, isAbsolute, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
@@ -627,9 +628,12 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   doFsyncDir(resultsDir);
 
   // R59 B-F21: Serialize latest-report snapshot, replace, sync, and compensating rollback under
-  // a per-result advisory lockfile while also capturing our placed inode so an intervening
-  // writer's successful publication is NEVER undone by a failing rollback!
-  const latestLockPath = resolve(resultsDir, `.flux-bench-lock-${prefix}-latest.lock`);
+  // a per-result advisory lockfile in tmpdir (keyed by canonical resultsDir + prefix so tracked
+  // benchmark/results/ stays free of stray lockfiles) while also capturing our placed inode!
+  let canonicalResultsDir = resolve(resultsDir);
+  try { canonicalResultsDir = realpathSync(resultsDir); } catch {}
+  const lockHash = createHash('sha256').update(canonicalResultsDir).update('\0').update(prefix).digest('hex').slice(0, 16);
+  const latestLockPath = resolve(tmpdir(), `flux-bench-lock-${prefix}-${lockHash}.lock`);
   const sleepArr = new Int32Array(new SharedArrayBuffer(4));
   let lockOwnedStat = null;
   const lockDeadline = Date.now() + 10_000;

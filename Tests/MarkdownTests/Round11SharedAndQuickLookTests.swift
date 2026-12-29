@@ -987,13 +987,17 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
         let bridge = DiagramExportBridge()
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
 
-        let writeEntered = DispatchSemaphore(value: 0)
+        let writeLock = NSLock()
+        var writeEnteredFlag = false
         let releaseWrite = DispatchSemaphore(value: 0)
         var writeCount = 0
         bridge.fileWriter = { data, dest in
+            writeLock.lock()
             writeCount += 1
-            if writeCount == 1 {
-                writeEntered.signal()
+            let isFirst = (writeCount == 1)
+            if isFirst { writeEnteredFlag = true }
+            writeLock.unlock()
+            if isFirst {
                 _ = releaseWrite.wait(timeout: .now() + 5)
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
             }
@@ -1023,7 +1027,12 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
         )
         var current = true
         bridge.handleRequest(req, webView: webView, generation: scope1, fileURL: nil, quickLook: false, isCurrent: { current }, reload: {})
-        XCTAssertEqual(writeEntered.wait(timeout: .now() + 3.0), .success)
+        XCTAssertTrue(pumpMainRunLoop(timeout: 3.0) {
+            writeLock.lock()
+            let entered = writeEnteredFlag
+            writeLock.unlock()
+            return entered
+        })
 
         current = false
         bridge.retireNotices(forScopeChangedTo: UUID().uuidString)
