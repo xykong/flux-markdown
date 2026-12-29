@@ -569,31 +569,34 @@ def _write_receipt_recovery_exclusive(
         _fsync_dir(rec_map_path.parent)
 
     payload_bytes = _encode_receipt_recovery(payload)
-    rfd, rtmp = tempfile.mkstemp(prefix=f'.{rec_map_path.name}.', suffix='.tmp', dir=str(rec_map_path.parent))
+    # Use O_CREAT|O_EXCL|O_NOFOLLOW directly (rather than os.link) so exclusive recovery-record
+    # creation NEVER overwrites a concurrent occupant AND still succeeds on filesystems where
+    # hard-linking (`os.link`) is unavailable or returns EPERM!
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
     try:
+        rfd = os.open(str(rec_map_path), open_flags, 0o600)
+    except FileExistsError as exists_err:
+        raise ValueError(
+            f'Concurrent file appeared at recovery path {rec_map_path}; preserving existing file untouched'
+        ) from exists_err
+    created_id: tuple[int, int] | None = None
+    try:
+        st_new = os.fstat(rfd)
+        created_id = (st_new.st_dev, st_new.st_ino)
         with os.fdopen(rfd, 'wb') as rfh:
             rfh.write(payload_bytes)
             rfh.flush()
             os.fsync(rfh.fileno())
-        st_new = os.lstat(rtmp)
-        new_id = (st_new.st_dev, st_new.st_ino)
-        try:
-            os.link(rtmp, str(rec_map_path))
-        except FileExistsError as exists_err:
-            raise ValueError(
-                f'Concurrent file appeared at recovery path {rec_map_path}; preserving existing file untouched'
-            ) from exists_err
         _fsync_dir(rec_map_path.parent)
-        try:
-            os.unlink(rtmp)
-        except OSError:
-            pass
-        return new_id, payload_bytes
+        return created_id, payload_bytes
     except BaseException:
-        try:
-            os.unlink(rtmp)
-        except OSError:
-            pass
+        if created_id is not None:
+            try:
+                st_cur = os.lstat(rec_map_path)
+                if (st_cur.st_dev, st_cur.st_ino) == created_id:
+                    os.unlink(rec_map_path)
+            except OSError:
+                pass
         raise
 
 

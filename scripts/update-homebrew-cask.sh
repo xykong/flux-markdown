@@ -1970,6 +1970,12 @@ try:
         prev_handlers[sig] = signal.getsignal(sig)
         signal.signal(sig, _defer_signal)
 
+    if "original_tap_id" not in locals():
+        _tap_pre_st = os.lstat(tap_path)
+        original_tap_id = (_tap_pre_st.st_dev, _tap_pre_st.st_ino)
+    if "original_official_id" not in locals():
+        _off_pre_st = os.lstat(official_path)
+        original_official_id = (_off_pre_st.st_dev, _off_pre_st.st_ino)
     tap_tmp = stage_temp_bytes(tap_path, expected_tap_bytes, original_tap_mode) if need_tap else None
     official_tmp = stage_temp_bytes(official_path, updated_official_bytes, original_official_mode) if need_official else None
 
