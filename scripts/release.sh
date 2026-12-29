@@ -3240,7 +3240,7 @@ if RELEASE_HOLDING_LOCK=1 FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" FLUX_
             # entry (mode + blob) against that exact parent immediately at commit time, construct
             # the tree and commit from approved_parent, and compare-and-swap master against approved_parent!
             PORTFILE_PUSH_COMMIT=$(python3 - "$TAG" "$EXPECTED_PORTFILE_SHA" "$APPROVED_PUSH_COMMIT" <<'PY_COMMIT_PF'
-import hashlib, json, os, re, stat, subprocess, sys, tempfile
+import hashlib, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 tag, expected_sha, approved_parent = sys.argv[1:4]
