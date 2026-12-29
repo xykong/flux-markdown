@@ -18,10 +18,38 @@ enum LaunchDocumentRestoration {
         return value
     }
 
+    static var cachedEnabled: Bool? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedEnabledValue
+    }
+
     static var cachedEnabledOrDefault: Bool {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         return cachedEnabledValue ?? defaultEnabled
+    }
+
+    static func resetCacheForTesting() {
+        cacheLock.lock()
+        cachedEnabledValue = nil
+        cacheLock.unlock()
+    }
+
+    static func setCachedEnabledForTesting(_ value: Bool?) {
+        cacheLock.lock()
+        cachedEnabledValue = value
+        cacheLock.unlock()
+    }
+
+    static func hydrateAsync(
+        in store: UserDefaults,
+        timeout: TimeInterval = 0.25,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        readEnabledAsync(in: store, timeout: timeout) { value in
+            completion?(value)
+        }
     }
 
     /// Reads `reopenDocumentsOnLaunch` off the main thread under a bounded deadline so host

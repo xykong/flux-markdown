@@ -38,9 +38,16 @@ public enum LocalizationManager {
         return Locale.characterDirection(forLanguage: code) == .rightToLeft
     }
 
+    private static let persistedLaunchPrefLock = NSLock()
+    private static var cachedPersistedLaunchPref: String?
+    private static var hasExplicitAppleLanguagesWrite = false
+    private static let persistedLaunchPrefIOQueue = DispatchQueue(label: "com.xykong.Markdown.LaunchLanguagePref", qos: .utility)
+
     /// Injectable defaults backing store so tests can verify `bootstrap` / `bootstrapInProcess`
     /// without mutating `UserDefaults.standard` (B7-35).
     static var defaultsStore: UserDefaults = .standard
+    /// Optional test seam for reading `AppleLanguages` off-main during deferred cold launch (R55 Q-04).
+    static var appleLanguagesReaderForTesting: ((UserDefaults) -> [String]?)?
     /// Injectable resource bundle provider so standalone unit-test bundles (where `Bundle.main` is `xctest`)
     /// can test live non-English `.lproj` resolution cleanly (Q11-19).
     static var resourceBundleProvider: () -> Bundle = { .main }
@@ -51,23 +58,100 @@ public enum LocalizationManager {
         didBootstrap = false
         launchPreference = "system"
         defaultsStore = defaults
+        appleLanguagesReaderForTesting = nil
         resourceBundleProvider = { .main }
+        persistedLaunchPrefLock.lock()
+        cachedPersistedLaunchPref = nil
+        hasExplicitAppleLanguagesWrite = false
+        persistedLaunchPrefLock.unlock()
         SwizzleBundleStorage.set(bundle: nil, language: nil)
     }
 
-    /// Reads the last verified `AppleLanguages` override persisted in `defaults` (the language
-    /// AppKit / SwiftUI / Sparkle actually booted with on this launch) so cold deferred bootstrap
-    /// preserves the active launch language until the shared plist loads (R46 F-11).
-    public static func persistedLaunchPreference(defaults: UserDefaults? = nil) -> String {
-        let targetDefaults = defaults ?? defaultsStore
-        guard let first = targetDefaults.stringArray(forKey: "AppleLanguages")?.first else {
-            return "system"
-        }
+    static func normalizeAppleLanguages(_ langs: [String]?) -> String {
+        guard let first = langs?.first else { return "system" }
         switch first {
         case "zh-Hans", "zh": return "zh"
         case "en", "de", "fr", "es", "ar": return first
         default: return "system"
         }
+    }
+
+    static func recordHydratedPersistedLaunchPreference(_ preference: String) {
+        persistedLaunchPrefLock.lock()
+        if !hasExplicitAppleLanguagesWrite {
+            cachedPersistedLaunchPref = preference
+        }
+        persistedLaunchPrefLock.unlock()
+    }
+
+    /// Reconciles the process launch preference and runtime sub-bundle after off-main
+    /// `AppleLanguages` hydration completes during cold deferred startup without mutating
+    /// persisted `AppleLanguages` (R55 Q-04).
+    static func reconcileDeferredLaunchPreference(_ preference: String) {
+        persistedLaunchPrefLock.lock()
+        let hadExplicitWrite = hasExplicitAppleLanguagesWrite
+        persistedLaunchPrefLock.unlock()
+        guard !hadExplicitWrite else { return }
+        launchPreference = preference
+        if didBootstrap {
+            apply(languageCode: preference)
+        }
+    }
+
+    /// Reads `AppleLanguages` once off the main thread under a bounded monotonic deadline,
+    /// caching the validated result for `persistedLaunchPreference()` so cold GUI startup
+    /// and bootstrap retries never block the main thread on `UserDefaults` (R55 Q-04).
+    public static func hydratePersistedLaunchPreferenceAsync(
+        defaults: UserDefaults? = nil,
+        timeout: TimeInterval = 0.25,
+        completion: ((String) -> Void)? = nil
+    ) {
+        let targetDefaults = defaults ?? defaultsStore
+        let settleLock = NSLock()
+        var settled = false
+        var watchdog: DispatchWorkItem?
+        func claim() -> Bool {
+            settleLock.lock()
+            defer { settleLock.unlock() }
+            guard !settled else { return false }
+            settled = true
+            let item = watchdog
+            watchdog = nil
+            item?.cancel()
+            return true
+        }
+        let timer = DispatchWorkItem {
+            guard claim() else { return }
+            let fallback = persistedLaunchPreference()
+            if let completion {
+                DispatchQueue.main.async { completion(fallback) }
+            }
+        }
+        settleLock.lock()
+        watchdog = timer
+        settleLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.02, timeout), execute: timer)
+
+        persistedLaunchPrefIOQueue.async {
+            let langs = appleLanguagesReaderForTesting?(targetDefaults) ?? targetDefaults.stringArray(forKey: "AppleLanguages")
+            let normalized = normalizeAppleLanguages(langs)
+            recordHydratedPersistedLaunchPreference(normalized)
+            guard claim() else { return }
+            if let completion {
+                DispatchQueue.main.async { completion(normalized) }
+            }
+        }
+    }
+
+    /// Returns the cached `AppleLanguages` launch override populated by bounded off-main
+    /// hydration or explicit `applyAppleLanguages` writes without performing any synchronous
+    /// `UserDefaults` I/O on the main thread (R46 F-11, R55 Q-04).
+    public static func persistedLaunchPreference(defaults: UserDefaults? = nil) -> String {
+        _ = defaults
+        persistedLaunchPrefLock.lock()
+        let cached = cachedPersistedLaunchPref
+        persistedLaunchPrefLock.unlock()
+        return cached ?? "system"
     }
 
     /// Install the bundle subclass, persist `AppleLanguages` so AppKit /
@@ -76,8 +160,9 @@ public enum LocalizationManager {
     /// Safe to call multiple times — only the first call seeds the AppKit
     /// language and the launch preference.
     /// When `preservePersistedOverride` is true (cold launch while the shared preference store is
-    /// still uninitialized), seeds `launchPreference` from the existing `AppleLanguages` override
-    /// without clearing it so subsequent async bootstrap can reconcile cleanly (R46 F-11).
+    /// still uninitialized), seeds `launchPreference` from the cached `AppleLanguages` override
+    /// without clearing it or performing synchronous `UserDefaults` I/O so subsequent async
+    /// bootstrap can reconcile cleanly (R46 F-11, R55 Q-04).
     public static func bootstrap(initialPreference: String, preservePersistedOverride: Bool = false) {
         let effectiveInitial = preservePersistedOverride ? persistedLaunchPreference() : initialPreference
         if !didBootstrap {
@@ -109,6 +194,10 @@ public enum LocalizationManager {
     public static func applyAppleLanguages(for preference: String, defaults: UserDefaults? = nil) {
         let key = "AppleLanguages"
         let targetDefaults = defaults ?? defaultsStore
+        persistedLaunchPrefLock.lock()
+        cachedPersistedLaunchPref = preference
+        hasExplicitAppleLanguagesWrite = true
+        persistedLaunchPrefLock.unlock()
         if let dir = lprojName(for: preference) {
             targetDefaults.set([dir], forKey: key)
         } else {

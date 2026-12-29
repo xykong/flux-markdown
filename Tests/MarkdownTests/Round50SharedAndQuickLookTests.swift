@@ -50,6 +50,11 @@ final class Round50SharedAndQuickLookTests: XCTestCase {
             defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
             isolatedDefaults.set(["fr"], forKey: "AppleLanguages")
             LocalizationManager.resetForTesting(defaults: isolatedDefaults)
+            let hydratedLangExp = expectation(description: "hydrate AppleLanguages \(label)")
+            LocalizationManager.hydratePersistedLaunchPreferenceAsync(defaults: isolatedDefaults) { _ in
+                hydratedLangExp.fulfill()
+            }
+            wait(for: [hydratedLangExp], timeout: 2.0)
             let hostResourcesURL = Bundle(for: FeedbackMaterialWindow.self).bundleURL
                 .deletingLastPathComponent().appendingPathComponent("FluxMarkdown.app")
             LocalizationManager.resourceBundleProvider = { Bundle(url: hostResourcesURL) ?? Bundle(for: FeedbackMaterialWindow.self) }

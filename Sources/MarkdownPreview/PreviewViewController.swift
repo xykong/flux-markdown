@@ -620,7 +620,6 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 token.state = .released
                 if token.isReserve {
                     reserveActive = max(0, reserveActive - 1)
-                    reserveStalled += 1
                 } else {
                     totalActive = max(0, totalActive - 1)
                 }

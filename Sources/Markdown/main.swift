@@ -210,8 +210,10 @@ case .gui:
         preservePersistedOverride: !preference.hasAuthoritativeDiskSnapshot
     )
 
-    // Install the AppKit restore override before SwiftUI creates its application singleton.
+    // Install the AppKit restore override before SwiftUI creates its application singleton,
+    // and warm the restoration preference off-main under a bounded deadline (R55 Q-03).
     _ = LaunchRestorationApplication.shared
+    LaunchDocumentRestoration.hydrateAsync(in: .standard)
     var environment = DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: initialLanguage)
     environment["applicationLanguagesBeforeBootstrap"] = "unknown"
     preference.startDiagnosticSession(environment: environment)

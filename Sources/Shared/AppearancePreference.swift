@@ -144,6 +144,7 @@ public class AppearancePreference: ObservableObject {
     private let hostWindowFrameLock = NSLock()
     private var cachedHostWindowFrame: CGRect?
     private var hasCachedHostWindowFrame = false
+    private var hostWindowFrameDirty = false
     private var hostWindowFramePersistenceSeq: UInt64 = 0
     private var pendingHostWindowFrameWorkItem: DispatchWorkItem?
     private let hostWindowFrameIOQueue = DispatchQueue(label: "com.xykong.Markdown.HostWindowFrameIO", qos: .utility)
@@ -154,13 +155,14 @@ public class AppearancePreference: ObservableObject {
     public var hostWindowFrame: CGRect? {
         get {
             hostWindowFrameLock.lock()
-            if hasCachedHostWindowFrame {
+            if hasCachedHostWindowFrame || deferLocalStoreIO {
                 let value = cachedHostWindowFrame
                 hostWindowFrameLock.unlock()
                 return value
             }
             hostWindowFrameLock.unlock()
-            guard let dict = localStore.dictionary(forKey: hostWindowFrameKey) else { return nil }
+            let reader = localStoreDictionaryReaderForTesting ?? { self.localStore.dictionary(forKey: $0) }
+            guard let dict = reader(hostWindowFrameKey) else { return nil }
             let loaded = Self.hostWindowFrame(from: dict)
             hostWindowFrameLock.lock()
             if !hasCachedHostWindowFrame {
@@ -172,12 +174,13 @@ public class AppearancePreference: ObservableObject {
             return finalValue
         }
         set {
-            // R53 Host F-03: Keep the latest window frame in memory immediately and persist
+            // R53 Host F-03 & R55 Q-02: Keep the latest window frame in memory immediately and persist
             // coalesced updates on a debounced background queue so resize/move events never
             // stall AppKit event handling on synchronous UserDefaults writes.
             hostWindowFrameLock.lock()
             cachedHostWindowFrame = newValue
             hasCachedHostWindowFrame = true
+            hostWindowFrameDirty = true
             hostWindowFramePersistenceSeq &+= 1
             let capturedSeq = hostWindowFramePersistenceSeq
             pendingHostWindowFrameWorkItem?.cancel()
@@ -400,11 +403,22 @@ public class AppearancePreference: ObservableObject {
             if decodedSize.hadInvalidStoredValue && self.localStoreWriteObserverForTesting == nil {
                 self.localStore.removeObject(forKey: self.quickLookSizeKey)
             }
+            let decodedHostFrame = dictReader(self.hostWindowFrameKey).map { Self.hostWindowFrame(from: $0) }
             let rawZoom = doubleReader(self.zoomLevelKey)
             let validZoom = (rawZoom.isFinite && rawZoom >= 0.5 && rawZoom <= 3.0) ? rawZoom : 1.0
             let rawScrolls = (arrayReader(self.scrollPositionsKey) as? [[String: Any]]) ?? []
             let validScrolls = rawScrolls.compactMap { ScrollPosition(dict: $0) }
             let style = stringReader("AppleInterfaceStyle")
+            let rawAppleLanguages = LocalizationManager.appleLanguagesReaderForTesting?(self.localStore)
+                ?? self.localStore.stringArray(forKey: "AppleLanguages")
+            let hydratedLaunchLang = LocalizationManager.normalizeAppleLanguages(rawAppleLanguages)
+
+            self.hostWindowFrameLock.lock()
+            if !self.hostWindowFrameDirty {
+                self.cachedHostWindowFrame = decodedHostFrame
+                self.hasCachedHostWindowFrame = true
+            }
+            self.hostWindowFrameLock.unlock()
 
             self.localPrefsLock.lock()
             if !self.quickLookSizeDirty {
@@ -422,6 +436,15 @@ public class AppearancePreference: ObservableObject {
             self.cachedSystemStyle = style
             self.hasCachedSystemStyle = true
             self.localPrefsLock.unlock()
+
+            LocalizationManager.recordHydratedPersistedLaunchPreference(hydratedLaunchLang)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if !self.userEditedLanguageDuringBootstrap && !self.sharedStore.hasAuthoritativeDiskSnapshot {
+                    self.lastObservedLanguage = hydratedLaunchLang
+                    LocalizationManager.reconcileDeferredLaunchPreference(hydratedLaunchLang)
+                }
+            }
 
             guard claim() else { return }
             if let completion {
