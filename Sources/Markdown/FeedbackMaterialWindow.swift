@@ -5234,6 +5234,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// right before bounded revision/digest readback so tests can deterministically delay an earlier
     /// save's verification while a later save runs and fails (R46 Host F-04).
     var beforeZIPPostReleaseVerifyHookForTesting: ((URL) -> Void)?
+    /// Injectable timeout override for bounded post-publication ZIP readback verification (R54 Host F-02).
+    var zipPostPublishVerifyTimeoutForTesting: TimeInterval?
+    /// Injectable byte-reader hook for post-publication ZIP readback verification so tests can
+    /// deterministically simulate stalled volumes and verify monotonic timeout settlement (R54 Host F-02).
+    var zipPostPublishVerifyReaderForTesting: ((URL, @escaping () -> Bool) throws -> Data)?
+    /// Bounded physical worker admission pool capping stalled post-publication ZIP verification reads (R54 Host F-02).
+    private static let zipVerifyAdmissionPool = BoundedProbeAdmission(maxActive: 4, maxStalledTotal: 8)
 
     private let source = NSTextView()
     private let mode = NSPopUpButton()
@@ -10256,23 +10263,188 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         files.stringValue = ErrorFeedback.text("Selected resources:") + " " + (currentResources.isEmpty ? "0" : currentResources.map(\.lastPathComponent).joined(separator: ", "))
     }
 
-    private struct ZIPPostPublishVerificationError: Error {}
+    private enum PostPublishZIPVerifyOutcome: Equatable {
+        case verified
+        case mismatchOrUnavailable
+        case timedOut
+    }
 
-    /// R46 Host F-01: Verifies that a published ZIP file on disk still matches both the writer's
-    /// verified `FileRevisionSnapshot` (non-nil) and the exact staged SHA-256 digest within the
-    /// bounded archive limit, rejecting symlinks or concurrently replaced files.
+    private struct ZIPPostPublishVerificationError: Error {
+        let timedOut: Bool
+        init(timedOut: Bool = false) { self.timedOut = timedOut }
+        var reportedError: Error {
+            timedOut ? NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) : CocoaError(.fileReadCorruptFile)
+        }
+    }
+
+    /// R46 Host F-01 & R54 Host F-02: Verifies that a published ZIP file on disk still matches
+    /// both the writer's verified `FileRevisionSnapshot` (non-nil) and the exact staged SHA-256
+    /// digest within the bounded archive limit, cooperating with cancellation and optional test readers.
     private static func verifyPublishedZIPBytes(
         at url: URL,
         expectedDigest: String,
-        publishedRevision: BoundedFileReader.FileRevisionSnapshot?
+        publishedRevision: BoundedFileReader.FileRevisionSnapshot?,
+        shouldCancel: (() -> Bool)? = nil,
+        readerOverride: ((URL, @escaping () -> Bool) throws -> Data)? = nil
     ) -> Bool {
-        guard let publishedRevision,
-              let liveRev = PrivateFileWriter.lstatRevision(at: url),
-              liveRev == publishedRevision,
-              let bytes = try? BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true) else {
+        if shouldCancel?() == true { return false }
+        guard let publishedRevision else { return false }
+        guard let liveRev = PrivateFileWriter.lstatRevision(at: url),
+              liveRev == publishedRevision else {
             return false
         }
+        if shouldCancel?() == true { return false }
+        let bytes: Data
+        if let readerOverride {
+            guard let readBytes = try? readerOverride(url, { shouldCancel?() == true }) else {
+                return false
+            }
+            bytes = readBytes
+        } else {
+            guard let readBytes = try? BoundedFileReader.read(
+                url,
+                maxBytes: FeedbackAttachmentJob.maxArchiveBytes,
+                rejectSymlink: true,
+                shouldCancel: shouldCancel
+            ) else {
+                return false
+            }
+            bytes = readBytes
+        }
+        if shouldCancel?() == true { return false }
         return FeedbackAttachmentClient.digest(bytes) == expectedDigest
+    }
+
+    /// R54 Host F-02: Runs synchronous off-main post-publication ZIP verification under a shared
+    /// bounded admission ticket, cooperative cancellation token, and monotonic deadline.
+    private static func verifyPublishedZIPBytesSyncBounded(
+        at url: URL,
+        expectedDigest: String,
+        publishedRevision: BoundedFileReader.FileRevisionSnapshot?,
+        timeout: TimeInterval,
+        shouldCancel: (() -> Bool)? = nil,
+        readerOverride: ((URL, @escaping () -> Bool) throws -> Data)? = nil
+    ) -> PostPublishZIPVerifyOutcome {
+        let effectiveTimeout = max(0.02, timeout)
+        let pathKey = url.standardizedFileURL.path
+        guard let ticket = zipVerifyAdmissionPool.tryAcquire(pathKey: pathKey) else {
+            return .timedOut
+        }
+        let cancelToken = MaterialReadCancelFlag()
+        let outcomeLock = NSLock()
+        var workerOutcome: PostPublishZIPVerifyOutcome = .mismatchOrUnavailable
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                ticket.finishPhysicalWork()
+                sem.signal()
+            }
+            let verified = Self.verifyPublishedZIPBytes(
+                at: url,
+                expectedDigest: expectedDigest,
+                publishedRevision: publishedRevision,
+                shouldCancel: { cancelToken.isCancelled || (shouldCancel?() == true) },
+                readerOverride: readerOverride
+            )
+            outcomeLock.lock()
+            workerOutcome = verified ? .verified : .mismatchOrUnavailable
+            outcomeLock.unlock()
+        }
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(effectiveTimeout * 1_000_000_000)
+        while true {
+            if shouldCancel?() == true {
+                cancelToken.cancel()
+                ticket.markTimedOut()
+                return .timedOut
+            }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= deadlineNs {
+                cancelToken.cancel()
+                ticket.markTimedOut()
+                return .timedOut
+            }
+            let remainingNs = deadlineNs - nowNs
+            let sliceNs = min(remainingNs, 50_000_000)
+            if sem.wait(timeout: DispatchTime(uptimeNanoseconds: nowNs &+ sliceNs)) == .success {
+                outcomeLock.lock()
+                let resolved = workerOutcome
+                outcomeLock.unlock()
+                return resolved
+            }
+        }
+    }
+
+    /// R54 Host F-02: Runs detached post-release ZIP verification asynchronously with a monotonic
+    /// deadline, cooperative cancellation token, bounded worker admission, and single-settlement
+    /// guarantee so a hung volume always settles the verification ticket once and restores recovery UI.
+    private static func verifyPublishedZIPBytesAsync(
+        at url: URL,
+        expectedDigest: String,
+        publishedRevision: BoundedFileReader.FileRevisionSnapshot?,
+        timeout: TimeInterval,
+        beforeVerifyHook: ((URL) -> Void)? = nil,
+        readerOverride: ((URL, @escaping () -> Bool) throws -> Data)? = nil,
+        completionOnMain: @escaping (PostPublishZIPVerifyOutcome) -> Void
+    ) {
+        let effectiveTimeout = max(0.02, timeout)
+        let pathKey = url.standardizedFileURL.path
+        guard let ticket = zipVerifyAdmissionPool.tryAcquire(pathKey: pathKey) else {
+            DispatchQueue.main.async {
+                completionOnMain(.timedOut)
+            }
+            return
+        }
+        let cancelToken = MaterialReadCancelFlag()
+        let settleLock = NSLock()
+        var settled = false
+        var watchdog: DispatchWorkItem?
+        let settleOnceOnMain: (PostPublishZIPVerifyOutcome, Bool) -> Void = { outcome, fromTimeout in
+            settleLock.lock()
+            if settled {
+                settleLock.unlock()
+                return
+            }
+            settled = true
+            let pendingWatchdog = watchdog
+            watchdog = nil
+            settleLock.unlock()
+            if fromTimeout {
+                cancelToken.cancel()
+                ticket.markTimedOut()
+            } else {
+                pendingWatchdog?.cancel()
+            }
+            if Thread.isMainThread {
+                completionOnMain(outcome)
+            } else {
+                DispatchQueue.main.async {
+                    completionOnMain(outcome)
+                }
+            }
+        }
+
+        let timerWork = DispatchWorkItem {
+            settleOnceOnMain(.timedOut, true)
+        }
+        settleLock.lock()
+        watchdog = timerWork
+        settleLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveTimeout, execute: timerWork)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { ticket.finishPhysicalWork() }
+            beforeVerifyHook?(url)
+            if cancelToken.isCancelled { return }
+            let verified = Self.verifyPublishedZIPBytes(
+                at: url,
+                expectedDigest: expectedDigest,
+                publishedRevision: publishedRevision,
+                shouldCancel: { cancelToken.isCancelled },
+                readerOverride: readerOverride
+            )
+            if cancelToken.isCancelled { return }
+            settleOnceOnMain(verified ? .verified : .mismatchOrUnavailable, false)
+        }
     }
 
     /// Runs frozen package preparation and ZIP compression off the main thread, guarded by revision,
@@ -10309,6 +10481,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let detachedPresenter = detachedZIPSaveFailurePresenterForTesting
         let afterReleaseHook = afterZIPPublicationReleaseForTesting
         let beforePostReleaseVerify = beforeZIPPostReleaseVerifyHookForTesting
+        let postPublishVerifyTimeout = max(0.02, zipPostPublishVerifyTimeoutForTesting ?? Self.busyOperationTimeout)
+        let postPublishVerifyReader = zipPostPublishVerifyReaderForTesting
         let zipReplaceConfirm = zipReplaceConfirmationProviderForTesting
         weak let hostWindow = self.window
         let detachedRetryDestProvider = Self.detachedZIPRetryDestinationProviderForTesting
@@ -10388,14 +10562,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             destinationExpectation: resolvedExp,
                             selfPublishedRevision: selfPubRev
                         )
-                        guard Self.verifyPublishedZIPBytes(
+                        let retryVerifyOutcome = Self.verifyPublishedZIPBytesSyncBounded(
                             at: retryURL,
                             expectedDigest: writeOutput.digest,
-                            publishedRevision: writeOutput.publishedRevision
-                        ) else {
+                            publishedRevision: writeOutput.publishedRevision,
+                            timeout: postPublishVerifyTimeout,
+                            shouldCancel: isSuperseded,
+                            readerOverride: postPublishVerifyReader
+                        )
+                        switch retryVerifyOutcome {
+                        case .verified:
+                            return writeOutput.publishedRevision
+                        case .timedOut:
+                            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                        case .mismatchOrUnavailable:
                             throw CocoaError(.fileReadCorruptFile)
                         }
-                        return writeOutput.publishedRevision
                     }
                     switch retryResult {
                     case .success(let publishedRev):
@@ -10530,16 +10712,27 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     publishedRevision = writeOutput.publishedRevision
                 }
                 arbiter.markCommitted()
-                // R46 Host F-01: Verify post-publication file revision and bounded SHA-256 BEFORE
-                // settling DestinationPublicationQueue so Quit never accepts a replaced/missing ZIP.
+                // R46 Host F-01 & R54 Host F-02: Verify post-publication file revision and bounded
+                // SHA-256 under a monotonic deadline BEFORE settling DestinationPublicationQueue so
+                // Quit never accepts a replaced/missing ZIP and hung volumes cannot block indefinitely.
                 let needsPreReleaseVerify = (customWriter == nil && customWriterWithDigest == nil) || publishedRevision != nil
-                if needsPreReleaseVerify,
-                   !Self.verifyPublishedZIPBytes(
-                       at: url,
-                       expectedDigest: stagedDigest,
-                       publishedRevision: publishedRevision
-                   ) {
-                    throw ZIPPostPublishVerificationError()
+                if needsPreReleaseVerify {
+                    let preReleaseOutcome = Self.verifyPublishedZIPBytesSyncBounded(
+                        at: url,
+                        expectedDigest: stagedDigest,
+                        publishedRevision: publishedRevision,
+                        timeout: postPublishVerifyTimeout,
+                        shouldCancel: { arbiter.isCancelled || isSuperseded() },
+                        readerOverride: postPublishVerifyReader
+                    )
+                    switch preReleaseOutcome {
+                    case .verified:
+                        break
+                    case .timedOut:
+                        throw ZIPPostPublishVerificationError(timedOut: true)
+                    case .mismatchOrUnavailable:
+                        throw ZIPPostPublishVerificationError(timedOut: false)
+                    }
                 }
                 return (url, stagedDigest, publishedRevision)
             }
@@ -10566,28 +10759,30 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 releaseQueue(.failed, nil)
             }
             let runDetachedPostReleaseVerification: ((url: URL, digest: String, publishedRevision: BoundedFileReader.FileRevisionSnapshot?), DestinationPublicationQueue.Ticket, (() -> Void)?) -> Void = { saved, verifyTicket, onVerifiedOnMain in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    beforePostReleaseVerify?(saved.url)
-                    let verified = Self.verifyPublishedZIPBytes(
-                        at: saved.url,
-                        expectedDigest: saved.digest,
-                        publishedRevision: saved.publishedRevision
-                    )
-                    DispatchQueue.main.async {
-                        defer {
-                            DestinationPublicationQueue.shared.finishExternalConfirmedWrite(
-                                verifyTicket,
-                                succeeded: verified
-                            )
-                        }
-                        if verified {
-                            onVerifiedOnMain?()
-                            completion?(.success(saved.url))
-                        } else {
-                            let corruptErr = CocoaError(.fileReadCorruptFile)
-                            presentDetachedZIPFailure(corruptErr, destination: saved.url, stage: "material-zip-verify")
-                            completion?(.failure(corruptErr))
-                        }
+                Self.verifyPublishedZIPBytesAsync(
+                    at: saved.url,
+                    expectedDigest: saved.digest,
+                    publishedRevision: saved.publishedRevision,
+                    timeout: postPublishVerifyTimeout,
+                    beforeVerifyHook: beforePostReleaseVerify,
+                    readerOverride: postPublishVerifyReader
+                ) { outcome in
+                    let verified = (outcome == .verified)
+                    defer {
+                        DestinationPublicationQueue.shared.finishExternalConfirmedWrite(
+                            verifyTicket,
+                            succeeded: verified
+                        )
+                    }
+                    if verified {
+                        onVerifiedOnMain?()
+                        completion?(.success(saved.url))
+                    } else {
+                        let verifyErr: Error = (outcome == .timedOut)
+                            ? NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                            : CocoaError(.fileReadCorruptFile)
+                        presentDetachedZIPFailure(verifyErr, destination: saved.url, stage: "material-zip-verify")
+                        completion?(.failure(verifyErr))
                     }
                 }
             }
@@ -10606,10 +10801,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     if case .failure(let writeError) = result,
                        !(writeError is CancellationError),
                        !(writeError is DestinationSupersededError) {
-                        let reportedError: Error = (writeError is ZIPPostPublishVerificationError)
-                            ? CocoaError(.fileReadCorruptFile)
-                            : writeError
-                        let stage = (writeError is ZIPPostPublishVerificationError) ? "material-zip-verify" : "material-package"
+                        let verifyErr = writeError as? ZIPPostPublishVerificationError
+                        let reportedError: Error = verifyErr?.reportedError ?? writeError
+                        let stage = (verifyErr != nil) ? "material-zip-verify" : "material-package"
                         presentDetachedZIPFailure(reportedError, destination: url, stage: stage)
                         completion?(.failure(reportedError))
                         return
@@ -10657,10 +10851,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         if let verifyTicket = postReleaseVerifyTicket {
                             DestinationPublicationQueue.shared.finishExternalConfirmedWrite(verifyTicket, succeeded: false)
                         }
-                        let reportedError: Error = (writeError is ZIPPostPublishVerificationError)
-                            ? CocoaError(.fileReadCorruptFile)
-                            : writeError
-                        let stage = (writeError is ZIPPostPublishVerificationError) ? "material-zip-verify" : "material-package"
+                        let verifyErr = writeError as? ZIPPostPublishVerificationError
+                        let reportedError: Error = verifyErr?.reportedError ?? writeError
+                        let stage = (verifyErr != nil) ? "material-zip-verify" : "material-package"
                         self.updateActionAvailability()
                         presentDetachedZIPFailure(reportedError, destination: url, stage: stage)
                         completion?(.failure(reportedError))
@@ -10713,90 +10906,105 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.packageSelectionRevision = 0
                     self.setStatus(.key("Preparing ZIP…"))
                     self.updateActionAvailability()
-                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                        beforePostReleaseVerify?(savedURL)
-                        let verified = Self.verifyPublishedZIPBytes(
-                            at: savedURL,
-                            expectedDigest: expectedDigest,
-                            publishedRevision: expectedRev
-                        )
-                        DispatchQueue.main.async {
-                            defer {
-                                DestinationPublicationQueue.shared.finishExternalConfirmedWrite(
-                                    verifyTicket,
-                                    succeeded: verified
+                    Self.verifyPublishedZIPBytesAsync(
+                        at: savedURL,
+                        expectedDigest: expectedDigest,
+                        publishedRevision: expectedRev,
+                        timeout: postPublishVerifyTimeout,
+                        beforeVerifyHook: beforePostReleaseVerify,
+                        readerOverride: postPublishVerifyReader
+                    ) { [weak self] outcome in
+                        let verified = (outcome == .verified)
+                        let verifyError: Error = (outcome == .timedOut)
+                            ? NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                            : CocoaError(.fileReadCorruptFile)
+                        defer {
+                            DestinationPublicationQueue.shared.finishExternalConfirmedWrite(
+                                verifyTicket,
+                                succeeded: verified
+                            )
+                        }
+                        guard let self else {
+                            if !verified {
+                                presentDetachedZIPFailure(
+                                    verifyError,
+                                    destination: savedURL,
+                                    stage: "material-zip-verify"
                                 )
                             }
-                            guard let self else {
-                                if !verified {
-                                    presentDetachedZIPFailure(
-                                        CocoaError(.fileReadCorruptFile),
-                                        destination: savedURL,
-                                        stage: "material-zip-verify"
-                                    )
-                                }
-                                completion?(verified ? .success(savedURL) : .failure(CocoaError(.fileReadCorruptFile)))
-                                return
-                            }
-                            guard !self.isClosed,
-                                  self.zipVerificationOperationID == capturedVerifyID,
-                                  self.zipOperationRevision == capturedOpRev,
-                                  self.operationFailureRevision == capturedFailureRev,
-                                  self.resourceSelectionRevision == targetSelectionRev else {
-                                if !verified {
-                                    self.revokeDurableCoverage(forDestination: savedURL)
-                                    presentDetachedZIPFailure(
-                                        CocoaError(.fileReadCorruptFile),
-                                        destination: savedURL,
-                                        stage: "material-zip-verify"
-                                    )
-                                }
-                                completion?(verified ? .success(savedURL) : .failure(CocoaError(.fileReadCorruptFile)))
-                                return
-                            }
-                            if verified {
-                                self.packageURL = savedURL
-                                self.packageDigestSHA256 = expectedDigest
-                                self.packageSelectionRevision = targetSelectionRev
-                                self.clearOperationFailure()
-                                self.setStatus(.key("ZIP prepared locally. Attach it on GitHub; it has not been uploaded.", tone: .success))
-                                if !savedSlotText.isEmpty {
-                                    self.recordDurableCoverage(
-                                        forText: savedSlotText,
-                                        at: savedURL,
-                                        fileRevision: expectedRev,
-                                        archiveDigestSHA256: expectedDigest,
-                                        expectedPlainTextByteCount: nil,
-                                        requiresDiskSurvivalCheck: true
-                                    )
-                                }
-                                self.updateActionAvailability()
-                                completion?(.success(savedURL))
-                            } else {
-                                self.packageURL = nil
-                                self.packageDigestSHA256 = nil
-                                self.packageSelectionRevision = 0
+                            completion?(verified ? .success(savedURL) : .failure(verifyError))
+                            return
+                        }
+                        guard !self.isClosed,
+                              self.zipVerificationOperationID == capturedVerifyID,
+                              self.zipOperationRevision == capturedOpRev,
+                              self.operationFailureRevision == capturedFailureRev,
+                              self.resourceSelectionRevision == targetSelectionRev else {
+                            if !verified {
                                 self.revokeDurableCoverage(forDestination: savedURL)
-                                self.setStatus(.key("The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it.", tone: .error))
-                                self.recordOperationFailure(
-                                    ErrorFeedback.capture(.fileRead, reason: .invalidInput, stage: "material-zip-verify", useCachedPreferences: true)
+                                presentDetachedZIPFailure(
+                                    verifyError,
+                                    destination: savedURL,
+                                    stage: "material-zip-verify"
                                 )
-                                self.updateActionAvailability()
-                                completion?(.failure(CocoaError(.fileReadCorruptFile)))
                             }
+                            completion?(verified ? .success(savedURL) : .failure(verifyError))
+                            return
+                        }
+                        if verified {
+                            self.packageURL = savedURL
+                            self.packageDigestSHA256 = expectedDigest
+                            self.packageSelectionRevision = targetSelectionRev
+                            self.clearOperationFailure()
+                            self.setStatus(.key("ZIP prepared locally. Attach it on GitHub; it has not been uploaded.", tone: .success))
+                            if !savedSlotText.isEmpty {
+                                self.recordDurableCoverage(
+                                    forText: savedSlotText,
+                                    at: savedURL,
+                                    fileRevision: expectedRev,
+                                    archiveDigestSHA256: expectedDigest,
+                                    expectedPlainTextByteCount: nil,
+                                    requiresDiskSurvivalCheck: true
+                                )
+                            }
+                            self.updateActionAvailability()
+                            completion?(.success(savedURL))
+                        } else {
+                            self.packageURL = nil
+                            self.packageDigestSHA256 = nil
+                            self.packageSelectionRevision = 0
+                            self.revokeDurableCoverage(forDestination: savedURL)
+                            self.setStatus(.key("The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it.", tone: .error))
+                            self.recordOperationFailure(
+                                ErrorFeedback.capture(
+                                    .fileRead,
+                                    error: (outcome == .timedOut) ? verifyError : nil,
+                                    reason: (outcome == .timedOut) ? .operationFailed : .invalidInput,
+                                    stage: "material-zip-verify",
+                                    useCachedPreferences: true
+                                )
+                            )
+                            self.updateActionAvailability()
+                            completion?(.failure(verifyError))
                         }
                     }
-                case .failure(is ZIPPostPublishVerificationError):
+                case .failure(let verifyErr as ZIPPostPublishVerificationError):
                     self.packageURL = nil
                     self.packageDigestSHA256 = nil
                     self.packageSelectionRevision = 0
                     self.revokeDurableCoverage(forDestination: url)
                     self.setStatus(.key("The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it.", tone: .error))
                     self.recordOperationFailure(
-                        ErrorFeedback.capture(.fileRead, reason: .invalidInput, stage: "material-zip-verify", useCachedPreferences: true)
+                        ErrorFeedback.capture(
+                            .fileRead,
+                            error: verifyErr.timedOut ? verifyErr.reportedError : nil,
+                            reason: verifyErr.timedOut ? .operationFailed : .invalidInput,
+                            stage: "material-zip-verify",
+                            useCachedPreferences: true
+                        )
                     )
                     self.updateActionAvailability()
-                    completion?(.failure(CocoaError(.fileReadCorruptFile)))
+                    completion?(.failure(verifyErr.reportedError))
                 case .failure(is DestinationSupersededError):
                     // Another window took ownership of the destination while this window's operation stayed
                     // current: clear the Preparing status with an explicit terminal superseded message (H12-24).

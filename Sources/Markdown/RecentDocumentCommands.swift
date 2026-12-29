@@ -129,7 +129,7 @@ struct RecentDocumentCommands: Commands {
         let activationSeq = sequencer.nextActivationSequence()
         let arrivalSeq = DocumentPositionStore.nextArrivalSequence()
         let requestedPath = url.standardizedFileURL.path
-        AppDelegate.recordRequestedURLArrival(arrivalSeq, for: requestedPath)
+        let arrivalLease = AppDelegate.beginRequestedURLArrival(arrivalSeq, for: requestedPath)
 
         func isCurrent() -> Bool {
             sequencer.isActivationCurrent(activationSeq)
@@ -151,10 +151,12 @@ struct RecentDocumentCommands: Commands {
             switch result {
             case .failure(let error):
                 guard isCurrent() else {
+                    arrivalLease.finish()
                     onSuperseded?()
                     return
                 }
                 captureFailure(error, url) { incident in
+                    defer { arrivalLease.finish() }
                     guard isCurrent() else {
                         onSuperseded?()
                         return
@@ -163,17 +165,20 @@ struct RecentDocumentCommands: Commands {
                 }
             case .success(let resolvedURL):
                 guard isCurrent() else {
+                    arrivalLease.finish()
                     onSuperseded?()
                     return
                 }
                 openDocument(resolvedURL) { _, _, error in
                     DispatchQueue.main.async {
                         guard isCurrent() else {
+                            arrivalLease.finish()
                             onSuperseded?()
                             return
                         }
                         if let error {
                             captureFailure(error, resolvedURL) { incident in
+                                defer { arrivalLease.finish() }
                                 guard isCurrent() else {
                                     onSuperseded?()
                                     return
@@ -181,6 +186,7 @@ struct RecentDocumentCommands: Commands {
                                 presentRecovery(incident, resolvedURL)
                             }
                         } else {
+                            defer { arrivalLease.finish() }
                             commitHistory(resolvedURL, resolvedURL != url ? url : nil)
                         }
                     }

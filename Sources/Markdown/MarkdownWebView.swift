@@ -7320,11 +7320,12 @@ struct MarkdownWebView: NSViewRepresentable {
                         // supersedes an earlier slow callback for the same requested path!
                         let requestedTargetPath = targetURL.standardizedFileURL.path
                         self.beginLinkClickSequence(clickArrivalSeq, for: targetURL)
-                        AppDelegate.recordRequestedURLArrival(clickArrivalSeq, for: requestedTargetPath)
+                        let requestedArrivalLease = AppDelegate.beginRequestedURLArrival(clickArrivalSeq, for: requestedTargetPath)
                         var didFinishClickTrack = false
                         let finishClickTrack: () -> Void = { [weak self] in
                             guard !didFinishClickTrack else { return }
                             didFinishClickTrack = true
+                            requestedArrivalLease.finish()
                             self?.endLinkClickSequence(for: targetURL)
                         }
                         // Avoid synchronous symlink resolution on the main thread: use cached origin canonical

@@ -188,35 +188,104 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// arrival sequences so a late resolution failure never covers a newer successful open (H29-18).
     private static let openRequestSequenceLock = NSLock()
     private static var latestArrivalSequenceByRequestedPath: [String: UInt64] = [:]
+    private static var inFlightCountByRequestedPath: [String: Int] = [:]
     private static var requestedPathOrder: [String] = []
+    private static let maxIdleRequestedPathEntries = 256
+
+    /// One-shot ref-counted lease pinning a requested path's high-water arrival sequence for as
+    /// long as any resolution or open callback for that path remains unresolved (R54 Host F-01).
+    internal final class RequestedURLArrivalLease: @unchecked Sendable {
+        private let requestedPath: String
+        private let stateLock = NSLock()
+        private var finished = false
+
+        fileprivate init(requestedPath: String) {
+            self.requestedPath = requestedPath
+        }
+
+        func finish() {
+            stateLock.lock()
+            if finished {
+                stateLock.unlock()
+                return
+            }
+            finished = true
+            stateLock.unlock()
+            AppDelegate.endRequestedURLArrival(for: requestedPath)
+        }
+
+        deinit {
+            finish()
+        }
+    }
 
     internal static func resetRequestedURLOpenSequencesForTesting() {
         openRequestSequenceLock.withLock {
             latestArrivalSequenceByRequestedPath.removeAll()
+            inFlightCountByRequestedPath.removeAll()
             requestedPathOrder.removeAll()
         }
     }
 
-    internal static func recordRequestedURLArrival(_ sequence: UInt64, for requestedPath: String) {
+    internal static func inFlightRequestedPathCountForTesting(for requestedPath: String) -> Int {
+        openRequestSequenceLock.withLock {
+            inFlightCountByRequestedPath[requestedPath] ?? 0
+        }
+    }
+
+    internal static func requestedPathSequenceCountForTesting() -> Int {
+        openRequestSequenceLock.withLock {
+            latestArrivalSequenceByRequestedPath.count
+        }
+    }
+
+    private static func evictExcessIdleRequestedPathsLocked() {
+        var idx = 0
+        while requestedPathOrder.count > maxIdleRequestedPathEntries && idx < requestedPathOrder.count {
+            let candidate = requestedPathOrder[idx]
+            if inFlightCountByRequestedPath[candidate, default: 0] == 0 {
+                requestedPathOrder.remove(at: idx)
+                latestArrivalSequenceByRequestedPath.removeValue(forKey: candidate)
+            } else {
+                idx += 1
+            }
+        }
+    }
+
+    internal static func beginRequestedURLArrival(_ sequence: UInt64, for requestedPath: String) -> RequestedURLArrivalLease {
         openRequestSequenceLock.withLock {
             let current = latestArrivalSequenceByRequestedPath[requestedPath] ?? 0
             if sequence >= current {
                 latestArrivalSequenceByRequestedPath[requestedPath] = sequence
             }
+            inFlightCountByRequestedPath[requestedPath, default: 0] += 1
             if let existingIdx = requestedPathOrder.firstIndex(of: requestedPath) {
                 requestedPathOrder.remove(at: existingIdx)
             }
             requestedPathOrder.append(requestedPath)
-            while requestedPathOrder.count > 256 {
-                let oldest = requestedPathOrder.removeFirst()
-                latestArrivalSequenceByRequestedPath.removeValue(forKey: oldest)
+            evictExcessIdleRequestedPathsLocked()
+        }
+        return RequestedURLArrivalLease(requestedPath: requestedPath)
+    }
+
+    private static func endRequestedURLArrival(for requestedPath: String) {
+        openRequestSequenceLock.withLock {
+            let remaining = (inFlightCountByRequestedPath[requestedPath] ?? 0) - 1
+            if remaining <= 0 {
+                inFlightCountByRequestedPath.removeValue(forKey: requestedPath)
+            } else {
+                inFlightCountByRequestedPath[requestedPath] = remaining
             }
+            evictExcessIdleRequestedPathsLocked()
         }
     }
 
     static func isRequestedURLArrivalCurrent(_ sequence: UInt64, for requestedPath: String) -> Bool {
         openRequestSequenceLock.withLock {
-            sequence >= (latestArrivalSequenceByRequestedPath[requestedPath] ?? 0)
+            guard let latest = latestArrivalSequenceByRequestedPath[requestedPath] else {
+                return false
+            }
+            return sequence >= latest
         }
     }
 
@@ -237,7 +306,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     ) {
         let arrivalSeq = DocumentPositionStore.nextArrivalSequence()
         let requestedPath = request.fileURL.standardizedFileURL.path
-        Self.recordRequestedURLArrival(arrivalSeq, for: requestedPath)
+        let arrivalLease = Self.beginRequestedURLArrival(arrivalSeq, for: requestedPath)
         nextURLEventArrivalSequence = arrivalSeq
         os_log("Document URL request received; seq=%llu position=%{public}@ placement=%{public}d", type: .info,
                arrivalSeq, request.position == nil ? "none" : "explicit", request.windowPlacement == nil ? 0 : 1)
@@ -251,10 +320,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // AND immediately before presenting so a late resolution error never covers a newer
                 // successful open for the same file URL, while preserving errors for distinct files!
                 guard Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath) else {
+                    arrivalLease.finish()
                     onSuperseded?()
                     return
                 }
                 DocumentOpenSupport.captureOpenFailureAsync(error, for: request.fileURL) { incident in
+                    defer { arrivalLease.finish() }
                     guard Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath) else {
                         onSuperseded?()
                         return
@@ -275,6 +346,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // A -> B) never overtakes a newer open for the same symlink while unrelated paths
                 // remain completely independent.
                 guard Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath) else {
+                    arrivalLease.finish()
                     onSuperseded?()
                     return
                 }
@@ -294,6 +366,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     searchStore: searchStore,
                     placementStore: placementStore
                 ) else {
+                    arrivalLease.finish()
                     onSuperseded?()
                     return
                 }
@@ -317,10 +390,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                 searchStore: searchStore,
                                 placementStore: placementStore
                             ) else {
+                                arrivalLease.finish()
                                 onSuperseded?()
                                 return
                             }
                             DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
+                                defer { arrivalLease.finish() }
                                 guard Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath),
                                       Self.isDocumentOpenArrivalCurrent(
                                     arrivalSeq,
@@ -343,6 +418,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             }
                             return
                         }
+                        defer { arrivalLease.finish() }
                         let stillCurrent = Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath)
                             && Self.isDocumentOpenArrivalCurrent(
                                 arrivalSeq,
@@ -404,8 +480,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         placementStore: DocumentWindowPlacementStore = .shared
     ) -> AcceptedDocumentOpenIntents? {
         openRequestSequenceLock.withLock {
-            if let requestedPath, arrivalSequence < (latestArrivalSequenceByRequestedPath[requestedPath] ?? 0) {
-                return nil
+            if let requestedPath {
+                guard let latest = latestArrivalSequenceByRequestedPath[requestedPath],
+                      arrivalSequence >= latest else {
+                    return nil
+                }
             }
             guard positionStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath),
                   searchStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath),
