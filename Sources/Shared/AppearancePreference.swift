@@ -196,6 +196,11 @@ public class AppearancePreference: ObservableObject {
                 pendingHostWindowFrameWorkItem = nil
             }
             hostWindowFrameLock.unlock()
+            if wroteLocalStore {
+                localPrefsLock.lock()
+                localStoreSyncPendingSeq &+= 1
+                localPrefsLock.unlock()
+            }
         } else {
             recordSyncOutcome(false)
         }
@@ -296,10 +301,17 @@ public class AppearancePreference: ObservableObject {
     private var pendingZoomLevelWork: DispatchWorkItem?
     private var cachedScrollPositions: [ScrollPosition] = []
     private var hasCachedScrollPositions = false
+    private var hasHydratedScrollPositionsFromDefaults = false
     private var scrollPositionsDirty = false
+    private var scrollPositionsClearedBeforeHydration = false
     private var scrollPositionsWriteSeq: UInt64 = 0
     private var scrollPositionsPersistedSeq: UInt64 = 0
     private var pendingScrollPositionsWork: DispatchWorkItem?
+    /// R59 Q-F04: Track local UserDefaults synchronization durability separately from handing
+    /// values to `localStore.set(...)` so a failed `synchronize()` stays pending and actually
+    /// retries on Retry instead of clearing the incident without re-synchronizing.
+    private var localStoreSyncPendingSeq: UInt64 = 0
+    private var localStoreSyncedSeq: UInt64 = 0
     private var cachedSystemStyle: String?
     private var hasCachedSystemStyle = false
     internal var localPrefsDebounceForTesting: TimeInterval?
@@ -363,6 +375,9 @@ public class AppearancePreference: ObservableObject {
         if quickLookSizeWriteSeq == currentSeq {
             pendingQuickLookSizeWork = nil
         }
+        if wroteLocalStore {
+            localStoreSyncPendingSeq &+= 1
+        }
         localPrefsLock.unlock()
         return wroteLocalStore
     }
@@ -399,6 +414,9 @@ public class AppearancePreference: ObservableObject {
         }
         if zoomLevelWriteSeq == currentSeq {
             pendingZoomLevelWork = nil
+        }
+        if wroteLocalStore {
+            localStoreSyncPendingSeq &+= 1
         }
         localPrefsLock.unlock()
         return wroteLocalStore
@@ -446,6 +464,9 @@ public class AppearancePreference: ObservableObject {
         }
         if scrollPositionsWriteSeq == currentSeq {
             pendingScrollPositionsWork = nil
+        }
+        if wroteLocalStore {
+            localStoreSyncPendingSeq &+= 1
         }
         localPrefsLock.unlock()
         return wroteLocalStore
@@ -547,6 +568,7 @@ public class AppearancePreference: ObservableObject {
             }
             self.hostWindowFrameLock.unlock()
 
+            var mergedScrollsToPersist: [ScrollPosition]?
             self.localPrefsLock.lock()
             if !self.quickLookSizeDirty {
                 self.cachedQuickLookSize = decodedSize.size
@@ -556,13 +578,29 @@ public class AppearancePreference: ObservableObject {
                 self.cachedZoomLevel = validZoom
                 self.hasCachedZoomLevel = true
             }
-            if !self.scrollPositionsDirty {
+            self.hasHydratedScrollPositionsFromDefaults = true
+            if self.scrollPositionsClearedBeforeHydration {
+                self.hasCachedScrollPositions = true
+            } else if !self.scrollPositionsDirty {
                 self.cachedScrollPositions = validScrolls
                 self.hasCachedScrollPositions = true
+            } else if !validScrolls.isEmpty {
+                // R59 Q-F12: Merge locally touched Quick Look scroll positions ahead of untouched
+                // hydrated entries and persist the merged list so closing one preview during slow
+                // hydration never wipes legacy scroll positions for all other documents.
+                let localEntries = self.cachedScrollPositions
+                let touchedPaths = Set(localEntries.map(\.path))
+                let merged = Array((localEntries + validScrolls.filter { !touchedPaths.contains($0.path) }).prefix(self.maxScrollPositions))
+                self.cachedScrollPositions = merged
+                self.hasCachedScrollPositions = true
+                mergedScrollsToPersist = merged
             }
             self.cachedSystemStyle = style
             self.hasCachedSystemStyle = true
             self.localPrefsLock.unlock()
+            if let mergedScrollsToPersist {
+                self.scheduleLocalScrollPositionsWrite(mergedScrollsToPersist)
+            }
 
             LocalizationManager.recordHydratedPersistedLaunchPreference(hydratedLaunchLang, defaults: self.localStore)
             DispatchQueue.main.async { [weak self] in
@@ -885,24 +923,30 @@ public class AppearancePreference: ObservableObject {
     /// R58 Q-02: Tracks whether authoritative shared bootstrap supplied an explicit non-system
     /// language override vs defaulted to `"system"` while `AppleLanguages` hydration was still pending.
     private var sharedBootstrapHadExplicitLanguageOverride = false
+    private var sharedBootstrapHadExplicitLanguageKey = false
     private var pendingDeferredAppleLanguagesReconciliation = false
+    private var reconciledLanguageFromAbsentSharedKey: String?
     internal var onAsyncHostBootstrapAppliedForTesting: ((_ snapshot: [String: Any], _ revision: UInt64) -> Void)?
 
     /// Reconciles a late off-main `AppleLanguages` read without losing a persisted launch override
-    /// when the shared preference store arrived earlier with no explicit non-`"system"` language (R58 Q-02).
+    /// when the shared preference store arrived earlier with an ABSENT `uiLanguage` key (R58 Q-02, R59 Q-F13).
+    /// An explicit shared `uiLanguage = "system"` key always wins identically regardless of read order.
     private func reconcileLateHydratedLaunchLanguage(_ hydratedLaunchLang: String) {
         guard !self.userEditedLanguageDuringBootstrap,
-              !self.sharedBootstrapHadExplicitLanguageOverride else { return }
+              !self.sharedBootstrapHadExplicitLanguageOverride,
+              !self.sharedBootstrapHadExplicitLanguageKey else { return }
         if !self.sharedStore.hasAuthoritativeDiskSnapshot {
             self.lastObservedLanguage = hydratedLaunchLang
             LocalizationManager.reconcileDeferredLaunchPreference(hydratedLaunchLang, defaults: self.localStore)
         } else if self.pendingDeferredAppleLanguagesReconciliation {
             self.pendingDeferredAppleLanguagesReconciliation = false
             if hydratedLaunchLang != "system" {
+                self.reconciledLanguageFromAbsentSharedKey = hydratedLaunchLang
                 self.lastObservedLanguage = hydratedLaunchLang
                 LocalizationManager.reconcileDeferredLaunchPreference(hydratedLaunchLang, defaults: self.localStore)
                 self.objectWillChange.send()
             } else {
+                self.reconciledLanguageFromAbsentSharedKey = nil
                 self.lastObservedLanguage = "system"
                 self.applyLocalLanguage("system")
             }
@@ -1055,12 +1099,14 @@ public class AppearancePreference: ObservableObject {
     init(sharedStore: SharedPreferenceStore, localStore: UserDefaults, migrateFromAppGroup: Bool,
          history: SettingsHistoryStore? = nil, reportSaveFailures: Bool = true,
          useCachedInitialRead: Bool = false, deferHostBootstrap: Bool = false,
-         deferLocalStoreIO: Bool? = nil) {
+         deferLocalStoreIO: Bool? = nil,
+         localStoreArrayReaderForTesting: ((String) -> [Any]?)? = nil) {
         self.sharedStore = sharedStore
         self.localStore = localStore
         self.history = history
         self.reportSaveFailures = reportSaveFailures
         self.deferLocalStoreIO = deferLocalStoreIO ?? (useCachedInitialRead || deferHostBootstrap)
+        self.localStoreArrayReaderForTesting = localStoreArrayReaderForTesting
 
         // Migrate preferences from pre-Tahoe App Group UserDefaults on first launch (synchronous
         // only for explicit non-deferred test/CLI initializers).
@@ -1150,18 +1196,20 @@ public class AppearancePreference: ObservableObject {
             if isAuthoritative {
                 let rawSharedLang = effectiveSnapshot[self.uiLanguageKey] as? String
                 let resolvedLanguage = Self.validatedUILanguage(rawSharedLang)
-                if resolvedLanguage != "system" {
-                    self.sharedBootstrapHadExplicitLanguageOverride = true
+                if rawSharedLang != nil {
+                    // R59 Q-F13: An explicit shared `uiLanguage` key (including explicit `"system"`)
+                    // takes consistent precedence over a stale `AppleLanguages` launch value
+                    // regardless of whether `AppleLanguages` or the shared plist finished reading first.
+                    self.sharedBootstrapHadExplicitLanguageKey = true
+                    self.sharedBootstrapHadExplicitLanguageOverride = (resolvedLanguage != "system")
                     self.pendingDeferredAppleLanguagesReconciliation = false
+                    self.reconciledLanguageFromAbsentSharedKey = nil
                     self.lastObservedLanguage = resolvedLanguage
-                    // R46 F-11: Reconcile both live runtime bundle AND persisted `AppleLanguages`
-                    // once an authoritative disk snapshot arrives without clobbering intervening
-                    // Settings edits or erasing `AppleLanguages` during an unavailable read.
                     self.applyLocalLanguage(resolvedLanguage)
                 } else if !LocalizationManager.hasHydratedPersistedLaunchPreference(defaults: self.localStore) {
-                    // R58 Q-02: Shared snapshot defaulted to `"system"` before a slow `AppleLanguages`
-                    // read settled. Do NOT clear `AppleLanguages` yet; wait for the in-flight read
-                    // and reconcile it once hydrated unless the user edits language first.
+                    // R58 Q-02: Shared snapshot has NO explicit `uiLanguage` key and a slow
+                    // `AppleLanguages` read is still in flight. Wait for the read to settle before
+                    // clearing `AppleLanguages` unless the user edits language first.
                     self.pendingDeferredAppleLanguagesReconciliation = true
                     self.lastObservedLanguage = "system"
                     LocalizationManager.observeHydratedPersistedLaunchPreference(defaults: self.localStore) { [weak self] hydratedLang in
@@ -1169,10 +1217,12 @@ public class AppearancePreference: ObservableObject {
                     }
                 } else {
                     let hydrated = LocalizationManager.cachedPersistedLaunchPreference(defaults: self.localStore)
-                    if rawSharedLang == nil && hydrated != "system" {
+                    if hydrated != "system" {
+                        self.reconciledLanguageFromAbsentSharedKey = hydrated
                         self.lastObservedLanguage = hydrated
                         LocalizationManager.reconcileDeferredLaunchPreference(hydrated, defaults: self.localStore)
                     } else {
+                        self.reconciledLanguageFromAbsentSharedKey = nil
                         self.lastObservedLanguage = "system"
                         self.applyLocalLanguage("system")
                     }
@@ -1192,7 +1242,9 @@ public class AppearancePreference: ObservableObject {
             if isAuthoritative {
                 var updatedEnv = pendingEnv
                 updatedEnv["languagePreference"] = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
-                updatedEnv["activeLanguage"] = LocalizationManager.activeLanguage ?? "system"
+                // R59 Q-F21: Use `"bundle-default"` (not `"system"`) when activeLanguage is nil,
+                // matching DiagnosticEnvironment snapshot builders and sanitizer allowlist.
+                updatedEnv["activeLanguage"] = LocalizationManager.activeLanguage ?? "bundle-default"
                 self.history?.startSession(
                     settings: effectiveDiagSettings,
                     environment: updatedEnv,
@@ -1337,6 +1389,7 @@ public class AppearancePreference: ObservableObject {
             || pendingZoomLevelWork != nil
             || scrollPositionsWriteSeq != scrollPositionsPersistedSeq
             || pendingScrollPositionsWork != nil
+            || localStoreSyncPendingSeq > localStoreSyncedSeq
     }
 
     /// Returns true when local preference edits, shared preference plist edits, or writable
@@ -1359,7 +1412,7 @@ public class AppearancePreference: ObservableObject {
             return hostWindowFramePersistenceSeq != hostWindowFramePersistedSeq
         }()
 
-        let needsLocalPrefs: Bool = {
+        let (needsLocalPrefs, needsPendingSync): (Bool, Bool) = {
             localPrefsLock.lock()
             defer { localPrefsLock.unlock() }
             pendingQuickLookSizeWork?.cancel()
@@ -1368,12 +1421,14 @@ public class AppearancePreference: ObservableObject {
             pendingZoomLevelWork = nil
             pendingScrollPositionsWork?.cancel()
             pendingScrollPositionsWork = nil
-            return quickLookSizeWriteSeq != quickLookSizePersistedSeq
+            let dirtyValues = quickLookSizeWriteSeq != quickLookSizePersistedSeq
                 || zoomLevelWriteSeq != zoomLevelPersistedSeq
                 || scrollPositionsWriteSeq != scrollPositionsPersistedSeq
+            let dirtySync = localStoreSyncPendingSeq > localStoreSyncedSeq
+            return (dirtyValues, dirtySync)
         }()
 
-        if !needsHost && !needsLocalPrefs {
+        if !needsHost && !needsLocalPrefs && !needsPendingSync {
             if let completion {
                 if Thread.isMainThread { completion(true) }
                 else { DispatchQueue.main.async { completion(true) } }
@@ -1445,14 +1500,26 @@ public class AppearancePreference: ObservableObject {
         group.notify(queue: localPrefsIOQueue) {
             resultLock.lock()
             let allWritesOK = hostOK
-            let shouldSync = wroteAnyLocalStore || customSync != nil
+            let wroteThisFlush = wroteAnyLocalStore
             resultLock.unlock()
             guard allWritesOK else {
                 finishOnce(false)
                 return
             }
+            self.localPrefsLock.lock()
+            let targetSyncSeq = self.localStoreSyncPendingSeq
+            let hasUnsyncedWrites = targetSyncSeq > self.localStoreSyncedSeq
+            self.localPrefsLock.unlock()
+            let shouldSync = wroteThisFlush || hasUnsyncedWrites || customSync != nil
             if shouldSync {
                 let synced = customSync?() ?? self.localStore.synchronize()
+                if synced {
+                    self.localPrefsLock.lock()
+                    if targetSyncSeq > self.localStoreSyncedSeq {
+                        self.localStoreSyncedSeq = targetSyncSeq
+                    }
+                    self.localPrefsLock.unlock()
+                }
                 finishOnce(synced)
             } else {
                 finishOnce(true)
@@ -1469,7 +1536,7 @@ public class AppearancePreference: ObservableObject {
             pendingHostWindowFrameWorkItem = nil
             return hostWindowFramePersistenceSeq != hostWindowFramePersistedSeq
         }()
-        let needsLocalPrefs: Bool = {
+        let (needsLocalPrefs, needsPendingSync): (Bool, Bool) = {
             localPrefsLock.lock()
             defer { localPrefsLock.unlock() }
             pendingQuickLookSizeWork?.cancel()
@@ -1478,11 +1545,13 @@ public class AppearancePreference: ObservableObject {
             pendingZoomLevelWork = nil
             pendingScrollPositionsWork?.cancel()
             pendingScrollPositionsWork = nil
-            return quickLookSizeWriteSeq != quickLookSizePersistedSeq
+            let dirtyValues = quickLookSizeWriteSeq != quickLookSizePersistedSeq
                 || zoomLevelWriteSeq != zoomLevelPersistedSeq
                 || scrollPositionsWriteSeq != scrollPositionsPersistedSeq
+            let dirtySync = localStoreSyncPendingSeq > localStoreSyncedSeq
+            return (dirtyValues, dirtySync)
         }()
-        guard needsHost || needsLocalPrefs else { return true }
+        guard needsHost || needsLocalPrefs || needsPendingSync else { return true }
         var ok = true
         var wroteLocalStore = false
         if needsHost {
@@ -1500,8 +1569,20 @@ public class AppearancePreference: ObservableObject {
             if wroteLocal { wroteLocalStore = true }
         }
         guard ok else { return false }
-        if wroteLocalStore || localStoreSynchronizeForTesting != nil {
-            return localStoreSynchronizeForTesting?() ?? localStore.synchronize()
+        localPrefsLock.lock()
+        let targetSyncSeq = localStoreSyncPendingSeq
+        let hasUnsyncedWrites = targetSyncSeq > localStoreSyncedSeq
+        localPrefsLock.unlock()
+        if wroteLocalStore || hasUnsyncedWrites || localStoreSynchronizeForTesting != nil {
+            let synced = localStoreSynchronizeForTesting?() ?? localStore.synchronize()
+            if synced {
+                localPrefsLock.lock()
+                if targetSyncSeq > localStoreSyncedSeq {
+                    localStoreSyncedSeq = targetSyncSeq
+                }
+                localPrefsLock.unlock()
+            }
+            return synced
         }
         return true
     }
@@ -1802,7 +1883,16 @@ public class AppearancePreference: ObservableObject {
         // without feeding it back into sharedStore or reverting to `"system"` when disk prefs are unavailable.
         var languageChanged = false
         if sharedStore.hasAuthoritativeDiskSnapshot {
-            let currentLanguage = Self.validatedUILanguage(snap[uiLanguageKey] as? String)
+            let rawLang = snap[uiLanguageKey] as? String
+            let currentLanguage: String
+            if let rawLang {
+                reconciledLanguageFromAbsentSharedKey = nil
+                currentLanguage = Self.validatedUILanguage(rawLang)
+            } else if let reconciled = reconciledLanguageFromAbsentSharedKey {
+                currentLanguage = reconciled
+            } else {
+                currentLanguage = "system"
+            }
             languageChanged = lastObservedLanguage != nil && lastObservedLanguage != currentLanguage
             if languageChanged {
                 applyObservedLanguage(currentLanguage)
@@ -2002,6 +2092,7 @@ public class AppearancePreference: ObservableObject {
         cachedScrollPositions = []
         hasCachedScrollPositions = true
         scrollPositionsDirty = true
+        scrollPositionsClearedBeforeHydration = true
         localPrefsLock.unlock()
         if deferLocalStoreIO {
             scheduleLocalScrollPositionsWrite([])

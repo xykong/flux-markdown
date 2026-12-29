@@ -436,30 +436,32 @@ final class SettingsHistoryStore {
         stateLock.unlock()
     }
 
-    /// R51 Host F-01: Merges asynchronously refreshed environment fields (such as persistent
+    /// R51 Host F-01 & R59 Q-F14: Merges asynchronously refreshed environment fields (such as persistent
     /// `AppleLanguages` or explicit `"unavailable"` timeout markers) into the current session's
-    /// recorded startup entry without blocking cold launch on the main thread.
+    /// recorded startup entry with a fresh mutation sequence so updates arriving during or after the
+    /// initial flush are durably merged onto disk instead of discarded or overwritten by stale disk reads.
     func updateCurrentSessionStartupEnvironment(_ updates: [String: String]) {
         let safeUpdates = DiagnosticEnvironment.sanitize(updates)
         guard !safeUpdates.isEmpty else { return }
         stateLock.lock()
-        var updated = false
+        var updatedStartup: DiagnosticStartup?
         if let idx = state.startups.lastIndex(where: { $0.session == session }) {
             for (k, v) in safeUpdates {
                 state.startups[idx].environment[k] = v
             }
-            updated = true
+            updatedStartup = state.startups[idx]
         }
         if let uIdx = uncommittedStartups.lastIndex(where: { $0.startup.session == session }) {
-            let existing = uncommittedStartups[uIdx]
-            var updatedStartup = existing.startup
+            var candidate = uncommittedStartups[uIdx].startup
             for (k, v) in safeUpdates {
-                updatedStartup.environment[k] = v
+                candidate.environment[k] = v
             }
-            uncommittedStartups[uIdx] = SequencedStartup(seq: existing.seq, startup: updatedStartup)
-            updated = true
+            uncommittedStartups.remove(at: uIdx)
+            updatedStartup = candidate
         }
-        if updated {
+        if let updatedStartup {
+            mutationSequence &+= 1
+            uncommittedStartups.append(SequencedStartup(seq: mutationSequence, startup: updatedStartup))
             scheduleWriteLocked()
         }
         stateLock.unlock()
@@ -770,10 +772,18 @@ final class SettingsHistoryStore {
                     for event in localEventsToMerge where seenEventIDs.insert(event.id).inserted {
                         merged.events.append(event)
                     }
-                    var seenStartups = Set(merged.startups.map { "\($0.session.uuidString):\($0.date.timeIntervalSince1970)" })
+                    var startupIndexByKey: [String: Int] = [:]
+                    for (idx, existing) in merged.startups.enumerated() {
+                        startupIndexByKey["\(existing.session.uuidString):\(existing.date.timeIntervalSince1970)"] = idx
+                    }
                     for startup in localStartupsToMerge {
                         let key = "\(startup.session.uuidString):\(startup.date.timeIntervalSince1970)"
-                        if seenStartups.insert(key).inserted {
+                        if let existingIdx = startupIndexByKey[key] {
+                            // R59 Q-F14: Replace matching session startup entry so late environment
+                            // updates (e.g. persistent AppleLanguages) supersede earlier placeholders.
+                            merged.startups[existingIdx] = startup
+                        } else {
+                            startupIndexByKey[key] = merged.startups.count
                             merged.startups.append(startup)
                         }
                     }
@@ -830,7 +840,19 @@ final class SettingsHistoryStore {
                 }
             }
             if !uncommittedStartups.isEmpty {
-                committed.startups.append(contentsOf: uncommittedStartups.map(\.startup))
+                var startupIndexByKey: [String: Int] = [:]
+                for (idx, existing) in committed.startups.enumerated() {
+                    startupIndexByKey["\(existing.session.uuidString):\(existing.date.timeIntervalSince1970)"] = idx
+                }
+                for entry in uncommittedStartups {
+                    let key = "\(entry.startup.session.uuidString):\(entry.startup.date.timeIntervalSince1970)"
+                    if let existingIdx = startupIndexByKey[key] {
+                        committed.startups[existingIdx] = entry.startup
+                    } else {
+                        startupIndexByKey[key] = committed.startups.count
+                        committed.startups.append(entry.startup)
+                    }
+                }
             }
             for (k, entry) in uncommittedKnownSettings {
                 committed.knownSettings[k] = entry.value

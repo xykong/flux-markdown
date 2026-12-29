@@ -461,16 +461,16 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     private func captureTerminalIncident(for outcome: Outcome, queryFailureStatus: Int32?) -> ErrorIncident? {
         switch outcome {
         case .setupFailed:
-            return ErrorFeedback.capture(.quickLook, reason: .resourceUnavailable, stage: "self-test-setup", useCachedPreferences: true)
+            return ErrorFeedback.capture(.quickLook, reason: .resourceUnavailable, stage: "self-test-setup", useCachedPreferences: true, previewTestOverride: "setup-failed")
         case .evidenceUnavailable:
             let queryError: Error? = queryFailureStatus.map { code in
                 if code == -15 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
                 if code == -1 { return NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
                 return NSError(domain: "other", code: Int(code))
             }
-            return ErrorFeedback.capture(.quickLook, error: queryError, reason: .operationFailed, stage: "self-test-log-unavailable", useCachedPreferences: true)
+            return ErrorFeedback.capture(.quickLook, error: queryError, reason: .operationFailed, stage: "self-test-log-unavailable", useCachedPreferences: true, previewTestOverride: "evidence-unavailable")
         case .unconfirmed:
-            return ErrorFeedback.capture(.quickLook, stage: "self-test-unconfirmed", useCachedPreferences: true)
+            return ErrorFeedback.capture(.quickLook, stage: "self-test-unconfirmed", useCachedPreferences: true, previewTestOverride: "unconfirmed")
         case .passed, .alreadyRunning, .cancelled:
             return nil
         }
@@ -488,6 +488,9 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             defaultsStore.set(now, forKey: "quickLookLastProbeDate")
             defaultsStore.set(currentVersion, forKey: "quickLookLastProbeVersion")
             defaultsStore.set("rendered", forKey: "quickLookLastVerifiedProbeResult")
+            if defaultsStore === UserDefaults.standard {
+                ErrorFeedback.updateCachedQuickLookProbeResult("rendered")
+            }
             defaultsStore.set(now, forKey: "quickLookLastVerifiedProbeDate")
             defaultsStore.set(currentVersion, forKey: "quickLookLastVerifiedProbeVersion")
         case .unconfirmed:
@@ -495,6 +498,9 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             defaultsStore.set(now, forKey: "quickLookLastProbeDate")
             defaultsStore.set(currentVersion, forKey: "quickLookLastProbeVersion")
             defaultsStore.set("unconfirmed", forKey: "quickLookLastVerifiedProbeResult")
+            if defaultsStore === UserDefaults.standard {
+                ErrorFeedback.updateCachedQuickLookProbeResult("unconfirmed")
+            }
             defaultsStore.set(now, forKey: "quickLookLastVerifiedProbeDate")
             defaultsStore.set(currentVersion, forKey: "quickLookLastVerifiedProbeVersion")
         case .evidenceUnavailable:
@@ -503,12 +509,18 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             defaultsStore.set("evidence-unavailable", forKey: "quickLookLastProbeResult")
             defaultsStore.set(now, forKey: "quickLookLastProbeDate")
             defaultsStore.set(currentVersion, forKey: "quickLookLastProbeVersion")
+            if defaultsStore === UserDefaults.standard {
+                ErrorFeedback.updateCachedQuickLookProbeResult("evidence-unavailable")
+            }
         case .setupFailed:
             // Record setup failure as the latest explicit preview attempt while separately
             // preserving the last verified outcome (H22-23).
             defaultsStore.set("setup-failed", forKey: "quickLookLastProbeResult")
             defaultsStore.set(now, forKey: "quickLookLastProbeDate")
             defaultsStore.set(currentVersion, forKey: "quickLookLastProbeVersion")
+            if defaultsStore === UserDefaults.standard {
+                ErrorFeedback.updateCachedQuickLookProbeResult("setup-failed")
+            }
         case .alreadyRunning, .cancelled:
             break
         }

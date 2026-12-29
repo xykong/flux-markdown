@@ -3239,6 +3239,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // release instead of synthesizing ETIMEDOUT (Q20-03).
         if let activeTailRead = activeReloadReadOwner, activeTailRead.isFollowTailRead {
             activeReloadReadOwner = nil
+            // R59 Q-F02: Move the retired Follow tail read's physical slot into stalled quarantine
+            // (preserving its per-path reservation until physical return) so stopping Follow on a
+            // blocked syscall never strands active reload slots across unrelated documents.
+            if let slotToken = activeTailRead.physicalSlotToken, let slotTracker = activeTailRead.physicalSlotTracker {
+                slotTracker.markTimedOut(slotToken)
+            }
             retiringPhysicalReadPathKeys[ObjectIdentifier(activeTailRead)] = activeTailRead.physicalPathKey
             activeTailRead.cancellation.cancel()
             _ = fileReadVersion.next()
@@ -8061,8 +8067,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         if message.name == "readingJourney" {
-            userInteractedReadingDocGen = documentGeneration
-            ReadingJourneyBridge.handle(
+            // R59 Q-F08: Only mark user interaction after generation & document ID validation
+            // succeeds AND the message represents a real user scroll/zoom/jump rather than the
+            // renderer's automatic initial-render save.
+            let outcome = ReadingJourneyBridge.handle(
                 message,
                 url: currentURL,
                 canonicalPath: committedDocumentCanonicalPath ?? currentDocumentCanonicalPath,
@@ -8071,6 +8079,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 allowSave: !committedShowsTailWindow && !showsTailWindow && !followState.enabled,
                 allowSynchronousPathResolution: false
             )
+            if outcome.isUserInteraction {
+                userInteractedReadingDocGen = documentGeneration
+            }
             return
         }
         if message.name == "blockCopy" {
@@ -10425,4 +10436,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var isHandshakeTimerArmedForTesting: Bool { handshakeWorkItem != nil }
     internal var currentURLOriginallySymlinkForTesting: Bool? { currentURLOriginallySymlink }
     internal var followSuspendedByStatusProbeFailureForTesting: Bool { followSuspendedByStatusProbeFailure }
+    internal func stopFollowingForTesting() { stopFollowing() }
+    internal func triggerFollowTailReloadForTesting(completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
+        reloadFromDisk(force: false, onlyIfChanged: false, completion: completion)
+    }
+    internal var hasUserInteractedReadingForTesting: Bool { userInteractedReadingDocGen == documentGeneration }
 }

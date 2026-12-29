@@ -15,6 +15,9 @@ final class RecentDocumentHistory: ObservableObject {
     private var hasHydratedFromDefaults: Bool = false
     private var hasLocalWriteBeforeHydration: Bool = false
     private var pendingMigrationURLs: [URL]?
+    /// R59 Q-F10: Paths explicitly removed or replaced before deferred hydration settles so late
+    /// hydration merges never resurrect already-moved or obsolete paths.
+    private var removedPathsBeforeHydration: Set<String> = []
     private var pendingWriteSequence: UInt64 = 0
     private var completedWriteSequence: UInt64 = 0
     private var flushWaiters: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
@@ -36,10 +39,16 @@ final class RecentDocumentHistory: ObservableObject {
     internal var defaultsReaderForTesting: (() -> [String]?)?
     internal var defaultsWriterForTesting: (([String]) -> Void)?
 
-    init(defaults: UserDefaults = .standard, limit: Int = 20, deferDefaultsIO: Bool = false) {
+    init(
+        defaults: UserDefaults = .standard,
+        limit: Int = 20,
+        deferDefaultsIO: Bool = false,
+        defaultsReaderForTesting: (() -> [String]?)? = nil
+    ) {
         self.defaults = defaults
         self.limit = max(1, limit)
         self.deferDefaultsIO = deferDefaultsIO
+        self.defaultsReaderForTesting = defaultsReaderForTesting
         if deferDefaultsIO {
             self.cachedPaths = []
             hydrateFromDefaultsAsync()
@@ -100,22 +109,41 @@ final class RecentDocumentHistory: ObservableObject {
                 self.hasHydratedFromDefaults = true
                 let pendingMigration = self.pendingMigrationURLs
                 self.pendingMigrationURLs = nil
+                let removedBeforeHydration = self.removedPathsBeforeHydration
+                self.removedPathsBeforeHydration.removeAll()
+                // R59 Q-F09 & Q-F10: Preserve pre-existing migration URLs when no stored key
+                // exists yet (even if a local document was opened first), while filtering out any
+                // paths explicitly removed or replaced by a completed move before hydration.
+                let baselinePaths: [String]?
+                if let stored {
+                    baselinePaths = stored
+                } else if let pendingMigration {
+                    baselinePaths = pendingMigration.filter(\.isFileURL).map { $0.standardizedFileURL.path }
+                } else {
+                    baselinePaths = nil
+                }
                 if self.hasLocalWriteBeforeHydration {
-                    // User already recorded/cleared on this launch: preserve local entries ahead of
-                    // any hydrated older entries unless history was explicitly cleared.
-                    if self.clearGeneration == 0, let stored, !stored.isEmpty {
+                    if self.clearGeneration == 0, let baselinePaths, !baselinePaths.isEmpty {
                         let current = self.cachedPaths ?? []
                         var seen = Set(current)
-                        let merged = current + stored.filter { seen.insert($0).inserted }
-                        self.savePaths(merged)
+                        let merged = current + baselinePaths.filter {
+                            !removedBeforeHydration.contains($0) && seen.insert($0).inserted
+                        }
+                        if merged != current {
+                            self.savePaths(merged)
+                        }
                     }
                     return
                 }
                 if let stored {
-                    self.cachedPaths = Array(stored.prefix(self.limit))
+                    let filtered = stored.filter { !removedBeforeHydration.contains($0) }
+                    self.cachedPaths = Array(filtered.prefix(self.limit))
                     self.objectWillChange.send()
                 } else if let pendingMigration {
-                    self.save(pendingMigration)
+                    let filtered = pendingMigration.filter {
+                        $0.isFileURL && !removedBeforeHydration.contains($0.standardizedFileURL.path)
+                    }
+                    self.save(filtered)
                 }
             }
         }
@@ -184,12 +212,14 @@ final class RecentDocumentHistory: ObservableObject {
     func migrate(_ systemURLs: [URL]) {
         if deferDefaultsIO {
             if !hasHydratedFromDefaults {
-                if !hasLocalWriteBeforeHydration && pendingMigrationURLs == nil {
+                // R59 Q-F09: Retain migration candidate even if a document was recorded first,
+                // unless the user explicitly cleared history.
+                if clearGeneration == 0 && pendingMigrationURLs == nil {
                     pendingMigrationURLs = systemURLs
                 }
                 return
             }
-            guard !hasLocalWriteBeforeHydration, (cachedPaths ?? []).isEmpty else { return }
+            guard clearGeneration == 0, !hasLocalWriteBeforeHydration, (cachedPaths ?? []).isEmpty else { return }
             save(systemURLs)
             return
         }
@@ -200,11 +230,17 @@ final class RecentDocumentHistory: ObservableObject {
     func record(_ url: URL, replacing previousURL: URL? = nil) {
         guard url.isFileURL else { return }
         let newPath = url.standardizedFileURL.path
+        if deferDefaultsIO && !hasHydratedFromDefaults {
+            removedPathsBeforeHydration.remove(newPath)
+        }
         let existing: [URL]
         if let previousURL, previousURL.isFileURL {
             let previousPath = previousURL.standardizedFileURL.path
             existing = urls.filter { $0.standardizedFileURL.path != previousPath }
             if previousPath != newPath {
+                if deferDefaultsIO && !hasHydratedFromDefaults {
+                    removedPathsBeforeHydration.insert(previousPath)
+                }
                 overflowPaths.removeAll { $0 == previousPath }
                 preProbeBaselinePaths.removeAll { $0 == previousPath }
                 lastRecordedSequenceByPath.removeValue(forKey: previousPath)
@@ -220,6 +256,9 @@ final class RecentDocumentHistory: ObservableObject {
     /// Removes `path` in place without re-inserting or reordering other entries, backfilling any
     /// slot freed below `limit` from ordered overflow entries captured while move probes were in flight (Q16-05, H16-12, Q17-13, Q18-12).
     private func removePathInPlace(_ path: String) {
+        if deferDefaultsIO && !hasHydratedFromDefaults {
+            removedPathsBeforeHydration.insert(path)
+        }
         let current = urls
         var combinedPaths = current.map { $0.standardizedFileURL.path }
         var seen = Set(combinedPaths)
@@ -239,14 +278,89 @@ final class RecentDocumentHistory: ObservableObject {
     /// Test-injectable off-main classifier distinguishing a confirmed same-document rename/move
     /// (`true`, so `previousURL` is replaced) from a Save As copy (`false`, keeping both entries) (H15-20).
     static var mountedMoveClassifierForTesting: ((URL, URL) -> Bool)?
+    /// Optional test seam for bounded per-probe move classification timeout (R59 Q-F11).
+    static var moveProbeTimeoutForTesting: TimeInterval?
 
-    private static let moveProbeQueue = DispatchQueue(label: "com.xykong.Markdown.RecentMoveProbe", qos: .utility)
+    /// Self-contained bounded concurrent admission pool for move probes (R59 Q-F11) so a single
+    /// stalled `lstat` on an unavailable volume never blocks unrelated local document move checks
+    /// or causes unbounded queue/bookkeeping growth, while keeping `RecentDocumentHistory.swift`
+    /// standalone-compilable for `Tests/RecentDocumentIntegration/main.swift`.
+    private final class MoveProbeAdmission {
+        final class Ticket {
+            fileprivate weak var pool: MoveProbeAdmission?
+            fileprivate let pathKey: String
+            fileprivate var timedOut = false
+            fileprivate var finished = false
+            fileprivate init(pool: MoveProbeAdmission, pathKey: String) {
+                self.pool = pool
+                self.pathKey = pathKey
+            }
+            func markTimedOut() { pool?.markTimedOut(self) }
+            func finishPhysicalWork() { pool?.finishPhysicalWork(self) }
+        }
+        static let shared = MoveProbeAdmission(maxActive: 4, maxStalledTotal: 8)
+        private let lock = NSLock()
+        private let maxActive: Int
+        private let maxStalledTotal: Int
+        private var activeCount = 0
+        private var stalledCount = 0
+        private var stalledByPath: [String: Int] = [:]
+
+        init(maxActive: Int, maxStalledTotal: Int) {
+            self.maxActive = max(1, maxActive)
+            self.maxStalledTotal = max(self.maxActive, maxStalledTotal)
+        }
+
+        func tryAcquire(pathKey: String) -> Ticket? {
+            lock.lock()
+            defer { lock.unlock() }
+            if (stalledByPath[pathKey] ?? 0) > 0 { return nil }
+            guard activeCount < maxActive && (activeCount + stalledCount) < maxStalledTotal else { return nil }
+            activeCount += 1
+            return Ticket(pool: self, pathKey: pathKey)
+        }
+
+        fileprivate func markTimedOut(_ ticket: Ticket) {
+            lock.lock()
+            guard !ticket.timedOut, !ticket.finished, ticket.pool === self else { lock.unlock(); return }
+            ticket.timedOut = true
+            activeCount = max(0, activeCount - 1)
+            stalledCount += 1
+            stalledByPath[ticket.pathKey, default: 0] += 1
+            lock.unlock()
+        }
+
+        fileprivate func finishPhysicalWork(_ ticket: Ticket) {
+            lock.lock()
+            guard !ticket.finished, ticket.pool === self else { lock.unlock(); return }
+            let wasTimedOut = ticket.timedOut
+            ticket.finished = true
+            ticket.pool = nil
+            if wasTimedOut {
+                stalledCount = max(0, stalledCount - 1)
+                if let c = stalledByPath[ticket.pathKey] {
+                    if c <= 1 { stalledByPath.removeValue(forKey: ticket.pathKey) }
+                    else { stalledByPath[ticket.pathKey] = c - 1 }
+                }
+            } else {
+                activeCount = max(0, activeCount - 1)
+            }
+            lock.unlock()
+        }
+    }
+
+    private static let moveProbeQueue = DispatchQueue(
+        label: "com.xykong.Markdown.RecentMoveProbe",
+        qos: .utility,
+        attributes: .concurrent
+    )
 
     /// Records a mounted document URL transition without performing synchronous disk I/O on the
-    /// view callback. Immediately records `newURL` once, then off-main checks whether `previousURL`
-    /// moved/renamed to `newURL` (old path absent OR identical physical `(dev, ino)`). A late
-    /// positive classification only removes `previousURL` in place if history has not been cleared
-    /// and `previousURL` has not been independently re-recorded since (H15-20, Q16-05, H16-12, Q17-13, Q18-12).
+    /// view callback. Immediately records `newURL` once, then off-main checks under bounded
+    /// concurrent admission and a monotonic deadline whether `previousURL` moved/renamed to `newURL`
+    /// (old path absent OR identical physical `(dev, ino)`). A late positive classification only
+    /// removes `previousURL` in place if history has not been cleared and `previousURL` has not been
+    /// independently re-recorded since (H15-20, Q16-05, H16-12, Q17-13, Q18-12, R59 Q-F11).
     func recordMountedDocumentURLChange(
         from previousURL: URL?,
         to newURL: URL?,
@@ -260,28 +374,46 @@ final class RecentDocumentHistory: ObservableObject {
         let previousPath = previousURL?.isFileURL == true ? previousURL!.standardizedFileURL.path : nil
         let expectedPreviousSeq = previousPath.flatMap { lastRecordedSequenceByPath[$0] }
         let willProbeMove = previousURL != nil && previousPath != nil && previousPath != newPath
-        if willProbeMove, let previousPath {
-            if pendingMoveProbeCount == 0 {
-                preProbeBaselinePaths = urls.map { $0.standardizedFileURL.path }
-            }
-            pendingMoveProbeCount += 1
-            activeMoveProbePaths[previousPath, default: 0] += 1
-        }
-        record(newURL)
-        let expectedClearGen = clearGeneration
-        guard let previousURL, let previousPath,
-              previousPath != newPath else {
+        guard willProbeMove, let previousURL, let previousPath else {
+            record(newURL)
             completion?()
             return
         }
-        let classifier = Self.mountedMoveClassifierForTesting ?? Self.isConfirmedFileMoveOffMain
-        Self.moveProbeQueue.async { [weak self] in
-            let moved = classifier(previousURL, newURL)
-            DispatchQueue.main.async {
-                if let self {
-                    if moved,
-                       self.clearGeneration == expectedClearGen,
-                       self.lastRecordedSequenceByPath[previousPath] == expectedPreviousSeq {
+
+        // Acquire bounded concurrent move-probe slot BEFORE installing provisional bookkeeping so
+        // stalled paths or exhausted capacity fail fast without unbounded bookkeeping growth.
+        guard let ticket = MoveProbeAdmission.shared.tryAcquire(pathKey: previousPath) else {
+            record(newURL)
+            completion?()
+            return
+        }
+
+        if pendingMoveProbeCount == 0 {
+            preProbeBaselinePaths = urls.map { $0.standardizedFileURL.path }
+        }
+        pendingMoveProbeCount += 1
+        activeMoveProbePaths[previousPath, default: 0] += 1
+        record(newURL)
+        let expectedClearGen = clearGeneration
+        let timeout = max(0.05, Self.moveProbeTimeoutForTesting ?? 5.0)
+
+        let settleLock = NSLock()
+        var settled = false
+        var watchdog: DispatchWorkItem?
+        func settleOnce(moved: Bool, timedOut: Bool) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let item = watchdog
+            watchdog = nil
+            settleLock.unlock()
+            item?.cancel()
+            if timedOut {
+                ticket.markTimedOut()
+            }
+            DispatchQueue.main.async { [weak self] in
+                if let self, self.clearGeneration == expectedClearGen {
+                    if moved, self.lastRecordedSequenceByPath[previousPath] == expectedPreviousSeq {
                         self.removePathInPlace(previousPath)
                     }
                     if let remaining = self.activeMoveProbePaths[previousPath] {
@@ -300,6 +432,21 @@ final class RecentDocumentHistory: ObservableObject {
                 }
                 completion?()
             }
+        }
+
+        let timer = DispatchWorkItem {
+            settleOnce(moved: false, timedOut: true)
+        }
+        settleLock.lock()
+        watchdog = timer
+        settleLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
+
+        let classifier = Self.mountedMoveClassifierForTesting ?? Self.isConfirmedFileMoveOffMain
+        Self.moveProbeQueue.async {
+            defer { ticket.finishPhysicalWork() }
+            let moved = classifier(previousURL, newURL)
+            settleOnce(moved: moved, timedOut: false)
         }
     }
 
@@ -328,6 +475,9 @@ final class RecentDocumentHistory: ObservableObject {
     func clear() {
         clearGeneration &+= 1
         pendingMigrationURLs = nil
+        removedPathsBeforeHydration.removeAll()
+        pendingMoveProbeCount = 0
+        activeMoveProbePaths.removeAll()
         lastRecordedSequenceByPath.removeAll()
         overflowPaths.removeAll()
         preProbeBaselinePaths.removeAll()

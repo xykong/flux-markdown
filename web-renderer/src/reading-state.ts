@@ -635,9 +635,13 @@ function hasElementChild(el: Element | null | undefined): boolean {
     return false;
 }
 
-export function saveReadingState(): void {
+export function saveReadingState(options?: { automatic?: boolean }): void {
     const focusDialogOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');
-    if(!restoring && !rendering && !focusDialogOpen && hasElementChild(shellElementById('markdown-preview')))post('save',{state:captureReadingState()});
+    if (!restoring && !rendering && !focusDialogOpen && hasElementChild(shellElementById('markdown-preview'))) {
+        const extra: Record<string, unknown> = { state: captureReadingState() };
+        if (options?.automatic) extra.automatic = true;
+        post('save', extra);
+    }
 }
 const READING_STATE_DISPOSE_KEY = Symbol.for('flux.readingState.dispose');
 
@@ -887,7 +891,7 @@ export function finishReadingRender(
         setReadingZoom(initialZoom, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
         appliedZoom = true;
     }
-    installNavigation(); saveReadingState();
+    installNavigation(); saveReadingState({ automatic: true });
     return { restoredPosition, appliedZoom };
 }
 /**

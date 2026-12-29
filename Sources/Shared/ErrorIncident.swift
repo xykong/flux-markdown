@@ -153,7 +153,7 @@ struct ErrorIncident: Codable {
     /// Unified set of supported Quick Look self-test probe outcomes across persistence, capture,
     /// incident validation, and supplement sanitization (H30-14).
     static let allowedProbeOutcomes: Set<String> = [
-        "rendered", "unconfirmed", "evidence-unavailable", "setup-failed", "not-run"
+        "rendered", "unconfirmed", "evidence-unavailable", "setup-failed", "not-run", "unavailable"
     ]
 
     static let allowedStages: Set<String> = [

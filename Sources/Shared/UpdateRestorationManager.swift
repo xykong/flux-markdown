@@ -309,44 +309,81 @@ public class UpdateRestorationManager {
     /// Clears the persisted last-opened file ONLY if it still matches `expectedPath`,
     /// advancing the generation on explicit user cancellation/override while keeping
     /// internal failure recovery cleanup separate (`clearStoredPathWithoutInvalidatingGeneration`).
+    /// R59 Q-F15: Never read `UserDefaults` synchronously while holding `lock` on the calling thread;
+    /// check uncached stores asynchronously on `pendingIOQueue` under generation guards.
     func clearLastOpenedFile(ifMatchingPath expectedPath: String) {
         lock.lock()
-        let shouldClear: Bool
         switch cachedLastOpenedPath {
         case .value(let current):
-            shouldClear = (current == expectedPath)
-        case .absent:
-            shouldClear = false
-        case .uncached:
-            shouldClear = (store.string(forKey: lastOpenedFileKey) == expectedPath)
-        }
-        guard shouldClear else {
+            guard current == expectedPath else {
+                lock.unlock()
+                return
+            }
+            restorationGeneration &+= 1
+            cachedLastOpenedPath = .absent
+            enqueuePersistenceLocked(pathUpdate: .absent, pendingUpdate: nil)
             lock.unlock()
-            return
+            detachAvailabilityProbeWaiters(matchingPath: expectedPath)
+        case .absent:
+            lock.unlock()
+        case .uncached:
+            let expectedGen = restorationGeneration
+            lock.unlock()
+            pendingIOQueue.async { [weak self] in
+                guard let self else { return }
+                let stored = self.store.string(forKey: self.lastOpenedFileKey)
+                self.lock.lock()
+                guard self.restorationGeneration == expectedGen,
+                      case .uncached = self.cachedLastOpenedPath else {
+                    self.lock.unlock()
+                    return
+                }
+                guard stored == expectedPath else {
+                    self.cachedLastOpenedPath = stored.map { .value($0) } ?? .absent
+                    self.lock.unlock()
+                    return
+                }
+                self.restorationGeneration &+= 1
+                self.cachedLastOpenedPath = .absent
+                self.enqueuePersistenceLocked(pathUpdate: .absent, pendingUpdate: nil)
+                self.lock.unlock()
+                self.detachAvailabilityProbeWaiters(matchingPath: expectedPath)
+            }
         }
-        restorationGeneration &+= 1
-        cachedLastOpenedPath = .absent
-        enqueuePersistenceLocked(pathUpdate: .absent, pendingUpdate: nil)
-        lock.unlock()
-        detachAvailabilityProbeWaiters(matchingPath: expectedPath)
     }
 
     private func clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath expectedPath: String) {
         lock.lock()
-        let matches: Bool
         switch cachedLastOpenedPath {
         case .value(let current):
-            matches = (current == expectedPath)
+            if current == expectedPath {
+                cachedLastOpenedPath = .absent
+                enqueuePersistenceLocked(pathUpdate: .absent, pendingUpdate: nil)
+            }
+            lock.unlock()
         case .absent:
-            matches = false
+            lock.unlock()
         case .uncached:
-            matches = (store.string(forKey: lastOpenedFileKey) == expectedPath)
+            let expectedGen = restorationGeneration
+            lock.unlock()
+            pendingIOQueue.async { [weak self] in
+                guard let self else { return }
+                let stored = self.store.string(forKey: self.lastOpenedFileKey)
+                self.lock.lock()
+                guard self.restorationGeneration == expectedGen,
+                      case .uncached = self.cachedLastOpenedPath else {
+                    self.lock.unlock()
+                    return
+                }
+                if stored == expectedPath {
+                    self.cachedLastOpenedPath = .absent
+                    self.enqueuePersistenceLocked(pathUpdate: .absent, pendingUpdate: nil)
+                } else {
+                    self.cachedLastOpenedPath = stored.map { .value($0) } ?? .absent
+                }
+                self.lock.unlock()
+            }
         }
-        if matches {
-            cachedLastOpenedPath = .absent
-            enqueuePersistenceLocked(pathUpdate: .absent, pendingUpdate: nil)
-        }
-        lock.unlock()
     }
 
     public func markUpdatePending() {
@@ -937,10 +974,17 @@ public class UpdateRestorationManager {
             // Read restoration fields and verify preference-daemon durability BEFORE clearing
             // `pendingUpdateKey` so a timeout or failed sync leaves the marker intact (R52 F-03).
             let enabled = LaunchDocumentRestoration.isEnabled(in: self.store)
+            let path = self.store.string(forKey: self.lastOpenedFileKey)
             self.lock.lock()
             self.cachedRestorationEnabled = enabled
+            // R59 Q-F15: Populate `cachedLastOpenedPath` from the off-main snapshot under a
+            // generation check so later failure recovery clears never trigger a second synchronous
+            // `UserDefaults` read on the main thread while holding `lock`.
+            if self.restorationGeneration == expectedGeneration,
+               case .uncached = self.cachedLastOpenedPath {
+                self.cachedLastOpenedPath = path.map { .value($0) } ?? .absent
+            }
             self.lock.unlock()
-            let path = self.store.string(forKey: self.lastOpenedFileKey)
             let syncOK = customSync?() ?? self.store.synchronize()
             guard syncOK else {
                 guard claim() else { return }

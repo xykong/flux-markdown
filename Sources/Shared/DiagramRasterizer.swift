@@ -65,14 +65,37 @@ private final class SVGExportValidator:NSObject,XMLParserDelegate {
         return out
     }
 
-    private func safeCSS(_ text:String)->Bool {
+    private static let cssURLRegex = try! NSRegularExpression(pattern: #"url\(([^)]*)\)"#, options: [])
+    private static let safeBase64Charset = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=\r\n\t ")
+
+    private func safeCSS(_ text:String, allowEmbeddedFonts: Bool = false)->Bool {
         let css=text.lowercased()
         guard !css.contains("@import"),!css.contains("\\") else{return false}
-        guard let regex=try? NSRegularExpression(pattern:#"url\(([^)]*)\)"#) else{return false}
-        for match in regex.matches(in:css,range:NSRange(css.startIndex...,in:css)) {
+        for match in Self.cssURLRegex.matches(in:css,range:NSRange(css.startIndex...,in:css)) {
             guard let range=Range(match.range(at:1),in:css) else{return false}
             let target=css[range].trimmingCharacters(in:CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:"\"'")))
-            if !target.hasPrefix("#") && !target.hasPrefix("data:image/"){return false}
+            if target.hasPrefix("#") || target.hasPrefix("data:image/") {
+                continue
+            }
+            // R59 Q-F05: Permit bundled KaTeX WOFF2 font data URIs inside `<style>` @font-face
+            // rules emitted for Mermaid foreignObject math labels while rejecting external URLs.
+            if allowEmbeddedFonts {
+                let prefix: String?
+                if target.hasPrefix("data:font/woff2;base64,") {
+                    prefix = "data:font/woff2;base64,"
+                } else if target.hasPrefix("data:application/font-woff2;base64,") {
+                    prefix = "data:application/font-woff2;base64,"
+                } else {
+                    prefix = nil
+                }
+                if let prefix {
+                    let payload = target.dropFirst(prefix.count)
+                    if !payload.isEmpty && payload.unicodeScalars.allSatisfy({ Self.safeBase64Charset.contains($0) }) {
+                        continue
+                    }
+                }
+            }
+            return false
         }
         return true
     }
@@ -164,7 +187,7 @@ private final class SVGExportValidator:NSObject,XMLParserDelegate {
         if !namespaceStack.isEmpty { namespaceStack.removeLast() }
         if name.lowercased()=="style" {
             inStyle=false
-            if !safeCSS(styleText){valid=false}
+            if !safeCSS(styleText, allowEmbeddedFonts: true){valid=false}
             if !valid{parser.abortParsing(); return}
         }
         normalizedBuffer.append("</\(name)>")
@@ -333,7 +356,34 @@ final class DiagramExportService {
         return true
     }
 
+    private final class PendingValidationJob {
+        let key: String
+        let isCopy: Bool
+        var cancelled = false
+        let completion: (Result<Data, Error>) -> Void
+
+        init(key: String, isCopy: Bool, completion: @escaping (Result<Data, Error>) -> Void) {
+            self.key = key
+            self.isCopy = isCopy
+            self.completion = completion
+        }
+    }
+
+    private static let validationQueue = DispatchQueue(
+        label: "com.xykong.Markdown.DiagramExport.Validation",
+        qos: .userInitiated
+    )
+    private var pendingValidations: [String: PendingValidationJob] = [:]
+    /// Optional test seam observing whether SVG validation ran off the main thread (R59 Q-F18).
+    internal var onValidationThreadForTesting: ((Bool) -> Void)?
+
     func cancelAll() {
+        let pendingVal = Array(pendingValidations.values)
+        pendingValidations.removeAll()
+        for v in pendingVal {
+            v.cancelled = true
+            v.completion(.failure(CocoaError(.userCancelled)))
+        }
         let pending = Array(activeJobs.values)
         activeJobs.removeAll()
         let queued = queuedJobs
@@ -342,8 +392,16 @@ final class DiagramExportService {
         for job in queued { job.completion(.failure(CocoaError(.userCancelled))) }
     }
 
-    /// Cancels all in-flight and queued copy rasterizations without touching confirmed file saves (Q22-30).
+    /// Cancels all in-flight and queued copy rasterizations without touching confirmed file saves (Q22-30, R59 Q-F18).
     func cancelPendingCopies() {
+        let valCopyKeys = pendingValidations.values.filter(\.isCopy).map(\.key)
+        var cancelledValidations: [PendingValidationJob] = []
+        for k in valCopyKeys {
+            if let v = pendingValidations.removeValue(forKey: k) {
+                v.cancelled = true
+                cancelledValidations.append(v)
+            }
+        }
         let copyKeys = activeJobs.values.filter(\.isCopy).map(\.key)
         var toCancel: [ActiveJob] = []
         for k in copyKeys {
@@ -359,6 +417,7 @@ final class DiagramExportService {
             }
             return false
         }
+        for v in cancelledValidations { v.completion(.failure(CocoaError(.userCancelled))) }
         for job in toCancel { job.cancel() }
         for job in cancelledQueued { job.completion(.failure(CocoaError(.userCancelled))) }
         drainQueuedRasterizations()
@@ -410,25 +469,47 @@ final class DiagramExportService {
     }
 
     /// Produces the final export bytes (raw SVG or rasterized PNG) using a single validated
-    /// `RasterizationPlan`, cancelling superseded copies and bounding live WebView concurrency (Q22-29, Q22-30).
+    /// `RasterizationPlan` computed off the main thread, cancelling superseded copies and bounding
+    /// live WebView concurrency (Q22-29, Q22-30, R59 Q-F18).
     func prepareData(_ request:DiagramExportRequest,completion:@escaping(Result<Data,Error>)->Void) {
-        guard let plan = DiagramRasterizer.rasterizationPlan(request.svg) else {
-            completion(.failure(NSError(domain:"DiagramExport",code:1)))
-            return
-        }
-        if request.action=="svg" {completion(.success(Data(request.svg.utf8)));return}
         let isCopy = (request.action == "copy")
         if isCopy {
-            // Cancel any superseded in-flight/queued copy rasterization immediately so rapid
-            // clicks never spawn unbounded simultaneous WebViews (Q22-30).
+            // Cancel any superseded in-flight/queued copy validations and rasterizations immediately
+            // so rapid clicks never block the UI thread or spawn unbounded simultaneous WebViews (Q22-30, R59 Q-F18).
             cancelPendingCopies()
         }
         let key = request.generation + ":" + request.id + ":" + UUID().uuidString
-        let job = QueuedJob(key: key, isCopy: isCopy, svg: request.svg, plan: plan, completion: completion)
-        if activeJobs.count < max(1, maxConcurrentRasterizations) {
-            startRasterization(job)
-        } else {
-            queuedJobs.append(job)
+        let pendingVal = PendingValidationJob(key: key, isCopy: isCopy, completion: completion)
+        pendingValidations[key] = pendingVal
+        let svg = request.svg
+        let action = request.action
+        let validationObserver = onValidationThreadForTesting
+
+        Self.validationQueue.async { [weak self, weak pendingVal] in
+            validationObserver?(Thread.isMainThread)
+            let plan = DiagramRasterizer.rasterizationPlan(svg)
+            DispatchQueue.main.async {
+                guard let self,
+                      let entry = self.pendingValidations.removeValue(forKey: key),
+                      entry === pendingVal,
+                      !entry.cancelled else {
+                    return
+                }
+                guard let plan else {
+                    entry.completion(.failure(NSError(domain: "DiagramExport", code: 1)))
+                    return
+                }
+                if action == "svg" {
+                    entry.completion(.success(Data(svg.utf8)))
+                    return
+                }
+                let job = QueuedJob(key: key, isCopy: isCopy, svg: svg, plan: plan, completion: entry.completion)
+                if self.activeJobs.count < max(1, self.maxConcurrentRasterizations) {
+                    self.startRasterization(job)
+                } else {
+                    self.queuedJobs.append(job)
+                }
+            }
         }
     }
 

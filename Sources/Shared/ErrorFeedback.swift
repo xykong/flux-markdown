@@ -1128,6 +1128,75 @@ enum ErrorFeedback {
     /// Test-injectable preference provider so error-capture tests never touch live user preferences (P2-03).
     static var preferenceProvider: () -> AppearancePreference = { .shared }
     static var probeDefaultsProvider: () -> UserDefaults = { .standard }
+    /// R59 Q-F19: Lock-protected in-memory cache of `quickLookLastProbeResult` so cached main-thread
+    /// error captures (such as automatic image-load failure recording) never block the UI on live
+    /// `UserDefaults` lookups.
+    private static let probeResultCacheLock = NSLock()
+    private static var cachedProbeResultValue: String?
+    private static var hasHydratedProbeResult = false
+    private static var probeResultHydrationInFlight = false
+    private static var probeResultCacheGeneration: UInt64 = 0
+    private static let probeResultIOQueue = DispatchQueue(label: "com.xykong.Markdown.QuickLookProbeResultCache", qos: .utility)
+
+    static func updateCachedQuickLookProbeResult(_ raw: String?) {
+        let sanitized = raw.flatMap { ErrorIncident.allowedProbeOutcomes.contains($0) ? $0 : "not-run" } ?? "not-run"
+        probeResultCacheLock.lock()
+        probeResultCacheGeneration &+= 1
+        cachedProbeResultValue = sanitized
+        hasHydratedProbeResult = true
+        probeResultCacheLock.unlock()
+    }
+
+    static func resetCachedQuickLookProbeResultForTesting() {
+        probeResultCacheLock.lock()
+        probeResultCacheGeneration &+= 1
+        cachedProbeResultValue = nil
+        hasHydratedProbeResult = false
+        probeResultHydrationInFlight = false
+        probeResultCacheLock.unlock()
+    }
+
+    static func hydrateQuickLookProbeResultAsync() {
+        probeResultCacheLock.lock()
+        guard !probeResultHydrationInFlight else {
+            probeResultCacheLock.unlock()
+            return
+        }
+        probeResultHydrationInFlight = true
+        let generation = probeResultCacheGeneration
+        probeResultCacheLock.unlock()
+        probeResultIOQueue.async {
+            let raw = probeDefaultsProvider().string(forKey: "quickLookLastProbeResult")
+            let sanitized = raw.flatMap { ErrorIncident.allowedProbeOutcomes.contains($0) ? $0 : "not-run" } ?? "not-run"
+            probeResultCacheLock.lock()
+            if probeResultCacheGeneration == generation && !hasHydratedProbeResult {
+                cachedProbeResultValue = sanitized
+                hasHydratedProbeResult = true
+            }
+            probeResultHydrationInFlight = false
+            probeResultCacheLock.unlock()
+        }
+    }
+
+    private static func resolvedQuickLookProbeResult(useCachedPreferences: Bool, override: String? = nil) -> String {
+        if let override, ErrorIncident.allowedProbeOutcomes.contains(override) {
+            return override
+        }
+        if useCachedPreferences {
+            probeResultCacheLock.lock()
+            let cached = cachedProbeResultValue
+            let hydrated = hasHydratedProbeResult
+            probeResultCacheLock.unlock()
+            if let cached { return cached }
+            if !hydrated { hydrateQuickLookProbeResultAsync() }
+            return "unavailable"
+        }
+        let raw = probeDefaultsProvider().string(forKey: "quickLookLastProbeResult") ?? "not-run"
+        let sanitized = ErrorIncident.allowedProbeOutcomes.contains(raw) ? raw : "not-run"
+        updateCachedQuickLookProbeResult(sanitized)
+        return sanitized
+    }
+
     /// Test-injectable update diagnostics provider so update tests never touch UserDefaults.standard (P1-02).
     static var updateDiagnosticsProvider: () -> UpdateDiagnostics = { .shared }
 
@@ -1155,7 +1224,7 @@ enum ErrorFeedback {
     }
 
     @discardableResult static func capture(_ kind: FailureKind, error: Error? = nil,
-                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, recoveryAction: RendererRecoveryAction? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:], useCachedPreferences: Bool = false, frozenUILanguage: String? = nil, frozenSettings: [String: Any]? = nil) -> ErrorIncident {
+                                          phase: IncidentPhase = .failed, scope: UUID? = nil, reason: IncidentReason? = nil, recoveryAction: RendererRecoveryAction? = nil, targetVersion: String? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, settingsOverrides: [String: Any] = [:], useCachedPreferences: Bool = false, frozenUILanguage: String? = nil, frozenSettings: [String: Any]? = nil, previewTestOverride: String? = nil) -> ErrorIncident {
         let source: IncidentSource = Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook" ? .quicklook : .app
         // Resolve injected preferences BEFORE capturing environment so isolated tests never read AppearancePreference.shared (B5-35).
         // When `useCachedPreferences` or frozen context is supplied (e.g. main-actor render transitions
@@ -1189,8 +1258,10 @@ enum ErrorFeedback {
             return change.isValid ? change : nil
         } ?? []
         if source == .app, [.quickLook, .images, .previewLimit, .previewLimitBeyondApp].contains(kind) {
-            let result = probeDefaultsProvider().string(forKey: "quickLookLastProbeResult") ?? "not-run"
-            incident.previewTest = ErrorIncident.allowedProbeOutcomes.contains(result) ? result : "not-run"
+            incident.previewTest = resolvedQuickLookProbeResult(
+                useCachedPreferences: useCachedPreferences || frozenUILanguage != nil || frozenSettings != nil,
+                override: previewTestOverride
+            )
         }
         if let scope {
             incident.steps = store.incidents.filter { $0.scope == scope }.suffix(12).map { IncidentStep(kind: $0.kind, phase: $0.phase, date: $0.date) }

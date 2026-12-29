@@ -1264,7 +1264,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             }
             let encoded = try JSONEncoder().encode(self)
             guard encoded.count <= Self.maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
-            try PrivateFileWriter.writeAtomic(encoded, to: metadataFile)
+            try PrivateFileWriter.writeAtomic(encoded, to: metadataFile, durable: true)
         }
         Self.postJobsDidChange(incidentID: incident.id)
     }
@@ -1323,7 +1323,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             let encoded = try JSONEncoder().encode(current)
             let sizeLimit = current.preservedInlineLegacyDocument != nil ? (32 * 1024 * 1024) : Self.maxMetadataBytes
             guard encoded.count <= sizeLimit else { throw FeedbackAttachmentError.tooLarge }
-            try PrivateFileWriter.writeAtomic(encoded, to: current.metadataFile)
+            try PrivateFileWriter.writeAtomic(encoded, to: current.metadataFile, durable: true)
             return current
         }
         if updated != nil { Self.postJobsDidChange(incidentID: id) }
@@ -1475,7 +1475,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 try beforeRepairComponentWriteForTesting?("zip")
                 try PrivateFileWriter.writeAtomic(candidateBytes, to: stageZip)
                 try beforeRepairComponentWriteForTesting?("metadata")
-                try PrivateFileWriter.writeAtomic(encoded, to: stageMeta)
+                try PrivateFileWriter.writeAtomic(encoded, to: stageMeta, durable: true)
 
                 // Verify complete round-trip readability in staging before atomic publication.
                 let verifiedMeta = try decodeMetadata(from: stageMeta, expectedID: draft.incident.id)
@@ -1559,7 +1559,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                             try previous.validatePostUploadMetadataBudget()
                             let encoded = try JSONEncoder().encode(previous)
                             guard encoded.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
-                            try PrivateFileWriter.writeAtomic(encoded, to: previous.metadataFile)
+                            try PrivateFileWriter.writeAtomic(encoded, to: previous.metadataFile, durable: true)
                         } else {
                             try previous.validatePostUploadMetadataBudget()
                             try checkPreCommitGate()
@@ -1656,7 +1656,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             try job.validatePostUploadMetadataBudget()
             let metaData = try JSONEncoder().encode(job)
             guard metaData.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
-            try PrivateFileWriter.writeAtomic(metaData, to: stagedMeta)
+            try PrivateFileWriter.writeAtomic(metaData, to: stagedMeta, durable: true)
 
             // Verify round-trip readability in staging before making the directory live.
             let verifiedMeta = try decodeMetadata(from: stagedMeta, expectedID: draft.incident.id)

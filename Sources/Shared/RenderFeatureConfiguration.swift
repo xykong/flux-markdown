@@ -383,6 +383,7 @@ final class HostFileMonitor {
     }
     private let startupTicketLock = NSLock()
     private var activeStartupTicket: BoundedProbeAdmission.Ticket?
+    internal var isStartupFallbackActiveForTesting: Bool { startupFallbackActive }
     private(set) var isPollProbeInFlight = false
     private(set) var lastKnownRevision: BoundedFileReader.FileRevisionSnapshot?
     private(set) var lastObservedDiskRevision: BoundedFileReader.FileRevisionSnapshot?
@@ -517,8 +518,9 @@ final class HostFileMonitor {
         let monitorKey = ObjectIdentifier(self)
 
         // Fallback timer ensures polling starts independently on the separate poll queue AND
-        // retires the blocked startup worker into stalled quarantine so unrelated healthy monitors
-        // still obtain event-driven startup capacity immediately (Q15-08, Q16-04, R53 Q-09).
+        // retires either an active blocked startup worker into stalled quarantine OR any still-queued
+        // pending request so a queued monitor can never start later with no deadline (Q15-08, Q16-04, R53 Q-09, R59 Q-F16).
+        var startupFallbackFired = false
         let fallbackWork = DispatchWorkItem { [weak self] in
             guard let self,
                   self.monitorGeneration == capturedGen,
@@ -527,8 +529,10 @@ final class HostFileMonitor {
             self.startupFallbackWorkItem = nil
             self.startupFallbackActive = true
             self.startupTicketLock.lock()
+            startupFallbackFired = true
             let stalledTicket = self.activeStartupTicket
             self.startupTicketLock.unlock()
+            StartupAdmissionPool.shared.cancelPending(for: monitorKey)
             if let stalledTicket {
                 StartupAdmissionPool.shared.markTimedOut(stalledTicket)
             }
@@ -554,6 +558,7 @@ final class HostFileMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + startupTimeout, execute: fallbackWork)
 
         let pathKey = url.standardizedFileURL.path
+        let lateAdmissionTimeout = startupTimeout
         StartupAdmissionPool.shared.enqueue(
             monitorKey: monitorKey,
             pathKey: pathKey,
@@ -565,6 +570,21 @@ final class HostFileMonitor {
                 if cancelToken.isCancelled {
                     self.startupTicketLock.unlock()
                     StartupAdmissionPool.shared.markTimedOut(ticket)
+                } else if startupFallbackFired {
+                    // R59 Q-F16: Request was dequeued right as its initial startup fallback fired;
+                    // cancel it atomically before physical open runs (or arm a fresh bounded timeout
+                    // if already running) so no late queued worker can occupy a slot without a deadline.
+                    self.activeStartupTicket = ticket
+                    self.startupTicketLock.unlock()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + lateAdmissionTimeout) { [weak self] in
+                        guard let self else { return }
+                        self.startupTicketLock.lock()
+                        let stillSame = (self.activeStartupTicket === ticket)
+                        self.startupTicketLock.unlock()
+                        if stillSame {
+                            StartupAdmissionPool.shared.markTimedOut(ticket)
+                        }
+                    }
                 } else {
                     self.activeStartupTicket = ticket
                     self.startupTicketLock.unlock()
@@ -572,6 +592,12 @@ final class HostFileMonitor {
             }
         ) { [weak self] in
             guard !cancelToken.isCancelled else { return }
+            if let self {
+                self.startupTicketLock.lock()
+                let skipAfterFallback = startupFallbackFired
+                self.startupTicketLock.unlock()
+                if skipAfterFallback { return }
+            }
             let initialRev = revProvider(url)
             guard !cancelToken.isCancelled else { return }
             let fd = openFD(url)

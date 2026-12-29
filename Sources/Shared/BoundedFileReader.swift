@@ -1,6 +1,7 @@
 import CommonCrypto
 import Darwin
 import Foundation
+import os.log
 
 /// Errors thrown when a confirmed destination changes or collides before publication (Q22-01, R41 F-05).
 enum DestinationPublicationError: LocalizedError, Equatable {
@@ -407,10 +408,7 @@ enum PrivateFileWriter {
         // `destinationURL` now points to our staged file, and `stagingURL` holds whatever file
         // occupied `destinationURL` at the exact instant of the kernel swap.
         if displacedFileMatchesApproved(at: stagingURL, approved: approved) {
-            _ = stagingURL.withUnsafeFileSystemRepresentation { p -> Int32 in
-                guard let p else { return -1 }
-                return Darwin.unlink(p)
-            }
+            unlinkStagingAfterCommit(at: stagingURL, expectedIdentity: approved.revision.identity)
             return
         }
 
@@ -661,10 +659,8 @@ enum PrivateFileWriter {
                 }
             }
             if linkRC == 0 {
-                _ = stagingURL.withUnsafeFileSystemRepresentation { src in
-                    guard let src else { return Int32(-1) }
-                    return Darwin.unlink(src)
-                }
+                let stagedIdentity = lstatRevision(at: stagingURL)?.identity
+                unlinkStagingAfterCommit(at: stagingURL, expectedIdentity: stagedIdentity)
                 return
             }
             let linkErr = errno
@@ -923,7 +919,153 @@ enum PrivateFileWriter {
         }
     }
 
-    static func writeAtomic(_ data: Data, to url: URL, directoryPermissions: Int = 0o700) throws {
+    /// R59 Q-F07: Optional test seams for durable file & parent-directory synchronization.
+    nonisolated(unsafe) static var durableFileSyncHookForTesting: ((Int32, URL) -> Int32)?
+    nonisolated(unsafe) static var durableDirSyncHookForTesting: ((URL) -> Int32)?
+    /// R59 Q-F20: Optional test seam & bounded tracking for post-commit staging unlink failures.
+    nonisolated(unsafe) static var postCommitUnlinkHookForTesting: ((URL) -> Int32)?
+    private static let postCommitCleanupLock = NSLock()
+    private static var unresolvedPostCommitCleanups: [(url: URL, expectedIdentity: FileIdentity?)] = []
+
+    static var unresolvedPostCommitCleanupURLs: [URL] {
+        postCommitCleanupLock.lock()
+        defer { postCommitCleanupLock.unlock() }
+        return unresolvedPostCommitCleanups.map(\.url)
+    }
+
+    static func resetUnresolvedPostCommitCleanupsForTesting() {
+        postCommitCleanupLock.lock()
+        unresolvedPostCommitCleanups.removeAll()
+        postCommitCleanupLock.unlock()
+    }
+
+    /// Retries removing any tracked post-commit hidden staging files after verifying their
+    /// physical file identity so an already-committed destination is never disturbed (R59 Q-F20).
+    @discardableResult
+    static func retryUnresolvedPostCommitCleanups() -> Int {
+        postCommitCleanupLock.lock()
+        let pending = unresolvedPostCommitCleanups
+        unresolvedPostCommitCleanups.removeAll()
+        postCommitCleanupLock.unlock()
+        var remaining: [(url: URL, expectedIdentity: FileIdentity?)] = []
+        var removedCount = 0
+        for item in pending {
+            if let expected = item.expectedIdentity,
+               let live = lstatRevision(at: item.url)?.identity,
+               live != expected {
+                // Path was independently replaced; drop without deleting the unrelated occupant.
+                continue
+            }
+            if attemptUnlinkRetryingEINTR(at: item.url) {
+                removedCount += 1
+            } else {
+                remaining.append(item)
+            }
+        }
+        if !remaining.isEmpty {
+            postCommitCleanupLock.lock()
+            unresolvedPostCommitCleanups.append(contentsOf: remaining)
+            if unresolvedPostCommitCleanups.count > 64 {
+                unresolvedPostCommitCleanups.removeFirst(unresolvedPostCommitCleanups.count - 64)
+            }
+            postCommitCleanupLock.unlock()
+        }
+        return removedCount
+    }
+
+    private static func attemptUnlinkRetryingEINTR(at url: URL) -> Bool {
+        for _ in 0..<4 {
+            let rc: Int32
+            if let hook = postCommitUnlinkHookForTesting {
+                rc = hook(url)
+            } else {
+                rc = url.withUnsafeFileSystemRepresentation { p -> Int32 in
+                    guard let p else { errno = EINVAL; return -1 }
+                    return Darwin.unlink(p)
+                }
+            }
+            if rc == 0 || errno == ENOENT { return true }
+            if errno == EINTR { continue }
+            return false
+        }
+        return false
+    }
+
+    private static func unlinkStagingAfterCommit(at stagingURL: URL, expectedIdentity: FileIdentity?) {
+        guard !attemptUnlinkRetryingEINTR(at: stagingURL) else { return }
+        let err = errno
+        os_log(
+            "Post-commit staging unlink failed (errno=%d) for %{private}@; retaining bounded cleanup entry",
+            log: OSLog(subsystem: "com.markdownquicklook.app", category: "PrivateFileWriter"),
+            type: .error,
+            err,
+            stagingURL.lastPathComponent
+        )
+        postCommitCleanupLock.lock()
+        if !unresolvedPostCommitCleanups.contains(where: { $0.url == stagingURL }) {
+            unresolvedPostCommitCleanups.append((url: stagingURL, expectedIdentity: expectedIdentity))
+            if unresolvedPostCommitCleanups.count > 64 {
+                unresolvedPostCommitCleanups.removeFirst(unresolvedPostCommitCleanups.count - 64)
+            }
+        }
+        postCommitCleanupLock.unlock()
+    }
+
+    private static func syncFileDescriptorDurable(_ fd: Int32, for url: URL) throws {
+        if let hook = durableFileSyncHookForTesting {
+            let rc = hook(fd, url)
+            guard rc == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno != 0 ? errno : EIO))
+            }
+            return
+        }
+        if Darwin.fcntl(fd, F_FULLFSYNC) == 0 {
+            return
+        }
+        let fcntlErr = errno
+        if fcntlErr != ENOTSUP && fcntlErr != EINVAL && fcntlErr != ENOTTY {
+            // Fall back to fsync only on unsupported filesystems; retry EINTR on fsync.
+        }
+        while true {
+            if Darwin.fsync(fd) == 0 { return }
+            if errno == EINTR { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
+    private static func syncParentDirectoryDurable(_ dir: URL) throws {
+        if let hook = durableDirSyncHookForTesting {
+            let rc = hook(dir)
+            guard rc == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno != 0 ? errno : EIO))
+            }
+            return
+        }
+        let dfd: Int32 = dir.withUnsafeFileSystemRepresentation { p -> Int32 in
+            guard let p else { errno = EINVAL; return -1 }
+            return Darwin.open(p, O_RDONLY | O_DIRECTORY)
+        }
+        guard dfd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var dfdClosed = false
+        defer {
+            if !dfdClosed { _ = Darwin.close(dfd) }
+        }
+        if Darwin.fcntl(dfd, F_FULLFSYNC) != 0 {
+            while true {
+                if Darwin.fsync(dfd) == 0 { break }
+                if errno == EINTR { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        dfdClosed = true
+        if Darwin.close(dfd) != 0 && errno != EINTR {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
+    static func writeAtomic(_ data: Data, to url: URL, directoryPermissions: Int = 0o700, durable: Bool = false) throws {
         _ = try writeAtomicWithExpectation(
             data,
             to: url,
@@ -931,7 +1073,8 @@ enum PrivateFileWriter {
             filePermissions: 0o600,
             expectation: .allowOverwrite,
             selfPublishedRevision: nil,
-            verifyWrittenBytes: false
+            verifyWrittenBytes: false,
+            durable: durable
         )
     }
 
@@ -943,7 +1086,8 @@ enum PrivateFileWriter {
         filePermissions: mode_t = 0o600,
         expectation: DestinationExpectation,
         selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil,
-        verifyWrittenBytes: Bool = false
+        verifyWrittenBytes: Bool = false,
+        durable: Bool = false
     ) throws -> BoundedFileReader.FileRevisionSnapshot? {
         if expectation == .captureTimedOut {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
@@ -958,10 +1102,11 @@ enum PrivateFileWriter {
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
+        var fdClosed = false
         var succeeded = false
         var preserveTempOnFailure = false
         defer {
-            Darwin.close(fd)
+            if !fdClosed { _ = Darwin.close(fd) }
             if !succeeded && !preserveTempOnFailure { try? FileManager.default.removeItem(at: tempURL) }
         }
         try data.withUnsafeBytes { raw in
@@ -975,6 +1120,9 @@ enum PrivateFileWriter {
                 }
                 written += n
             }
+        }
+        if durable {
+            try syncFileDescriptorDurable(fd, for: tempURL)
         }
         let expectedDigest = sha256(of: data)
         if verifyWrittenBytes {
@@ -995,6 +1143,13 @@ enum PrivateFileWriter {
             expectedSHA256: expectedDigest,
             preserveStagingOnError: &preserveTempOnFailure
         )
+        if durable {
+            fdClosed = true
+            if Darwin.close(fd) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            try syncParentDirectoryDurable(dir)
+        }
         succeeded = true
         return published
     }

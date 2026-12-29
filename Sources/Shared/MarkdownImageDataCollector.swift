@@ -474,6 +474,9 @@ enum MarkdownImageDataCollector {
         let resource: AuthorizedLocalResource
     }
 
+    /// Optional test seam invoked right before `buildInlinePayload` reads a canonical image from disk (R59 Q-F17).
+    nonisolated(unsafe) static var onInlineReadAttemptForTesting: ((URL) -> Void)?
+
     private static func buildInlinePayload(
         from references: [LocalImageReference],
         limits: Limits,
@@ -483,6 +486,7 @@ enum MarkdownImageDataCollector {
         var assets: [String: String] = [:]
         var aliases: [String: String] = [:]
         var assetIDByCanonicalURL: [URL: String] = [:]
+        var rejectedCanonicalURLs: Set<URL> = []
         var collectedImageCount = 0
         var collectedRawBytes: UInt64 = 0
         var serializedIPCBytes: UInt64 = 32 // {"assets":{},"aliases":{}}
@@ -498,22 +502,34 @@ enum MarkdownImageDataCollector {
             if let existingID = assetIDByCanonicalURL[resource.canonicalURL] {
                 // Canonical resource already inlined: reuse without double-charging image count or raw bytes.
                 assetID = existingID
+            } else if rejectedCanonicalURLs.contains(resource.canonicalURL) {
+                // R59 Q-F17: Skip repeated read/base64-encode passes for URL aliases of an image
+                // already rejected for read failure or size/IPC budget exhaustion in this pass.
+                continue
             } else {
                 guard collectedImageCount < limits.maxImageCount else { break }
                 guard collectedRawBytes < limits.maxInlineTotalBytes else { continue }
                 let remainingRaw = limits.maxInlineTotalBytes - collectedRawBytes
                 let readCap = min(limits.maxImageBytes, remainingRaw)
-                guard resource.size <= readCap, readCap <= UInt64(Int.max) else { continue }
+                guard resource.size <= readCap, readCap <= UInt64(Int.max) else {
+                    rejectedCanonicalURLs.insert(resource.canonicalURL)
+                    continue
+                }
 
                 let data: Data
                 do {
+                    onInlineReadAttemptForTesting?(resource.canonicalURL)
                     data = try resource.readBounded(maxBytes: Int(readCap), verifyRevision: true, shouldCancel: shouldCancel)
                 } catch {
+                    rejectedCanonicalURLs.insert(resource.canonicalURL)
                     LocalResourceDiagnostics.log(error, operation: "inline-read")
                     continue
                 }
                 let actualBytes = UInt64(data.count)
-                guard actualBytes <= readCap, actualBytes <= remainingRaw else { continue }
+                guard actualBytes <= readCap, actualBytes <= remainingRaw else {
+                    rejectedCanonicalURLs.insert(resource.canonicalURL)
+                    continue
+                }
 
                 let dataURL = "data:\(resource.mimeType);base64,\(data.base64EncodedString())"
                 let candidateID = "a\(collectedImageCount)"
@@ -521,6 +537,7 @@ enum MarkdownImageDataCollector {
                 let assetSerializedCost = Self.jsonEscapedUTF8ByteCount(candidateID) + Self.jsonEscapedUTF8ByteCount(dataURL) + 2
                 guard serializedIPCBytes <= limits.maxSerializedIPCBytes,
                       assetSerializedCost <= limits.maxSerializedIPCBytes - serializedIPCBytes else {
+                    rejectedCanonicalURLs.insert(resource.canonicalURL)
                     LocalResourceDiagnostics.log(CocoaError(.fileReadTooLarge), operation: "inline-ipc-budget")
                     continue
                 }

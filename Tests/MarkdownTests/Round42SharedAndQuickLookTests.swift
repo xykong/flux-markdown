@@ -1005,31 +1005,42 @@ final class Round42SharedAndQuickLookTests: XCTestCase {
         let releaseOpens = DispatchSemaphore(value: 0)
         defer { for _ in 0..<8 { releaseOpens.signal() } }
 
-        let monitor = HostFileMonitor(
-            revisionProvider: { _ in nil },
-            openDescriptor: { url in
-                let nowActive = lock.withLock { () -> Int in
-                    activeOpens += 1
-                    maxActiveOpens = max(maxActiveOpens, activeOpens)
-                    openedOrder.append(url)
-                    return activeOpens
+        func makeMonitor() -> HostFileMonitor {
+            HostFileMonitor(
+                revisionProvider: { _ in nil },
+                openDescriptor: { url in
+                    let nowActive = lock.withLock { () -> Int in
+                        activeOpens += 1
+                        maxActiveOpens = max(maxActiveOpens, activeOpens)
+                        openedOrder.append(url)
+                        return activeOpens
+                    }
+                    if nowActive == 2 { twoBlocked.signal() }
+                    if url == urls[0] || url == urls[1] {
+                        _ = releaseOpens.wait(timeout: .now() + 5.0)
+                    }
+                    lock.withLock { activeOpens -= 1 }
+                    return Darwin.open(url.path, O_RDONLY | O_EVTONLY)
+                },
+                closeDescriptor: { fd in
+                    lock.withLock { closedFDs.append(fd) }
+                    Darwin.close(fd)
                 }
-                if nowActive == 2 { twoBlocked.signal() }
-                if url == urls[0] || url == urls[1] {
-                    _ = releaseOpens.wait(timeout: .now() + 5.0)
-                }
-                lock.withLock { activeOpens -= 1 }
-                return Darwin.open(url.path, O_RDONLY | O_EVTONLY)
-            },
-            closeDescriptor: { fd in
-                lock.withLock { closedFDs.append(fd) }
-                Darwin.close(fd)
-            }
-        )
-        defer { monitor.stop() }
+            )
+        }
+        // Hold both active startup slots with two live un-stopped monitors so urls[2..4] queue
+        // deterministically without retiring urls[0..1] into stalled quarantine (R53 Q-09).
+        let holder0 = makeMonitor()
+        let holder1 = makeMonitor()
+        let monitor = makeMonitor()
+        defer {
+            holder0.stop()
+            holder1.stop()
+            monitor.stop()
+        }
 
-        func startMon(_ u: URL) {
-            monitor.start(
+        func startMon(_ target: HostFileMonitor, _ u: URL) {
+            target.start(
                 url: u,
                 isStillActive: { true },
                 onInitialRevision: { _ in },
@@ -1039,17 +1050,21 @@ final class Round42SharedAndQuickLookTests: XCTestCase {
             )
         }
 
-        startMon(urls[0])
+        startMon(holder0, urls[0])
         XCTAssertTrue(waitUntil { lock.withLock { openedOrder.count >= 1 } })
-        startMon(urls[1])
+        startMon(holder1, urls[1])
         XCTAssertEqual(twoBlocked.wait(timeout: .now() + 3.0), .success)
-        startMon(urls[2])
-        startMon(urls[3])
-        startMon(urls[4])
+        startMon(monitor, urls[2])
+        startMon(monitor, urls[3])
+        startMon(monitor, urls[4])
 
         XCTAssertLessThanOrEqual(lock.withLock { maxActiveOpens }, 2,
                                  "Shared startup pool must bound concurrent blocking startup opens to 2")
 
+        // Cancel the two holders right before releasing their blocked opens so their returned FDs
+        // are recognized as stale and closed deterministically.
+        holder0.stop()
+        holder1.stop()
         releaseOpens.signal()
         releaseOpens.signal()
         XCTAssertTrue(waitUntil(timeout: 3.0) { lock.withLock { openedOrder.contains(urls[4]) } })

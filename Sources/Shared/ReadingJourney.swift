@@ -164,17 +164,33 @@ final class ReadingJourneyStore:ObservableObject {
                 self.recordsLock.lock()
                 self.isInitialLoadPending = false
                 self.didCompleteDiskHydration = true
+                var mergedToPersist: [Entry]?
                 if !decoded.isEmpty {
                     let localModified = self.localModifiedPathsBeforeHydration
                     let localEntries = self.records.filter { localModified.contains($0.path) }
                     let localPaths = Set(localEntries.map(\.path))
                     let merged = Array((localEntries + decoded.filter { !localPaths.contains($0.path) }).prefix(100))
                     self.records = merged
+                    if !localEntries.isEmpty {
+                        // R59 Q-F03: Advance persistenceGeneration and persist the merged snapshot
+                        // so any earlier pre-hydration save queued behind this loader cannot
+                        // overwrite the merged history with `[C]` alone.
+                        self.persistenceGeneration &+= 1
+                        mergedToPersist = merged
+                    }
                 }
                 let waiters = self.initialLoadWaiters
                 self.initialLoadWaiters.removeAll()
                 self.localModifiedPathsBeforeHydration.removeAll()
+                let writerHook = self.persistenceWriterForTesting
                 self.recordsLock.unlock()
+                if let mergedToPersist, let data = try? JSONEncoder().encode(mergedToPersist) {
+                    if let writerHook {
+                        writerHook(data)
+                    } else {
+                        defaults.set(data, forKey: storageKey)
+                    }
+                }
                 DispatchQueue.main.async { [weak self] in
                     for cb in waiters { cb() }
                     self?.changed()
@@ -268,9 +284,10 @@ final class ReadingJourneyStore:ObservableObject {
                 guard let self else { return }
                 self.recordsLock.lock()
                 let isLatest = (self.persistenceGeneration == capturedGen)
+                let liveRecords = isLatest ? self.records : []
                 self.recordsLock.unlock()
                 guard isLatest else { return }
-                guard let data = try? JSONEncoder().encode(snapshotRecords) else { return }
+                guard let data = try? JSONEncoder().encode(liveRecords) else { return }
                 if let writerHook {
                     writerHook(data)
                 } else {
@@ -460,42 +477,67 @@ final class ReadingJourneyBridge {
         let key = canonicalPath ?? ReadingJourneyStore.path(url)
         restore(webView, canonicalPath: key, store: store)
     }
-    static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true,store:ReadingJourneyStore = .shared) {
-        guard RendererBridgePolicy.accepts(message) else { return }
-        handleBody(message.body, webView: message.webView, url: url, canonicalPath: canonicalPath, generation: generation, allowNavigation: allowNavigation, allowSave: allowSave, allowSynchronousPathResolution: allowSynchronousPathResolution, store: store)
+    struct HandleResult: Equatable {
+        let accepted: Bool
+        let isUserInteraction: Bool
     }
 
-    static func handleBody(_ rawBody:Any,webView:WKWebView?,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true,store:ReadingJourneyStore = .shared) {
-        // QS-06: Validate message shape and `generation` BEFORE computing expected document ID so
-        // stale callbacks from a previous document never trigger synchronous symlink resolution for
-        // the next file on the main thread; when `allowSynchronousPathResolution` is false (Quick Look),
-        // drop messages while the cached canonical path is not yet ready.
+    @discardableResult
+    static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true,store:ReadingJourneyStore = .shared) -> HandleResult {
+        guard RendererBridgePolicy.accepts(message) else { return HandleResult(accepted: false, isUserInteraction: false) }
+        return handleBody(message.body, webView: message.webView, url: url, canonicalPath: canonicalPath, generation: generation, allowNavigation: allowNavigation, allowSave: allowSave, allowSynchronousPathResolution: allowSynchronousPathResolution, store: store)
+    }
+
+    @discardableResult
+    static func handleBody(_ rawBody:Any,webView:WKWebView?,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true,store:ReadingJourneyStore = .shared) -> HandleResult {
+        // QS-06 & R59 Q-F08: Validate message shape, generation, and document ID BEFORE recording
+        // interaction or mutating store state, and distinguish automatic post-render saves from
+        // real user scroll/zoom/jump interactions so cold-open hydration restores saved positions.
         guard let url,
               let body = rawBody as? [String: Any],
               body["generation"] as? String == generation,
-              Set(body.keys).isSubset(of: ["action", "generation", "documentId", "state", "before", "after", "direction"]),
-              let action = body["action"] as? String else { return }
+              Set(body.keys).isSubset(of: ["action", "generation", "documentId", "state", "before", "after", "direction", "automatic"]),
+              let action = body["action"] as? String else { return HandleResult(accepted: false, isUserInteraction: false) }
+        let isAutomatic = (body["automatic"] as? Bool) == true
         let resolvedCanonical: String
         if let canonicalPath {
             resolvedCanonical = canonicalPath
         } else if allowSynchronousPathResolution {
             resolvedCanonical = ReadingJourneyStore.path(url)
         } else {
-            return
+            return HandleResult(accepted: false, isUserInteraction: false)
         }
         let expectedDocID = ReadingJourneyStore.documentID(canonicalPath: resolvedCanonical)
-        guard body["documentId"] as? String == expectedDocID else { return }
+        guard body["documentId"] as? String == expectedDocID else { return HandleResult(accepted: false, isUserInteraction: false) }
+        var isUserInteraction = false
         switch action {
         case "save":
             if allowSave, let state=body["state"].flatMap(ReadingSnapshot.init(body:)){
+                if isAutomatic && store.isInitialLoadPendingForTesting {
+                    // Defer automatic initial-render save while disk hydration is still pending
+                    // so the hydrated saved position can restore instead of being clobbered.
+                    break
+                }
                 store.save(state,for:url,canonicalPath:resolvedCanonical)
-                (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom), fromUserInteraction: true)
+                if !isAutomatic {
+                    isUserInteraction = true
+                    (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom), fromUserInteraction: true)
+                }
             }
-        case "jump":if allowNavigation,let before=body["before"].flatMap(ReadingSnapshot.init(body:)),let after=body["after"].flatMap(ReadingSnapshot.init(body:)){store.jump(in:url,from:before,to:after,canonicalPath:resolvedCanonical)}
-        case "navigate":if allowNavigation,let direction=body["direction"] as? Int,[-1,1].contains(direction),let state=body["state"].flatMap(ReadingSnapshot.init(body:)){store.navigate(direction,from:url,state:state,canonicalPath:resolvedCanonical)}
+        case "jump":
+            if allowNavigation,let before=body["before"].flatMap(ReadingSnapshot.init(body:)),let after=body["after"].flatMap(ReadingSnapshot.init(body:)){
+                isUserInteraction = true
+                store.jump(in:url,from:before,to:after,canonicalPath:resolvedCanonical)
+            }
+        case "navigate":
+            if allowNavigation,let direction=body["direction"] as? Int,[-1,1].contains(direction),let state=body["state"].flatMap(ReadingSnapshot.init(body:)){
+                isUserInteraction = true
+                store.navigate(direction,from:url,state:state,canonicalPath:resolvedCanonical)
+            }
         case "availability":break
-        default:return
+        default:return HandleResult(accepted: false, isUserInteraction: false)
         }
         if let webView{update(webView, store: store)}
+        return HandleResult(accepted: true, isUserInteraction: isUserInteraction)
     }
 }

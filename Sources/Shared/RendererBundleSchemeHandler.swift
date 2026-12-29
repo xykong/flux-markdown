@@ -19,12 +19,11 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
     /// compiling `RendererBundleSchemeHandler.swift` directly always link cleanly.
     internal final class BundleReadAdmissionPool {
         final class Ticket {
-            private let lock = NSLock()
-            private weak var pool: BundleReadAdmissionPool?
-            private let pathKey: String?
-            private let usesReserveLane: Bool
-            private var timedOut = false
-            private var finished = false
+            fileprivate weak var pool: BundleReadAdmissionPool?
+            fileprivate let pathKey: String?
+            fileprivate let usesReserveLane: Bool
+            fileprivate var timedOut = false
+            fileprivate var finished = false
 
             fileprivate init(pool: BundleReadAdmissionPool, pathKey: String?, usesReserveLane: Bool) {
                 self.pool = pool
@@ -33,33 +32,11 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             }
 
             func markTimedOut() {
-                lock.lock()
-                guard !timedOut, !finished else {
-                    lock.unlock()
-                    return
-                }
-                timedOut = true
-                let owner = pool
-                let key = pathKey
-                let reserve = usesReserveLane
-                lock.unlock()
-                owner?.transitionToStalled(pathKey: key, usesReserveLane: reserve)
+                pool?.transitionTicketToStalled(self)
             }
 
             func finishPhysicalWork() {
-                lock.lock()
-                guard !finished else {
-                    lock.unlock()
-                    return
-                }
-                let wasTimedOut = timedOut
-                finished = true
-                let owner = pool
-                let key = pathKey
-                let reserve = usesReserveLane
-                pool = nil
-                lock.unlock()
-                owner?.finishPhysical(wasTimedOut: wasTimedOut, pathKey: key, usesReserveLane: reserve)
+                pool?.finishTicketPhysicalWork(self)
             }
         }
 
@@ -112,41 +89,63 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             return nil
         }
 
-        fileprivate func transitionToStalled(pathKey: String?, usesReserveLane: Bool) {
+        internal func tryAcquireForTesting(pathKey: String?) -> Ticket? {
             lock.lock()
-            if usesReserveLane {
+            defer { lock.unlock() }
+            return tryAcquireLocked(pathKey: pathKey)
+        }
+
+        /// R59 Q-F01: Serialize ticket state transitions and pool counters under one lock so a
+        /// concurrent `stop` and physical read completion can never leave an orphan stalled record.
+        fileprivate func transitionTicketToStalled(_ ticket: Ticket) {
+            lock.lock()
+            guard !ticket.timedOut, !ticket.finished, ticket.pool === self else {
+                lock.unlock()
+                return
+            }
+            ticket.timedOut = true
+            if ticket.usesReserveLane {
                 reserveActive = false
                 reserveStalledCount += 1
             } else {
                 activeCount = max(0, activeCount - 1)
             }
             stalledCount += 1
-            if let pathKey {
+            if let pathKey = ticket.pathKey {
                 stalledByPath[pathKey, default: 0] += 1
             }
             lock.unlock()
+            drainPending()
         }
 
-        fileprivate func finishPhysical(wasTimedOut: Bool, pathKey: String?, usesReserveLane: Bool) {
+        fileprivate func finishTicketPhysicalWork(_ ticket: Ticket) {
             lock.lock()
+            guard !ticket.finished, ticket.pool === self else {
+                lock.unlock()
+                return
+            }
+            let wasTimedOut = ticket.timedOut
+            ticket.finished = true
+            ticket.pool = nil
             if wasTimedOut {
                 stalledCount = max(0, stalledCount - 1)
-                if usesReserveLane {
+                if ticket.usesReserveLane {
                     reserveStalledCount = max(0, reserveStalledCount - 1)
                 }
-                if let pathKey, let count = stalledByPath[pathKey] {
+                if let pathKey = ticket.pathKey, let count = stalledByPath[pathKey] {
                     if count <= 1 {
                         stalledByPath.removeValue(forKey: pathKey)
                     } else {
                         stalledByPath[pathKey] = count - 1
                     }
                 }
-            } else if usesReserveLane {
+            } else if ticket.usesReserveLane {
                 reserveActive = false
             } else {
                 activeCount = max(0, activeCount - 1)
             }
             lock.unlock()
+            drainPending()
         }
 
         private var isHardExhaustedLocked: Bool {
