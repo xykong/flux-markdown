@@ -324,6 +324,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     ) {
         let arrivalSeq = DocumentPositionStore.nextArrivalSequence()
         let requestedPath = request.fileURL.standardizedFileURL.path
+        // R60 H-F04: An independent document URL open must never be suppressed by an earlier
+        // superseded Open Recent request for the same path.
+        RecentDocumentOpenSequencer.shared.clearSuppressedScenePath(request.fileURL)
         let arrivalLease = Self.beginRequestedURLArrival(arrivalSeq, for: requestedPath)
         nextURLEventArrivalSequence = arrivalSeq
         os_log("Document URL request received; seq=%llu position=%{public}@ placement=%{public}d", type: .info,
@@ -391,6 +394,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let id = accepted.positionID
                 let searchID = accepted.searchID
                 let placementID = accepted.placementID
+                RecentDocumentOpenSequencer.shared.clearSuppressedScenePath(resolvedURL)
                 performOpen(resolvedURL) { document, alreadyOpen, error in
                     DispatchQueue.main.async {
                         if let error {
@@ -1073,10 +1077,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 private struct DocumentViewModeContext: NSViewRepresentable {
     let isSource: Bool
     let toggle: () -> Void
+    let selectSource: () -> Void
 
     final class ContextView: NSView {
         var isSource: Bool = false
         var toggle: () -> Void = {}
+        var selectSource: () -> Void = {}
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -1087,9 +1093,15 @@ private struct DocumentViewModeContext: NSViewRepresentable {
             guard let window else { return }
             let currentIsSource = isSource
             let currentToggle = toggle
+            let currentSelectSource = selectSource
             DispatchQueue.main.async { [weak self, weak window] in
                 guard let self, let window, self.window === window else { return }
-                DocumentViewModeSelection.shared.register(isSource: currentIsSource, toggle: currentToggle, for: window)
+                DocumentViewModeSelection.shared.register(
+                    isSource: currentIsSource,
+                    toggle: currentToggle,
+                    selectSource: currentSelectSource,
+                    for: window
+                )
             }
         }
     }
@@ -1098,12 +1110,14 @@ private struct DocumentViewModeContext: NSViewRepresentable {
         let view = ContextView()
         view.isSource = isSource
         view.toggle = toggle
+        view.selectSource = selectSource
         return view
     }
 
     func updateNSView(_ view: ContextView, context: Context) {
         view.isSource = isSource
         view.toggle = toggle
+        view.selectSource = selectSource
         view.refresh()
     }
 }
@@ -1637,9 +1651,11 @@ private struct DocumentPreviewScene: View {
                 showToolbarToast(resetZoomToastMessage)
             }
         })
-        .background(DocumentViewModeContext(isSource: viewMode == .source) {
-            viewMode = (viewMode == .preview) ? .source : .preview
-        })
+        .background(DocumentViewModeContext(
+            isSource: viewMode == .source,
+            toggle: { viewMode = (viewMode == .preview) ? .source : .preview },
+            selectSource: { viewMode = .source }
+        ))
         .interfaceLayoutDirection(for: renderPrefs.uiLanguage)
     }
 

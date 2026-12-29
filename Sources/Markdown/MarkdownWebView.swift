@@ -1798,12 +1798,21 @@ struct MarkdownWebView: NSViewRepresentable {
             committedDOMCanonicalPath = nil
             committedDOMGeneration = nil
             currentCanonicalFilePath = nil
+            appliedReadingSnapshotGeneration = nil
+            userInteractedReadingGeneration = nil
+            pendingDeferredColdReadingRestore = false
             promotePendingPreservedConflictsToDetached()
             for notice in webView.subviews.compactMap({ $0 as? IncidentNotice }) where notice.failureKind != .rendererResources {
                 notice.removeFromSuperview()
             }
             currentFileURL = fileURL
         }
+
+        private var appliedReadingSnapshotGeneration: String? = nil
+        private var userInteractedReadingGeneration: String? = nil
+        private var renderStartUserZoomRevisionForReading: UInt64 = 0
+        private var pendingDeferredColdReadingRestore: Bool = false
+        internal var lateReadingRestoreAppliedForTesting: ((ReadingSnapshot) -> Void)?
 
         @objc private func readingBack(_ notification: Notification) {
             handleNativeReadingNavigation(direction: -1, notification: notification)
@@ -1812,7 +1821,57 @@ struct MarkdownWebView: NSViewRepresentable {
         @objc private func readingForward(_ notification: Notification) {
             handleNativeReadingNavigation(direction: 1, notification: notification)
         }
-        @objc private func updateReadingJourney() { if let webView=currentWebView{ReadingJourneyBridge.update(webView)} }
+        @objc private func updateReadingJourney() {
+            if let webView = currentWebView {
+                ReadingJourneyBridge.update(webView)
+            }
+            // R60 H-F01: If deferred ReadingJourneyStore hydration finishes after a cold-open
+            // render started or committed without a saved snapshot, restore the saved position and
+            // zoom once for the current document as long as the user has not interacted or navigated.
+            guard isWebViewLoaded,
+                  isDOMMountedForCurrentURL,
+                  !renderingPositionContent else {
+                pendingDeferredColdReadingRestore = true
+                return
+            }
+            applyDeferredColdReadingSnapshotIfEligible()
+        }
+
+        private func applyDeferredColdReadingSnapshotIfEligible() {
+            guard isWebViewLoaded,
+                  isDOMMountedForCurrentURL,
+                  !renderingPositionContent,
+                  let webView = currentWebView,
+                  let gen = committedDOMGeneration,
+                  errorRegistry.scope.uuidString == gen,
+                  appliedReadingSnapshotGeneration != gen,
+                  userInteractedReadingGeneration != gen,
+                  let canonicalPath = committedDOMCanonicalPath ?? currentCanonicalFilePath else {
+                return
+            }
+            let currentZoomRev = (webView as? NativeMagnifyingWebView)?.userZoomRevision ?? 0
+            guard currentZoomRev == renderStartUserZoomRevisionForReading else { return }
+            guard let snapshot = ReadingJourneyStore.shared.state(canonicalPath: canonicalPath) else { return }
+            appliedReadingSnapshotGeneration = gen
+            pendingDeferredColdReadingRestore = false
+            let capturedZoomRev = renderStartUserZoomRevisionForReading
+            if let hook = lateReadingRestoreAppliedForTesting {
+                hook(snapshot)
+            } else {
+                webView.callAsyncJavaScript(
+                    "window.closeDiagramFocus?.();window.restoreReadingState?.(state)",
+                    arguments: ["state": snapshot.object],
+                    in: nil,
+                    in: .page,
+                    completionHandler: nil
+                )
+                (webView as? NativeMagnifyingWebView)?.adoptRenderSnapshotZoom(
+                    CGFloat(snapshot.zoom),
+                    capturedUserZoomRevision: capturedZoomRev
+                )
+            }
+        }
+
         @objc private func restoreReadingJourney(_ notification:Notification) {
             guard let url=notification.object as? URL,let currentFileURL else { return }
             let incomingPath = (notification.userInfo?["canonicalPath"] as? String) ?? url.standardizedFileURL.path
@@ -1820,6 +1879,11 @@ struct MarkdownWebView: NSViewRepresentable {
             guard incomingPath == currentPath || url.standardizedFileURL == currentFileURL.standardizedFileURL,
                   !renderingPositionContent,
                   let webView=currentWebView else { return }
+            if let gen = committedDOMGeneration {
+                appliedReadingSnapshotGeneration = gen
+                userInteractedReadingGeneration = gen
+                pendingDeferredColdReadingRestore = false
+            }
             ReadingJourneyBridge.restore(webView, url: url, canonicalPath: currentCanonicalFilePath ?? incomingPath)
         }
 
@@ -4519,8 +4583,11 @@ struct MarkdownWebView: NSViewRepresentable {
                                 guard let self else { return }
                                 if let hook = self.switchToSourceModeForTesting {
                                     hook()
-                                } else if self.currentWebView?.window != nil {
-                                    DocumentViewModeSelection.shared.toggleActiveWindow()
+                                } else if let owningWindow = self.currentWebView?.window {
+                                    // R60 H-F05: Select Source idempotently on this owning window
+                                    // instead of toggling, so pressing View Source while a Source
+                                    // render is already pending never switches back to Preview.
+                                    DocumentViewModeSelection.shared.selectSourceMode(for: owningWindow)
                                 } else {
                                     self.retryPreview()
                                 }
@@ -4868,6 +4935,14 @@ struct MarkdownWebView: NSViewRepresentable {
                         self.stagedDOMCanonicalPathByGeneration.removeAll()
                         self.diagramExportBridge.retireNotices(forScopeChangedTo: feedbackGeneration)
                     }
+                    if renderedSnapshotZoom != nil {
+                        self.appliedReadingSnapshotGeneration = feedbackGeneration
+                        self.pendingDeferredColdReadingRestore = false
+                    } else if !isSameDocumentUpdate {
+                        self.appliedReadingSnapshotGeneration = nil
+                        self.userInteractedReadingGeneration = nil
+                        self.renderStartUserZoomRevisionForReading = capturedUserZoomRevision
+                    }
                     self.stagedDOMFileURLByGeneration[feedbackGeneration] = fileURL
                     if let canonical = self.currentCanonicalFilePath {
                         self.stagedDOMCanonicalPathByGeneration[feedbackGeneration] = canonical
@@ -5172,8 +5247,20 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.usage.rendered()
                             if let fileURL {
                                 if let boundCanonical = effectiveCanonicalPath {
+                                    let hadExplicitPosition = DocumentPositionStore.shared.peek(
+                                        for: fileURL,
+                                        canonicalPath: boundCanonical,
+                                        allowBlockingResolve: false
+                                    ) != nil
                                     ReadingJourneyBridge.restore(webView, canonicalPath: boundCanonical)
                                     self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: boundCanonical)
+                                    if hadExplicitPosition {
+                                        self.userInteractedReadingGeneration = feedbackGeneration
+                                        self.pendingDeferredColdReadingRestore = false
+                                    } else if self.pendingDeferredColdReadingRestore
+                                        || self.appliedReadingSnapshotGeneration != feedbackGeneration {
+                                        self.applyDeferredColdReadingSnapshotIfEligible()
+                                    }
                                     self.replayPendingReadingJourneyNavigationIfReady(
                                         in: webView,
                                         for: fileURL,
@@ -5723,16 +5810,54 @@ struct MarkdownWebView: NSViewRepresentable {
                     return true
                 }
             }
-            ReadingJourneyBridge.handleBody(
+            let hasPendingRestoreSnapshot = (
+                appliedReadingSnapshotGeneration != generation
+                    && userInteractedReadingGeneration != generation
+                    && (resolvedCanonical.flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) } != nil)
+            )
+            let outcome = ReadingJourneyBridge.handleBody(
                 body,
                 webView: webView,
                 url: committedDOMFileURL,
                 canonicalPath: resolvedCanonical,
                 generation: generation,
                 allowNavigation: true,
+                suppressAutomaticSave: hasPendingRestoreSnapshot,
                 allowSynchronousPathResolution: false
             )
+            if outcome.isUserInteraction {
+                userInteractedReadingGeneration = generation
+                pendingDeferredColdReadingRestore = false
+            }
             return true
+        }
+
+        @discardableResult
+        internal func configureColdOpenReadingStateForTesting(
+            webView: NativeMagnifyingWebView,
+            fileURL: URL,
+            canonicalPath: String,
+            appliedSnapshot: Bool = false
+        ) -> String {
+            let gen = errorRegistry.beginDocument()
+            currentWebView = webView
+            isWebViewLoaded = true
+            isDOMMountedForCurrentURL = true
+            renderingPositionContent = false
+            currentFileURL = fileURL
+            committedDOMFileURL = fileURL
+            currentCanonicalFilePath = canonicalPath
+            committedDOMCanonicalPath = canonicalPath
+            committedDOMGeneration = gen
+            appliedReadingSnapshotGeneration = appliedSnapshot ? gen : nil
+            userInteractedReadingGeneration = nil
+            renderStartUserZoomRevisionForReading = (webView as? NativeMagnifyingWebView)?.userZoomRevision ?? 0
+            pendingDeferredColdReadingRestore = false
+            return gen
+        }
+
+        internal func triggerReadingJourneyChangedForTesting() {
+            updateReadingJourney()
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

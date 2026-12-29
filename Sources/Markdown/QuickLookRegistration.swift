@@ -2107,12 +2107,66 @@ enum QuickLookRegistration {
                         if let priorHandler = decodedLegacy?[uti], !priorHandler.isEmpty {
                             guard !isSelfApp(priorHandler) else { continue }
                             let flatLive = currentEditorProvider(uti)
-                            if let roleHandlersProvider {
+                            if let roleHandlersProvider, let setRoleHandlerProvider {
                                 let live = roleHandlersProvider(uti)
                                 // R46 Host F-10: When all applicable roles and the flat handler are
                                 // observable, agree with each other, and point to a non-FluxMarkdown
                                 // third-party app, respect the user's later editor change and retire
                                 // this schema-1 editor obligation without overwriting it.
+                                let consistentThirdPartyAllRoles: Bool = {
+                                    guard let liveAll = live.all,
+                                          let liveViewer = live.viewer,
+                                          let liveEditor = live.editor,
+                                          let flatLive,
+                                          !isSelfApp(liveAll),
+                                          sameApp(liveAll, liveViewer),
+                                          sameApp(liveAll, liveEditor),
+                                          sameApp(liveAll, flatLive) else {
+                                        return false
+                                    }
+                                    return true
+                                }()
+                                if consistentThirdPartyAllRoles {
+                                    continue
+                                }
+                                let hasLiveSplit = (live.viewer != nil && live.editor != nil && !sameApp(live.viewer, live.editor))
+                                    || (live.editor != nil && !isSelfApp(live.editor) && !sameApp(live.editor, priorHandler))
+                                    || (live.viewer != nil && !isSelfApp(live.viewer) && !sameApp(live.viewer, priorHandler))
+                                if hasLiveSplit {
+                                    editorsAllOK = false
+                                    continue
+                                }
+                                let observedPreAll = live.all ?? flatLive
+                                let anyRolePointsToSelf = isSelfApp(observedPreAll) || isSelfApp(live.viewer) || isSelfApp(live.editor)
+                                if observedPreAll == nil && live.viewer == nil && live.editor == nil {
+                                    // Current handlers are completely unobservable: preserve ledger (H25-19).
+                                    editorsAllOK = false
+                                    continue
+                                }
+                                guard anyRolePointsToSelf else { continue }
+                                // R60 H-F03: Reuse role-aware restoration and verification across
+                                // `.all`, `.viewer`, and `.editor` so a partial flat-only update
+                                // never retires the repair ledger while an individual role still
+                                // points to FluxMarkdown.
+                                let roleErrors = restoreSingleUTIRoles(
+                                    uti: uti,
+                                    targetAll: priorHandler,
+                                    targetViewer: priorHandler,
+                                    targetEditor: priorHandler,
+                                    roleHandlersProvider: roleHandlersProvider,
+                                    setRoleHandlerProvider: setRoleHandlerProvider
+                                )
+                                let postLive = roleHandlersProvider(uti)
+                                let observedPostAll = postLive.all ?? currentEditorProvider(uti)
+                                let stillSelf = isSelfApp(observedPostAll) || isSelfApp(postLive.viewer) || isSelfApp(postLive.editor)
+                                let unobservable = (observedPostAll == nil && postLive.viewer == nil && postLive.editor == nil)
+                                if !roleErrors.isEmpty || stillSelf || unobservable {
+                                    editorsAllOK = false
+                                }
+                                continue
+                            }
+                            if let roleHandlersProvider {
+                                let live = roleHandlersProvider(uti)
                                 let consistentThirdPartyAllRoles: Bool = {
                                     guard let liveAll = live.all,
                                           let liveViewer = live.viewer,
@@ -2144,7 +2198,13 @@ enum QuickLookRegistration {
                             }
                             guard isSelfApp(flatLive) else { continue }
                             let st = setEditorProvider(uti, priorHandler)
-                            if st != noErr || !sameApp(currentEditorProvider(uti), priorHandler) {
+                            let postFlatOK = (st == noErr && sameApp(currentEditorProvider(uti), priorHandler))
+                            if let roleHandlersProvider {
+                                let postLive = roleHandlersProvider(uti)
+                                if !postFlatOK || isSelfApp(postLive.viewer) || isSelfApp(postLive.editor) || isSelfApp(postLive.all) {
+                                    editorsAllOK = false
+                                }
+                            } else if !postFlatOK {
                                 editorsAllOK = false
                             }
                         } else if isSelfApp(currentEditorProvider(uti)) {

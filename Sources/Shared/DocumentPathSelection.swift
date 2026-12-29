@@ -145,9 +145,11 @@ final class DocumentViewModeSelection: ObservableObject {
     private final class Entry {
         var isSource: Bool
         var toggle: () -> Void
-        init(isSource: Bool, toggle: @escaping () -> Void) {
+        var selectSource: (() -> Void)?
+        init(isSource: Bool, toggle: @escaping () -> Void, selectSource: (() -> Void)? = nil) {
             self.isSource = isSource
             self.toggle = toggle
+            self.selectSource = selectSource
         }
     }
 
@@ -175,8 +177,13 @@ final class DocumentViewModeSelection: ObservableObject {
 
     deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
-    func register(isSource: Bool, toggle: @escaping () -> Void, for window: NSWindow) {
-        entries.setObject(Entry(isSource: isSource, toggle: toggle), forKey: window)
+    func register(
+        isSource: Bool,
+        toggle: @escaping () -> Void,
+        selectSource: (() -> Void)? = nil,
+        for window: NSWindow
+    ) {
+        entries.setObject(Entry(isSource: isSource, toggle: toggle, selectSource: selectSource), forKey: window)
         if window.isKeyWindow || selectedWindow === window { select(window) }
     }
 
@@ -197,5 +204,16 @@ final class DocumentViewModeSelection: ObservableObject {
         guard let window = selectedWindow ?? NSApp?.keyWindow,
               let entry = entries.object(forKey: window) else { return }
         entry.toggle()
+    }
+
+    /// Idempotently selects Source mode for `window` without toggling an already-Source window
+    /// back to Preview (R60 H-F05).
+    func selectSourceMode(for window: NSWindow) {
+        guard let entry = entries.object(forKey: window) else { return }
+        if let selectSource = entry.selectSource {
+            selectSource()
+        } else if !entry.isSource {
+            entry.toggle()
+        }
     }
 }

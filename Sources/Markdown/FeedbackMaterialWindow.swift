@@ -5804,6 +5804,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     static var retainedCountForTesting: Int { retained.count }
     static var allRetainedForTesting: [FeedbackMaterialWindow] { Array(retained.values) }
     static func retainedForTesting(incidentID: UUID) -> FeedbackMaterialWindow? { retained[incidentID] }
+    static func seedClosedPreservedStateForTesting(_ state: PreservedMaterialState, for id: UUID) {
+        preservedStates[id] = state
+        preservedOrder.removeAll { $0 == id }
+        preservedOrder.append(id)
+    }
     static var preservedStateCountForTesting: Int { preservedStates.count }
     static var preservedTotalBytesForTesting: Int {
         preservedStates.values.reduce(0) { $0 + $1.approximateByteSize }
@@ -5974,10 +5979,55 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         syncSpillRecoveryVisibility()
     }
 
+    /// True when the incident has any tracked materials OR a closed in-memory preserved snapshot
+    /// (including parent-notes-only copies) that must be cleaned up on eviction/discard (R60 H-F02).
+    static func hasAnyTrackedMaterialOrPreservedState(for incidentID: UUID) -> Bool {
+        hasUserEditedMaterials(for: incidentID)
+            || preservedStates[incidentID] != nil
+            || spillingEvictedStates[incidentID] != nil
+    }
+
+    /// Synchronizes an open OR closed in-memory materials snapshot immediately when its parent
+    /// general report edits/clears notes, redacts diagnostics, or toggles diagnostics off, and
+    /// retires a parent-only closed cache once cleared so cleared notes never resurrect on quit (H10-02, R60 H-F02).
+    static func syncLiveParentDraftIncludingClosed(_ snapshot: IncidentDraft) {
+        let id = snapshot.incident.id
+        retained[id]?.sync(from: snapshot)
+        guard var closed = preservedStates[id] else { return }
+        if closed.notesCopiedFromParent || snapshot.textEditRevision >= closed.textEditRevision {
+            closed.notes = snapshot.notes
+            closed.textEditRevision = max(closed.textEditRevision, snapshot.textEditRevision)
+            closed.notesCopiedFromParent = true
+        }
+        if snapshot.diagnosticsEditRevision >= closed.diagnosticsEditRevision {
+            closed.includeDiagnostics = snapshot.includeDiagnostics
+            closed.diagnosticsEditRevision = snapshot.diagnosticsEditRevision
+            closed.explicitDiagnosticsChoice = snapshot.explicitDiagnosticsChoice
+        }
+        if snapshot.diagnosticsContentRevision >= closed.diagnosticsContentRevision {
+            closed.diagnosticsContentRevision = snapshot.diagnosticsContentRevision
+            closed.userEditedDiagnostics = snapshot.userEditedDiagnostics
+            closed.customDiagnostics = snapshot.userEditedDiagnostics ? snapshot.customDiagnostics : nil
+        }
+        closed.stateVersion = UUID()
+        let hasRemainingContent = !closed.sampleSlot.text.isEmpty
+            || (closed.documentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)
+            || (closed.previousDocumentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)
+            || !closed.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || closed.userEditedDiagnostics
+            || !closed.allAlternates.isEmpty
+        if !hasRemainingContent && !incidentsWithSpillFiles.contains(id) && !hasProtectedSpill(for: id) {
+            preservedStates.removeValue(forKey: id)
+            durableClosedStateVersionByIncident.removeValue(forKey: id)
+        } else {
+            preservedStates[id] = closed
+        }
+    }
+
     /// Synchronizes an already-open materials window immediately when its parent general report edits
     /// notes, redacts diagnostics, or toggles diagnostics off (H10-02).
     static func syncLiveParentDraftIfOpen(_ snapshot: IncidentDraft) {
-        retained[snapshot.incident.id]?.sync(from: snapshot)
+        syncLiveParentDraftIncludingClosed(snapshot)
     }
 
     private func currentPersistedEditFingerprint() -> PersistedEditFingerprint {

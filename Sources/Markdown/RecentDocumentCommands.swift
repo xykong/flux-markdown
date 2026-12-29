@@ -215,8 +215,9 @@ struct RecentDocumentCommands: Commands {
                 }
             case .success(let resolvedURL):
                 guard isCurrent() else {
-                    sequencer.markSupersededScenePath(url, sequence: activationSeq)
-                    sequencer.markSupersededScenePath(resolvedURL, sequence: activationSeq)
+                    // R60 H-F04: No document was opened for this superseded request, so never
+                    // install a dangling scene-appearance suppression marker that could suppress a
+                    // later independent open of the same file.
                     arrivalLease.finish()
                     onSuperseded?()
                     return
@@ -225,11 +226,11 @@ struct RecentDocumentCommands: Commands {
                 openDocument(resolvedURL) { document, documentWasAlreadyOpen, error in
                     DispatchQueue.main.async {
                         guard isCurrent() else {
-                            sequencer.markSupersededScenePath(url, sequence: activationSeq)
-                            sequencer.markSupersededScenePath(resolvedURL, sequence: activationSeq)
-                            // Dispose ONLY of a freshly opened, unshown document owned by this
-                            // superseded request — never close an already-open document window!
+                            // Suppress SwiftUI scene appearance ONLY when this superseded request
+                            // actually opened a new document instance that might still emit `onAppear`.
                             if let document, !documentWasAlreadyOpen {
+                                sequencer.markSupersededScenePath(url, sequence: activationSeq)
+                                sequencer.markSupersededScenePath(resolvedURL, sequence: activationSeq)
                                 closeDoc(document)
                             }
                             arrivalLease.finish()

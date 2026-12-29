@@ -7383,22 +7383,30 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             pendingDiscardIDs.insert(discardingID)
         }
         handledIDs.formUnion(pendingDiscardIDs)
-        if hasUnsavedEditableContent,
-           !pendingDiscardIDs.contains(trackingIncident.id),
+        if !pendingDiscardIDs.contains(trackingIncident.id),
            !FeedbackMaterialWindow.hasOpenRetainedWindow(for: trackingIncident.id) {
-            handledIDs.insert(trackingIncident.id)
-            if FeedbackMaterialWindow.persistGeneralDraftOnTermination(
-                incidentID: trackingIncident.id,
-                notes: notes,
-                notesEditRevision: notesEditRevision,
-                includeDiagnostics: includeDiagnostics,
-                diagnosticsEditRevision: diagnosticsEditRevision,
-                diagnosticsContentRevision: diagnosticsContentRevision,
-                explicitDiagnosticsChoice: explicitDiagnosticsChoice,
-                userEditedDiagnostics: userEditedDiagnostics,
-                customDiagnostics: userEditedDiagnostics ? diagnostics : nil
-            ) {
-                persistedAny = true
+            if hasUnsavedEditableContent {
+                handledIDs.insert(trackingIncident.id)
+                if FeedbackMaterialWindow.persistGeneralDraftOnTermination(
+                    incidentID: trackingIncident.id,
+                    notes: notes,
+                    notesEditRevision: notesEditRevision,
+                    includeDiagnostics: includeDiagnostics,
+                    diagnosticsEditRevision: diagnosticsEditRevision,
+                    diagnosticsContentRevision: diagnosticsContentRevision,
+                    explicitDiagnosticsChoice: explicitDiagnosticsChoice,
+                    userEditedDiagnostics: userEditedDiagnostics,
+                    customDiagnostics: userEditedDiagnostics ? diagnostics : nil
+                ) {
+                    persistedAny = true
+                }
+            } else {
+                // R60 H-F02: Reconcile any closed parent-only cache when the user cleared the live
+                // report so termination never writes cleared notes from a stale closed cache.
+                FeedbackMaterialWindow.syncLiveParentDraftIncludingClosed(makeMaterialDraft())
+                if !FeedbackMaterialWindow.hasUserEditedMaterials(for: trackingIncident.id) {
+                    handledIDs.insert(trackingIncident.id)
+                }
             }
         }
         for archived in previousDrafts {
@@ -7756,21 +7764,21 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             return
         }
         settingsHistoryClearFailure = nil
-        // R41 F-15 & R42 Host F-05: If the user switched to another report before Clear Settings
-        // History completed, invalidate the originating archived draft's untouched generated
-        // diagnostics, ADVANCE `diagnosticsContentRevision`, and propagate immediately to any open
-        // `FeedbackMaterialWindow` owner so Save Reproduction ZIP never packages cleared history!
-        if let originID = expectingIncidentID,
-           let archivedIdx = previousDrafts.firstIndex(where: { $0.id == originID }) {
+        // R41 F-15, R42 Host F-05 & R60 H-F08: Invalidate ALL untouched generated diagnostic
+        // snapshots across EVERY archived draft (not just the originating draft), advance each
+        // affected `diagnosticsContentRevision`, and synchronize any open or closed materials
+        // owner so restoring another draft never copies cleared settings history, while preserving
+        // manual user diagnostic redactions verbatim!
+        for archivedIdx in previousDrafts.indices {
             let archived = previousDrafts[archivedIdx]
             let archivedUserUnedited: Bool
-            if let expectedUserRev = expectingUserDiagnosticsEditRevision {
+            if archived.id == expectingIncidentID, let expectedUserRev = expectingUserDiagnosticsEditRevision {
                 archivedUserUnedited = !archived.userEditedDiagnostics && archived.userDiagnosticsEditRevision == expectedUserRev
             } else {
                 archivedUserUnedited = !archived.userEditedDiagnostics
             }
             if archivedUserUnedited {
-                let nextContentRev = ErrorFeedback.nextEditRevision(for: originID)
+                let nextContentRev = ErrorFeedback.nextEditRevision(for: archived.id)
                 previousDrafts[archivedIdx] = ArchivedDraft(
                     incident: archived.incident,
                     notes: archived.notes,
@@ -7785,31 +7793,33 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     needsDiagnosticsRegeneration: true,
                     archivedAtOrder: archived.archivedAtOrder
                 )
-                if let syncedDraft = liveMaterialDraft(for: originID) {
-                    FeedbackMaterialWindow.syncLiveParentDraftIfOpen(syncedDraft)
+                if let syncedDraft = liveMaterialDraft(for: archived.id) {
+                    FeedbackMaterialWindow.syncLiveParentDraftIncludingClosed(syncedDraft)
                 }
             }
         }
         let matchesOriginDraft = (expectingIncidentID == nil || trackingIncident.id == expectingIncidentID)
         // H22-38: Compare user edit revision separately from auto-generated enrichment revision!
         let userEditsUnchanged: Bool
-        if let expectedUserRev = expectingUserDiagnosticsEditRevision {
-            userEditsUnchanged = (userDiagnosticsEditRevision == expectedUserRev)
-        } else if let expectedContentRev = expectingDiagnosticsContentRevision {
-            userEditsUnchanged = !hasUserEditedDiagnostics || (diagnosticsContentRevision == expectedContentRev)
-        } else {
-            userEditsUnchanged = true
-        }
-        if matchesOriginDraft && userEditsUnchanged {
-            if hasUserEditedDiagnostics {
-                setManagedStatusKey("Settings history cleared. Your edited diagnostic text was preserved.")
+        if matchesOriginDraft {
+            if let expectedUserRev = expectingUserDiagnosticsEditRevision {
+                userEditsUnchanged = (userDiagnosticsEditRevision == expectedUserRev)
+            } else if let expectedContentRev = expectingDiagnosticsContentRevision {
+                userEditsUnchanged = !hasUserEditedDiagnostics || (diagnosticsContentRevision == expectedContentRev)
             } else {
-                regenerate()
-                setManagedStatusKey("Settings history cleared.")
+                userEditsUnchanged = true
             }
         } else {
-            // Preserve the active draft's edited or switched diagnostics untouched while reporting
-            // that the settings-level history clear succeeded (H21-08).
+            userEditsUnchanged = !hasUserEditedDiagnostics
+        }
+        if !hasUserEditedDiagnostics && userEditsUnchanged {
+            regenerate()
+            setManagedStatusKey("Settings history cleared.")
+        } else if matchesOriginDraft && hasUserEditedDiagnostics {
+            setManagedStatusKey("Settings history cleared. Your edited diagnostic text was preserved.")
+        } else {
+            // Preserve the active draft's edited diagnostics untouched while reporting that the
+            // settings-level history clear succeeded (H21-08).
             setManagedStatusKey("Settings history cleared.")
         }
     }
@@ -8003,24 +8013,47 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
 
+    func saveReportAsync(
+        to url: URL,
+        writer: ((String, URL) throws -> Void)? = nil,
+        allowIncompleteWhileLoading: Bool = false,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        saveReportAsyncDetailed(
+            to: url,
+            writer: writer,
+            allowIncompleteWhileLoading: allowIncompleteWhileLoading
+        ) { ok, _ in
+            completion?(ok)
+        }
+    }
+
     func saveReportAsyncDetailed(
         to url: URL,
         writer: ((String, URL) throws -> Void)? = nil,
         allowIncompleteWhileLoading: Bool = false,
         completion: ((Bool, Bool) -> Void)? = nil
     ) {
-        // R42 Host F-14 & R46 Host F-02: Refuse saving a partial snapshot silently while an earlier
-        // saved draft is still loading from disk or awaiting version selection.
+        // R42 Host F-14, R46 Host F-02 & R60 H-F09: Refuse saving a provisional/incomplete copy as
+        // a complete report while an earlier saved draft is loading, conflicted, OR failed to load.
         if let conflict = activeRecoveredDraftConflict, !allowIncompleteWhileLoading {
             setManagedStatusKey(conflict.messageKey)
             completion?(false, false)
             return
         }
-        if isLoadingActiveRecoveredDraft && !allowIncompleteWhileLoading {
+        let wasLoadingRecovered = isLoadingActiveRecoveredDraft
+        let wasLoadFailureRecovered = (activeRecoveredDraftLoadFailure != nil)
+        if wasLoadingRecovered && !allowIncompleteWhileLoading {
             setManagedStatusKey("Previously saved draft is still loading from disk. Wait for it to finish before saving a complete report.")
             completion?(false, false)
             return
         }
+        if wasLoadFailureRecovered && !allowIncompleteWhileLoading {
+            setManagedStatusKey("Previously saved draft could not be loaded from disk. Retry loading or save an incomplete copy instead.")
+            completion?(false, false)
+            return
+        }
+        let savedIncompleteRecoveryCopy = wasLoadingRecovered || wasLoadFailureRecovered
         let snapshot = fullReport
         let expectedBytes = Data(snapshot.utf8)
         let capturedIncidentID = trackingIncident.id
@@ -8137,18 +8170,25 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         self.diagnosticsEditRevision == capturedDiagRev &&
                         self.diagnosticsContentRevision == capturedDiagContentRev
                     )
-                    // H22-39: Destructive Save-and-New continuation requires BOTH latest save
-                    // request ID AND unchanged archive/active-draft generation!
-                    draftUnchanged = revisionsUnchanged
+                    // H22-39 & R60 H-F09: Destructive Save-and-New continuation requires latest save
+                    // request ID, unchanged archive/active-draft generation, AND a complete (non-provisional) report!
+                    draftUnchanged = !savedIncompleteRecoveryCopy
+                        && revisionsUnchanged
                         && self.archiveMutationGeneration == capturedArchiveGen
                         && self.latestSaveRequestID == saveReqID
                     if self.latestSaveRequestID == saveReqID {
                         if ok {
-                            self.setManagedStatusKey(
-                                revisionsUnchanged
-                                    ? "Report saved."
-                                    : "Saved an earlier snapshot of your report. Save again to include your latest edits."
-                            )
+                            if wasLoadFailureRecovered {
+                                self.setManagedStatusKey("Saved an incomplete copy of your report. Previously saved draft could not be loaded from disk.")
+                            } else if wasLoadingRecovered {
+                                self.setManagedStatusKey("Saved an incomplete copy of your report. Previously saved draft is still loading from disk.")
+                            } else {
+                                self.setManagedStatusKey(
+                                    revisionsUnchanged
+                                        ? "Report saved."
+                                        : "Saved an earlier snapshot of your report. Save again to include your latest edits."
+                                )
+                            }
                         } else {
                             self.setManagedStatusKey("Could not save the report. You can copy it instead.")
                         }
@@ -8384,8 +8424,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
             let evictedID = oldest.id
             let evictedLabel = String(evictedID.uuidString.prefix(8))
+            let hadAnyEvictedState = oldestHasMaterials || FeedbackMaterialWindow.hasAnyTrackedMaterialOrPreservedState(for: evictedID)
             let committed = commit(true, evictedID)
-            if committed && oldestHasMaterials {
+            if committed && hadAnyEvictedState {
                 scheduleEvictedMaterialCleanup(for: evictedID, label: evictedLabel)
             }
             completion(committed)
@@ -8590,9 +8631,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                     && self.userDiagnosticsEditRevision == activeUserDiagRev
                             )
                             if requestStillCurrent && oldestStillUnchangedInArchive && guardStillValid() {
+                                let hadAnyEvictedState = hadIncludedMaterials || FeedbackMaterialWindow.hasAnyTrackedMaterialOrPreservedState(for: oldestID)
                                 let committed = commit(true, oldestID)
                                 if committed {
-                                    if hadIncludedMaterials {
+                                    if hadAnyEvictedState {
                                         self.scheduleEvictedMaterialCleanup(
                                             for: oldestID,
                                             label: oldestLabel,
@@ -8606,8 +8648,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 completion(committed)
                             } else {
                                 if oldestStillUnchangedInArchive {
+                                    let hadAnyEvictedState = hadIncludedMaterials || FeedbackMaterialWindow.hasAnyTrackedMaterialOrPreservedState(for: oldestID)
                                     self.previousDrafts.removeAll { $0.id == oldestID }
-                                    if hadIncludedMaterials {
+                                    if hadAnyEvictedState {
                                         self.scheduleEvictedMaterialCleanup(
                                             for: oldestID,
                                             label: oldestLabel,
@@ -9601,7 +9644,10 @@ struct FeedbackView: View {
                                 _ = draft.copyReport()
                             }
                             .disabled(draft.isDiscardingDraft || draft.isLoadingActiveRecoveredDraft || draft.isAwaitingRecoveredDraftChoice)
-                            Button(feedbackText("Save Report…"), action: save)
+                            Button(
+                                feedbackText(draft.activeRecoveredDraftLoadFailure != nil ? "Save Incomplete Copy…" : "Save Report…"),
+                                action: save
+                            )
                                 .disabled(draft.isDiscardingDraft || draft.isLoadingActiveRecoveredDraft || draft.isAwaitingRecoveredDraftChoice)
                         }
                     }
@@ -9668,13 +9714,17 @@ struct FeedbackView: View {
             refresh()
             return
         }
-        // R42 Host F-14 & R46 Host F-02: While an earlier saved draft is still loading from disk
-        // or awaiting a version choice, never offer silent Save-and-New (which would omit
-        // not-yet-loaded notes); keep Start New Report (preserving the draft in Previous Drafts) and Cancel.
-        if draft.isLoadingActiveRecoveredDraft || draft.isAwaitingRecoveredDraftChoice {
+        // R42 Host F-14, R46 Host F-02 & R60 H-F09: While an earlier saved draft is still loading,
+        // awaiting version choice, OR failed to load from disk, never offer silent Save-and-New;
+        // keep Start New Report (preserving the draft in Previous Drafts) and Cancel.
+        if draft.isActiveReportIncompleteFromRecovery {
             let alert = NSAlert()
             alert.messageText = feedbackText("Start a new report?")
-            alert.informativeText = feedbackText("Your previous saved draft is still loading from disk. Start a new report while keeping it recoverable, or cancel to wait for it to finish loading.")
+            alert.informativeText = feedbackText(
+                draft.activeRecoveredDraftLoadFailure != nil
+                    ? "Your previous saved draft could not be loaded from disk. Start a new report while keeping it recoverable, or cancel to retry loading."
+                    : "Your previous saved draft is still loading from disk. Start a new report while keeping it recoverable, or cancel to wait for it to finish loading."
+            )
             alert.addButton(withTitle: feedbackText("Start New Report"))
             alert.addButton(withTitle: feedbackText("Cancel"))
             if alert.runModal() == .alertFirstButtonReturn {
@@ -9805,7 +9855,10 @@ struct FeedbackView: View {
         panel.nameFieldStringValue = "FluxMarkdown-report.md"
         panel.allowedFileTypes = ["md"]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        draft.saveReportAsync(to: url)
+        draft.saveReportAsync(
+            to: url,
+            allowIncompleteWhileLoading: draft.activeRecoveredDraftLoadFailure != nil
+        )
     }
 
     private func continueOnGitHub() {

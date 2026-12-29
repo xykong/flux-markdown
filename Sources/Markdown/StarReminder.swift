@@ -27,6 +27,11 @@ final class StarReminderStore: ObservableObject {
     private var initialLoadInFlight: Bool = false
     private var isInitialLoadPending: Bool { baselineLoadState != .loaded }
     private var hasExplicitLocalStopOrReenable = false
+    /// R60 H-F10: Records the timestamp of an explicit re-enable during pending startup hydration
+    /// (and any subsequent stop reason) so hydrating an older persisted record replays `reenable(at:)`
+    /// cleanly, resetting `shownCount` and `lastShown` instead of inheriting stale display history.
+    private var pendingReenableTimestampBeforeHydration: Date? = nil
+    private var pendingFinalStopReasonBeforeHydration: StarReminderState.StopReason? = nil
     private var localReadingDatesBeforeHydration: [Date] = []
     private var readingDate: Date?
     private var readingSeconds: TimeInterval = 0
@@ -133,8 +138,15 @@ final class StarReminderStore: ObservableObject {
                     if let loaded = decoded {
                         var merged = loaded
                         if self.hasExplicitLocalStopOrReenable {
-                            merged.stopReason = self.state.stopReason
-                            merged.cooldownUntil = self.state.cooldownUntil
+                            if let reenableAt = self.pendingReenableTimestampBeforeHydration {
+                                merged.reenable(at: reenableAt)
+                            }
+                            if let finalStop = self.pendingFinalStopReasonBeforeHydration {
+                                merged.stopReason = finalStop
+                            } else if self.pendingReenableTimestampBeforeHydration == nil {
+                                merged.stopReason = self.state.stopReason
+                                merged.cooldownUntil = self.state.cooldownUntil
+                            }
                         }
                         for d in self.localReadingDatesBeforeHydration {
                             merged.recordReading(at: d)
@@ -147,6 +159,8 @@ final class StarReminderStore: ObservableObject {
                         self.save()
                     }
                     self.hasExplicitLocalStopOrReenable = false
+                    self.pendingReenableTimestampBeforeHydration = nil
+                    self.pendingFinalStopReasonBeforeHydration = nil
                     self.localReadingDatesBeforeHydration.removeAll()
                 }
             }
@@ -213,18 +227,25 @@ final class StarReminderStore: ObservableObject {
         }
     }
     var enabled: Bool { state.stopReason == nil }
-    func setEnabled(_ enabled: Bool) {
+    func setEnabled(_ enabled: Bool, at now: Date = Date()) {
         guard enabled != self.enabled else { return }
         if enabled {
-            if isInitialLoadPending { hasExplicitLocalStopOrReenable = true }
-            state.reenable(at: Date())
+            if isInitialLoadPending {
+                hasExplicitLocalStopOrReenable = true
+                pendingReenableTimestampBeforeHydration = now
+                pendingFinalStopReasonBeforeHydration = nil
+            }
+            state.reenable(at: now)
             save()
         } else {
             stop(.optedOut)
         }
     }
     func stop(_ reason: StarReminderState.StopReason) {
-        if isInitialLoadPending { hasExplicitLocalStopOrReenable = true }
+        if isInitialLoadPending {
+            hasExplicitLocalStopOrReenable = true
+            pendingFinalStopReasonBeforeHydration = reason
+        }
         state.stopReason = reason; owner = nil; save()
     }
     func recordReading(seconds: TimeInterval, now: Date) {

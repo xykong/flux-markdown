@@ -969,3 +969,9 @@
 "Saved an incomplete copy of the oldest draft. Uncovered reproduction material slots were retained until you review or explicitly discard the draft." = "تم حفظ نسخة غير مكتملة من أقدم مسودة. تم الاحتفاظ بمواد إعادة الإنتاج غير المشمولة حتى تراجع المسودة أو تتجاهلها صراحةً.";
 "Error: Another save changed '%1$@' during PDF export and rollback failed. The displaced file was preserved locally in a hidden temporary file at: %2$@\nCopy or move that file to a visible location so you do not lose it." = "خطأ: غيّرت عملية حفظ أخرى الملف «%1$@» أثناء تصدير PDF وفشل التراجع. تم حفظ الملف المُستبدل محليًا في ملف مؤقت مخفي في: %2$@\nانسخ هذا الملف أو انقله إلى موقع مرئي حتى لا تفقده.";
 "Error: Another save changed '%1$@' during PDF export. The displaced file was preserved locally at: %2$@\nInspect or move that preserved copy as needed." = "خطأ: غيّرت عملية حفظ أخرى الملف «%1$@» أثناء تصدير PDF. تم حفظ الملف المُستبدل محليًا في: %2$@\nافحص هذه النسخة المحفوظة أو انقلها حسب الحاجة.";
+
+"Save Incomplete Copy…" = "حفظ نسخة غير مكتملة…";
+"Saved an incomplete copy of your report. Previously saved draft could not be loaded from disk." = "تم حفظ نسخة غير مكتملة من تقريرك. تعذّر تحميل المسودة المحفوظة سابقًا من القرص.";
+"Saved an incomplete copy of your report. Previously saved draft is still loading from disk." = "تم حفظ نسخة غير مكتملة من تقريرك. لا تزال المسودة المحفوظة سابقًا قيد التحميل من القرص.";
+"Previously saved draft could not be loaded from disk. Retry loading or save an incomplete copy instead." = "تعذّر تحميل المسودة المحفوظة سابقًا من القرص. أعد محاولة التحميل أو احفظ نسخة غير مكتملة بدلًا من ذلك.";
+"Your previous saved draft could not be loaded from disk. Start a new report while keeping it recoverable, or cancel to retry loading." = "تعذّر تحميل مسودتك المحفوظة سابقًا من القرص. ابدأ تقريرًا جديدًا مع إبقائها قابلة للاستعادة، أو ألغِ لإعادة محاولة التحميل.";

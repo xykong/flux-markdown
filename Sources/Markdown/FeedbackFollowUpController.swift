@@ -812,12 +812,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 if !wasPrefResolved && self.isFollowRepliesPrefResolved {
                     self.drainDeferredActionsAfterPrefResolution()
                 }
+                if self.isFollowRepliesPrefResolved && !self.followRepliesPrefResolutionWaiters.isEmpty {
+                    let prefWaiters = self.followRepliesPrefResolutionWaiters
+                    self.followRepliesPrefResolutionWaiters.removeAll()
+                    for cb in prefWaiters { cb() }
+                }
                 if settledCallerNow {
                     completion?()
                 }
             }
         }
     }
+
+    private var followRepliesPrefResolutionWaiters: [() -> Void] = []
 
     private func drainDeferredActionsAfterPrefResolution() {
         let queuedRegistrations = pendingRegistrationsAfterPrefResolution
@@ -835,7 +842,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             }
             return
         }
+        // R60 H-F06: Never replay a queued registration that was explicitly discarded/untracked
+        // while the preference read was still pending.
         for inc in queuedRegistrations {
+            guard !pendingUntrackedIncidents.contains(inc.id),
+                  !suppressedDirectRegistrations.contains(inc.id) else { continue }
             register(inc)
         }
         if needsDirectDrain {
@@ -1397,10 +1408,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     var commentMaxPagesPerBatchForTesting: Int?
     var windowForTesting: NSWindow? { window }
 
-    /// True when actual history writes are in flight OR accepted session mutations have not yet
-    /// been durably persisted on disk—even when initial history load failed (`historyUnavailable == true`) (H9-30, H10-20, H12-12, R58 H-01).
+    /// True when actual history writes are in flight, accepted session mutations have not yet been
+    /// durably persisted on disk, OR queued registrations are waiting on deferred preference resolution (H9-30, H10-20, H12-12, R58 H-01, R60 H-F07).
     var hasPendingTerminationPersistence: Bool {
-        inFlightWriteCount > 0 || hasUnsavedSessionChanges || persistRevision != lastPersistedRevision || hasPendingFollowRepliesPrefWrite
+        inFlightWriteCount > 0
+            || hasUnsavedSessionChanges
+            || persistRevision != lastPersistedRevision
+            || hasPendingFollowRepliesPrefWrite
+            || !pendingRegistrationsAfterPrefResolution.isEmpty
     }
     var isRefreshingForTesting: Bool { activeRefreshTask != nil }
     var isFrozenForTerminationForTesting: Bool { freezingMergesForTermination }
@@ -2486,6 +2501,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         clearFailure(for: .manualLink(incident))
         clearStatus(for: .manualLink(incident))
         pendingUntrackedIncidents.insert(incident)
+        // R60 H-F06: Drop any matching queued registration waiting on preference hydration so
+        // discarding a draft can never be undone when the preference read later resolves true.
+        pendingRegistrationsAfterPrefResolution.removeAll { $0.id == incident }
         // H29-14: Persist untrack suppression until the matching direct-registration marker on disk
         // is durably acknowledged after history persistence succeeds!
         recordSuppressedDirectRegistration(incident)
@@ -2708,12 +2726,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             pendingRefreshAfterPrefResolution = false
             pendingForcedRefreshAfterPrefResolution = false
             for inc in queued {
+                guard !pendingUntrackedIncidents.contains(inc.id),
+                      !suppressedDirectRegistrations.contains(inc.id) else { continue }
                 register(inc)
             }
             consumePendingDirectRegistrations()
             refresh(force: true)
         } else {
             applyDisabledFollowRepliesCleanup()
+        }
+        if isFollowRepliesPrefResolved && !followRepliesPrefResolutionWaiters.isEmpty {
+            let prefWaiters = followRepliesPrefResolutionWaiters
+            followRepliesPrefResolutionWaiters.removeAll()
+            for cb in prefWaiters { cb() }
         }
     }
 
@@ -2940,6 +2965,41 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
         guard hasPendingTerminationPersistence else {
             finish(true)
+            return
+        }
+        // R60 H-F07: If one or more newly opened reports are queued awaiting deferred follow-replies
+        // preference resolution, wait boundedly for that read to resolve (draining & persisting
+        // accepted IDs when enabled, or dropping them on opt-out) before completing quit!
+        if !pendingRegistrationsAfterPrefResolution.isEmpty && deferDefaultsIO && !isFollowRepliesPrefResolved {
+            let deadlineAt = Date().addingTimeInterval(max(0.05, timeout))
+            var prefSettled = false
+            let prefTimer = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard !prefSettled else { return }
+                    prefSettled = true
+                    _ = self
+                    finish(false)
+                }
+            }
+            followRepliesPrefResolutionWaiters.append { [weak self] in
+                guard !prefSettled else { return }
+                prefSettled = true
+                prefTimer.cancel()
+                guard let self else {
+                    finish(false)
+                    return
+                }
+                let remaining = max(0.05, deadlineAt.timeIntervalSinceNow)
+                self.flushPendingPersistenceForTermination(
+                    timeout: remaining,
+                    thawOnFinish: thawOnFinish,
+                    completion: completion
+                )
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout), execute: prefTimer)
+            if !followRepliesHydrationInFlight {
+                refreshFollowRepliesPreferenceAsync(includeCaches: false)
+            }
             return
         }
         let needsHistoryFlush = inFlightWriteCount > 0 || hasUnsavedSessionChanges || persistRevision != lastPersistedRevision

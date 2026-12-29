@@ -974,3 +974,9 @@
 "Saved an incomplete copy of the oldest draft. Uncovered reproduction material slots were retained until you review or explicitly discard the draft." = "已保存最早草稿的不完整副本。未涵盖的复现材料槽位已保留，直到您检查或明确放弃该草稿。";
 "Error: Another save changed '%1$@' during PDF export and rollback failed. The displaced file was preserved locally in a hidden temporary file at: %2$@\nCopy or move that file to a visible location so you do not lose it." = "错误：PDF 导出期间另一项保存修改了“%1$@”，且回滚失败。被替换的文件已本地保留在隐藏临时文件中：%2$@\n请将该文件复制或移动到可见位置以免丢失。";
 "Error: Another save changed '%1$@' during PDF export. The displaced file was preserved locally at: %2$@\nInspect or move that preserved copy as needed." = "错误：PDF 导出期间另一项保存修改了“%1$@”。被替换的文件已本地保留在：%2$@\n请按需检查或移动该保留副本。";
+
+"Save Incomplete Copy…" = "保存不完整副本…";
+"Saved an incomplete copy of your report. Previously saved draft could not be loaded from disk." = "已保存此报告的不完整副本。此前保存的草稿无法从磁盘加载。";
+"Saved an incomplete copy of your report. Previously saved draft is still loading from disk." = "已保存此报告的不完整副本。此前保存的草稿仍在从磁盘加载。";
+"Previously saved draft could not be loaded from disk. Retry loading or save an incomplete copy instead." = "此前保存的草稿无法从磁盘加载。请重试加载，或改为保存不完整副本。";
+"Your previous saved draft could not be loaded from disk. Start a new report while keeping it recoverable, or cancel to retry loading." = "此前保存的草稿无法从磁盘加载。您可以新建报告并保留该草稿以便恢复，或取消并重试加载。";
