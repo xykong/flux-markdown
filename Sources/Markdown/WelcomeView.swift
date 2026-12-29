@@ -268,11 +268,13 @@ struct WelcomeView: View {
         }
 
         for url in urls {
+            RecentDocumentOpenSequencer.shared.clearSuppressedScenePath(url)
             resolve(url) { result in
                 switch result {
                 case .failure(let error):
                     finishOne(error: error, url: url)
                 case .success(let resolvedURL):
+                    RecentDocumentOpenSequencer.shared.clearSuppressedScenePath(resolvedURL)
                     openDocument(resolvedURL) { error in
                         finishOne(error: error, url: resolvedURL)
                     }

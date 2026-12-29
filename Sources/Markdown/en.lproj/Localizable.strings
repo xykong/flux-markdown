@@ -980,3 +980,6 @@
 "Saved an incomplete copy of your report. Previously saved draft is still loading from disk." = "Saved an incomplete copy of your report. Previously saved draft is still loading from disk.";
 "Previously saved draft could not be loaded from disk. Retry loading or save an incomplete copy instead." = "Previously saved draft could not be loaded from disk. Retry loading or save an incomplete copy instead.";
 "Your previous saved draft could not be loaded from disk. Start a new report while keeping it recoverable, or cancel to retry loading." = "Your previous saved draft could not be loaded from disk. Start a new report while keeping it recoverable, or cancel to retry loading.";
+"Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy." = "Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy.";
+"Use Current Version Only" = "Use Current Version Only";
+"Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable." = "Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable.";

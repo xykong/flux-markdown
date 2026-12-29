@@ -975,3 +975,6 @@
 "Saved an incomplete copy of your report. Previously saved draft is still loading from disk." = "تم حفظ نسخة غير مكتملة من تقريرك. لا تزال المسودة المحفوظة سابقًا قيد التحميل من القرص.";
 "Previously saved draft could not be loaded from disk. Retry loading or save an incomplete copy instead." = "تعذّر تحميل المسودة المحفوظة سابقًا من القرص. أعد محاولة التحميل أو احفظ نسخة غير مكتملة بدلًا من ذلك.";
 "Your previous saved draft could not be loaded from disk. Start a new report while keeping it recoverable, or cancel to retry loading." = "تعذّر تحميل مسودتك المحفوظة سابقًا من القرص. ابدأ تقريرًا جديدًا مع إبقائها قابلة للاستعادة، أو ألغِ لإعادة محاولة التحميل.";
+"Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy." = "لم يتم تحميل المسودة المحفوظة سابقًا. قد يكون التقرير المعروض غير مكتمل. أعد محاولة التحميل أو استمر في استخدام هذه النسخة.";
+"Use Current Version Only" = "استخدام النسخة الحالية فقط";
+"Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable." = "تحتاج عدة نسخ محفوظة من هذه المسودة إلى اختيارك. اختر «حل تعارض المسودات…» لاختيار نسخة أو الاحتفاظ بكلتيهما، أو ابدأ تقريرًا جديدًا مع إبقائهما قابلتين للاسترداد.";

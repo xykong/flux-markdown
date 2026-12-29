@@ -136,6 +136,9 @@ final class IncidentNotice: NSView {
     var hasRenderingBlocker: Bool { draft.incident.renderingBlocker != nil }
     let attemptSequence: UInt64
     let noticeGroupKey: String?
+    /// True ONLY when this notice's primary recovery closure genuinely triggers PDF export and may
+    /// safely be relabeled to "Export Again" after a same-file reload advances the incident scope (R61 H-F06).
+    let relabelsAsExportAgainOnSameFileReload: Bool
     private let draft: IncidentDraft
     private var guidanceKey: String?
     private var recoveryTitleKey: String?
@@ -253,7 +256,8 @@ final class IncidentNotice: NSView {
         isFallbackOverlay: Bool = false,
         isTrackingPendingOverlay: Bool = false,
         attemptSequence: UInt64 = 0,
-        noticeGroupKey: String? = nil
+        noticeGroupKey: String? = nil,
+        relabelsAsExportAgainOnSameFileReload: Bool = false
     ) {
         self.draft = draft
         self.guidanceKey = guidance
@@ -265,6 +269,7 @@ final class IncidentNotice: NSView {
         self.isTrackingPendingOverlay = isTrackingPendingOverlay
         self.attemptSequence = attemptSequence
         self.noticeGroupKey = noticeGroupKey
+        self.relabelsAsExportAgainOnSameFileReload = relabelsAsExportAgainOnSameFileReload
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
@@ -1486,7 +1491,8 @@ final class IncidentNotice: NSView {
         preserveOtherKinds: Bool = true,
         onDismiss: (() -> Void)? = nil,
         attemptSequence: UInt64 = 0,
-        noticeGroupKey: String? = nil
+        noticeGroupKey: String? = nil,
+        relabelsAsExportAgainOnSameFileReload: Bool = false
     ) -> IncidentNotice {
         let notice = IncidentNotice(
             draft: IncidentDraft(incident),
@@ -1496,7 +1502,8 @@ final class IncidentNotice: NSView {
             dismissesOnRecovery: dismissesOnRecovery,
             onDismiss: onDismiss,
             attemptSequence: attemptSequence,
-            noticeGroupKey: noticeGroupKey
+            noticeGroupKey: noticeGroupKey,
+            relabelsAsExportAgainOnSameFileReload: relabelsAsExportAgainOnSameFileReload
         )
         mount(notice, in: view, preserveOtherKinds: preserveOtherKinds)
         return notice

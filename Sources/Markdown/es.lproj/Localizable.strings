@@ -822,7 +822,7 @@
 "Could not read the saved report snapshot from local storage." = "No se pudo leer la instantánea del informe guardada en el almacenamiento local.";
 
 /* Round 24 shared & export recovery */
-"Could not copy the report. Select the text below or choose Review Feedback." = "No se pudo copiar el informe. Seleccione el texto de abajo o elija «Revisar comentarios».";
+"Could not copy the report. Select the text below or choose Review Feedback." = "No se pudo copiar el informe. Seleccione el texto de abajo o elija «Revisar informe».";
 "Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "No se pudo abrir FluxMarkdown para revisar este informe. Seleccione el texto de abajo para copiarlo manualmente.";
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown no confirmó a tiempo la apertura de este informe. Si no se abrió la ventana de revisión, seleccione el texto de abajo para copiarlo manualmente.";
 "Opened FluxMarkdown to review this report." = "Se abrió FluxMarkdown para revisar este informe.";
@@ -980,3 +980,6 @@
 "Saved an incomplete copy of your report. Previously saved draft is still loading from disk." = "Se guardó una copia incompleta de su informe. El borrador guardado anteriormente aún se está cargando desde el disco.";
 "Previously saved draft could not be loaded from disk. Retry loading or save an incomplete copy instead." = "No se pudo cargar desde el disco el borrador guardado anteriormente. Vuelva a intentarlo o guarde una copia incompleta en su lugar.";
 "Your previous saved draft could not be loaded from disk. Start a new report while keeping it recoverable, or cancel to retry loading." = "No se pudo cargar desde el disco su borrador guardado anteriormente. Inicie un nuevo informe manteniéndolo recuperable o cancele para volver a intentar cargarlo.";
+"Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy." = "No se cargó el borrador guardado anteriormente. Es posible que el informe mostrado esté incompleto. Vuelva a intentar cargarlo o siga usando esta copia.";
+"Use Current Version Only" = "Usar solo la versión actual";
+"Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable." = "Varias versiones guardadas de este borrador requieren su elección. Elija «Resolver borradores…» para elegir o conservar ambas versiones, o inicie un nuevo informe manteniéndolas recuperables.";

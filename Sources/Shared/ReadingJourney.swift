@@ -78,6 +78,9 @@ final class ReadingJourneyStore:ObservableObject {
     private var localModifiedPathsBeforeHydration: Set<String> = []
     private var initialLoadWaiters: [() -> Void] = []
     private var persistenceGeneration: UInt64 = 0
+    private var completedPersistenceGeneration: UInt64 = 0
+    private var pendingHydrationMergePersistence: Bool = false
+    private var persistenceFlushWaiters: [(targetGen: UInt64, waitForHydrationMerge: Bool, completion: (Bool) -> Void)] = []
     private var records: [Entry]=[]
     private(set) var history: [Entry]=[]
     private(set) var committedCursor = -1
@@ -173,6 +176,7 @@ final class ReadingJourneyStore:ObservableObject {
                 self.isInitialLoadPending = false
                 self.didCompleteDiskHydration = true
                 var mergedToPersist: [Entry]?
+                var mergePersistenceGen: UInt64?
                 if !decoded.isEmpty {
                     let localModified = self.localModifiedPathsBeforeHydration
                     let localEntries = self.records.filter { localModified.contains($0.path) }
@@ -184,6 +188,7 @@ final class ReadingJourneyStore:ObservableObject {
                         // so any earlier pre-hydration save queued behind this loader cannot
                         // overwrite the merged history with `[C]` alone.
                         self.persistenceGeneration &+= 1
+                        mergePersistenceGen = self.persistenceGeneration
                         mergedToPersist = merged
                     }
                 }
@@ -191,13 +196,29 @@ final class ReadingJourneyStore:ObservableObject {
                 self.initialLoadWaiters.removeAll()
                 self.localModifiedPathsBeforeHydration.removeAll()
                 let writerHook = self.persistenceWriterForTesting
+                var flushReadyBeforeWrite: [(Bool) -> Void] = []
+                if mergedToPersist == nil {
+                    self.pendingHydrationMergePersistence = false
+                    flushReadyBeforeWrite = self.popSatisfiedPersistenceWaitersLocked()
+                }
                 self.recordsLock.unlock()
-                if let mergedToPersist, let data = try? JSONEncoder().encode(mergedToPersist) {
-                    if let writerHook {
-                        writerHook(data)
-                    } else {
-                        defaults.set(data, forKey: storageKey)
+                for cb in flushReadyBeforeWrite { cb(true) }
+                if let mergedToPersist {
+                    if let data = try? JSONEncoder().encode(mergedToPersist) {
+                        if let writerHook {
+                            writerHook(data)
+                        } else {
+                            defaults.set(data, forKey: storageKey)
+                        }
                     }
+                    self.recordsLock.lock()
+                    if let mergePersistenceGen, mergePersistenceGen > self.completedPersistenceGeneration {
+                        self.completedPersistenceGeneration = mergePersistenceGen
+                    }
+                    self.pendingHydrationMergePersistence = false
+                    let flushReady = self.popSatisfiedPersistenceWaitersLocked()
+                    self.recordsLock.unlock()
+                    for cb in flushReady { cb(true) }
                 }
                 DispatchQueue.main.async { [weak self] in
                     for cb in waiters { cb() }
@@ -236,6 +257,77 @@ final class ReadingJourneyStore:ObservableObject {
         initialLoadWaiters.append(fireOnce)
         recordsLock.unlock()
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, timeout), execute: fireOnce)
+    }
+
+    /// True while one or more accepted reading-state writes (or an unmerged pre-hydration save
+    /// awaiting baseline hydration reconciliation and its merged write) are still pending off-main (R61 H-F04).
+    var hasPendingPersistence: Bool {
+        recordsLock.lock()
+        defer { recordsLock.unlock() }
+        return persistenceGeneration > completedPersistenceGeneration || pendingHydrationMergePersistence
+    }
+
+    private func popSatisfiedPersistenceWaitersLocked() -> [(Bool) -> Void] {
+        guard !persistenceFlushWaiters.isEmpty else { return [] }
+        var ready: [(Bool) -> Void] = []
+        var remaining: [(targetGen: UInt64, waitForHydrationMerge: Bool, completion: (Bool) -> Void)] = []
+        for waiter in persistenceFlushWaiters {
+            let mergeDone = !waiter.waitForHydrationMerge || !pendingHydrationMergePersistence
+            if completedPersistenceGeneration >= waiter.targetGen && mergeDone {
+                ready.append(waiter.completion)
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        persistenceFlushWaiters = remaining
+        return ready
+    }
+
+    /// Waits boundedly for all currently accepted reading-state persistence writes — including any
+    /// outstanding initial-hydration merge write — to complete off-main (R61 H-F04).
+    func waitForPendingPersistenceAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
+        recordsLock.lock()
+        let targetGen = persistenceGeneration
+        let waitForMerge = pendingHydrationMergePersistence
+        if completedPersistenceGeneration >= targetGen && !waitForMerge {
+            recordsLock.unlock()
+            DispatchQueue.main.async { completion(true) }
+            return
+        }
+        let settleLock = NSLock()
+        var settled = false
+        var timer: DispatchWorkItem?
+        func finish(_ ok: Bool) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let t = timer
+            timer = nil
+            settleLock.unlock()
+            t?.cancel()
+            DispatchQueue.main.async { completion(ok) }
+        }
+        persistenceFlushWaiters.append((
+            targetGen: targetGen,
+            waitForHydrationMerge: waitForMerge,
+            completion: { finish($0) }
+        ))
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            if let self {
+                self.recordsLock.lock()
+                if self.persistenceFlushWaiters.count > 16 {
+                    // Keep waiter list bounded if repeated timeouts occur under stalled storage.
+                    self.persistenceFlushWaiters.removeFirst(self.persistenceFlushWaiters.count - 16)
+                }
+                self.recordsLock.unlock()
+            }
+            finish(false)
+        }
+        settleLock.lock()
+        timer = timeoutItem
+        settleLock.unlock()
+        recordsLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.02, timeout), execute: timeoutItem)
     }
 
     internal func waitForPersistenceForTesting(timeout: TimeInterval = 2.0) -> Bool {
@@ -277,6 +369,7 @@ final class ReadingJourneyStore:ObservableObject {
         records=Array(records.prefix(100))
         if !didCompleteDiskHydration {
             localModifiedPathsBeforeHydration.insert(path)
+            pendingHydrationMergePersistence = true
         }
         let snapshotRecords = records
         persistenceGeneration &+= 1
@@ -295,12 +388,20 @@ final class ReadingJourneyStore:ObservableObject {
                 let liveRecords = isLatest ? self.records : []
                 self.recordsLock.unlock()
                 guard isLatest else { return }
-                guard let data = try? JSONEncoder().encode(liveRecords) else { return }
-                if let writerHook {
-                    writerHook(data)
-                } else {
-                    targetDefaults.set(data, forKey: storageKey)
+                if let data = try? JSONEncoder().encode(liveRecords) {
+                    if let writerHook {
+                        writerHook(data)
+                    } else {
+                        targetDefaults.set(data, forKey: storageKey)
+                    }
                 }
+                self.recordsLock.lock()
+                if capturedGen > self.completedPersistenceGeneration {
+                    self.completedPersistenceGeneration = capturedGen
+                }
+                let flushReady = self.popSatisfiedPersistenceWaitersLocked()
+                self.recordsLock.unlock()
+                for cb in flushReady { cb(true) }
             }
         } else {
             let encoded = try? JSONEncoder().encode(snapshotRecords)
@@ -312,6 +413,7 @@ final class ReadingJourneyStore:ObservableObject {
                     defaults.set(data, forKey: key)
                 }
             }
+            completedPersistenceGeneration = capturedGen
             recordsLock.unlock()
         }
     }

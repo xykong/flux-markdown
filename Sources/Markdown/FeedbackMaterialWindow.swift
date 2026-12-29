@@ -5717,6 +5717,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     var previousDocumentTextForTesting: String? { previousDocumentSlot?.text }
     var alternateSnapshotForTesting: RetainedConflictSnapshot? { alternateSnapshot }
     var allRetainedAlternatesForTesting: [RetainedConflictSnapshot] { retainedAlternates }
+    var activeSnapshotIDForTesting: UUID { activeSnapshotID }
+    var liveParentOwnerSnapshotIDForTesting: UUID? { liveParentOwnerSnapshotID }
+    static func closedPreservedStateForTesting(for id: UUID) -> PreservedMaterialState? { preservedStates[id] }
     var hasAlternateSnapshotForTesting: Bool { !retainedAlternates.isEmpty }
     var hasCompletedInitialSpillProbeForTesting: Bool { hasCompletedInitialSpillProbe }
     func switchToAlternateSnapshotForTesting() { switchAlternateSnapshot() }
@@ -5989,27 +5992,64 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     /// Synchronizes an open OR closed in-memory materials snapshot immediately when its parent
     /// general report edits/clears notes, redacts diagnostics, or toggles diagnostics off, and
-    /// retires a parent-only closed cache once cleared so cleared notes never resurrect on quit (H10-02, R60 H-F02).
+    /// retires a parent-only closed cache once cleared so cleared notes never resurrect on quit (H10-02, R60 H-F02, R61 H-F01).
     static func syncLiveParentDraftIncludingClosed(_ snapshot: IncidentDraft) {
         let id = snapshot.incident.id
         retained[id]?.sync(from: snapshot)
         guard var closed = preservedStates[id] else { return }
-        if closed.notesCopiedFromParent || snapshot.textEditRevision >= closed.textEditRevision {
-            closed.notes = snapshot.notes
-            closed.textEditRevision = max(closed.textEditRevision, snapshot.textEditRevision)
-            closed.notesCopiedFromParent = true
+        let customDiagnostics = snapshot.userEditedDiagnostics ? snapshot.customDiagnostics : nil
+        let changed: Bool
+        if closed.allAlternates.isEmpty {
+            var singleChanged = false
+            if closed.notesCopiedFromParent || snapshot.textEditRevision >= closed.textEditRevision {
+                let nextRev = max(closed.textEditRevision, snapshot.textEditRevision)
+                if !utf8Equal(closed.notes, snapshot.notes) || closed.textEditRevision != nextRev || !closed.notesCopiedFromParent {
+                    closed.notes = snapshot.notes
+                    closed.textEditRevision = nextRev
+                    closed.notesCopiedFromParent = true
+                    singleChanged = true
+                }
+            }
+            if snapshot.diagnosticsEditRevision >= closed.diagnosticsEditRevision {
+                if closed.includeDiagnostics != snapshot.includeDiagnostics
+                    || closed.diagnosticsEditRevision != snapshot.diagnosticsEditRevision
+                    || closed.explicitDiagnosticsChoice != snapshot.explicitDiagnosticsChoice {
+                    closed.includeDiagnostics = snapshot.includeDiagnostics
+                    closed.diagnosticsEditRevision = snapshot.diagnosticsEditRevision
+                    closed.explicitDiagnosticsChoice = snapshot.explicitDiagnosticsChoice
+                    singleChanged = true
+                }
+            }
+            if snapshot.diagnosticsContentRevision >= closed.diagnosticsContentRevision {
+                if closed.diagnosticsContentRevision != snapshot.diagnosticsContentRevision
+                    || closed.userEditedDiagnostics != snapshot.userEditedDiagnostics
+                    || !utf8EqualOptional(closed.customDiagnostics, customDiagnostics) {
+                    closed.diagnosticsContentRevision = snapshot.diagnosticsContentRevision
+                    closed.userEditedDiagnostics = snapshot.userEditedDiagnostics
+                    closed.customDiagnostics = customDiagnostics
+                    singleChanged = true
+                }
+            }
+            changed = singleChanged
+        } else {
+            // R61 H-F01: Route parent edits strictly to the owning snapshot (`liveParentOwnerSnapshotID`)
+            // so editing parent A while closed with active alternate B never overwrites B's notes or
+            // custom diagnostics, while keeping strictly newer explicit diagnostics privacy choices global.
+            changed = applyParentOverlay(
+                to: &closed,
+                notes: snapshot.notes,
+                notesEditRevision: snapshot.textEditRevision,
+                includeDiagnostics: snapshot.includeDiagnostics,
+                diagnosticsEditRevision: snapshot.diagnosticsEditRevision,
+                diagnosticsContentRevision: snapshot.diagnosticsContentRevision,
+                explicitDiagnosticsChoice: snapshot.explicitDiagnosticsChoice,
+                userEditedDiagnostics: snapshot.userEditedDiagnostics,
+                customDiagnostics: customDiagnostics
+            )
         }
-        if snapshot.diagnosticsEditRevision >= closed.diagnosticsEditRevision {
-            closed.includeDiagnostics = snapshot.includeDiagnostics
-            closed.diagnosticsEditRevision = snapshot.diagnosticsEditRevision
-            closed.explicitDiagnosticsChoice = snapshot.explicitDiagnosticsChoice
+        if changed {
+            closed.stateVersion = UUID()
         }
-        if snapshot.diagnosticsContentRevision >= closed.diagnosticsContentRevision {
-            closed.diagnosticsContentRevision = snapshot.diagnosticsContentRevision
-            closed.userEditedDiagnostics = snapshot.userEditedDiagnostics
-            closed.customDiagnostics = snapshot.userEditedDiagnostics ? snapshot.customDiagnostics : nil
-        }
-        closed.stateVersion = UUID()
         let hasRemainingContent = !closed.sampleSlot.text.isEmpty
             || (closed.documentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)
             || (closed.previousDocumentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)

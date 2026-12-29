@@ -594,6 +594,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     static var terminationNeedsLocalStateFlushOverrideForTesting: Bool?
     /// Test hook inspecting the exact quit warning message, informative text, and captured incident stage (H14-06, H14-25).
     static var terminationWarningAlertPresenterForTesting: ((NSAlert, ErrorIncident) -> NSApplication.ModalResponse)?
+    static var terminationReplyHandlerForTesting: ((Bool) -> Void)?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if Self.isRegisterOnlyLaunch { return .terminateNow }
@@ -656,15 +657,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return GeneralFeedbackDraftStore.shared.hasPendingRecoveryPersistence
         }()
-        // R58 H-02 & Q-04: Defer quit while asynchronous Star reminder, recent-document history,
-        // or Control-Tab MRU preference writes are still pending off-main so opt-outs and recent
-        // history changes survive immediate Cmd-Q.
+        // R58 H-02, Q-04 & R61 H-F04: Defer quit while asynchronous Star reminder, recent-document
+        // history, Control-Tab MRU, or reading-position snapshot writes are still pending off-main
+        // so opt-outs, recent history, and scroll/zoom checkpoints survive immediate Cmd-Q or relaunch.
         let needsLocalStateFlush: Bool = {
             if let explicit = Self.terminationNeedsLocalStateFlushOverrideForTesting { return explicit }
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return StarReminderStore.shared.hasPendingPersistence
                 || RecentDocumentHistory.shared.hasPendingPersistence
                 || TabMRUSwitching.hasPendingPersistence
+                || ReadingJourneyStore.shared.hasPendingPersistence
         }()
         let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || needsMaterialSpillFlush || needsFailedSaveRecoveryFlush || needsLocalStateFlush || hasPendingRelaunch
         guard willDeferTermination else {
@@ -733,6 +735,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             DispatchQueue.main.async {
                 func finishReply(_ shouldQuit: Bool) {
+                    let deliverReply: (Bool) -> Void = { allow in
+                        if let replyHook = Self.terminationReplyHandlerForTesting {
+                            replyHook(allow)
+                        } else {
+                            sender.reply(toApplicationShouldTerminate: allow)
+                        }
+                    }
                     if shouldQuit {
                         MainActor.assumeIsolated {
                             if AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch {
@@ -746,10 +755,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                             GeneralFeedbackDraftStore.shared.thawAfterCancelledTermination()
                                         }
                                     }
-                                    sender.reply(toApplicationShouldTerminate: launched)
+                                    deliverReply(launched)
                                 }
                             } else {
-                                sender.reply(toApplicationShouldTerminate: true)
+                                deliverReply(true)
                             }
                         }
                     } else {
@@ -761,7 +770,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             FeedbackMaterialWindow.thawAfterCancelledTermination()
                             GeneralFeedbackDraftStore.shared.thawAfterCancelledTermination()
                         }
-                        sender.reply(toApplicationShouldTerminate: false)
+                        deliverReply(false)
                     }
                 }
 
@@ -1046,7 +1055,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if needsLocalStateFlush {
             let flush: (TimeInterval, @escaping (Bool) -> Void) -> Void = Self.terminationLocalStateFlusherForTesting ?? { t, cb in
                 let groupLock = NSLock()
-                var pending = 3
+                var pending = 4
                 var allOK = true
                 func done(_ ok: Bool) {
                     groupLock.lock()
@@ -1060,6 +1069,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 StarReminderStore.shared.waitForPendingPersistenceAsync(timeout: t, completion: done)
                 RecentDocumentHistory.shared.waitForPendingPersistenceAsync(timeout: t, completion: done)
                 TabMRUSwitching.waitForPendingPersistenceAsync(timeout: t, completion: done)
+                ReadingJourneyStore.shared.waitForPendingPersistenceAsync(timeout: t, completion: done)
             }
             flush(timeout) { ok in
                 completeSubtask { localStateSaved = ok }
@@ -1623,7 +1633,7 @@ private struct DocumentPreviewScene: View {
         .onAppear {
             trackedFileURL = file.fileURL
             if let fileURL = file.fileURL,
-               RecentDocumentOpenSequencer.shared.shouldRecordSceneAppearance(for: fileURL) {
+               RecentDocumentOpenSequencer.shared.shouldRecordSceneAppearance(for: fileURL, window: hostWindowBox.window) {
                 RecentDocumentHistory.shared.record(fileURL)
                 UpdateRestorationManager.shared.saveLastOpenedFile(url: fileURL)
             }

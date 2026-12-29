@@ -1059,6 +1059,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     @Published private(set) var loadingRecoveredDraftIDs: Set<UUID> = []
     /// Per-incident load failures when restoring an earlier-session saved draft fails (R41 F-16).
     @Published var recoveredDraftLoadFailures: [UUID: RecoveredDraftLoadFailure] = [:]
+    /// R61 H-F09: Tracks load failures whose full alert banner was dismissed by the user while the
+    /// underlying saved draft on disk STILL has not been loaded or explicitly accepted as superseded.
+    /// Keeps incomplete-copy labeling, disclosures, and an accessible Retry control active.
+    @Published private(set) var dismissedRecoveredDraftLoadFailures: [UUID: RecoveredDraftLoadFailure] = [:]
     /// R46 Host F-02 & F-05: Per-incident version-choice requirement when recovery discovers
     /// multiple distinct saved versions on disk so the parent report stays explicitly incomplete
     /// without spinning forever and offers a direct Resolve Drafts… action.
@@ -1088,6 +1092,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         recoveredDraftLoadFailures[trackingIncident.id]
     }
 
+    var activeDismissedRecoveredDraftLoadFailure: RecoveredDraftLoadFailure? {
+        dismissedRecoveredDraftLoadFailures[trackingIncident.id]
+    }
+
+    var hasUnresolvedRecoveredDraftLoadFailure: Bool {
+        activeRecoveredDraftLoadFailure != nil || activeDismissedRecoveredDraftLoadFailure != nil
+    }
+
     var activeRecoveredDraftConflict: RecoveredDraftConflict? {
         recoveredDraftConflictsByID[trackingIncident.id]
     }
@@ -1097,7 +1109,51 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     var isActiveReportIncompleteFromRecovery: Bool {
-        isLoadingActiveRecoveredDraft || activeRecoveredDraftLoadFailure != nil || isAwaitingRecoveredDraftChoice
+        isLoadingActiveRecoveredDraft || hasUnresolvedRecoveredDraftLoadFailure || isAwaitingRecoveredDraftChoice
+    }
+
+    /// Explicit 3-way alert specification for starting a new report while the active draft is
+    /// incomplete from recovery: version conflict, load failure (active or dismissed banner), or
+    /// still loading from disk (R61 H-F10).
+    enum IncompleteRecoveryNewReportKind: Equatable {
+        case conflict
+        case loadFailure
+        case loading
+    }
+
+    struct IncompleteRecoveryNewReportAlertSpec: Equatable {
+        let kind: IncompleteRecoveryNewReportKind
+        let titleKey: String
+        let messageKey: String
+        let buttonTitleKeys: [String]
+    }
+
+    func incompleteRecoveryNewReportAlertSpec() -> IncompleteRecoveryNewReportAlertSpec? {
+        if activeRecoveredDraftConflict != nil {
+            return IncompleteRecoveryNewReportAlertSpec(
+                kind: .conflict,
+                titleKey: "Start a new report?",
+                messageKey: "Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable.",
+                buttonTitleKeys: ["Resolve Drafts…", "Start New Report", "Cancel"]
+            )
+        }
+        if hasUnresolvedRecoveredDraftLoadFailure {
+            return IncompleteRecoveryNewReportAlertSpec(
+                kind: .loadFailure,
+                titleKey: "Start a new report?",
+                messageKey: "Your previous saved draft could not be loaded from disk. Start a new report while keeping it recoverable, or cancel to retry loading.",
+                buttonTitleKeys: ["Start New Report", "Cancel"]
+            )
+        }
+        if isLoadingActiveRecoveredDraft {
+            return IncompleteRecoveryNewReportAlertSpec(
+                kind: .loading,
+                titleKey: "Start a new report?",
+                messageKey: "Your previous saved draft is still loading from disk. Start a new report while keeping it recoverable, or cancel to wait for it to finish loading.",
+                buttonTitleKeys: ["Start New Report", "Cancel"]
+            )
+        }
+        return nil
     }
     private var recoveredDraftScanGeneration: UInt64 = 0
     private var activeRecoveredDiscardByIncidentID: [UUID: (attemptID: UUID, workerID: UUID?, watchdog: DispatchWorkItem)] = [:]
@@ -4359,6 +4415,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let wasLoading = loadingRecoveredDraftIDs.remove(incidentID) != nil
         expectedPersistedRecoveryDraftIDs.remove(incidentID)
         recoveredDraftLoadFailures.removeValue(forKey: incidentID)
+        dismissedRecoveredDraftLoadFailures.removeValue(forKey: incidentID)
         recoveredDraftConflictsByID.removeValue(forKey: incidentID)
         recoveredDraftFailureIncludeDiagnosticsByID.removeValue(forKey: incidentID)
         if wasLoading && trackingIncident.id == incidentID {
@@ -4389,6 +4446,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             return
         }
         recoveredDraftLoadFailures.removeValue(forKey: incidentID)
+        dismissedRecoveredDraftLoadFailures.removeValue(forKey: incidentID)
         let resolvedVersionCount = (versionCount <= 1 && hasDamagedSibling) ? 1 : max(2, versionCount)
         let messageKey = (resolvedVersionCount == 1 && hasDamagedSibling)
             ? "A saved copy of this draft was loaded, but another saved copy on disk could not be read. Resolve the damaged copy before sending or exporting."
@@ -4434,7 +4492,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         recoveredDraftConflictsByID.removeValue(forKey: incidentID)
         let priorInclude = recoveredDraftFailureIncludeDiagnosticsByID[incidentID]
             ?? recoveredDraftLoadFailures[incidentID]?.includeDiagnostics
+            ?? dismissedRecoveredDraftLoadFailures[incidentID]?.includeDiagnostics
             ?? true
+        dismissedRecoveredDraftLoadFailures.removeValue(forKey: incidentID)
         let incident = ErrorFeedback.capture(
             .fileRead,
             error: error,
@@ -4473,11 +4533,31 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     func dismissRecoveredDraftLoadFailure(for incidentID: UUID? = nil) {
         let targetID = incidentID ?? trackingIncident.id
+        if let activeFailure = recoveredDraftLoadFailures.removeValue(forKey: targetID) {
+            // R61 H-F09: Hiding the full failure alert banner does NOT make the partial working
+            // draft complete. Retain the unresolved-recovery marker (and expected persisted ID)
+            // so Save Incomplete Copy…, copy/save disclosures, and an accessible Retry control
+            // stay active until retry succeeds or the user explicitly chooses the current copy.
+            dismissedRecoveredDraftLoadFailures[targetID] = activeFailure
+        }
+        if trackingIncident.id == targetID,
+           statusKey == "Could not load the previously saved draft from disk. The report shown may be incomplete. Try again or report this problem."
+            || statusKey == "The previously saved draft file could not be found on disk. Any new edits you typed were kept. Rescan saved drafts or report this problem." {
+            setManagedStatusKey("Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy.")
+        }
+    }
+
+    /// Explicit user decision to proceed with only the current working draft copy when an earlier
+    /// saved draft could not be loaded from disk, clearing the incomplete-copy state (R61 H-F09).
+    func acceptCurrentDraftWithoutRecoveredDiskCopy(for incidentID: UUID? = nil) {
+        let targetID = incidentID ?? trackingIncident.id
         recoveredDraftLoadFailures.removeValue(forKey: targetID)
+        dismissedRecoveredDraftLoadFailures.removeValue(forKey: targetID)
         recoveredDraftFailureIncludeDiagnosticsByID.removeValue(forKey: targetID)
         expectedPersistedRecoveryDraftIDs.remove(targetID)
         if trackingIncident.id == targetID,
-           statusKey == "Could not load the previously saved draft from disk. The report shown may be incomplete. Try again or report this problem."
+           statusKey == "Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy."
+            || statusKey == "Could not load the previously saved draft from disk. The report shown may be incomplete. Try again or report this problem."
             || statusKey == "The previously saved draft file could not be found on disk. Any new edits you typed were kept. Rescan saved drafts or report this problem." {
             setManagedStatusKey(nil)
         }
@@ -4603,10 +4683,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
         switch FeedbackMaterialWindow.retrySpillRestoreIfOpenDetailed(for: targetID) {
         case .started:
-            if let existingFailure = recoveredDraftLoadFailures[targetID] {
+            if let existingFailure = recoveredDraftLoadFailures[targetID] ?? dismissedRecoveredDraftLoadFailures[targetID] {
                 recoveredDraftFailureIncludeDiagnosticsByID[targetID] = existingFailure.includeDiagnostics
             }
             recoveredDraftLoadFailures.removeValue(forKey: targetID)
+            dismissedRecoveredDraftLoadFailures.removeValue(forKey: targetID)
             recoveredDraftConflictsByID.removeValue(forKey: targetID)
             loadingRecoveredDraftIDs.insert(targetID)
             recoveredDraftLoadGenerationByID[targetID, default: 0] &+= 1
@@ -4644,10 +4725,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             break
         }
         // R42 Host F-13: Preserve per-incident diagnostics opt-out across retry attempts.
-        if let existingFailure = recoveredDraftLoadFailures[targetID] {
+        if let existingFailure = recoveredDraftLoadFailures[targetID] ?? dismissedRecoveredDraftLoadFailures[targetID] {
             recoveredDraftFailureIncludeDiagnosticsByID[targetID] = existingFailure.includeDiagnostics
         }
         recoveredDraftLoadFailures.removeValue(forKey: targetID)
+        dismissedRecoveredDraftLoadFailures.removeValue(forKey: targetID)
         recoveredDraftConflictsByID.removeValue(forKey: targetID)
         loadingRecoveredDraftIDs.insert(targetID)
         recoveredDraftLoadGenerationByID[targetID, default: 0] &+= 1
@@ -4693,10 +4775,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         reconcileRecoveredUnsentMaterialDraftsOnLaunch()
         switch FeedbackMaterialWindow.retrySpillRestoreIfOpenDetailed(for: targetID) {
         case .started:
-            if recoveredDraftLoadFailures[targetID] != nil {
-                recoveredDraftFailureIncludeDiagnosticsByID[targetID] = recoveredDraftLoadFailures[targetID]?.includeDiagnostics
-                recoveredDraftLoadFailures.removeValue(forKey: targetID)
+            if let existingFailure = recoveredDraftLoadFailures[targetID] ?? dismissedRecoveredDraftLoadFailures[targetID] {
+                recoveredDraftFailureIncludeDiagnosticsByID[targetID] = existingFailure.includeDiagnostics
             }
+            recoveredDraftLoadFailures.removeValue(forKey: targetID)
+            dismissedRecoveredDraftLoadFailures.removeValue(forKey: targetID)
             recoveredDraftConflictsByID.removeValue(forKey: targetID)
             loadingRecoveredDraftIDs.insert(targetID)
             recoveredDraftLoadGenerationByID[targetID, default: 0] &+= 1
@@ -4762,6 +4845,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             expectedPersistedRecoveryDraftIDs.remove(targetID)
         }
         recoveredDraftLoadFailures.removeValue(forKey: targetID)
+        dismissedRecoveredDraftLoadFailures.removeValue(forKey: targetID)
         recoveredDraftFailureIncludeDiagnosticsByID.removeValue(forKey: targetID)
         let localEdits = localEditsDuringRecoveryByID.removeValue(forKey: targetID) ?? LocalRecoveredDraftEditFlags()
         if trackingIncident.id == targetID {
@@ -5051,6 +5135,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         lastGeneratedDiagnostics = ""
         operationActionFailure = nil
         recoveredDraftLoadFailures.removeValue(forKey: incidentID)
+        dismissedRecoveredDraftLoadFailures.removeValue(forKey: incidentID)
         recoveredDraftConflictsByID.removeValue(forKey: incidentID)
         // R41 F-16 & R42 Host F-01/F-07: Track this restored listed draft as expecting persisted
         // bytes and monitor local edits from the first restore attempt across failures/retries.
@@ -7914,7 +7999,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
             if isLoadingActiveRecoveredDraft {
                 setManagedStatusKey("Copied incomplete report. Previously saved draft is still loading from disk.")
-            } else if activeRecoveredDraftLoadFailure != nil {
+            } else if hasUnresolvedRecoveredDraftLoadFailure {
                 setManagedStatusKey("Copied incomplete report. Previously saved draft could not be loaded from disk.")
             } else {
                 setManagedStatusKey("Report copied.")
@@ -8042,7 +8127,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             return
         }
         let wasLoadingRecovered = isLoadingActiveRecoveredDraft
-        let wasLoadFailureRecovered = (activeRecoveredDraftLoadFailure != nil)
+        let wasLoadFailureRecovered = hasUnresolvedRecoveredDraftLoadFailure
         if wasLoadingRecovered && !allowIncompleteWhileLoading {
             setManagedStatusKey("Previously saved draft is still loading from disk. Wait for it to finish before saving a complete report.")
             completion?(false, false)
@@ -8259,6 +8344,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             expectedPersistedRecoveryDraftIDs.remove(oldID)
             localEditsDuringRecoveryByID.removeValue(forKey: oldID)
             recoveredDraftLoadFailures.removeValue(forKey: oldID)
+            dismissedRecoveredDraftLoadFailures.removeValue(forKey: oldID)
             recoveredDraftConflictsByID.removeValue(forKey: oldID)
             recoveredDraftFailureIncludeDiagnosticsByID.removeValue(forKey: oldID)
             recoveredDraftLoadGenerationByID[oldID, default: 0] &+= 1
@@ -8844,6 +8930,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             setManagedStatusKey(conflict.messageKey)
         } else if let loadFail = activeRecoveredDraftLoadFailure {
             setManagedStatusKey(loadFail.messageKey)
+        } else if activeDismissedRecoveredDraftLoadFailure != nil {
+            setManagedStatusKey("Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy.")
         } else {
             setManagedStatusKey("Previous draft restored.")
         }
@@ -8858,7 +8946,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             && diagnostics.isEmpty
             && !isLoadingActiveRecoveredDraft
             && activeRecoveredDraftConflict == nil
-            && activeRecoveredDraftLoadFailure == nil {
+            && !hasUnresolvedRecoveredDraftLoadFailure {
             regenerateDiagnosticsIfNeededAfterRecovery(for: target.id)
         }
         return true
@@ -9617,6 +9705,33 @@ struct FeedbackView: View {
                         .padding(8)
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
+                    } else if let dismissedFailure = draft.activeDismissedRecoveredDraftLoadFailure {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(feedbackText("Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy."))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 8) {
+                                if dismissedFailure.isMissingDraft {
+                                    Button(feedbackText("Rescan Saved Drafts")) {
+                                        draft.rescanMissingRecoveredDraft()
+                                    }
+                                    .controlSize(.small)
+                                } else {
+                                    Button(feedbackText("Try Again")) {
+                                        draft.retryLoadingRecoveredDraft()
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Button(feedbackText("Use Current Version Only")) {
+                                    draft.acceptCurrentDraftWithoutRecoveredDiskCopy()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
@@ -9645,7 +9760,7 @@ struct FeedbackView: View {
                             }
                             .disabled(draft.isDiscardingDraft || draft.isLoadingActiveRecoveredDraft || draft.isAwaitingRecoveredDraftChoice)
                             Button(
-                                feedbackText(draft.activeRecoveredDraftLoadFailure != nil ? "Save Incomplete Copy…" : "Save Report…"),
+                                feedbackText(draft.hasUnresolvedRecoveredDraftLoadFailure ? "Save Incomplete Copy…" : "Save Report…"),
                                 action: save
                             )
                                 .disabled(draft.isDiscardingDraft || draft.isLoadingActiveRecoveredDraft || draft.isAwaitingRecoveredDraftChoice)
@@ -9714,22 +9829,33 @@ struct FeedbackView: View {
             refresh()
             return
         }
-        // R42 Host F-14, R46 Host F-02 & R60 H-F09: While an earlier saved draft is still loading,
-        // awaiting version choice, OR failed to load from disk, never offer silent Save-and-New;
-        // keep Start New Report (preserving the draft in Previous Drafts) and Cancel.
-        if draft.isActiveReportIncompleteFromRecovery {
+        // R42 Host F-14, R46 Host F-02, R60 H-F09 & R61 H-F10: While an earlier saved draft is
+        // conflicted, failed to load (even if its alert banner was dismissed), or still loading
+        // from disk, never offer silent Save-and-New; select the exact localized guidance and
+        // recovery action for the state (offering Resolve Drafts… for conflicts alongside a safe
+        // Start New Report that keeps both versions recoverable).
+        if let spec = draft.incompleteRecoveryNewReportAlertSpec() {
             let alert = NSAlert()
-            alert.messageText = feedbackText("Start a new report?")
-            alert.informativeText = feedbackText(
-                draft.activeRecoveredDraftLoadFailure != nil
-                    ? "Your previous saved draft could not be loaded from disk. Start a new report while keeping it recoverable, or cancel to retry loading."
-                    : "Your previous saved draft is still loading from disk. Start a new report while keeping it recoverable, or cancel to wait for it to finish loading."
-            )
-            alert.addButton(withTitle: feedbackText("Start New Report"))
-            alert.addButton(withTitle: feedbackText("Cancel"))
-            if alert.runModal() == .alertFirstButtonReturn {
-                draft.startNewReportWithEvictionCheck(preserveCurrent: true) { started in
-                    if started { refresh() }
+            alert.messageText = feedbackText(spec.titleKey)
+            alert.informativeText = feedbackText(spec.messageKey)
+            for buttonKey in spec.buttonTitleKeys {
+                alert.addButton(withTitle: feedbackText(buttonKey))
+            }
+            let response = alert.runModal()
+            switch spec.kind {
+            case .conflict:
+                if response == .alertFirstButtonReturn {
+                    draft.resolveRecoveredDraftConflict()
+                } else if response == .alertSecondButtonReturn {
+                    draft.startNewReportWithEvictionCheck(preserveCurrent: true) { started in
+                        if started { refresh() }
+                    }
+                }
+            case .loadFailure, .loading:
+                if response == .alertFirstButtonReturn {
+                    draft.startNewReportWithEvictionCheck(preserveCurrent: true) { started in
+                        if started { refresh() }
+                    }
                 }
             }
             return
@@ -9857,7 +9983,7 @@ struct FeedbackView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         draft.saveReportAsync(
             to: url,
-            allowIncompleteWhileLoading: draft.activeRecoveredDraftLoadFailure != nil
+            allowIncompleteWhileLoading: draft.hasUnresolvedRecoveredDraftLoadFailure
         )
     }
 

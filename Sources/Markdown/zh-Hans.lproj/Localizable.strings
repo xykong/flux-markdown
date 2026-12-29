@@ -822,7 +822,7 @@
 "Could not read the saved report snapshot from local storage." = "无法从本地存储读取已保存的报告快照。";
 
 /* Round 24 shared & export recovery */
-"Could not copy the report. Select the text below or choose Review Feedback." = "无法复制此报告。请选中下方文本手动复制，或选择“查看反馈”。";
+"Could not copy the report. Select the text below or choose Review Feedback." = "无法复制此报告。请选中下方文本手动复制，或选择“查看反馈内容”。";
 "Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "无法打开 FluxMarkdown 查看此报告。请选中下方文本手动复制。";
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown 未能在限定时间内确认打开此报告。如果查看窗口未打开，请选中下方文本手动复制。";
 "Opened FluxMarkdown to review this report." = "已打开 FluxMarkdown 查看此报告。";
@@ -980,3 +980,6 @@
 "Saved an incomplete copy of your report. Previously saved draft is still loading from disk." = "已保存此报告的不完整副本。此前保存的草稿仍在从磁盘加载。";
 "Previously saved draft could not be loaded from disk. Retry loading or save an incomplete copy instead." = "此前保存的草稿无法从磁盘加载。请重试加载，或改为保存不完整副本。";
 "Your previous saved draft could not be loaded from disk. Start a new report while keeping it recoverable, or cancel to retry loading." = "此前保存的草稿无法从磁盘加载。您可以新建报告并保留该草稿以便恢复，或取消并重试加载。";
+"Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy." = "未能加载此前保存的草稿。当前显示的报告可能不完整。请重试加载或继续使用当前副本。";
+"Use Current Version Only" = "仅使用当前版本";
+"Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable." = "此草稿存在多个已保存版本，需要您做出选择。请选择“处理草稿冲突…”以挑选或保留全部版本，或新建报告并继续保留这些版本以便恢复。";

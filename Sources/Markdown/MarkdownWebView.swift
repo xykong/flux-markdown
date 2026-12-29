@@ -189,7 +189,7 @@ struct MarkdownWebView: NSViewRepresentable {
         private let blockCopyBridge = BlockCopyBridge()
         private let diagramExportBridge = DiagramExportBridge()
         let usage = UsageTelemetrySession(source: "app")
-        func showFailure(_ kind: FailureKind, guidance: String? = nil, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, recoveryTitle: String = "Reload", recovery: (() -> Void)? = nil, dismissesOnRecovery: Bool = true, onDismiss: (() -> Void)? = nil, attemptSequence: UInt64 = 0, noticeGroupKey: String? = nil) {
+        func showFailure(_ kind: FailureKind, guidance: String? = nil, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, recoveryTitle: String = "Reload", recovery: (() -> Void)? = nil, dismissesOnRecovery: Bool = true, onDismiss: (() -> Void)? = nil, attemptSequence: UInt64 = 0, noticeGroupKey: String? = nil, relabelsAsExportAgainOnSameFileReload: Bool = false) {
             guard let view = currentWebView else { return }
             let incident = errorRegistry.nativeFailure(kind, error: error, reason: reason, renderingBlocker: renderingBlocker, stage: stage)
             IncidentNotice.attach(to: view, incident: incident, guidance: guidance, recoveryTitle: recoveryTitle,
@@ -197,7 +197,8 @@ struct MarkdownWebView: NSViewRepresentable {
                                   dismissesOnRecovery: dismissesOnRecovery,
                                   onDismiss: onDismiss,
                                   attemptSequence: attemptSequence,
-                                  noticeGroupKey: noticeGroupKey)
+                                  noticeGroupKey: noticeGroupKey,
+                                  relabelsAsExportAgainOnSameFileReload: relabelsAsExportAgainOnSameFileReload)
         }
         private func showOpenFailure(
             _ error: Error,
@@ -1800,6 +1801,7 @@ struct MarkdownWebView: NSViewRepresentable {
             currentCanonicalFilePath = nil
             appliedReadingSnapshotGeneration = nil
             userInteractedReadingGeneration = nil
+            activeExplicitPositionNavigationSequence = nil
             pendingDeferredColdReadingRestore = false
             promotePendingPreservedConflictsToDetached()
             for notice in webView.subviews.compactMap({ $0 as? IncidentNotice }) where notice.failureKind != .rendererResources {
@@ -1810,6 +1812,9 @@ struct MarkdownWebView: NSViewRepresentable {
 
         private var appliedReadingSnapshotGeneration: String? = nil
         private var userInteractedReadingGeneration: String? = nil
+        /// Sequence token of an in-flight explicit heading/line/anchor jump owned by this
+        /// coordinator so delayed cold-open reading history never overwrites it (R61 H-F03).
+        private var activeExplicitPositionNavigationSequence: UInt64? = nil
         private var renderStartUserZoomRevisionForReading: UInt64 = 0
         private var pendingDeferredColdReadingRestore: Bool = false
         internal var lateReadingRestoreAppliedForTesting: ((ReadingSnapshot) -> Void)?
@@ -1841,6 +1846,8 @@ struct MarkdownWebView: NSViewRepresentable {
             guard isWebViewLoaded,
                   isDOMMountedForCurrentURL,
                   !renderingPositionContent,
+                  activeExplicitPositionNavigationSequence == nil,
+                  pendingRetryPositionAfterReload == nil,
                   let webView = currentWebView,
                   let gen = committedDOMGeneration,
                   errorRegistry.scope.uuidString == gen,
@@ -1962,6 +1969,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
             } else {
                 latestPositionNavigationSequence &+= 1
+                activeExplicitPositionNavigationSequence = nil
                 pendingRetryPositionAfterReload = nil
                 pendingFindAfterReload = nil
                 clearTrackedPendingPosition(discardPendingRequest: false)
@@ -2048,6 +2056,14 @@ struct MarkdownWebView: NSViewRepresentable {
             pendingFindAfterReload = nil
             let seq = latestPositionNavigationSequence
             let capturedScope = errorRegistry.scope
+            // R61 H-F03: Block competing cold-open reading history restores immediately while
+            // this coordinator owns an explicit heading/line/anchor navigation (including post-commit
+            // notifications, late canonical binding, and explicit retries).
+            activeExplicitPositionNavigationSequence = seq
+            pendingDeferredColdReadingRestore = false
+            if let gen = committedDOMGeneration, errorRegistry.scope.uuidString == gen {
+                userInteractedReadingGeneration = gen
+            }
             let runNav: (DocumentPosition, @escaping (Result<Any, Error>) -> Void) -> Void = positionNavigatorForTesting ?? { pos, cb in
                 webView.callAsyncJavaScript(
                     "return window.navigateDocumentPosition(target);",
@@ -2065,6 +2081,9 @@ struct MarkdownWebView: NSViewRepresentable {
                 timeoutWork?.cancel()
                 timeoutWork = nil
                 guard let self else { return }
+                if self.activeExplicitPositionNavigationSequence == seq {
+                    self.activeExplicitPositionNavigationSequence = nil
+                }
                 guard self.latestPositionNavigationSequence == seq,
                       let webView,
                       self.currentWebView === webView,
@@ -2220,12 +2239,14 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
-        internal func applyPendingPosition(in webView: WKWebView, for fileURL: URL, canonicalPath: String? = nil) {
+        @discardableResult
+        internal func applyPendingPosition(in webView: WKWebView, for fileURL: URL, canonicalPath: String? = nil) -> Bool {
             let resolvedCanonical = canonicalPath ?? currentCanonicalFilePath
             if let window = webView.window {
                 WindowAccessor.applyPendingSearchPlacement(to: window, for: fileURL, canonicalPath: resolvedCanonical, allowBlockingSymlinkResolution: false)
             }
             var matchedAny = false
+            var startedExplicitPositionNavigation = false
             if let peeked = DocumentPositionStore.shared.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false) {
                 // H34-05: Atomically claim before evaluating JavaScript so two mounted windows of
                 // the same canonical file never both scroll to the same position request.
@@ -2238,6 +2259,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 ) {
                     pendingRetryPositionAfterReload = nil
                     matchedAny = true
+                    startedExplicitPositionNavigation = true
                     trackPendingPosition(id: peeked.id, url: fileURL, canonicalPath: resolvedCanonical)
                     navigateToExplicitPosition(peeked.position, in: webView, for: fileURL, canonicalPath: resolvedCanonical, pendingID: peeked.id)
                 } else {
@@ -2246,11 +2268,13 @@ struct MarkdownWebView: NSViewRepresentable {
             } else if let anchor = PendingAnchorStore.shared.consume(for: fileURL.path) {
                 pendingRetryPositionAfterReload = nil
                 matchedAny = true
+                startedExplicitPositionNavigation = true
                 navigateToExplicitPosition(.anchor(anchor), in: webView, for: fileURL, canonicalPath: resolvedCanonical, pendingID: nil)
             } else if let retryTarget = pendingRetryPositionAfterReload {
                 pendingRetryPositionAfterReload = nil
                 if retryTarget.fileURL == fileURL && retryTarget.sequence == latestPositionNavigationSequence {
                     matchedAny = true
+                    startedExplicitPositionNavigation = true
                     navigateToExplicitPosition(retryTarget.position, in: webView, for: fileURL, canonicalPath: resolvedCanonical, pendingID: nil)
                 }
             }
@@ -2301,10 +2325,11 @@ struct MarkdownWebView: NSViewRepresentable {
                               self.currentFileURL == fileURL,
                               self.errorRegistry.scope == expectedScope else { return }
                         self.currentCanonicalFilePath = resolved
-                        self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: resolved)
+                        _ = self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: resolved)
                     }
                 }
             }
+            return startedExplicitPositionNavigation
         }
 
         private func clearActiveOverlayWait(discardPendingRequest: Bool) {
@@ -4941,6 +4966,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     } else if !isSameDocumentUpdate {
                         self.appliedReadingSnapshotGeneration = nil
                         self.userInteractedReadingGeneration = nil
+                        self.activeExplicitPositionNavigationSequence = nil
                         self.renderStartUserZoomRevisionForReading = capturedUserZoomRevision
                     }
                     self.stagedDOMFileURLByGeneration[feedbackGeneration] = fileURL
@@ -5230,14 +5256,16 @@ struct MarkdownWebView: NSViewRepresentable {
                                         || ([.exportHTML, .exportPDF].contains(notice.failureKind) && notice.hasRenderingBlocker)) {
                                 notice.removeFromSuperview()
                             }
-                            // H32-05 & R43 Host F-07: When a same-file reload promotes a new incident
-                            // scope while an ordinary terminal PDF export retry notice remains visible,
-                            // keep its frozen diagnostics intact and update its primary button to
-                            // "Export Again" — NEVER relabel preserved-copy rescue notices or active
-                            // commit-waiting banners!
+                            // H32-05, R43 Host F-07 & R61 H-F06: When a same-file reload promotes a
+                            // new incident scope while an ordinary terminal PDF export retry notice
+                            // remains visible, keep its frozen diagnostics intact and update its
+                            // primary button to "Export Again" — NEVER relabel notices whose
+                            // recovery performs a non-export action (e.g. Open in Editor, Save As…,
+                            // Reload Preview), preserved-copy rescue notices, or commit-waiting banners!
                             for notice in webView.subviews.compactMap({ $0 as? IncidentNotice })
                                 where !notice.isFallbackOverlay
                                     && notice.failureKind == .exportPDF
+                                    && notice.relabelsAsExportAgainOnSameFileReload
                                     && !(notice.noticeGroupKey?.hasPrefix(Self.preservedConflictNoticeGroupPrefix) ?? false)
                                     && !(notice.noticeGroupKey?.hasPrefix("pdf-commit-") ?? false)
                                     && notice.incidentScope != self.errorRegistry.scope {
@@ -5247,14 +5275,9 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.usage.rendered()
                             if let fileURL {
                                 if let boundCanonical = effectiveCanonicalPath {
-                                    let hadExplicitPosition = DocumentPositionStore.shared.peek(
-                                        for: fileURL,
-                                        canonicalPath: boundCanonical,
-                                        allowBlockingResolve: false
-                                    ) != nil
                                     ReadingJourneyBridge.restore(webView, canonicalPath: boundCanonical)
-                                    self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: boundCanonical)
-                                    if hadExplicitPosition {
+                                    let claimedExplicitPosition = self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: boundCanonical)
+                                    if claimedExplicitPosition {
                                         self.userInteractedReadingGeneration = feedbackGeneration
                                         self.pendingDeferredColdReadingRestore = false
                                     } else if self.pendingDeferredColdReadingRestore
@@ -5359,11 +5382,18 @@ struct MarkdownWebView: NSViewRepresentable {
                         self.committedDOMCanonicalPath = canonicalPath
                         self.stagedDOMCanonicalPathByGeneration[boundGeneration] = canonicalPath
                         ReadingJourneyBridge.restore(webView, canonicalPath: canonicalPath)
-                        self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
+                        let claimedExplicitPosition = self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
+                        if claimedExplicitPosition {
+                            self.userInteractedReadingGeneration = boundGeneration
+                            self.pendingDeferredColdReadingRestore = false
+                        } else if self.pendingDeferredColdReadingRestore
+                            || self.appliedReadingSnapshotGeneration != boundGeneration {
+                            self.applyDeferredColdReadingSnapshotIfEligible()
+                        }
                         self.replayPendingReadingJourneyNavigationIfReady(in: webView, for: fileURL, canonicalPath: canonicalPath, generation: boundGeneration)
                         ReadingJourneyBridge.update(webView)
                     } else {
-                        self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
+                        _ = self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
                         ReadingJourneyBridge.update(webView)
                     }
                 }
@@ -5851,6 +5881,7 @@ struct MarkdownWebView: NSViewRepresentable {
             committedDOMGeneration = gen
             appliedReadingSnapshotGeneration = appliedSnapshot ? gen : nil
             userInteractedReadingGeneration = nil
+            activeExplicitPositionNavigationSequence = nil
             renderStartUserZoomRevisionForReading = (webView as? NativeMagnifyingWebView)?.userZoomRevision ?? 0
             pendingDeferredColdReadingRestore = false
             return gen
@@ -6144,7 +6175,7 @@ struct MarkdownWebView: NSViewRepresentable {
                       self.lastCommittedNativeGeneration == origin.nativeGen,
                       self.requestedReadGeneration == origin.readGen,
                       self.themeUpdateSequence == origin.themeSeq else {
-                    showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq)
+                    showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq, relabelsAsExportAgainOnSameFileReload: true)
                     return
                 }
             }
@@ -6170,7 +6201,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 hasDeferredRenderAfterPDFExport: deferredRenderAfterPDFExport != nil,
                 hasPendingThemeUpdate: hasPendingThemeUpdate
             ) else {
-                showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq)
+                showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq, relabelsAsExportAgainOnSameFileReload: true)
                 return
             }
 
@@ -6299,7 +6330,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 guard webView.window != nil else {
                     DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
                     self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
-                    self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq)
+                    self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq, relabelsAsExportAgainOnSameFileReload: true)
                     return
                 }
                 guard self.errorRegistry.scope == exportScope,
@@ -6312,7 +6343,7 @@ struct MarkdownWebView: NSViewRepresentable {
                       self.requestedReadGeneration == exportReadGen else {
                     DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
                     self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
-                    self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq)
+                    self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq, relabelsAsExportAgainOnSameFileReload: true)
                     return
                 }
                 if case .failure(let error) = result {
@@ -6321,13 +6352,13 @@ struct MarkdownWebView: NSViewRepresentable {
                     self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     os_log("exportPDF: failed to prepare print (domain=%{public}@ code=%ld)",
                            log: self.logger, type: .error, nsError.domain, nsError.code)
-                    self.showFailure(.exportPDF, error: error, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq)
+                    self.showFailure(.exportPDF, error: error, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq, relabelsAsExportAgainOnSameFileReload: true)
                     return
                 }
                 guard case .success(let value) = result, let preparation = RendererExportPreparation.decode(value) else {
                     DestinationPublicationQueue.shared.cancelTicket(pdfDestinationTicket, outcome: .failed)
                     self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
-                    self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq)
+                    self.showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: pdfAttemptSeq, relabelsAsExportAgainOnSameFileReload: true)
                     return
                 }
                 switch preparation {
@@ -6595,7 +6626,8 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                         coordinator.handleExportPDF()
                     },
-                    attemptSequence: attemptSequence
+                    attemptSequence: attemptSequence,
+                    relabelsAsExportAgainOnSameFileReload: true
                 )
             } else {
                 // Coordinator was released or switched to another document: surface failure directly
@@ -6933,7 +6965,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     guard claimSettlement() else { return }
                     finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                     os_log("exportPDF: webView has no window when starting print operation", log: logger, type: .error)
-                    showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: attemptSequence)
+                    showFailure(.exportPDF, recoveryTitle: "Choose Another Folder", recovery: { [weak self] in self?.handleExportPDF() }, attemptSequence: attemptSequence, relabelsAsExportAgainOnSameFileReload: true)
                 }
                 return
             }

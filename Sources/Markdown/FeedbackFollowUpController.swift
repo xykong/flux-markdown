@@ -558,8 +558,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var pendingRegistrationsAfterPrefResolution: [ErrorIncident] = []
     private var pendingNotifyNewRepliesAfterLogResolution = false
     private var locallyAcceptedNotifiedIDsBeforeHydration: [String] = []
-    private var followRepliesHydrationInFlight = false
-    private var followRepliesPrefReadRetryWorkItem: DispatchWorkItem?
+    /// R61 H-F07: Track physical serial-queue read ownership independently of caller timeout
+    /// watchdogs so a slow `UserDefaults` / `cfprefsd` read never builds an unbounded retry backlog
+    /// or bursts duplicate `restorePersistedNotificationOwners()` calls on recovery.
+    private var physicalFollowRepliesReadInFlight = false
+    private var physicalFollowRepliesReadIncludedCaches = false
+    private var pendingFollowUpPhysicalRead = false
+    private var pendingFollowUpPhysicalReadIncludesCaches = false
+    private var activeFollowRepliesCallerWaiters: [(id: UUID, completion: () -> Void)] = []
     private nonisolated(unsafe) var pendingFollowRepliesPrefWriteSeq: UInt64 = 0
     private nonisolated(unsafe) var completedFollowRepliesPrefWriteSeq: UInt64 = 0
     private nonisolated(unsafe) var followRepliesPrefFlushWaiters: [(id: UUID, targetSeq: UInt64, completion: (Bool) -> Void)] = []
@@ -675,62 +681,72 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     /// Bounded off-main refresh of `feedback.followReplies` and notification-owner / notified-log
-    /// caches. Keeps unresolved state paused across timeouts, retries caches until resolved, and
-    /// applies late valid completions cleanly instead of dropping opt-outs or dedup history (R58 H-01, R59 H-F03/H-F05).
+    /// caches. Tracks physical serial-queue read ownership independently of caller deadlines so a
+    /// slow read never queues unbounded retries or bursts duplicate owner reconciliations, coalesces
+    /// at most one follow-up refresh if needed, and preserves local opt-outs and dedup history
+    /// (R58 H-01, R59 H-F03/H-F05, R61 H-F07).
     func refreshFollowRepliesPreferenceAsync(includeCaches: Bool = false, completion: (() -> Void)? = nil) {
-        if followRepliesHydrationInFlight {
-            if let completion { DispatchQueue.main.async(execute: completion) }
+        let shouldReadCaches = includeCaches || !isNotifiedLogResolved || !isNotificationOwnersResolved
+        let timeout = max(0.02, followRepliesHydrationTimeoutForTesting ?? 0.5)
+
+        func registerCallerCompletionIfNeeded() {
+            guard let completion else { return }
+            let waiterID = UUID()
+            let settleLock = NSLock()
+            var callerSettled = false
+            var watchdog: DispatchWorkItem?
+            func settleCaller() {
+                settleLock.lock()
+                guard !callerSettled else {
+                    settleLock.unlock()
+                    return
+                }
+                callerSettled = true
+                let t = watchdog
+                watchdog = nil
+                settleLock.unlock()
+                t?.cancel()
+                completion()
+            }
+            activeFollowRepliesCallerWaiters.append((id: waiterID, completion: {
+                settleCaller()
+            }))
+            let timer = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.activeFollowRepliesCallerWaiters.removeAll { $0.id == waiterID }
+                    settleCaller()
+                }
+            }
+            settleLock.lock()
+            watchdog = timer
+            settleLock.unlock()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
+        }
+
+        if physicalFollowRepliesReadInFlight {
+            // Coalesce at most ONE follow-up physical read only when this caller actually requires
+            // fresh data not covered by the in-flight read (e.g. caches when the in-flight read
+            // omitted caches, or an explicit post-resolution refresh).
+            let inFlightAlreadyCoversStartupResolution =
+                (!isFollowRepliesPrefResolved || !isNotifiedLogResolved || !isNotificationOwnersResolved)
+                && (!shouldReadCaches || physicalFollowRepliesReadIncludedCaches)
+            if !inFlightAlreadyCoversStartupResolution {
+                pendingFollowUpPhysicalRead = true
+                if shouldReadCaches {
+                    pendingFollowUpPhysicalReadIncludesCaches = true
+                }
+            }
+            registerCallerCompletionIfNeeded()
             return
         }
-        followRepliesPrefReadRetryWorkItem?.cancel()
-        followRepliesPrefReadRetryWorkItem = nil
-        followRepliesHydrationInFlight = true
+
+        physicalFollowRepliesReadInFlight = true
+        physicalFollowRepliesReadIncludedCaches = shouldReadCaches
+        registerCallerCompletionIfNeeded()
+
         let targetDefaults = defaults
         let reader = followRepliesReaderForTesting
         let logReader = notifiedLogReaderForTesting
-        let shouldReadCaches = includeCaches || !isNotifiedLogResolved || !isNotificationOwnersResolved
-        let timeout = max(0.02, followRepliesHydrationTimeoutForTesting ?? 0.5)
-        let settleLock = NSLock()
-        var callerSettled = false
-        var watchdog: DispatchWorkItem?
-        func claimCaller() -> Bool {
-            settleLock.lock()
-            defer { settleLock.unlock() }
-            guard !callerSettled else { return false }
-            callerSettled = true
-            let t = watchdog
-            watchdog = nil
-            t?.cancel()
-            return true
-        }
-        let timer = DispatchWorkItem { [weak self] in
-            guard claimCaller() else { return }
-            Task { @MainActor [weak self] in
-                guard let self else {
-                    completion?()
-                    return
-                }
-                self.followRepliesHydrationInFlight = false
-                if self.deferDefaultsIO && (!self.isFollowRepliesPrefResolved || !self.isNotifiedLogResolved) {
-                    let retryDelay = max(0.05, min(2.0, timeout))
-                    let retryItem = DispatchWorkItem { [weak self] in
-                        Task { @MainActor [weak self] in
-                            guard let self,
-                                  !self.freezingMergesForTermination,
-                                  (!self.isFollowRepliesPrefResolved || !self.isNotifiedLogResolved) else { return }
-                            self.refreshFollowRepliesPreferenceAsync(includeCaches: true)
-                        }
-                    }
-                    self.followRepliesPrefReadRetryWorkItem = retryItem
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + retryDelay, execute: retryItem)
-                }
-                completion?()
-            }
-        }
-        settleLock.lock()
-        watchdog = timer
-        settleLock.unlock()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
 
         followRepliesPrefReadQueue.async { [weak self] in
             if reader == nil {
@@ -748,15 +764,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             let logEntries: [String]? = shouldReadCaches
                 ? (logReader?() ?? targetDefaults.stringArray(forKey: "feedback.notifiedReplies") ?? [])
                 : nil
-            let settledCallerNow = claimCaller()
             Task { @MainActor [weak self] in
-                guard let self else {
-                    if settledCallerNow { completion?() }
-                    return
-                }
-                self.followRepliesHydrationInFlight = false
-                self.followRepliesPrefReadRetryWorkItem?.cancel()
-                self.followRepliesPrefReadRetryWorkItem = nil
+                guard let self else { return }
+                self.physicalFollowRepliesReadInFlight = false
+                self.physicalFollowRepliesReadIncludedCaches = false
 
                 let wasPrefResolved = self.isFollowRepliesPrefResolved
                 if !self.hasExplicitLocalFollowRepliesWrite {
@@ -817,8 +828,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     self.followRepliesPrefResolutionWaiters.removeAll()
                     for cb in prefWaiters { cb() }
                 }
-                if settledCallerNow {
-                    completion?()
+                if !self.activeFollowRepliesCallerWaiters.isEmpty {
+                    let waiters = self.activeFollowRepliesCallerWaiters
+                    self.activeFollowRepliesCallerWaiters.removeAll()
+                    for waiter in waiters { waiter.completion() }
+                }
+                if self.pendingFollowUpPhysicalRead && !self.freezingMergesForTermination {
+                    let followUpCaches = self.pendingFollowUpPhysicalReadIncludesCaches
+                    self.pendingFollowUpPhysicalRead = false
+                    self.pendingFollowUpPhysicalReadIncludesCaches = false
+                    self.refreshFollowRepliesPreferenceAsync(includeCaches: followUpCaches)
                 }
             }
         }
@@ -2997,7 +3016,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 )
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout), execute: prefTimer)
-            if !followRepliesHydrationInFlight {
+            if !physicalFollowRepliesReadInFlight {
                 refreshFollowRepliesPreferenceAsync(includeCaches: false)
             }
             return
@@ -4633,8 +4652,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 sinceISO: progress.sinceISO,
                                 initialStartPage: 1,
                                 initialPerPage: startingPerPage,
-                                maxPages: discoveryMaxPages
+                                maxPages: discoveryMaxPages,
+                                totalPageCap: maxTotalDiscoveryPages,
+                                emitPartialOnRateLimit: true
                             )
+                            if fresh.hitRateLimitPartial {
+                                guard !fresh.items.isEmpty else {
+                                    throw FeedbackGitHubError.rateLimited(until: self.now())
+                                }
+                                didRateLimitResume = true
+                                rateLimited = true
+                                anyError = true
+                            }
                             effectivePerPage = fresh.effectivePerPage
                             effectiveProgress = FeedbackDiscoveryProgress(
                                 sinceISO: progress.sinceISO,
@@ -4649,7 +4678,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 scanGeneration: FeedbackDiscoveryProgress.checkedNextScanGeneration(after: progress.effectiveScanGeneration),
                                 perPage: effectivePerPage
                             )
-                            return (fresh.items, fresh.hasMore, fresh.nextPage, fresh.lastPageLastRow)
+                            return (fresh.items, fresh.hasMore || fresh.hitRateLimitPartial, fresh.nextPage, fresh.lastPageLastRow)
                         }
 
                         // Probe page 1 (reusing ETag cache when unchanged) to verify leading head identity.
@@ -4684,11 +4713,15 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                     )
                                 )
                                 self.persistRevision &+= 1; acceptedLocalMutations = true; self.hasUnsavedSessionChanges = true
+                                if didRateLimitResume {
+                                    rateLimitedResumeWithProgress = true
+                                }
                                 if hitLimit {
                                     skippedOverLimitDiscoveryCount += 1
                                 } else {
                                     anyHasMorePages = true
                                 }
+                                if rateLimited { break }
                             } else if !self.hasPendingManualLinkIntent(for: report.incident) {
                                 self.pendingClearedDiscoveryProgress[report.incident] = FeedbackClearedCursorMarker(
                                     sinceISO: effectiveProgress.sinceISO,
@@ -4879,6 +4912,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                             )
                                         )
                                         self.persistRevision &+= 1; acceptedLocalMutations = true; self.hasUnsavedSessionChanges = true; anyHasMorePages = true
+                                        if didRateLimitResume {
+                                            rateLimitedResumeWithProgress = true
+                                        }
+                                        if rateLimited { break }
                                     } else if !self.hasPendingManualLinkIntent(for: report.incident) {
                                         self.pendingClearedDiscoveryProgress[report.incident] = FeedbackClearedCursorMarker(
                                             sinceISO: effectiveProgress.sinceISO,
@@ -4919,36 +4956,89 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             if discoveryMaxPages <= 1 || !headCheck.hasMore {
                                 pageResult = headCheck
                             } else {
+                                // R61 H-F08: Enable partial-progress checkpointing on head/tail
+                                // drift restarts so an HTTP 429 on later pages or boundary checks
+                                // persists the new scan generation and verified prefix (with a
+                                // deferred page-1 boundary check) and rotates fairly to the next
+                                // pending report instead of discarding progress and looping.
                                 let rest = try await fetchDiscoveryPagesWithDriftAndSizeRetry(
                                     sinceISO: progress.sinceISO,
                                     initialStartPage: 2,
                                     initialPerPage: effectivePerPage,
-                                    maxPages: discoveryMaxPages - 1
+                                    maxPages: discoveryMaxPages - 1,
+                                    totalPageCap: maxTotalDiscoveryPages,
+                                    emitPartialOnRateLimit: true
                                 )
                                 effectivePerPage = rest.effectivePerPage
                                 if rest.restarted {
-                                    pageResult = (rest.items, rest.hasMore, rest.nextPage, rest.lastPageLastRow)
+                                    if rest.hitRateLimitPartial {
+                                        guard !rest.items.isEmpty else {
+                                            throw FeedbackGitHubError.rateLimited(until: self.now())
+                                        }
+                                        didRateLimitResume = true
+                                        rateLimited = true
+                                        anyError = true
+                                    }
+                                    pageResult = (rest.items, rest.hasMore || rest.hitRateLimitPartial, rest.nextPage, rest.lastPageLastRow)
                                     effectiveProgress.firstIssueNumber = rest.items.first?["number"] as? Int
                                     effectiveProgress.firstIssueUpdatedAt = rest.items.first?["updated_at"] as? String
-                                } else {
-                                    // Revalidate page 1 boundary AFTER fetching pages 2..N (H13-14)!
-                                    let recheckP1 = try await probeSingleDiscoveryPage(page: 1, perPage: effectivePerPage)
-                                    guard await canContinue() else { break }
-                                    if let recheckP1,
-                                       (recheckP1.lastPageLastRow?["number"] as? Int) == headLastNum,
-                                       (recheckP1.lastPageLastRow?["updated_at"] as? String) == headLastUpd {
-                                        pageResult = (headCheck.items + rest.items, rest.hasMore, rest.nextPage, rest.lastPageLastRow)
+                                } else if rest.hitRateLimitPartial {
+                                    didRateLimitResume = true
+                                    rateLimited = true
+                                    anyError = true
+                                    if rest.items.isEmpty {
+                                        // Rate-limited before page 2 completed: page 1 (`headCheck`)
+                                        // is already verified, so advance the cursor to the new head
+                                        // and scanGeneration at page 2.
+                                        pageResult = (headCheck.items, true, 2, headCheck.lastPageLastRow)
                                     } else {
-                                        let nextSize: Int
-                                        if recheckP1 == nil {
-                                            guard let smaller = Self.nextSmallerPerPage(after: effectivePerPage) else {
-                                                throw FeedbackGitHubError.responseTooLarge
-                                            }
-                                            nextSize = smaller
+                                        // Pages 2..<nextPage were verified internally, but the
+                                        // client is rate-limited now; persist a deferred page-1
+                                        // boundary verification to run on the next cooldown window
+                                        // (reusing the next window's page-1 head probe) without
+                                        // auto-linking before uniqueness is verified.
+                                        effectiveProgress.pendingBoundaryPage = 1
+                                        effectiveProgress.pendingBoundaryLastIssueNumber = headLastNum
+                                        effectiveProgress.pendingBoundaryLastIssueUpdatedAt = headLastUpd
+                                        pageResult = (headCheck.items + rest.items, true, rest.nextPage, rest.lastPageLastRow)
+                                    }
+                                } else {
+                                    // Revalidate page 1 boundary AFTER fetching pages 2..N (H13-14);
+                                    // if rate-limited during this post-check, persist the verified
+                                    // prefix with a deferred page-1 boundary check (R61 H-F08).
+                                    var recheckP1: (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?)? = nil
+                                    var recheckRateLimited = false
+                                    do {
+                                        recheckP1 = try await probeSingleDiscoveryPage(page: 1, perPage: effectivePerPage)
+                                    } catch FeedbackGitHubError.rateLimited {
+                                        recheckRateLimited = true
+                                    }
+                                    if recheckRateLimited {
+                                        didRateLimitResume = true
+                                        rateLimited = true
+                                        anyError = true
+                                        effectiveProgress.pendingBoundaryPage = 1
+                                        effectiveProgress.pendingBoundaryLastIssueNumber = headLastNum
+                                        effectiveProgress.pendingBoundaryLastIssueUpdatedAt = headLastUpd
+                                        pageResult = (headCheck.items + rest.items, true, rest.nextPage, rest.lastPageLastRow)
+                                    } else {
+                                        guard await canContinue() else { break }
+                                        if let recheckP1,
+                                           (recheckP1.lastPageLastRow?["number"] as? Int) == headLastNum,
+                                           (recheckP1.lastPageLastRow?["updated_at"] as? String) == headLastUpd {
+                                            pageResult = (headCheck.items + rest.items, rest.hasMore, rest.nextPage, rest.lastPageLastRow)
                                         } else {
-                                            nextSize = effectivePerPage
+                                            let nextSize: Int
+                                            if recheckP1 == nil {
+                                                guard let smaller = Self.nextSmallerPerPage(after: effectivePerPage) else {
+                                                    throw FeedbackGitHubError.responseTooLarge
+                                                }
+                                                nextSize = smaller
+                                            } else {
+                                                nextSize = effectivePerPage
+                                            }
+                                            pageResult = try await restartDiscoveryFromPage1WithSizeFallback(startingPerPage: nextSize)
                                         }
-                                        pageResult = try await restartDiscoveryFromPage1WithSizeFallback(startingPerPage: nextSize)
                                     }
                                 }
                             }
@@ -4959,10 +5049,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             initialStartPage: progress.nextPage,
                             initialPerPage: effectivePerPage,
                             maxPages: discoveryMaxPages,
-                            totalPageCap: maxTotalDiscoveryPages
+                            totalPageCap: maxTotalDiscoveryPages,
+                            emitPartialOnRateLimit: true
                         )
+                        if fetched.hitRateLimitPartial {
+                            guard !fetched.items.isEmpty else {
+                                throw FeedbackGitHubError.rateLimited(until: self.now())
+                            }
+                            didRateLimitResume = true
+                            rateLimited = true
+                            anyError = true
+                        }
                         effectivePerPage = fetched.effectivePerPage
-                        pageResult = (fetched.items, fetched.hasMore, fetched.nextPage, fetched.lastPageLastRow)
+                        pageResult = (fetched.items, fetched.hasMore || fetched.hitRateLimitPartial, fetched.nextPage, fetched.lastPageLastRow)
                     }
                     guard await canContinue() else { break }
                     let applied = await applyMatchedBatch(

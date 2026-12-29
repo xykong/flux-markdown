@@ -989,6 +989,10 @@ final class Round59HostAppTests: XCTestCase {
         let sequencer = RecentDocumentOpenSequencer()
 
         let docA = NSDocument()
+        let winA = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: true)
+        winA.isReleasedWhenClosed = false
+        let wcA = NSWindowController(window: winA)
+        docA.addWindowController(wcA)
         let docB = NSDocument()
         var presented: [NSDocument] = []
         var closed: [NSDocument] = []

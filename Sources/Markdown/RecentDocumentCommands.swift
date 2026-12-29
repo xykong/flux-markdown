@@ -6,12 +6,21 @@ import AppKit
 final class RecentDocumentOpenSequencer {
     static let shared = RecentDocumentOpenSequencer()
 
+    private struct SuppressedSceneEntry {
+        let token: UUID
+        let sequence: UInt64
+        weak var document: NSDocument?
+        let cancelledWindowIDs: Set<ObjectIdentifier>
+    }
+
     private let lock = NSLock()
     private var latestActivationSequence: UInt64 = 0
-    /// Tracks recently superseded Open Recent URLs so a SwiftUI scene that still runs `onAppear`
-    /// for a cancelled/superseded document open does not prepend it to recent history or update
-    /// restoration state over the newer winning selection (R59 H-F13).
-    private var suppressedScenePaths: [String: UInt64] = [:]
+    /// Tracks recently superseded Open Recent URLs bound to the cancelled document/window instance
+    /// so a SwiftUI scene that still runs `onAppear` for a cancelled document open does not prepend
+    /// it over the newer winning selection, while controller-less hidden opens and independent
+    /// subsequent opens of the same file are never suppressed (R59 H-F13, R61 H-F05).
+    private var suppressedScenesByPath: [String: SuppressedSceneEntry] = [:]
+    private var closeObserversByToken: [UUID: [NSObjectProtocol]] = [:]
 
     func nextActivationSequence() -> UInt64 {
         lock.lock()
@@ -26,40 +35,146 @@ final class RecentDocumentOpenSequencer {
         return sequence == latestActivationSequence
     }
 
-    func markSupersededScenePath(_ url: URL, sequence: UInt64) {
+    func markSupersededScenePath(
+        _ url: URL,
+        sequence: UInt64,
+        document: NSDocument? = nil,
+        windows: [NSWindow] = []
+    ) {
         let key = url.standardizedFileURL.path
+        let windowIDs = Set(windows.map { ObjectIdentifier($0) })
+        let token = UUID()
+        var observersToRemove: [NSObjectProtocol] = []
         lock.lock()
-        if sequence < latestActivationSequence {
-            suppressedScenePaths[key] = latestActivationSequence
+        guard sequence < latestActivationSequence else {
+            lock.unlock()
+            return
         }
+        if let existing = suppressedScenesByPath[key],
+           let oldObservers = closeObserversByToken.removeValue(forKey: existing.token) {
+            observersToRemove = oldObservers
+        }
+        suppressedScenesByPath[key] = SuppressedSceneEntry(
+            token: token,
+            sequence: latestActivationSequence,
+            document: document,
+            cancelledWindowIDs: windowIDs
+        )
         lock.unlock()
+        for obs in observersToRemove {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if !windows.isEmpty {
+            let remainingLock = NSLock()
+            var remainingWindowIDs = windowIDs
+            var registered: [NSObjectProtocol] = []
+            for win in windows {
+                let winID = ObjectIdentifier(win)
+                let obs = NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification,
+                    object: win,
+                    queue: .main
+                ) { [weak self] _ in
+                    remainingLock.lock()
+                    remainingWindowIDs.remove(winID)
+                    let allClosed = remainingWindowIDs.isEmpty
+                    remainingLock.unlock()
+                    if allClosed {
+                        // Retire on the next main-queue turn so any in-flight same-tick `onAppear`
+                        // of the closing cancelled scene is still suppressed, while any later
+                        // independent open of the same path is never suppressed (R61 H-F05).
+                        DispatchQueue.main.async { [weak self] in
+                            self?.retireSuppressedScene(token: token)
+                        }
+                    }
+                }
+                registered.append(obs)
+            }
+            lock.lock()
+            if suppressedScenesByPath[key]?.token == token {
+                closeObserversByToken[token] = registered
+            } else {
+                lock.unlock()
+                for obs in registered {
+                    NotificationCenter.default.removeObserver(obs)
+                }
+                return
+            }
+            lock.unlock()
+        }
+    }
+
+    private func retireSuppressedScene(token: UUID) {
+        lock.lock()
+        suppressedScenesByPath = suppressedScenesByPath.filter { $0.value.token != token }
+        let removedObservers = closeObserversByToken.removeValue(forKey: token) ?? []
+        lock.unlock()
+        for obs in removedObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     func clearSuppressedScenePath(_ url: URL) {
         let key = url.standardizedFileURL.path
         lock.lock()
-        suppressedScenePaths.removeValue(forKey: key)
+        let removed = suppressedScenesByPath.removeValue(forKey: key)
+        let observers = removed.flatMap { closeObserversByToken.removeValue(forKey: $0.token) } ?? []
         lock.unlock()
+        for obs in observers {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
-    func shouldRecordSceneAppearance(for url: URL) -> Bool {
+    func shouldRecordSceneAppearance(for url: URL, window: NSWindow? = nil) -> Bool {
         let key = url.standardizedFileURL.path
+        var observersToRemove: [NSObjectProtocol] = []
+        let result: Bool
         lock.lock()
-        defer { lock.unlock() }
-        guard let suppressedAt = suppressedScenePaths[key] else { return true }
-        if suppressedAt == latestActivationSequence {
-            suppressedScenePaths.removeValue(forKey: key)
-            return false
+        guard let entry = suppressedScenesByPath[key] else {
+            lock.unlock()
+            return true
         }
-        suppressedScenePaths.removeValue(forKey: key)
-        return true
+        // If a real window is provided and it is NOT one of the cancelled scene's windows,
+        // this is a fresh independent open — never suppress it!
+        if let window, !entry.cancelledWindowIDs.isEmpty {
+            let incomingID = ObjectIdentifier(window)
+            if entry.cancelledWindowIDs.contains(incomingID) {
+                suppressedScenesByPath.removeValue(forKey: key)
+                observersToRemove = closeObserversByToken.removeValue(forKey: entry.token) ?? []
+                result = (entry.sequence != latestActivationSequence)
+            } else {
+                result = true
+            }
+            lock.unlock()
+            for obs in observersToRemove { NotificationCenter.default.removeObserver(obs) }
+            return result
+        }
+        suppressedScenesByPath.removeValue(forKey: key)
+        observersToRemove = closeObserversByToken.removeValue(forKey: entry.token) ?? []
+        // If the cancelled document already deallocated (closed without creating a scene),
+        // treat the entry as retired so it cannot suppress a subsequent independent open.
+        if entry.document == nil && !entry.cancelledWindowIDs.isEmpty {
+            result = true
+        } else if entry.sequence == latestActivationSequence {
+            result = false
+        } else {
+            result = true
+        }
+        lock.unlock()
+        for obs in observersToRemove { NotificationCenter.default.removeObserver(obs) }
+        return result
     }
 
     func resetForTesting() {
         lock.lock()
-        defer { lock.unlock() }
         latestActivationSequence = 0
-        suppressedScenePaths.removeAll()
+        suppressedScenesByPath.removeAll()
+        let allObservers = closeObserversByToken.values.flatMap { $0 }
+        closeObserversByToken.removeAll()
+        lock.unlock()
+        for obs in allObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 }
 
@@ -226,11 +341,31 @@ struct RecentDocumentCommands: Commands {
                 openDocument(resolvedURL) { document, documentWasAlreadyOpen, error in
                     DispatchQueue.main.async {
                         guard isCurrent() else {
-                            // Suppress SwiftUI scene appearance ONLY when this superseded request
-                            // actually opened a new document instance that might still emit `onAppear`.
+                            // R61 H-F05: Suppress SwiftUI scene appearance ONLY when this superseded
+                            // request actually created a window controller / scene that might emit a
+                            // late `onAppear`. A hidden `display: false` open whose `windowControllers`
+                            // is empty never created a scene and must not leave a dangling marker
+                            // that suppresses a subsequent independent open of the same file.
                             if let document, !documentWasAlreadyOpen {
-                                sequencer.markSupersededScenePath(url, sequence: activationSeq)
-                                sequencer.markSupersededScenePath(resolvedURL, sequence: activationSeq)
+                                if !document.windowControllers.isEmpty {
+                                    let cancelledWindows = document.windowControllers.compactMap {
+                                        $0.isWindowLoaded ? $0.window : nil
+                                    }
+                                    sequencer.markSupersededScenePath(
+                                        url,
+                                        sequence: activationSeq,
+                                        document: document,
+                                        windows: cancelledWindows
+                                    )
+                                    if resolvedURL.standardizedFileURL.path != url.standardizedFileURL.path {
+                                        sequencer.markSupersededScenePath(
+                                            resolvedURL,
+                                            sequence: activationSeq,
+                                            document: document,
+                                            windows: cancelledWindows
+                                        )
+                                    }
+                                }
                                 closeDoc(document)
                             }
                             arrivalLease.finish()
