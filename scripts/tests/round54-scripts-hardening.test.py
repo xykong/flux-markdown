@@ -52,9 +52,7 @@ class Round54ScriptsHardeningTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_r54_f01_run_all_clears_ambient_bench_env_and_swift_prefers_canonical_keys(self):
         run_all_src = (ROOT / "benchmark" / "run-all.sh").read_text(encoding="utf-8")
-        self.assertIn("-u BENCH_WARMUP", run_all_src)
-        self.assertIn("-u BENCH_ITERATIONS", run_all_src)
-        self.assertIn("-u BENCH_COLD_RUNS", run_all_src)
+        self.assertIn("unset BENCH_WARMUP BENCH_ITERATIONS BENCH_COLD_RUNS", run_all_src)
 
         # Extract run_swift_bench() and execute with stubbed make + xcodebuild while
         # exporting ambient BENCH_* overrides to verify xcodebuild receives ONLY the

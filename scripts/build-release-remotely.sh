@@ -930,6 +930,16 @@ def _dir_identity_or_none(path: Path) -> str | None:
         return None
 
 
+def _durable_unlink(path: Path) -> None:
+    if path.exists() or path.is_symlink():
+        path.unlink()
+        dfd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+
 def _bundle_plist_sha_or_none(dir_path: Path) -> str | None:
     plist = dir_path / 'FluxMarkdown.app' / 'Contents' / 'Info.plist'
     try:
