@@ -2,7 +2,6 @@ import AppKit
 import Foundation
 import WebKit
 import XCTest
-@testable import FluxMarkdown
 
 private final class R17MockSchemeTask: NSObject, WKURLSchemeTask {
     let request: URLRequest

@@ -1,5 +1,4 @@
 import XCTest
-@testable import FluxMarkdown
 
 final class Round49SharedAndQuickLookTests: XCTestCase {
 
