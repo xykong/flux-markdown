@@ -201,11 +201,12 @@ class Round57ScriptsHardeningTests(unittest.TestCase):
             ns["_publish_checked_dmg_receipt"](str(tmp2), target_dp, (st1.st_dev, st1.st_ino, p1), p2)
             self.assertEqual(synced_live_bytes, [p2])
 
-        # 3. Verify final DMG _rename_excl(src, dst) branch AND BOTH rollback _rename_excl(prev_backup, dst) branches call _fsync_dir!
+        # 3. Verify final DMG _rename_excl(src, dst) branch (now unified for both receipt-bound and
+        #    standalone runs under R60 B-F01) AND BOTH rollback _rename_excl(prev_backup, dst) branches call _fsync_dir!
         self.assertRegex(
             dmg_src,
-            r"(?s)if dp is not None:\s+if not _rename_excl\(src, dst\):.*?dmg_replaced = True\s+_fsync_dir\(dst_p\.parent\)",
-            msg="create_dmg.sh digest-bound _rename_excl(src, dst) branch must call _fsync_dir(dst_p.parent)",
+            r"(?s)if not _rename_excl\(src, dst\):.*?dmg_replaced = True\s+_fsync_dir\(dst_p\.parent\)",
+            msg="create_dmg.sh _rename_excl(src, dst) placement branch must call _fsync_dir(dst_p.parent)",
         )
         rollback_matches = re.findall(
             r"(?s)if not _rename_excl\(prev_backup, dst\):[^\n]*\n\s+raise OSError\([^\n]+\)\n\s+_fsync_dir\(dst_p\.parent\)",

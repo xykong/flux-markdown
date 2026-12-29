@@ -326,8 +326,8 @@ class Round47ScriptsHardeningTests(unittest.TestCase):
                 timeout=45,
             )
             self.assertEqual(r_script.returncode, 0, f"F-03: test-recent-document-history.sh failed:\n{r_script.stdout}\n{r_script.stderr}")
-            self.assertIn("PASS reproduced system history loss", r_script.stdout)
-            self.assertIn("PASS migration, changed identity, unavailable file and explicit clear", r_script.stdout)
+            self.assertIn("PASS [backend=mock] simulated system history loss via mock store", r_script.stdout)
+            self.assertIn("PASS [backend=mock] migration, changed identity, unavailable file and explicit clear", r_script.stdout)
             after_sfl = set(sfl_dir.glob("com.xykong.history-test.*.sfl*")) if sfl_dir.is_dir() else set()
             new_sfl = sorted(p.name for p in (after_sfl - before_sfl))
             self.assertEqual(new_sfl, [], f"F-03: Isolated CI mode must not create any .sfl files: {new_sfl}")
