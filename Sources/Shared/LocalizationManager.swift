@@ -263,6 +263,40 @@ public enum LocalizationManager {
         return cached ?? "system"
     }
 
+    /// True once `defaults` has either completed an off-main `AppleLanguages` hydration read
+    /// or received an explicit `applyAppleLanguages` write in this process (R58 Q-02).
+    static func hasHydratedPersistedLaunchPreference(defaults: UserDefaults? = nil) -> Bool {
+        let storeID = ObjectIdentifier(defaults ?? defaultsStore)
+        persistedLaunchPrefLock.lock()
+        let hydrated = cachedPersistedLaunchPrefByStore[storeID] != nil
+        persistedLaunchPrefLock.unlock()
+        return hydrated
+    }
+
+    /// Joins any in-flight off-main `AppleLanguages` read (or starts one if not yet hydrated)
+    /// and notifies `completion` on the main queue once the persisted launch language is known,
+    /// without blocking the caller or dropping late results after a cold-launch timeout (R58 Q-02).
+    static func observeHydratedPersistedLaunchPreference(
+        defaults: UserDefaults? = nil,
+        completion: @escaping (String) -> Void
+    ) {
+        let targetDefaults = defaults ?? defaultsStore
+        let started = startOrJoinLaunchPrefRead(for: targetDefaults, asyncWaiter: { resolved in
+            DispatchQueue.main.async {
+                completion(resolved)
+            }
+        })
+        if let cached = started.cached {
+            DispatchQueue.main.async {
+                completion(cached)
+            }
+        } else if started.flight == nil {
+            DispatchQueue.main.async {
+                completion(cachedPersistedLaunchPreference(defaults: targetDefaults))
+            }
+        }
+    }
+
     /// Resolves the cold GUI launch bootstrap language before `MarkdownApp.main()` constructs
     /// menus: uses the authoritative shared preference when ready, otherwise waits boundedly
     /// off-main for the persisted `AppleLanguages` override (R57 F-01).

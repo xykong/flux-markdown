@@ -567,10 +567,7 @@ public class AppearancePreference: ObservableObject {
             LocalizationManager.recordHydratedPersistedLaunchPreference(hydratedLaunchLang, defaults: self.localStore)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if !self.userEditedLanguageDuringBootstrap && !self.sharedStore.hasAuthoritativeDiskSnapshot {
-                    self.lastObservedLanguage = hydratedLaunchLang
-                    LocalizationManager.reconcileDeferredLaunchPreference(hydratedLaunchLang, defaults: self.localStore)
-                }
+                self.reconcileLateHydratedLaunchLanguage(hydratedLaunchLang)
                 // R57 F-02: Publish a versioned local-preferences hydration event so host windows
                 // and Quick Look previews that opened with empty/default caches can re-apply saved
                 // frame, size, zoom, and system theme unless the user has already interacted.
@@ -885,7 +882,32 @@ public class AppearancePreference: ObservableObject {
     private var pendingStartupSessionEnvironment: [String: String]?
     /// R46 F-12: Keys explicitly edited locally by the user before initial bootstrap completed.
     private var locallyEditedKeysBeforeBootstrap: Set<String> = []
+    /// R58 Q-02: Tracks whether authoritative shared bootstrap supplied an explicit non-system
+    /// language override vs defaulted to `"system"` while `AppleLanguages` hydration was still pending.
+    private var sharedBootstrapHadExplicitLanguageOverride = false
+    private var pendingDeferredAppleLanguagesReconciliation = false
     internal var onAsyncHostBootstrapAppliedForTesting: ((_ snapshot: [String: Any], _ revision: UInt64) -> Void)?
+
+    /// Reconciles a late off-main `AppleLanguages` read without losing a persisted launch override
+    /// when the shared preference store arrived earlier with no explicit non-`"system"` language (R58 Q-02).
+    private func reconcileLateHydratedLaunchLanguage(_ hydratedLaunchLang: String) {
+        guard !self.userEditedLanguageDuringBootstrap,
+              !self.sharedBootstrapHadExplicitLanguageOverride else { return }
+        if !self.sharedStore.hasAuthoritativeDiskSnapshot {
+            self.lastObservedLanguage = hydratedLaunchLang
+            LocalizationManager.reconcileDeferredLaunchPreference(hydratedLaunchLang, defaults: self.localStore)
+        } else if self.pendingDeferredAppleLanguagesReconciliation {
+            self.pendingDeferredAppleLanguagesReconciliation = false
+            if hydratedLaunchLang != "system" {
+                self.lastObservedLanguage = hydratedLaunchLang
+                LocalizationManager.reconcileDeferredLaunchPreference(hydratedLaunchLang, defaults: self.localStore)
+                self.objectWillChange.send()
+            } else {
+                self.lastObservedLanguage = "system"
+                self.applyLocalLanguage("system")
+            }
+        }
+    }
 
     /// True once the backing shared preference store has completed an authoritative disk load.
     public var hasAuthoritativeDiskSnapshot: Bool {
@@ -1126,12 +1148,35 @@ public class AppearancePreference: ObservableObject {
         self.bootstrapRetryWorkItem = nil
         if !self.userEditedLanguageDuringBootstrap && !self.appliedInitialBootstrapSnapshot {
             if isAuthoritative {
-                let resolvedLanguage = Self.validatedUILanguage(effectiveSnapshot[self.uiLanguageKey] as? String)
-                self.lastObservedLanguage = resolvedLanguage
-                // R46 F-11: Reconcile both live runtime bundle AND persisted `AppleLanguages`
-                // once an authoritative disk snapshot arrives without clobbering intervening
-                // Settings edits or erasing `AppleLanguages` during an unavailable read.
-                self.applyLocalLanguage(resolvedLanguage)
+                let rawSharedLang = effectiveSnapshot[self.uiLanguageKey] as? String
+                let resolvedLanguage = Self.validatedUILanguage(rawSharedLang)
+                if resolvedLanguage != "system" {
+                    self.sharedBootstrapHadExplicitLanguageOverride = true
+                    self.pendingDeferredAppleLanguagesReconciliation = false
+                    self.lastObservedLanguage = resolvedLanguage
+                    // R46 F-11: Reconcile both live runtime bundle AND persisted `AppleLanguages`
+                    // once an authoritative disk snapshot arrives without clobbering intervening
+                    // Settings edits or erasing `AppleLanguages` during an unavailable read.
+                    self.applyLocalLanguage(resolvedLanguage)
+                } else if !LocalizationManager.hasHydratedPersistedLaunchPreference(defaults: self.localStore) {
+                    // R58 Q-02: Shared snapshot defaulted to `"system"` before a slow `AppleLanguages`
+                    // read settled. Do NOT clear `AppleLanguages` yet; wait for the in-flight read
+                    // and reconcile it once hydrated unless the user edits language first.
+                    self.pendingDeferredAppleLanguagesReconciliation = true
+                    self.lastObservedLanguage = "system"
+                    LocalizationManager.observeHydratedPersistedLaunchPreference(defaults: self.localStore) { [weak self] hydratedLang in
+                        self?.reconcileLateHydratedLaunchLanguage(hydratedLang)
+                    }
+                } else {
+                    let hydrated = LocalizationManager.cachedPersistedLaunchPreference(defaults: self.localStore)
+                    if rawSharedLang == nil && hydrated != "system" {
+                        self.lastObservedLanguage = hydrated
+                        LocalizationManager.reconcileDeferredLaunchPreference(hydrated, defaults: self.localStore)
+                    } else {
+                        self.lastObservedLanguage = "system"
+                        self.applyLocalLanguage("system")
+                    }
+                }
             } else {
                 // R50 F-01: When the shared plist is damaged, oversized, or remains unreadable
                 // after retries, preserve the persisted `AppleLanguages` override and live

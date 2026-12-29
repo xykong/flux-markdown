@@ -34,6 +34,29 @@ final class LocalSchemePhysicalReadPool {
         weak var handler: LocalSchemeHandler?
         let isLive: () -> Bool
         let execute: () -> Void
+        let onExhausted: (() -> Void)?
+
+        init(
+            handlerID: UUID,
+            generation: Int,
+            canonicalPath: String,
+            groupID: UUID,
+            queue: DispatchQueue,
+            handler: LocalSchemeHandler?,
+            isLive: @escaping () -> Bool,
+            execute: @escaping () -> Void,
+            onExhausted: (() -> Void)? = nil
+        ) {
+            self.handlerID = handlerID
+            self.generation = generation
+            self.canonicalPath = canonicalPath
+            self.groupID = groupID
+            self.queue = queue
+            self.handler = handler
+            self.isLive = isLive
+            self.execute = execute
+            self.onExhausted = onExhausted
+        }
     }
 
     static let shared = LocalSchemePhysicalReadPool(maxConcurrent: 4, maxStalledTotal: 16)
@@ -88,25 +111,54 @@ final class LocalSchemePhysicalReadPool {
         return false
     }
 
+    private var isHardExhaustedLocked: Bool {
+        stalledCount >= maxStalledTotal
+            && reserveStalledCount >= maxReserveStalled
+            && activeCount == 0
+            && reserveActiveCount == 0
+    }
+
+    var isAdmissionExhausted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isHardExhaustedLocked
+    }
+
     func acquireOrEnqueue(_ item: PendingRead) -> Bool {
         let key = HandlerGenerationKey(handlerID: item.handlerID, generation: item.generation)
+        var exhaustedCallback: (() -> Void)?
         lock.lock()
         let acquired = tryAcquireLocked(handlerGenKey: key, canonicalPath: item.canonicalPath, groupID: item.groupID)
         if !acquired {
-            pending.append(item)
+            if isHardExhaustedLocked {
+                exhaustedCallback = item.onExhausted
+            } else {
+                pending.append(item)
+            }
         }
         lock.unlock()
+        if let exhaustedCallback {
+            exhaustedCallback()
+        }
         return acquired
     }
 
     func retireActiveToStalled(groupID: UUID) {
         let ready: [PendingRead]
+        var exhausted: [PendingRead] = []
         lock.lock()
         retireActiveToStalledLocked(groupID: groupID)
         ready = drainEligiblePendingLocked()
+        if isHardExhaustedLocked && !pending.isEmpty {
+            exhausted = pending
+            pending.removeAll()
+        }
         lock.unlock()
         for item in ready {
             item.queue.async(execute: item.execute)
+        }
+        for item in exhausted {
+            item.onExhausted?()
         }
     }
 
@@ -1058,11 +1110,60 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             isLive: { [weak self] in
                 self?.isGroupLive(generation: generation, canonicalPath: canonicalPath, groupID: groupID) ?? false
             },
-            execute: runPhysicalRead
+            execute: runPhysicalRead,
+            onExhausted: { [weak self] in
+                self?.failInFlightGroupAdmissionExhausted(canonicalPath: canonicalPath, generation: generation, groupID: groupID)
+            }
         )
         let startImmediately = pool.acquireOrEnqueue(pendingItem)
         if startImmediately {
             workerQueue.async(execute: runPhysicalRead)
+        }
+    }
+
+    /// R58 Q-03: Fails queued or incoming image reads immediately when the global admission pool
+    /// (including its reserve lane) is hard-exhausted by stalled physical workers.
+    private func failInFlightGroupAdmissionExhausted(canonicalPath: String, generation: Int, groupID: UUID) {
+        let groupKey = GenerationPathKey(generation: generation, canonicalPath: canonicalPath)
+        stateLock.lock()
+        guard isGenerationLiveLocked(generation),
+              let group = inFlightTasksByKey[groupKey],
+              group.id == groupID else {
+            stateLock.unlock()
+            return
+        }
+        group.timeoutWorkItem?.cancel()
+        group.payloadHolder.clear()
+        inFlightTasksByKey.removeValue(forKey: groupKey)
+        reservedBytesByKey.removeValue(forKey: groupKey)
+        let waiters = group.waiters
+        stateLock.unlock()
+
+        let exhaustedError = NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
+        if !waiters.isEmpty {
+            LocalResourceDiagnostics.log(exhaustedError, operation: "scheme-read-admission-exhausted")
+            let deliver: () -> Void = { [weak self] in
+                guard let self else { return }
+                self.onReadFailure?()
+                self.onReadFailureWithGeneration?(generation)
+                for entry in waiters {
+                    self.stateLock.lock()
+                    let taskToFail: WKURLSchemeTask?
+                    if let active = self.activeTasks[entry.key], active.token == entry.token, active.groupID == groupID {
+                        self.activeTasks.removeValue(forKey: entry.key)
+                        taskToFail = entry.task
+                    } else {
+                        taskToFail = nil
+                    }
+                    self.stateLock.unlock()
+                    taskToFail?.didFailWithError(exhaustedError)
+                }
+            }
+            if Thread.isMainThread {
+                deliver()
+            } else {
+                DispatchQueue.main.async(execute: deliver)
+            }
         }
     }
 

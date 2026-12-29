@@ -69,6 +69,7 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             let pathKey: String
             weak var handler: RendererBundleSchemeHandler?
             let work: (Ticket) -> Void
+            let onExhausted: (() -> Void)?
         }
         static let shared = BundleReadAdmissionPool(maxConcurrent: 4, maxStalledTotal: 16)
         private let lock = NSLock()
@@ -148,23 +149,42 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             lock.unlock()
         }
 
+        private var isHardExhaustedLocked: Bool {
+            (activeCount + stalledCount) >= maxStalledTotal
+                && reserveStalledCount >= maxReserveStalled
+                && activeCount == 0
+                && !reserveActive
+        }
+
+        var isAdmissionExhausted: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return isHardExhaustedLocked
+        }
+
         func enqueue(
             key: ObjectIdentifier,
             token: UUID,
             pathKey: String,
             handler: RendererBundleSchemeHandler,
+            onExhausted: (() -> Void)? = nil,
             work: @escaping (Ticket) -> Void
         ) {
             var immediate: (Ticket, (Ticket) -> Void)?
+            var exhaustedCallback: (() -> Void)?
             lock.lock()
             if let ticket = tryAcquireLocked(pathKey: pathKey) {
                 immediate = (ticket, work)
+            } else if isHardExhaustedLocked {
+                exhaustedCallback = onExhausted
             } else {
-                pending.append(PendingRead(key: key, token: token, pathKey: pathKey, handler: handler, work: work))
+                pending.append(PendingRead(key: key, token: token, pathKey: pathKey, handler: handler, work: work, onExhausted: onExhausted))
             }
             lock.unlock()
             if let (ticket, fn) = immediate {
                 dispatchWork(ticket: ticket, work: fn)
+            } else if let exhaustedCallback {
+                exhaustedCallback()
             }
         }
 
@@ -210,6 +230,7 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
 
         private func drainPending() {
             var toDispatch: [(Ticket, (Ticket) -> Void)] = []
+            var exhaustedCallbacks: [() -> Void] = []
             lock.lock()
             var idx = 0
             while idx < pending.count {
@@ -225,9 +246,20 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
                     idx += 1
                 }
             }
+            if isHardExhaustedLocked && !pending.isEmpty {
+                for candidate in pending {
+                    if let cb = candidate.onExhausted {
+                        exhaustedCallbacks.append(cb)
+                    }
+                }
+                pending.removeAll()
+            }
             lock.unlock()
             for (ticket, fn) in toDispatch {
                 dispatchWork(ticket: ticket, work: fn)
+            }
+            for cb in exhaustedCallbacks {
+                cb()
             }
         }
     }
@@ -366,7 +398,18 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         let testReader = fileReaderForTesting
         let capturedRoot = rootDirectory
         let capturedLogger = logger
-        pool.enqueue(key: key, token: token, pathKey: pathKey, handler: self) { [weak self] ticket in
+        pool.enqueue(
+            key: key,
+            token: token,
+            pathKey: pathKey,
+            handler: self,
+            onExhausted: { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.claimTerminalDelivery(key, token: token).claimed else { return }
+                    urlSchemeTask.didFailWithError(NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN)))
+                }
+            }
+        ) { [weak self] ticket in
             guard let self else { return }
             guard self.attachTicket(ticket, for: key, token: token) else { return }
 

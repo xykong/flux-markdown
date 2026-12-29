@@ -4,10 +4,20 @@ import Combine
 /// Host-only history, independent of LaunchServices' code-signing requirement.
 /// An explicitly empty array is a tombstone: never migrate old system entries again.
 final class RecentDocumentHistory: ObservableObject {
-    static let shared = RecentDocumentHistory()
+    static let shared = RecentDocumentHistory(defaults: .standard, limit: 20, deferDefaultsIO: true)
     private let defaults: UserDefaults
     private let limit: Int
     private let key = "FluxRecentDocumentPaths.v1"
+    private let deferDefaultsIO: Bool
+    private let ioQueue = DispatchQueue(label: "com.xykong.Markdown.RecentDocumentHistory.IO", qos: .utility)
+    private let persistenceLock = NSLock()
+    private var cachedPaths: [String]?
+    private var hasHydratedFromDefaults: Bool = false
+    private var hasLocalWriteBeforeHydration: Bool = false
+    private var pendingMigrationURLs: [URL]?
+    private var pendingWriteSequence: UInt64 = 0
+    private var completedWriteSequence: UInt64 = 0
+    private var flushWaiters: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
     private var clearGeneration: UInt64 = 0
     private var pathRecordSequence: UInt64 = 0
     private var lastRecordedSequenceByPath: [String: UInt64] = [:]
@@ -20,17 +30,168 @@ final class RecentDocumentHistory: ObservableObject {
     private var preProbeBaselinePaths: [String] = []
     /// Exposed for regression testing bounded sequence-map retention (Q29-30).
     internal var recordedSequenceKeyCountForTesting: Int { lastRecordedSequenceByPath.count }
+    /// Optional test seams for off-main hydration & persistence verification (R58 Q-04).
+    internal var defaultsReaderForTesting: (() -> [String]?)?
+    internal var defaultsWriterForTesting: (([String]) -> Void)?
 
-    init(defaults: UserDefaults = .standard, limit: Int = 20) {
+    init(defaults: UserDefaults = .standard, limit: Int = 20, deferDefaultsIO: Bool? = nil) {
         self.defaults = defaults
         self.limit = max(1, limit)
+        let shouldDefer = deferDefaultsIO ?? (defaults === UserDefaults.standard)
+        self.deferDefaultsIO = shouldDefer
+        if shouldDefer {
+            self.cachedPaths = []
+            hydrateFromDefaultsAsync()
+        }
+    }
+
+    /// True while one or more serialized off-main `UserDefaults` writes are still pending (R58 Q-04).
+    var hasPendingPersistence: Bool {
+        persistenceLock.lock()
+        defer { persistenceLock.unlock() }
+        return pendingWriteSequence > completedWriteSequence
+    }
+
+    /// Waits boundedly for all currently queued recent-document history writes to finish off-main (R58 Q-04).
+    func waitForPendingPersistenceAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
+        persistenceLock.lock()
+        let targetSeq = pendingWriteSequence
+        if completedWriteSequence >= targetSeq {
+            persistenceLock.unlock()
+            DispatchQueue.main.async { completion(true) }
+            return
+        }
+        let settleLock = NSLock()
+        var settled = false
+        var timer: DispatchWorkItem?
+        func finish(_ ok: Bool) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let t = timer
+            timer = nil
+            settleLock.unlock()
+            t?.cancel()
+            DispatchQueue.main.async { completion(ok) }
+        }
+        flushWaiters.append((targetSeq: targetSeq, completion: finish))
+        persistenceLock.unlock()
+
+        let work = DispatchWorkItem { finish(false) }
+        settleLock.lock()
+        if !settled {
+            timer = work
+            settleLock.unlock()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.02, timeout), execute: work)
+        } else {
+            settleLock.unlock()
+        }
+    }
+
+    private func hydrateFromDefaultsAsync() {
+        let targetDefaults = defaults
+        let storageKey = key
+        let reader = defaultsReaderForTesting
+        ioQueue.async { [weak self] in
+            let stored = reader?() ?? targetDefaults.stringArray(forKey: storageKey)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.hasHydratedFromDefaults = true
+                let pendingMigration = self.pendingMigrationURLs
+                self.pendingMigrationURLs = nil
+                if self.hasLocalWriteBeforeHydration {
+                    // User already recorded/cleared on this launch: preserve local entries ahead of
+                    // any hydrated older entries unless history was explicitly cleared.
+                    if self.clearGeneration == 0, let stored, !stored.isEmpty {
+                        let current = self.cachedPaths ?? []
+                        var seen = Set(current)
+                        let merged = current + stored.filter { seen.insert($0).inserted }
+                        self.savePaths(merged)
+                    }
+                    return
+                }
+                if let stored {
+                    self.cachedPaths = Array(stored.prefix(self.limit))
+                    self.objectWillChange.send()
+                } else if let pendingMigration {
+                    self.save(pendingMigration)
+                }
+            }
+        }
+    }
+
+    private func persistPaths(_ persisted: [String]) {
+        cachedPaths = persisted
+        if deferDefaultsIO {
+            hasLocalWriteBeforeHydration = true
+            persistenceLock.lock()
+            pendingWriteSequence &+= 1
+            let seq = pendingWriteSequence
+            persistenceLock.unlock()
+            let targetDefaults = defaults
+            let storageKey = key
+            let writer = defaultsWriterForTesting
+            ioQueue.async { [weak self] in
+                if let writer {
+                    writer(persisted)
+                } else {
+                    targetDefaults.set(persisted, forKey: storageKey)
+                }
+                guard let self else { return }
+                var toNotify: [(Bool) -> Void] = []
+                self.persistenceLock.lock()
+                if seq > self.completedWriteSequence {
+                    self.completedWriteSequence = seq
+                }
+                var remaining: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
+                for waiter in self.flushWaiters {
+                    if self.completedWriteSequence >= waiter.targetSeq {
+                        toNotify.append(waiter.completion)
+                    } else {
+                        remaining.append(waiter)
+                    }
+                }
+                self.flushWaiters = remaining
+                self.persistenceLock.unlock()
+                for cb in toNotify { cb(true) }
+            }
+        } else {
+            if let writer = defaultsWriterForTesting {
+                writer(persisted)
+            } else {
+                defaults.set(persisted, forKey: key)
+            }
+        }
+    }
+
+    private func currentPathsSnapshot() -> [String] {
+        if deferDefaultsIO {
+            return cachedPaths ?? []
+        }
+        if let cached = cachedPaths {
+            return cached
+        }
+        let loaded = defaultsReaderForTesting?() ?? defaults.stringArray(forKey: key) ?? []
+        cachedPaths = loaded
+        return loaded
     }
 
     var urls: [URL] {
-        (defaults.stringArray(forKey: key) ?? []).map { URL(fileURLWithPath: $0) }
+        currentPathsSnapshot().map { URL(fileURLWithPath: $0) }
     }
 
     func migrate(_ systemURLs: [URL]) {
+        if deferDefaultsIO {
+            if !hasHydratedFromDefaults {
+                if !hasLocalWriteBeforeHydration && pendingMigrationURLs == nil {
+                    pendingMigrationURLs = systemURLs
+                }
+                return
+            }
+            guard !hasLocalWriteBeforeHydration, (cachedPaths ?? []).isEmpty else { return }
+            save(systemURLs)
+            return
+        }
         guard defaults.object(forKey: key) == nil else { return }
         save(systemURLs)
     }
@@ -134,7 +295,7 @@ final class RecentDocumentHistory: ObservableObject {
                         self.overflowPaths.removeAll()
                         self.preProbeBaselinePaths.removeAll()
                     }
-                    self.pruneRecordedSequences(retaining: self.defaults.stringArray(forKey: self.key) ?? [])
+                    self.pruneRecordedSequences(retaining: self.currentPathsSnapshot())
                 }
                 completion?()
             }
@@ -165,11 +326,12 @@ final class RecentDocumentHistory: ObservableObject {
 
     func clear() {
         clearGeneration &+= 1
+        pendingMigrationURLs = nil
         lastRecordedSequenceByPath.removeAll()
         overflowPaths.removeAll()
         preProbeBaselinePaths.removeAll()
         objectWillChange.send()
-        defaults.set([String](), forKey: key)
+        persistPaths([])
     }
 
     private func save(_ urls: [URL]) {
@@ -219,6 +381,6 @@ final class RecentDocumentHistory: ObservableObject {
         let persisted = Array(unique.prefix(limit))
         pruneRecordedSequences(retaining: persisted)
         objectWillChange.send()
-        defaults.set(persisted, forKey: key)
+        persistPaths(persisted)
     }
 }

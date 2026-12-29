@@ -3828,6 +3828,21 @@ final class BoundedProbeAdmission: @unchecked Sendable {
         return (activeCount + reserveActiveCount, stalledCount)
     }
 
+    private var isHardExhaustedLocked: Bool {
+        stalledCount >= maxStalledTotal
+            && reserveStalledCount >= maxReserveStalled
+            && activeCount == 0
+            && reserveActiveCount == 0
+    }
+
+    /// True when both the normal stalled quarantine and the single healthy reserve lane are
+    /// occupied by timed-out physical workers with no active worker running to free a slot (R58 Q-03).
+    var isAdmissionExhausted: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return isHardExhaustedLocked
+    }
+
     private func tryAcquireLocked(pathKey: String?) -> Ticket? {
         if activeCount < maxActive && stalledCount < maxStalledTotal {
             activeCount += 1
@@ -3864,6 +3879,11 @@ final class BoundedProbeAdmission: @unchecked Sendable {
             if isCancelled() { return nil }
             if let ticket = tryAcquireLocked(pathKey: pathKey) {
                 return ticket
+            }
+            // R58 Q-03: Fail immediately when both normal stalled quarantine and the reserve lane
+            // are hard-exhausted instead of waiting behind permanently unavailable slots.
+            if isHardExhaustedLocked {
+                return nil
             }
             let nowNanos = DispatchTime.now().uptimeNanoseconds
             let deadlineNanos = deadline.uptimeNanoseconds

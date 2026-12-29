@@ -2,13 +2,191 @@ import AppKit
 import Foundation
 
 /// User preference governing Control-Tab most-recently-used tab switching.
+/// Hydrates `UserDefaults.standard` off-main into a process-local cache so main-thread menu
+/// reconciliation and event dispatch never block on stalled `cfprefsd` (R58 Q-04).
 enum TabMRUSwitching {
     static let preferenceKey = "switchTabsInRecentlyUsedOrder"
     static let defaultEnabled = true
     static let preferenceChangedNotification = Notification.Name("FluxMarkdown.tabMRUSwitchingChanged")
 
+    private static let lock = NSLock()
+    private static let ioQueue = DispatchQueue(label: "com.xykong.Markdown.TabMRUSwitching.IO", qos: .utility)
+    private static var cachedByStore: [ObjectIdentifier: Bool] = [:]
+    private static var explicitWriteByStore: Set<ObjectIdentifier> = []
+    private static var hydrationScheduledStores: Set<ObjectIdentifier> = []
+    private static var pendingWriteSequence: UInt64 = 0
+    private static var completedWriteSequence: UInt64 = 0
+    private static var flushWaiters: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
+    /// Optional test seams for off-main hydration & persistence verification (R58 Q-04).
+    internal static var readerForTesting: ((UserDefaults) -> Bool?)?
+    internal static var writerForTesting: ((UserDefaults, Bool) -> Void)?
+
+    static var hasPendingPersistence: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingWriteSequence > completedWriteSequence
+    }
+
+    static func waitForPendingPersistenceAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
+        lock.lock()
+        let targetSeq = pendingWriteSequence
+        if completedWriteSequence >= targetSeq {
+            lock.unlock()
+            DispatchQueue.main.async { completion(true) }
+            return
+        }
+        let settleLock = NSLock()
+        var settled = false
+        var timer: DispatchWorkItem?
+        func finish(_ ok: Bool) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let t = timer
+            timer = nil
+            settleLock.unlock()
+            t?.cancel()
+            DispatchQueue.main.async { completion(ok) }
+        }
+        flushWaiters.append((targetSeq: targetSeq, completion: finish))
+        lock.unlock()
+
+        let work = DispatchWorkItem { finish(false) }
+        settleLock.lock()
+        if !settled {
+            timer = work
+            settleLock.unlock()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.02, timeout), execute: work)
+        } else {
+            settleLock.unlock()
+        }
+    }
+
+    static func hydrateAsync(in store: UserDefaults = .standard, completion: ((Bool) -> Void)? = nil) {
+        let storeID = ObjectIdentifier(store)
+        lock.lock()
+        if let cached = cachedByStore[storeID] {
+            lock.unlock()
+            if let completion { DispatchQueue.main.async { completion(cached) } }
+            return
+        }
+        hydrationScheduledStores.insert(storeID)
+        let reader = readerForTesting
+        lock.unlock()
+
+        ioQueue.async {
+            let loaded: Bool
+            if let reader {
+                loaded = reader(store) ?? defaultEnabled
+            } else {
+                loaded = store.object(forKey: preferenceKey) as? Bool ?? defaultEnabled
+            }
+            var shouldNotify = false
+            var effective = loaded
+            lock.lock()
+            if explicitWriteByStore.contains(storeID), let explicit = cachedByStore[storeID] {
+                effective = explicit
+            } else {
+                let prev = cachedByStore[storeID] ?? defaultEnabled
+                cachedByStore[storeID] = loaded
+                shouldNotify = (loaded != prev)
+            }
+            lock.unlock()
+            if shouldNotify || completion != nil {
+                DispatchQueue.main.async {
+                    if shouldNotify {
+                        NotificationCenter.default.post(name: preferenceChangedNotification, object: nil)
+                    }
+                    completion?(effective)
+                }
+            }
+        }
+    }
+
     static func isEnabled(in store: UserDefaults = .standard) -> Bool {
-        store.object(forKey: preferenceKey) as? Bool ?? defaultEnabled
+        let storeID = ObjectIdentifier(store)
+        lock.lock()
+        if let cached = cachedByStore[storeID] {
+            lock.unlock()
+            return cached
+        }
+        if store === UserDefaults.standard {
+            let shouldHydrate = !hydrationScheduledStores.contains(storeID)
+            if shouldHydrate {
+                hydrationScheduledStores.insert(storeID)
+            }
+            lock.unlock()
+            if shouldHydrate {
+                hydrateAsync(in: store)
+            }
+            return defaultEnabled
+        }
+        lock.unlock()
+        return store.object(forKey: preferenceKey) as? Bool ?? defaultEnabled
+    }
+
+    static func setEnabled(_ enabled: Bool, in store: UserDefaults = .standard) {
+        let storeID = ObjectIdentifier(store)
+        lock.lock()
+        let prev = cachedByStore[storeID] ?? defaultEnabled
+        cachedByStore[storeID] = enabled
+        explicitWriteByStore.insert(storeID)
+        pendingWriteSequence &+= 1
+        let seq = pendingWriteSequence
+        let writer = writerForTesting
+        lock.unlock()
+
+        ioQueue.async {
+            if let writer {
+                writer(store, enabled)
+            } else {
+                store.set(enabled, forKey: preferenceKey)
+            }
+            var toNotify: [(Bool) -> Void] = []
+            lock.lock()
+            if seq > completedWriteSequence {
+                completedWriteSequence = seq
+            }
+            var remaining: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
+            for waiter in flushWaiters {
+                if completedWriteSequence >= waiter.targetSeq {
+                    toNotify.append(waiter.completion)
+                } else {
+                    remaining.append(waiter)
+                }
+            }
+            flushWaiters = remaining
+            lock.unlock()
+            for cb in toNotify { cb(true) }
+        }
+
+        if enabled != prev {
+            if Thread.isMainThread {
+                NotificationCenter.default.post(name: preferenceChangedNotification, object: nil)
+            } else {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: preferenceChangedNotification, object: nil)
+                }
+            }
+        }
+    }
+
+    /// Resets in-memory cache state for isolated unit tests.
+    internal static func resetCacheForTesting(store: UserDefaults? = nil) {
+        lock.lock()
+        if let store {
+            let id = ObjectIdentifier(store)
+            cachedByStore.removeValue(forKey: id)
+            explicitWriteByStore.remove(id)
+            hydrationScheduledStores.remove(id)
+        } else {
+            cachedByStore.removeAll()
+            explicitWriteByStore.removeAll()
+            hydrationScheduledStores.removeAll()
+        }
+        readerForTesting = nil
+        writerForTesting = nil
+        lock.unlock()
     }
 }
 
@@ -254,6 +432,9 @@ final class TabMRUController: NSObject, NSMenuItemValidation {
 
     func start() {
         guard observers.isEmpty else { return }
+        if store === UserDefaults.standard {
+            TabMRUSwitching.hydrateAsync(in: store)
+        }
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main) { [weak self] note in
             guard let self, let window = note.object as? NSWindow else { return }

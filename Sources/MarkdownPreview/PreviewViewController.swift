@@ -414,6 +414,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let isFollowTailRead: Bool
         let followSession: UUID?
         let physicalPathKey: String
+        let physicalSlotToken: PhysicalReloadSlotTracker.SlotToken?
+        let physicalSlotTracker: PhysicalReloadSlotTracker?
         let cancellation = ReadCancellationToken()
         private var timeoutWorkItem: DispatchWorkItem?
         private var completion: ((QuickLookReloadOutcome) -> Void)?
@@ -423,11 +425,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         private var queuedForcedReloadCompletions: [(QuickLookReloadOutcome) -> Void] = []
         private(set) var isSettled = false
 
-        init(version: Int, physicalPathKey: String, isFollowTailRead: Bool = false, followSession: UUID? = nil, completion: ((QuickLookReloadOutcome) -> Void)?) {
+        init(
+            version: Int,
+            physicalPathKey: String,
+            isFollowTailRead: Bool = false,
+            followSession: UUID? = nil,
+            physicalSlotToken: PhysicalReloadSlotTracker.SlotToken? = nil,
+            physicalSlotTracker: PhysicalReloadSlotTracker? = nil,
+            completion: ((QuickLookReloadOutcome) -> Void)?
+        ) {
             self.version = version
             self.physicalPathKey = physicalPathKey
             self.isFollowTailRead = isFollowTailRead
             self.followSession = followSession
+            self.physicalSlotToken = physicalSlotToken
+            self.physicalSlotTracker = physicalSlotTracker
             self.completion = completion
         }
 
@@ -562,9 +574,24 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return true
         }
 
-        /// Moves a timed-out physical read from active admission into stalled quarantine (at most
-        /// once), keeping `stalledByPath[pathKey]` occupied to coalesce retries for the hung path
-        /// while immediately freeing active capacity and notifying waiters for healthy paths.
+        private var isHardExhaustedLocked: Bool {
+            totalStalled >= maxStalledTotal
+                && reserveStalled >= maxReserveStalled
+                && totalActive == 0
+                && reserveActive == 0
+        }
+
+        /// True when both the normal stalled quarantine and the single reserve lane are occupied
+        /// by timed-out physical workers with no active worker running to release capacity (R58 Q-03).
+        var isAdmissionExhausted: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return isHardExhaustedLocked
+        }
+
+        /// Moves a timed-out or canceled physical read from active admission into stalled
+        /// quarantine (at most once), keeping `stalledByPath[pathKey]` occupied to coalesce retries
+        /// for the hung path while immediately freeing active capacity and notifying waiters (Q14-04, R58 Q-01, R58 Q-03).
         func markTimedOut(_ token: SlotToken) {
             var toNotify: [() -> Void] = []
             lock.lock()
@@ -585,6 +612,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 totalStalled += 1
                 stalledByPath[token.pathKey, default: 0] += 1
                 toNotify = popEligibleWaitersLocked()
+                if isHardExhaustedLocked && !capacityWaiters.isEmpty {
+                    toNotify.append(contentsOf: capacityWaiters.map(\.handler))
+                    capacityWaiters.removeAll()
+                }
             }
             lock.unlock()
             for handler in toNotify {
@@ -848,6 +879,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var previewSizeObservationEpoch: UInt64 = 0
     private var committedShowCopyButtons = true
     private var activePrepareReadCancellation: ReadCancellationToken?
+    private var activePrepareSlotToken: PhysicalReloadSlotTracker.SlotToken?
+    private var activePrepareSlotTracker: PhysicalReloadSlotTracker?
     private var prepareReadTimeoutWorkItem: DispatchWorkItem?
     private var imageAnalysisTimeoutWorkItem: DispatchWorkItem?
     private var imageAnalysisOutcomeSettlement: ((QuickLookReloadOutcome) -> Void)?
@@ -871,11 +904,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let id: UUID
             let pathKey: String
             let onAcquired: @Sendable (UUID) -> Void
+            let onExhausted: (@Sendable () -> Void)?
         }
 
         enum AcquireResult {
             case acquired(UUID)
             case waiting(waiterID: UUID, hasTimedOutBlocker: Bool)
+            case exhausted
         }
 
         private let lock = NSLock()
@@ -930,14 +965,35 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return granted
         }
 
+        private func isHardExhaustedLocked(maxStalled: Int) -> Bool {
+            stalledSlots.count >= maxStalled
+                && reserveStalledCount >= maxReserveStalled
+                && activeSlots.isEmpty
+                && reserveSlot == nil
+        }
+
+        var isAdmissionExhausted: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            let maxGlobal = max(1, maxGlobalOverrideForTesting ?? 4)
+            let maxStalled = max(maxGlobal, maxStalledOverrideForTesting ?? (maxGlobal * 4))
+            return isHardExhaustedLocked(maxStalled: maxStalled)
+        }
+
         func acquireOrWait(
             pathKey: String,
+            onExhausted: (@Sendable () -> Void)? = nil,
             onAcquired: @escaping @Sendable (UUID) -> Void
         ) -> AcquireResult {
             lock.lock()
             defer { lock.unlock() }
             if let token = tryAcquireLocked(pathKey: pathKey) {
                 return .acquired(token)
+            }
+            let maxGlobal = max(1, maxGlobalOverrideForTesting ?? 4)
+            let maxStalled = max(maxGlobal, maxStalledOverrideForTesting ?? (maxGlobal * 4))
+            if isHardExhaustedLocked(maxStalled: maxStalled) {
+                return .exhausted
             }
             let hasTimedOutBlocker: Bool
             if stalledByPath[pathKey, default: 0] > 0 {
@@ -946,12 +1002,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 hasTimedOutBlocker = !stalledSlots.isEmpty
             }
             let waiterID = UUID()
-            waiters.append(Waiter(id: waiterID, pathKey: pathKey, onAcquired: onAcquired))
+            waiters.append(Waiter(id: waiterID, pathKey: pathKey, onAcquired: onAcquired, onExhausted: onExhausted))
             return .waiting(waiterID: waiterID, hasTimedOutBlocker: hasTimedOutBlocker)
         }
 
         func markTimedOut(_ token: UUID) {
             var granted: [(UUID, @Sendable (UUID) -> Void)] = []
+            var exhaustedCallbacks: [@Sendable () -> Void] = []
             lock.lock()
             var retiredSlot: ActiveSlot?
             if let slot = activeSlots.removeValue(forKey: token) {
@@ -971,10 +1028,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 stalledSlots[token] = slot
                 stalledByPath[slot.pathKey, default: 0] += 1
                 granted = drainWaitersLocked()
+                let maxGlobal = max(1, maxGlobalOverrideForTesting ?? 4)
+                let maxStalled = max(maxGlobal, maxStalledOverrideForTesting ?? (maxGlobal * 4))
+                if isHardExhaustedLocked(maxStalled: maxStalled) && !waiters.isEmpty {
+                    exhaustedCallbacks = waiters.compactMap(\.onExhausted)
+                    waiters.removeAll()
+                }
             }
             lock.unlock()
             for (newToken, callback) in granted {
                 callback(newToken)
+            }
+            for cb in exhaustedCallbacks {
+                cb()
             }
         }
 
@@ -1709,10 +1775,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         cancelPendingUnstableResample()
         cancelPrepareReadTimeout()
         cancelPendingPrepareSlotWait()
+        // R58 Q-01: Atomically retire any in-flight physical prepare or reload read slot into
+        // stalled quarantine on cancellation so switching away from stalled mounts before their
+        // logical timeout never leaks active admission capacity.
+        if let prepToken = activePrepareSlotToken, let prepTracker = activePrepareSlotTracker {
+            activePrepareSlotToken = nil
+            activePrepareSlotTracker = nil
+            prepTracker.markTimedOut(prepToken)
+        }
         activePrepareReadCancellation?.cancel()
         activePrepareReadCancellation = nil
         let previousReloadOwner = activeReloadReadOwner
         activeReloadReadOwner = nil
+        if let reloadToken = previousReloadOwner?.physicalSlotToken,
+           let reloadTracker = previousReloadOwner?.physicalSlotTracker {
+            reloadTracker.markTimedOut(reloadToken)
+        }
         previousReloadOwner?.cancellation.cancel()
         fileReadVersion.next()
         let queued = previousReloadOwner?.takeQueuedForcedReload()
@@ -6049,6 +6127,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.prepareReadTimeoutWorkItem = nil
                 self.cancelPendingPrepareSlotWait()
                 if let token = activePrepareSlotToken {
+                    if self.activePrepareSlotToken === token {
+                        self.activePrepareSlotToken = nil
+                        self.activePrepareSlotTracker = nil
+                    }
                     prepareTracker.markTimedOut(token)
                 }
                 prepareReadCancel.cancel()
@@ -6164,6 +6246,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                     DispatchQueue.main.async {
                         guard let self else { return }
+                        if self.activePrepareSlotToken === slotToken {
+                            self.activePrepareSlotToken = nil
+                            self.activePrepareSlotTracker = nil
+                        }
                         if self.activePrepareReadCancellation === prepareReadCancel {
                             self.activePrepareReadCancellation = nil
                             self.cancelPrepareReadTimeout()
@@ -6269,7 +6355,30 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.currentURL == url else { return }
                 if let token = prepareTracker.tryAcquireToken(pathKey: prepareSlotKey) {
                     activePrepareSlotToken = token
+                    self.activePrepareSlotToken = token
+                    self.activePrepareSlotTracker = prepareTracker
                     runBoundedPrepareWork(slotToken: token)
+                    return
+                }
+                // R58 Q-03: Fail fast with bounded admission exhaustion when both the stalled
+                // quarantine and reserve lane are occupied by timed-out workers.
+                if prepareTracker.isAdmissionExhausted {
+                    self.cancelPrepareReadTimeout()
+                    self.cancelPendingPrepareSlotWait()
+                    prepareReadCancel.cancel()
+                    if self.activePrepareReadCancellation === prepareReadCancel {
+                        self.activePrepareReadCancellation = nil
+                    }
+                    let exhaustedErr = NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
+                    self.logDiagnosticStage(.fileReadFailed, error: exhaustedErr)
+                    self.previewFileSizeState = .failed
+                    self.pendingSearchRequest = false
+                    self.pendingSearchRequestBoundToDocument = false
+                    self.stopFollowing()
+                    self.finishPendingManualReloads(outcome: .failed)
+                    self.showFailure(.fileRead, error: exhaustedErr)
+                    _ = self.prepareVersion.next()
+                    self.finishPendingPrepare(nil, forVersion: capturedPrepareVersion)
                     return
                 }
                 // Bounded admission with repeated re-registration on slot contention until
@@ -7308,7 +7417,23 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 && !isTSVForScan
                 && (classificationBox.get() != .none || customImageAnalysisRunner != nil || needsFilesystemCanonicalLookup)
             if needsPhysicalImageScan {
-                let acquireResult = PhysicalImageAnalysisLimiter.shared.acquireOrWait(pathKey: analysisPathKey) { [weak self] grantedToken in
+                let acquireResult = PhysicalImageAnalysisLimiter.shared.acquireOrWait(
+                    pathKey: analysisPathKey,
+                    onExhausted: { [weak self] in
+                        DispatchQueue.main.async {
+                            guard let self,
+                                  !analysisCancelToken.isCancelled,
+                                  self.documentGeneration == capturedDocGen,
+                                  self.webViewEpoch == capturedWebViewEpoch,
+                                  self.renderVersion.isCurrent(capturedRenderVersion),
+                                  self.currentURL == capturedURL else { return }
+                            self.activeImageAnalysisWaiterID = nil
+                            self.imageAnalysisTimeoutWorkItem?.cancel()
+                            self.imageAnalysisTimeoutWorkItem = nil
+                            makeAnalysisDeadlineWork(nil).perform()
+                        }
+                    }
+                ) { [weak self] grantedToken in
                     guard !analysisCancelToken.isCancelled,
                           renderVersionCounter.isCurrent(capturedRenderVersion),
                           slotTracker.markGranted(grantedToken) else {
@@ -7340,6 +7465,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         return
                     }
                     startDetachedAnalysis(token)
+                case .exhausted:
+                    // R58 Q-03: Pool (including reserve lane) is hard-exhausted; degrade immediately
+                    // instead of waiting out the full analysis timeout budget.
+                    DispatchQueue.main.async {
+                        guard let self,
+                              !analysisCancelToken.isCancelled,
+                              self.documentGeneration == capturedDocGen,
+                              self.webViewEpoch == capturedWebViewEpoch,
+                              self.renderVersion.isCurrent(capturedRenderVersion),
+                              self.currentURL == capturedURL else { return }
+                        self.activeImageAnalysisWaiterID = nil
+                        self.imageAnalysisTimeoutWorkItem?.cancel()
+                        self.imageAnalysisTimeoutWorkItem = nil
+                        makeAnalysisDeadlineWork(nil).perform()
+                    }
                 case .waiting(let waiterID, let hasTimedOutBlocker):
                     switch slotTracker.recordWaiting(waiterID) {
                     case .cancelled:
@@ -8952,6 +9092,26 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let physicalKey = currentDocumentCanonicalPath ?? url.standardizedFileURL.path
         let slotTracker = physicalReloadTracker
         guard let reloadSlotToken = slotTracker.tryAcquireToken(pathKey: physicalKey) else {
+            // R58 Q-03: Fail immediately with bounded admission exhaustion when both the stalled
+            // quarantine and reserve lane are occupied by timed-out workers.
+            if slotTracker.isAdmissionExhausted {
+                let exhaustedCompletions = detachRetiringPhysicalReadWaiter()
+                if coalescedReloadPendingForPath?.pathKey == physicalKey {
+                    coalescedReloadPendingForPath = nil
+                }
+                let exhaustedErr = NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
+                if force || isAutomaticRecoveryRetry {
+                    handleRefreshFailure(
+                        exhaustedErr,
+                        manual: force,
+                        fromTail: followState.enabled,
+                        isAutomaticRecoveryRetry: isAutomaticRecoveryRetry
+                    )
+                }
+                for cb in exhaustedCompletions { cb(.failed) }
+                completion?(.failed)
+                return
+            }
             // A previous physical reload read for this path (or the bounded global pool) is still
             // blocked inside the filesystem: coalesce instead of spawning another worker (Q14-04),
             // preserving automatic failure-recovery retry intent, Follow session ownership, and
@@ -9094,7 +9254,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedDocGen = documentGeneration
         let following = followState.enabled
         let capturedFollowSession = following ? followState.session : nil
-        let readOwner = ReloadReadOwner(version: version, physicalPathKey: physicalKey, isFollowTailRead: following, followSession: capturedFollowSession, completion: completion)
+        let readOwner = ReloadReadOwner(
+            version: version,
+            physicalPathKey: physicalKey,
+            isFollowTailRead: following,
+            followSession: capturedFollowSession,
+            physicalSlotToken: reloadSlotToken,
+            physicalSlotTracker: slotTracker,
+            completion: completion
+        )
         activeReloadReadOwner = readOwner
         let readCancel = readOwner.cancellation
         let knownOriginallySymlink = currentURLOriginallySymlink
