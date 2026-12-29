@@ -4,7 +4,7 @@ import { collectStandaloneForeignObjectStylesDetailed, preloadBundledWebFonts } 
 import { parseSrcset } from './image-source';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { rendererLabels } from './renderer-strings';
-import { sanitizeDiagramFragment } from './safe-html';
+import { sanitizeDetachedSVGDocument } from './safe-html';
 import { resolveSVGExportDimensions } from './svg-image-layout';
 import { workflowLabels, showWorkflowStatus } from './reading-workflow-ui';
 
@@ -252,7 +252,7 @@ function splitSVGDataSource(source: string): { base: string; fragment: string } 
     return { base: source.slice(0, hash), fragment: source.slice(hash + 1) };
 }
 
-function decodeSVGDataURI(base: string): SVGSVGElement | null {
+function decodeSVGDataURI(base: string): { svg: SVGSVGElement; viewIdMap: Map<string, string> } | null {
     if (!/^data:image\/svg\+xml[;,]/i.test(base)) return null;
     const comma = base.indexOf(',');
     if (comma < 0) return null;
@@ -260,16 +260,11 @@ function decodeSVGDataURI(base: string): SVGSVGElement | null {
         const xml = /;base64$/i.test(base.slice(0, comma))
             ? new TextDecoder().decode(Uint8Array.from(atob(base.slice(comma + 1)), c => c.charCodeAt(0)))
             : decodeURIComponent(base.slice(comma + 1));
-        // Validate XML well-formedness first, then sanitize directly into a live DOM SVG element
-        // without an HTML innerHTML round-trip that turns XHTML `<br/>` into unclosed `<br>` (W18-12).
-        const xmlCheck = new DOMParser().parseFromString(xml, 'image/svg+xml');
-        if (xmlCheck.querySelector('parsererror') || xmlCheck.documentElement.localName !== 'svg') return null;
-        const fragment = sanitizeDiagramFragment(xml);
-        const rootSvg = fragment.firstElementChild?.localName === 'svg'
-            ? fragment.firstElementChild
-            : fragment.querySelector('svg');
-        if (!rootSvg || rootSvg.localName !== 'svg') return null;
-        return rootSvg as unknown as SVGSVGElement;
+        // Validate XML well-formedness, protect local IDs against DOMPurify clobbering drops,
+        // and refuse export if any `<use>` target was lost during sanitization (W18-12, R60 W-F03).
+        const sanitized = sanitizeDetachedSVGDocument(xml);
+        if (!sanitized || sanitized.lostUseTargets) return null;
+        return { svg: sanitized.svg, viewIdMap: sanitized.viewIdMap };
     } catch {
         return null;
     }
@@ -281,7 +276,11 @@ function decodeSVGDataURI(base: string): SVGSVGElement | null {
  * Returns `false` if a fragment is present but unsupported or unresolvable so we never
  * silently export the wrong crop.
  */
-function applySVGViewFragment(svg: SVGSVGElement, rawFragment: string): boolean {
+function applySVGViewFragment(
+    svg: SVGSVGElement,
+    rawFragment: string,
+    viewIdMap?: ReadonlyMap<string, string>
+): boolean {
     if (!rawFragment) return true;
     let fragment = rawFragment;
     try { fragment = decodeURIComponent(rawFragment); } catch { /* keep literal */ }
@@ -319,9 +318,10 @@ function applySVGViewFragment(svg: SVGSVGElement, rawFragment: string): boolean 
         return applied;
     }
 
-    // Named `<view id="...">` fragment.
+    // Named `<view id="...">` fragment (resolving any clobbering view ID remapped during sanitization).
+    const resolvedViewId = viewIdMap?.get(fragment) ?? fragment;
     const views = Array.from(svg.querySelectorAll('view'));
-    const matchingView = views.find(v => v.getAttribute('id') === fragment);
+    const matchingView = views.find(v => v.getAttribute('id') === resolvedViewId);
     if (!matchingView) return false;
     const vbAttr = (matchingView.getAttribute('viewBox') || '').trim();
     const nums = vbAttr.split(/[\s,]+/).map(Number);
@@ -410,11 +410,12 @@ export function diagramExportUnavailableReason(host: Element): DiagramExportUnav
     const computeReason = (): DiagramExportUnavailableReason | null => {
         const { base, fragment } = splitSVGDataSource(rawSource);
         if (!/^data:image\/svg\+xml[;,]/i.test(base)) return 'external-svg';
-        const parsed = decodeSVGDataURI(base);
-        if (!parsed) return 'external-svg';
+        const decoded = decodeSVGDataURI(base);
+        if (!decoded) return 'external-svg';
+        const { svg: parsed, viewIdMap } = decoded;
         if (svgHasUnembeddedLinkedImages(parsed)) return 'linked-image';
         if (fragment && !/^gh-(?:dark|light)-mode-only$/i.test(fragment)) {
-            if (!applySVGViewFragment(parsed, fragment)) return 'external-svg';
+            if (!applySVGViewFragment(parsed, fragment, viewIdMap)) return 'external-svg';
         }
         return resolveSVGExportDimensions(parsed) !== null ? null : 'unknown-dimensions';
     };
@@ -536,10 +537,10 @@ export function diagramSVG(host: Element): string {
     } else {
         const rawSource = (entry.drawing as HTMLImageElement).currentSrc || (entry.drawing as HTMLImageElement).src || (entry.drawing as HTMLImageElement).getAttribute('src') || '';
         const { base, fragment } = splitSVGDataSource(rawSource);
-        const parsed = decodeSVGDataURI(base);
-        if (!parsed) throw new Error('SVG source unavailable');
-        if (!applySVGViewFragment(parsed, fragment)) throw new Error('SVG view fragment unsupported');
-        svg = parsed;
+        const decoded = decodeSVGDataURI(base);
+        if (!decoded) throw new Error('SVG source unavailable');
+        if (!applySVGViewFragment(decoded.svg, fragment, decoded.viewIdMap)) throw new Error('SVG view fragment unsupported');
+        svg = decoded.svg;
     }
     const dims = resolveSVGExportDimensions(svg);
     if (!dims) throw new Error('diagram dimensions unavailable');

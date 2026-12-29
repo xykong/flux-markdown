@@ -61,9 +61,16 @@ function captureAnchor(root: HTMLElement, point?: ZoomPoint): ReadingAnchor {
     };
 }
 
+let lastReadingZoomFromRestore = false;
+
+export function isLastReadingZoomFromRestore(): boolean {
+    return lastReadingZoomFromRestore;
+}
+
 export function setReadingZoom(level: number, point?: ZoomPoint, options?: { silent?: boolean; skipScrollAnchor?: boolean; fromRestore?: boolean }): number {
     if (!Number.isFinite(level)) return getCurrentReadingZoom();
     pending = undefined;
+    lastReadingZoomFromRestore = options?.fromRestore === true;
     if (!options?.fromRestore) {
         ++readingZoomRevision;
     }
@@ -93,6 +100,7 @@ export function setReadingZoom(level: number, point?: ZoomPoint, options?: { sil
     else document.documentElement.style.setProperty('--zoom-scale', String(zoom));
     if (!options?.silent) showZoomFeedback(zoom, 'document');
     window.dispatchEvent(new CustomEvent('readingZoomChanged', { detail: zoom }));
+    lastReadingZoomFromRestore = false;
     if (anchor) {
         const after = readingRect(anchor.target);
         window.scrollBy({ top: after.top + after.height * anchor.fraction - anchor.viewportY, left: 0, behavior: 'instant' as ScrollBehavior });

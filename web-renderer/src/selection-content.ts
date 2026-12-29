@@ -826,6 +826,7 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
                             block.textContent = fn.text;
                             block.dataset.selectionSource = fn.text;
                             block.dataset.selectionFootnote = 'true';
+                            ownedSourceClones.add(block);
                             stampSelectionNode(block, token);
                             block.setAttribute('data-source-line', String(fn.start));
                             block.setAttribute('data-source-line-end', String(fn.end));

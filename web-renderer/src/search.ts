@@ -1482,72 +1482,107 @@ export class SearchEngine {
             flushLocal();
             return runsOut;
         };
+        const SVG_USE_NON_RENDERED_TAGS = new Set([
+            'defs', 'marker', 'pattern', 'clippath', 'mask', 'script', 'style', 'noscript', 'title', 'desc',
+        ]);
+        const MAX_SVG_USE_TRAVERSAL_STEPS = 10_000;
+        let svgUseTraversalBudget = MAX_SVG_USE_TRAVERSAL_STEPS;
+
         const countUseTargetMatches = (
             targetEl: Element,
             activePath: Set<Element>,
-            depth: number,
+            useDepth: number,
             inheritedVisHidden: boolean
-        ): { count: number; hitCycle: boolean } => {
-            if (depth > 8) return { count: 0, hitCycle: false };
-            if (activePath.has(targetEl)) return { count: 0, hitCycle: true };
-            if (isSelfDisplayHidden(targetEl)) return { count: 0, hitCycle: false };
+        ): { count: number; hitCycle: boolean; hitBudget: boolean } => {
+            if (useDepth > 8) return { count: 0, hitCycle: false, hitBudget: false };
+            if (svgUseTraversalBudget <= 0) return { count: 0, hitCycle: false, hitBudget: true };
+            if (activePath.has(targetEl)) return { count: 0, hitCycle: true, hitBudget: false };
+            if (isSelfDisplayHidden(targetEl)) return { count: 0, hitCycle: false, hitBudget: false };
             const targetTag = targetEl.localName.toLowerCase();
             if (['script', 'style', 'noscript', 'title', 'desc'].includes(targetTag)) {
-                return { count: 0, hitCycle: false };
+                return { count: 0, hitCycle: false, hitBudget: false };
             }
             const memoTable = inheritedVisHidden ? svgUseSubtreeMemoHidden : svgUseSubtreeMemoVisible;
             const cachedByDepth = memoTable.get(targetEl);
-            const cachedCount = cachedByDepth?.get(depth);
+            const cachedCount = cachedByDepth?.get(useDepth);
             if (cachedCount !== undefined) {
-                return { count: cachedCount, hitCycle: false };
+                return { count: cachedCount, hitCycle: false, hitBudget: false };
             }
 
-            const effectiveVisHidden = resolveElementVisibilityHidden(targetEl, inheritedVisHidden);
             activePath.add(targetEl);
             let total = 0;
             let hitCycle = false;
+            let hitBudget = false;
             try {
-                if (targetTag === 'use') {
-                    const nested = resolveLocalSvgUseTarget(targetEl);
-                    if (nested) {
-                        const res = countUseTargetMatches(nested, activePath, depth + 1, effectiveVisHidden);
-                        total += res.count;
-                        hitCycle = hitCycle || res.hitCycle;
+                // R60 W-F10: Traverse ordinary DOM descendants iteratively without consuming
+                // `<use>`-hop depth, incrementing `useDepth` only across `<use>` reference hops
+                // while retaining cycle detection and a total traversal step budget.
+                const stack: Array<{ el: Element; visHidden: boolean }> = [
+                    { el: targetEl, visHidden: inheritedVisHidden },
+                ];
+                while (stack.length > 0) {
+                    if (svgUseTraversalBudget <= 0) {
+                        hitBudget = true;
+                        break;
                     }
-                } else if (targetTag === 'text') {
-                    const runs = collectTextElementRuns(targetEl, effectiveVisHidden);
-                    if (runs.length > 0) {
-                        total += countMatchesInRuns(runs);
-                    }
-                } else {
-                    for (const child of Array.from(targetEl.children)) {
-                        const cTag = child.localName.toLowerCase();
-                        if (['defs', 'marker', 'pattern', 'clippath', 'mask', 'script', 'style', 'title', 'desc'].includes(cTag)) {
+                    svgUseTraversalBudget--;
+                    const current = stack.pop()!;
+                    const el = current.el;
+                    if (el !== targetEl) {
+                        if (isSelfDisplayHidden(el)) continue;
+                        if (activePath.has(el)) {
+                            hitCycle = true;
                             continue;
                         }
-                        const res = countUseTargetMatches(child, activePath, depth + 1, effectiveVisHidden);
-                        total += res.count;
-                        hitCycle = hitCycle || res.hitCycle;
+                    }
+                    const elTag = el.localName.toLowerCase();
+                    if (el !== targetEl && SVG_USE_NON_RENDERED_TAGS.has(elTag)) continue;
+                    const effectiveVisHidden = resolveElementVisibilityHidden(el, current.visHidden);
+                    if (elTag === 'use') {
+                        const nested = resolveLocalSvgUseTarget(el);
+                        if (nested) {
+                            const addedSelf = el !== targetEl && !activePath.has(el);
+                            if (addedSelf) activePath.add(el);
+                            try {
+                                const res = countUseTargetMatches(nested, activePath, useDepth + 1, effectiveVisHidden);
+                                total += res.count;
+                                hitCycle = hitCycle || res.hitCycle;
+                                hitBudget = hitBudget || res.hitBudget;
+                            } finally {
+                                if (addedSelf) activePath.delete(el);
+                            }
+                        }
+                    } else if (elTag === 'text') {
+                        const runs = collectTextElementRuns(el, effectiveVisHidden);
+                        if (runs.length > 0) {
+                            total += countMatchesInRuns(runs);
+                        }
+                    } else {
+                        const children = el.children;
+                        for (let ci = children.length - 1; ci >= 0; ci--) {
+                            stack.push({ el: children[ci], visHidden: effectiveVisHidden });
+                        }
                     }
                 }
             } finally {
                 activePath.delete(targetEl);
             }
-            if (!hitCycle) {
+            if (!hitCycle && !hitBudget) {
                 let byDepth = memoTable.get(targetEl);
                 if (!byDepth) {
                     byDepth = new Map<number, number>();
                     memoTable.set(targetEl, byDepth);
                 }
-                byDepth.set(depth, total);
+                byDepth.set(useDepth, total);
             }
-            return { count: total, hitCycle };
+            return { count: total, hitCycle, hitBudget };
         };
         for (const useEl of Array.from(root.querySelectorAll('svg use'))) {
             if (useEl.closest(SKIP_ANCESTOR_SELECTOR) || hasSkippedRendererOrDiffAncestor(useEl, root)) continue;
             if (isInsideNonRenderedSVG(useEl, root) || isHiddenNode(useEl, root, visibilityCache)) continue;
             const targetEl = resolveLocalSvgUseTarget(useEl);
             if (!targetEl) continue;
+            svgUseTraversalBudget = MAX_SVG_USE_TRAVERSAL_STEPS;
             const { count: totalUseMatches } = countUseTargetMatches(targetEl, new Set<Element>([useEl]), 0, false);
             if (totalUseMatches > 0) {
                 indexedRuns.push({

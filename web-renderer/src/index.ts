@@ -5079,7 +5079,18 @@ async function renderMarkdownImpl(
             });
         } else {
             documentFragment.querySelectorAll('[data-flux-mathml-idx]').forEach(wrapper => {
-                wrapper.replaceWith(...Array.from(wrapper.childNodes));
+                const idx = Number(wrapper.getAttribute('data-flux-mathml-idx'));
+                const recorded = Number.isInteger(idx) ? environment.mathmlBlocks[idx] : undefined;
+                wrapper.removeAttribute('data-flux-mathml-idx');
+                if (!recorded || recorded.isInline || !wrapper.hasAttribute('data-source-line')) {
+                    wrapper.replaceWith(...Array.from(wrapper.childNodes));
+                } else {
+                    // R60 W-F08: Keep renderer-owned source-range wrapper around standalone `<math>`
+                    // blocks when enhanced math is disabled so line navigation targets the formula
+                    // while copied `<math>` markup stays free of renderer attributes.
+                    wrapper.classList.add('flux-mathml-block');
+                    markRendererOwned(wrapper, 'source-range');
+                }
             });
         }
         tempDiv.appendChild(documentFragment);
@@ -6224,7 +6235,15 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             const cachedSource = getSourceParser(options.enableEmoji !== false);
             let sourceTokens: ReturnType<MarkdownIt['parse']>;
             try {
-                sourceTokens = cachedSource.parser.parse(prefix.body, {});
+                // R60 W-F07: Provide fresh heading slug state per Source parse so repeated headings
+                // resolve in O(1) amortized time instead of triggering O(N^2) fallback suffix scans.
+                sourceTokens = cachedSource.parser.parse(prefix.body, {
+                    headingSlugs: new Set<string>(),
+                    headingDomIds: new Set<string>(),
+                    headingUnicodeSlugs: new Set<string>(),
+                    explicitHtmlIds: new Set<string>(),
+                    scannedExplicitIds: [],
+                });
             } finally {
                 // Release per-parse math sources immediately so cached outline parsers retain zero old document text (W10-06).
                 cachedSource.sources.length = 0;

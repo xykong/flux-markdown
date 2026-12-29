@@ -1195,7 +1195,7 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
     interface Node {
         kind: 'ws' | 'slash' | 'other' | 'expr';
         text: string;
-        hasTrailingBang?: boolean;
+        needsSlashGrouping?: boolean;
     }
 
     const skipWs = (idx: number): number => {
@@ -1212,15 +1212,17 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
         return !/^[\])},;&=<>|]$/.test(tok.text);
     };
 
-    const parseBaseAtom = (startIdx: number): { text: string; next: number } | null => {
+    const parseBaseAtom = (startIdx: number): { text: string; next: number; isNonParenGroup: boolean } | null => {
         const tok = tokens[startIdx];
         if (!isOperandStart(tok)) return null;
         let text = tok.text;
         let next = startIdx + 1;
+        let isNonParenGroup = tok.kind === 'group' && tok.open !== '(';
         // Function call atom like `sin(x)` or `f(n)` (no space between identifier and `(`).
         if (tok.kind === 'atom' && next < tokens.length && tokens[next].kind === 'group' && tokens[next].open === '(') {
             text += tokens[next].text;
             next++;
+            isNonParenGroup = false;
         }
         // R45 F-03: Attach postfix primes (`x'`, `f''(x)`, `(a+b)'`) directly to the base expression
         // so subsequent scripts (`x'_1`, `x'^2`) bind cleanly instead of raising a missing-base error.
@@ -1232,7 +1234,7 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
                 next++;
             }
         }
-        return { text, next };
+        return { text, next, isNonParenGroup };
     };
 
     const parseScriptOperand = (
@@ -1243,13 +1245,17 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
         const idx = skipWs(startIdx);
         let base = parseBaseAtom(idx);
         if (!base && isScriptSymbolOperand(tokens[idx])) {
-            base = { text: tokens[idx].text, next: idx + 1 };
+            base = { text: tokens[idx].text, next: idx + 1, isNonParenGroup: false };
         }
         if (!base) {
             throw new Error(`Typst syntax error: expected operand after ${parentOp}`);
         }
         let text = base.text;
         let cur = base.next;
+        // R60 W-F01: Balanced non-parenthesis groups (`[...]`, `{...}`, `|...|`, `||...||`)
+        // are single script operands in native Typst, whereas `typst2tex` otherwise binds only the
+        // opening delimiter. Wrap them in grouping parentheses so `typst2tex` keeps the whole group.
+        const needsGroupWrap = base.isNonParenGroup;
         // R46 F-01: Adjacent postfix factorial(s) (`!`, `!!`, with no intervening whitespace) bind
         // to the script operand in native Typst (`x^n!` == `x^(n!)`, `x_n!` == `x_(n!)`), whereas
         // spaced `x^n !` leaves `!` outside the script. Group factorial-bearing operands so
@@ -1275,13 +1281,13 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
                 text = `(${text})`;
                 hasAdjacentBang = false;
             }
-            if (slotAlreadyFilled) {
+            if (slotAlreadyFilled || needsGroupWrap) {
                 text = `(${text}${nextOp}${rhs.text})`;
             } else {
                 text = `${text}${nextOp}${rhs.text}`;
             }
             cur = rhs.next;
-        } else if (hasAdjacentBang) {
+        } else if (hasAdjacentBang || needsGroupWrap) {
             text = `(${text})`;
         }
         return { text, next: cur };
@@ -1344,12 +1350,13 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
             exprText = `(${exprText})${op}${rhs.text}`;
             cur = rhs.next;
         }
-        nodes.push({ kind: 'expr', text: exprText, hasTrailingBang: hasBang });
+        nodes.push({ kind: 'expr', text: exprText, needsSlashGrouping: hasBang || base.isNonParenGroup });
         i = cur;
     }
 
-    // Wrap any factorial-bearing operand immediately adjacent to `/` in `(...)` so `typst2tex`
-    // places the factorial strictly inside the numerator/denominator and strips the grouping parens.
+    // Wrap factorial-bearing or non-parenthesis grouped operands (`[...]`, `{...}`, `|...|`,
+    // `||...||`) immediately adjacent to `/` in `(...)` so `typst2tex` places the entire operand
+    // inside the numerator/denominator and strips only the synthetic grouping parens (R44 F-01, R60 W-F01).
     const nextNonWs = (idx: number): number => {
         let j = idx + 1;
         while (j < nodes.length && nodes[j].kind === 'ws') j++;
@@ -1362,7 +1369,7 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
     };
     for (let idx = 0; idx < nodes.length; idx++) {
         const node = nodes[idx];
-        if (node.kind !== 'expr' || !node.hasTrailingBang) continue;
+        if (node.kind !== 'expr' || !node.needsSlashGrouping) continue;
         const pIdx = prevNonWs(idx);
         const nIdx = nextNonWs(idx);
         const adjacentToSlash = (pIdx >= 0 && nodes[pIdx].kind === 'slash')

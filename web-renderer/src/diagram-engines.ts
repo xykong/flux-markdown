@@ -1,4 +1,8 @@
-import { createDefaultGraphvizWorker, type GraphvizWorkerLike } from './graphviz-worker-factory';
+import {
+    createDefaultGraphvizWorkerWithResult,
+    type GraphvizWorkerCreateResult,
+    type GraphvizWorkerLike,
+} from './graphviz-worker-factory';
 import { queryRoots, waitForSafeTargetsCommit } from './follow-file';
 import { escapeHtml } from './frontmatter';
 import { preloadBundledWebFonts } from './html-export';
@@ -1062,13 +1066,20 @@ function applyVegaThemeConfig(
         // Always supply a dark-surface default for base `config.text.fill` even when a named
         // `config.style.text.fill` exists: in raw Vega, named styles only apply to marks opting into
         // `style: "text"`, while unstyled text marks still read `config.text.fill` (W18-11).
+        // Conversely, when the author already specified `config.text.fill`, do not invent a
+        // higher-precedence `config.style.text.fill` that would overwrite it for `style: "text"` marks (R60 W-F09).
+        const authorTextFill = typeof config.text === 'object' && config.text !== null
+            ? (config.text as Record<string, unknown>).fill
+            : undefined;
         mergeObj('text', { fill: fg });
 
         const mergeStyle = (k: string, d: Record<string, unknown>) => {
             const cur = existingStyle[k];
             existingStyle[k] = typeof cur === 'object' && cur !== null ? { ...d, ...(cur as Record<string, unknown>) } : { ...d };
         };
-        mergeStyle('text', { fill: fg });
+        if (authorTextFill === undefined) {
+            mergeStyle('text', { fill: fg });
+        }
         mergeStyle('guide-label', { fill: fg });
         mergeStyle('guide-title', { fill: fg });
         mergeStyle('group-title', { fill: fg });
@@ -2364,15 +2375,74 @@ export async function refreshThemeDependentDiagrams(
 export function extractGraphvizImageRefs(src: string): string[] {
     const refs = new Set<string>();
     const len = src.length;
-    const unescapeDot = (s: string) => s.replace(/\\(.)/g, '$1').trim();
-    const htmlImgRe = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+    // R60 W-F05: Preserve spaces inside quoted fragments so `"foo " + "bar.png"` becomes `"foo bar.png"`.
+    const unescapeDot = (s: string) => s.replace(/\\(.)/g, '$1');
+    const decodeXmlEntitiesOnce = (raw: string): string =>
+        raw.replace(/&(?:#x([0-9a-fA-F]+)|#([0-9]+)|(amp|lt|gt|quot|apos));/gi, (match, hex, dec, named) => {
+            if (hex) {
+                const cp = parseInt(hex, 16);
+                return Number.isFinite(cp) && cp > 0 && cp <= 0x10FFFF ? String.fromCodePoint(cp) : match;
+            }
+            if (dec) {
+                const cp = parseInt(dec, 10);
+                return Number.isFinite(cp) && cp > 0 && cp <= 0x10FFFF ? String.fromCodePoint(cp) : match;
+            }
+            switch ((named as string).toLowerCase()) {
+                case 'amp': return '&';
+                case 'lt': return '<';
+                case 'gt': return '>';
+                case 'quot': return '"';
+                case 'apos': return "'";
+                default: return match;
+            }
+        });
 
+    // R60 W-F04: Strip XML comments/CDATA inside HTML-like labels, honor attribute quotes only
+    // inside tags, and decode XML entities once on `<IMG SRC="...">` values.
     const scanHtmlLabel = (html: string): void => {
-        htmlImgRe.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = htmlImgRe.exec(html)) !== null) {
-            const val = (m[1] ?? m[2] ?? '').trim();
-            if (val) refs.add(val);
+        const inner = html.length >= 2 && html[0] === '<' && html[html.length - 1] === '>'
+            ? html.slice(1, -1)
+            : html;
+        let idx = 0;
+        const innerLen = inner.length;
+        while (idx < innerLen) {
+            const lt = inner.indexOf('<', idx);
+            if (lt < 0) break;
+            if (inner.startsWith('<!--', lt)) {
+                const endComment = inner.indexOf('-->', lt + 4);
+                idx = endComment < 0 ? innerLen : endComment + 3;
+                continue;
+            }
+            if (inner.startsWith('<![CDATA[', lt)) {
+                const endCdata = inner.indexOf(']]>', lt + 9);
+                idx = endCdata < 0 ? innerLen : endCdata + 3;
+                continue;
+            }
+            // Scan to matching `>` while honoring attribute quotes inside the tag.
+            let tagEnd = lt + 1;
+            let attrQuote: '"' | "'" | '' = '';
+            while (tagEnd < innerLen) {
+                const c = inner[tagEnd];
+                if (attrQuote) {
+                    if (c === attrQuote) attrQuote = '';
+                } else if (c === '"' || c === "'") {
+                    attrQuote = c;
+                } else if (c === '>') {
+                    break;
+                }
+                tagEnd++;
+            }
+            const tagBody = inner.slice(lt + 1, tagEnd);
+            if (/^img(?=[\s/>]|$)/i.test(tagBody)) {
+                const attrRe = /(?:^|[\s/])src\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+                let am: RegExpExecArray | null;
+                while ((am = attrRe.exec(tagBody)) !== null) {
+                    const rawVal = am[1] ?? am[2] ?? '';
+                    const decoded = decodeXmlEntitiesOnce(rawVal);
+                    if (decoded.trim()) refs.add(decoded);
+                }
+            }
+            idx = tagEnd < innerLen ? tagEnd + 1 : innerLen;
         }
     };
 
@@ -2441,14 +2511,38 @@ export function extractGraphvizImageRefs(src: string): string[] {
             combined += part.value;
             cur = part.nextPos;
         }
-        return { value: combined.trim(), nextPos: cur };
+        return { value: combined, nextPos: cur };
     };
 
     const readHtmlLikeString = (start: number): { html: string; nextPos: number } => {
         let i = start + 1;
         let depth = 1;
+        let inTag = false;
         let inQuote: '"' | "'" | '' = '';
         while (i < len && depth > 0) {
+            if (!inTag) {
+                if (src.startsWith('<!--', i)) {
+                    const endComment = src.indexOf('-->', i + 4);
+                    i = endComment < 0 ? len : endComment + 3;
+                    continue;
+                }
+                if (src.startsWith('<![CDATA[', i)) {
+                    const endCdata = src.indexOf(']]>', i + 9);
+                    i = endCdata < 0 ? len : endCdata + 3;
+                    continue;
+                }
+                const hc = src[i];
+                if (hc === '<') {
+                    depth++;
+                    if (i + 1 < len && /[A-Za-z/?!]/.test(src[i + 1])) {
+                        inTag = true;
+                    }
+                } else if (hc === '>') {
+                    depth--;
+                }
+                i++;
+                continue;
+            }
             const hc = src[i];
             if (inQuote) {
                 if (hc === inQuote) inQuote = '';
@@ -2460,8 +2554,12 @@ export function extractGraphvizImageRefs(src: string): string[] {
                 i++;
                 continue;
             }
-            if (hc === '<') depth++;
-            else if (hc === '>') depth--;
+            if (hc === '<') {
+                depth++;
+            } else if (hc === '>') {
+                depth--;
+                inTag = false;
+            }
             i++;
         }
         return { html: src.slice(start, i), nextPos: i };
@@ -2511,7 +2609,7 @@ export function extractGraphvizImageRefs(src: string): string[] {
                         const vch = src[afterEq.pos];
                         if (vch === '"') {
                             const val = readConcatenatedQuotedString(afterEq.pos);
-                            if (val.value) refs.add(val.value);
+                            if (val.value.trim()) refs.add(val.value);
                             i = val.nextPos;
                             prevWasEquals = false;
                             continue;
@@ -2903,25 +3001,44 @@ async function executeGraphvizInWorker(
             if (onAcquireAbort && signal) { signal.removeEventListener('abort', onAcquireAbort); onAcquireAbort = undefined; }
         };
 
-        let rawAcquire: Promise<GraphvizWorkerLike | null>;
+        let rawAcquire: Promise<GraphvizWorkerCreateResult>;
         try {
-            rawAcquire = Promise.resolve(
-                workerFactory ? workerFactory() : createDefaultGraphvizWorker()
-            );
-        } catch {
-            rawAcquire = Promise.resolve(null);
+            if (workerFactory) {
+                rawAcquire = Promise.resolve(workerFactory()).then(
+                    acquired => acquired
+                        ? { worker: acquired, reason: 'ok' as const }
+                        : { worker: null, reason: 'unsupported' as const },
+                    err => ({
+                        worker: null,
+                        reason: 'load-error' as const,
+                        error: err instanceof Error ? err : new Error(String(err)),
+                    })
+                );
+            } else {
+                rawAcquire = Promise.resolve(createDefaultGraphvizWorkerWithResult());
+            }
+        } catch (err) {
+            rawAcquire = Promise.resolve({
+                worker: null,
+                reason: 'load-error' as const,
+                error: err instanceof Error ? err : new Error(String(err)),
+            });
         }
         const safeAcquire = rawAcquire.then(
-            acquired => {
+            result => {
                 if (acquireSettled) {
-                    if (acquired) {
-                        try { acquired.terminate(); } catch { /* ignore */ }
+                    if (result.worker) {
+                        try { result.worker.terminate(); } catch { /* ignore */ }
                     }
-                    return null;
+                    return { worker: null, reason: 'unsupported' as const };
                 }
-                return acquired;
+                return result;
             },
-            () => null
+            err => ({
+                worker: null,
+                reason: 'load-error' as const,
+                error: err instanceof Error ? err : new Error(String(err)),
+            })
         );
 
         const acquireGuard = new Promise<never>((_, reject) => {
@@ -2949,8 +3066,9 @@ async function executeGraphvizInWorker(
             }, 25);
         });
 
+        let acquireResult: GraphvizWorkerCreateResult;
         try {
-            worker = await Promise.race([safeAcquire, acquireGuard]);
+            acquireResult = await Promise.race([safeAcquire, acquireGuard]);
             acquireSettled = true;
             clearAcquireGuards();
         } catch (err) {
@@ -2958,6 +3076,12 @@ async function executeGraphvizInWorker(
             clearAcquireGuards();
             throw err;
         }
+        if (acquireResult.reason === 'load-error') {
+            throw new GraphvizModuleLoadError(
+                acquireResult.error?.message || 'Failed to load Graphviz worker module'
+            );
+        }
+        worker = acquireResult.worker;
         if (!worker) {
             return { usedWorker: false };
         }

@@ -1,6 +1,6 @@
 import { readingRect, viewportScrollMarginTop } from './reading-geometry';
 import { isRendererOwned } from './renderer-owned';
-import { cancelPendingReadingZoom, getCurrentReadingZoom, getReadingZoomRevision, hasQueuedDocumentZoom, setReadingZoom } from './reading-zoom';
+import { cancelPendingReadingZoom, getCurrentReadingZoom, getReadingZoomRevision, hasQueuedDocumentZoom, isLastReadingZoomFromRestore, setReadingZoom } from './reading-zoom';
 import { feedbackGeneration, isFeedbackCommitPending } from './error-feedback';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { isCommandOnly } from './keyboard-shortcuts';
@@ -652,7 +652,28 @@ const clearProgrammaticFindScrollOnUserInput = () => {
     }
 };
 
+let pendingDebouncedSaveAutomatic = true;
+
+function scheduleDebouncedReadingSave(automatic: boolean): void {
+    // R60 Q-F01: Preserve origin through the 200 ms debounce timer. A genuine user scroll/zoom
+    // upgrades any queued automatic save to user-initiated, whereas a subsequent programmatic
+    // scroll or restore zoom never downgrades an already-pending user save.
+    if (saveTimer === undefined) {
+        pendingDebouncedSaveAutomatic = automatic;
+    } else if (!automatic) {
+        pendingDebouncedSaveAutomatic = false;
+    }
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+        const isAuto = pendingDebouncedSaveAutomatic;
+        saveTimer = undefined;
+        pendingDebouncedSaveAutomatic = true;
+        saveReadingState(isAuto ? { automatic: true } : undefined);
+    }, 200);
+}
+
 const onReadingWindowScroll = () => {
+    let scrollIsAutomatic = restoring || resyncing;
     if (!restoring && !resyncing) {
         const expected = expectedProgrammaticScroll;
         const matchesProgrammatic = expected !== null
@@ -664,6 +685,9 @@ const onReadingWindowScroll = () => {
                 || (Math.abs(window.scrollY - expected.top) <= 0.5 && Math.abs(window.scrollX - expected.left) <= 0.5)
                 || (Math.abs(window.scrollY - expected.requestedTop) <= 0.5 && Math.abs(window.scrollX - expected.requestedLeft) <= 0.5)
             );
+        if (matchesProgrammatic) {
+            scrollIsAutomatic = true;
+        }
         if (matchesProgrammatic && expected?.allowUntilUserInput) {
             if (renderDomCommitted) {
                 committedScrollY = window.scrollY;
@@ -693,21 +717,29 @@ const onReadingWindowScroll = () => {
                     if (renderDomCommitted) {
                         if (Math.abs(window.scrollY - committedScrollY) > 1 || Math.abs(window.scrollX - committedScrollX) > 1) {
                             ++readingNavigationRevision;
+                        } else {
+                            scrollIsAutomatic = true;
                         }
                     } else if (preCommitSameDoc) {
                         if (Math.abs(window.scrollY - renderStartScrollY) > 1 || Math.abs(window.scrollX - renderStartScrollX) > 1) {
                             preCommitSameDocScrollMoved = true;
+                        } else {
+                            scrollIsAutomatic = true;
                         }
+                    } else if (window.scrollY === 0 && window.scrollX === 0) {
+                        // Synthetic scroll(0, 0) fired by beginReadingRender's top reset before commit.
+                        scrollIsAutomatic = true;
                     }
                 }
             }
         }
     }
-    clearTimeout(saveTimer);
-    saveTimer=setTimeout(saveReadingState,200);
+    scheduleDebouncedReadingSave(scrollIsAutomatic);
 };
-const onReadingPageHide = () => { saveReadingState(); };
-const onReadingZoomChanged = () => { clearTimeout(saveTimer); saveTimer=setTimeout(saveReadingState,200); };
+const onReadingPageHide = () => { saveReadingState({ automatic: true }); };
+const onReadingZoomChanged = () => {
+    scheduleDebouncedReadingSave(isLastReadingZoomFromRestore());
+};
 const onReadingDocumentKeyDown = (event: KeyboardEvent) => {
     if (
         expectedProgrammaticScroll?.allowUntilUserInput
@@ -747,6 +779,7 @@ const disposeReadingStateListeners = () => {
     document.removeEventListener('keydown', onReadingDocumentKeyDown);
     clearTimeout(saveTimer);
     saveTimer = undefined;
+    pendingDebouncedSaveAutomatic = true;
     clearProgrammaticFindScrollTimer();
     clearScheduledScrollFrames();
     if (docStore[READING_STATE_DISPOSE_KEY] === disposeReadingStateListeners) {
@@ -771,13 +804,26 @@ export function beginReadingRender(
     if (!sameDocument) {
         cancelPendingReadingFrames();
         cancelPendingReadingZoom();
+        clearTimeout(saveTimer);
+        saveTimer = undefined;
+        pendingDebouncedSaveAutomatic = true;
         renderAnchor = undefined;
         renderStartZoomRev = getReadingZoomRevision();
         renderStartHadQueuedZoom = false;
         renderStartNavigationRev = readingNavigationRevision;
         history = []; cursor = -1;
         localHistoryFallback = false;
+        documentId = nextId || '';
+        localDocumentIdentity = nextLocalId;
         if ((nextId || hadPriorDocument) && !options?.preserveScroll) {
+            expectedProgrammaticScroll = {
+                epoch: readingEpoch,
+                docId: documentId,
+                top: 0,
+                left: 0,
+                requestedTop: 0,
+                requestedLeft: 0,
+            };
             window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
         }
         if (!nativeHistory) updateNavigation();
@@ -803,6 +849,9 @@ export function beginReadingRender(
 export function resetReadingHistory(): void {
     cancelPendingReadingFrames();
     cancelPendingReadingZoom();
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    pendingDebouncedSaveAutomatic = true;
     documentId = '';
     committedDocumentId = '';
     localDocumentIdentity = '';
@@ -890,6 +939,11 @@ export function finishReadingRender(
         // anchor scrolling so fresh documents always open at the top (H14-11, W15-18).
         setReadingZoom(initialZoom, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
         appliedZoom = true;
+    }
+    if (saveTimer !== undefined && pendingDebouncedSaveAutomatic) {
+        clearTimeout(saveTimer);
+        saveTimer = undefined;
+        pendingDebouncedSaveAutomatic = true;
     }
     installNavigation(); saveReadingState({ automatic: true });
     return { restoredPosition, appliedZoom };

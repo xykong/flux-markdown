@@ -96,8 +96,10 @@ function normalizeSVGAnchors(fragment: DocumentFragment): void {
 /**
  * Validates inline document SVG `<use>` references strictly to unambiguous, cycle-free local
  * geometry defined inside the same enclosing `<svg>` root (W13-06). Never allows external URLs.
+ * Returns true if any `<use>` element was dropped due to a missing, ambiguous, cyclic, or external target.
  */
-function validateLocalSVGUseReferences(fragment: DocumentFragment): void {
+function validateLocalSVGUseReferences(fragment: DocumentFragment): boolean {
+    let removedAny = false;
     const svgs = Array.from(fragment.querySelectorAll('svg'));
     for (const svg of svgs) {
         if (svg.parentElement?.closest('svg')) continue;
@@ -121,16 +123,19 @@ function validateLocalSVGUseReferences(fragment: DocumentFragment): void {
                 .map(attr => attr.value);
             if (!rawHref || !/^#[^\s#]+$/.test(rawHref) || allHrefs.some(v => !/^#[^\s#]+$/.test(v))) {
                 node.remove();
+                removedAny = true;
                 continue;
             }
             const targetId = rawHref.slice(1);
             if (idCounts.get(targetId) !== 1) {
                 node.remove();
+                removedAny = true;
                 continue;
             }
             const target = byId.get(targetId);
             if (!target || target === node || target.contains(node)) {
                 node.remove();
+                removedAny = true;
                 continue;
             }
             // Reject cyclic or overly deep `<use>` chains inside the SVG.
@@ -152,6 +157,7 @@ function validateLocalSVGUseReferences(fragment: DocumentFragment): void {
             }
             if (!validChain || (current && current.localName.toLowerCase() === 'use')) {
                 node.remove();
+                removedAny = true;
                 continue;
             }
             // Normalize validated reference onto standard `href` and strip legacy `xlink:href`.
@@ -162,8 +168,111 @@ function validateLocalSVGUseReferences(fragment: DocumentFragment): void {
     }
     // Remove any orphaned `<use>` outside `<svg>`.
     fragment.querySelectorAll('use').forEach(node => {
-        if (!node.closest('svg')) node.remove();
+        if (!node.closest('svg')) {
+            node.remove();
+            removedAny = true;
+        }
     });
+    return removedAny;
+}
+
+const SVG_URL_REF_ATTRS = [
+    'fill', 'stroke', 'clip-path', 'mask', 'filter',
+    'marker-start', 'marker-mid', 'marker-end', 'shape-inside', 'offset-path',
+];
+
+let domClobberProbeForm: HTMLFormElement | null | undefined;
+let svgSafeIdCounter = 0;
+
+function isDomClobberingSVGId(id: string): boolean {
+    if (!id || typeof document === 'undefined') return false;
+    if (domClobberProbeForm === undefined) {
+        domClobberProbeForm = typeof document.createElement === 'function' ? document.createElement('form') : null;
+    }
+    return (id in document) || (domClobberProbeForm !== null && id in domClobberProbeForm);
+}
+
+function rewriteUrlFragments(value: string, renameMap: ReadonlyMap<string, string>): string {
+    return value.replace(/url\(\s*(['"]?)#([^\s)'"]+)\1\s*\)/gi, (match, quote: string, id: string) => {
+        const mapped = renameMap.get(id);
+        return mapped ? `url(${quote}#${mapped}${quote})` : match;
+    });
+}
+
+/**
+ * Renames unique SVG-local IDs that collide with DOMPurify's DOM-clobbering blocklist (such as
+ * `id="title"` or `id="body"`) to safe, collision-free local IDs and updates matching in-SVG
+ * `href`/`xlink:href` and `url(#...)` references before DOMPurify runs (R60 W-F03).
+ */
+function rewriteClobberingLocalSVGIds(root: ParentNode, viewIdMap?: Map<string, string>): boolean {
+    let rewritten = false;
+    const svgs = Array.from(root.querySelectorAll('svg'));
+    for (const svg of svgs) {
+        if (svg.parentElement?.closest('svg')) continue;
+        const idCounts = new Map<string, number>();
+        const existingIds = new Set<string>();
+        const elementsById = new Map<string, Element>();
+        svg.querySelectorAll('[id]').forEach(el => {
+            const id = el.getAttribute('id');
+            if (!id) return;
+            existingIds.add(id);
+            idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+            elementsById.set(id, el);
+        });
+        const renameMap = new Map<string, string>();
+        for (const [id, count] of idCounts) {
+            if (count !== 1 || !isDomClobberingSVGId(id)) continue;
+            let candidate = `flux-svg-id-${++svgSafeIdCounter}`;
+            while (existingIds.has(candidate) || isDomClobberingSVGId(candidate)) {
+                candidate = `flux-svg-id-${++svgSafeIdCounter}`;
+            }
+            existingIds.add(candidate);
+            renameMap.set(id, candidate);
+            const targetEl = elementsById.get(id)!;
+            targetEl.setAttribute('id', candidate);
+            if (viewIdMap && targetEl.localName.toLowerCase() === 'view') {
+                viewIdMap.set(id, candidate);
+            }
+        }
+        if (renameMap.size === 0) continue;
+        rewritten = true;
+        const allNodes = [svg, ...Array.from(svg.querySelectorAll('*'))];
+        for (const el of allNodes) {
+            for (const attr of Array.from(el.attributes)) {
+                const lname = attr.localName.toLowerCase();
+                if (lname === 'href') {
+                    const val = attr.value.trim();
+                    if (val.startsWith('#') && val.length > 1) {
+                        const mapped = renameMap.get(val.slice(1));
+                        if (mapped) {
+                            if (attr.namespaceURI === XLINK_NS) {
+                                el.setAttributeNS(XLINK_NS, attr.name, `#${mapped}`);
+                            } else {
+                                el.setAttribute(attr.name, `#${mapped}`);
+                            }
+                        }
+                    }
+                } else if (lname === 'style' || SVG_URL_REF_ATTRS.includes(lname)) {
+                    if (attr.value.includes('#')) {
+                        const updated = rewriteUrlFragments(attr.value, renameMap);
+                        if (updated !== attr.value) {
+                            el.setAttribute(attr.name, updated);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return rewritten;
+}
+
+function preprocessSVGClobberingIdsInHTML(html: string): string {
+    if (typeof document === 'undefined' || !/<svg\b/i.test(html) || !/\bid\s*=/i.test(html)) {
+        return html;
+    }
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    return rewriteClobberingLocalSVGIds(tpl.content) ? tpl.innerHTML : html;
 }
 
 const documentPolicy = {
@@ -242,12 +351,13 @@ export function sanitizeDocumentHTML(html: string): string {
 
 /** Keep nodes inert until mathematical inputs have been extracted. */
 export function sanitizeDocumentFragment(html: string): DocumentFragment {
+    const safeInput = preprocessSVGClobberingIdsInHTML(html);
     ensureDocumentSrcsetHook();
     invalidSrcsetNodes = new WeakSet<Element>();
     documentSrcsetHookDepth++;
     let fragment: DocumentFragment;
     try {
-        fragment = DOMPurify.sanitize(html, { ...documentPolicy, RETURN_DOM_FRAGMENT: true }) ?? document.createDocumentFragment();
+        fragment = DOMPurify.sanitize(safeInput, { ...documentPolicy, RETURN_DOM_FRAGMENT: true }) ?? document.createDocumentFragment();
     } finally {
         documentSrcsetHookDepth--;
     }
@@ -259,22 +369,55 @@ export function sanitizeDocumentFragment(html: string): DocumentFragment {
     return fragment;
 }
 
+const diagramPolicy = {
+    USE_PROFILES: { html: true, svg: true, svgFilters: true, mathMl: true },
+    ADD_TAGS: ['foreignobject', 'use'],
+    HTML_INTEGRATION_POINTS: { foreignobject: true, 'annotation-xml': true },
+    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'base', 'link', 'meta'],
+    FORBID_ATTR: ['srcdoc', 'autofocus', 'data-flux-ui-control'],
+    RETURN_DOM_FRAGMENT: true as const,
+};
+
+/**
+ * Sanitizes a detached XML SVG document (such as an embedded `data:image/svg+xml` image),
+ * rewriting DOM-clobbering local IDs cleanly before DOMPurify and verifying that no required
+ * local `<use>` reference lost its target afterward (R60 W-F03).
+ */
+export function sanitizeDetachedSVGDocument(xml: string): {
+    svg: SVGSVGElement;
+    viewIdMap: Map<string, string>;
+    lostUseTargets: boolean;
+} | null {
+    const xmlDoc = new DOMParser().parseFromString(xml, 'image/svg+xml');
+    if (xmlDoc.querySelector('parsererror') || xmlDoc.documentElement.localName !== 'svg') {
+        return null;
+    }
+    const viewIdMap = new Map<string, string>();
+    const preUseCount = xmlDoc.querySelectorAll('use').length;
+    rewriteClobberingLocalSVGIds(xmlDoc, viewIdMap);
+    const serialized = new XMLSerializer().serializeToString(xmlDoc.documentElement);
+    const fragment = DOMPurify.sanitize(serialized, diagramPolicy) ?? document.createDocumentFragment();
+    const removedInvalidUse = validateLocalSVGUseReferences(fragment);
+    normalizeSVGAnchors(fragment);
+    const rootSvg = fragment.firstElementChild?.localName === 'svg'
+        ? fragment.firstElementChild
+        : fragment.querySelector('svg');
+    if (!rootSvg || rootSvg.localName !== 'svg') return null;
+    const postUseCount = rootSvg.querySelectorAll('use').length;
+    return {
+        svg: rootSvg as unknown as SVGSVGElement,
+        viewIdMap,
+        lostUseTargets: removedInvalidUse || (preUseCount > 0 && postUseCount < preUseCount),
+    };
+}
+
 /** Diagram engines also embed user-provided links; sanitize their SVG output into a live DOM fragment (W18-12). */
 export function sanitizeDiagramFragment(html: string): DocumentFragment {
-    const fragment = DOMPurify.sanitize(html, {
-        USE_PROFILES: { html: true, svg: true, svgFilters: true, mathMl: true },
-        ADD_TAGS: ['foreignobject', 'use'],
-        HTML_INTEGRATION_POINTS: { foreignobject: true, 'annotation-xml': true },
-        FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'base', 'link', 'meta'],
-        FORBID_ATTR: ['srcdoc', 'autofocus', 'data-flux-ui-control'],
-        RETURN_DOM_FRAGMENT: true,
-    }) ?? document.createDocumentFragment();
+    const safeInput = preprocessSVGClobberingIdsInHTML(html);
+    const fragment = DOMPurify.sanitize(safeInput, diagramPolicy) ?? document.createDocumentFragment();
     // Typst represents glyphs with local SVG use references. Never permit use
-    // to load external SVG content even when other diagram links use https.
-    fragment.querySelectorAll('use').forEach(node => {
-        const references = Array.from(node.attributes).filter(attr => attr.localName === 'href').map(attr => attr.value);
-        if (references.length === 0 || references.some(href => !/^#[^\s]+$/.test(href))) node.remove();
-    });
+    // to load external SVG content or unresolved targets even when other links use https.
+    validateLocalSVGUseReferences(fragment);
     normalizeSVGAnchors(fragment);
     return fragment;
 }
