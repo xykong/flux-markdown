@@ -1146,18 +1146,18 @@ PY_PRINT_SUMMARY
 TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
 LATEST_FILE="$RESULTS_DIR/ql-bench-latest.json"
 
-OUT_FILE=$(python3 - "$RESULTS_DIR" "$TIMESTAMP" "$LATEST_FILE" "$WARMUP_RUNS" "$BENCH_RUNS" "$COLD_WARMUP_RUNS" "$COLD_BENCH_RUNS" "${fixture_row_files[@]}" <<'PYEOF'
+OUT_FILE=$(QL_BENCH_WARMUP_RUNS="$WARMUP_RUNS" QL_BENCH_COLD_WARMUP_RUNS="$COLD_WARMUP_RUNS" QL_BENCH_COLD_BENCH_RUNS="$COLD_BENCH_RUNS" python3 - "$RESULTS_DIR" "$TIMESTAMP" "$LATEST_FILE" "$BENCH_RUNS" "${fixture_row_files[@]}" <<'PYEOF'
 import datetime, errno, json, os, secrets, sys, tempfile
 from pathlib import Path
 
 results_dir = Path(sys.argv[1])
 ts = sys.argv[2]
 latest_file = Path(sys.argv[3])
-warmup_runs = int(sys.argv[4])
-expected_warm_runs = int(sys.argv[5])
-cold_warmup_runs = int(sys.argv[6])
-expected_cold_runs = int(sys.argv[7])
-row_files = sys.argv[8:]
+expected_warm_runs = int(sys.argv[4])
+warmup_runs = int(os.environ.get("QL_BENCH_WARMUP_RUNS", "3"))
+cold_warmup_runs = int(os.environ.get("QL_BENCH_COLD_WARMUP_RUNS", "3"))
+expected_cold_runs = int(os.environ.get("QL_BENCH_COLD_BENCH_RUNS", str(expected_warm_runs)))
+row_files = sys.argv[5:]
 results = []
 seen_fixtures = set()
 for rf in row_files:

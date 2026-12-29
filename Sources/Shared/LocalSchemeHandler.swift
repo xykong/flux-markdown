@@ -903,7 +903,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         let pool = self.physicalPoolForTesting
         let capturedHandlerID = self.handlerID
 
-        let runPhysicalRead: () -> Void = { [weak self] in
+        let runPhysicalRead: () -> Void = { [weak self, pool] in
             // Arm a pool-level stall watchdog bound strictly to `effectiveTimeout` so a physical
             // read that stays hung in kernel I/O even after handler invalidation or `stop()` still
             // transitions into bounded stalled quarantine without breaking the 5-worker active
