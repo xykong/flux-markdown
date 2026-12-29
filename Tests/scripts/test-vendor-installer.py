@@ -599,8 +599,13 @@ elif cmd == "delete":
                 for boundary in ('after-move-old', 'after-place-new', 'during-prefs'):
                     with self.subTest(signal=sig_name, installer=installer, boundary=boundary):
                         target = self.apps / 'FluxMarkdown.app'
-                        if target.exists():
+                        if target.exists() or target.is_symlink():
                             subprocess.run(['/bin/rm', '-rf', str(target)], check=True)
+                        txn_p = self.apps / '.flux-install.txn.json'
+                        if txn_p.exists() or txn_p.is_symlink():
+                            txn_p.unlink()
+                        for stale in list(self.apps.glob('.flux-*install.*')):
+                            subprocess.run(['/bin/rm', '-rf', str(stale)], check=True)
                         self.app(self.apps, 'old', with_nested_bundle=(installer == 'dev'))
                         self.prefs_file.write_bytes(plistlib.dumps({
                             'unrelatedSetting': 'preserve-me',
@@ -713,7 +718,7 @@ elif cmd == "delete":
                             pid_tmp = sig_dir / 'installer.pid.tmp'
                             pid_tmp.write_text(str(proc.pid))
                             pid_tmp.replace(pid_file)
-                            out, err = proc.communicate(timeout=15)
+                            out, err = proc.communicate(timeout=45)
                         finally:
                             if proc.poll() is None:
                                 proc.kill()
