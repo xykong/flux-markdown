@@ -18,7 +18,9 @@ converter.use(gfm);
 const FLUX_MARKDOWN_ESCAPES: ReadonlyArray<readonly [RegExp, string]> = [
     [/\\/g, '\\\\'],
     [/\*/g, '\\*'],
-    [/^-/gm, '\\-'],
+    // R59 W-F14: Escape only a single leading hyphen here; multi-hyphen runs (`--verbose`, `---`)
+    // are escaped once by the single-pass `/--+/g` rule below without double-escaping.
+    [/^-(?!-)/gm, '\\-'],
     [/^(#{1,6})(?=[ \t]|$)/gm, '\\$1'],
     [/`/g, '\\`'],
     [/\[/g, '\\['],

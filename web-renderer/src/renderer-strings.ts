@@ -19,6 +19,10 @@ export type RendererLabels = {
     diagramThemeRefreshError: string;
     mermaidSyntaxError: string;
     mermaidErrorGuidance: string;
+    mermaidTimeoutError: string;
+    mermaidTimeoutGuidance: string;
+    mermaidRenderError: string;
+    mermaidRenderErrorGuidance: string;
     mermaidSizeLimitError: string;
     mermaidSizeLimitGuidance: string;
     diagramActionFailed: string;
@@ -54,6 +58,8 @@ export type RendererLabels = {
     mathOutputGuidance: string;
     mathModuleUnavailable: string;
     mathModuleUnavailableGuidance: string;
+    mathTimeoutError: string;
+    mathTimeoutGuidance: string;
     diffDeleted: string;
     linkOpenFailed: string;
     missingSectionTarget: string;
@@ -83,6 +89,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramThemeRefreshError: '⚠️ Diagram could not refresh for the current theme',
         mermaidSyntaxError: '⚠️ Mermaid Syntax Error',
         mermaidErrorGuidance: 'This Mermaid diagram could not be rendered. Check the diagram syntax in the source or open Technical Details.',
+        mermaidTimeoutError: '⚠️ Mermaid Rendering Timed Out',
+        mermaidTimeoutGuidance: 'This Mermaid diagram did not finish rendering in time. Try again or reload the preview, or open Technical Details.',
+        mermaidRenderError: '⚠️ Mermaid Render Error',
+        mermaidRenderErrorGuidance: 'This Mermaid diagram could not be rendered. Try reloading the preview or open Technical Details.',
         mermaidSizeLimitError: '⚠️ Mermaid Diagram Exceeds Size Limit',
         mermaidSizeLimitGuidance: 'This diagram exceeds Mermaid’s 50,000-character limit. Split it into smaller diagrams to preview or export it.',
         diagramActionFailed: 'Could not complete the diagram action.',
@@ -116,6 +126,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathOutputGuidance: 'This formula could not be rendered and blocks export. Check for unclosed delimiters or unsupported markup in the source.',
         mathModuleUnavailable: '⚠️ Math renderer unavailable',
         mathModuleUnavailableGuidance: 'Could not initialize the math renderer. Try again or reload the preview; export is unavailable until this formula renders.',
+        mathTimeoutError: '⚠️ Math rendering timed out',
+        mathTimeoutGuidance: 'This formula did not finish rendering in time. Try again or reload the preview; export is unavailable until this formula renders.',
         diffDeleted: 'deleted',
         linkOpenFailed: 'Could not open this link.',
         missingSectionTarget: 'Section not found in this document.',
@@ -143,6 +155,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramThemeRefreshError: '⚠️ 图表未能随当前主题刷新',
         mermaidSyntaxError: '⚠️ Mermaid 语法错误',
         mermaidErrorGuidance: '无法渲染此 Mermaid 图表。请检查源码中的图表语法，或展开“技术详情”查看具体原因。',
+        mermaidTimeoutError: '⚠️ Mermaid 渲染超时',
+        mermaidTimeoutGuidance: '此 Mermaid 图表未能在规定时间内完成渲染。请重试或重新加载预览，或展开“技术详情”查看原因。',
+        mermaidRenderError: '⚠️ Mermaid 渲染错误',
+        mermaidRenderErrorGuidance: '无法渲染此 Mermaid 图表。请尝试重新加载预览，或展开“技术详情”查看具体原因。',
         mermaidSizeLimitError: '⚠️ Mermaid 图表超过大小限制',
         mermaidSizeLimitGuidance: '此图表超过了 Mermaid 的 50,000 字符上限。请将其拆分为更小的图表后再预览或导出。',
         diagramActionFailed: '无法完成图表操作。',
@@ -176,6 +192,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathOutputGuidance: '无法完成此数学公式的渲染，且当前会阻止导出。请检查源码中是否存在未闭合的分隔符或不受支持的标记。',
         mathModuleUnavailable: '⚠️ 数学公式渲染模块不可用',
         mathModuleUnavailableGuidance: '无法初始化数学公式渲染模块。请重试或重新加载预览；在该公式成功渲染前暂无法导出。',
+        mathTimeoutError: '⚠️ 数学公式渲染超时',
+        mathTimeoutGuidance: '此数学公式未能在规定时间内完成渲染。请重试或重新加载预览；在该公式成功渲染前暂无法导出。',
         diffDeleted: '已删除',
         linkOpenFailed: '无法打开此链接。',
         missingSectionTarget: '文档中未找到此章节。',
@@ -203,6 +221,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramThemeRefreshError: '⚠️ Diagramm konnte für das aktuelle Design nicht aktualisiert werden',
         mermaidSyntaxError: '⚠️ Mermaid-Syntaxfehler',
         mermaidErrorGuidance: 'Dieses Mermaid-Diagramm konnte nicht gerendert werden. Prüfe die Diagrammsyntax in der Quelle oder öffne „Technische Details“.',
+        mermaidTimeoutError: '⚠️ Zeitüberschreitung beim Mermaid-Rendering',
+        mermaidTimeoutGuidance: 'Dieses Mermaid-Diagramm konnte nicht rechtzeitig gerendert werden. Versuche es erneut, lade die Vorschau neu oder öffne „Technische Details“.',
+        mermaidRenderError: '⚠️ Mermaid-Renderfehler',
+        mermaidRenderErrorGuidance: 'Dieses Mermaid-Diagramm konnte nicht gerendert werden. Lade die Vorschau neu oder öffne „Technische Details“.',
         mermaidSizeLimitError: '⚠️ Mermaid-Diagramm überschreitet das Größenlimit',
         mermaidSizeLimitGuidance: 'Dieses Diagramm überschreitet das Limit von 50.000 Zeichen in Mermaid. Teile es in kleinere Diagramme auf.',
         diagramActionFailed: 'Die Diagrammaktion konnte nicht abgeschlossen werden.',
@@ -236,6 +258,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathOutputGuidance: 'Diese Formel konnte nicht gerendert werden und blockiert den Export. Prüfe die Quelle auf nicht geschlossene Begrenzer oder nicht unterstütztes Markup.',
         mathModuleUnavailable: '⚠️ Formel-Renderer nicht verfügbar',
         mathModuleUnavailableGuidance: 'Der Formel-Renderer konnte nicht initialisiert werden. Versuche es erneut oder lade die Vorschau neu; der Export ist erst nach dem Rendern verfügbar.',
+        mathTimeoutError: '⚠️ Zeitüberschreitung beim Formel-Rendering',
+        mathTimeoutGuidance: 'Diese Formel konnte nicht rechtzeitig gerendert werden. Versuche es erneut oder lade die Vorschau neu; der Export ist erst nach dem Rendern verfügbar.',
         diffDeleted: 'gelöscht',
         linkOpenFailed: 'Dieser Link konnte nicht geöffnet werden.',
         missingSectionTarget: 'Abschnitt wurde in diesem Dokument nicht gefunden.',
@@ -263,6 +287,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramThemeRefreshError: '⚠️ Le diagramme n’a pas pu être actualisé pour le thème actuel',
         mermaidSyntaxError: '⚠️ Erreur de syntaxe Mermaid',
         mermaidErrorGuidance: 'Impossible d’afficher ce diagramme Mermaid. Vérifiez sa syntaxe dans la source ou ouvrez « Détails techniques ».',
+        mermaidTimeoutError: '⚠️ Délai d’affichage Mermaid dépassé',
+        mermaidTimeoutGuidance: 'Ce diagramme Mermaid n’a pas terminé son rendu à temps. Réessayez, rechargez l’aperçu ou ouvrez « Détails techniques ».',
+        mermaidRenderError: '⚠️ Erreur de rendu Mermaid',
+        mermaidRenderErrorGuidance: 'Impossible d’afficher ce diagramme Mermaid. Essayez de recharger l’aperçu ou ouvrez « Détails techniques ».',
         mermaidSizeLimitError: '⚠️ Le diagramme Mermaid dépasse la limite de taille',
         mermaidSizeLimitGuidance: 'Ce diagramme dépasse la limite de 50 000 caractères de Mermaid. Divisez-le en diagrammes plus petits.',
         diagramActionFailed: 'Impossible de terminer l’action sur le diagramme.',
@@ -296,6 +324,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathOutputGuidance: 'Impossible de rendre cette formule ; l’exportation est bloquée. Vérifiez les délimiteurs non fermés ou le balisage non pris en charge dans la source.',
         mathModuleUnavailable: '⚠️ Module de rendu mathématique indisponible',
         mathModuleUnavailableGuidance: 'Impossible d’initialiser le moteur de rendu mathématique. Réessayez ou rechargez l’aperçu ; l’exportation est indisponible tant que cette formule n’est pas affichée.',
+        mathTimeoutError: '⚠️ Délai de rendu mathématique dépassé',
+        mathTimeoutGuidance: 'Cette formule n’a pas terminé son rendu à temps. Réessayez ou rechargez l’aperçu ; l’exportation est indisponible tant que cette formule n’est pas affichée.',
         diffDeleted: 'supprimé',
         linkOpenFailed: 'Impossible d’ouvrir ce lien.',
         missingSectionTarget: 'Section introuvable dans ce document.',
@@ -323,6 +353,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramThemeRefreshError: '⚠️ El diagrama no pudo actualizarse para el tema actual',
         mermaidSyntaxError: '⚠️ Error de sintaxis de Mermaid',
         mermaidErrorGuidance: 'No se pudo renderizar este diagrama de Mermaid. Revisa la sintaxis en el origen o abre «Detalles técnicos».',
+        mermaidTimeoutError: '⚠️ Tiempo agotado al renderizar Mermaid',
+        mermaidTimeoutGuidance: 'Este diagrama de Mermaid no terminó de renderizarse a tiempo. Inténtalo de nuevo, recarga la vista previa o abre «Detalles técnicos».',
+        mermaidRenderError: '⚠️ Error de renderizado de Mermaid',
+        mermaidRenderErrorGuidance: 'No se pudo renderizar este diagrama de Mermaid. Intenta recargar la vista previa o abre «Detalles técnicos».',
         mermaidSizeLimitError: '⚠️ El diagrama de Mermaid supera el límite de tamaño',
         mermaidSizeLimitGuidance: 'Este diagrama supera el límite de 50 000 caracteres de Mermaid. Divídelo en diagramas más pequeños.',
         diagramActionFailed: 'No se pudo completar la acción del diagrama.',
@@ -356,6 +390,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathOutputGuidance: 'No se pudo renderizar esta fórmula y bloquea la exportación. Revisa si hay delimitadores sin cerrar o marcado no compatible en el origen.',
         mathModuleUnavailable: '⚠️ Renderizador matemático no disponible',
         mathModuleUnavailableGuidance: 'No se pudo inicializar el renderizador matemático. Inténtalo de nuevo o recarga la vista previa; la exportación no estará disponible hasta que esta fórmula se renderice.',
+        mathTimeoutError: '⚠️ Tiempo agotado al renderizar la fórmula',
+        mathTimeoutGuidance: 'Esta fórmula no terminó de renderizarse a tiempo. Inténtalo de nuevo o recarga la vista previa; la exportación no estará disponible hasta que esta fórmula se renderice.',
         diffDeleted: 'eliminado',
         linkOpenFailed: 'No se pudo abrir este enlace.',
         missingSectionTarget: 'No se encontró esa sección en este documento.',
@@ -383,6 +419,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         diagramThemeRefreshError: '⚠️ تعذر تحديث المخطط للسمة الحالية',
         mermaidSyntaxError: '⚠️ خطأ في صياغة Mermaid',
         mermaidErrorGuidance: 'تعذر عرض مخطط Mermaid هذا. راجع صياغة المخطط في المصدر أو افتح «التفاصيل التقنية».',
+        mermaidTimeoutError: '⚠️ انتهت مهلة عرض مخطط Mermaid',
+        mermaidTimeoutGuidance: 'لم يكتمل عرض مخطط Mermaid هذا في الوقت المحدد. أعد المحاولة أو أعد تحميل المعاينة أو افتح «التفاصيل التقنية».',
+        mermaidRenderError: '⚠️ خطأ في عرض Mermaid',
+        mermaidRenderErrorGuidance: 'تعذر عرض مخطط Mermaid هذا. جرّب إعادة تحميل المعاينة أو افتح «التفاصيل التقنية».',
         mermaidSizeLimitError: '⚠️ مخطط Mermaid يتجاوز حد الحجم',
         mermaidSizeLimitGuidance: 'يتجاوز هذا المخطط حد Mermaid البالغ 50,000 حرف. قسّمه إلى مخططات أصغر للمعاينة أو التصدير.',
         diagramActionFailed: 'تعذر إكمال إجراء المخطط.',
@@ -416,6 +456,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathOutputGuidance: 'تعذر عرض هذه الصيغة مما يمنع التصدير. تحقق من عدم وجود محددات غير مغلقة أو ترميز غير مدعوم في المصدر.',
         mathModuleUnavailable: '⚠️ وحدة عرض الصيغ الرياضية غير متاحة',
         mathModuleUnavailableGuidance: 'تعذر تهيئة وحدة عرض الصيغ الرياضية. أعد المحاولة أو أعد تحميل المعاينة؛ التصدير غير متاح حتى يكتمل عرض هذه الصيغة.',
+        mathTimeoutError: '⚠️ انتهت مهلة عرض الصيغة الرياضية',
+        mathTimeoutGuidance: 'لم يكتمل عرض هذه الصيغة في الوقت المحدد. أعد المحاولة أو أعد تحميل المعاينة؛ التصدير غير متاح حتى يكتمل عرض هذه الصيغة.',
         diffDeleted: 'محذوف',
         linkOpenFailed: 'تعذر فتح هذا الرابط.',
         missingSectionTarget: 'لم يتم العثور على هذا القسم في المستند.',

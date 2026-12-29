@@ -66,6 +66,33 @@ class MermaidCancelledError extends Error {
     }
 }
 
+class MermaidTimeoutError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'MermaidTimeoutError';
+    }
+}
+
+function isMermaidSyntaxFailureMessage(message: string): boolean {
+    return /parse\s*error|syntax\s*error|lexical\s*error|unexpected\s+token|no\s+diagram\s+type|unknown\s+diagram|expecting\s+'/i.test(message);
+}
+
+/**
+ * R59 W-F05: Excludes time spent paused waiting for a Quick Look text selection/copy to end
+ * from a diagram engine's shared render budget while keeping one cumulative engine work limit.
+ */
+async function waitForSafeTargetsCommitExcludingBudget(
+    getTargets: () => HTMLElement[],
+    isStillActive: () => boolean,
+    extendDeadline: (pausedMs: number) => void
+): Promise<boolean> {
+    const waitStarted = Date.now();
+    const ok = await waitForSafeTargetsCommit(getTargets, isStillActive);
+    const pausedMs = Date.now() - waitStarted;
+    if (pausedMs > 0) extendDeadline(pausedMs);
+    return ok;
+}
+
 function raceWithMermaidDeadline<T>(
     operation: () => Promise<T>,
     isStillActive: () => boolean,
@@ -76,7 +103,7 @@ function raceWithMermaidDeadline<T>(
         return Promise.reject(new MermaidCancelledError());
     }
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        return Promise.reject(new Error('Mermaid render timed out'));
+        return Promise.reject(new MermaidTimeoutError('Mermaid render timed out'));
     }
     let opPromise: Promise<T>;
     try {
@@ -115,7 +142,7 @@ function raceWithMermaidDeadline<T>(
             signal.addEventListener('abort', onAbort, { once: true });
         }
         timer = setTimeout(() => {
-            fail(new Error(`Mermaid render timed out after ${Math.round(timeoutMs)}ms`));
+            fail(new MermaidTimeoutError(`Mermaid render timed out after ${Math.round(timeoutMs)}ms`));
         }, timeoutMs);
         livenessPoll = setInterval(() => {
             if (!settled && (!isStillActive() || signal?.aborted)) {
@@ -1404,7 +1431,8 @@ export async function renderMermaidDiagrams(
 
     const signal = options?.signal;
     const totalBudgetMs = options?.timeoutMs ?? defaultMermaidTimeoutMs;
-    const deadlineAt = Date.now() + Math.max(1, totalBudgetMs);
+    let deadlineAt = Date.now() + Math.max(1, totalBudgetMs);
+    const extendMermaidDeadline = (pausedMs: number) => { deadlineAt += pausedMs; };
     const isStillActive = () => isCurrent() && !signal?.aborted;
     if (!isStillActive()) return;
 
@@ -1482,7 +1510,7 @@ export async function renderMermaidDiagrams(
             rememberDiagramSource(div, 'mermaid', code);
             const targetHost = div as HTMLElement;
             if (katexCssFailed && code.includes('$$')) {
-                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isStillActive)) return;
+                if (protectSelection && !await waitForSafeTargetsCommitExcludingBudget(() => [targetHost], isStillActive, extendMermaidDeadline)) return;
                 if (!isStillActive() || !div.isConnected) continue;
                 div.classList.add('mermaid-error', 'module-load-error');
                 markRendererOwned(div, 'error-node');
@@ -1496,7 +1524,7 @@ export async function renderMermaidDiagrams(
             try {
                 const remainingMs = deadlineAt - Date.now();
                 if (remainingMs <= 0) {
-                    throw new Error(`Mermaid render timed out after ${Math.round(totalBudgetMs)}ms`);
+                    throw new MermaidTimeoutError(`Mermaid render timed out after ${Math.round(totalBudgetMs)}ms`);
                 }
                 const { svg } = await raceWithMermaidDeadline(
                     () => mermaid.render(svgRenderId, processedCode),
@@ -1512,7 +1540,7 @@ export async function renderMermaidDiagrams(
                     throw new Error('Mermaid returned no SVG');
                 }
                 if (isMermaidTextLimitFallbackSVG(verifyTemplate.content, processedCode)) {
-                    if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isStillActive)) return;
+                    if (protectSelection && !await waitForSafeTargetsCommitExcludingBudget(() => [targetHost], isStillActive, extendMermaidDeadline)) return;
                     if (!isStillActive() || !div.isConnected) continue;
                     logToSwift('JS Mermaid text size limit exceeded');
                     const lbl = rendererLabels();
@@ -1531,7 +1559,7 @@ export async function renderMermaidDiagrams(
                     }
                     continue;
                 }
-                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isStillActive)) return;
+                if (protectSelection && !await waitForSafeTargetsCommitExcludingBudget(() => [targetHost], isStillActive, extendMermaidDeadline)) return;
                 if (!isStillActive() || !div.isConnected) continue;
                 ensureUniqueSvgIds(verifyTemplate.content, usedIds, svgRenderId);
                 div.innerHTML = verifyTemplate.innerHTML;
@@ -1541,14 +1569,24 @@ export async function renderMermaidDiagrams(
             } catch (renderErr: unknown) {
                 if (renderErr instanceof MermaidCancelledError || !isStillActive()) return;
                 // Preserve live Quick Look selection/copy on this diagram host even on Mermaid error replacement (W8-12, W23-06).
-                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isStillActive)) return;
+                if (protectSelection && !await waitForSafeTargetsCommitExcludingBudget(() => [targetHost], isStillActive, extendMermaidDeadline)) return;
                 if (!isStillActive() || !div.isConnected) continue;
+                const isTimeout = renderErr instanceof MermaidTimeoutError;
                 const errorMessage = renderErr instanceof Error ? renderErr.message : String(renderErr);
-                logToSwift('JS Mermaid render error');
+                const isSyntax = !isTimeout && isMermaidSyntaxFailureMessage(errorMessage);
+                logToSwift(isTimeout ? 'JS Mermaid render timed out' : 'JS Mermaid render error');
                 const lbl = rendererLabels();
-                div.innerHTML = `<div class="mermaid-error">
-                    <div class="mermaid-error-title">${escapeHtml(lbl.mermaidSyntaxError)}</div>
-                    <p class="mermaid-error-guidance">${escapeHtml(lbl.mermaidErrorGuidance)}</p>
+                const titleText = isTimeout
+                    ? lbl.mermaidTimeoutError
+                    : (isSyntax ? lbl.mermaidSyntaxError : lbl.mermaidRenderError);
+                const guidanceText = isTimeout
+                    ? lbl.mermaidTimeoutGuidance
+                    : (isSyntax ? lbl.mermaidErrorGuidance : lbl.mermaidRenderErrorGuidance);
+                const extraClass = isTimeout ? ' mermaid-timeout-error' : '';
+                const failureAttr = isTimeout ? ' data-mermaid-failure="timeout"' : '';
+                div.innerHTML = `<div class="mermaid-error${extraClass}"${failureAttr}>
+                    <div class="mermaid-error-title">${escapeHtml(titleText)}</div>
+                    <p class="mermaid-error-guidance">${escapeHtml(guidanceText)}</p>
                     <details class="mermaid-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>
                     <pre class="mermaid-error-message">${escapeHtml(errorMessage)}</pre>
                     <pre class="mermaid-error-source">${escapeHtml(code)}</pre></details>
@@ -1792,7 +1830,8 @@ export async function renderVegaDiagrams(
     if (vegaBlocks.length === 0) return;
     const signal = options?.signal;
     const totalBudgetMs = options?.timeoutMs ?? defaultVegaTimeoutMs;
-    const stageDeadline = Date.now() + Math.max(1, totalBudgetMs);
+    let stageDeadline = Date.now() + Math.max(1, totalBudgetMs);
+    const extendVegaDeadline = (pausedMs: number) => { stageDeadline += pausedMs; };
     const loadVega = options?.loadVega ?? (() => import('vega'));
     const loadVegaLite = options?.loadVegaLite ?? (() => import('vega-lite'));
 
@@ -1898,7 +1937,7 @@ export async function renderVegaDiagrams(
                 sharedLoader?.abort();
             }
             if (!isCurrent() || signal?.aborted) return;
-            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], () => isCurrent() && !signal?.aborted)) return;
+            if (protectSelection && outputDiv && !await waitForSafeTargetsCommitExcludingBudget(() => [pre as HTMLElement], () => isCurrent() && !signal?.aborted, extendVegaDeadline)) return;
             if (!isCurrent() || signal?.aborted) return;
             if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
@@ -1922,7 +1961,7 @@ export async function renderVegaDiagrams(
             onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
             if (err instanceof VegaAbortedError || !isCurrent() || signal?.aborted) return;
-            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], () => isCurrent() && !signal?.aborted)) return;
+            if (protectSelection && outputDiv && !await waitForSafeTargetsCommitExcludingBudget(() => [pre as HTMLElement], () => isCurrent() && !signal?.aborted, extendVegaDeadline)) return;
             if (!isCurrent() || signal?.aborted || !pre.isConnected) continue;
             const msg = err instanceof Error ? err.message : String(err);
             logToSwift('[Vega] Render error');
@@ -3147,6 +3186,7 @@ export async function renderGraphvizDiagrams(
             dotOptions?: GraphvizDotOptions,
             execCtx?: { signal?: AbortSignal; timeoutMs: number }
         ) => string | Promise<string>;
+        initialBlockIndex?: number;
     }
 ): Promise<void> {
     const dotBlocks = queryRoots(roots, 'pre.hljs > code.language-dot, pre.hljs > code.language-graphviz').filter(block => {
@@ -3156,12 +3196,14 @@ export async function renderGraphvizDiagrams(
     if (dotBlocks.length === 0) return;
     const signal = options?.signal;
     const totalBudgetMs = options?.timeoutMs ?? GRAPHVIZ_BUDGET.defaultTimeoutMs;
-    const renderDeadline = Date.now() + Math.max(1, totalBudgetMs);
+    let renderDeadline = Date.now() + Math.max(1, totalBudgetMs);
+    const extendGraphvizDeadline = (pausedMs: number) => { renderDeadline += pausedMs; };
     const isStillActive = () => isCurrent() && !signal?.aborted;
+    const initialBlockIndex = Math.max(0, options?.initialBlockIndex ?? 0);
 
     const mountGraphvizError = async (pre: HTMLElement, detailMessage: string): Promise<boolean> => {
         if (!isStillActive()) return false;
-        if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre], isStillActive)) return false;
+        if (protectSelection && outputDiv && !await waitForSafeTargetsCommitExcludingBudget(() => [pre], isStillActive, extendGraphvizDeadline)) return false;
         if (!isStillActive() || !pre.isConnected) return true;
         const lbl = rendererLabels();
         const errDiv = document.createElement('div');
@@ -3194,7 +3236,7 @@ export async function renderGraphvizDiagrams(
             if (!(await mountGraphvizError(pre, lbl.emptyGraphvizSource))) return;
             continue;
         }
-        if (blockIdx >= GRAPHVIZ_BUDGET.maxBlocksPerRender) {
+        if (initialBlockIndex + blockIdx >= GRAPHVIZ_BUDGET.maxBlocksPerRender) {
             logToSwift('[Graphviz] Block count budget exceeded');
             if (!(await mountGraphvizError(pre, `Graphviz diagram exceeds ${GRAPHVIZ_BUDGET.maxBlocksPerRender} diagrams per document budget.`))) return;
             continue;
@@ -3266,7 +3308,7 @@ export async function renderGraphvizDiagrams(
                 svgStr = workerOutcome.svg;
             }
             if (!isStillActive()) return;
-            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isStillActive)) return;
+            if (protectSelection && outputDiv && !await waitForSafeTargetsCommitExcludingBudget(() => [pre as HTMLElement], isStillActive, extendGraphvizDeadline)) return;
             if (!isStillActive()) return;
             if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
@@ -3290,7 +3332,7 @@ export async function renderGraphvizDiagrams(
             if (err instanceof GraphvizCancelledError || !isStillActive()) return;
             if (err instanceof GraphvizModuleLoadError) {
                 logToSwift('[Graphviz] Failed to load module');
-                if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre], isStillActive)) return;
+                if (protectSelection && outputDiv && !await waitForSafeTargetsCommitExcludingBudget(() => [pre], isStillActive, extendGraphvizDeadline)) return;
                 if (!isStillActive() || !pre.isConnected) continue;
                 pre.classList.add('graphviz-error', 'module-load-error');
                 markRendererOwned(pre, 'error-node');
@@ -3367,7 +3409,8 @@ export async function renderTypstDiagrams(
 
     const signal = options?.signal;
     const totalBudgetMs = options?.timeoutMs ?? defaultTypstTimeoutMs;
-    const stageDeadline = Date.now() + Math.max(1, totalBudgetMs);
+    let stageDeadline = Date.now() + Math.max(1, totalBudgetMs);
+    const extendTypstDeadline = (pausedMs: number) => { stageDeadline += pausedMs; };
     const isStillActive = () => isCurrent() && !signal?.aborted;
     if (!isStillActive()) return;
 
@@ -3391,7 +3434,7 @@ export async function renderTypstDiagrams(
                 return host.isConnected ? [host] : [];
             };
             if (!resolved.found) {
-                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isStillActive)) return;
+                if (protectSelection && !await waitForSafeTargetsCommitExcludingBudget(getTypstTarget, isStillActive, extendTypstDeadline)) return;
                 if (!isStillActive() || !placeholder.isConnected) continue;
                 logToSwift('JS Typst source entry missing');
                 const errWrap = document.createElement('div');
@@ -3417,7 +3460,7 @@ export async function renderTypstDiagrams(
                 if (!isStillActive()) return;
                 if (!rendered.trim()) continue;
                 const block = document.createElement('div');
-                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isStillActive)) return;
+                if (protectSelection && !await waitForSafeTargetsCommitExcludingBudget(getTypstTarget, isStillActive, extendTypstDeadline)) return;
                 if (!isStillActive() || !placeholder.isConnected) continue;
                 // WR-17: Reserve document and previously mounted IDs before inserting native Typst
                 // SVGs so shared glyph definitions (e.g. `g6TFdZA4L`) never collide across multiple
@@ -3447,7 +3490,7 @@ export async function renderTypstDiagrams(
                 onDiagramMounted?.(block);
             } catch {
                 if (!isStillActive()) return;
-                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isStillActive)) return;
+                if (protectSelection && !await waitForSafeTargetsCommitExcludingBudget(getTypstTarget, isStillActive, extendTypstDeadline)) return;
                 if (!isStillActive() || !placeholder.isConnected) continue;
                 logToSwift('JS Typst render error');
                 const lbl = rendererLabels();

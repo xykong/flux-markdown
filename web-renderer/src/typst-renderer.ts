@@ -1235,7 +1235,11 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
         return { text, next };
     };
 
-    const parseScriptOperand = (startIdx: number, parentOp: string): { text: string; next: number } => {
+    const parseScriptOperand = (
+        startIdx: number,
+        parentOp: string,
+        filledAtLevel: ReadonlySet<string> = new Set([parentOp])
+    ): { text: string; next: number } => {
         const idx = skipWs(startIdx);
         let base = parseBaseAtom(idx);
         if (!base && isScriptSymbolOperand(tokens[idx])) {
@@ -1256,17 +1260,22 @@ function normalizeTypstScriptsAndFactorials(source: string): string {
             hasAdjacentBang = true;
             cur++;
         }
-        // Attach following scripts; if the SAME script operator repeats (`x^2^3`, `a_b_c`),
-        // right-associate into explicit parentheses matching native Typst.
+        // Attach following scripts; if the script operator repeats ANY slot already filled at the
+        // current attachment level (e.g. `x^2^3`, `a_b_c`, OR alternating `T^i_j^k` / `T_i^j_k`),
+        // right-associate into explicit parentheses matching native Typst (R59 W-F09).
         const look = skipWs(cur);
         if (look < tokens.length && tokens[look].kind === 'script') {
             const nextOp = tokens[look].text;
-            const rhs = parseScriptOperand(look + 1, nextOp);
+            const slotAlreadyFilled = filledAtLevel.has(nextOp);
+            const nextFilled = slotAlreadyFilled
+                ? new Set<string>([nextOp])
+                : new Set<string>([...filledAtLevel, nextOp]);
+            const rhs = parseScriptOperand(look + 1, nextOp, nextFilled);
             if (hasAdjacentBang) {
                 text = `(${text})`;
                 hasAdjacentBang = false;
             }
-            if (nextOp === parentOp) {
+            if (slotAlreadyFilled) {
                 text = `(${text}${nextOp}${rhs.text})`;
             } else {
                 text = `${text}${nextOp}${rhs.text}`;

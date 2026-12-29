@@ -208,6 +208,18 @@ export async function verifyPackagedTypstArtifacts(
         }
     };
 
+    const workerExecutions: Array<{
+        compilerUrl?: string;
+        rendererUrl?: string;
+        mathFontUrl?: string;
+        textFontUrl?: string;
+        fetchedPaths: Set<string | null>;
+        readBodyPaths: Set<string>;
+        instantiatedWasmHashes: Set<string>;
+        usedOnlyLocalAssets: boolean;
+        svg: string;
+    }> = [];
+
     const createVmWorkerClass = () => {
         return class EmittedTypstVmWorker {
             private terminated = false;
@@ -217,6 +229,8 @@ export async function verifyPackagedTypstArtifacts(
             };
             private readonly workerSelf: Record<string, unknown>;
             private readonly fetchedUrls: string[] = [];
+            private readonly readBodyPaths = new Set<string>();
+            private readonly instantiatedWasmHashes = new Set<string>();
 
             constructor(scriptUrlInput: unknown) {
                 const rawUrl = String(scriptUrlInput ?? '');
@@ -236,6 +250,21 @@ export async function verifyPackagedTypstArtifacts(
                         fn(evt);
                     }
                 };
+                const readBodyPaths = this.readBodyPaths;
+                const instantiatedWasmHashes = this.instantiatedWasmHashes;
+                const { types: nodeTypes } = require('util') as typeof import('util');
+                const recordWasmBytes = (source: unknown) => {
+                    let buf: Buffer | null = null;
+                    if (nodeTypes.isAnyArrayBuffer(source)) {
+                        buf = Buffer.from(source as ArrayBuffer);
+                    } else if (nodeTypes.isArrayBufferView(source)) {
+                        const view = source as ArrayBufferView;
+                        buf = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+                    }
+                    if (buf && buf.byteLength >= 8) {
+                        instantiatedWasmHashes.add(crypto.createHash('sha256').update(buf).digest('hex'));
+                    }
+                };
                 class VmResponse {
                     readonly ok = true;
                     readonly status = 200;
@@ -248,7 +277,12 @@ export async function verifyPackagedTypstArtifacts(
                         const map = new Map<string, string>([['content-type', contentType]]);
                         this.headers = { get: (name: string) => map.get(name.toLowerCase()) ?? null };
                     }
+                    private markRead() {
+                        const resolved = resolveAssetPathname(this.url, docBaseUrl);
+                        if (resolved) readBodyPaths.add(resolved);
+                    }
                     async arrayBuffer(): Promise<ArrayBuffer> {
+                        this.markRead();
                         return this.rawBytes.buffer.slice(
                             this.rawBytes.byteOffset,
                             this.rawBytes.byteOffset + this.rawBytes.byteLength
@@ -258,6 +292,7 @@ export async function verifyPackagedTypstArtifacts(
                         return new Uint8Array(await this.arrayBuffer());
                     }
                     async text(): Promise<string> {
+                        this.markRead();
                         return this.rawBytes.toString('utf8');
                     }
                 }
@@ -290,8 +325,14 @@ export async function verifyPackagedTypstArtifacts(
                     },
                 };
                 this.workerSelf = workerSelf;
+                const TrackedWasmModule = new Proxy(WebAssembly.Module, {
+                    construct(target, args, newTarget) {
+                        recordWasmBytes(args[0]);
+                        return Reflect.construct(target, args, newTarget);
+                    },
+                });
                 const workerWebAssembly = {
-                    Module: WebAssembly.Module,
+                    Module: TrackedWasmModule,
                     Instance: WebAssembly.Instance,
                     Memory: WebAssembly.Memory,
                     Table: WebAssembly.Table,
@@ -300,12 +341,24 @@ export async function verifyPackagedTypstArtifacts(
                     LinkError: WebAssembly.LinkError,
                     RuntimeError: WebAssembly.RuntimeError,
                     validate: WebAssembly.validate.bind(WebAssembly),
-                    compile: WebAssembly.compile.bind(WebAssembly),
-                    instantiate: WebAssembly.instantiate.bind(WebAssembly),
-                    compileStreaming: async (src: Promise<VmResponse> | VmResponse) =>
-                        WebAssembly.compile(await (await src).arrayBuffer()),
-                    instantiateStreaming: async (src: Promise<VmResponse> | VmResponse, imports?: WebAssembly.Imports) =>
-                        WebAssembly.instantiate(await (await src).arrayBuffer(), imports),
+                    compile: async (bytes: BufferSource) => {
+                        recordWasmBytes(bytes);
+                        return WebAssembly.compile(bytes);
+                    },
+                    instantiate: async (src: BufferSource | WebAssembly.Module, imports?: WebAssembly.Imports) => {
+                        if (!(src instanceof WebAssembly.Module)) recordWasmBytes(src);
+                        return WebAssembly.instantiate(src as never, imports);
+                    },
+                    compileStreaming: async (src: Promise<VmResponse> | VmResponse) => {
+                        const ab = await (await src).arrayBuffer();
+                        recordWasmBytes(ab);
+                        return WebAssembly.compile(ab);
+                    },
+                    instantiateStreaming: async (src: Promise<VmResponse> | VmResponse, imports?: WebAssembly.Imports) => {
+                        const ab = await (await src).arrayBuffer();
+                        recordWasmBytes(ab);
+                        return WebAssembly.instantiate(ab, imports);
+                    },
                 };
                 const workerContext: Record<string, unknown> = {
                     self: workerSelf,
@@ -392,15 +445,16 @@ export async function verifyPackagedTypstArtifacts(
                         const usedOnlyLocalAssets = this.fetchedUrls.every(
                             u => resolveAssetPathname(u, docBaseUrl)?.startsWith('/assets/')
                         );
-                        const fetchedCompiler = fetchedPaths.has(resolveAssetPathname(req.compilerWasmUrl, docBaseUrl));
-                        const fetchedRenderer = fetchedPaths.has(resolveAssetPathname(req.rendererWasmUrl, docBaseUrl));
-                        const fetchedMath = fetchedPaths.has(resolveAssetPathname(req.mathFontUrl, docBaseUrl));
-                        const fetchedText = fetchedPaths.has(resolveAssetPathname(req.textFontUrl, docBaseUrl));
-                        svgSnapshots.push({
-                            compiler: fetchedCompiler ? req.compilerWasmUrl : undefined,
-                            renderer: fetchedRenderer ? req.rendererWasmUrl : undefined,
-                            usedDisableDefaultFonts: usedOnlyLocalAssets && this.fetchedUrls.length >= 4,
-                            usedPreloadFonts: (fetchedMath && fetchedText) ? [[req.mathFontUrl, req.textFontUrl]] : [],
+                        workerExecutions.push({
+                            compilerUrl: req.compilerWasmUrl,
+                            rendererUrl: req.rendererWasmUrl,
+                            mathFontUrl: req.mathFontUrl,
+                            textFontUrl: req.textFontUrl,
+                            fetchedPaths,
+                            readBodyPaths: new Set(this.readBodyPaths),
+                            instantiatedWasmHashes: new Set(this.instantiatedWasmHashes),
+                            usedOnlyLocalAssets,
+                            svg: res.svg,
                         });
                     }
                     origPost(payload);
@@ -592,24 +646,69 @@ export async function verifyPackagedTypstArtifacts(
     };
     vm.runInNewContext(runnable, sandbox, { timeout: 2000 });
 
-    // W28-17 & WR-14: Always invoke the exported `renderTypstViaNative` entry point, propagate
-    // any runtime exception (never swallow post-svg crashes), verify usable `<svg` output, and
-    // verify the exact snippet receiver(s) used by `svg()`.
-    if (typeof fluxExports.renderTypstViaNative !== 'function') {
-        throw new Error('typst-native chunk does not export renderTypstViaNative');
-    }
-    const renderedResult = await (fluxExports.renderTypstViaNative as (src: string, isCurrent?: () => boolean) => Promise<unknown>)('x', () => true);
-    if (typeof renderedResult !== 'string' || !/<svg\b/i.test(renderedResult)) {
-        throw new Error(`typst-native renderTypstViaNative did not produce usable SVG output: ${String(renderedResult)}`);
-    }
-    if (svgSnapshots.length === 0) {
-        throw new Error('typst-native renderTypstViaNative did not invoke svg() on any TypstSnippet instance');
-    }
-
     const expectedCompilerPath = `/assets/${compilerWasm}`;
     const expectedRendererPath = `/assets/${rendererWasm}`;
     const expectedMathFontPath = `/assets/${mathFont}`;
     const expectedTextFontPath = `/assets/${textFont}`;
+
+    // W28-17, WR-14 & R59 W-F15: Always invoke the exported `renderTypstViaNative` entry point,
+    // propagate any runtime exception, verify usable `<svg` output, and verify real WASM
+    // instantiation, font body consumption, glyph geometry, and input sensitivity on the worker path
+    // separately from direct-snippet binding checks.
+    if (typeof fluxExports.renderTypstViaNative !== 'function') {
+        throw new Error('typst-native chunk does not export renderTypstViaNative');
+    }
+    const renderNative = fluxExports.renderTypstViaNative as (src: string, isCurrent?: () => boolean) => Promise<unknown>;
+    const renderedResult = await renderNative('x', () => true);
+    if (typeof renderedResult !== 'string' || !/<svg\b/i.test(renderedResult)) {
+        throw new Error(`typst-native renderTypstViaNative did not produce usable SVG output: ${String(renderedResult)}`);
+    }
+    if (svgSnapshots.length === 0 && workerExecutions.length === 0) {
+        throw new Error('typst-native renderTypstViaNative did not invoke svg() on any TypstSnippet instance or emitted worker');
+    }
+
+    if (workerExecutions.length > 0) {
+        const expectedCompilerSha = crypto.createHash('sha256').update(expectedSources.compilerWasm).digest('hex');
+        const expectedRendererSha = crypto.createHash('sha256').update(expectedSources.rendererWasm).digest('hex');
+        const hasVisibleGlyphGeometry = (svg: string): boolean =>
+            /<(?:path\b[^>]*\bd=["'][^"']+["']|use\b[^>]*\b(?:href|xlink:href)=["']#[^"']+["']|polygon\b|polyline\b|circle\b|ellipse\b|rect\b)/i.test(svg);
+
+        for (const exec of workerExecutions) {
+            if (!exec.usedOnlyLocalAssets) {
+                throw new Error('Emitted Typst worker fetched an asset outside /assets/');
+            }
+            if (resolveAssetPathname(exec.compilerUrl, docBaseUrl) !== expectedCompilerPath) {
+                throw new Error(`Worker compiler URL bound to ${String(exec.compilerUrl)} instead of ${expectedCompilerPath}`);
+            }
+            if (resolveAssetPathname(exec.rendererUrl, docBaseUrl) !== expectedRendererPath) {
+                throw new Error(`Worker renderer URL bound to ${String(exec.rendererUrl)} instead of ${expectedRendererPath}`);
+            }
+            if (resolveAssetPathname(exec.mathFontUrl, docBaseUrl) !== expectedMathFontPath) {
+                throw new Error(`Worker math font URL bound to ${String(exec.mathFontUrl)} instead of ${expectedMathFontPath}`);
+            }
+            if (resolveAssetPathname(exec.textFontUrl, docBaseUrl) !== expectedTextFontPath) {
+                throw new Error(`Worker text font URL bound to ${String(exec.textFontUrl)} instead of ${expectedTextFontPath}`);
+            }
+            for (const requiredPath of [expectedCompilerPath, expectedRendererPath, expectedMathFontPath, expectedTextFontPath]) {
+                if (!exec.readBodyPaths.has(requiredPath)) {
+                    throw new Error(`Emitted Typst worker never consumed response body for ${requiredPath}`);
+                }
+            }
+            if (!exec.instantiatedWasmHashes.has(expectedCompilerSha) || !exec.instantiatedWasmHashes.has(expectedRendererSha)) {
+                throw new Error('Emitted Typst worker did not compile/instantiate both expected Typst compiler and renderer WebAssembly binaries');
+            }
+            if (!hasVisibleGlyphGeometry(exec.svg)) {
+                throw new Error(`Emitted Typst worker returned SVG with no visible glyph geometry: ${exec.svg.slice(0, 120)}`);
+            }
+        }
+        const renderedSecond = await renderNative('y + 1', () => true);
+        if (typeof renderedSecond !== 'string' || !hasVisibleGlyphGeometry(renderedSecond)) {
+            throw new Error('Emitted Typst worker failed to render visible glyph geometry for second distinct input');
+        }
+        if (renderedSecond === renderedResult) {
+            throw new Error('Emitted Typst worker returned identical SVG output for distinct formulas ("x" vs "y + 1")');
+        }
+    }
 
     for (const configured of svgSnapshots) {
         if (configured.compiler === undefined || configured.renderer === undefined) {
@@ -738,6 +837,45 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 ].join(''),
             });
             await expect(verifyPackagedTypstArtifacts(unboundLazyGlobalDir, expectedSources)).rejects.toThrow(/is not defined/i);
+
+            // R59 W-F15: Negative control — a stub worker that fetches all four asset URLs and
+            // replies `{ id, ok: true, svg: '<svg></svg>' }` without instantiating WASM or
+            // rendering visible glyph geometry MUST fail verification!
+            const fakeWorkerDir = path.join(tmpDir, 'fake-stub-worker');
+            writeCase(fakeWorkerDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'fake-typst-worker.js': [
+                    'self.onmessage = async (evt) => {',
+                    '  const m = evt.data;',
+                    '  await fetch(m.compilerWasmUrl);',
+                    '  await fetch(m.rendererWasmUrl);',
+                    '  await fetch(m.mathFontUrl);',
+                    '  await fetch(m.textFontUrl);',
+                    '  self.postMessage({ id: m.id, ok: true, svg: "<svg></svg>" });',
+                    '};',
+                ].join('\n'),
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href,',
+                    'W=new URL("fake-typst-worker.js",import.meta.url);',
+                    'async function renderTypstViaNative(src){',
+                    '  return await new Promise((resolve, reject) => {',
+                    '    const w = new Worker(W);',
+                    '    w.addEventListener("message", e => { w.terminate(); resolve(e.data.svg); });',
+                    '    w.postMessage({ id: 1, src, compilerWasmUrl: U, rendererWasmUrl: $, mathFontUrl: A, textFontUrl: D });',
+                    '  });',
+                    '}',
+                    'export {renderTypstViaNative};',
+                ].join('\n'),
+            });
+            await expect(verifyPackagedTypstArtifacts(fakeWorkerDir, expectedSources)).rejects.toThrow(
+                /never consumed response body|did not compile\/instantiate|no visible glyph geometry/i
+            );
 
             const truncatedDir = path.join(tmpDir, 'truncated');
             writeCase(truncatedDir, {

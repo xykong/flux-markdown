@@ -106,12 +106,19 @@ export function findElementByAnchorInRoot(
         return idMatches[0];
     }
 
-    // Level 1c (R45 F-09, R46 F-12): exact full Unicode heading alias match normalized to NFC
-    // (e.g. `#café` <-> `Cafe\u0301`, `#अध्याय-1` -> `# अध्याय 1`, `#глава-1` -> `# Глава 1`).
+    // Level 1d (R45 F-09, R46 F-12, R59 W-F10): canonical-equivalent Unicode NFC match across
+    // heading Unicode aliases, generated heading slugs, and element IDs (e.g. `#e%CC%81` -> `# é`
+    // even when no separate `data-heading-unicode-slug` attribute was emitted because the NFC slug
+    // already equaled `id`). Exact explicit/raw IDs above always take priority.
     const normalizedAnchorId = anchorId.normalize('NFC');
     const unicodeMatches = allElementsWithAnchor.filter(el => {
         const u = el.getAttribute('data-heading-unicode-slug');
-        return u !== null && (u === anchorId || u.normalize('NFC') === normalizedAnchorId);
+        if (u !== null && (u === anchorId || u.normalize('NFC') === normalizedAnchorId)) return true;
+        const slug = el.getAttribute('data-heading-slug');
+        if (slug !== null && slug.normalize('NFC') === normalizedAnchorId) return true;
+        const id = el.getAttribute('id');
+        if (id !== null && id.normalize('NFC') === normalizedAnchorId) return true;
+        return false;
     });
     if (unicodeMatches.length > 0) {
         if (!unambiguousOnly) return unicodeMatches[0];
@@ -192,8 +199,14 @@ export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: s
         if (id && (slug === null || slug === id) && !exactExplicitId.has(id)) {
             exactExplicitId.set(id, id);
         }
-        if (slug) record(exactSlug, slug, id);
-        if (id && !exactId.has(id)) exactId.set(id, id);
+        if (slug) {
+            record(exactSlug, slug, id);
+            record(exactUnicodeSlug, slug.normalize('NFC'), id);
+        }
+        if (id) {
+            if (!exactId.has(id)) exactId.set(id, id);
+            record(exactUnicodeSlug, id.normalize('NFC'), id);
+        }
         const unicodeSlug = el.getAttribute('data-heading-unicode-slug');
         if (unicodeSlug) record(exactUnicodeSlug, unicodeSlug.normalize('NFC'), id);
         const keys = elementAnchorKeys(el);

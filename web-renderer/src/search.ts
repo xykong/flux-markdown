@@ -1325,10 +1325,35 @@ export class SearchEngine {
         flushHTMLRun();
         flushSVGRun();
 
-        // R46 F-15: Index visible validated local SVG `<use href="#...">` instances that
-        // instantiate `<defs>`/`<symbol>` `<text>` labels so reused labels are searchable per
-        // visible instance while unused `<defs>` remain excluded and nested cycles are bounded.
+        // R46 F-15 & R59 W-F03/W-F11/W-F12/W-F13: Index visible validated local SVG `<use href="#...">`
+        // instances that instantiate `<defs>`/`<symbol>` `<text>` labels using an O(1)-per-use outer-SVG
+        // ID map, outermost SVG resolution, target-root visibility checks (excluding `<defs>` itself),
+        // and stack-scoped cycle detection with bounded subtree memoization.
         const XLINK_NS = 'http://www.w3.org/1999/xlink';
+        const outerSvgIdMaps = new WeakMap<Element, Map<string, Element>>();
+        const outermostSvgFor = (el: Element): Element | null => {
+            let outer = el.closest('svg');
+            while (outer?.parentElement?.closest('svg')) {
+                outer = outer.parentElement.closest('svg');
+            }
+            return outer;
+        };
+        const getOuterSvgIdMap = (outerSvg: Element): Map<string, Element> => {
+            let map = outerSvgIdMaps.get(outerSvg);
+            if (!map) {
+                map = new Map<string, Element>();
+                const outerId = outerSvg.getAttribute('id');
+                if (outerId) map.set(outerId, outerSvg);
+                for (const candidate of Array.from(outerSvg.querySelectorAll('[id]'))) {
+                    const cid = candidate.getAttribute('id');
+                    if (cid && !map.has(cid)) {
+                        map.set(cid, candidate);
+                    }
+                }
+                outerSvgIdMaps.set(outerSvg, map);
+            }
+            return map;
+        };
         const resolveLocalSvgUseTarget = (useEl: Element): Element | null => {
             const hasHref = useEl.hasAttribute('href');
             const rawHref = hasHref
@@ -1336,86 +1361,43 @@ export class SearchEngine {
                 : (useEl.getAttributeNS(XLINK_NS, 'href') ?? useEl.getAttribute('xlink:href') ?? '').trim();
             if (!rawHref.startsWith('#') || rawHref.length < 2) return null;
             const targetId = rawHref.slice(1);
-            const ownerSvg = useEl.closest('svg');
-            if (!ownerSvg) return null;
-            for (const candidate of Array.from(ownerSvg.querySelectorAll('[id]'))) {
-                if (candidate.getAttribute('id') === targetId) return candidate;
-            }
-            return null;
+            const outerSvg = outermostSvgFor(useEl);
+            if (!outerSvg) return null;
+            return getOuterSvgIdMap(outerSvg).get(targetId) ?? null;
         };
-        const collectUseTextRuns = (
-            targetEl: Element,
-            visited: Set<Element>,
-            depth: number,
-            runsOut: Array<{ text: string; segments: TextSegment[] }>
-        ): void => {
-            if (depth > 8 || visited.has(targetEl)) return;
-            visited.add(targetEl);
-            const targetTag = targetEl.localName.toLowerCase();
-            if (['script', 'style', 'noscript', 'title', 'desc'].includes(targetTag)) return;
-            if (targetTag === 'use') {
-                const nested = resolveLocalSvgUseTarget(targetEl);
-                if (nested) collectUseTextRuns(nested, visited, depth + 1, runsOut);
-                return;
-            }
-            const collectTextElement = (textEl: Element) => {
-                let acc = '';
-                let segs: TextSegment[] = [];
-                const flushLocal = () => {
-                    if (acc.trim() !== '' && segs.length > 0) {
-                        runsOut.push({ text: acc, segments: segs });
-                    }
-                    acc = '';
-                    segs = [];
-                };
-                const tw = document.createTreeWalker(textEl, NodeFilter.SHOW_TEXT, {
-                    acceptNode: (n) => {
-                        const p = n.parentElement;
-                        if (!p) return NodeFilter.FILTER_REJECT;
-                        const tag = p.localName.toLowerCase();
-                        if (['script', 'style', 'noscript', 'title', 'desc', 'defs'].includes(tag)) {
-                            return NodeFilter.FILTER_REJECT;
-                        }
-                        if (!n.textContent) return NodeFilter.FILTER_REJECT;
-                        if (isHiddenNode(p, textEl as HTMLElement)) return NodeFilter.FILTER_REJECT;
-                        return NodeFilter.FILTER_ACCEPT;
-                    },
-                });
-                let tn: Node | null = tw.nextNode();
-                while (tn) {
-                    const txt = tn as Text;
-                    if (segs.length > 0 && hasSVGPositioningBreakBetween(segs[segs.length - 1].textNode, txt, textEl)) {
-                        flushLocal();
-                    }
-                    const s = acc.length;
-                    acc += txt.textContent || '';
-                    segs.push({ textNode: txt, start: s, end: acc.length });
-                    tn = tw.nextNode();
+        const isSelfDisplayHidden = (el: Element): boolean => {
+            if ((el as HTMLElement).hidden || el.hasAttribute('hidden')) return true;
+            const displayAttr = el.getAttribute('display')?.trim().toLowerCase();
+            if (displayAttr === 'none') return true;
+            const elStyle = (el as HTMLElement | SVGElement).style;
+            const inlineDisplay = elStyle
+                ? (elStyle.display?.trim().toLowerCase() || '')
+                : parseInlineStyleDeclaration(el.getAttribute('style'), 'display');
+            if (inlineDisplay === 'none') return true;
+            if (typeof getComputedStyle === 'function') {
+                try {
+                    const computed = getComputedStyle(el);
+                    if (computed?.display === 'none') return true;
+                } catch {
+                    // ignore disconnected or unsupported element
                 }
-                flushLocal();
-            };
-            if (targetTag === 'text') {
-                collectTextElement(targetEl);
-                return;
             }
-            for (const child of Array.from(targetEl.children)) {
-                const cTag = child.localName.toLowerCase();
-                if (['defs', 'marker', 'pattern', 'clippath', 'mask', 'script', 'style', 'title', 'desc'].includes(cTag)) {
-                    continue;
-                }
-                if (isHiddenNode(child, targetEl as HTMLElement)) continue;
-                collectUseTextRuns(child, visited, depth + 1, runsOut);
-            }
+            return false;
         };
-        for (const useEl of Array.from(root.querySelectorAll('svg use'))) {
-            if (useEl.closest(SKIP_ANCESTOR_SELECTOR) || hasSkippedRendererOrDiffAncestor(useEl, root)) continue;
-            if (isInsideNonRenderedSVG(useEl, root) || isHiddenNode(useEl, root, visibilityCache)) continue;
-            const targetEl = resolveLocalSvgUseTarget(useEl);
-            if (!targetEl) continue;
-            const targetRuns: Array<{ text: string; segments: TextSegment[] }> = [];
-            collectUseTextRuns(targetEl, new Set<Element>([useEl]), 0, targetRuns);
-            let totalUseMatches = 0;
-            for (const tr of targetRuns) {
+        const resolveElementVisibilityHidden = (el: Element, inheritedHidden: boolean): boolean => {
+            const visAttr = el.getAttribute('visibility')?.trim().toLowerCase();
+            const elStyle = (el as HTMLElement | SVGElement).style;
+            const inlineVis = elStyle
+                ? (elStyle.visibility?.trim().toLowerCase() || '')
+                : parseInlineStyleDeclaration(el.getAttribute('style'), 'visibility');
+            const explicit = inlineVis || visAttr || '';
+            if (explicit === 'hidden' || explicit === 'collapse') return true;
+            if (explicit === 'visible') return false;
+            return inheritedHidden;
+        };
+        const countMatchesInRuns = (runs: ReadonlyArray<{ text: string; segments: TextSegment[] }>): number => {
+            let count = 0;
+            for (const tr of runs) {
                 const searchText = normalizeProseWhitespace
                     ? normalizeRunSegmentsWhitespace(tr.text, tr.segments, root, svgElementWhitespaceMode).searchText
                     : tr.text;
@@ -1431,7 +1413,7 @@ export class SearchEngine {
                     const eOff = m.index + m[0].length;
                     if (eOff > sOff) {
                         if (!enforceWholeWord || matchesWholeWordBoundary(searchText, sOff, eOff, getUseCache)) {
-                            totalUseMatches++;
+                            count++;
                         } else {
                             advanceAfterRejectedWholeWord(regex, searchText, sOff);
                         }
@@ -1441,6 +1423,132 @@ export class SearchEngine {
                     m = regex.exec(searchText);
                 }
             }
+            return count;
+        };
+        const svgUseSubtreeMemoVisible = new WeakMap<Element, Map<number, number>>();
+        const svgUseSubtreeMemoHidden = new WeakMap<Element, Map<number, number>>();
+        const collectTextElementRuns = (
+            textEl: Element,
+            textVisHidden: boolean
+        ): Array<{ text: string; segments: TextSegment[] }> => {
+            const runsOut: Array<{ text: string; segments: TextSegment[] }> = [];
+            let acc = '';
+            let segs: TextSegment[] = [];
+            const flushLocal = () => {
+                if (acc.trim() !== '' && segs.length > 0) {
+                    runsOut.push({ text: acc, segments: segs });
+                }
+                acc = '';
+                segs = [];
+            };
+            const isDescendantHidden = (p: Element): boolean => {
+                const chain: Element[] = [];
+                let cur: Element | null = p;
+                while (cur && cur !== textEl) {
+                    chain.push(cur);
+                    if (isSelfDisplayHidden(cur)) return true;
+                    cur = cur.parentElement;
+                }
+                let visHidden = textVisHidden;
+                for (let idx = chain.length - 1; idx >= 0; idx--) {
+                    visHidden = resolveElementVisibilityHidden(chain[idx], visHidden);
+                }
+                return visHidden;
+            };
+            const tw = document.createTreeWalker(textEl, NodeFilter.SHOW_TEXT, {
+                acceptNode: (n) => {
+                    const p = n.parentElement;
+                    if (!p) return NodeFilter.FILTER_REJECT;
+                    const tag = p.localName.toLowerCase();
+                    if (['script', 'style', 'noscript', 'title', 'desc', 'defs'].includes(tag)) {
+                        return NodeFilter.FILTER_REJECT;
+                    }
+                    if (!n.textContent) return NodeFilter.FILTER_REJECT;
+                    if (isDescendantHidden(p)) return NodeFilter.FILTER_REJECT;
+                    return NodeFilter.FILTER_ACCEPT;
+                },
+            });
+            let tn: Node | null = tw.nextNode();
+            while (tn) {
+                const txt = tn as Text;
+                if (segs.length > 0 && hasSVGPositioningBreakBetween(segs[segs.length - 1].textNode, txt, textEl)) {
+                    flushLocal();
+                }
+                const s = acc.length;
+                acc += txt.textContent || '';
+                segs.push({ textNode: txt, start: s, end: acc.length });
+                tn = tw.nextNode();
+            }
+            flushLocal();
+            return runsOut;
+        };
+        const countUseTargetMatches = (
+            targetEl: Element,
+            activePath: Set<Element>,
+            depth: number,
+            inheritedVisHidden: boolean
+        ): { count: number; hitCycle: boolean } => {
+            if (depth > 8) return { count: 0, hitCycle: false };
+            if (activePath.has(targetEl)) return { count: 0, hitCycle: true };
+            if (isSelfDisplayHidden(targetEl)) return { count: 0, hitCycle: false };
+            const targetTag = targetEl.localName.toLowerCase();
+            if (['script', 'style', 'noscript', 'title', 'desc'].includes(targetTag)) {
+                return { count: 0, hitCycle: false };
+            }
+            const memoTable = inheritedVisHidden ? svgUseSubtreeMemoHidden : svgUseSubtreeMemoVisible;
+            const cachedByDepth = memoTable.get(targetEl);
+            const cachedCount = cachedByDepth?.get(depth);
+            if (cachedCount !== undefined) {
+                return { count: cachedCount, hitCycle: false };
+            }
+
+            const effectiveVisHidden = resolveElementVisibilityHidden(targetEl, inheritedVisHidden);
+            activePath.add(targetEl);
+            let total = 0;
+            let hitCycle = false;
+            try {
+                if (targetTag === 'use') {
+                    const nested = resolveLocalSvgUseTarget(targetEl);
+                    if (nested) {
+                        const res = countUseTargetMatches(nested, activePath, depth + 1, effectiveVisHidden);
+                        total += res.count;
+                        hitCycle = hitCycle || res.hitCycle;
+                    }
+                } else if (targetTag === 'text') {
+                    const runs = collectTextElementRuns(targetEl, effectiveVisHidden);
+                    if (runs.length > 0) {
+                        total += countMatchesInRuns(runs);
+                    }
+                } else {
+                    for (const child of Array.from(targetEl.children)) {
+                        const cTag = child.localName.toLowerCase();
+                        if (['defs', 'marker', 'pattern', 'clippath', 'mask', 'script', 'style', 'title', 'desc'].includes(cTag)) {
+                            continue;
+                        }
+                        const res = countUseTargetMatches(child, activePath, depth + 1, effectiveVisHidden);
+                        total += res.count;
+                        hitCycle = hitCycle || res.hitCycle;
+                    }
+                }
+            } finally {
+                activePath.delete(targetEl);
+            }
+            if (!hitCycle) {
+                let byDepth = memoTable.get(targetEl);
+                if (!byDepth) {
+                    byDepth = new Map<number, number>();
+                    memoTable.set(targetEl, byDepth);
+                }
+                byDepth.set(depth, total);
+            }
+            return { count: total, hitCycle };
+        };
+        for (const useEl of Array.from(root.querySelectorAll('svg use'))) {
+            if (useEl.closest(SKIP_ANCESTOR_SELECTOR) || hasSkippedRendererOrDiffAncestor(useEl, root)) continue;
+            if (isInsideNonRenderedSVG(useEl, root) || isHiddenNode(useEl, root, visibilityCache)) continue;
+            const targetEl = resolveLocalSvgUseTarget(useEl);
+            if (!targetEl) continue;
+            const { count: totalUseMatches } = countUseTargetMatches(targetEl, new Set<Element>([useEl]), 0, false);
             if (totalUseMatches > 0) {
                 indexedRuns.push({
                     run: {

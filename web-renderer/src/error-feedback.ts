@@ -905,6 +905,14 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         if (reason === 'moduleUnavailable' || kind === 'renderer' || kind === 'source') {
             return { title: RETRY_TITLES[language] || RETRY_TITLES.en, mode: 'native', recoveryAction: 'retry' };
         }
+        // R59 W-F06 & W-F07: Timeout failures during diagram or math rendering offer Retry rather
+        // than sending the reader to edit valid source syntax.
+        if (
+            (kind === 'mermaid' && (element.classList.contains('mermaid-timeout-error') || element.getAttribute('data-mermaid-failure') === 'timeout'))
+            || (kind === 'math' && element.getAttribute('data-math-failure') === 'timeout')
+        ) {
+            return { title: RETRY_TITLES[language] || RETRY_TITLES.en, mode: 'native', recoveryAction: 'retry' };
+        }
         if (kind === 'copy' && element.getAttribute('data-copy-oversized') === 'true') {
             const ctx = document.documentElement.getAttribute('data-context');
             const title = (ctx === 'quicklook' || ctx === 'finder')
@@ -937,6 +945,10 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 hintText = element.getAttribute('data-math-limit-kind') === 'document'
                     ? lbl.mathDocumentLimit
                     : lbl.mathExpressionLimit;
+            } else if (element.getAttribute('data-math-failure') === 'timeout' && !element.classList.contains('module-load-error')) {
+                // R59 W-F07: Distinguish a running MathJax typesetting timeout from module-load failure.
+                moduleNoticeTitle = lbl.mathTimeoutError;
+                hintText = lbl.mathTimeoutGuidance;
             } else if (entry.reason === 'moduleUnavailable' || element.classList.contains('module-load-error')) {
                 // W31-09: Explain math module-load failures with a localized title + retry guidance.
                 moduleNoticeTitle = lbl.mathModuleUnavailable;
@@ -1132,6 +1144,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             output: 'mathOutput',
             'unresolved-reference': 'mathReference',
             'input-limit': 'mathLimit',
+            timeout: 'operationFailed',
         };
         const mathFailureAttr = element.getAttribute('data-math-failure') || '';
         const mathReason = kind === 'math' ? mathReasons[mathFailureAttr] : undefined;
@@ -1139,6 +1152,9 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             element.getAttribute('data-image-provenance') === 'embedded'
             || element.getAttribute('data-invalid-image-source') === 'true'
         );
+        if (kind === 'math' && mathFailureAttr === 'timeout' && !element.classList.contains('module-load-error')) {
+            return 'operationFailed';
+        }
         return element.classList.contains('module-load-error')
             ? 'moduleUnavailable'
             : isInvalidImageInput

@@ -1,12 +1,52 @@
 import { escapeHtml } from './frontmatter';
 import { readAnchorHref } from './safe-html';
 
+/**
+ * Decodes percent-encoded UTF-8 sequences for human-readable non-ASCII display while preserving
+ * percent-encoding for ASCII URL delimiters, whitespace, control characters, and `%` itself so
+ * `%23` / `%3F` / `%2F` in a path never masquerade as `#` / `?` / `/` (R59 W-F16).
+ */
+function decodeSafeDisplayHref(href: string): string {
+    return href.replace(/(?:%[0-9A-Fa-f]{2})+/g, encodedRun => {
+        const bytes: number[] = [];
+        for (let i = 0; i < encodedRun.length; i += 3) {
+            bytes.push(parseInt(encodedRun.slice(i + 1, i + 3), 16));
+        }
+        // Only decode multi-byte non-ASCII UTF-8 sequences; keep all ASCII percent-escapes literal
+        // so structural delimiters (`%23`, `%3F`, `%2F`, `%25`, `%26`, `%3D`, `%20`, etc.) never change meaning.
+        if (bytes.some(b => b < 0x80)) {
+            let out = '';
+            let i = 0;
+            while (i < bytes.length) {
+                if (bytes[i] < 0x80) {
+                    out += encodedRun.slice(i * 3, (i + 1) * 3);
+                    i++;
+                    continue;
+                }
+                const start = i;
+                while (i < bytes.length && bytes[i] >= 0x80) i++;
+                const slice = encodedRun.slice(start * 3, i * 3);
+                try {
+                    out += decodeURIComponent(slice);
+                } catch {
+                    out += slice;
+                }
+            }
+            return out;
+        }
+        try {
+            return decodeURIComponent(encodedRun);
+        } catch {
+            return encodedRun;
+        }
+    });
+}
+
 function getLinkStatusText(anchor: Element): string | null {
     const href = readAnchorHref(anchor);
     if (!href || href === '#') return null;
 
-    let decoded = href;
-    try { decoded = decodeURIComponent(href); } catch { /* malformed encoding — keep raw */ }
+    const decoded = decodeSafeDisplayHref(href);
 
     const displayText = anchor.textContent?.trim() ?? '';
     if (displayText === decoded || displayText === href) return null;

@@ -1194,6 +1194,7 @@ function buildMd(
             headingDomIds?: Set<string>;
             headingDomIdCounters?: Map<string, number>;
             headingUnicodeSlugs?: Set<string>;
+            headingUnicodeSlugCounters?: Map<string, number>;
             explicitHtmlIds?: Set<string>;
             scannedExplicitIds?: Array<{ line: number; id: string }>;
             suppressedHeadingSlugs?: Map<string, string>;
@@ -1201,6 +1202,7 @@ function buildMd(
         const usedDomIds = env.headingDomIds ?? (env.headingDomIds = new Set<string>());
         const domIdCounters = env.headingDomIdCounters ?? (env.headingDomIdCounters = new Map<string, number>());
         const usedUnicodeSlugs = env.headingUnicodeSlugs ?? (env.headingUnicodeSlugs = new Set<string>());
+        const unicodeSlugCounters = env.headingUnicodeSlugCounters ?? (env.headingUnicodeSlugCounters = new Map<string, number>());
         const explicitIds = env.explicitHtmlIds ?? (env.explicitHtmlIds = new Set<string>());
         const scannedExplicit: Array<{ line: number; id: string }> = env.scannedExplicitIds ?? (env.scannedExplicitIds = []);
         const suppressedSlugs = env.suppressedHeadingSlugs ?? (env.suppressedHeadingSlugs = new Map<string, string>());
@@ -1309,11 +1311,19 @@ function buildMd(
                     .join('');
                 const baseUnicode = headingUnicodeSlug(headingText);
                 if (baseUnicode) {
+                    // R59 W-F01: O(1) amortized counter cache per base Unicode slug so repeated
+                    // headings never degenerate into O(n^2) set probing before first paint.
                     let unicodeAlias = baseUnicode;
-                    if (usedUnicodeSlugs.has(unicodeAlias)) {
-                        let suffix = 1;
-                        while (usedUnicodeSlugs.has(`${baseUnicode}-${suffix}`)) suffix++;
+                    if (!usedUnicodeSlugs.has(baseUnicode)) {
+                        if (!unicodeSlugCounters.has(baseUnicode)) unicodeSlugCounters.set(baseUnicode, 1);
+                    } else {
+                        let suffix = unicodeSlugCounters.get(baseUnicode) ?? 1;
                         unicodeAlias = `${baseUnicode}-${suffix}`;
+                        while (usedUnicodeSlugs.has(unicodeAlias)) {
+                            suffix++;
+                            unicodeAlias = `${baseUnicode}-${suffix}`;
+                        }
+                        unicodeSlugCounters.set(baseUnicode, suffix + 1);
                     }
                     usedUnicodeSlugs.add(unicodeAlias);
                     // R46 F-07: Always record consumed Unicode aliases (even when equal to domId/rawSlug
@@ -2387,6 +2397,7 @@ function restorePublishedSurface(
                     lastCommittedTheme = targetTheme;
                     lastThemeReconcileFailed = false;
                     renderFailedOnlyDueToTheme = false;
+                    themeFailedRenderGeneration = null;
                     if (followSnapshot) followSnapshot.renderedTheme = targetTheme;
                 } else if (outcome === 'failed' && isCurrent()) {
                     lastThemeReconcileFailed = true;
@@ -2400,6 +2411,7 @@ function restorePublishedSurface(
             lastCommittedTheme = activeTheme;
             lastThemeReconcileFailed = false;
             renderFailedOnlyDueToTheme = false;
+            themeFailedRenderGeneration = null;
             currentThemeRefreshOwnerRender = null;
             currentThemeRefresh = Promise.resolve();
             currentThemeRefreshGen = restoredGen;
@@ -2443,6 +2455,7 @@ let lastTsvTruncated = false;
 let lastFrontMatterTruncated = false;
 let lastThemeReconcileFailed = false;
 let renderFailedOnlyDueToTheme = false;
+let themeFailedRenderGeneration: number | null = null;
 
 window.lastRenderStatus = (): RenderStatusSnapshot => ({
     status: renderStatus,
@@ -3183,6 +3196,11 @@ window.invalidateRender = () => {
     lastFrontMatterTruncated = false;
     beginPendingFeedbackGeneration('');
     renderStatus = 'invalidated';
+    lastThemeReconcileFailed = false;
+    renderFailedOnlyDueToTheme = false;
+    themeFailedRenderGeneration = null;
+    renderStatusDocumentGeneration = undefined;
+    renderStatusRenderVersion = undefined;
     committedDomGeneration = 0;
     pendingProgressiveDirection = 'none';
     pendingProgressiveSpansByBatch = [];
@@ -3259,6 +3277,11 @@ window.resetDocumentSurface = () => {
     disposeAllDiagramActions();
     blockquoteCollapse?.reset();
     renderStatus = 'invalidated';
+    lastThemeReconcileFailed = false;
+    renderFailedOnlyDueToTheme = false;
+    themeFailedRenderGeneration = null;
+    renderStatusDocumentGeneration = undefined;
+    renderStatusRenderVersion = undefined;
     committedDomGeneration = 0;
     pendingProgressiveDirection = 'none';
     pendingProgressiveSpansByBatch = [];
@@ -4324,6 +4347,7 @@ async function renderMarkdownImpl(
         renderStatus = 'pending';
         lastThemeReconcileFailed = false;
         renderFailedOnlyDueToTheme = false;
+        themeFailedRenderGeneration = null;
         renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
         renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
         if (protectSelection) {
@@ -4456,6 +4480,7 @@ async function renderMarkdownImpl(
         renderStatus = 'pending';
         lastThemeReconcileFailed = false;
         renderFailedOnlyDueToTheme = false;
+        themeFailedRenderGeneration = null;
         renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
         renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
     };
@@ -5117,6 +5142,7 @@ async function renderMarkdownImpl(
             });
             const sourceById = new Map(activeMathSources.map(source => [source.id, source]));
             if (activeMathSources.length > 0) {
+                let mathModuleLoaded = false;
                 try {
                     // R56 F-01: Bound lazy math-engine chunk loading and rendering under one shared
                     // deadline + AbortSignal so stalled chunk loads never strand `currentRender`.
@@ -5130,6 +5156,7 @@ async function renderMarkdownImpl(
                         mathDeadlineAt - Date.now(),
                         mathStageBudgetMs
                     );
+                    mathModuleLoaded = true;
                     if (!isCurrent() || renderSignal.aborted) return;
                     const remainingMathMs = mathDeadlineAt - Date.now();
                     if (remainingMathMs <= 0) {
@@ -5209,13 +5236,20 @@ async function renderMarkdownImpl(
                     if (!isCurrent() || renderSignal.aborted || (mathErr instanceof Error && mathErr.name === 'MathCancelledError')) return;
                     const isMathTimeout = mathErr instanceof Error && mathErr.name === 'MathTimeoutError';
                     logToSwift(isMathTimeout ? 'Math rendering timed out' : 'Math module/render failed');
-                    // W31-10 & R55 W-03: Preserve each formula's exact validated source line range on module/timeout failure.
+                    // W31-10, R55 W-03 & R59 W-F07: Preserve exact source line ranges on failure and
+                    // mark `.module-load-error` ONLY when module import itself failed/timed out,
+                    // keeping running MathJax typesetting timeouts distinct from initialization errors.
                     for (const [sourceId, target] of placeholders.entries()) {
                         if (target) {
-                            target.classList.add('math-error', 'module-load-error');
+                            target.classList.add('math-error');
+                            if (!mathModuleLoaded) {
+                                target.classList.add('module-load-error');
+                            }
                             markRendererOwned(target, 'error-node');
                             if (isMathTimeout) {
                                 target.setAttribute('data-math-failure', 'timeout');
+                            } else if (mathModuleLoaded) {
+                                target.setAttribute('data-math-failure', 'output');
                             }
                             const failedSource = sourceById.get(sourceId);
                             if (failedSource && !unknownLineOffset && failedSource.firstLine > 0 && failedSource.lastLine >= failedSource.firstLine) {
@@ -5818,8 +5852,16 @@ async function renderMarkdownImpl(
         if (!isCurrent()) return;
         await renderVegaDiagrams(roots, currentTheme, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted, { signal: renderSignal });
         if (!isCurrent()) return;
+        // R59 W-F08: Count retained Graphviz blocks outside the appended Follow slice so incremental
+        // Follow enforces the exact same 32-diagram document budget as a fresh open.
+        const priorGraphvizCount = previous
+            ? Array.from(outputDiv.querySelectorAll('.graphviz-diagram, .graphviz-error')).filter(
+                el => !roots.some(r => r === el || r.contains(el))
+            ).length
+            : 0;
         await renderGraphvizDiagrams(roots, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted, {
             signal: renderSignal,
+            initialBlockIndex: priorGraphvizCount,
             resolveImage: (source: string) => {
                 const resolved = resolveImageSource(source, options);
                 const isSupported = !!resolved
@@ -5923,6 +5965,7 @@ async function renderMarkdownImpl(
         if (themeReconcileFailed) {
             lastThemeReconcileFailed = true;
             renderFailedOnlyDueToTheme = true;
+            themeFailedRenderGeneration = callId;
             renderStatus = 'failed';
             renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
             renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
@@ -5934,6 +5977,7 @@ async function renderMarkdownImpl(
             lastCommittedTheme = activeTheme;
             lastThemeReconcileFailed = false;
             renderFailedOnlyDueToTheme = false;
+            themeFailedRenderGeneration = null;
         }
         completedRenderGeneration = callId;
         renderStatus = 'completed';
@@ -6142,6 +6186,9 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             finishReadingRender(options.readingState, preservedReading, sameSourceDocument ? undefined : options.initialZoom);
             committedThemeRevision = themeRevision;
             lastCommittedTheme = activeTheme;
+            lastThemeReconcileFailed = false;
+            renderFailedOnlyDueToTheme = false;
+            themeFailedRenderGeneration = null;
             completedRenderGeneration = callId;
             renderStatus = 'completed';
             renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
@@ -6212,6 +6259,9 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             finishReadingRender(options.readingState, preservedReading, sameSourceDocument ? undefined : options.initialZoom);
             committedThemeRevision = themeRevision;
             lastCommittedTheme = activeTheme;
+            lastThemeReconcileFailed = false;
+            renderFailedOnlyDueToTheme = false;
+            themeFailedRenderGeneration = null;
             completedRenderGeneration = callId;
             renderStatus = 'completed';
             renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
@@ -6252,6 +6302,9 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     const startThemeRev = ++themeRevision;
     abortStaleExportWaits();
     renderStatus = 'pending';
+    lastThemeReconcileFailed = false;
+    renderFailedOnlyDueToTheme = false;
+    themeFailedRenderGeneration = null;
     renderStatusDocumentGeneration = targetFeedbackGen || options.documentGeneration || undefined;
     renderStatusRenderVersion = typeof options.renderVersion === 'number' ? options.renderVersion : undefined;
     if (willDeferSource && outputDivAtStart) {
@@ -6360,8 +6413,15 @@ window.updateTheme = function (theme: string) {
                 committedThemeRevision = myThemeRev;
                 lastCommittedTheme = activeTheme;
                 lastThemeReconcileFailed = false;
-                if (renderFailedOnlyDueToTheme && gen === renderGeneration) {
+                if (
+                    renderFailedOnlyDueToTheme
+                    && themeFailedRenderGeneration === gen
+                    && gen === renderGeneration
+                    && renderStatus === 'failed'
+                    && committedDomGeneration === gen
+                ) {
                     renderFailedOnlyDueToTheme = false;
+                    themeFailedRenderGeneration = null;
                     completedRenderGeneration = gen;
                     renderStatus = 'completed';
                 }
@@ -6421,8 +6481,15 @@ window.updateTheme = function (theme: string) {
                     committedThemeRevision = myThemeRev;
                     lastCommittedTheme = activeTheme;
                     lastThemeReconcileFailed = false;
-                    if (renderFailedOnlyDueToTheme && gen === renderGeneration) {
+                    if (
+                        renderFailedOnlyDueToTheme
+                        && themeFailedRenderGeneration === gen
+                        && gen === renderGeneration
+                        && renderStatus === 'failed'
+                        && committedDomGeneration === gen
+                    ) {
                         renderFailedOnlyDueToTheme = false;
+                        themeFailedRenderGeneration = null;
                         completedRenderGeneration = gen;
                         renderStatus = 'completed';
                     }
@@ -6450,6 +6517,7 @@ window.updateTheme = function (theme: string) {
         lastCommittedTheme = activeTheme;
         lastThemeReconcileFailed = false;
         renderFailedOnlyDueToTheme = false;
+        themeFailedRenderGeneration = null;
         currentThemeRefreshOwnerRender = null;
         currentThemeRefresh = Promise.resolve();
         currentThemeRefreshGen = renderGeneration;
