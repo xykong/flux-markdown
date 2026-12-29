@@ -1608,7 +1608,8 @@ private struct DocumentPreviewScene: View {
         }
         .onAppear {
             trackedFileURL = file.fileURL
-            if let fileURL = file.fileURL {
+            if let fileURL = file.fileURL,
+               RecentDocumentOpenSequencer.shared.shouldRecordSceneAppearance(for: fileURL) {
                 RecentDocumentHistory.shared.record(fileURL)
                 UpdateRestorationManager.shared.saveLastOpenedFile(url: fileURL)
             }

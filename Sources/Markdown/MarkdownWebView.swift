@@ -1092,6 +1092,10 @@ struct MarkdownWebView: NSViewRepresentable {
         var themeTimeoutForTesting: TimeInterval?
         /// Test hook intercepting full-render JS evaluation (`window.renderMarkdown` / `window.renderSource`) (B10-38).
         var renderJavaScriptEvaluatorForTesting: ((String, @escaping (Result<Any, Error>) -> Void) -> Void)?
+        /// R59 H-F04: Optional test seam observing the exact structured `callAsyncJavaScript` template
+        /// and arguments dictionary (and whether `prepareRenderContent` ran off MainActor).
+        var renderStructuredCallForTesting: ((String, [String: Any], @escaping (Result<Any, Error>) -> Void) -> Void)?
+        var onPrepareRenderContentThreadForTesting: ((Bool) -> Void)?
         private var activeRenderAnalysisTask: Task<Void, Never>?
         private var activeRenderTimeoutWorkItem: DispatchWorkItem?
         private var activeOverlayWaitSearchID: UUID?
@@ -4392,14 +4396,7 @@ struct MarkdownWebView: NSViewRepresentable {
 
             let isStandaloneMermaidFile = (fileURL?.pathExtension.lowercased() == "mmd")
             let hasVirtualMermaidWrapper = (viewMode == .preview && isStandaloneMermaidFile)
-            let preparedContent = WebRendererHost.prepareRenderContent(content, for: fileURL, isSourceView: viewMode == .source)
-            guard let contentData = try? JSONSerialization.data(withJSONObject: [preparedContent], options: []),
-                  let contentJsonArray = String(data: contentData, encoding: .utf8) else {
-                os_log("Failed to encode content", log: logger, type: .error)
-                for cb in effectiveReloadCompletions { cb(false) }
-                return
-            }
-            let safeContentArg = String(contentJsonArray.dropFirst().dropLast())
+            let capturedViewMode = viewMode
 
             let capturedRenderVersion = renderVersion.next()
             let renderVersionCounter = renderVersion
@@ -4537,6 +4534,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 acquiredAnalysisSlot = false
             }
             let customAnalysisProvider = self.renderAnalysisProviderForTesting
+            let onPrepareHook = self.onPrepareRenderContentThreadForTesting
             let canonicalPathResolver = self.canonicalPathResolverForTesting ?? { ReadingJourneyStore.path($0) }
             let cachedCanonicalPathOnMain = self.currentCanonicalFilePath
             let capturedURLIdentityGen = self.documentURLIdentityGeneration
@@ -4686,6 +4684,17 @@ struct MarkdownWebView: NSViewRepresentable {
                     resolvedCanonicalPath = nil
                 }
 
+                // R59 H-F04: Prepare render content off the main actor with cancellation checks so
+                // large (up to 32 MiB) documents never serialize or copy multiple times on UI thread.
+                if customAnalysisProvider == nil && isObsolete() { return }
+                onPrepareHook?(Thread.isMainThread)
+                let preparedContent = WebRendererHost.prepareRenderContent(
+                    content,
+                    for: fileURL,
+                    isSourceView: capturedViewMode == .source
+                )
+                if customAnalysisProvider == nil && isObsolete() { return }
+
                 let imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
                 if shouldScanImages, let url = fileURL {
                     if let customAnalysisProvider {
@@ -4757,14 +4766,19 @@ struct MarkdownWebView: NSViewRepresentable {
                     options["format"] = "tsv"
                     options["isTruncated"] = capturedTruncated
                 }
-                if !previousContent.isEmpty && !previousContent.utf8.elementsEqual(content.utf8) {
+                let hasDistinctPreviousContent = !previousContent.isEmpty && !previousContent.utf8.elementsEqual(content.utf8)
+                // R59 H-F04: Send `prevContent` AT MOST ONCE for the selected renderer: Source view
+                // receives it as the dedicated `prev` argument of `window.renderSource`, while
+                // Preview view receives it inside `options.prevContent`.
+                if hasDistinctPreviousContent && capturedViewMode != .source {
                     options["prevContent"] = previousContent
                 }
+                if isObsolete() { return }
 
                 await MainActor.run {
                     guard let webView,
                           self.currentWebView === webView,
-                          (self.isWebViewLoaded || self.renderJavaScriptEvaluatorForTesting != nil),
+                          (self.isWebViewLoaded || self.renderJavaScriptEvaluatorForTesting != nil || self.renderStructuredCallForTesting != nil),
                           generation == self.navigationRenderVersion,
                           self.renderVersion.isCurrent(capturedRenderVersion),
                           self.currentFileURL == fileURL else {
@@ -4861,21 +4875,6 @@ struct MarkdownWebView: NSViewRepresentable {
                     stagedFeedbackGenerationForTimeout = feedbackGeneration
                     options["documentGeneration"] = feedbackGeneration
 
-                    guard let optionsData = try? JSONSerialization.data(withJSONObject: options, options: []),
-                          let optionsJson = String(data: optionsData, encoding: .utf8) else {
-                        os_log("Failed to encode options", log: self.logger, type: .error)
-                        if claimRenderSettlement() {
-                            timeoutWork.cancel()
-                            if self.activeRenderTimeoutWorkItem === timeoutWork {
-                                self.activeRenderTimeoutWorkItem = nil
-                            }
-                        }
-                        self.discardStagedGeneration(feedbackGeneration)
-                        self.renderingPositionContent = false
-                        for cb in takeOwnedCompletions() { cb(false) }
-                        return
-                    }
-
                     if let handler = webView.configuration.urlSchemeHandler(forURLScheme: "local-md") as? LocalSchemeHandler {
                         if let analysis = imageAnalysis {
                             handler.setAuthorizedResources(
@@ -4918,27 +4917,35 @@ struct MarkdownWebView: NSViewRepresentable {
                     )
 
                     let callJs: String
+                    var callArguments: [String: Any] = [
+                        "content": preparedContent,
+                        "options": options
+                    ]
                     if viewMode == .source {
                         let themeStr = capturedTheme == "dark" ? "dark" : "light"
-                        let prevArg: String
-                        if !previousContent.isEmpty && !previousContent.utf8.elementsEqual(content.utf8),
-                           let prevData = try? JSONSerialization.data(withJSONObject: [previousContent]),
-                           let prevJson = String(data: prevData, encoding: .utf8) {
-                            prevArg = String(prevJson.dropFirst().dropLast())
+                        callArguments["theme"] = themeStr
+                        if hasDistinctPreviousContent {
+                            callArguments["prev"] = previousContent
+                            callJs = """
+                            window.renderSource(content, theme, prev, options);
+                            const st = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
+                            const hasInlineError = !!document.querySelector('#markdown-preview .source-render-error') && !!document.querySelector('#markdown-preview .error-feedback-controls');
+                            const effectiveZoom = typeof window.getReadingZoom === 'function' ? window.getReadingZoom() : null;
+                            return st && typeof st === 'object' ? Object.assign({}, st, { hasInlineError: hasInlineError, effectiveZoom: effectiveZoom }) : { status: null, hasInlineError: hasInlineError, effectiveZoom: effectiveZoom };
+                            """
                         } else {
-                            prevArg = "undefined"
+                            callJs = """
+                            window.renderSource(content, theme, undefined, options);
+                            const st = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
+                            const hasInlineError = !!document.querySelector('#markdown-preview .source-render-error') && !!document.querySelector('#markdown-preview .error-feedback-controls');
+                            const effectiveZoom = typeof window.getReadingZoom === 'function' ? window.getReadingZoom() : null;
+                            return st && typeof st === 'object' ? Object.assign({}, st, { hasInlineError: hasInlineError, effectiveZoom: effectiveZoom }) : { status: null, hasInlineError: hasInlineError, effectiveZoom: effectiveZoom };
+                            """
                         }
-                        callJs = """
-                        window.renderSource(\(safeContentArg), "\(themeStr)", \(prevArg), \(optionsJson));
-                        const st = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
-                        const hasInlineError = !!document.querySelector('#markdown-preview .source-render-error') && !!document.querySelector('#markdown-preview .error-feedback-controls');
-                        const effectiveZoom = typeof window.getReadingZoom === 'function' ? window.getReadingZoom() : null;
-                        return st && typeof st === 'object' ? Object.assign({}, st, { hasInlineError: hasInlineError, effectiveZoom: effectiveZoom }) : { status: null, hasInlineError: hasInlineError, effectiveZoom: effectiveZoom };
-                        """
                         os_log("🔴 Calling renderSource", log: self.logger, type: .debug)
                     } else {
                         callJs = """
-                        await window.renderMarkdown(\(safeContentArg), \(optionsJson));
+                        await window.renderMarkdown(content, options);
                         const st = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
                         const hasInlineError = !!document.querySelector('#markdown-preview .render-error') && !!document.querySelector('#markdown-preview .error-feedback-controls');
                         const effectiveZoom = typeof window.getReadingZoom === 'function' ? window.getReadingZoom() : null;
@@ -4949,10 +4956,41 @@ struct MarkdownWebView: NSViewRepresentable {
 
                     webView.evaluateJavaScript("window.clearDiffMarks && window.clearDiffMarks();", completionHandler: nil)
 
-                    let runRenderJS: (@escaping (Result<Any, Error>) -> Void) -> Void = self.renderJavaScriptEvaluatorForTesting.map { hook in
-                        { cb in hook(callJs, cb) }
-                    } ?? { cb in
-                        webView.callAsyncJavaScript(callJs, arguments: [:], in: nil, in: .page, completionHandler: cb)
+                    let runRenderJS: (@escaping (Result<Any, Error>) -> Void) -> Void
+                    if let structuredHook = self.renderStructuredCallForTesting {
+                        let frozenArgs = callArguments
+                        runRenderJS = { cb in structuredHook(callJs, frozenArgs, cb) }
+                    } else if let legacyHook = self.renderJavaScriptEvaluatorForTesting {
+                        // Legacy test-hook compatibility: serialize only when an older test explicitly
+                        // installed `renderJavaScriptEvaluatorForTesting` to inspect script text.
+                        let legacyScript: String = {
+                            guard let cData = try? JSONSerialization.data(withJSONObject: [preparedContent]),
+                                  let cArr = String(data: cData, encoding: .utf8),
+                                  let oData = try? JSONSerialization.data(withJSONObject: options),
+                                  let oJson = String(data: oData, encoding: .utf8) else {
+                                return callJs
+                            }
+                            let cArg = String(cArr.dropFirst().dropLast())
+                            if viewMode == .source {
+                                let themeStr = capturedTheme == "dark" ? "dark" : "light"
+                                let pArg: String
+                                if hasDistinctPreviousContent,
+                                   let pData = try? JSONSerialization.data(withJSONObject: [previousContent]),
+                                   let pArr = String(data: pData, encoding: .utf8) {
+                                    pArg = String(pArr.dropFirst().dropLast())
+                                } else {
+                                    pArg = "undefined"
+                                }
+                                return "window.renderSource(\(cArg), \"\(themeStr)\", \(pArg), \(oJson));"
+                            }
+                            return "await window.renderMarkdown(\(cArg), \(oJson));"
+                        }()
+                        runRenderJS = { cb in legacyHook(legacyScript, cb) }
+                    } else {
+                        let frozenArgs = callArguments
+                        runRenderJS = { cb in
+                            webView.callAsyncJavaScript(callJs, arguments: frozenArgs, in: nil, in: .page, completionHandler: cb)
+                        }
                     }
                     runRenderJS { [weak self, weak webView] result in
                         guard claimRenderSettlement() else { return }
@@ -4963,7 +5001,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                         guard let webView,
                               self.currentWebView === webView,
-                              (self.isWebViewLoaded || self.renderJavaScriptEvaluatorForTesting != nil),
+                              (self.isWebViewLoaded || self.renderJavaScriptEvaluatorForTesting != nil || self.renderStructuredCallForTesting != nil),
                               generation == self.navigationRenderVersion,
                               self.renderVersion.isCurrent(capturedRenderVersion),
                               self.currentFileURL == fileURL else {

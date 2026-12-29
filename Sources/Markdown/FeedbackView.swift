@@ -81,6 +81,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         var spilledSnapshotURL: URL?
         var storageGeneration: UInt64 = 0
         var committedSpillGeneration: UInt64 = 0
+        /// R59 H-F11: Monotonic row-level mutation revision bumped on live edits, replacements,
+        /// retries, or dismissals so a clean rescan can safely rebind an unmodified disk-backed row
+        /// to a digest-verified repaired sibling without overwriting intervening live changes.
+        var rowSyncRevision: UInt64 = 0
         /// F-05: Monotonic async spill/verify attempt token kept distinct from actual file
         /// `storageGeneration` so verified duplicate saves never desynchronize `storageGeneration`
         /// from `committedSpillGeneration` and defeat RAM budget eviction or rescan refreshes.
@@ -305,6 +309,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let id = UUID()
         let url: URL
         let filename: String
+        let expectedIdentity: FileIdentity?
         let failureDraft: IncidentDraft
         var includeDiagnostics: Bool
     }
@@ -1139,6 +1144,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     static var failedSaveIndexWriterForTesting: ((Data, URL) throws -> Void)? = nil
     static var failedSavePendingMarkerWriterForTesting: ((Data, URL) throws -> Void)? = nil
     static var failedSaveLockTimeoutForTesting: TimeInterval? = nil
+    /// R59 H-F14: Optional monotonic clock hook for deterministic lock-deadline testing independent of wall clock jumps.
+    nonisolated(unsafe) static var failedSaveLockMonotonicClockForTesting: (() -> TimeInterval)? = nil
     static var beforeFailedSaveIndexPublishHookForTesting: ((URL) -> Void)? = nil
     static var afterFailedSaveIndexPublishBeforeVerifyHookForTesting: ((URL) -> Void)? = nil
     static var beforeReportWriteHookForTesting: ((URL) -> Void)? = nil
@@ -1419,7 +1426,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Acquires a bounded cross-process advisory lock (`O_EXLOCK | O_NONBLOCK`) coordinating
-    /// failed-save spill payload publication, index reload-merge-delta, and orphan reclamation (H26-07).
+    /// failed-save spill payload publication, index reload-merge-delta, and orphan reclamation (H26-07, R59 H-F14).
+    /// Uses a monotonic clock and checks the deadline on every retry including `EINTR`.
     private nonisolated static func withFailedSaveSpillLock<T>(
         in dir: URL,
         enabled: Bool,
@@ -1429,7 +1437,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         guard enabled else { return try body() }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let lockURL = dir.appendingPathComponent(".failed-saves-index.lock")
-        let deadline = Date().timeIntervalSinceReferenceDate + max(0.05, timeout)
+        let clock: () -> TimeInterval = failedSaveLockMonotonicClockForTesting ?? { ProcessInfo.processInfo.systemUptime }
+        let deadline = clock() + max(0.05, timeout)
         var fd: Int32 = -1
         while true {
             fd = lockURL.withUnsafeFileSystemRepresentation { path -> Int32 in
@@ -1438,9 +1447,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
             if fd >= 0 { break }
             let openErr = errno
-            if openErr == EINTR { continue }
+            if openErr == EINTR {
+                if clock() >= deadline {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                }
+                continue
+            }
             if openErr == EWOULDBLOCK || openErr == EAGAIN {
-                if Date().timeIntervalSinceReferenceDate >= deadline {
+                if clock() >= deadline {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                 }
                 usleep(10_000)
@@ -2227,8 +2241,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT))
     }
 
-    private func recordFailedSpillCleanupFailure(url: URL, error: Error) {
+    private func recordFailedSpillCleanupFailure(url: URL, error: Error, expectedIdentity: FileIdentity? = nil) {
         if !failedSpillCleanupFailures.contains(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) {
+            let capturedIdentity = expectedIdentity ?? PrivateFileWriter.lstatRevision(at: url)?.identity
             let incident = ErrorFeedback.capture(.fileSave, error: error, reason: .operationFailed, stage: ErrorIncident.Stage.failedSaveSpillCleanup, useCachedPreferences: true)
             let draft = IncidentDraft(incident)
             draft.includeDocument = false
@@ -2237,6 +2252,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             failedSpillCleanupFailures.append(PendingSpillCleanupFailure(
                 url: url,
                 filename: url.lastPathComponent,
+                expectedIdentity: capturedIdentity,
                 failureDraft: draft,
                 includeDiagnostics: true
             ))
@@ -2246,8 +2262,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     /// Deletes a stale/orphaned spill file ONLY after verifying under the spill lock that neither
     /// `failed-saves-index.json` nor pending/in-flight recovery state references that exact
-    /// filename, preventing a stale save callback from deleting the sole indexed payload (H29-08).
-    private func scheduleRemoveSpillFile(at url: URL, verifyUnreferencedInIndex: Bool = false, completion: ((Bool) -> Void)? = nil) {
+    /// filename AND (when supplied) the file still matches `expectedIdentity` (H29-08, R59 H-F02).
+    private func scheduleRemoveSpillFile(
+        at url: URL,
+        verifyUnreferencedInIndex: Bool = false,
+        expectedIdentity: FileIdentity? = nil,
+        completion: ((Bool) -> Void)? = nil
+    ) {
         let remover = Self.failedSaveSpillRemoverForTesting ?? { try FileManager.default.removeItem(at: $0) }
         let spillDir = url.deletingLastPathComponent()
         let indexURL = spillDir.appendingPathComponent(Self.failedSaveIndexFilename)
@@ -2258,35 +2279,65 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let targetName = url.lastPathComponent
         Self.failedSaveSpillIOQueue.async { [weak self] in
             if verifyUnreferencedInIndex {
-                var safeToDelete = false
+                enum SpillDeleteVerdict {
+                    case safeToDelete
+                    case obsoleteRetireWithoutDeleting
+                    case indeterminateKeepRetry
+                }
+                var verdict: SpillDeleteVerdict = .indeterminateKeepRetry
                 let checkReferencedLocked: () -> Void = {
                     if Self.inFlightSpillFilenames(in: spillDir).contains(targetName) {
+                        verdict = .obsoleteRetireWithoutDeleting
                         return
                     }
                     if let self {
                         self.spillCoordinatorLock.lock()
                         let inPending = self.pendingUnindexedRecordsByID.values.contains { $0.fileURL.lastPathComponent == targetName }
                         self.spillCoordinatorLock.unlock()
-                        if inPending { return }
+                        if inPending {
+                            verdict = .obsoleteRetireWithoutDeleting
+                            return
+                        }
+                    }
+                    if let expectedIdentity {
+                        if let liveRev = PrivateFileWriter.lstatRevision(at: url) {
+                            if liveRev.identity != expectedIdentity {
+                                verdict = .obsoleteRetireWithoutDeleting
+                                return
+                            }
+                        } else if errno == ENOENT {
+                            verdict = .obsoleteRetireWithoutDeleting
+                            return
+                        } else {
+                            verdict = .indeterminateKeepRetry
+                            return
+                        }
                     }
                     do {
                         let rawIndex: Data
                         if let customIndexReader {
                             rawIndex = try customIndexReader(indexURL)
-                            if rawIndex.count > maxIndexBytes { return }
+                            if rawIndex.count > maxIndexBytes {
+                                verdict = .indeterminateKeepRetry
+                                return
+                            }
                         } else {
                             rawIndex = try BoundedFileReader.read(indexURL, maxBytes: maxIndexBytes, rejectSymlink: true)
                         }
                         guard let decoded = try? Self.decodeValidatedFailedSaveIndex(rawIndex) else {
+                            verdict = .indeterminateKeepRetry
                             return
                         }
                         if decoded.entries.contains(where: { $0.spilledFilename == targetName }) {
+                            verdict = .obsoleteRetireWithoutDeleting
                             return
                         }
-                        safeToDelete = true
+                        verdict = .safeToDelete
                     } catch {
                         if Self.isNoSuchFileError(error) {
-                            safeToDelete = true
+                            verdict = .safeToDelete
+                        } else {
+                            verdict = .indeterminateKeepRetry
                         }
                     }
                 }
@@ -2294,14 +2345,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     do {
                         try Self.withFailedSaveSpillLock(in: spillDir, enabled: true, timeout: lockTimeout) {
                             checkReferencedLocked()
-                            guard safeToDelete else { return }
+                            guard verdict == .safeToDelete else { return }
                             try remover(url)
                         }
                         Task { @MainActor [weak self] in
-                            if safeToDelete {
+                            switch verdict {
+                            case .safeToDelete, .obsoleteRetireWithoutDeleting:
                                 self?.failedSpillCleanupFailures.removeAll { $0.url.standardizedFileURL == url.standardizedFileURL }
+                                completion?(true)
+                            case .indeterminateKeepRetry:
+                                completion?(false)
                             }
-                            completion?(true)
                         }
                     } catch {
                         if Self.isNoSuchFileError(error) {
@@ -2311,8 +2365,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             }
                         } else {
                             Task { @MainActor [weak self] in
-                                if safeToDelete {
-                                    self?.recordFailedSpillCleanupFailure(url: url, error: error)
+                                if verdict == .safeToDelete {
+                                    self?.recordFailedSpillCleanupFailure(url: url, error: error, expectedIdentity: expectedIdentity)
                                 }
                                 completion?(false)
                             }
@@ -2321,8 +2375,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     return
                 } else {
                     checkReferencedLocked()
-                    guard safeToDelete else {
-                        Task { @MainActor in completion?(true) }
+                    switch verdict {
+                    case .safeToDelete:
+                        break
+                    case .obsoleteRetireWithoutDeleting:
+                        Task { @MainActor [weak self] in
+                            self?.failedSpillCleanupFailures.removeAll { $0.url.standardizedFileURL == url.standardizedFileURL }
+                            completion?(true)
+                        }
+                        return
+                    case .indeterminateKeepRetry:
+                        Task { @MainActor in completion?(false) }
                         return
                     }
                 }
@@ -2341,7 +2404,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     }
                 } else {
                     Task { @MainActor [weak self] in
-                        self?.recordFailedSpillCleanupFailure(url: url, error: error)
+                        self?.recordFailedSpillCleanupFailure(url: url, error: error, expectedIdentity: expectedIdentity)
                         completion?(false)
                     }
                 }
@@ -2354,7 +2417,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             completion?(false)
             return
         }
-        scheduleRemoveSpillFile(at: item.url) { [weak self] ok in
+        // R59 H-F02: Always revalidate deferred cleanup retries under the spill lock against the
+        // live index, pending/in-flight ownership, and original file identity before unlinking.
+        scheduleRemoveSpillFile(at: item.url, verifyUnreferencedInIndex: true, expectedIdentity: item.expectedIdentity) { [weak self] ok in
             if ok, let self, self.failedSpillCleanupFailures.isEmpty,
                self.statusKey == "Could not remove a saved report snapshot from disk. Keep this window open and try again." {
                 self.setManagedStatusKey(nil)
@@ -3070,8 +3135,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let spillDir = Self.failedSaveSpillDirectory
         let indexURL = spillDir.appendingPathComponent(Self.failedSaveIndexFilename)
         let scanStartEpoch = failedSaveMutationEpoch
+        var capturedRowRevisions: [UUID: UInt64] = [:]
         var activeSpillNames = Set(allFailedReportSaves.compactMap { $0.spilledSnapshotURL?.lastPathComponent })
         for entry in allFailedReportSaves {
+            capturedRowRevisions[entry.id] = entry.rowSyncRevision
             if let pendingName = entry.pendingUnindexedSpillURL?.lastPathComponent {
                 activeSpillNames.insert(pendingName)
             }
@@ -3099,7 +3166,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             var retiredFilenames = Set<String>()
             var declaredGenByID: [UUID: UInt64] = [:]
             var corruptedDetected = false
-            var cleanupErrors: [(URL, Error)] = []
+            var cleanupErrors: [(URL, Error, FileIdentity?)] = []
             var inventoryIncomplete = false
             var inventoryFailureKind: FailedSaveInventoryFailureKind? = nil
             var inventoryFailureError: Error? = nil
@@ -3155,6 +3222,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
                 var damagedIndexRecords: [PersistedFailedSaveRecord] = []
                 var missingTargetRecords: [PersistedFailedSaveRecord] = []
+                var corruptedIndexRecords: [(record: PersistedFailedSaveRecord, fileURL: URL)] = []
                 var protectedIDsFromSweep: Set<UUID> = []
                 var indexReadBlockedDirectoryScan = false
                 switch indexState {
@@ -3188,6 +3256,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         retiredFilenames.insert(retired.spilledFilename)
                         keptFilenames.insert(retired.spilledFilename)
                         let retiredURL = spillDir.appendingPathComponent(retired.spilledFilename)
+                        let retiredPreID = PrivateFileWriter.lstatRevision(at: retiredURL)?.identity
                         do {
                             try remover(retiredURL)
                             indexChanged = true
@@ -3196,7 +3265,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 indexChanged = true
                             } else {
                                 survivingRetiredRecords.append(retired)
-                                cleanupErrors.append((retiredURL, error))
+                                cleanupErrors.append((retiredURL, error, retiredPreID))
                             }
                         }
                     }
@@ -3277,11 +3346,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             // metadata intact (never dropping from `keptFilenames` or re-hashing in
                             // the orphan scan!), surface an integrity warning, and allow salvage
                             // only as an explicitly incomplete copy.
+                            protectedIDsFromSweep.insert(rec.id)
                             corruptedDetected = true
                             let quarantined = rec.markingCorrupted(warningKey: Self.corruptedSnapshotWarningKey)
                             if !rec.snapshotCorrupted || rec.lastRetryErrorKey != Self.corruptedSnapshotWarningKey {
                                 indexChanged = true
                             }
+                            corruptedIndexRecords.append((quarantined, fileURL))
                             validRecords.append((quarantined, fileURL))
                             retainedRecordsForIndex.append(quarantined)
                             keptFilenames.insert(rec.spilledFilename)
@@ -3320,7 +3391,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         // cleanup sweep: keep EVERY questionable file, check candidate bytes against
                         // stored size + SHA-256 before repairing, and preserve surviving older copies!
                         var repairedDamagedIndexRecord = false
-                        if !damagedIndexRecords.isEmpty || !missingTargetRecords.isEmpty {
+                        if !damagedIndexRecords.isEmpty || !missingTargetRecords.isEmpty || !corruptedIndexRecords.isEmpty {
                             let candidatesByID: [UUID: [(url: URL, name: String, generation: UInt64)]] = {
                                 var grouped: [UUID: [(url: URL, name: String, generation: UInt64)]] = [:]
                                 for fileURL in listedURLs {
@@ -3477,6 +3548,56 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                     retainedRecordsForIndex.append(rec)
                                 }
                             }
+                            // R59 H-F01: Search non-retired siblings of any `.corrupted` indexed
+                            // record for an exact byte-size + SHA-256 + UTF-8 match and promote
+                            // the intact copy before any sweep can remove it!
+                            var repairedCorruptedCount = 0
+                            for (quarantinedRec, _) in corruptedIndexRecords {
+                                let candidates = (candidatesByID[quarantinedRec.id] ?? []).filter { $0.name != quarantinedRec.spilledFilename }
+                                for c in candidates { keptFilenames.insert(c.name) }
+                                var matchedIntact: (url: URL, name: String, generation: UInt64)? = nil
+                                if let maxAllowedBytes = Self.validatedFailedSaveReadLimit(for: quarantinedRec.snapshotByteSize) {
+                                    for c in candidates {
+                                        do {
+                                            let data: Data
+                                            if let reader {
+                                                data = try reader(c.url)
+                                            } else {
+                                                data = try BoundedFileReader.read(c.url, maxBytes: maxAllowedBytes, rejectSymlink: true)
+                                            }
+                                            if data.count == quarantinedRec.snapshotByteSize
+                                                && FeedbackAttachmentClient.digest(data) == quarantinedRec.snapshotDigestSHA256
+                                                && String(data: data, encoding: .utf8) != nil {
+                                                matchedIntact = c
+                                                break
+                                            }
+                                        } catch {
+                                            if !Self.isNoSuchFileError(error) {
+                                                recordInventoryFailure(.readFailure, error: error)
+                                            }
+                                        }
+                                    }
+                                }
+                                if let matched = matchedIntact {
+                                    let repaired = quarantinedRec
+                                        .withRepairedStorage(filename: matched.name, generation: matched.generation)
+                                        .clearingCorrupted(warningKey: Self.corruptedSnapshotWarningKey)
+                                    validRecords.removeAll { $0.record.id == quarantinedRec.id }
+                                    retainedRecordsForIndex.removeAll { $0.id == quarantinedRec.id }
+                                    validRecords.append((repaired, matched.url))
+                                    retainedRecordsForIndex.append(repaired)
+                                    keptFilenames.insert(matched.name)
+                                    repairedDamagedIndexRecord = true
+                                    repairedCorruptedCount += 1
+                                    indexChanged = true
+                                }
+                            }
+                            if repairedCorruptedCount > 0 {
+                                corruptedDetected = validRecords.contains { $0.record.snapshotCorrupted }
+                                    || missingTargetRecords.contains { m in
+                                        !validRecords.contains { $0.record.id == m.id && !$0.record.snapshotCorrupted }
+                                    }
+                            }
                             if repairedDamagedIndexRecord,
                                !retainedRecordsForIndex.isEmpty,
                                let repairedData = Self.encodeBoundedFailedSaveIndex(
@@ -3484,7 +3605,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                    retiredEntries: survivingRetiredRecords,
                                    maxIndexBytes: maxIndexBytes
                                ) {
-                                _ = try? PrivateFileWriter.writeAtomic(repairedData, to: indexURL)
+                                if (try? PrivateFileWriter.writeAtomic(repairedData, to: indexURL)) == nil {
+                                    recordInventoryFailure(.readFailure, error: CocoaError(.fileWriteUnknown))
+                                }
                             }
                         }
                         if !inventoryIncomplete {
@@ -3650,6 +3773,19 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                     markerURLsToDeleteAfterIndexPublish.append(info.markerURL)
                                     continue
                                 }
+                                // R59 H-F01: Never let a damaged pending marker from an interrupted
+                                // replacement displace an already-verified intact indexed copy!
+                                if info.record.snapshotCorrupted,
+                                   validRecords.contains(where: { $0.record.id == promotedID && !$0.record.snapshotCorrupted }) {
+                                    protectedIDsFromSweep.insert(promotedID)
+                                    keptFilenames.insert(info.record.spilledFilename)
+                                    markerURLsToDeleteAfterIndexPublish.append(info.markerURL)
+                                    indexChanged = true
+                                    continue
+                                }
+                                if info.record.snapshotCorrupted {
+                                    protectedIDsFromSweep.insert(promotedID)
+                                }
                                 committedGenByID[promotedID] = info.record.effectiveStorageGeneration
                                 validRecords.removeAll { $0.record.id == promotedID }
                                 retainedRecordsForIndex.removeAll { $0.id == promotedID }
@@ -3752,11 +3888,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                        protectedIDsFromSweep.contains(parsed.id) {
                                         continue
                                     }
+                                    let preDeleteIdentity = PrivateFileWriter.lstatRevision(at: fileURL)?.identity
                                     do {
                                         try remover(fileURL)
                                     } catch {
                                         if !Self.isNoSuchFileError(error) {
-                                            cleanupErrors.append((fileURL, error))
+                                            cleanupErrors.append((fileURL, error, preDeleteIdentity))
                                         }
                                     }
                                 }
@@ -3876,18 +4013,36 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     // H27-08: Never revive a row explicitly dismissed while this rescan was reading disk!
                     guard !wasRemovedSinceScanStart(rec.id) else { continue }
                     if let existing = self.findFailedReportSave(rec.id) {
-                        // H-08: Refresh verification / corruption status on existing disk-backed
-                        // rows when generation and file still match, preserving newer local
-                        // generations, in-flight retry/delete operations, and removals!
-                        if !self.inFlightFailedSaveRetryIDs.contains(rec.id),
-                           existing.storageGeneration == rec.effectiveStorageGeneration,
-                           existing.spilledSnapshotURL?.lastPathComponent == fileURL.lastPathComponent {
-                            self.mutateFailedReportSave(rec.id) { row in
-                                row.snapshotCorrupted = rec.snapshotCorrupted
-                                if rec.snapshotCorrupted {
-                                    row.lastRetryErrorKey = Self.corruptedSnapshotWarningKey
-                                } else if row.lastRetryErrorKey == Self.corruptedSnapshotWarningKey {
-                                    row.lastRetryErrorKey = nil
+                        // H-08 & R59 H-F11: Refresh verification/corruption status AND rebind an
+                        // unmodified disk-backed row to a newly repaired digest-matching sibling
+                        // (updating URL, storageGeneration, committedSpillGeneration, and corruption
+                        // state together) while preserving newer live edits, replacements, or retries!
+                        let capturedRev = capturedRowRevisions[rec.id]
+                        let unchangedSinceScan = (capturedRev == nil || existing.rowSyncRevision == capturedRev)
+                        if !self.inFlightFailedSaveRetryIDs.contains(rec.id), unchangedSinceScan {
+                            if existing.storageGeneration == rec.effectiveStorageGeneration,
+                               existing.spilledSnapshotURL?.lastPathComponent == fileURL.lastPathComponent {
+                                self.mutateFailedReportSave(rec.id, bumpSyncRevision: false) { row in
+                                    row.snapshotCorrupted = rec.snapshotCorrupted
+                                    if rec.snapshotCorrupted {
+                                        row.lastRetryErrorKey = Self.corruptedSnapshotWarningKey
+                                    } else if row.lastRetryErrorKey == Self.corruptedSnapshotWarningKey {
+                                        row.lastRetryErrorKey = nil
+                                    }
+                                }
+                            } else if existing.snapshot.isEmpty,
+                                      existing.pendingUnindexedSpillURL == nil,
+                                      existing.snapshotDigestSHA256 == rec.snapshotDigestSHA256,
+                                      existing.snapshotByteSize == rec.snapshotByteSize,
+                                      !rec.snapshotCorrupted {
+                                self.mutateFailedReportSave(rec.id, bumpSyncRevision: false) { row in
+                                    row.spilledSnapshotURL = fileURL
+                                    row.storageGeneration = rec.effectiveStorageGeneration
+                                    row.committedSpillGeneration = rec.effectiveStorageGeneration
+                                    row.snapshotCorrupted = false
+                                    if row.lastRetryErrorKey == Self.corruptedSnapshotWarningKey {
+                                        row.lastRetryErrorKey = nil
+                                    }
                                 }
                             }
                         }
@@ -3954,8 +4109,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 // H-08: Recompute aggregate corruption warning AFTER refreshing existing rows so
                 // both valid->damaged and damaged->repaired rescans update the banner immediately!
                 self.hasCorruptedFailedSaveWarning = corruptedDetected || self.allFailedReportSaves.contains { $0.snapshotCorrupted }
-                for (failedURL, err) in cleanupErrors {
-                    self.recordFailedSpillCleanupFailure(url: failedURL, error: err)
+                for (failedURL, err, expectedID) in cleanupErrors {
+                    self.recordFailedSpillCleanupFailure(url: failedURL, error: err, expectedIdentity: expectedID)
                 }
                 // H30-01 & H33-15: Reconcile any persisted material drafts saved on quit that are
                 // not already claimed by active/archived drafts or failed-save rows so users can
@@ -6343,11 +6498,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             ?? overflowFailedReportSaves.first(where: { $0.id == id })
     }
 
-    private func mutateFailedReportSave(_ id: UUID, _ body: (inout FailedReportSave) -> Void) {
+    private func mutateFailedReportSave(_ id: UUID, bumpSyncRevision: Bool = true, _ body: (inout FailedReportSave) -> Void) {
         if let idx = failedReportSaves.firstIndex(where: { $0.id == id }) {
             body(&failedReportSaves[idx])
+            if bumpSyncRevision { failedReportSaves[idx].rowSyncRevision &+= 1 }
         } else if let idx = overflowFailedReportSaves.firstIndex(where: { $0.id == id }) {
             body(&overflowFailedReportSaves[idx])
+            if bumpSyncRevision { overflowFailedReportSaves[idx].rowSyncRevision &+= 1 }
         }
     }
 

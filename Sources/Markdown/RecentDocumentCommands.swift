@@ -2,12 +2,16 @@ import SwiftUI
 import AppKit
 
 /// Serializes Open Recent activation tokens so a slow earlier selection can never open,
-/// overwrite recent history, or present its failure over a newer Open Recent selection (R52 F-02).
+/// overwrite recent history, or present its failure over a newer Open Recent selection (R52 F-02, R59 H-F13).
 final class RecentDocumentOpenSequencer {
     static let shared = RecentDocumentOpenSequencer()
 
     private let lock = NSLock()
     private var latestActivationSequence: UInt64 = 0
+    /// Tracks recently superseded Open Recent URLs so a SwiftUI scene that still runs `onAppear`
+    /// for a cancelled/superseded document open does not prepend it to recent history or update
+    /// restoration state over the newer winning selection (R59 H-F13).
+    private var suppressedScenePaths: [String: UInt64] = [:]
 
     func nextActivationSequence() -> UInt64 {
         lock.lock()
@@ -22,10 +26,40 @@ final class RecentDocumentOpenSequencer {
         return sequence == latestActivationSequence
     }
 
+    func markSupersededScenePath(_ url: URL, sequence: UInt64) {
+        let key = url.standardizedFileURL.path
+        lock.lock()
+        if sequence < latestActivationSequence {
+            suppressedScenePaths[key] = latestActivationSequence
+        }
+        lock.unlock()
+    }
+
+    func clearSuppressedScenePath(_ url: URL) {
+        let key = url.standardizedFileURL.path
+        lock.lock()
+        suppressedScenePaths.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    func shouldRecordSceneAppearance(for url: URL) -> Bool {
+        let key = url.standardizedFileURL.path
+        lock.lock()
+        defer { lock.unlock() }
+        guard let suppressedAt = suppressedScenePaths[key] else { return true }
+        if suppressedAt == latestActivationSequence {
+            suppressedScenePaths.removeValue(forKey: key)
+            return false
+        }
+        suppressedScenePaths.removeValue(forKey: key)
+        return true
+    }
+
     func resetForTesting() {
         lock.lock()
         defer { lock.unlock() }
         latestActivationSequence = 0
+        suppressedScenePaths.removeAll()
     }
 }
 
@@ -106,9 +140,11 @@ struct RecentDocumentCommands: Commands {
     }
 
     /// Executes an Open Recent selection with monotonic activation and requested-path arrival
-    /// sequencing checked at every async boundary (before opening, before history recording,
-    /// before failure capture, and immediately before presenting recovery) so slow resolutions
-    /// or completions never overtake a newer user selection (R52 Host F-02).
+    /// sequencing checked at every async boundary (before opening, before presentation, before
+    /// history recording, before failure capture, and immediately before presenting recovery).
+    /// Opens with `display: false` until the activation token is rechecked on MainActor so a
+    /// superseded document is never shown over a newer selection or allowed to prepend itself
+    /// via scene appearance (R52 Host F-02, R59 H-F13).
     static func openURL(
         _ url: URL,
         history: RecentDocumentHistory = .shared,
@@ -117,8 +153,10 @@ struct RecentDocumentCommands: Commands {
             DocumentOpenSupport.resolveForOpeningAsync(target, completion: completion)
         },
         openDocument: @escaping (URL, @escaping (NSDocument?, Bool, Error?) -> Void) -> Void = { resolvedURL, completion in
-            NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true, completionHandler: completion)
+            NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: false, completionHandler: completion)
         },
+        presentDocument: ((NSDocument, Bool) -> Void)? = nil,
+        closeSupersededDocument: ((NSDocument) -> Void)? = nil,
         recordHistory: ((URL, URL?) -> Void)? = nil,
         captureFailure: @escaping (Error, URL, @escaping (ErrorIncident) -> Void) -> Void = { error, target, completion in
             DocumentOpenSupport.captureOpenFailureAsync(error, for: target, completion: completion)
@@ -127,6 +165,7 @@ struct RecentDocumentCommands: Commands {
         onSuperseded: (() -> Void)? = nil
     ) {
         let activationSeq = sequencer.nextActivationSequence()
+        sequencer.clearSuppressedScenePath(url)
         let arrivalSeq = DocumentPositionStore.nextArrivalSequence()
         let requestedPath = url.standardizedFileURL.path
         let arrivalLease = AppDelegate.beginRequestedURLArrival(arrivalSeq, for: requestedPath)
@@ -147,6 +186,17 @@ struct RecentDocumentCommands: Commands {
             history.record(resolvedURL, replacing: replacedURL)
         }
 
+        let showDoc: (NSDocument, Bool) -> Void = presentDocument ?? { doc, alreadyOpen in
+            if !alreadyOpen && doc.windowControllers.isEmpty {
+                doc.makeWindowControllers()
+            }
+            doc.showWindows()
+        }
+
+        let closeDoc: (NSDocument) -> Void = closeSupersededDocument ?? { doc in
+            doc.close()
+        }
+
         resolve(url) { result in
             switch result {
             case .failure(let error):
@@ -165,13 +215,23 @@ struct RecentDocumentCommands: Commands {
                 }
             case .success(let resolvedURL):
                 guard isCurrent() else {
+                    sequencer.markSupersededScenePath(url, sequence: activationSeq)
+                    sequencer.markSupersededScenePath(resolvedURL, sequence: activationSeq)
                     arrivalLease.finish()
                     onSuperseded?()
                     return
                 }
-                openDocument(resolvedURL) { _, _, error in
+                sequencer.clearSuppressedScenePath(resolvedURL)
+                openDocument(resolvedURL) { document, documentWasAlreadyOpen, error in
                     DispatchQueue.main.async {
                         guard isCurrent() else {
+                            sequencer.markSupersededScenePath(url, sequence: activationSeq)
+                            sequencer.markSupersededScenePath(resolvedURL, sequence: activationSeq)
+                            // Dispose ONLY of a freshly opened, unshown document owned by this
+                            // superseded request — never close an already-open document window!
+                            if let document, !documentWasAlreadyOpen {
+                                closeDoc(document)
+                            }
                             arrivalLease.finish()
                             onSuperseded?()
                             return
@@ -187,6 +247,9 @@ struct RecentDocumentCommands: Commands {
                             }
                         } else {
                             defer { arrivalLease.finish() }
+                            if let document {
+                                showDoc(document, documentWasAlreadyOpen)
+                            }
                             commitHistory(resolvedURL, resolvedURL != url ? url : nil)
                         }
                     }

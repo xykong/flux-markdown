@@ -100,6 +100,9 @@ case .reconcileEditorState(let baselinePath):
     }
 
 case .repairQuickLook(let editorStateJSON):
+    // R59 H-F09: Propagate a 52s monotonic operation budget inside the 60s outer last-resort
+    // deadline so repair can reap children, settle/preserve its ledger, and emit localized output.
+    let repairDeadline = ProcessInfo.processInfo.systemUptime + 52.0
     armCLIModeDeadline(seconds: 60.0, modeLabel: "repair-quicklook")
     let lang = AppearancePreference.readOnlyUILanguage()
     LocalizationManager.bootstrapInProcess(initialPreference: lang)
@@ -115,7 +118,11 @@ case .repairQuickLook(let editorStateJSON):
         editors = parsed.flatEditors
         editorRoles = parsed.roleMap
     }
-    let result = QuickLookRegistration.repairCurrentApp(editors: editors, editorRoles: editorRoles)
+    let result = QuickLookRegistration.repairCurrentApp(
+        editors: editors,
+        editorRoles: editorRoles,
+        deadlineUptime: repairDeadline
+    )
     let stdoutPayload = Data("editor_verification=\(result.editorVerificationStatus.rawValue)\n".utf8)
     var stderrString = ""
     for error in result.errors { stderrString += error + "\n" }
@@ -148,13 +155,16 @@ case .quickLookDiagnostics:
     exit(exitCode)
 
 case .quickLookSelfTest(let probeToken):
+    // R59 H-F09: Propagate a 52s monotonic operation budget inside the 60s outer last-resort
+    // deadline so self-test cleans up its temporary fixture and emits localized output cleanly.
+    let selfTestDeadline = ProcessInfo.processInfo.systemUptime + 52.0
     armCLIModeDeadline(seconds: 60.0, modeLabel: "quicklook-self-test")
     let lang = AppearancePreference.readOnlyUILanguage()
     LocalizationManager.bootstrapInProcess(initialPreference: lang)
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     DispatchQueue.main.async {
-        QuickLookSelfTest.shared.startWithResult(probeToken: probeToken) { result in
+        QuickLookSelfTest.shared.startWithResult(probeToken: probeToken, deadlineUptime: selfTestDeadline) { result in
             let formatted = CLIErrorGuidance.formatQuickLookSelfTestResult(result: result, languagePreference: lang)
             let exitCode = CLITerminalIO.deliverMandatoryStdoutResult(
                 operationExitCode: formatted.exitCode,
@@ -208,6 +218,9 @@ case .gui:
         defaults: .standard,
         timeout: 0.2
     )
+    // R59 H-F15: Capture the pre-bootstrap `AppleLanguages` snapshot BEFORE `bootstrap` writes
+    // any new override; keep `"unknown"` if the bounded pre-bootstrap read was unavailable.
+    let preBootstrapAppLanguages = LocalizationManager.preBootstrapApplicationLanguagesDiagnosticValue(defaults: .standard)
     LocalizationManager.bootstrap(
         initialPreference: initialLanguage,
         preservePersistedOverride: !preference.hasAuthoritativeDiskSnapshot
@@ -218,13 +231,14 @@ case .gui:
     _ = LaunchRestorationApplication.shared
     LaunchDocumentRestoration.hydrateAsync(in: .standard)
     var environment = DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: initialLanguage)
-    environment["applicationLanguagesBeforeBootstrap"] = "unknown"
+    environment["applicationLanguagesBeforeBootstrap"] = preBootstrapAppLanguages
     preference.startDiagnosticSession(environment: environment)
     DiagnosticEnvironment.refreshAsync(languagePreference: initialLanguage) { refreshed in
         var updates: [String: String] = [:]
         if let appLangs = refreshed["applicationLanguages"] {
+            // R59 H-F15: Update ONLY post-bootstrap `applicationLanguages`; never overwrite
+            // `applicationLanguagesBeforeBootstrap` with the post-bootstrap domain value!
             updates["applicationLanguages"] = appLangs
-            updates["applicationLanguagesBeforeBootstrap"] = appLangs
         }
         if let globalLangs = refreshed["globalLanguages"] {
             updates["globalLanguages"] = globalLangs

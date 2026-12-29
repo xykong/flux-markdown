@@ -546,18 +546,40 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private nonisolated let followRepliesPrefLock = NSLock()
     private nonisolated(unsafe) var cachedFollowRepliesEnabledStorage: Bool = true
     private var hasExplicitLocalFollowRepliesWrite = false
+    /// R59 H-F03 & H-F05: Track authoritative readiness independently for `feedback.followReplies`,
+    /// `feedback.notifiedReplies`, and persisted notification owners so cold deferred startup never
+    /// polls GitHub, persists registrations, or fires duplicate notifications while defaults are unread.
+    private var isFollowRepliesPrefResolved: Bool = true
+    private var isNotifiedLogResolved: Bool = true
+    private var isNotificationOwnersResolved: Bool = true
+    private var pendingRefreshAfterPrefResolution = false
+    private var pendingForcedRefreshAfterPrefResolution = false
+    private var pendingDirectDrainAfterPrefResolution = false
+    private var pendingRegistrationsAfterPrefResolution: [ErrorIncident] = []
+    private var pendingNotifyNewRepliesAfterLogResolution = false
+    private var locallyAcceptedNotifiedIDsBeforeHydration: [String] = []
     private var followRepliesHydrationInFlight = false
+    private var followRepliesPrefReadRetryWorkItem: DispatchWorkItem?
     private nonisolated(unsafe) var pendingFollowRepliesPrefWriteSeq: UInt64 = 0
     private nonisolated(unsafe) var completedFollowRepliesPrefWriteSeq: UInt64 = 0
-    private nonisolated(unsafe) var followRepliesPrefFlushWaiters: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
+    private nonisolated(unsafe) var followRepliesPrefFlushWaiters: [(id: UUID, targetSeq: UInt64, completion: (Bool) -> Void)] = []
     private var cachedPersistedNotificationOwners: [String: String] = [:]
     private var cachedNotifiedLog: [String] = []
     private var hasLocalNotificationOwnerMutation = false
     private var hasLocalNotifiedLogMutation = false
-    /// Test seams for verifying off-main follow-replies preference hydration/persistence (R58 H-01).
+    /// Test seams for verifying off-main follow-replies preference hydration/persistence (R58 H-01, R59 H-F03/05/06/16).
     internal var followRepliesReaderForTesting: (() -> Bool?)?
     internal var followRepliesWriterForTesting: ((Bool) -> Void)?
     internal var followRepliesHydrationTimeoutForTesting: TimeInterval?
+    internal var notifiedLogReaderForTesting: (() -> [String]?)?
+    internal var followRepliesPrefWriteHookForTesting: ((String) -> Void)?
+    internal var isFollowRepliesPrefResolvedForTesting: Bool { isFollowRepliesPrefResolved }
+    internal var isNotifiedLogResolvedForTesting: Bool { isNotifiedLogResolved }
+    internal var followRepliesPrefFlushWaiterCountForTesting: Int {
+        followRepliesPrefLock.lock()
+        defer { followRepliesPrefLock.unlock() }
+        return followRepliesPrefFlushWaiters.count
+    }
 
     /// Thread-safe, purely in-memory snapshot of the reply-tracking preference so `ErrorFeedback`
     /// and incident UI construction never perform synchronous `UserDefaults` I/O on the main actor (R58 H-01).
@@ -579,6 +601,38 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         followRepliesPrefLock.unlock()
     }
 
+    /// R59 H-F06: Unified sequence-tracked off-main enqueue helper for EVERY mutation on
+    /// `followRepliesPrefWriteQueue` (including `enable`, `notifiedLog`, and `persistedNotificationOwners`)
+    /// so quit checks and termination flushes wait for accepted reply logs and owner maps too.
+    private func enqueueFollowRepliesDefaultsMutation(label: String, _ work: @escaping @Sendable () -> Void) {
+        followRepliesPrefLock.lock()
+        pendingFollowRepliesPrefWriteSeq &+= 1
+        let seq = pendingFollowRepliesPrefWriteSeq
+        followRepliesPrefLock.unlock()
+        let hook = followRepliesPrefWriteHookForTesting
+        followRepliesPrefWriteQueue.async { [weak self] in
+            hook?(label)
+            work()
+            guard let self else { return }
+            var toNotify: [(Bool) -> Void] = []
+            self.followRepliesPrefLock.lock()
+            if seq > self.completedFollowRepliesPrefWriteSeq {
+                self.completedFollowRepliesPrefWriteSeq = seq
+            }
+            var remaining: [(id: UUID, targetSeq: UInt64, completion: (Bool) -> Void)] = []
+            for w in self.followRepliesPrefFlushWaiters {
+                if self.completedFollowRepliesPrefWriteSeq >= w.targetSeq {
+                    toNotify.append(w.completion)
+                } else {
+                    remaining.append(w)
+                }
+            }
+            self.followRepliesPrefFlushWaiters = remaining
+            self.followRepliesPrefLock.unlock()
+            for cb in toNotify { cb(true) }
+        }
+    }
+
     private func waitForPendingFollowRepliesPrefWriteAsync(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
         followRepliesPrefLock.lock()
         let targetSeq = pendingFollowRepliesPrefWriteSeq
@@ -587,10 +641,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             DispatchQueue.main.async { completion(true) }
             return
         }
+        let waiterID = UUID()
         let settleLock = NSLock()
         var settled = false
         var timer: DispatchWorkItem?
-        func finish(_ ok: Bool) {
+        let finish: (Bool) -> Void = { [weak self] ok in
             settleLock.lock()
             guard !settled else { settleLock.unlock(); return }
             settled = true
@@ -598,9 +653,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             timer = nil
             settleLock.unlock()
             t?.cancel()
+            if let self {
+                self.followRepliesPrefLock.lock()
+                self.followRepliesPrefFlushWaiters.removeAll { $0.id == waiterID }
+                self.followRepliesPrefLock.unlock()
+            }
             DispatchQueue.main.async { completion(ok) }
         }
-        followRepliesPrefFlushWaiters.append((targetSeq: targetSeq, completion: finish))
+        followRepliesPrefFlushWaiters.append((id: waiterID, targetSeq: targetSeq, completion: finish))
         followRepliesPrefLock.unlock()
 
         let work = DispatchWorkItem { finish(false) }
@@ -614,35 +674,56 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
-    /// Bounded off-main refresh of `feedback.followReplies` (and initial notification-owner /
-    /// notified-log caches when launched deferred) so launch, activation, and error UI never
-    /// perform synchronous `UserDefaults` I/O on the main actor (R58 H-01).
+    /// Bounded off-main refresh of `feedback.followReplies` and notification-owner / notified-log
+    /// caches. Keeps unresolved state paused across timeouts, retries caches until resolved, and
+    /// applies late valid completions cleanly instead of dropping opt-outs or dedup history (R58 H-01, R59 H-F03/H-F05).
     func refreshFollowRepliesPreferenceAsync(includeCaches: Bool = false, completion: (() -> Void)? = nil) {
         if followRepliesHydrationInFlight {
             if let completion { DispatchQueue.main.async(execute: completion) }
             return
         }
+        followRepliesPrefReadRetryWorkItem?.cancel()
+        followRepliesPrefReadRetryWorkItem = nil
         followRepliesHydrationInFlight = true
         let targetDefaults = defaults
         let reader = followRepliesReaderForTesting
+        let logReader = notifiedLogReaderForTesting
+        let shouldReadCaches = includeCaches || !isNotifiedLogResolved || !isNotificationOwnersResolved
         let timeout = max(0.02, followRepliesHydrationTimeoutForTesting ?? 0.5)
         let settleLock = NSLock()
-        var settled = false
+        var callerSettled = false
         var watchdog: DispatchWorkItem?
-        func claim() -> Bool {
+        func claimCaller() -> Bool {
             settleLock.lock()
             defer { settleLock.unlock() }
-            guard !settled else { return false }
-            settled = true
+            guard !callerSettled else { return false }
+            callerSettled = true
             let t = watchdog
             watchdog = nil
             t?.cancel()
             return true
         }
         let timer = DispatchWorkItem { [weak self] in
-            guard claim() else { return }
+            guard claimCaller() else { return }
             Task { @MainActor [weak self] in
-                self?.followRepliesHydrationInFlight = false
+                guard let self else {
+                    completion?()
+                    return
+                }
+                self.followRepliesHydrationInFlight = false
+                if self.deferDefaultsIO && (!self.isFollowRepliesPrefResolved || !self.isNotifiedLogResolved) {
+                    let retryDelay = max(0.05, min(2.0, timeout))
+                    let retryItem = DispatchWorkItem { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self,
+                                  !self.freezingMergesForTermination,
+                                  (!self.isFollowRepliesPrefResolved || !self.isNotifiedLogResolved) else { return }
+                            self.refreshFollowRepliesPreferenceAsync(includeCaches: true)
+                        }
+                    }
+                    self.followRepliesPrefReadRetryWorkItem = retryItem
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + retryDelay, execute: retryItem)
+                }
                 completion?()
             }
         }
@@ -661,34 +742,107 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             } else {
                 readEnabled = (targetDefaults.object(forKey: "feedback.followReplies") as? Bool) ?? true
             }
-            let owners: [String: String]? = includeCaches
+            let owners: [String: String]? = shouldReadCaches
                 ? ((targetDefaults.dictionary(forKey: Self.activeNotificationOwnersDefaultsKey) as? [String: String]) ?? [:])
                 : nil
-            let logEntries: [String]? = includeCaches
-                ? (targetDefaults.stringArray(forKey: "feedback.notifiedReplies") ?? [])
+            let logEntries: [String]? = shouldReadCaches
+                ? (logReader?() ?? targetDefaults.stringArray(forKey: "feedback.notifiedReplies") ?? [])
                 : nil
-            guard claim() else { return }
+            let settledCallerNow = claimCaller()
             Task { @MainActor [weak self] in
                 guard let self else {
-                    completion?()
+                    if settledCallerNow { completion?() }
                     return
                 }
                 self.followRepliesHydrationInFlight = false
+                self.followRepliesPrefReadRetryWorkItem?.cancel()
+                self.followRepliesPrefReadRetryWorkItem = nil
+
+                let wasPrefResolved = self.isFollowRepliesPrefResolved
                 if !self.hasExplicitLocalFollowRepliesWrite {
+                    self.isFollowRepliesPrefResolved = true
                     self.updateCachedFollowRepliesEnabled(readEnabled)
+                    let turnedOff = self.followRepliesEnabled && !readEnabled
                     if self.followRepliesEnabled != readEnabled {
                         self.followRepliesEnabled = readEnabled
                     }
+                    if !readEnabled && (turnedOff || !wasPrefResolved) {
+                        self.applyDisabledFollowRepliesCleanup()
+                    }
                 }
-                if let owners, !self.hasLocalNotificationOwnerMutation {
-                    self.cachedPersistedNotificationOwners = owners
-                    self.restorePersistedNotificationOwners()
+                if let owners {
+                    self.isNotificationOwnersResolved = true
+                    if !self.hasLocalNotificationOwnerMutation {
+                        self.cachedPersistedNotificationOwners = owners
+                        self.restorePersistedNotificationOwners()
+                    }
                 }
-                if let logEntries, !self.hasLocalNotifiedLogMutation {
-                    self.cachedNotifiedLog = logEntries
+                if let logEntries {
+                    self.isNotifiedLogResolved = true
+                    if self.locallyAcceptedNotifiedIDsBeforeHydration.isEmpty && !self.hasLocalNotifiedLogMutation {
+                        self.cachedNotifiedLog = Array(logEntries.suffix(1000))
+                    } else {
+                        var merged = logEntries
+                        for acceptedID in self.locallyAcceptedNotifiedIDsBeforeHydration {
+                            merged = Self.appendNotifiedID(acceptedID, to: merged, limit: 1000)
+                        }
+                        if self.hasLocalNotifiedLogMutation {
+                            for liveID in self.cachedNotifiedLog {
+                                merged = Self.appendNotifiedID(liveID, to: merged, limit: 1000)
+                            }
+                        }
+                        self.locallyAcceptedNotifiedIDsBeforeHydration.removeAll()
+                        let trimmed = Array(merged.suffix(1000))
+                        self.cachedNotifiedLog = trimmed
+                        if self.deferDefaultsIO {
+                            let td = self.defaults
+                            self.enqueueFollowRepliesDefaultsMutation(label: "notifiedLog-merge") {
+                                td.set(trimmed, forKey: "feedback.notifiedReplies")
+                            }
+                        } else {
+                            self.defaults.set(trimmed, forKey: "feedback.notifiedReplies")
+                        }
+                    }
+                    if self.pendingNotifyNewRepliesAfterLogResolution {
+                        self.pendingNotifyNewRepliesAfterLogResolution = false
+                        self.notifyNewReplies()
+                    }
                 }
-                completion?()
+
+                if !wasPrefResolved && self.isFollowRepliesPrefResolved {
+                    self.drainDeferredActionsAfterPrefResolution()
+                }
+                if settledCallerNow {
+                    completion?()
+                }
             }
+        }
+    }
+
+    private func drainDeferredActionsAfterPrefResolution() {
+        let queuedRegistrations = pendingRegistrationsAfterPrefResolution
+        let needsDirectDrain = pendingDirectDrainAfterPrefResolution
+        let needsRefresh = pendingRefreshAfterPrefResolution
+        let forcedRefresh = pendingForcedRefreshAfterPrefResolution
+        pendingRegistrationsAfterPrefResolution.removeAll()
+        pendingDirectDrainAfterPrefResolution = false
+        pendingRefreshAfterPrefResolution = false
+        pendingForcedRefreshAfterPrefResolution = false
+
+        guard effectiveEnabled else {
+            if needsDirectDrain {
+                consumePendingDirectRegistrations()
+            }
+            return
+        }
+        for inc in queuedRegistrations {
+            register(inc)
+        }
+        if needsDirectDrain {
+            consumePendingDirectRegistrations()
+        }
+        if needsRefresh {
+            refresh(force: forcedRefresh)
         }
     }
 
@@ -1107,7 +1261,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             if deferDefaultsIO {
                 let targetDefaults = defaults
                 let storageKey = Self.activeNotificationOwnersDefaultsKey
-                followRepliesPrefWriteQueue.async {
+                enqueueFollowRepliesDefaultsMutation(label: "notificationOwners") {
                     if newValue.isEmpty {
                         targetDefaults.removeObject(forKey: storageKey)
                     } else {
@@ -1437,7 +1591,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             hasLocalNotifiedLogMutation = true
             if deferDefaultsIO {
                 let targetDefaults = defaults
-                followRepliesPrefWriteQueue.async {
+                enqueueFollowRepliesDefaultsMutation(label: "notifiedLog") {
                     targetDefaults.set(trimmed, forKey: "feedback.notifiedReplies")
                 }
             } else {
@@ -1480,11 +1634,17 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         deferInitialLoad: Bool = false,
         beforeInitialLoadHook: (() -> Void)? = nil,
         directRegistrationDirectory: URL? = nil,
-        sharedPreference: AppearancePreference? = nil
+        sharedPreference: AppearancePreference? = nil,
+        followRepliesReaderForTesting: (() -> Bool?)? = nil,
+        notifiedLogReaderForTesting: (() -> [String]?)? = nil,
+        followRepliesHydrationTimeoutForTesting: TimeInterval? = nil
     ) {
         self.file = file
         self.defaults = defaults
         self.deferDefaultsIO = deferInitialLoad
+        self.followRepliesReaderForTesting = followRepliesReaderForTesting
+        self.notifiedLogReaderForTesting = notifiedLogReaderForTesting
+        self.followRepliesHydrationTimeoutForTesting = followRepliesHydrationTimeoutForTesting
         if let directRegistrationDirectory {
             self.directRegistrationDirectory = directRegistrationDirectory
         } else if FeedbackPanelStyle.isRunningUnderXCTest {
@@ -1515,13 +1675,20 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         self.systemNotificationsAvailable = Bundle.main.bundleIdentifier == "com.xykong.Markdown"
         super.init()
         if deferInitialLoad {
-            // R58 H-01: Keep main-actor startup free of synchronous UserDefaults I/O; hydrate
-            // `feedback.followReplies`, notification owners, and notified log boundedly off-main.
+            // R58 H-01, R59 H-F03 & H-F05: Keep main-actor startup free of synchronous UserDefaults
+            // I/O AND mark preferences + notification history unresolved until authoritative reads
+            // (or explicit local choice) settle so polling/registration/notifications never run early.
+            isFollowRepliesPrefResolved = false
+            isNotifiedLogResolved = false
+            isNotificationOwnersResolved = false
             followRepliesEnabled = true
             updateCachedFollowRepliesEnabled(true)
             refreshFollowRepliesPreferenceAsync(includeCaches: true)
             loadInitialStateAsync()
         } else {
+            isFollowRepliesPrefResolved = true
+            isNotifiedLogResolved = true
+            isNotificationOwnersResolved = true
             defaults.register(defaults: ["feedback.followReplies": true])
             let initialEnabled = defaults.bool(forKey: "feedback.followReplies")
             followRepliesEnabled = initialEnabled
@@ -2179,6 +2346,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     /// acknowledging markers ONLY after durable history persistence or explicit tracking opt-out (Q16-11, Q18-07, H18-09, H18-10).
     func consumePendingDirectRegistrations(now: Date? = nil) {
         guard !freezingMergesForTermination else { return }
+        if deferDefaultsIO && !isFollowRepliesPrefResolved {
+            pendingDirectDrainAfterPrefResolution = true
+            if let now { pendingDirectRegistrationNow = now }
+            refreshFollowRepliesPreferenceAsync(includeCaches: true)
+            return
+        }
         if isDrainingDirectRegistrations {
             pendingDirectRegistrationDrain = true
             if let now { pendingDirectRegistrationNow = now }
@@ -2277,6 +2450,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     func register(_ incident: ErrorIncident) {
+        if deferDefaultsIO && !isFollowRepliesPrefResolved {
+            if !pendingRegistrationsAfterPrefResolution.contains(where: { $0.id == incident.id }) {
+                pendingRegistrationsAfterPrefResolution.append(incident)
+            }
+            refreshFollowRepliesPreferenceAsync(includeCaches: true)
+            return
+        }
         guard effectiveEnabled else { return }
         // H-21: Idempotent registration when the incident is already tracked and not untracked/suppressed,
         // so reopening the same report on GitHub does not bump mutation revision or cancel an in-flight manual link.
@@ -2460,42 +2640,52 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
+    private func applyDisabledFollowRepliesCleanup() {
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
+        syncing = false
+        pendingForcedRefresh = false
+        pendingRefreshAfterPrefResolution = false
+        pendingForcedRefreshAfterPrefResolution = false
+        pendingRegistrationsAfterPrefResolution.removeAll()
+        syncGeneration += 1
+        // Drain and discard any queued Quick Look direct markers while opted out (Q16-11).
+        consumePendingDirectRegistrations()
+        // Retire all pending & delivered notifications for tracked Issues AND any owners known
+        // only to the notification center / persisted owner map when reply checks turn off (H22-57, H29-15).
+        let trackedIssues = Set(state.reports.compactMap { $0.issue?.number })
+            .union(state.unread.map(\.issue.number))
+            .union(activeNotificationOwnerByIssue.keys)
+            .union(persistedNotificationOwners.keys.compactMap(Int.init))
+        for num in trackedIssues.sorted() {
+            retireIssueNotification(issueNumber: num)
+        }
+        reconcileSystemNotificationOwners()
+        failedNotificationAttemptByIssue.removeAll()
+        clearFailure(for: .notificationDelivery)
+        clearStatus(for: .notificationDelivery)
+        // Retire stale automatic reply-sync failures when reply tracking is turned off so a
+        // dead "Check Now" banner button never stays clickable while disabled (H18-18).
+        clearFailure(for: .replySync)
+        clearStatus(for: .replySync)
+    }
+
     func enable(_ value: Bool) {
         if value == followRepliesEnabled && hasExplicitLocalFollowRepliesWrite {
             return
         }
         hasExplicitLocalFollowRepliesWrite = true
+        isFollowRepliesPrefResolved = true
         updateCachedFollowRepliesEnabled(value)
         if deferDefaultsIO {
-            followRepliesPrefLock.lock()
-            pendingFollowRepliesPrefWriteSeq &+= 1
-            let seq = pendingFollowRepliesPrefWriteSeq
-            followRepliesPrefLock.unlock()
             let targetDefaults = defaults
             let writer = followRepliesWriterForTesting
-            followRepliesPrefWriteQueue.async { [weak self] in
+            enqueueFollowRepliesDefaultsMutation(label: "followReplies") {
                 if let writer {
                     writer(value)
                 } else {
                     targetDefaults.set(value, forKey: "feedback.followReplies")
                 }
-                guard let self else { return }
-                var toNotify: [(Bool) -> Void] = []
-                self.followRepliesPrefLock.lock()
-                if seq > self.completedFollowRepliesPrefWriteSeq {
-                    self.completedFollowRepliesPrefWriteSeq = seq
-                }
-                var remaining: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
-                for w in self.followRepliesPrefFlushWaiters {
-                    if self.completedFollowRepliesPrefWriteSeq >= w.targetSeq {
-                        toNotify.append(w.completion)
-                    } else {
-                        remaining.append(w)
-                    }
-                }
-                self.followRepliesPrefFlushWaiters = remaining
-                self.followRepliesPrefLock.unlock()
-                for cb in toNotify { cb(true) }
             }
         } else {
             if let writer = followRepliesWriterForTesting {
@@ -2512,28 +2702,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         pendingForcedRefresh = false
         syncGeneration += 1
         if value {
+            let queued = pendingRegistrationsAfterPrefResolution
+            pendingRegistrationsAfterPrefResolution.removeAll()
+            pendingDirectDrainAfterPrefResolution = false
+            pendingRefreshAfterPrefResolution = false
+            pendingForcedRefreshAfterPrefResolution = false
+            for inc in queued {
+                register(inc)
+            }
             consumePendingDirectRegistrations()
             refresh(force: true)
         } else {
-            // Drain and discard any queued Quick Look direct markers while opted out (Q16-11).
-            consumePendingDirectRegistrations()
-            // Retire all pending & delivered notifications for tracked Issues AND any owners known
-            // only to the notification center / persisted owner map when reply checks turn off (H22-57, H29-15).
-            let trackedIssues = Set(state.reports.compactMap { $0.issue?.number })
-                .union(state.unread.map(\.issue.number))
-                .union(activeNotificationOwnerByIssue.keys)
-                .union(persistedNotificationOwners.keys.compactMap(Int.init))
-            for num in trackedIssues.sorted() {
-                retireIssueNotification(issueNumber: num)
-            }
-            reconcileSystemNotificationOwners()
-            failedNotificationAttemptByIssue.removeAll()
-            clearFailure(for: .notificationDelivery)
-            clearStatus(for: .notificationDelivery)
-            // Retire stale automatic reply-sync failures when reply tracking is turned off so a
-            // dead "Check Now" banner button never stays clickable while disabled (H18-18).
-            clearFailure(for: .replySync)
-            clearStatus(for: .replySync)
+            applyDisabledFollowRepliesCleanup()
         }
     }
 
@@ -2771,7 +2951,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             return
         }
         let combinedFinish: (Bool) -> Void = { [weak self] historyOK in
-            guard let self, needsPrefWriteFlush else {
+            guard let self else {
+                finish(historyOK)
+                return
+            }
+            guard needsPrefWriteFlush || self.hasPendingFollowRepliesPrefWrite else {
                 finish(historyOK)
                 return
             }
@@ -3852,6 +4036,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     func refresh(force: Bool = false) {
         guard !freezingMergesForTermination else { return }
         if deferDefaultsIO {
+            if !isFollowRepliesPrefResolved {
+                // R59 H-F03: Keep polling paused until the authoritative preference read (or
+                // explicit local choice) settles so a saved opt-out never polls GitHub on cold launch.
+                pendingRefreshAfterPrefResolution = true
+                if force { pendingForcedRefreshAfterPrefResolution = true }
+                refreshFollowRepliesPreferenceAsync(includeCaches: true)
+                return
+            }
             refreshFollowRepliesPreferenceAsync()
         }
         if !effectiveEnabled {
@@ -5746,6 +5938,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         pruneFailedNotificationAttempts()
         reconcileDeliveredNotificationsWithUnread()
         guard (systemNotificationsAvailable || notificationAdder != nil), effectiveEnabled else { return }
+        if deferDefaultsIO && !isNotifiedLogResolved {
+            // R59 H-F05: Hold notification scheduling until `feedback.notifiedReplies` is
+            // authoritatively loaded so a slow startup read never fires duplicate notifications
+            // or overwrites prior deduplication history.
+            pendingNotifyNewRepliesAfterLogResolution = true
+            refreshFollowRepliesPreferenceAsync(includeCaches: true)
+            return
+        }
         let grouped = Dictionary(grouping: state.unread, by: { $0.issue.number })
         let sentSet = Set(notifiedLog)
         for (issueNumber, items) in grouped {
@@ -5806,6 +6006,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         let stillEligible = self.effectiveEnabled
                             && self.state.unread.contains(where: { $0.id == targetID && $0.issue.number == issueNumber })
                         if stillEligible {
+                            if self.deferDefaultsIO && !self.isNotifiedLogResolved {
+                                self.locallyAcceptedNotifiedIDsBeforeHydration.append(targetID)
+                            }
                             self.notifiedLog = Self.appendNotifiedID(targetID, to: self.notifiedLog, limit: 1000)
                             if (self.latestAcceptedAttemptSeqByIssue[issueNumber] ?? 0) <= attemptSeq {
                                 self.recordActiveNotificationOwner(replyID: targetID, attemptSeq: attemptSeq, forIssue: issueNumber)

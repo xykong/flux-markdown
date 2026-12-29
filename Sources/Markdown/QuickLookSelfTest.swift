@@ -114,7 +114,22 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    func startWithResult(probeToken: UUID = UUID(), completion: @escaping (RunResult) -> Void) {
+    /// R59 H-F09: Optional monotonic deadline bounding CLI self-test setup, polling delays, and
+    /// `log show` subprocess runs so fixture cleanup and localized CLI output finish BEFORE any
+    /// outer process watchdog (`_exit(124)`).
+    private var activeDeadlineUptime: TimeInterval?
+    var monotonicClockForTesting: (() -> TimeInterval)?
+    var logQueryTimedRunnerForTesting: (([String], TimeInterval) -> RegistrationCommandResult)?
+
+    private func currentMonotonicTime() -> TimeInterval {
+        monotonicClockForTesting?() ?? ProcessInfo.processInfo.systemUptime
+    }
+
+    func startWithResult(
+        probeToken: UUID = UUID(),
+        deadlineUptime: TimeInterval? = nil,
+        completion: @escaping (RunResult) -> Void
+    ) {
         // Distinguish an already-running self-test from a failure so re-triggering brings the
         // active test window forward instead of presenting a false failure alert (H5-32).
         guard self.completion == nil else {
@@ -125,6 +140,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         isRunning = true
         runSequenceCounter &+= 1
         activeRunSequence = runSequenceCounter
+        activeDeadlineUptime = deadlineUptime
         self.completion = completion
         let newGen = UUID()
         generation = newGen
@@ -167,7 +183,11 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         let hasCustomPollRunner = (pollRunnerForTesting != nil)
         let mainBundleURL = Bundle.main.bundleURL
 
-        let setupTimeout = max(0.05, setupTimeoutForTesting ?? 5.0)
+        let baseSetupTimeout = max(0.05, setupTimeoutForTesting ?? 5.0)
+        let setupTimeout: TimeInterval = {
+            guard let dl = activeDeadlineUptime else { return baseSetupTimeout }
+            return max(0.05, min(baseSetupTimeout, dl - currentMonotonicTime()))
+        }()
         let timeoutItem = DispatchWorkItem { [weak self] in
             guard let self, self.generation == newGen, self.completion != nil else { return }
             self.activeSetupTimeoutWorkItem = nil
@@ -356,6 +376,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         let completion = self.completion
         self.completion = nil
         isRunning = false
+        activeDeadlineUptime = nil
         invalidateActiveGenerationAndCancelScheduledPoll()
         preview?.close()
         preview = nil
@@ -401,11 +422,52 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         startFormatter.locale = Locale(identifier: "en_US_POSIX")
         startFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let startArg = startFormatter.string(from: startDate.addingTimeInterval(-1))
-        let queryRunner = logQueryRunnerForTesting ?? { args in
-            // Capture stdout separately from stderr so log warnings on stderr never corrupt JSON output (H10-28).
-            QuickLookRegistration.runStdoutOnly("/usr/bin/log", args)
+        let capturedDeadline = activeDeadlineUptime
+        if let capturedDeadline, (capturedDeadline - currentMonotonicTime()) <= 0.1 {
+            // R59 H-F09: Monotonic CLI budget expired before starting the next poll; finalize
+            // cleanly now so temporary fixtures are deleted and localized CLI output is emitted.
+            finish(lastQueryCompleted ? .unconfirmed : .evidenceUnavailable)
+            return
         }
-        let delay = pollDelayForTesting ?? 2.0
+        let baseDelay = pollDelayForTesting ?? 2.0
+        let delay: TimeInterval = {
+            guard let capturedDeadline else { return baseDelay }
+            let remaining = capturedDeadline - currentMonotonicTime()
+            return max(0.01, min(baseDelay, max(0.01, remaining - 0.15)))
+        }()
+        let queryRunner: ([String]) -> RegistrationCommandResult
+        if let timedTestRunner = logQueryTimedRunnerForTesting {
+            queryRunner = { args in
+                let stepTimeout: TimeInterval
+                if let capturedDeadline {
+                    let rem = capturedDeadline - self.currentMonotonicTime()
+                    guard rem > 0.05 else {
+                        return RegistrationCommandResult(status: -15, output: "")
+                    }
+                    stepTimeout = min(15.0, rem)
+                } else {
+                    stepTimeout = 15.0
+                }
+                return timedTestRunner(args, stepTimeout)
+            }
+        } else if let legacyTestRunner = logQueryRunnerForTesting {
+            queryRunner = legacyTestRunner
+        } else {
+            queryRunner = { args in
+                let stepTimeout: TimeInterval
+                if let capturedDeadline {
+                    let rem = capturedDeadline - self.currentMonotonicTime()
+                    guard rem > 0.05 else {
+                        return RegistrationCommandResult(status: -15, output: "")
+                    }
+                    stepTimeout = min(15.0, rem)
+                } else {
+                    stepTimeout = 15.0
+                }
+                // Capture stdout separately from stderr so log warnings on stderr never corrupt JSON output (H10-28).
+                return QuickLookRegistration.runStdoutOnly("/usr/bin/log", args, timeout: stepTimeout)
+            }
+        }
         let args = ["show", "--start", startArg, "--style", "json", "--predicate",
                     "subsystem == 'com.markdownquicklook.app' AND eventMessage CONTAINS '\(token)' AND eventMessage CONTAINS '\(nonce)'"]
         // Retain and cancel scheduled poll work items and check a thread-safe generation token
@@ -438,10 +500,10 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                 }
                 if success {
                     self.finish(.passed)
-                } else if self.attempts >= 8 {
-                    // H-13: Require a complete final query spanning the entire probe interval
-                    // before declaring `.unconfirmed`; if later queries failed or truncated, report
-                    // `.evidenceUnavailable` so prior verified probe records are preserved.
+                } else if self.attempts >= 8 || (capturedDeadline.map { ($0 - self.currentMonotonicTime()) <= 0.15 } ?? false) {
+                    // H-13 & R59 H-F09: Require a complete final query spanning the entire probe interval
+                    // before declaring `.unconfirmed`; also stop cleanly when the monotonic CLI budget
+                    // is exhausted so fixtures are removed and localized CLI output is emitted.
                     self.finish(self.lastQueryCompleted ? .unconfirmed : .evidenceUnavailable)
                 } else {
                     // Do not equate hidden window visibility with user close; explicit window closure
@@ -535,6 +597,7 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             capturedIncident: frozenIncident
         )
         isRunning = false
+        activeDeadlineUptime = nil
         invalidateActiveGenerationAndCancelScheduledPoll()
         preview?.close(); preview = nil
         if let activeWindow = window {

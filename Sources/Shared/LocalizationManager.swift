@@ -48,6 +48,10 @@ public enum LocalizationManager {
 
     private static let persistedLaunchPrefLock = NSLock()
     private static var cachedPersistedLaunchPrefByStore: [ObjectIdentifier: String] = [:]
+    /// R59 H-F15: Captures the pre-bootstrap raw `AppleLanguages` diagnostic value per store before
+    /// `LocalizationManager.bootstrap` writes any new `AppleLanguages` override, keeping `"unknown"`
+    /// if the bounded pre-bootstrap read was unavailable.
+    private static var preBootstrapRawAppleLanguagesByStore: [ObjectIdentifier: String] = [:]
     private static var explicitWriteStores: Set<ObjectIdentifier> = []
     private static var inFlightLaunchPrefReads: [ObjectIdentifier: LaunchPrefReadFlight] = [:]
     private static let maxInFlightLaunchPrefReads = 4
@@ -76,6 +80,7 @@ public enum LocalizationManager {
         resourceBundleProvider = { .main }
         persistedLaunchPrefLock.lock()
         cachedPersistedLaunchPrefByStore.removeAll()
+        preBootstrapRawAppleLanguagesByStore.removeAll()
         explicitWriteStores.removeAll()
         inFlightLaunchPrefReads.removeAll()
         persistedLaunchPrefLock.unlock()
@@ -154,6 +159,12 @@ public enum LocalizationManager {
         persistedLaunchPrefIOQueue.async {
             let langs = reader?(targetDefaults) ?? targetDefaults.stringArray(forKey: "AppleLanguages")
             let normalized = normalizeAppleLanguages(langs)
+            let preBootstrapRaw = formatRawAppleLanguagesDiagnostic(langs)
+            persistedLaunchPrefLock.lock()
+            if preBootstrapRawAppleLanguagesByStore[storeID] == nil {
+                preBootstrapRawAppleLanguagesByStore[storeID] = preBootstrapRaw
+            }
+            persistedLaunchPrefLock.unlock()
             recordHydratedPersistedLaunchPreference(normalized, defaults: targetDefaults)
 
             persistedLaunchPrefLock.lock()
@@ -254,6 +265,22 @@ public enum LocalizationManager {
         return cachedPersistedLaunchPreference(defaults: targetDefaults)
     }
 
+    private static func formatRawAppleLanguagesDiagnostic(_ langs: [String]?) -> String {
+        guard let langs, !langs.isEmpty else { return "default" }
+        let cleaned = langs.prefix(5).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return cleaned.isEmpty ? "default" : cleaned.joined(separator: ",")
+    }
+
+    /// Returns the pre-bootstrap `AppleLanguages` diagnostic value captured BEFORE `bootstrap`
+    /// wrote any new override, or `"unknown"` when no bounded pre-bootstrap read completed (R59 H-F15).
+    static func preBootstrapApplicationLanguagesDiagnosticValue(defaults: UserDefaults? = nil) -> String {
+        let storeID = ObjectIdentifier(defaults ?? defaultsStore)
+        persistedLaunchPrefLock.lock()
+        let val = preBootstrapRawAppleLanguagesByStore[storeID]
+        persistedLaunchPrefLock.unlock()
+        return val ?? "unknown"
+    }
+
     /// Purely in-memory cache lookup for `defaults` (never blocks or dispatches I/O).
     static func cachedPersistedLaunchPreference(defaults: UserDefaults? = nil) -> String {
         let storeID = ObjectIdentifier(defaults ?? defaultsStore)
@@ -305,10 +332,10 @@ public enum LocalizationManager {
         defaults: UserDefaults? = nil,
         timeout: TimeInterval = 0.2
     ) -> String {
-        if preference.hasAuthoritativeDiskSnapshot {
-            return preference.bootstrapUILanguage
-        }
         let targetDefaults = defaults ?? defaultsStore
+        // R59 H-F15: Perform the bounded pre-bootstrap `AppleLanguages` read BEFORE `bootstrap`
+        // writes any new override so `preBootstrapApplicationLanguagesDiagnosticValue` captures
+        // the true pre-launch app domain (or `"unknown"` if the read times out).
         let hydrated = hydratePersistedLaunchPreferenceSync(defaults: targetDefaults, timeout: timeout)
         if preference.hasAuthoritativeDiskSnapshot {
             return preference.bootstrapUILanguage

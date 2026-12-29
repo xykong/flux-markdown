@@ -12,18 +12,34 @@ final class StarReminderStore: ObservableObject {
     private let notificationCenter: NotificationCenter
     private let deferInitialLoad: Bool
     private let ioQueue: DispatchQueue?
+    private enum BaselineLoadState {
+        case loading
+        case unknownAfterTimeout
+        case loaded
+    }
+
     private let persistenceLock = NSLock()
     private var latestEncodedSnapshot: Data?
     private var pendingWriteSequence: UInt64 = 0
     private var completedWriteSequence: UInt64 = 0
-    private var flushWaiters: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
-    private var isInitialLoadPending: Bool
+    private var flushWaiters: [(id: UUID, targetSeq: UInt64, completion: (Bool) -> Void)] = []
+    private var baselineLoadState: BaselineLoadState
+    private var initialLoadInFlight: Bool = false
+    private var isInitialLoadPending: Bool { baselineLoadState != .loaded }
     private var hasExplicitLocalStopOrReenable = false
     private var localReadingDatesBeforeHydration: [Date] = []
     private var readingDate: Date?
     private var readingSeconds: TimeInterval = 0
     private var observer: NSObjectProtocol?
-    internal var isInitialLoadPendingForTesting: Bool { isInitialLoadPending }
+    private let initialLoader: (() -> Data?)?
+    internal var isInitialLoadPendingForTesting: Bool { baselineLoadState == .loading }
+    internal var isBaselineLoadedForTesting: Bool { baselineLoadState == .loaded }
+    internal var isBaselineUnknownAfterTimeoutForTesting: Bool { baselineLoadState == .unknownAfterTimeout }
+    internal var flushWaiterCountForTesting: Int {
+        persistenceLock.lock()
+        defer { persistenceLock.unlock() }
+        return flushWaiters.count
+    }
     internal var writerForTesting: ((Data) -> Void)?
 
     /// True while an asynchronous Star reminder preference write has not yet settled on `ioQueue` (R58 H-02).
@@ -33,7 +49,7 @@ final class StarReminderStore: ObservableObject {
         return pendingWriteSequence > completedWriteSequence
     }
 
-    /// Waits boundedly for all currently queued Star reminder writes to settle off-main before quit (R58 H-02).
+    /// Waits boundedly for all currently queued Star reminder writes to settle off-main before quit (R58 H-02, R59 H-F16).
     func waitForPendingPersistenceAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
         persistenceLock.lock()
         let targetSeq = pendingWriteSequence
@@ -42,10 +58,11 @@ final class StarReminderStore: ObservableObject {
             DispatchQueue.main.async { completion(true) }
             return
         }
+        let waiterID = UUID()
         let settleLock = NSLock()
         var settled = false
         var timer: DispatchWorkItem?
-        func finish(_ ok: Bool) {
+        let finish: (Bool) -> Void = { [weak self] ok in
             settleLock.lock()
             guard !settled else { settleLock.unlock(); return }
             settled = true
@@ -53,9 +70,14 @@ final class StarReminderStore: ObservableObject {
             timer = nil
             settleLock.unlock()
             t?.cancel()
+            if let self {
+                self.persistenceLock.lock()
+                self.flushWaiters.removeAll { $0.id == waiterID }
+                self.persistenceLock.unlock()
+            }
             DispatchQueue.main.async { completion(ok) }
         }
-        flushWaiters.append((targetSeq: targetSeq, completion: finish))
+        flushWaiters.append((id: waiterID, targetSeq: targetSeq, completion: finish))
         persistenceLock.unlock()
 
         let work = DispatchWorkItem { finish(false) }
@@ -80,51 +102,34 @@ final class StarReminderStore: ObservableObject {
         self.defaults = defaults
         self.notificationCenter = notificationCenter
         self.deferInitialLoad = deferInitialLoad
+        self.initialLoader = initialLoaderForTesting
         if deferInitialLoad {
             let queue = DispatchQueue(label: "com.xykong.Markdown.StarReminderIO", qos: .utility)
             self.ioQueue = queue
-            self.isInitialLoadPending = true
+            self.baselineLoadState = .loading
+            self.initialLoadInFlight = true
             self.state = StarReminderState(firstSeen: now)
-            // R51 Host F-01: Hydrate persisted StarReminder state off the main thread under a
-            // bounded deadline so cold launch never blocks on UserDefaults / cfprefsd I/O.
+            // R51 Host F-01 & R59 H-F07: Hydrate persisted StarReminder state off the main thread
+            // under a bounded watchdog while keeping an unknown baseline distinct from an absent key.
+            // Automatic reading saves and invitations stay suppressed until the baseline recovers;
+            // a late valid load merges over any local reading dates or explicit local stop/re-enable.
             let timeout = max(0.02, initialLoadTimeoutForTesting ?? 1.5)
-            let settleLock = NSLock()
-            var settled = false
-            var timeoutItem: DispatchWorkItem?
-            func claim() -> Bool {
-                settleLock.lock()
-                defer { settleLock.unlock() }
-                guard !settled else { return false }
-                settled = true
-                let item = timeoutItem
-                timeoutItem = nil
-                item?.cancel()
-                return true
-            }
             let watchdog = DispatchWorkItem { [weak self] in
-                guard claim() else { return }
                 DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.isInitialLoadPending = false
-                    self.hasExplicitLocalStopOrReenable = false
-                    self.localReadingDatesBeforeHydration.removeAll()
+                    guard let self, self.baselineLoadState == .loading else { return }
+                    self.baselineLoadState = .unknownAfterTimeout
                 }
             }
-            settleLock.lock()
-            timeoutItem = watchdog
-            settleLock.unlock()
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
             let loader = initialLoaderForTesting ?? { defaults.data(forKey: Self.key) }
             queue.async { [weak self] in
                 let raw = loader()
                 let decoded = raw.flatMap { try? JSONDecoder().decode(StarReminderState.self, from: $0) }
-                // R52 Host F-01: Discard late loader completions after the watchdog deadline so a
-                // stale persisted snapshot can never overwrite post-timeout opt-outs, re-enables,
-                // cooldowns, or reading progress, nor write stale state back to UserDefaults.
-                guard claim() else { return }
+                watchdog.cancel()
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.isInitialLoadPending = false
+                    self.initialLoadInFlight = false
+                    self.baselineLoadState = .loaded
                     if let loaded = decoded {
                         var merged = loaded
                         if self.hasExplicitLocalStopOrReenable {
@@ -147,7 +152,7 @@ final class StarReminderStore: ObservableObject {
             }
         } else {
             self.ioQueue = nil
-            self.isInitialLoadPending = false
+            self.baselineLoadState = .loaded
             state = (initialLoaderForTesting?() ?? defaults.data(forKey: Self.key))
                 .flatMap { try? JSONDecoder().decode(StarReminderState.self, from: $0) }
                 ?? StarReminderState(firstSeen: now)
@@ -187,7 +192,7 @@ final class StarReminderStore: ObservableObject {
                 if settledSeq > self.completedWriteSequence {
                     self.completedWriteSequence = settledSeq
                 }
-                var remaining: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
+                var remaining: [(id: UUID, targetSeq: UInt64, completion: (Bool) -> Void)] = []
                 for waiter in self.flushWaiters {
                     if self.completedWriteSequence >= waiter.targetSeq {
                         toNotify.append(waiter.completion)
@@ -227,7 +232,14 @@ final class StarReminderStore: ObservableObject {
         if readingDate != date { readingDate = date; readingSeconds = 0 }
         readingSeconds += seconds
         if readingSeconds >= 30, state.lastReadingDate.map({ date > $0 }) ?? true {
-            if isInitialLoadPending { localReadingDatesBeforeHydration.append(now) }
+            if isInitialLoadPending {
+                // R59 H-F07: Keep automatic reading progress strictly in-memory while baseline is
+                // loading or unknown after timeout so we NEVER overwrite a persisted opt-out,
+                // starred state, or cooldown on disk before the authoritative baseline settles.
+                localReadingDatesBeforeHydration.append(now)
+                state.recordReading(at: now)
+                return
+            }
             state.recordReading(at: now); save()
         }
     }

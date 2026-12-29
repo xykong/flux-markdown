@@ -913,14 +913,102 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         return true
     }
 
+    /// R59 H-F14: Optional monotonic clock hook for deterministic spill-lock deadline testing independent of wall clock shifts.
+    static var spillLockMonotonicClockForTesting: (() -> TimeInterval)? = nil
+    /// R59 H-F12: Shared transaction JSON byte ceiling enforced before moving any file AND matched by recovery.
+    internal static let maxDiscardTransactionBytes = 1024 * 1024
+    private static let maxLegacyDiscardTransactionRecoveryBytes = 8 * 1024 * 1024
+
+    /// Splits a candidate list of spill URLs into deterministic reversible transaction batches whose
+    /// worst-case encoded JSON (including every `rollbackFilename` and `committed: true`) strictly
+    /// fits within `maxBytes` BEFORE moving any file on disk (R59 H-F12).
+    internal static func partitionDiscardURLsIntoTransactionBatches(
+        _ urls: [URL],
+        incidentID: UUID,
+        maxBytes: Int = maxDiscardTransactionBytes
+    ) -> [[URL]]? {
+        guard !urls.isEmpty else { return [] }
+        let sampleStage = "\(discardStagePrefix)\(UUID().uuidString).tmp"
+        let sampleRollback = "\(discardRollbackPrefix)\(UUID().uuidString).bak"
+        let sampleTxID = UUID().uuidString
+        func worstCaseSize(for batch: [URL]) -> Int? {
+            let tx = DiscardStagingTransaction(
+                version: 1,
+                transactionID: sampleTxID,
+                incidentID: incidentID.uuidString,
+                ownerPID: Int32.max,
+                committed: true,
+                entries: batch.map {
+                    DiscardStagingTransaction.Entry(
+                        originalFilename: $0.lastPathComponent,
+                        stagedFilename: sampleStage,
+                        rollbackFilename: sampleRollback
+                    )
+                }
+            )
+            return (try? JSONEncoder().encode(tx))?.count
+        }
+        // Fast path: check full list in one shot first.
+        if let fullSize = worstCaseSize(for: urls), fullSize <= maxBytes {
+            return [urls]
+        }
+        // Estimate base envelope overhead + per-entry encoded byte cost and validate every batch with exact encoding.
+        let envelopeTx = DiscardStagingTransaction(
+            version: 1,
+            transactionID: sampleTxID,
+            incidentID: incidentID.uuidString,
+            ownerPID: Int32.max,
+            committed: true,
+            entries: []
+        )
+        guard let envelopeBytes = (try? JSONEncoder().encode(envelopeTx))?.count, envelopeBytes < maxBytes else {
+            return nil
+        }
+        var batches: [[URL]] = []
+        var current: [URL] = []
+        var estimatedBytes = envelopeBytes
+        for url in urls {
+            let entry = DiscardStagingTransaction.Entry(
+                originalFilename: url.lastPathComponent,
+                stagedFilename: sampleStage,
+                rollbackFilename: sampleRollback
+            )
+            guard let entrySize = (try? JSONEncoder().encode(entry))?.count else { return nil }
+            let entryCost = entrySize + 2 // JSON array comma + safety margin
+            if envelopeBytes + entryCost > maxBytes {
+                return nil
+            }
+            if !current.isEmpty && (estimatedBytes + entryCost > maxBytes) {
+                // Verify exact serialized batch size before closing batch.
+                if let exact = worstCaseSize(for: current), exact <= maxBytes {
+                    batches.append(current)
+                    current = [url]
+                    estimatedBytes = envelopeBytes + entryCost
+                } else {
+                    return nil
+                }
+            } else {
+                current.append(url)
+                estimatedBytes += entryCost
+            }
+        }
+        if !current.isEmpty {
+            guard let exact = worstCaseSize(for: current), exact <= maxBytes else { return nil }
+            batches.append(current)
+        }
+        return batches
+    }
+
     /// Acquires a bounded interprocess advisory lock (`O_EXLOCK | O_NONBLOCK`) in `dir` when using
     /// default filesystem I/O so concurrent host processes serialize inventory and spill publication.
     /// Fails closed on any non-contention open error or lock timeout instead of running unlocked (`H24-03`, `H25-07`).
+    /// R59 H-F14: Uses a monotonic clock and enforces the deadline on every retry including `EINTR`.
     private static func withInterprocessSpillLock<T>(in dir: URL, enabled: Bool, _ body: () throws -> T) throws -> T {
         guard enabled else { return try body() }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let lockURL = dir.appendingPathComponent(".spill.lock")
-        let deadline = Date().timeIntervalSinceReferenceDate + max(0.05, spillLockTimeoutForTesting ?? 5.0)
+        let clock: () -> TimeInterval = spillLockMonotonicClockForTesting ?? { ProcessInfo.processInfo.systemUptime }
+        let deadline = clock() + max(0.05, spillLockTimeoutForTesting ?? 5.0)
         var fd: Int32 = -1
         while true {
             fd = lockURL.withUnsafeFileSystemRepresentation { path -> Int32 in
@@ -929,9 +1017,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
             if fd >= 0 { break }
             let openErr = errno
-            if openErr == EINTR { continue }
+            if openErr == EINTR {
+                if clock() >= deadline {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                }
+                continue
+            }
             if openErr == EWOULDBLOCK || openErr == EAGAIN {
-                if Date().timeIntervalSinceReferenceDate >= deadline {
+                if clock() >= deadline {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                 }
                 usleep(10_000)
@@ -3224,7 +3317,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         let activeTxIDs: Set<String> = discardTxLock.withLock { activeDiscardTransactionIDs }
         for txURL in files where txURL.lastPathComponent.hasPrefix(discardTransactionPrefix) && txURL.pathExtension == "json" {
-            guard let data = try? BoundedFileReader.read(txURL, maxBytes: 1024 * 1024, rejectSymlink: true),
+            // R59 H-F12: New writes stay strictly within `maxDiscardTransactionBytes` (1 MiB) via
+            // pre-sized batching; recovery permits a bounded 8 MiB read ceiling so any previously
+            // written oversized transaction still reconciles cleanly instead of wedging the folder.
+            guard let data = try? BoundedFileReader.read(txURL, maxBytes: maxLegacyDiscardTransactionRecoveryBytes, rejectSymlink: true),
                   let tx = try? JSONDecoder().decode(DiscardStagingTransaction.self, from: data),
                   tx.version == 1 else {
                 reconResult.hadUnparseableOrDirectoryError = true
@@ -3680,12 +3776,29 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     guard verifyExportedInventoryIfNeeded(existingURLs) else { return }
                     guard !existingURLs.isEmpty else { return }
 
+                    // R59 H-F12: Pre-size worst-case discard transaction JSON (including all
+                    // rollback filenames) against `maxDiscardTransactionBytes` BEFORE moving any
+                    // file, splitting large inventories into deterministic recoverable batches.
+                    guard let discardBatches = Self.partitionDiscardURLsIntoTransactionBatches(
+                        existingURLs,
+                        incidentID: incidentID,
+                        maxBytes: Self.maxDiscardTransactionBytes
+                    ) else {
+                        firstError = CocoaError(.fileWriteUnknown)
+                        return
+                    }
+
+                    for batchURLs in discardBatches {
+                    if attemptHandle.isCancelled {
+                        if !mutatedDisk { cancelledBeforeMutation = true }
+                        return
+                    }
                     // H26-19: Journal the planned staging transaction under `.spill.lock` BEFORE
                     // renaming any file so a crash or forced quit either restores uncommitted
                     // drafts or completes committed unlinks on restart!
                     let txID = UUID().uuidString
                     let txURL = dir.appendingPathComponent("\(Self.discardTransactionPrefix)\(txID).json")
-                    let plannedPairs: [(original: URL, staged: URL)] = existingURLs.map { orig in
+                    let plannedPairs: [(original: URL, staged: URL)] = batchURLs.map { orig in
                         (orig, dir.appendingPathComponent("\(Self.discardStagePrefix)\(UUID().uuidString).tmp"))
                     }
                     var transaction = DiscardStagingTransaction(
@@ -4034,7 +4147,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         if allPostCommitCleanupDone {
                             try? FileManager.default.removeItem(at: txURL)
                         }
+                    } else {
+                        return
                     }
+                    } // end for batchURLs in discardBatches
                     return
                 }
 
@@ -9241,7 +9357,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let hasSelection = activeSlot != nil && !busy
         saveButton.isEnabled = hasSelection && prepareZIPArbiter == nil && zipCommitArbiter == nil
         openPageButton.isEnabled = hasSelection
-        showZIPButton.isEnabled = !busy && packageURL != nil && packageDigestSHA256 != nil && packageSelectionRevision == resourceSelectionRevision
+        showZIPButton.isEnabled = !busy && !isVerifyingZIPForReveal && packageURL != nil && packageDigestSHA256 != nil && packageSelectionRevision == resourceSelectionRevision
         retrySpillRestoreButton.isEnabled = !isSpillRestoreInFlight && !isSpillSaveInFlight
         syncSwitchAlternateSnapshotVisibilityAndAnnounce()
         // Keep Restore Previous Document available whenever a prior edited document is saved,
@@ -11234,37 +11350,86 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
+    private var isVerifyingZIPForReveal = false
+    private var activeShowZIPOperationID: UInt64 = 0
+    internal var showZIPVerifyTimeoutForTesting: TimeInterval? = nil
+    internal var showZIPReaderForTesting: ((URL, @escaping () -> Bool) throws -> Data)? = nil
+
+    internal var isVerifyingZIPForRevealForTesting: Bool { isVerifyingZIPForReveal }
+    internal func configureSavedPackageForTesting(url: URL, digest: String) {
+        packageURL = url
+        packageDigestSHA256 = digest
+        packageSelectionRevision = resourceSelectionRevision
+        updateActionAvailability()
+    }
+    internal func triggerShowZIPForTesting() {
+        showZIP()
+    }
+
     @objc private func showZIP() {
         guard !isChoosingDocument,
               !isValidatingResources,
+              !isVerifyingZIPForReveal,
               let url = packageURL,
               let expectedDigest = packageDigestSHA256,
               packageSelectionRevision == resourceSelectionRevision else {
-            setStatus(.key("Save a ZIP first, then attach it from Finder."))
+            if !isVerifyingZIPForReveal {
+                setStatus(.key("Save a ZIP first, then attach it from Finder."))
+            }
             return
         }
         let capturedSelectionRev = resourceSelectionRevision
         let revealer = fileRevealerForTesting ?? { target in
             NSWorkspace.shared.activateFileViewerSelecting([target])
         }
-        // Verify on-disk ZIP digest off-main BEFORE revealing, preserving typed read errors and
-        // attaching contextual failure controls on mismatch or read failure (H11-02, H13-27).
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let outcome: ZIPVerificationOutcome = {
-                do {
-                    let data = try BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true)
-                    return FeedbackAttachmentClient.digest(data) == expectedDigest ? .valid : .changed
-                } catch {
-                    return .readFailed(error)
-                }
-            }()
-            DispatchQueue.main.async {
-                guard let self, !self.isClosed,
+        activeShowZIPOperationID &+= 1
+        let opID = activeShowZIPOperationID
+        isVerifyingZIPForReveal = true
+        updateActionAvailability()
+        let verifyTimeout = max(0.02, showZIPVerifyTimeoutForTesting ?? 8.0)
+        let customReader = showZIPReaderForTesting
+        let pathKey = url.standardizedFileURL.path
+        // R59 H-F10: Coalesce Show ZIP reveals per package with a monotonic operation ID, bounded
+        // read deadline, and shared physical concurrency admission so reversed completions can
+        // never undo a successful reveal and stalled volumes cannot accumulate physical reads.
+        guard let ticket = Self.zipVerifyAdmissionPool.tryAcquire(pathKey: pathKey) else {
+            isVerifyingZIPForReveal = false
+            updateActionAvailability()
+            setStatus(.key("Could not read the saved ZIP file. Check permissions or save a new ZIP before revealing it.", tone: .error))
+            recordOperationFailure(ErrorFeedback.capture(.fileRead, error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)), reason: .operationFailed, stage: "material-zip-verify", useCachedPreferences: true))
+            return
+        }
+        let cancelToken = MaterialReadCancelFlag()
+        let settleLock = NSLock()
+        var settled = false
+        var watchdog: DispatchWorkItem?
+        let finishOnceOnMain: (ZIPVerificationOutcome, Bool) -> Void = { [weak self] outcome, fromTimeout in
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let pendingTimer = watchdog
+            watchdog = nil
+            settleLock.unlock()
+            if fromTimeout {
+                cancelToken.cancel()
+                ticket.markTimedOut()
+            } else {
+                pendingTimer?.cancel()
+            }
+            let deliver = {
+                guard let self else { return }
+                guard self.activeShowZIPOperationID == opID else { return }
+                self.isVerifyingZIPForReveal = false
+                guard !self.isClosed,
                       self.packageURL == url,
                       self.packageDigestSHA256 == expectedDigest,
-                      self.resourceSelectionRevision == capturedSelectionRev else { return }
+                      self.resourceSelectionRevision == capturedSelectionRev else {
+                    self.updateActionAvailability()
+                    return
+                }
                 switch outcome {
                 case .valid:
+                    self.updateActionAvailability()
                     revealer(url)
                 case .changed:
                     self.packageURL = nil
@@ -11284,6 +11449,35 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.updateActionAvailability()
                 }
             }
+            if Thread.isMainThread { deliver() } else { DispatchQueue.main.async(execute: deliver) }
+        }
+        let timer = DispatchWorkItem {
+            finishOnceOnMain(.readFailed(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))), true)
+        }
+        settleLock.lock()
+        watchdog = timer
+        settleLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + verifyTimeout, execute: timer)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { ticket.finishPhysicalWork() }
+            let outcome: ZIPVerificationOutcome = {
+                do {
+                    let data: Data
+                    if let customReader {
+                        data = try customReader(url) { cancelToken.isCancelled }
+                    } else {
+                        data = try BoundedFileReader.read(url, maxBytes: FeedbackAttachmentJob.maxArchiveBytes, rejectSymlink: true, shouldCancel: { cancelToken.isCancelled })
+                    }
+                    if cancelToken.isCancelled {
+                        return .readFailed(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+                    }
+                    return FeedbackAttachmentClient.digest(data) == expectedDigest ? .valid : .changed
+                } catch {
+                    return .readFailed(error)
+                }
+            }()
+            finishOnceOnMain(outcome, false)
         }
     }
 

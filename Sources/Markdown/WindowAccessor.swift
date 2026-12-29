@@ -637,6 +637,7 @@ struct WindowAccessor: NSViewRepresentable {
         }
         deferredSearchPlacements.removeObject(forKey: window)
         if !initializedWindows.contains(window) { preAttachSearchFrames.setObject(NSValue(rect: frame), forKey: window) }
+        recordExplicitPlacementApplied(for: window)
         applyFrameApplications(
             to: window,
             targetFrame: frame,
@@ -645,6 +646,17 @@ struct WindowAccessor: NSViewRepresentable {
             multiTabContextProvider: isMultiTab
         )
         return frame
+    }
+
+    private static let explicitPlacementVersions = NSMapTable<NSWindow, NSNumber>.weakToStrongObjects()
+
+    private static func currentExplicitPlacementVersion(for window: NSWindow) -> UInt64 {
+        explicitPlacementVersions.object(forKey: window)?.uint64Value ?? 0
+    }
+
+    private static func recordExplicitPlacementApplied(for window: NSWindow) {
+        let next = currentExplicitPlacementVersion(for: window) &+ 1
+        explicitPlacementVersions.setObject(NSNumber(value: next), forKey: window)
     }
 
     static func takePreAttachSearchFrame(for window: NSWindow) -> CGRect? {
@@ -831,6 +843,7 @@ struct WindowAccessor: NSViewRepresentable {
         /// R57 F-02: Tracks whether this window fell back to the default frame before deferred
         /// local `UserDefaults` hydration completed, and whether the user manually moved/resized it.
         private var awaitingLocalFrameHydration = false
+        private var explicitPlacementVersionAtAttach: UInt64 = 0
         private var didUserAdjustFrame = false
         private var observedPreferences: AppearancePreference = .shared
         
@@ -840,6 +853,7 @@ struct WindowAccessor: NSViewRepresentable {
 
         func adoptOwnedFrameVersion(_ version: NSUUID?) {
             ownedFrameVersion = version
+            awaitingLocalFrameHydration = false
         }
 
         func stopMonitoring() {
@@ -887,6 +901,7 @@ struct WindowAccessor: NSViewRepresentable {
                   !WindowAccessor.isInFullScreenContext(window),
                   !WindowAccessor.isInMultiTabGroup(window),
                   WindowAccessor.deferredSearchPlacements.object(forKey: window) == nil,
+                  WindowAccessor.currentExplicitPlacementVersion(for: window) == explicitPlacementVersionAtAttach,
                   WindowAccessor.retiredPlacementSequence(for: window, store: .shared) == 0 else {
                 awaitingLocalFrameHydration = false
                 return false
@@ -919,6 +934,7 @@ struct WindowAccessor: NSViewRepresentable {
             self.ownedFrameVersion = ownedFrameVersion ?? WindowAccessor.frameVersions.object(forKey: window)
             self.startupPhase = startupPhase
             self.awaitingLocalFrameHydration = awaitingLocalFrameHydration
+            self.explicitPlacementVersionAtAttach = WindowAccessor.currentExplicitPlacementVersion(for: window)
             self.didUserAdjustFrame = false
             self.observedPreferences = preferences
             self.lastScreenID = WindowAccessor.screenIdentifier(for: window.screen)

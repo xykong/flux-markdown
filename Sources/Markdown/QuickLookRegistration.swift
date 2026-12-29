@@ -2414,6 +2414,12 @@ enum QuickLookRegistration {
     /// pre-registration signature failure, editor restoration BEFORE Quick Look preference writes,
     /// fresh pre-write read of `userHasOrdered`, positive readback on ambiguous `lsregister` exit,
     /// and readback-verified conditional rollback (H6-02..H9-02, H9-20..H9-22, B9-21, B9-22).
+    /// R59 H-F09: Injectable monotonic clock for deterministic CLI repair budget testing.
+    static var monotonicClockForTesting: (() -> TimeInterval)? = nil
+    private static func currentMonotonicTime() -> TimeInterval {
+        monotonicClockForTesting?() ?? ProcessInfo.processInfo.systemUptime
+    }
+
     static func repair(
         appURL: URL,
         explicitEditors: [String: String]? = nil,
@@ -2429,7 +2435,9 @@ enum QuickLookRegistration {
         setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil,
         verifyAmbiguousLSReadback: Bool = true,
         ledgerURL: URL? = nil,
-        lockTimeoutSeconds: TimeInterval? = nil
+        lockTimeoutSeconds: TimeInterval? = nil,
+        deadlineUptime: TimeInterval? = nil,
+        timedRunner: ((String, [String], TimeInterval) -> RegistrationCommandResult)? = nil
     ) -> QuickLookRepairResult {
         var result = QuickLookRepairResult()
         let extensionURL = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
@@ -2445,6 +2453,24 @@ enum QuickLookRegistration {
             result.errors.append("invalid-app-or-editor-state"); return result
         }
 
+        // R59 H-F09: Wrap subprocess execution with a monotonic budget when `deadlineUptime` is
+        // supplied so every step respects remaining time and reserves headroom for cleanup, child
+        // reap, ledger settlement, and localized CLI error output before any outer `_exit(124)`.
+        func effectiveRunner(_ exe: String, _ args: [String]) -> RegistrationCommandResult {
+            guard let deadlineUptime else {
+                return runner(exe, args)
+            }
+            let remaining = deadlineUptime - currentMonotonicTime()
+            guard remaining > 0.05 else {
+                return RegistrationCommandResult(status: -15, output: "budget-exhausted")
+            }
+            let stepTimeout = min(15.0, remaining)
+            if let timedRunner {
+                return timedRunner(exe, args, stepTimeout)
+            }
+            return run(exe, args, timeout: stepTimeout, maxOutputBytes: defaultMaxOutputBytes, mergeStderr: true)
+        }
+
         @inline(__always) func sameApp(_ lhs: String?, _ rhs: String?) -> Bool {
             switch (lhs, rhs) {
             case let (a?, b?): return a.caseInsensitiveCompare(b) == .orderedSame
@@ -2458,7 +2484,7 @@ enum QuickLookRegistration {
 
         // Step 1: Verify bundle signature BEFORE any LaunchServices/pluginkit/editor mutation.
         // Because `lsregister` has NOT run yet, return immediately without touching LaunchServices roles (H9-20).
-        let sigCmd = runner("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path])
+        let sigCmd = effectiveRunner("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path])
         if sigCmd.status != 0 {
             result.errors.append("signature:\(sigCmd.status)")
             return result
@@ -2482,7 +2508,13 @@ enum QuickLookRegistration {
             ownsDefaultGUILedger = true
         }
         let lockedURL = URL(fileURLWithPath: effectiveLedgerPath)
-        switch withCoordinatedLedgerLock(for: lockedURL, createParentDirectory: true, timeoutSeconds: lockTimeoutSeconds, body: {
+        let effectiveLockTimeout: TimeInterval? = {
+            guard let deadlineUptime else { return lockTimeoutSeconds }
+            let remaining = max(0.05, deadlineUptime - currentMonotonicTime())
+            if let explicit = lockTimeoutSeconds { return min(explicit, remaining) }
+            return min(5.0, remaining)
+        }()
+        switch withCoordinatedLedgerLock(for: lockedURL, createParentDirectory: true, timeoutSeconds: effectiveLockTimeout, body: {
             executeLockedRepair(
                 appURL: appURL,
                 extensionURL: extensionURL,
@@ -2493,7 +2525,7 @@ enum QuickLookRegistration {
                 currentEditorProvider: currentEditorProvider,
                 setEditorProvider: setEditorProvider,
                 orderSnapshotProvider: orderSnapshotProvider,
-                runner: runner,
+                runner: effectiveRunner,
                 restore: restore,
                 preserveConcurrentExplicitEditors: preserveConcurrentExplicitEditors,
                 roleHandlersProvider: roleHandlersProvider,
@@ -2502,7 +2534,8 @@ enum QuickLookRegistration {
                 defaultGUILedgerURL: defaultGUILedgerURL,
                 effectiveLedgerPath: effectiveLedgerPath,
                 ownsDefaultGUILedger: ownsDefaultGUILedger,
-                initialResult: result
+                initialResult: result,
+                deadlineUptime: deadlineUptime
             )
         }) {
         case .lockBusy:
@@ -2535,7 +2568,8 @@ enum QuickLookRegistration {
         defaultGUILedgerURL: URL,
         effectiveLedgerPath: String?,
         ownsDefaultGUILedger: Bool,
-        initialResult: QuickLookRepairResult
+        initialResult: QuickLookRepairResult,
+        deadlineUptime: TimeInterval? = nil
     ) -> QuickLookRepairResult {
         var result = initialResult
         @inline(__always) func sameApp(_ lhs: String?, _ rhs: String?) -> Bool {
@@ -2831,6 +2865,13 @@ enum QuickLookRegistration {
             return result
         }
 
+        // R59 H-F09: Do not start a mutating `lsregister` step if there is insufficient remaining
+        // budget to run it AND verify/restore editors before the CLI deadline expires.
+        if let deadlineUptime, (deadlineUptime - currentMonotonicTime()) < 4.0 {
+            result.errors.append("launchservices:-15")
+            return result
+        }
+
         // B05: ALWAYS persist the pre-registration editor baseline & intent BEFORE `lsregister -f`
         // (for BOTH default GUI ledgers AND installer-owned `FLUX_QL_CHANGE_LEDGER` paths) so an
         // interruption between `lsregister -f` and native editor restore always leaves durable role
@@ -3067,6 +3108,16 @@ enum QuickLookRegistration {
                             _ = writeUnifiedChangeLedger()
                         }
                         if intentOK {
+                            // R59 H-F09: Require enough remaining monotonic budget to both run
+                            // `pluginkit -e use` and perform post-enable readback verification;
+                            // otherwise abort BEFORE mutating election so no unresolved election
+                            // ledger or runaway child is left behind.
+                            if let deadlineUptime, (deadlineUptime - currentMonotonicTime()) < 3.0 {
+                                ledgerPluginElectionWritten = false
+                                pluginElectionRollbackState = "not-needed"
+                                _ = writeUnifiedChangeLedger()
+                                result.errors.append("extension-enable:-15")
+                            } else {
                             let enableCmd = runner("/usr/bin/pluginkit", ["-e", "use", "-i", identifier])
                             if enableCmd.status != 0 {
                                 result.errors.append("extension-enable:\(enableCmd.status)")
@@ -3091,6 +3142,7 @@ enum QuickLookRegistration {
                                 if postStatus != 0 || !postComplete || postState != "enabled" {
                                     result.errors.append("extension-enable-unconfirmed:\(postState)")
                                 }
+                            }
                             }
                         }
                     }
@@ -4107,14 +4159,16 @@ enum QuickLookRegistration {
 
     static func repairCurrentApp(
         editors: [String: String]? = nil,
-        editorRoles: [String: [String: String]]? = nil
+        editorRoles: [String: [String: String]]? = nil,
+        deadlineUptime: TimeInterval? = nil
     ) -> QuickLookRepairResult {
         repair(
             appURL: Bundle.main.bundleURL,
             explicitEditors: editors,
             explicitEditorRoles: editorRoles,
             roleHandlersProvider: { currentRoleHandlers($0) },
-            setRoleHandlerProvider: { setRoleHandler($0, role: $1, $2) }
+            setRoleHandlerProvider: { setRoleHandler($0, role: $1, $2) },
+            deadlineUptime: deadlineUptime
         )
     }
 }
