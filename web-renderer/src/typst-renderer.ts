@@ -2051,12 +2051,16 @@ export async function renderTypstViaTranspilation(
         throw new TypstStageTimeoutError('Typst transpilation math render timed out');
     }
     const id = `typst-transpile-${++typstTranspileCounter}`;
+    const configuredMathTimeoutMs =
+        typeof mathMod.getMathRenderTimeoutMs === 'function'
+            ? mathMod.getMathRenderTimeoutMs()
+            : DEFAULT_TYPST_RENDER_TIMEOUT_MS;
     const result = await mathMod.renderMathSources(
         [{ id, kind: 'tex', raw: typstCode, payload: latex, display: true, firstLine: 1, lastLine: 1 }],
         `typst-${typstTranspileCounter}`,
         host,
         isStillActive,
-        { signal, timeoutMs: Math.min(remainingMs, mathMod.getMathRenderTimeoutMs()) }
+        { signal, timeoutMs: Math.min(remainingMs, configuredMathTimeoutMs) }
     );
     if (!isStillActive()) return '';
     ensureMathStylesheet(result.css, false);

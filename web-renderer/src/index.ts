@@ -628,8 +628,14 @@ function raceWithMathStageDeadline<T>(
         if (onAbort && signal) { signal.removeEventListener('abort', onAbort); onAbort = undefined; }
     };
 
-    const guardPromise = new Promise<never>((_, reject) => {
+    return new Promise<T>((resolve, reject) => {
         let settled = false;
+        const finishResolve = (value: T): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(value);
+        };
         const fail = (err: Error): void => {
             if (settled) return;
             settled = true;
@@ -651,9 +657,8 @@ function raceWithMathStageDeadline<T>(
         livenessPoll = setInterval(() => {
             if (!isStillActive()) fail(makeMathNamedError('MathCancelledError', 'Mathematical render superseded'));
         }, 25);
+        opPromise.then(finishResolve, err => fail(err instanceof Error ? err : new Error(String(err))));
     });
-
-    return Promise.race([opPromise, guardPromise]).finally(cleanup);
 }
 
 const HTML_VOID_ELEMENTS = new Set([
@@ -5130,12 +5135,16 @@ async function renderMarkdownImpl(
                     if (remainingMathMs <= 0) {
                         throw makeMathNamedError('MathTimeoutError', `Mathematical rendering timed out after ${Math.round(mathStageBudgetMs)}ms`);
                     }
+                    const configuredMathTimeoutMs =
+                        typeof mathMod.getMathRenderTimeoutMs === 'function'
+                            ? mathMod.getMathRenderTimeoutMs()
+                            : DEFAULT_MATH_STAGE_TIMEOUT_MS;
                     const result = await mathMod.renderMathSources(
                         activeMathSources,
                         mathNamespace,
                         outputDiv,
                         isCurrent,
-                        { signal: renderSignal, timeoutMs: Math.min(remainingMathMs, mathMod.getMathRenderTimeoutMs()) }
+                        { signal: renderSignal, timeoutMs: Math.min(remainingMathMs, configuredMathTimeoutMs) }
                     );
                     if (!isCurrent() || renderSignal.aborted) return;
                     // Stage stylesheet update locally until DOM commit so pre-commit cancellations
