@@ -901,6 +901,7 @@ enum PrivateFileWriter {
                     expectedSHA256: resolvedExpectedDigest
                 )
             }
+            let hadPriorPendingCleanups = !unresolvedPostCommitCleanupURLs.isEmpty
             try atomicExchangeReplace(
                 from: stagingURL,
                 to: destinationURL,
@@ -916,7 +917,7 @@ enum PrivateFileWriter {
                 expectedSize: resolvedExpectedSize,
                 expectedSHA256: resolvedExpectedDigest
             )
-            drainUnresolvedPostCommitCleanupsAsync()
+            if hadPriorPendingCleanups { drainUnresolvedPostCommitCleanupsAsync() }
             return published
         }
     }
@@ -936,17 +937,26 @@ enum PrivateFileWriter {
         var autoAttempts: Int
     }
     private static var unresolvedPostCommitCleanups: [PendingPostCommitCleanup] = []
+    private static var inFlightPostCommitCleanups: [PendingPostCommitCleanup] = []
     private static var postCommitRetryScheduled = false
 
     static var unresolvedPostCommitCleanupURLs: [URL] {
         postCommitCleanupLock.lock()
         defer { postCommitCleanupLock.unlock() }
-        return unresolvedPostCommitCleanups.map(\.url)
+        var seen: Set<URL> = []
+        var result: [URL] = []
+        for entry in unresolvedPostCommitCleanups + inFlightPostCommitCleanups {
+            if seen.insert(entry.url).inserted {
+                result.append(entry.url)
+            }
+        }
+        return result
     }
 
     static func resetUnresolvedPostCommitCleanupsForTesting() {
         postCommitCleanupLock.lock()
         unresolvedPostCommitCleanups.removeAll()
+        inFlightPostCommitCleanups.removeAll()
         postCommitRetryScheduled = false
         postCommitCleanupLock.unlock()
     }
@@ -1019,6 +1029,7 @@ enum PrivateFileWriter {
         postCommitCleanupLock.lock()
         let pending = unresolvedPostCommitCleanups
         unresolvedPostCommitCleanups.removeAll()
+        inFlightPostCommitCleanups.append(contentsOf: pending)
         postCommitCleanupLock.unlock()
 
         var remaining: [PendingPostCommitCleanup] = []
@@ -1055,18 +1066,21 @@ enum PrivateFileWriter {
                 }
             }
         }
+        let processedURLs = Set(pending.map(\.url))
+        postCommitCleanupLock.lock()
+        inFlightPostCommitCleanups.removeAll { processedURLs.contains($0.url) }
         if !remaining.isEmpty {
-            postCommitCleanupLock.lock()
             for entry in remaining where !unresolvedPostCommitCleanups.contains(where: { $0.url == entry.url }) {
                 unresolvedPostCommitCleanups.append(entry)
             }
             if unresolvedPostCommitCleanups.count > 64 {
                 unresolvedPostCommitCleanups.removeFirst(unresolvedPostCommitCleanups.count - 64)
             }
-            postCommitCleanupLock.unlock()
-            if minNextAutoAttempts < maxPostCommitAutoRetryAttempts {
-                schedulePostCommitCleanupRetryIfNeeded(afterAutoAttempts: minNextAutoAttempts)
-            }
+        }
+        let shouldSchedule = !remaining.isEmpty && minNextAutoAttempts < maxPostCommitAutoRetryAttempts
+        postCommitCleanupLock.unlock()
+        if shouldSchedule {
+            schedulePostCommitCleanupRetryIfNeeded(afterAutoAttempts: minNextAutoAttempts)
         }
         return removedCount
     }

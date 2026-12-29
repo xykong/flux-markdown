@@ -2144,18 +2144,27 @@ enum QuickLookRegistration {
                                     continue
                                 }
                                 guard anyRolePointsToSelf else { continue }
-                                // R60 H-F03: Reuse role-aware restoration and verification across
-                                // `.all`, `.viewer`, and `.editor` so a partial flat-only update
-                                // never retires the repair ledger while an individual role still
-                                // points to FluxMarkdown.
-                                let roleErrors = restoreSingleUTIRoles(
-                                    uti: uti,
-                                    targetAll: priorHandler,
-                                    targetViewer: priorHandler,
-                                    targetEditor: priorHandler,
-                                    roleHandlersProvider: roleHandlersProvider,
-                                    setRoleHandlerProvider: setRoleHandlerProvider
-                                )
+                                // R60 H-F03: First invoke `setEditorProvider` (preserving flat `.all`
+                                // caller compatibility), then inspect all roles via `roleHandlersProvider`
+                                // and invoke `restoreSingleUTIRoles` via `setRoleHandlerProvider` whenever
+                                // any individual role (`.all`, `.viewer`, or `.editor`) still points to
+                                // FluxMarkdown or failed restoration; never retire while any role stays self.
+                                let flatStatus = setEditorProvider(uti, priorHandler)
+                                let midLive = roleHandlersProvider(uti)
+                                let midAll = midLive.all ?? currentEditorProvider(uti)
+                                let midStillSelf = isSelfApp(midAll) || isSelfApp(midLive.viewer) || isSelfApp(midLive.editor)
+                                let midUnobservable = (midAll == nil && midLive.viewer == nil && midLive.editor == nil)
+                                var roleErrors: [String] = []
+                                if flatStatus != noErr || midStillSelf || midUnobservable {
+                                    roleErrors = restoreSingleUTIRoles(
+                                        uti: uti,
+                                        targetAll: priorHandler,
+                                        targetViewer: priorHandler,
+                                        targetEditor: priorHandler,
+                                        roleHandlersProvider: roleHandlersProvider,
+                                        setRoleHandlerProvider: setRoleHandlerProvider
+                                    )
+                                }
                                 let postLive = roleHandlersProvider(uti)
                                 let observedPostAll = postLive.all ?? currentEditorProvider(uti)
                                 let stillSelf = isSelfApp(observedPostAll) || isSelfApp(postLive.viewer) || isSelfApp(postLive.editor)
