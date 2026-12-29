@@ -1823,16 +1823,19 @@ export async function renderVegaDiagrams(
             let authorBg: VegaBackgroundPolicy;
             let svgStr: string;
             try {
-                authorBg = await resolveEffectiveVegaBackgroundPolicy(
-                    rawSpec,
-                    isVegaLite,
-                    vegaModule!,
-                    vegaLiteModule,
-                    isDark,
-                    signal,
-                    remainingForBlock,
-                    sharedLoader
-                );
+                const probeBudgetMs = Math.min(Math.floor(remainingForBlock / 2), 2000);
+                authorBg = probeBudgetMs > 0
+                    ? await resolveEffectiveVegaBackgroundPolicy(
+                        rawSpec,
+                        isVegaLite,
+                        vegaModule!,
+                        vegaLiteModule,
+                        isDark,
+                        signal,
+                        probeBudgetMs,
+                        sharedLoader
+                    )
+                    : analyzeVegaAuthorBackground(rawSpec, isDark);
                 if (!isCurrent() || signal?.aborted) return;
                 const remainingForSvg = stageDeadline - Date.now();
                 if (remainingForSvg <= 0) {
@@ -2112,16 +2115,19 @@ export async function refreshThemeDependentDiagrams(
                     let authorBg: VegaBackgroundPolicy;
                     let svgStr: string;
                     try {
-                        authorBg = await resolveEffectiveVegaBackgroundPolicy(
-                            rawSpec,
-                            isVL,
-                            vegaModule,
-                            vegaLiteModule,
-                            isDark,
-                            signal,
-                            remainingForDiv,
-                            sharedLoader
-                        );
+                        const probeBudgetMs = Math.min(Math.floor(remainingForDiv / 2), 2000);
+                        authorBg = probeBudgetMs > 0
+                            ? await resolveEffectiveVegaBackgroundPolicy(
+                                rawSpec,
+                                isVL,
+                                vegaModule,
+                                vegaLiteModule,
+                                isDark,
+                                signal,
+                                probeBudgetMs,
+                                sharedLoader
+                            )
+                            : analyzeVegaAuthorBackground(rawSpec, isDark);
                         if (!stillActive() || !div.isConnected) return 'stale';
                         const remainingForSvg = vegaThemeDeadline - Date.now();
                         if (remainingForSvg <= 0) {
