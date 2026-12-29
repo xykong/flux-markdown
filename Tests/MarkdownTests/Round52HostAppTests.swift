@@ -223,16 +223,23 @@ final class Round52HostAppTests: XCTestCase {
         let manager = UpdateRestorationManager(store: defaults)
         manager.saveLastOpenedFile(url: doc)
         manager.markUpdatePending()
+        XCTAssertTrue(manager.waitForPendingPersistenceForTesting(timeout: 2.0),
+                      "F-03 setup: wait for async marker setup writes before testing bounded consumption")
 
         let releaseBlockedSync = DispatchSemaphore(value: 0)
         let syncEntered = DispatchSemaphore(value: 0)
         defer { releaseBlockedSync.signal() }
+        let stateLock = NSLock()
         var syncCalledOnMain = false
         var outcomes: [UpdateRestorationManager.PendingConsumptionOutcome] = []
 
-        manager.pendingConsumptionTimeoutForTesting = 0.06
+        manager.pendingConsumptionTimeoutForTesting = 0.2
         manager.pendingSynchronizeForTesting = {
-            if Thread.isMainThread { syncCalledOnMain = true }
+            if Thread.isMainThread {
+                stateLock.lock()
+                syncCalledOnMain = true
+                stateLock.unlock()
+            }
             syncEntered.signal()
             _ = releaseBlockedSync.wait(timeout: .now() + 5.0)
             return true
@@ -248,37 +255,56 @@ final class Round52HostAppTests: XCTestCase {
         XCTAssertLessThan(launchElapsed, 0.1, "F-03: restoreLastOpenedFile must return immediately on main thread")
         XCTAssertEqual(syncEntered.wait(timeout: .now() + 2.0), .success)
         XCTAssertTrue(waitUntil(timeout: 2.0) { outcomes == [.timedOut] }, "F-03: Stalled sync must hit bounded timeout")
-        XCTAssertFalse(syncCalledOnMain, "F-03: UserDefaults.synchronize must run off the main thread")
+        stateLock.lock()
+        let calledOnMainStep1 = syncCalledOnMain
+        stateLock.unlock()
+        XCTAssertFalse(calledOnMainStep1, "F-03: UserDefaults.synchronize must run off the main thread")
         XCTAssertTrue(manager.isUpdatePending(), "F-03: Pending marker must remain preserved when sync times out")
 
         // Unblock late sync and verify it does NOT clear the marker or perform a late restore.
         releaseBlockedSync.signal()
+        XCTAssertTrue(manager.waitForPendingPersistenceForTesting(timeout: 2.0))
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         XCTAssertTrue(manager.isUpdatePending(), "F-03: Late sync completion after deadline must not clear preserved marker")
         XCTAssertTrue(opener.openedURLs.isEmpty)
 
         // 2. Failed synchronize() (returning false) also preserves the marker.
         outcomes.removeAll()
+        manager.pendingConsumptionTimeoutForTesting = 2.0
         manager.pendingSynchronizeForTesting = {
-            if Thread.isMainThread { syncCalledOnMain = true }
+            if Thread.isMainThread {
+                stateLock.lock()
+                syncCalledOnMain = true
+                stateLock.unlock()
+            }
             return false
         }
         manager.restoreLastOpenedFile(controller: opener, delay: 0.01)
         XCTAssertTrue(waitUntil(timeout: 2.0) { outcomes == [.syncFailed] })
-        XCTAssertFalse(syncCalledOnMain)
+        stateLock.lock()
+        let calledOnMainStep2 = syncCalledOnMain
+        stateLock.unlock()
+        XCTAssertFalse(calledOnMainStep2)
         XCTAssertTrue(manager.isUpdatePending(), "F-03: Failed sync must preserve pending update marker")
         XCTAssertTrue(opener.openedURLs.isEmpty)
 
         // 3. Healthy off-main sync consumes the marker cleanly and restores the document.
         outcomes.removeAll()
         manager.pendingSynchronizeForTesting = {
-            if Thread.isMainThread { syncCalledOnMain = true }
+            if Thread.isMainThread {
+                stateLock.lock()
+                syncCalledOnMain = true
+                stateLock.unlock()
+            }
             return true
         }
         manager.restoreLastOpenedFile(controller: opener, delay: 0.01)
         XCTAssertTrue(waitUntil(timeout: 2.0) { opener.openedURLs == [doc] },
                       "F-03: Healthy off-main consumption must restore saved document")
-        XCTAssertFalse(syncCalledOnMain)
+        stateLock.lock()
+        let calledOnMainStep3 = syncCalledOnMain
+        stateLock.unlock()
+        XCTAssertFalse(calledOnMainStep3)
         XCTAssertFalse(manager.isUpdatePending(), "F-03: Healthy restore must consume pending update marker")
         XCTAssertEqual(outcomes, [.scheduled(doc.path)])
     }
