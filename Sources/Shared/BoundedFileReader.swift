@@ -910,22 +910,33 @@ enum PrivateFileWriter {
                 approved: approved,
                 preserveStagingOnError: &preserveStagingOnError
             )
-            return verifiedPublishedRevision(
+            let published = verifiedPublishedRevision(
                 at: destinationURL,
                 stagingFD: verifyFD,
                 expectedSize: resolvedExpectedSize,
                 expectedSHA256: resolvedExpectedDigest
             )
+            drainUnresolvedPostCommitCleanupsAsync()
+            return published
         }
     }
 
     /// R59 Q-F07: Optional test seams for durable file & parent-directory synchronization.
     nonisolated(unsafe) static var durableFileSyncHookForTesting: ((Int32, URL) -> Int32)?
     nonisolated(unsafe) static var durableDirSyncHookForTesting: ((URL) -> Int32)?
-    /// R59 Q-F20: Optional test seam & bounded tracking for post-commit staging unlink failures.
+    /// R59 Q-F20 & R60 Q-F10: Optional test seams & bounded automatic off-main retry for post-commit staging unlink failures.
     nonisolated(unsafe) static var postCommitUnlinkHookForTesting: ((URL) -> Int32)?
+    nonisolated(unsafe) static var postCommitRetryDelayForTesting: TimeInterval?
+    private static let postCommitCleanupQueue = DispatchQueue(label: "com.xykong.Markdown.PostCommitCleanup", qos: .utility)
     private static let postCommitCleanupLock = NSLock()
-    private static var unresolvedPostCommitCleanups: [(url: URL, expectedIdentity: FileIdentity?)] = []
+    private static let maxPostCommitAutoRetryAttempts = 5
+    private struct PendingPostCommitCleanup {
+        let url: URL
+        let expectedIdentity: FileIdentity?
+        var autoAttempts: Int
+    }
+    private static var unresolvedPostCommitCleanups: [PendingPostCommitCleanup] = []
+    private static var postCommitRetryScheduled = false
 
     static var unresolvedPostCommitCleanupURLs: [URL] {
         postCommitCleanupLock.lock()
@@ -936,39 +947,126 @@ enum PrivateFileWriter {
     static func resetUnresolvedPostCommitCleanupsForTesting() {
         postCommitCleanupLock.lock()
         unresolvedPostCommitCleanups.removeAll()
+        postCommitRetryScheduled = false
         postCommitCleanupLock.unlock()
     }
 
-    /// Retries removing any tracked post-commit hidden staging files after verifying their
-    /// physical file identity so an already-committed destination is never disturbed (R59 Q-F20).
+    /// Retries removing any tracked post-commit hidden staging files ONLY after positively verifying
+    /// their physical file identity matches the displaced staging inode so an unrelated replacement
+    /// file at that path is never deleted (R59 Q-F20, R60 Q-F10).
     @discardableResult
     static func retryUnresolvedPostCommitCleanups() -> Int {
+        retryUnresolvedPostCommitCleanupsInternal(isAutomaticRetry: false)
+    }
+
+    private static func drainUnresolvedPostCommitCleanupsAsync() {
+        postCommitCleanupLock.lock()
+        let hasPending = !unresolvedPostCommitCleanups.isEmpty
+        postCommitCleanupLock.unlock()
+        guard hasPending else { return }
+        postCommitCleanupQueue.async {
+            _ = retryUnresolvedPostCommitCleanupsInternal(isAutomaticRetry: false)
+        }
+    }
+
+    private static func schedulePostCommitCleanupRetryIfNeeded(afterAutoAttempts attempts: Int) {
+        postCommitCleanupLock.lock()
+        guard !postCommitRetryScheduled,
+              unresolvedPostCommitCleanups.contains(where: { $0.autoAttempts < maxPostCommitAutoRetryAttempts }) else {
+            postCommitCleanupLock.unlock()
+            return
+        }
+        postCommitRetryScheduled = true
+        postCommitCleanupLock.unlock()
+
+        let delay: TimeInterval
+        if let testDelay = postCommitRetryDelayForTesting {
+            delay = max(0.005, testDelay)
+        } else {
+            let schedule: [TimeInterval] = [0.1, 0.25, 0.5, 1.0, 2.0]
+            delay = schedule[min(max(0, attempts), schedule.count - 1)]
+        }
+        postCommitCleanupQueue.asyncAfter(deadline: .now() + delay) {
+            postCommitCleanupLock.lock()
+            postCommitRetryScheduled = false
+            postCommitCleanupLock.unlock()
+            _ = retryUnresolvedPostCommitCleanupsInternal(isAutomaticRetry: true)
+        }
+    }
+
+    private enum IdentityProbeResult {
+        case matched
+        case missing
+        case mismatched
+        case statFailed
+    }
+
+    private static func probeExpectedIdentity(at url: URL, expected: FileIdentity) -> IdentityProbeResult {
+        var st = stat()
+        let rc = url.withUnsafeFileSystemRepresentation { p -> Int32 in
+            guard let p else { errno = EINVAL; return -1 }
+            return Darwin.lstat(p, &st)
+        }
+        if rc != 0 {
+            return errno == ENOENT ? .missing : .statFailed
+        }
+        let live = FileIdentity(device: st.st_dev, inode: st.st_ino)
+        return live == expected ? .matched : .mismatched
+    }
+
+    @discardableResult
+    private static func retryUnresolvedPostCommitCleanupsInternal(isAutomaticRetry: Bool) -> Int {
         postCommitCleanupLock.lock()
         let pending = unresolvedPostCommitCleanups
         unresolvedPostCommitCleanups.removeAll()
         postCommitCleanupLock.unlock()
-        var remaining: [(url: URL, expectedIdentity: FileIdentity?)] = []
+
+        var remaining: [PendingPostCommitCleanup] = []
         var removedCount = 0
-        for item in pending {
-            if let expected = item.expectedIdentity,
-               let live = lstatRevision(at: item.url)?.identity,
-               live != expected {
-                // Path was independently replaced; drop without deleting the unrelated occupant.
+        var minNextAutoAttempts = Int.max
+
+        for var item in pending {
+            guard let expected = item.expectedIdentity else {
+                // Never delete a path without a positive expected physical identity.
                 continue
             }
-            if attemptUnlinkRetryingEINTR(at: item.url) {
-                removedCount += 1
-            } else {
+            switch probeExpectedIdentity(at: item.url, expected: expected) {
+            case .missing:
+                // Already removed externally; drop cleanly without counting as an error.
+                continue
+            case .mismatched:
+                // Path was independently replaced; drop without deleting the unrelated occupant.
+                continue
+            case .statFailed:
+                if isAutomaticRetry { item.autoAttempts += 1 }
                 remaining.append(item)
+                if item.autoAttempts < maxPostCommitAutoRetryAttempts {
+                    minNextAutoAttempts = min(minNextAutoAttempts, item.autoAttempts)
+                }
+            case .matched:
+                if attemptUnlinkRetryingEINTR(at: item.url) {
+                    removedCount += 1
+                } else {
+                    if isAutomaticRetry { item.autoAttempts += 1 }
+                    remaining.append(item)
+                    if item.autoAttempts < maxPostCommitAutoRetryAttempts {
+                        minNextAutoAttempts = min(minNextAutoAttempts, item.autoAttempts)
+                    }
+                }
             }
         }
         if !remaining.isEmpty {
             postCommitCleanupLock.lock()
-            unresolvedPostCommitCleanups.append(contentsOf: remaining)
+            for entry in remaining where !unresolvedPostCommitCleanups.contains(where: { $0.url == entry.url }) {
+                unresolvedPostCommitCleanups.append(entry)
+            }
             if unresolvedPostCommitCleanups.count > 64 {
                 unresolvedPostCommitCleanups.removeFirst(unresolvedPostCommitCleanups.count - 64)
             }
             postCommitCleanupLock.unlock()
+            if minNextAutoAttempts < maxPostCommitAutoRetryAttempts {
+                schedulePostCommitCleanupRetryIfNeeded(afterAutoAttempts: minNextAutoAttempts)
+            }
         }
         return removedCount
     }
@@ -995,20 +1093,26 @@ enum PrivateFileWriter {
         guard !attemptUnlinkRetryingEINTR(at: stagingURL) else { return }
         let err = errno
         os_log(
-            "Post-commit staging unlink failed (errno=%d) for %{private}@; retaining bounded cleanup entry",
+            "Post-commit staging unlink failed (errno=%d) for %{private}@; scheduling bounded background cleanup retry",
             log: OSLog(subsystem: "com.markdownquicklook.app", category: "PrivateFileWriter"),
             type: .error,
             err,
             stagingURL.lastPathComponent
         )
+        guard expectedIdentity != nil else { return }
         postCommitCleanupLock.lock()
         if !unresolvedPostCommitCleanups.contains(where: { $0.url == stagingURL }) {
-            unresolvedPostCommitCleanups.append((url: stagingURL, expectedIdentity: expectedIdentity))
+            unresolvedPostCommitCleanups.append(PendingPostCommitCleanup(
+                url: stagingURL,
+                expectedIdentity: expectedIdentity,
+                autoAttempts: 0
+            ))
             if unresolvedPostCommitCleanups.count > 64 {
                 unresolvedPostCommitCleanups.removeFirst(unresolvedPostCommitCleanups.count - 64)
             }
         }
         postCommitCleanupLock.unlock()
+        schedulePostCommitCleanupRetryIfNeeded(afterAutoAttempts: 0)
     }
 
     private static func syncFileDescriptorDurable(_ fd: Int32, for url: URL) throws {

@@ -655,6 +655,10 @@ public class AppearancePreference: ObservableObject {
         return fresh
     }
 
+    /// Posted on the main thread whenever an off-main macOS system interface style refresh finishes
+    /// (including late completions after the watchdog deadline) with a changed or newly cached style (R60 Q-F05).
+    public static let systemInterfaceStyleDidChangeNotification = Notification.Name("AppearancePreference.systemInterfaceStyleDidChange")
+
     public func refreshSystemInterfaceStyleAsync(timeout: TimeInterval = 0.75, completion: @escaping (String?) -> Void) {
         let settleLock = NSLock()
         var settled = false
@@ -683,11 +687,28 @@ public class AppearancePreference: ObservableObject {
             guard let self else { return }
             let fresh = self.localStoreStringReaderForTesting?("AppleInterfaceStyle") ?? self.localStore.string(forKey: "AppleInterfaceStyle")
             self.localPrefsLock.lock()
+            let previousStyle = self.cachedSystemStyle
+            let hadPreviousStyle = self.hasCachedSystemStyle
             self.cachedSystemStyle = fresh
             self.hasCachedSystemStyle = true
             self.localPrefsLock.unlock()
-            guard claim() else { return }
-            DispatchQueue.main.async { completion(fresh) }
+            let styleChanged = !hadPreviousStyle || previousStyle != fresh
+            let deliveredToCaller = claim()
+            if deliveredToCaller {
+                DispatchQueue.main.async { [weak self] in
+                    completion(fresh)
+                    if styleChanged, let self {
+                        NotificationCenter.default.post(name: Self.systemInterfaceStyleDidChangeNotification, object: self)
+                    }
+                }
+            } else if styleChanged {
+                // R60 Q-F05: Watchdog already returned the stale cached value; publish the late
+                // authoritative read so System-mode views update immediately instead of staying stuck.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    NotificationCenter.default.post(name: Self.systemInterfaceStyleDidChangeNotification, object: self)
+                }
+            }
         }
     }
 

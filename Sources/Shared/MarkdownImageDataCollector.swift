@@ -183,9 +183,10 @@ enum MarkdownImageDataCollector {
         }
     }
 
-    /// Maximum UTF-16 length of a single image destination or reference label candidate.
+    /// Maximum UTF-16 length of a single image destination candidate, and CommonMark §4.7 maximum
+    /// Unicode code-point count (999) for a Markdown reference label (R60 Q-F09).
     private static let maxCandidateUnits = 8192
-    private static let maxReferenceLabelUnits = 1024
+    private static let maxReferenceLabelCodePoints = 999
 
     /// Single-pass unified analysis: parses Markdown once to produce descriptor-bound
     /// authorized resources, deduplicated inline payload, and Quick Look unreadable-image cause.
@@ -951,10 +952,10 @@ enum MarkdownImageDataCollector {
         var fenceContainerDepth = 0
         var inBlockComment = false
         var blockCommentContainerDepth = 0
-        enum HTMLBlockKind {
+        enum HTMLBlockKind: Equatable {
             case none
             case blankTerminated // CommonMark §4.6 Types 6 & 7
-            case preTag          // CommonMark §4.6 Type 1 (<pre>...</pre>)
+            case type1Tag(String) // CommonMark §4.6 Type 1 (<pre>, <script>, <style>, <textarea>)
         }
         var htmlBlockKind: HTMLBlockKind = .none
         var htmlBlockContainerDepth = 0
@@ -979,6 +980,7 @@ enum MarkdownImageDataCollector {
             "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead",
             "title", "tr", "track", "ul"
         ]
+        let type1BlockTagNames: Set<String> = ["pre", "script", "style", "textarea"]
         func lowerASCIIUnit(_ u: UInt16) -> UInt16 {
             (u >= 0x41 && u <= 0x5A) ? (u + 32) : u
         }
@@ -988,26 +990,30 @@ enum MarkdownImageDataCollector {
         func isHTMLTagNameUnit(_ u: UInt16) -> Bool {
             isHTMLTagStartChar(u) || (u >= 0x30 && u <= 0x39) || u == 0x2D
         }
-        func lineContainsClosingPreTag(from start: Int, limit: Int) -> Bool {
-            // Match `</pre>` case-insensitively on the current line.
-            guard start + 6 <= limit else { return false }
+        func lineContainsClosingType1Tag(_ tagName: String, from start: Int, limit: Int) -> Bool {
+            // R60 Q-F08: Match `</pre>`, `</script>`, `</style>`, or `</textarea>` case-insensitively.
+            let target = Array(tagName.utf16)
+            let needed = target.count + 3
+            guard start + needed <= limit else { return false }
             var idx = start
-            while idx + 6 <= limit {
-                if units[idx] == lt
-                    && units[idx + 1] == 0x2F
-                    && lowerASCIIUnit(units[idx + 2]) == 0x70
-                    && lowerASCIIUnit(units[idx + 3]) == 0x72
-                    && lowerASCIIUnit(units[idx + 4]) == 0x65
-                    && units[idx + 5] == gt {
-                    return true
+            while idx + needed <= limit {
+                if units[idx] == lt && units[idx + 1] == 0x2F && units[idx + 2 + target.count] == gt {
+                    var matched = true
+                    for offset in 0..<target.count {
+                        if lowerASCIIUnit(units[idx + 2 + offset]) != target[offset] {
+                            matched = false
+                            break
+                        }
+                    }
+                    if matched { return true }
                 }
                 idx += 1
             }
             return false
         }
-        /// Recognizes CommonMark §4.6 HTML block openers (Type 1 `<pre>`, Type 6 standard block
-        /// tags, and Type 7 complete standalone open/close tags when not interrupting a paragraph)
-        /// so literal backticks inside HTML blocks are never paired as Markdown code spans (Q27-06).
+        /// Recognizes CommonMark §4.6 HTML block openers (Type 1 `<pre>`/`<script>`/`<style>`/`<textarea>`,
+        /// Type 6 standard block tags, and Type 7 complete standalone open/close tags when not interrupting
+        /// a paragraph) so literal backticks or fences inside HTML blocks are never misinterpreted (Q27-06, R60 Q-F08).
         func matchHTMLBlockOpener(at contentStart: Int, lineEnd: Int, canStartType7: Bool) -> HTMLBlockKind {
             guard contentStart + 2 < lineEnd, units[contentStart] == lt else { return .none }
             var pos = contentStart + 1
@@ -1029,9 +1035,9 @@ enum MarkdownImageDataCollector {
             let nextIsGT = pos < lineEnd && units[pos] == gt
             let nextIsSelfClose = pos + 1 < lineEnd && units[pos] == 0x2F && units[pos + 1] == gt
 
-            // Type 1 (`<pre>`): opens a `<pre>` HTML block that closes on `</pre>`.
-            if !isClosing && tagName == "pre" && (atLineEnd || nextIsWS || nextIsGT) {
-                return .preTag
+            // Type 1 (`<pre>`, `<script>`, `<style>`, `<textarea>`): closes only on matching `</tag>`.
+            if !isClosing && type1BlockTagNames.contains(tagName) && (atLineEnd || nextIsWS || nextIsGT) {
+                return .type1Tag(tagName)
             }
             // Type 6: standard block tag followed by whitespace, EOL, `>`, or `/>`.
             if type6BlockTagNames.contains(tagName) && (atLineEnd || nextIsWS || nextIsGT || nextIsSelfClose) {
@@ -1298,7 +1304,8 @@ enum MarkdownImageDataCollector {
                     activeHTMLBlockStart = lineStart
                 }
                 activeHTMLBlockEnd = nextLineStart
-                if htmlBlockKind == .preTag && lineContainsClosingPreTag(from: p, limit: lineEnd) {
+                if case .type1Tag(let openTag) = htmlBlockKind,
+                   lineContainsClosingType1Tag(openTag, from: p, limit: lineEnd) {
                     flushHTMLBlockRegion()
                     htmlBlockKind = .none
                     htmlBlockContainerDepth = 0
@@ -1495,7 +1502,8 @@ enum MarkdownImageDataCollector {
                     flushInlineRegion()
                     activeHTMLBlockStart = lineStart
                     activeHTMLBlockEnd = nextLineStart
-                    if openedKind == .preTag && lineContainsClosingPreTag(from: contentStart, limit: lineEnd) {
+                    if case .type1Tag(let openTag) = openedKind,
+                       lineContainsClosingType1Tag(openTag, from: contentStart, limit: lineEnd) {
                         flushHTMLBlockRegion()
                         canStartIndentedCode = true
                     } else {
@@ -1522,9 +1530,149 @@ enum MarkdownImageDataCollector {
         // definitions and reference labels (`[`foo`]: cat.png`) keep literal backticks (S2-14/label-punct).
         let blockMaskedUnits = units
 
+        // R60 Q-F07: Split recognized GFM pipe table rows into per-cell inline regions (respecting
+        // escaped pipes `\|`) so unmatched backticks in separate cells never pair across cells and
+        // mask images in an intervening cell, while same-cell code spans remain masked.
+        let pipeUnit: UInt16 = 0x7C
+        let colonUnit: UInt16 = 0x3A
+        let dashUnit: UInt16 = 0x2D
+        let backslashForTable: UInt16 = 0x5C
+
+        func gfmTableCellRanges(for line: Range<Int>) -> [Range<Int>]? {
+            var lo = line.lowerBound
+            var hi = line.upperBound
+            while hi > lo && (units[hi - 1] == lf || units[hi - 1] == cr) { hi -= 1 }
+            // Strip any leading blockquote markers (`> `) on table lines inside blockquotes.
+            while lo < hi {
+                var p = lo
+                while p < hi && (units[p] == space || units[p] == tab) { p += 1 }
+                if p < hi && units[p] == gt {
+                    p += 1
+                    if p < hi && (units[p] == space || units[p] == tab) { p += 1 }
+                    lo = p
+                } else {
+                    break
+                }
+            }
+            while lo < hi && (units[lo] == space || units[lo] == tab) { lo += 1 }
+            while hi > lo && (units[hi - 1] == space || units[hi - 1] == tab) { hi -= 1 }
+            guard lo < hi else { return nil }
+
+            var unescapedPipes: [Int] = []
+            var idx = lo
+            while idx < hi {
+                if units[idx] == pipeUnit {
+                    var slashes = 0
+                    var s = idx - 1
+                    while s >= lo && units[s] == backslashForTable {
+                        slashes += 1
+                        s -= 1
+                    }
+                    if (slashes & 1) == 0 {
+                        unescapedPipes.append(idx)
+                    }
+                }
+                idx += 1
+            }
+            guard !unescapedPipes.isEmpty else { return nil }
+
+            var contentStart = lo
+            var contentEnd = hi
+            var interiorPipes = unescapedPipes
+            if interiorPipes.first == contentStart {
+                contentStart += 1
+                interiorPipes.removeFirst()
+            }
+            if interiorPipes.last == contentEnd - 1 && contentEnd > contentStart {
+                contentEnd -= 1
+                interiorPipes.removeLast()
+            }
+            var cells: [Range<Int>] = []
+            cells.reserveCapacity(interiorPipes.count + 1)
+            var cellStart = contentStart
+            for pipePos in interiorPipes {
+                cells.append(cellStart..<pipePos)
+                cellStart = pipePos + 1
+            }
+            cells.append(cellStart..<contentEnd)
+            return cells
+        }
+
+        func isGFMDelimiterRow(_ cells: [Range<Int>]) -> Bool {
+            guard !cells.isEmpty else { return false }
+            for cell in cells {
+                var lo = cell.lowerBound
+                var hi = cell.upperBound
+                while lo < hi && (units[lo] == space || units[lo] == tab) { lo += 1 }
+                while hi > lo && (units[hi - 1] == space || units[hi - 1] == tab) { hi -= 1 }
+                guard lo < hi else { return false }
+                if units[lo] == colonUnit { lo += 1 }
+                if hi > lo && units[hi - 1] == colonUnit { hi -= 1 }
+                guard lo < hi else { return false }
+                for k in lo..<hi {
+                    if units[k] != dashUnit { return false }
+                }
+            }
+            return true
+        }
+
+        var expandedInlineRegions: [Range<Int>] = []
+        expandedInlineRegions.reserveCapacity(inlineRegions.count)
+        for region in inlineRegions {
+            var regionLines: [Range<Int>] = []
+            var pos = region.lowerBound
+            while pos < region.upperBound {
+                var end = pos
+                while end < region.upperBound && units[end] != lf && units[end] != cr { end += 1 }
+                if end < region.upperBound {
+                    end = (units[end] == cr && end + 1 < region.upperBound && units[end + 1] == lf) ? end + 2 : end + 1
+                }
+                regionLines.append(pos..<end)
+                pos = end
+            }
+            guard regionLines.count >= 2 else {
+                expandedInlineRegions.append(region)
+                continue
+            }
+            var nonTableStart: Int? = nil
+            var li = 0
+            while li < regionLines.count {
+                if li + 1 < regionLines.count,
+                   let headerCells = gfmTableCellRanges(for: regionLines[li]),
+                   let delimCells = gfmTableCellRanges(for: regionLines[li + 1]),
+                   headerCells.count == delimCells.count,
+                   isGFMDelimiterRow(delimCells) {
+                    if let pendingStart = nonTableStart {
+                        expandedInlineRegions.append(pendingStart..<regionLines[li].lowerBound)
+                        nonTableStart = nil
+                    }
+                    for cell in headerCells where cell.lowerBound < cell.upperBound {
+                        expandedInlineRegions.append(cell)
+                    }
+                    li += 2
+                    while li < regionLines.count,
+                          let rowCells = gfmTableCellRanges(for: regionLines[li]) {
+                        for cell in rowCells where cell.lowerBound < cell.upperBound {
+                            expandedInlineRegions.append(cell)
+                        }
+                        li += 1
+                    }
+                    continue
+                }
+                if nonTableStart == nil {
+                    nonTableStart = regionLines[li].lowerBound
+                }
+                li += 1
+            }
+            if let pendingStart = nonTableStart {
+                expandedInlineRegions.append(pendingStart..<region.upperBound)
+            }
+        }
+        inlineRegions = expandedInlineRegions
+
         // Pass 2 (strictly O(N)): Mask inline code spans (`...`) scoped strictly within individual
         // inline-capable blocks (never spanning across blank lines, ATX headings, thematic breaks,
-        // or Setext underlines) and respecting raw HTML tags + HTML comments left-to-right (S2-08).
+        // Setext underlines, or separate GFM table cells) and respecting raw HTML tags + HTML comments left-to-right (S2-08, R60 Q-F07).
         let backslashUnit: UInt16 = 0x5C
         let gtUnit: UInt16 = 0x3E
         let dQuoteUnit: UInt16 = 0x22
@@ -2287,12 +2435,13 @@ enum MarkdownImageDataCollector {
             var labelUnits: [UInt16] = []
             labelUnits.reserveCapacity(64)
             var p = contentStart + 1
-            let labelLimit = min(len, contentStart + 1 + maxReferenceLabelUnits)
+            var labelCodePoints = 0
             var foundCloseColon = -1
             var curLineEnd = lineEnd
-            while p < labelLimit {
+            while p < len {
                 ops += 1
                 if p == curLineEnd {
+                    guard labelCodePoints < maxReferenceLabelCodePoints else { break }
                     let afterNL = advancePastNewline(from: curLineEnd)
                     if afterNL >= len { break }
                     let nextEnd = findLineEnd(from: afterNL)
@@ -2303,28 +2452,48 @@ enum MarkdownImageDataCollector {
                     while nonWS < nextEnd && isHorizontalWS(units[nonWS]) { nonWS += 1 }
                     if nonWS >= nextEnd { break }
                     labelUnits.append(space)
+                    labelCodePoints += 1
                     p = nextContent
                     curLineEnd = nextEnd
                     continue
                 }
                 let ch = units[p]
-                if ch == backslash && p + 1 < curLineEnd {
-                    labelUnits.append(ch)
-                    labelUnits.append(units[p + 1])
-                    p += 2
-                    continue
-                }
-                if ch == lBracket {
-                    break
-                }
                 if ch == rBracket {
                     if p + 1 < curLineEnd && units[p + 1] == colon {
                         foundCloseColon = p + 1
                     }
                     break
                 }
-                labelUnits.append(ch)
-                p += 1
+                if ch == lBracket {
+                    break
+                }
+                if ch == backslash && p + 1 < curLineEnd {
+                    let nextUnit = units[p + 1]
+                    let isSurrogatePair = (nextUnit >= 0xD800 && nextUnit <= 0xDBFF)
+                        && (p + 2 < curLineEnd)
+                        && (units[p + 2] >= 0xDC00 && units[p + 2] <= 0xDFFF)
+                    guard labelCodePoints + 2 <= maxReferenceLabelCodePoints else { break }
+                    labelUnits.append(ch)
+                    labelUnits.append(nextUnit)
+                    if isSurrogatePair {
+                        labelUnits.append(units[p + 2])
+                        p += 3
+                    } else {
+                        p += 2
+                    }
+                    labelCodePoints += 2
+                    continue
+                }
+                guard labelCodePoints < maxReferenceLabelCodePoints else { break }
+                if ch >= 0xD800 && ch <= 0xDBFF && p + 1 < curLineEnd && units[p + 1] >= 0xDC00 && units[p + 1] <= 0xDFFF {
+                    labelUnits.append(ch)
+                    labelUnits.append(units[p + 1])
+                    p += 2
+                } else {
+                    labelUnits.append(ch)
+                    p += 1
+                }
+                labelCodePoints += 1
             }
 
             guard foundCloseColon >= 0, !labelUnits.isEmpty else {
@@ -2469,28 +2638,47 @@ enum MarkdownImageDataCollector {
         let tab: UInt16 = 0x09
 
         /// Scans a CommonMark reference label starting right after `[` up to its closing `]` using
-        /// `blockUnits` (so literal backticks inside `[label]` survive), allowing single newlines
-        /// (with optional blockquote `> ` continuation prefixes) and `\]` escapes.
+        /// `blockUnits` (so literal backticks inside `[label]` survive), bounding strictly by
+        /// CommonMark's 999 Unicode code points while checking the closing `]` separately (R60 Q-F09).
         func scanReferenceLabel(from start: Int) -> (text: String, closeIndex: Int)? {
-            let limit = min(len, start + maxReferenceLabelUnits + 1)
             var out: [UInt16] = []
             var k = start
-            while k < limit {
+            var codePoints = 0
+            while k < len {
                 ops += 1
                 let ch = blockUnits[k]
-                if ch == backslash && k + 1 < limit {
-                    out.append(ch)
-                    out.append(blockUnits[k + 1])
-                    k += 2
-                    continue
-                }
                 if ch == rBracket {
                     return (String(utf16CodeUnits: out, count: out.count), k)
                 }
                 if ch == lBracket {
                     return nil
                 }
+                if ch == backslash && k + 1 < len {
+                    let nextUnit = blockUnits[k + 1]
+                    if nextUnit == lf || nextUnit == cr {
+                        guard codePoints < maxReferenceLabelCodePoints else { return nil }
+                        out.append(ch)
+                        codePoints += 1
+                        k += 1
+                        continue
+                    }
+                    let isSurrogatePair = (nextUnit >= 0xD800 && nextUnit <= 0xDBFF)
+                        && (k + 2 < len)
+                        && (blockUnits[k + 2] >= 0xDC00 && blockUnits[k + 2] <= 0xDFFF)
+                    guard codePoints + 2 <= maxReferenceLabelCodePoints else { return nil }
+                    out.append(ch)
+                    out.append(nextUnit)
+                    if isSurrogatePair {
+                        out.append(blockUnits[k + 2])
+                        k += 3
+                    } else {
+                        k += 2
+                    }
+                    codePoints += 2
+                    continue
+                }
                 if ch == lf || ch == cr {
+                    guard codePoints < maxReferenceLabelCodePoints else { return nil }
                     let afterNL = (ch == cr && k + 1 < len && blockUnits[k + 1] == lf) ? k + 2 : k + 1
                     var nextEnd = afterNL
                     while nextEnd < len && blockUnits[nextEnd] != lf && blockUnits[nextEnd] != cr { nextEnd += 1 }
@@ -2499,11 +2687,20 @@ enum MarkdownImageDataCollector {
                     while nonWS < nextEnd && (blockUnits[nonWS] == space || blockUnits[nonWS] == tab) { nonWS += 1 }
                     if nonWS >= nextEnd { return nil }
                     out.append(space)
+                    codePoints += 1
                     k = stripped
                     continue
                 }
-                out.append(ch)
-                k += 1
+                guard codePoints < maxReferenceLabelCodePoints else { return nil }
+                if ch >= 0xD800 && ch <= 0xDBFF && k + 1 < len && blockUnits[k + 1] >= 0xDC00 && blockUnits[k + 1] <= 0xDFFF {
+                    out.append(ch)
+                    out.append(blockUnits[k + 1])
+                    k += 2
+                } else {
+                    out.append(ch)
+                    k += 1
+                }
+                codePoints += 1
             }
             return nil
         }
@@ -2614,13 +2811,30 @@ enum MarkdownImageDataCollector {
                             nextScanIndex = parsed.nextIndex
                         }
                     } else {
+                        func altWithinReferenceLabelCodePointLimit() -> Bool {
+                            var cp = 0
+                            var uIdx = altStart
+                            while uIdx < closeBracket {
+                                if cp >= maxReferenceLabelCodePoints { return false }
+                                let u = blockUnits[uIdx]
+                                if u >= 0xD800 && u <= 0xDBFF
+                                    && uIdx + 1 < closeBracket
+                                    && blockUnits[uIdx + 1] >= 0xDC00 && blockUnits[uIdx + 1] <= 0xDFFF {
+                                    uIdx += 2
+                                } else {
+                                    uIdx += 1
+                                }
+                                cp += 1
+                            }
+                            return true
+                        }
                         var handledExplicitRef = false
                         if closeBracket + 1 < len && blockUnits[closeBracket + 1] == lBracket,
                            let scanned = scanReferenceLabel(from: closeBracket + 2) {
                             handledExplicitRef = true
                             let labelSource: String?
                             if scanned.text.isEmpty {
-                                labelSource = (closeBracket - altStart) <= maxReferenceLabelUnits
+                                labelSource = altWithinReferenceLabelCodePointLimit()
                                     ? extractLabelText(from: altStart, to: closeBracket)
                                     : nil
                             } else {
@@ -2635,7 +2849,7 @@ enum MarkdownImageDataCollector {
                                 }
                             }
                         }
-                        if !handledExplicitRef && (closeBracket - altStart) <= maxReferenceLabelUnits {
+                        if !handledExplicitRef && altWithinReferenceLabelCodePointLimit() {
                             let altText = extractLabelText(from: altStart, to: closeBracket)
                             let key = referenceLabelKey(altText)
                             if let path = definitions[key] {

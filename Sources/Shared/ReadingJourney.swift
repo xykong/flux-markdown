@@ -94,6 +94,14 @@ final class ReadingJourneyStore:ObservableObject {
         defer { recordsLock.unlock() }
         return isInitialLoadPending
     }
+    /// True while a deferred store's initial disk hydration has not yet physically completed
+    /// (even if the 1.5 s UI settle watchdog already fired) so automatic post-render saves never
+    /// overwrite an unhydrated saved reading position (R60 Q-F01 / H-F01).
+    internal var isAwaitingInitialDiskHydration: Bool {
+        recordsLock.lock()
+        defer { recordsLock.unlock() }
+        return deferInitialLoad && !didCompleteDiskHydration
+    }
     /// Test hook intercepting modal error presentation on failed history navigation (H21).
     var presentFailureForTesting: ((ErrorIncident, String?) -> Void)?
 
@@ -483,13 +491,13 @@ final class ReadingJourneyBridge {
     }
 
     @discardableResult
-    static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true,store:ReadingJourneyStore = .shared) -> HandleResult {
+    static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,suppressAutomaticSave:Bool = false,allowSynchronousPathResolution:Bool = true,store:ReadingJourneyStore = .shared) -> HandleResult {
         guard RendererBridgePolicy.accepts(message) else { return HandleResult(accepted: false, isUserInteraction: false) }
-        return handleBody(message.body, webView: message.webView, url: url, canonicalPath: canonicalPath, generation: generation, allowNavigation: allowNavigation, allowSave: allowSave, allowSynchronousPathResolution: allowSynchronousPathResolution, store: store)
+        return handleBody(message.body, webView: message.webView, url: url, canonicalPath: canonicalPath, generation: generation, allowNavigation: allowNavigation, allowSave: allowSave, suppressAutomaticSave: suppressAutomaticSave, allowSynchronousPathResolution: allowSynchronousPathResolution, store: store)
     }
 
     @discardableResult
-    static func handleBody(_ rawBody:Any,webView:WKWebView?,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,allowSynchronousPathResolution:Bool = true,store:ReadingJourneyStore = .shared) -> HandleResult {
+    static func handleBody(_ rawBody:Any,webView:WKWebView?,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true,suppressAutomaticSave:Bool = false,allowSynchronousPathResolution:Bool = true,store:ReadingJourneyStore = .shared) -> HandleResult {
         // QS-06 & R59 Q-F08: Validate message shape, generation, and document ID BEFORE recording
         // interaction or mutating store state, and distinguish automatic post-render saves from
         // real user scroll/zoom/jump interactions so cold-open hydration restores saved positions.
@@ -513,9 +521,10 @@ final class ReadingJourneyBridge {
         switch action {
         case "save":
             if allowSave, let state=body["state"].flatMap(ReadingSnapshot.init(body:)){
-                if isAutomatic && store.isInitialLoadPendingForTesting {
-                    // Defer automatic initial-render save while disk hydration is still pending
-                    // so the hydrated saved position can restore instead of being clobbered.
+                if isAutomatic && (suppressAutomaticSave || store.isAwaitingInitialDiskHydration) {
+                    // Defer automatic initial-render save while disk hydration is still physically
+                    // outstanding (including after the 1.5 s watchdog) or while a hydrated restore
+                    // has not yet been applied to this render generation (R60 Q-F01 / H-F01).
                     break
                 }
                 store.save(state,for:url,canonicalPath:resolvedCanonical)

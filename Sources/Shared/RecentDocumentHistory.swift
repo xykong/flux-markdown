@@ -4,7 +4,16 @@ import Combine
 /// Host-only history, independent of LaunchServices' code-signing requirement.
 /// An explicitly empty array is a tombstone: never migrate old system entries again.
 final class RecentDocumentHistory: ObservableObject {
-    static let shared = RecentDocumentHistory(defaults: .standard, limit: 20, deferDefaultsIO: true)
+    /// Side-effect-free policy constant indicating that the shared instance defers defaults I/O (R60 B-F14).
+    static let defaultSharedUsesDeferredDefaultsIO = true
+    private static let _defaultShared = RecentDocumentHistory(
+        defaults: .standard,
+        limit: 20,
+        deferDefaultsIO: defaultSharedUsesDeferredDefaultsIO
+    )
+    /// Optional test override so XCTests never touch `UserDefaults.standard` through `.shared` (R60 B-F14).
+    static var sharedOverrideForTesting: RecentDocumentHistory?
+    static var shared: RecentDocumentHistory { sharedOverrideForTesting ?? _defaultShared }
     private let defaults: UserDefaults
     private let limit: Int
     private let key = "FluxRecentDocumentPaths.v1"
@@ -13,14 +22,23 @@ final class RecentDocumentHistory: ObservableObject {
     private let persistenceLock = NSLock()
     private var cachedPaths: [String]?
     private var hasHydratedFromDefaults: Bool = false
+    /// R60 Q-F04: Records whether the persisted key existed in defaults (including an explicit `[]`
+    /// tombstone) separately from `cachedPaths.isEmpty` so late `migrate()` calls cannot overwrite
+    /// an explicitly cleared list.
+    private var hadStoredKeyInDefaults: Bool = false
     private var hasLocalWriteBeforeHydration: Bool = false
+    /// R60 Q-F03: Protected by `persistenceLock`. Tracks whether deferred baseline hydration has
+    /// finished reconciling on MainActor and whether any pre-hydration mutation is waiting for
+    /// that reconciliation before its authoritative merged write is enqueued.
+    private var hydrationReconciled: Bool = false
+    private var preHydrationMutationPending: Bool = false
     private var pendingMigrationURLs: [URL]?
     /// R59 Q-F10: Paths explicitly removed or replaced before deferred hydration settles so late
     /// hydration merges never resurrect already-moved or obsolete paths.
     private var removedPathsBeforeHydration: Set<String> = []
     private var pendingWriteSequence: UInt64 = 0
     private var completedWriteSequence: UInt64 = 0
-    private var flushWaiters: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
+    private var flushWaiters: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, completion: (Bool) -> Void)] = []
     private var clearGeneration: UInt64 = 0
     private var pathRecordSequence: UInt64 = 0
     private var lastRecordedSequenceByPath: [String: UInt64] = [:]
@@ -51,22 +69,30 @@ final class RecentDocumentHistory: ObservableObject {
         self.defaultsReaderForTesting = defaultsReaderForTesting
         if deferDefaultsIO {
             self.cachedPaths = []
+            self.hydrationReconciled = false
             hydrateFromDefaultsAsync()
+        } else {
+            self.hydrationReconciled = true
         }
     }
 
-    /// True while one or more serialized off-main `UserDefaults` writes are still pending (R58 Q-04).
+    /// True while one or more serialized off-main `UserDefaults` writes (or pre-hydration edits
+    /// awaiting baseline reconciliation and their merged write) are still pending (R58 Q-04, R60 Q-F03).
     var hasPendingPersistence: Bool {
         persistenceLock.lock()
         defer { persistenceLock.unlock() }
         return pendingWriteSequence > completedWriteSequence
+            || (preHydrationMutationPending && !hydrationReconciled)
     }
 
-    /// Waits boundedly for all currently queued recent-document history writes to finish off-main (R58 Q-04).
+    /// Waits boundedly for all currently queued recent-document history writes — including any
+    /// pre-hydration edits that must first reconcile with the stored baseline and flush the merged
+    /// list — to finish off-main (R58 Q-04, R60 Q-F03).
     func waitForPendingPersistenceAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
         persistenceLock.lock()
+        let needsReconciliation = preHydrationMutationPending && !hydrationReconciled
         let targetSeq = pendingWriteSequence
-        if completedWriteSequence >= targetSeq {
+        if !needsReconciliation && completedWriteSequence >= targetSeq {
             persistenceLock.unlock()
             DispatchQueue.main.async { completion(true) }
             return
@@ -84,7 +110,11 @@ final class RecentDocumentHistory: ObservableObject {
             t?.cancel()
             DispatchQueue.main.async { completion(ok) }
         }
-        flushWaiters.append((targetSeq: targetSeq, completion: finish))
+        flushWaiters.append((
+            targetSeq: targetSeq,
+            requiresHydrationReconciliation: needsReconciliation,
+            completion: finish
+        ))
         persistenceLock.unlock()
 
         let work = DispatchWorkItem { finish(false) }
@@ -103,17 +133,24 @@ final class RecentDocumentHistory: ObservableObject {
         let storageKey = key
         let reader = defaultsReaderForTesting
         ioQueue.async { [weak self] in
-            let stored = reader?() ?? targetDefaults.stringArray(forKey: storageKey)
+            let stored: [String]?
+            if let reader {
+                stored = reader()
+            } else {
+                stored = targetDefaults.stringArray(forKey: storageKey)
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.hasHydratedFromDefaults = true
+                self.hadStoredKeyInDefaults = (stored != nil)
                 let pendingMigration = self.pendingMigrationURLs
                 self.pendingMigrationURLs = nil
                 let removedBeforeHydration = self.removedPathsBeforeHydration
                 self.removedPathsBeforeHydration.removeAll()
-                // R59 Q-F09 & Q-F10: Preserve pre-existing migration URLs when no stored key
-                // exists yet (even if a local document was opened first), while filtering out any
-                // paths explicitly removed or replaced by a completed move before hydration.
+                // R59 Q-F09 & Q-F10, R60 Q-F03: Reconcile pre-hydration edits with the stored
+                // baseline (or startup migration when the key was genuinely absent) BEFORE
+                // enqueuing the authoritative merged write so neither disk nor quit waiters can
+                // observe an incomplete pre-merge slice.
                 let baselinePaths: [String]?
                 if let stored {
                     baselinePaths = stored
@@ -123,19 +160,19 @@ final class RecentDocumentHistory: ObservableObject {
                     baselinePaths = nil
                 }
                 if self.hasLocalWriteBeforeHydration {
+                    let current = self.cachedPaths ?? []
                     if self.clearGeneration == 0, let baselinePaths, !baselinePaths.isEmpty {
-                        let current = self.cachedPaths ?? []
                         var seen = Set(current)
-                        let merged = current + baselinePaths.filter {
+                        let merged = Array((current + baselinePaths.filter {
                             !removedBeforeHydration.contains($0) && seen.insert($0).inserted
-                        }
-                        if merged != current {
-                            self.savePaths(merged)
-                        }
+                        }).prefix(self.limit))
+                        self.savePaths(merged)
+                    } else {
+                        // Persist the exact pre-hydration edit (e.g. Clear Menu `[]`, or `record(C)`
+                        // when baseline was empty/absent) now that baseline reconciliation settled.
+                        self.persistPaths(current)
                     }
-                    return
-                }
-                if let stored {
+                } else if let stored {
                     let filtered = stored.filter { !removedBeforeHydration.contains($0) }
                     self.cachedPaths = Array(filtered.prefix(self.limit))
                     self.objectWillChange.send()
@@ -145,6 +182,29 @@ final class RecentDocumentHistory: ObservableObject {
                     }
                     self.save(filtered)
                 }
+                var toNotify: [(Bool) -> Void] = []
+                self.persistenceLock.lock()
+                self.hydrationReconciled = true
+                self.preHydrationMutationPending = false
+                let reconciledSeq = self.pendingWriteSequence
+                var remaining: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, completion: (Bool) -> Void)] = []
+                for waiter in self.flushWaiters {
+                    let effectiveTarget = waiter.requiresHydrationReconciliation
+                        ? max(waiter.targetSeq, reconciledSeq)
+                        : waiter.targetSeq
+                    if self.completedWriteSequence >= effectiveTarget {
+                        toNotify.append(waiter.completion)
+                    } else {
+                        remaining.append((
+                            targetSeq: effectiveTarget,
+                            requiresHydrationReconciliation: false,
+                            completion: waiter.completion
+                        ))
+                    }
+                }
+                self.flushWaiters = remaining
+                self.persistenceLock.unlock()
+                for cb in toNotify { cb(true) }
             }
         }
     }
@@ -153,6 +213,15 @@ final class RecentDocumentHistory: ObservableObject {
         cachedPaths = persisted
         if deferDefaultsIO {
             hasLocalWriteBeforeHydration = true
+            if !hasHydratedFromDefaults {
+                // R60 Q-F03: Hold pre-hydration mutations in memory until baseline hydration
+                // reconciles on MainActor so partial writes never overwrite stored history or
+                // prematurely satisfy quit barriers before the merged write completes.
+                persistenceLock.lock()
+                preHydrationMutationPending = true
+                persistenceLock.unlock()
+                return
+            }
             persistenceLock.lock()
             pendingWriteSequence &+= 1
             let seq = pendingWriteSequence
@@ -172,9 +241,9 @@ final class RecentDocumentHistory: ObservableObject {
                 if seq > self.completedWriteSequence {
                     self.completedWriteSequence = seq
                 }
-                var remaining: [(targetSeq: UInt64, completion: (Bool) -> Void)] = []
+                var remaining: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, completion: (Bool) -> Void)] = []
                 for waiter in self.flushWaiters {
-                    if self.completedWriteSequence >= waiter.targetSeq {
+                    if !waiter.requiresHydrationReconciliation && self.completedWriteSequence >= waiter.targetSeq {
                         toNotify.append(waiter.completion)
                     } else {
                         remaining.append(waiter)
@@ -219,7 +288,9 @@ final class RecentDocumentHistory: ObservableObject {
                 }
                 return
             }
-            guard clearGeneration == 0, !hasLocalWriteBeforeHydration, (cachedPaths ?? []).isEmpty else { return }
+            // R60 Q-F04: Allow migration ONLY on confirmed absence of the persisted key, never
+            // overwriting an explicitly stored `[]` tombstone after hydration completed first.
+            guard !hadStoredKeyInDefaults, clearGeneration == 0, !hasLocalWriteBeforeHydration, (cachedPaths ?? []).isEmpty else { return }
             save(systemURLs)
             return
         }
