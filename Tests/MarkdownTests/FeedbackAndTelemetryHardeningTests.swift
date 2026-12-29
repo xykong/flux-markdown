@@ -653,7 +653,7 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
         // so tests never touch UserDefaults.standard or the live FeedbackUploads directory.
         let suite = "FeedbackHardeningTests.\(UUID().uuidString)"
         let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { isolatedDefaults.removePersistentDomain(forName: suite) }
         isolatedDefaults.set(true, forKey: "feedback.followReplies")
 
         let file = root.appendingPathComponent("state.json")

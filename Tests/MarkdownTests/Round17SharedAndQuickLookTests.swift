@@ -71,7 +71,7 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
             LocalizationManager.apply(languageCode: "en")
         }
         for suite in isolatedDefaultSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
         isolation?.tearDown()
@@ -917,7 +917,7 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
                 defaults: defaults,
                 limit: 2
             )
-            return (store, { UserDefaults().removePersistentDomain(forName: suite) })
+            return (store, { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) })
         }
 
         // 1. Confirmed move with limit=2: [A, C] -> rename A to B -> must become [B, C]!

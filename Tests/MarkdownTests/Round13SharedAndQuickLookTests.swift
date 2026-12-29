@@ -50,7 +50,7 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
         IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         PDFPrintOperationRunner.removeStagingItemForTesting = nil
         for suite in isolatedDefaultSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
         isolation?.tearDown()

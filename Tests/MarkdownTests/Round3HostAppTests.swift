@@ -279,7 +279,7 @@ final class Round3HostAppTests: XCTestCase {
         let dir = try makeTempDir("followup-link")
         let suite = "Round3HostAppTests.fu.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
         let controller = FeedbackFollowUpController(
             file: dir.appendingPathComponent("fu.json"),
             defaults: defaults,

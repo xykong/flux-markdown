@@ -115,7 +115,7 @@ final class Round39SharedAndQuickLookTests: XCTestCase {
             LocalizationManager.resetForTesting(defaults: defaults)
         }
         for suite in isolatedDefaultSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
         isolation?.tearDown()

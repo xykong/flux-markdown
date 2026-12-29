@@ -318,7 +318,7 @@ final class Round4HostAppTests: XCTestCase {
 
         let suite = "Round4HostAppTests.h05.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
         let mockConfig = URLSessionConfiguration.ephemeral
         mockConfig.protocolClasses = [R4HostAttachmentProtocol.self]
         let mockSession = URLSession(configuration: mockConfig)
@@ -624,7 +624,7 @@ final class Round4HostAppTests: XCTestCase {
         let store = SharedPreferenceStore(fileURL: plist)
         let suite = "com.fluxmarkdown.test.r4.h15.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         let pref = AppearancePreference(sharedStore: store, localStore: defaults, migrateFromAppGroup: false, reportSaveFailures: true)
         pref.applyLocalLanguage = { _ in }
@@ -714,7 +714,7 @@ final class Round4HostAppTests: XCTestCase {
 
         let suite = "com.fluxmarkdown.test.r4.h21.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         let store = ReadingJourneyStore(defaults: defaults)
         var presentedCount = 0
@@ -788,7 +788,7 @@ final class Round4HostAppTests: XCTestCase {
         let dir = try makeTempDir("h23-copy-link")
         let suite = "Round4HostAppTests.h23.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
         let controller = FeedbackFollowUpController(
             file: dir.appendingPathComponent("fu.json"),
             defaults: defaults,

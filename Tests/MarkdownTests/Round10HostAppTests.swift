@@ -114,7 +114,7 @@ private final class R10StreamingURLProtocol: URLProtocol {
 final class Round10HostAppTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
-    private var userDefaultsSuites: [String] = []
+    private var userDefaultsSuites: [(String, UserDefaults)] = []
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -131,8 +131,8 @@ final class Round10HostAppTests: XCTestCase {
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
         }
-        for suite in userDefaultsSuites {
-            UserDefaults.standard.removePersistentDomain(forName: suite)
+        for (suite, defaults) in userDefaultsSuites {
+            defaults.removePersistentDomain(forName: suite)
         }
         userDefaultsSuites.removeAll()
         for dir in tempDirs {
@@ -160,8 +160,9 @@ final class Round10HostAppTests: XCTestCase {
 
     private func makeIsolatedDefaults(label: String) -> UserDefaults {
         let suite = "com.xykong.flux.r10.host.\(label).\(UUID().uuidString)"
-        userDefaultsSuites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        let defaults = UserDefaults(suiteName: suite)!
+        userDefaultsSuites.append((suite, defaults))
+        return defaults
     }
 
     @MainActor

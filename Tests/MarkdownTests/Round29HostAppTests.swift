@@ -66,7 +66,7 @@ final class Round29HostAppTests: XCTestCase {
         WindowAccessor.canonicalPathResolverForTesting = nil
         WindowAccessor.startupPersistenceSettlementDelayForTesting = nil
         for suite in isolatedSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedSuites.removeAll()
         isolation?.tearDown()

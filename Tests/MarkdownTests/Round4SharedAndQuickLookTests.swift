@@ -504,7 +504,7 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
         let plist = dir.appendingPathComponent("prefs.plist")
         let legacySuite = "com.fluxmarkdown.test.r4.s206.\(UUID().uuidString)"
         let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
-        defer { UserDefaults.standard.removePersistentDomain(forName: legacySuite) }
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
         legacyDefaults.set("dark", forKey: "preferredAppearanceMode")
 
         let storeA = SharedPreferenceStore(fileURL: plist)
@@ -593,7 +593,7 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
             isolated.applyLocalLanguage = { _ in }
             isolated.applyObservedLanguage = { _ in }
             addTeardownBlock {
-                UserDefaults().removePersistentDomain(forName: suite)
+                defaults.removePersistentDomain(forName: suite)
                 try? FileManager.default.removeItem(at: dir)
             }
             resolvedPrefs = isolated
@@ -720,7 +720,7 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
         let qlStore = SharedPreferenceStore(fileURL: plist, alwaysReload: true)
         let suite = "com.fluxmarkdown.test.r4.s220.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
         let qlPrefs = AppearancePreference(sharedStore: qlStore, localStore: defaults, migrateFromAppGroup: false)
         qlPrefs.applyLocalLanguage = { _ in }
 
@@ -750,7 +750,7 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
         let store = SharedPreferenceStore(fileURL: plist)
         let suite = "com.fluxmarkdown.test.r4.s221.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
         let prefs = AppearancePreference(sharedStore: store, localStore: defaults, migrateFromAppGroup: false)
         prefs.applyLocalLanguage = { _ in }
         prefs.baseFontSize = 18
@@ -1170,7 +1170,7 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
     func testS2_24ReadingJourneyConcurrentSavesSerializePersistenceAndHistory() throws {
         let suite = "com.fluxmarkdown.test.r4.s224.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         let store = ReadingJourneyStore(defaults: defaults)
         let docA = URL(fileURLWithPath: "/tmp/r4-journey-a.md")

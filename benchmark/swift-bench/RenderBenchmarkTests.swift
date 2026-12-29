@@ -446,28 +446,53 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
 @MainActor
 final class RenderBenchmarkTests: XCTestCase {
 
-    // Configuration (B32-31: honor validated BENCH_WARMUP / BENCH_ITERATIONS / BENCH_COLD_RUNS
-    // forwarded from benchmark/run-all.sh via TEST_RUNNER_* environment variables!)
-    static func configuredRunCounts(env: [String: String] = ProcessInfo.processInfo.environment) -> (warmup: Int, iterations: Int, cold: Int) {
-        func parseCount(_ keys: [String], defaultValue: Int, minValue: Int) -> Int {
-            for k in keys {
-                guard let raw = env[k]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
-                if let val = Int(raw), val >= minValue {
-                    return val
-                }
+    // Configuration (B32-31 & R54 B-01: TEST_RUNNER_BENCH_* are canonical and take precedence
+    // over legacy BENCH_* keys; any present-but-malformed budget variable fails loudly instead
+    // of silently falling through to another key or a default!)
+    static func configuredRunCounts(env: [String: String] = ProcessInfo.processInfo.environment) throws -> (warmup: Int, iterations: Int, cold: Int) {
+        func parseStrictBudget(
+            canonicalKey: String,
+            legacyKey: String,
+            defaultValue: Int,
+            minValue: Int
+        ) throws -> Int {
+            let chosenKey: String
+            let rawValue: String
+            if let canonical = env[canonicalKey] {
+                chosenKey = canonicalKey
+                rawValue = canonical
+            } else if let legacy = env[legacyKey] {
+                chosenKey = legacyKey
+                rawValue = legacy
+            } else {
+                return defaultValue
             }
-            return defaultValue
+            let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isAsciiDigits = !trimmed.isEmpty && trimmed.count <= 6 && trimmed.unicodeScalars.allSatisfy {
+                $0.value >= 48 && $0.value <= 57
+            }
+            guard isAsciiDigits, let val = Int(trimmed), val >= minValue else {
+                throw NSError(
+                    domain: "Benchmark",
+                    code: 12,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Invalid benchmark budget \(chosenKey)='\(rawValue)': expected integer >= \(minValue) (1-6 ASCII digits)"
+                    ]
+                )
+            }
+            return val
         }
         return (
-            warmup: parseCount(["BENCH_WARMUP", "TEST_RUNNER_BENCH_WARMUP"], defaultValue: 3, minValue: 0),
-            iterations: parseCount(["BENCH_ITERATIONS", "TEST_RUNNER_BENCH_ITERATIONS"], defaultValue: 10, minValue: 1),
-            cold: parseCount(["BENCH_COLD_RUNS", "TEST_RUNNER_BENCH_COLD_RUNS"], defaultValue: 3, minValue: 1)
+            warmup: try parseStrictBudget(canonicalKey: "TEST_RUNNER_BENCH_WARMUP", legacyKey: "BENCH_WARMUP", defaultValue: 3, minValue: 0),
+            iterations: try parseStrictBudget(canonicalKey: "TEST_RUNNER_BENCH_ITERATIONS", legacyKey: "BENCH_ITERATIONS", defaultValue: 10, minValue: 1),
+            cold: try parseStrictBudget(canonicalKey: "TEST_RUNNER_BENCH_COLD_RUNS", legacyKey: "BENCH_COLD_RUNS", defaultValue: 3, minValue: 1)
         )
     }
 
-    var warmupRuns: Int { Self.configuredRunCounts().warmup }
-    var benchRuns: Int { Self.configuredRunCounts().iterations }
-    var coldRuns: Int { Self.configuredRunCounts().cold }    // full WebView teardown + reload between runs
+    private var activeRunCounts: (warmup: Int, iterations: Int, cold: Int) = (3, 10, 3)
+    var warmupRuns: Int { activeRunCounts.warmup }
+    var benchRuns: Int { activeRunCounts.iterations }
+    var coldRuns: Int { activeRunCounts.cold }    // full WebView teardown + reload between runs
 
     var fixturesDir: URL {
         let env = ProcessInfo.processInfo.environment
@@ -488,6 +513,7 @@ final class RenderBenchmarkTests: XCTestCase {
     // MARK: - Tests (deterministic harness/writer regressions live in RenderBenchmarkHarnessTests, B20)
 
     func testBenchmarkAllFixtures() async throws {
+        activeRunCounts = try Self.configuredRunCounts()
         let fm = FileManager.default
         guard fm.fileExists(atPath: fixturesDir.path) else {
             XCTFail("Fixtures directory not found: \(fixturesDir.path)")
@@ -674,11 +700,11 @@ final class RenderBenchmarkTests: XCTestCase {
                      warmT2["p95"] ?? 0))
     }
 
-    /// B20 & F-12: Serialize once, write/fsync/close a hidden sibling temp file first, publish
-    /// the archive under its final visible `.json` name via no-clobber hard-link (`Darwin.link`),
-    /// and atomically replace `swift-bench-latest.json` via same-directory temp + fsync + rename
-    /// so readers never observe partial archives and disk exhaustion or interruption never corrupts
-    /// the prior latest benchmark result!
+    /// B20, F-12 & R54 B-05: Serialize once, write/fsync/close a hidden sibling temp file first,
+    /// publish the archive under its final visible `.json` name via no-clobber hard-link
+    /// (`Darwin.link`) + parent-directory `fsync`, and atomically replace `swift-bench-latest.json`
+    /// via same-directory temp + fsync + rename + parent-directory `fsync` so crash/power-loss
+    /// durability is preserved and sync failures preserve the previous latest report.
     static func writeBenchmarkReportAtomically(
         data: Data,
         resultsDir: URL,
@@ -687,13 +713,32 @@ final class RenderBenchmarkTests: XCTestCase {
         writeToFD: ((Int32, Data) throws -> Void)? = nil,
         closeFD: ((Int32) -> Int32)? = nil,
         renamePath: ((String, String) -> Int32)? = nil,
-        linkPath: ((String, String) -> Int32)? = nil
+        linkPath: ((String, String) -> Int32)? = nil,
+        fsyncDir: ((String) -> Int32)? = nil
     ) throws -> (archiveURL: URL, latestURL: URL) {
         let fm = FileManager.default
         try fm.createDirectory(at: resultsDir, withIntermediateDirectories: true)
         let doClose = closeFD ?? { Darwin.close($0) }
         let doRename = renamePath ?? { Darwin.rename($0, $1) }
         let doLink = linkPath ?? { Darwin.link($0, $1) }
+        let doFsyncDir = fsyncDir ?? { dirPath in
+            let dfd = Darwin.open(dirPath, O_RDONLY)
+            if dfd < 0 { return -1 }
+            let syncRC = Darwin.fsync(dfd)
+            let syncErr = errno
+            let closeRC = Darwin.close(dfd)
+            if syncRC != 0 {
+                errno = syncErr
+                return -1
+            }
+            return closeRC
+        }
+
+        func fsyncResultsDir() throws {
+            if doFsyncDir(resultsDir.path) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno == 0 ? EIO : errno))
+            }
+        }
 
         func writeAllAndFsync(fd: Int32, bytes: Data) throws {
             if let writeToFD {
@@ -722,13 +767,13 @@ final class RenderBenchmarkTests: XCTestCase {
 
         // B22: Scope each file descriptor strictly to write+sync+close so rename/link errors NEVER
         // close the same descriptor twice!
-        func writeSyncedFileExclusively(at url: URL) throws {
+        func writeSyncedFileExclusively(at url: URL, bytes: Data = data) throws {
             let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
             if fd < 0 {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
             do {
-                try writeAllAndFsync(fd: fd, bytes: data)
+                try writeAllAndFsync(fd: fd, bytes: bytes)
             } catch {
                 _ = doClose(fd)
                 try? fm.removeItem(at: url)
@@ -746,33 +791,62 @@ final class RenderBenchmarkTests: XCTestCase {
             ".\(prefix)-\(timestamp)-\(pid)-\(UUID().uuidString.prefix(8).lowercased()).tmp"
         )
         try writeSyncedFileExclusively(at: tmpArchiveURL)
-        defer { try? fm.removeItem(at: tmpArchiveURL) }
-
         var archiveURL: URL?
-        for _ in 0..<8 {
-            let uniq = UUID().uuidString.prefix(8).lowercased()
-            let candidate = resultsDir.appendingPathComponent("\(prefix)-\(timestamp)-\(pid)-\(uniq).json")
-            if doLink(tmpArchiveURL.path, candidate.path) == 0 {
-                archiveURL = candidate
-                break
+        do {
+            for _ in 0..<8 {
+                let uniq = UUID().uuidString.prefix(8).lowercased()
+                let candidate = resultsDir.appendingPathComponent("\(prefix)-\(timestamp)-\(pid)-\(uniq).json")
+                if doLink(tmpArchiveURL.path, candidate.path) == 0 {
+                    archiveURL = candidate
+                    break
+                }
+                let errCode = errno
+                if errCode == EEXIST {
+                    continue
+                }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errCode))
             }
-            let errCode = errno
-            if errCode == EEXIST {
-                continue
-            }
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errCode))
+        } catch {
+            try? fm.removeItem(at: tmpArchiveURL)
+            throw error
         }
+        try? fm.removeItem(at: tmpArchiveURL)
         guard let outURL = archiveURL else {
             throw NSError(domain: "Benchmark", code: 11, userInfo: [NSLocalizedDescriptionKey: "Could not allocate exclusive archive filename"])
         }
+        // R54 B-05: Sync parent directory after archive hard-link BEFORE touching latest!
+        try fsyncResultsDir()
 
         let latestURL = resultsDir.appendingPathComponent("\(prefix)-latest.json")
+        var priorLatestBytes: Data? = nil
+        var hadPriorLatest = false
+        var latestStat = stat()
+        if Darwin.lstat(latestURL.path, &latestStat) == 0 && (latestStat.st_mode & S_IFMT) == S_IFREG {
+            hadPriorLatest = true
+            priorLatestBytes = try? Data(contentsOf: latestURL)
+        }
         let tmpLatestURL = resultsDir.appendingPathComponent(".\(prefix)-latest.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
         try writeSyncedFileExclusively(at: tmpLatestURL)
         if doRename(tmpLatestURL.path, latestURL.path) != 0 {
             let errCode = errno
             try? fm.removeItem(at: tmpLatestURL)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errCode))
+        }
+        do {
+            try fsyncResultsDir()
+        } catch {
+            // Best-effort rollback so failed post-rename directory sync preserves previous latest.
+            if hadPriorLatest, let priorBytes = priorLatestBytes {
+                let rollbackTmp = resultsDir.appendingPathComponent(".\(prefix)-latest-rb.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
+                if (try? writeSyncedFileExclusively(at: rollbackTmp, bytes: priorBytes)) != nil {
+                    if Darwin.rename(rollbackTmp.path, latestURL.path) != 0 {
+                        try? fm.removeItem(at: rollbackTmp)
+                    }
+                }
+            } else if !hadPriorLatest {
+                try? fm.removeItem(at: latestURL)
+            }
+            throw error
         }
         return (outURL, latestURL)
     }

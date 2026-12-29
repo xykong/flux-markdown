@@ -69,10 +69,11 @@ run_swift_bench() {
     cmd+=("-only-testing:MarkdownTests/RenderBenchmarkTests")
     (cd "$SCRIPT_DIR/.." && \
         make generate >/dev/null && \
-        TEST_RUNNER_BENCH_WARMUP="$warmup" \
-        TEST_RUNNER_BENCH_ITERATIONS="$iterations" \
-        TEST_RUNNER_BENCH_COLD_RUNS="$cold_runs" \
-        "${cmd[@]}")
+        env -u BENCH_WARMUP -u BENCH_ITERATIONS -u BENCH_COLD_RUNS \
+            TEST_RUNNER_BENCH_WARMUP="$warmup" \
+            TEST_RUNNER_BENCH_ITERATIONS="$iterations" \
+            TEST_RUNNER_BENCH_COLD_RUNS="$cold_runs" \
+            "${cmd[@]}")
 }
 
 run_ql_bench() {

@@ -62,7 +62,7 @@ final class Round14HostAppTests: XCTestCase {
         resetAllTestingHooks()
         R14GitHubURLProtocol.reset()
         for suite in isolatedDefaultSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
         if let defaults = isolation?.defaults {
@@ -819,7 +819,7 @@ final class Round14HostAppTests: XCTestCase {
         // Negative control (B16-24): confirm a recording store detects writes to `markdownZoomLevel`.
         let controlSuite = "com.markdownquicklook.b16-24.\(UUID().uuidString)"
         let controlStore = UserDefaults(suiteName: controlSuite)!
-        defer { UserDefaults().removePersistentDomain(forName: controlSuite) }
+        defer { controlStore.removePersistentDomain(forName: controlSuite) }
         let controlPrefs = AppearancePreference(
             sharedStore: SharedPreferenceStore(fileURL: isolation.rootDirectory.appendingPathComponent("b16-24-control.plist"), alwaysReload: false),
             localStore: controlStore,

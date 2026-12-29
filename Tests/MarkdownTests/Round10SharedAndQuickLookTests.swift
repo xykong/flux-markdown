@@ -37,7 +37,7 @@ private final class R10PromotionURLProtocol: URLProtocol {
 final class Round10SharedAndQuickLookTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
-    private var userDefaultsSuites: [String] = []
+    private var userDefaultsSuites: [(String, UserDefaults)] = []
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -51,8 +51,8 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
         }
-        for suite in userDefaultsSuites {
-            UserDefaults.standard.removePersistentDomain(forName: suite)
+        for (suite, defaults) in userDefaultsSuites {
+            defaults.removePersistentDomain(forName: suite)
         }
         userDefaultsSuites.removeAll()
         for dir in tempDirs {
@@ -82,8 +82,8 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
     private func makeIsolatedPreferences(label: String, history: SettingsHistoryStore? = nil) throws -> (AppearancePreference, SharedPreferenceStore, UserDefaults, URL) {
         let dir = try makeTempDir(label: label)
         let suiteName = "com.xykong.flux.r10.\(label).\(UUID().uuidString)"
-        userDefaultsSuites.append(suiteName)
         let defaults = UserDefaults(suiteName: suiteName)!
+        userDefaultsSuites.append((suiteName, defaults))
         let storeURL = dir.appendingPathComponent("prefs.plist")
         let sharedStore = SharedPreferenceStore(fileURL: storeURL)
         let prefs = AppearancePreference(
@@ -810,8 +810,8 @@ final class Round10SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(flock(fd, LOCK_EX), 0)
 
         let sourceSuite = "com.xykong.flux.r10.migrate.\(UUID().uuidString)"
-        userDefaultsSuites.append(sourceSuite)
         let sourceDefaults = UserDefaults(suiteName: sourceSuite)!
+        userDefaultsSuites.append((sourceSuite, sourceDefaults))
         sourceDefaults.set(22.0, forKey: "baseFontSize")
 
         let store = SharedPreferenceStore(fileURL: plistURL)

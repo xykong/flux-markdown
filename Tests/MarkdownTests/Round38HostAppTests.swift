@@ -31,7 +31,7 @@ final class Round38HostAppTests: XCTestCase {
             LocalizationManager.bootstrapInProcess(initialPreference: "en")
         }
         for suite in isolatedSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedSuites.removeAll()
         isolation?.tearDown()

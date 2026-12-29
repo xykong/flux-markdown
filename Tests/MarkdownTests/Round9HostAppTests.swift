@@ -46,7 +46,7 @@ private final class Round9MockGitHubProtocol: URLProtocol {
 final class Round9HostAppTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
-    private var createdDefaultSuites: [String] = []
+    private var createdDefaultSuites: [(String, UserDefaults)] = []
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -58,8 +58,8 @@ final class Round9HostAppTests: XCTestCase {
     override func tearDownWithError() throws {
         Round9MockGitHubProtocol.reset()
         ErrorFeedback.alertPresenterForTesting = nil
-        for suite in createdDefaultSuites {
-            UserDefaults.standard.removePersistentDomain(forName: suite)
+        for (suite, defaults) in createdDefaultSuites {
+            defaults.removePersistentDomain(forName: suite)
         }
         createdDefaultSuites.removeAll()
         for dir in tempDirs {
@@ -81,8 +81,8 @@ final class Round9HostAppTests: XCTestCase {
 
     private func makeIsolatedDefaults() -> UserDefaults {
         let suite = "com.xykong.Markdown.round9.\(UUID().uuidString)"
-        createdDefaultSuites.append(suite)
         let ud = UserDefaults(suiteName: suite)!
+        createdDefaultSuites.append((suite, ud))
         ud.removePersistentDomain(forName: suite)
         return ud
     }

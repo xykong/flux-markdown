@@ -380,7 +380,7 @@ final class WindowSizePersistenceTests: XCTestCase {
             controller.viewWillDisappear()
             PreviewViewController.defaultAppearancePreferencesProvider = prevProvider
             PreviewViewController.localizationBootstrapper = prevBoot
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: dir)
         }
         return (controller, prefs, cleanup)
@@ -617,7 +617,7 @@ final class WindowSizePersistenceTests: XCTestCase {
         return (pref, {
             PreviewViewController.defaultAppearancePreferencesProvider = previousProvider
             PreviewViewController.localizationBootstrapper = previousBootstrapper
-            UserDefaults().removePersistentDomain(forName: suiteName)
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: dir)
         })
     }

@@ -153,7 +153,7 @@ final class Round21HostAppTests: XCTestCase {
         let fileURL = isolation.rootDirectory.appendingPathComponent(fileName)
         let suiteName = "com.xykong.Markdown.r21.\(UUID().uuidString)"
         addTeardownBlock {
-            UserDefaults().removePersistentDomain(forName: suiteName)
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
         }
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.set(true, forKey: "feedback.followReplies")

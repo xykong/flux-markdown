@@ -307,7 +307,7 @@ final class UpdateErrorPresentationTests: XCTestCase {
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let identifier = "com.xykong.UpdateTest.\(UUID().uuidString)"
-        defer { UserDefaults.standard.removePersistentDomain(forName: identifier) }
+        defer { UserDefaults(suiteName: identifier)?.removePersistentDomain(forName: identifier) }
         let info: [String: Any] = ["CFBundleIdentifier": identifier, "CFBundleName": "UpdateTest",
                                    "CFBundlePackageType": "APPL", "CFBundleVersion": "1", "CFBundleShortVersionString": "1.0",
                                    "SUFeedURL": "http://127.0.0.1:1/unavailable.xml", "SUEnableAutomaticChecks": false,

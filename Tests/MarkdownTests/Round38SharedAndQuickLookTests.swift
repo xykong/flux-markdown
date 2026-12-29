@@ -115,7 +115,7 @@ final class Round38SharedAndQuickLookTests: XCTestCase {
             LocalizationManager.bootstrapInProcess(initialPreference: "en")
         }
         for suite in isolatedDefaultSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
         isolation?.tearDown()

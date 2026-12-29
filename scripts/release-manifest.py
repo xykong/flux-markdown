@@ -67,6 +67,14 @@ def git_bytes(*args: str) -> bytes:
     return subprocess.check_output(['git', *args])
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
@@ -82,6 +90,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+    _fsync_dir(path.parent)
 
 
 def verify_post_tag_history(tag_commit: str, target_commit=None, *, prep_only: bool = False) -> None:
@@ -699,6 +708,7 @@ def main(argv=None) -> int:
                         os.unlink(atmp)
                     except OSError:
                         pass
+                _fsync_dir(other_versioned.parent)
 
             def _check_latest_record_before_publish(*, allow_archive_other: bool) -> bytes | None:
                 """B31-18, B32-14, B33-04 & B33-05: Under the manifest lock, require canonical raw
@@ -791,6 +801,7 @@ def main(argv=None) -> int:
                         os.unlink(tmp_name)
                     except OSError:
                         pass
+                _fsync_dir(versioned_record.parent)
             # B24-13, B27-14, B31-18, B33-04 & B33-05: Re-check latest alias immediately before
             # replacement under lock — validating BOTH same-version equality (including files
             # restored after preflight!) AND atomically archiving any completed latest-only prior
@@ -811,6 +822,7 @@ def main(argv=None) -> int:
                 except OSError:
                     pass
                 raise
+            _fsync_dir(latest_record.parent)
         finally:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)

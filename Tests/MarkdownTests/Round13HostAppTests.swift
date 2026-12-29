@@ -112,7 +112,7 @@ final class Round13HostAppTests: XCTestCase {
         AppDelegate.terminationFailureDeciderFullForTesting = nil
         DestinationPublicationQueue.shared.canonicalPathResolverForTesting = nil
         for suite in isolatedDefaultSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
         if let defaults = isolation?.defaults {

@@ -107,7 +107,7 @@ final class Round44BuildAndTestIsolationTests: XCTestCase {
         // and snapshot BOTH standard-defaults keys (`readingSnapshots.v1` and `ReadingJourneyRecordsV1`).
         let outerSuiteName = "flux.test.r44.f29.outer.\(UUID().uuidString)"
         let outerDefaults = try XCTUnwrap(UserDefaults(suiteName: outerSuiteName))
-        defer { UserDefaults().removePersistentDomain(forName: outerSuiteName) }
+        defer { outerDefaults.removePersistentDomain(forName: outerSuiteName) }
 
         let outerDir = try makeTempDir("f29-outer")
         let outerDoc = outerDir.appendingPathComponent("outer.md")

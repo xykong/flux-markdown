@@ -45,7 +45,7 @@ private final class R11GitHubURLProtocol: URLProtocol {
 final class Round11HostAppTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
-    private var userDefaultsSuites: [String] = []
+    private var userDefaultsSuites: [(String, UserDefaults)] = []
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -68,8 +68,8 @@ final class Round11HostAppTests: XCTestCase {
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
         }
-        for suite in userDefaultsSuites {
-            UserDefaults.standard.removePersistentDomain(forName: suite)
+        for (suite, defaults) in userDefaultsSuites {
+            defaults.removePersistentDomain(forName: suite)
         }
         userDefaultsSuites.removeAll()
         for dir in tempDirs {
@@ -97,8 +97,9 @@ final class Round11HostAppTests: XCTestCase {
 
     private func makeIsolatedDefaults(label: String) -> UserDefaults {
         let suite = "com.xykong.flux.r11.host.\(label).\(UUID().uuidString)"
-        userDefaultsSuites.append(suite)
-        return UserDefaults(suiteName: suite)!
+        let defaults = UserDefaults(suiteName: suite)!
+        userDefaultsSuites.append((suite, defaults))
+        return defaults
     }
 
     private func makeMockSession() -> URLSession {

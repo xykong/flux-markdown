@@ -133,9 +133,18 @@ try:
         )
         raise SystemExit(1)
 
+    def _fsync_dir_clear(dir_path):
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
     records.pop(matched_key)
     if not records:
-        state_path.unlink(missing_ok=True)
+        if state_path.exists() or state_path.is_symlink():
+            state_path.unlink()
+            _fsync_dir_clear(state_path.parent)
     else:
         chosen_key = sorted(records.keys())[0]
         payload = dict(records[chosen_key])
@@ -153,6 +162,7 @@ try:
             except OSError:
                 pass
             raise
+        _fsync_dir_clear(state_path.parent)
     sys.stderr.write(
         f'✅ Cleared unresolved dispatch token {token} for {commit[:12]}; '
         f'preserved {len(records)} remaining identity record(s) in {state_path}.\n'
@@ -271,6 +281,20 @@ def acquire_remote_state_lock(state_path: Path):
         os.close(fd)
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _durable_unlink(path: Path) -> None:
+    if path.exists() or path.is_symlink():
+        path.unlink()
+        _fsync_dir(path.parent)
+
+
 def atomic_write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.remote-run-', suffix='.tmp', dir=str(path.parent))
@@ -286,6 +310,7 @@ def atomic_write_json(path: Path, payload: dict) -> None:
         except OSError:
             pass
         raise
+    _fsync_dir(path.parent)
 
 
 class _InterruptedSignal(BaseException):
@@ -887,7 +912,7 @@ def _load_partitioned_state(path: Path) -> dict[str, dict]:
 
 def _persist_partitioned_state(path: Path, records: dict[str, dict], active_key: str | None = None) -> None:
     if not records:
-        path.unlink(missing_ok=True)
+        _durable_unlink(path)
         return
     chosen_key = active_key if (active_key and active_key in records) else sorted(records.keys())[0]
     payload = dict(records[chosen_key])
@@ -1142,7 +1167,7 @@ def _recover_interrupted_promotions(
                             if os.listdir(q_dir_path):
                                 raise RuntimeError(f'exchange quarantine_dir {q_dir_path} is unexpectedly non-empty')
                             os.rmdir(q_dir_path)
-                        promo_state_path.unlink(missing_ok=True)
+                        _durable_unlink(promo_state_path)
                         sys.stderr.write(f'ℹ️  Reclaimed pre-swap remote extraction candidate {prev_loc}.\n')
                         continue
                     elif cand_dev_ino and live_out_id == cand_dev_ino:
@@ -1167,7 +1192,7 @@ def _recover_interrupted_promotions(
                             if os.listdir(q_dir_path):
                                 raise RuntimeError(f'exchange quarantine_dir {q_dir_path} is unexpectedly non-empty')
                             os.rmdir(q_dir_path)
-                        promo_state_path.unlink(missing_ok=True)
+                        _durable_unlink(promo_state_path)
                         sys.stderr.write(f'ℹ️  Completed post-swap displaced cleanup for remote extraction {output_dir}.\n')
                         continue
                     else:
@@ -1233,7 +1258,7 @@ def _recover_interrupted_promotions(
                         if rem_disp:
                             raise RuntimeError(f'displaced quarantine parent {stale_parent} not empty ({rem_disp!r}); retaining sidecar')
                         os.rmdir(stale_parent)
-                    promo_state_path.unlink(missing_ok=True)
+                    _durable_unlink(promo_state_path)
                     sys.stderr.write(f'ℹ️  Completed pending displaced cleanup for remote extraction {output_dir}.\n')
                     continue
                 if prev_loc.name != 'prev' or stale_parent.parent.resolve() != build_root_real:
@@ -1364,7 +1389,7 @@ def _recover_interrupted_promotions(
                         import shutil as _shutil_cand
                         _shutil_cand.rmtree(cand_path)
                         sys.stderr.write(f'ℹ️  Reclaimed verified orphaned remote candidate extraction {cand_path}.\n')
-                promo_state_path.unlink(missing_ok=True)
+                _durable_unlink(promo_state_path)
             except Exception as exc:
                 sys.stderr.write(
                     f'❌ Failed to recover interrupted remote promotion sidecar {promo_state_path} ({exc}); '
@@ -1948,7 +1973,7 @@ def _run_remote_build() -> None:
                     f'stale recovery directory {stale_dir} not empty after verified cleanup ({remaining!r}); retaining sidecar'
                 )
             os.rmdir(stale_dir)
-            promo_state_path.unlink(missing_ok=True)
+            _durable_unlink(promo_state_path)
 
         try:
             with acquire_promotion_lock(build_root):
@@ -2061,7 +2086,7 @@ def _run_remote_build() -> None:
                                     raise OSError('injected displaced directory cleanup failure')
                                 shutil.rmtree(q_disp_prev)
                                 os.rmdir(q_disp_dir)
-                                promo_state_path.unlink(missing_ok=True)
+                                _durable_unlink(promo_state_path)
                             except OSError as disp_rm_err:
                                 atomic_write_json(promo_state_path, {
                                     'version': expected_version,
@@ -2086,7 +2111,7 @@ def _run_remote_build() -> None:
                                     os.rmdir(q_disp_dir)
                                 except OSError:
                                     pass
-                            promo_state_path.unlink(missing_ok=True)
+                            _durable_unlink(promo_state_path)
                             stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
                             stale_target = stale_dir / 'prev'
                             stale_dir_id = _dir_identity_or_none(stale_dir) or ''
@@ -2108,6 +2133,7 @@ def _run_remote_build() -> None:
                                 'candidate_tree_sha256': cand_tree_sha,
                             })
                             os.replace(output_dir, stale_target)
+                            _fsync_dir(output_dir.parent)
                             atomic_write_json(promo_state_path, {
                                 'version': expected_version,
                                 'run_id': run_id,
@@ -2329,8 +2355,10 @@ def _run_remote_build() -> None:
                             os.unlink(rtmp)
                         except OSError:
                             pass
+                    _fsync_dir(rt.parent)
                 else:
                     os.replace(rtmp, rt)
+                    _fsync_dir(rt.parent)
             except BaseException:
                 try:
                     os.unlink(rtmp)

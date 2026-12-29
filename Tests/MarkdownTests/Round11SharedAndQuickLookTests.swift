@@ -45,7 +45,7 @@ private final class R11PromotionURLProtocol: URLProtocol {
 final class Round11SharedAndQuickLookTests: XCTestCase {
     private var isolation: TestEnvironmentIsolationGuard!
     private var tempDirs: [URL] = []
-    private var userDefaultsSuites: [String] = []
+    private var userDefaultsSuites: [(String, UserDefaults)] = []
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -62,8 +62,8 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
         }
-        for suite in userDefaultsSuites {
-            UserDefaults.standard.removePersistentDomain(forName: suite)
+        for (suite, defaults) in userDefaultsSuites {
+            defaults.removePersistentDomain(forName: suite)
         }
         userDefaultsSuites.removeAll()
         for dir in tempDirs {
@@ -100,8 +100,8 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
     private func makeIsolatedPreferences(label: String, history: SettingsHistoryStore? = nil) throws -> (AppearancePreference, SharedPreferenceStore, UserDefaults, URL) {
         let dir = try makeTempDir(label: label)
         let suiteName = "com.xykong.flux.r11.\(label).\(UUID().uuidString)"
-        userDefaultsSuites.append(suiteName)
         let defaults = UserDefaults(suiteName: suiteName)!
+        userDefaultsSuites.append((suiteName, defaults))
         let storeURL = dir.appendingPathComponent("prefs.plist")
         let sharedStore = SharedPreferenceStore(fileURL: storeURL)
         let prefs = AppearancePreference(
@@ -174,8 +174,8 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
         let plistURL = dir.appendingPathComponent("prefs.plist")
         let lockURL = dir.appendingPathComponent(".prefs.plist.lock")
         let suiteName = "com.xykong.flux.r11.q11_01.\(UUID().uuidString)"
-        userDefaultsSuites.append(suiteName)
         let legacy = UserDefaults(suiteName: suiteName)!
+        userDefaultsSuites.append((suiteName, legacy))
         legacy.set("dark", forKey: "preferredAppearanceMode")
 
         let store = SharedPreferenceStore(fileURL: plistURL, alwaysReload: false)
@@ -709,7 +709,9 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
         let file = dir.appendingPathComponent("follow-up.json")
         let suiteA = "com.xykong.flux.r11.q11_13.a.\(UUID().uuidString)"
         let suiteB = "com.xykong.flux.r11.q11_13.b.\(UUID().uuidString)"
-        userDefaultsSuites.append(contentsOf: [suiteA, suiteB])
+        let defaultsA = UserDefaults(suiteName: suiteA)!
+        let defaultsB = UserDefaults(suiteName: suiteB)!
+        userDefaultsSuites.append(contentsOf: [(suiteA, defaultsA), (suiteB, defaultsB)])
 
         let incident1 = UUID()
         let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
@@ -718,8 +720,8 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
         let seed = try makeConflictingState(incident: incident1, date: baseDate, primary: issue10, conflict: issue20)
         try seed.save(to: file)
 
-        let sessionA = FeedbackFollowUpController(file: file, defaults: UserDefaults(suiteName: suiteA)!, attachmentJobsProvider: { [] })
-        let sessionB = FeedbackFollowUpController(file: file, defaults: UserDefaults(suiteName: suiteB)!, attachmentJobsProvider: { [] })
+        let sessionA = FeedbackFollowUpController(file: file, defaults: defaultsA, attachmentJobsProvider: { [] })
+        let sessionB = FeedbackFollowUpController(file: file, defaults: defaultsB, attachmentJobsProvider: { [] })
 
         // Session A keeps #10 and persists the cleared conflict.
         sessionA.resolveIssueConflict(incident: incident1, adoptConflicting: false)
@@ -775,7 +777,8 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
 
         let followUpDir = try makeTempDir(label: "q11-14-ctrl")
         let suite = "com.xykong.flux.r11.q11_14.\(UUID().uuidString)"
-        userDefaultsSuites.append(suite)
+        let suiteDefaults = UserDefaults(suiteName: suite)!
+        userDefaultsSuites.append((suite, suiteDefaults))
         let incident = ErrorIncident(kind: .renderer, source: .app)
         let job1 = FeedbackAttachmentJob(
             incident: incident,
@@ -790,7 +793,7 @@ final class Round11SharedAndQuickLookTests: XCTestCase {
         var scanMode = 0
         let controller = FeedbackFollowUpController(
             file: followUpDir.appendingPathComponent("follow-up.json"),
-            defaults: UserDefaults(suiteName: suite)!,
+            defaults: suiteDefaults,
             attachmentScanProvider: {
                 if scanMode == 0 {
                     return FeedbackAttachmentMetadataScanResult(jobs: [job1, job1], unreadableIncidentIDs: [], corruptIncidentIDs: [], rootError: nil)

@@ -147,7 +147,7 @@ final class TestEnvironmentIsolationGuard {
         QuickLookRegistration.globalRepairLockURLForTesting = savedQLGlobalLockURL
         FeedbackMaterialWindow.spillDirectoryForTesting = savedMaterialSpillDir
         ReadingJourneyStore.sharedOverrideForTesting = savedReadingJourneyStore
-        UserDefaults().removePersistentDomain(forName: suiteName)
+        defaults.removePersistentDomain(forName: suiteName)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
         try? FileManager.default.removeItem(at: rootDirectory)
     }

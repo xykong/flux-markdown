@@ -73,7 +73,7 @@ final class Round35HostAppTests: XCTestCase {
             LocalizationManager.apply(languageCode: "en")
         }
         for suite in isolatedDefaultSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
         isolation?.tearDown()

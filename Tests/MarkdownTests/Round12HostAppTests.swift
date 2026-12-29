@@ -76,7 +76,7 @@ final class Round12HostAppTests: XCTestCase {
         FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = nil
         FeedbackMaterialWindow.clearPreservedStatesForTesting()
         for suite in isolatedDefaultSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
         if let defaults = isolation?.defaults {

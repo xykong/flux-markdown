@@ -67,7 +67,7 @@ final class Round16HostAppTests: XCTestCase {
         resetHooks()
         R16GitHubURLProtocol.reset()
         for suite in isolatedDefaultSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         isolatedDefaultSuites.removeAll()
         if let defaults = isolation?.defaults {

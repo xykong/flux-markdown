@@ -146,7 +146,7 @@ final class QuickLookRegistrationDiagnosticTests: XCTestCase {
     func testDiagnosticOutputDoesNotIncludeRegistrationPathsOrClaimRuntimeSuccess() throws {
         let suite = "FluxMarkdown.QLDiagTest.\(UUID().uuidString)"
         let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { isolatedDefaults.removePersistentDomain(forName: suite) }
         let text = QuickLookRegistration.diagnosticSummary(
             appURL: URL(fileURLWithPath: "/tmp/private-name.app"),
             runner: { _, _ in

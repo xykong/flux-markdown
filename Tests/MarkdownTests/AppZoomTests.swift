@@ -30,7 +30,7 @@ final class AppZoomTests: XCTestCase {
         )
         pref.zoomLevel = zoom
         return (pref, {
-            UserDefaults().removePersistentDomain(forName: suiteName)
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: dir)
         })
     }
@@ -259,7 +259,7 @@ final class AppZoomTests: XCTestCase {
         defer {
             PreviewViewController.defaultAppearancePreferencesProvider = prevPrefs
             PreviewViewController.localizationBootstrapper = prevBoot
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: dir)
         }
 

@@ -50,7 +50,7 @@ final class AuditEpic5Tests: XCTestCase {
         defer {
             PreviewViewController.defaultAppearancePreferencesProvider = prevPrefs
             PreviewViewController.localizationBootstrapper = prevBoot
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: dir)
         }
         weak var weakController: PreviewViewController?

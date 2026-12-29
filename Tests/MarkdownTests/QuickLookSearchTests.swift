@@ -34,7 +34,7 @@ final class QuickLookSearchTests: XCTestCase {
     override func tearDownWithError() throws {
         if let prev = previousPrefsProvider { PreviewViewController.defaultAppearancePreferencesProvider = prev }
         if let prevBoot = previousBootstrapper { PreviewViewController.localizationBootstrapper = prevBoot }
-        if let suite = isolatedPrefSuite { UserDefaults().removePersistentDomain(forName: suite) }
+        if let suite = isolatedPrefSuite { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         if let dir = isolatedPrefDir { try? FileManager.default.removeItem(at: dir) }
         try super.tearDownWithError()
     }

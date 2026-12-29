@@ -92,8 +92,8 @@ parse_args() {
                 shift 2
                 ;;
             --fixture)
-                if [[ $# -lt 2 ]] || [[ "$2" == --* ]]; then
-                    echo "ERROR: Missing value for --fixture" >&2
+                if [[ $# -lt 2 ]] || [[ "$2" == -* ]]; then
+                    echo "ERROR: Invalid or missing value for --fixture" >&2
                     exit 2
                 fi
                 if (( seen_fixture )); then
@@ -104,9 +104,28 @@ parse_args() {
                 FIXTURE_FILTER="$2"
                 shift 2
                 ;;
+            --fixture=*)
+                if (( seen_fixture )); then
+                    echo "ERROR: Duplicate option --fixture" >&2
+                    exit 2
+                fi
+                seen_fixture=1
+                FIXTURE_FILTER="${1#--fixture=}"
+                shift
+                ;;
             *) echo "Unknown arg: $1" >&2; exit 2 ;;
         esac
     done
+    if (( seen_fixture )); then
+        local trimmed_fixture="$FIXTURE_FILTER"
+        trimmed_fixture="${trimmed_fixture#"${trimmed_fixture%%[![:space:]]*}"}"
+        trimmed_fixture="${trimmed_fixture%"${trimmed_fixture##*[![:space:]]}"}"
+        if [[ -z "$trimmed_fixture" || "$trimmed_fixture" == -* ]]; then
+            echo "ERROR: Invalid --fixture: expected a non-empty fixture name or substring (got '$FIXTURE_FILTER')" >&2
+            exit 2
+        fi
+        FIXTURE_FILTER="$trimmed_fixture"
+    fi
 }
 
 parse_args "$@"
@@ -1202,6 +1221,13 @@ report = {
 }
 payload = (json.dumps(report, indent=2) + "\n").encode("utf-8")
 
+def fsync_dir(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
 def write_temp_synced(parent: Path, prefix: str, data: bytes) -> str:
     fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(parent))
     try:
@@ -1218,31 +1244,64 @@ def write_temp_synced(parent: Path, prefix: str, data: bytes) -> str:
     return tmp
 
 def publish_exclusive_archive(parent: Path, stem: str, data: bytes) -> Path:
-    # B21: Write completed synced temp file, then publish exclusively via collision-resistant
-    # suffix + hard-link (`os.link` fails atomically with EEXIST without overwriting any same-second archive).
+    # B21 & R54 B-05: Write completed synced temp file, publish exclusively via collision-resistant
+    # suffix + hard-link (`os.link` fails atomically with EEXIST without overwriting any same-second
+    # archive), then fsync parent directory before touching latest!
     tmp = write_temp_synced(parent, f".{stem}.", data)
+    out_path = None
     try:
         for _ in range(16):
             candidate = parent / f"{stem}-{os.getpid()}-{secrets.token_hex(4)}.json"
             try:
                 os.link(tmp, candidate)
-                return candidate
+                out_path = candidate
+                break
             except FileExistsError:
                 continue
-        raise RuntimeError(f"Could not allocate unique archive filename in {parent}")
+        if out_path is None:
+            raise RuntimeError(f"Could not allocate unique archive filename in {parent}")
     finally:
         try:
             os.unlink(tmp)
         except OSError:
             pass
+    fsync_dir(parent)
+    return out_path
 
 def write_atomic(target: Path, data: bytes) -> None:
+    had_prior = False
+    prior_bytes = None
+    try:
+        if target.is_file() and not target.is_symlink():
+            had_prior = True
+            prior_bytes = target.read_bytes()
+    except OSError:
+        pass
     tmp = write_temp_synced(target.parent, f".{target.name}.", data)
     try:
         os.replace(tmp, target)
     except BaseException:
         try:
             os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        fsync_dir(target.parent)
+    except BaseException:
+        # Preserve previous latest report if post-rename directory sync fails!
+        try:
+            if had_prior and prior_bytes is not None:
+                rb_tmp = write_temp_synced(target.parent, f".{target.name}.rb.", prior_bytes)
+                try:
+                    os.replace(rb_tmp, target)
+                except BaseException:
+                    try:
+                        os.unlink(rb_tmp)
+                    except OSError:
+                        pass
+            elif not had_prior:
+                target.unlink(missing_ok=True)
         except OSError:
             pass
         raise

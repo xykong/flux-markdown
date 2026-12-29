@@ -1001,7 +1001,7 @@ final class Round17HostAppTests: XCTestCase {
         let file = dir.appendingPathComponent("follow-up.json")
         let suite = "Round17FollowUp.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         var currentDate = Date(timeIntervalSince1970: 1_750_000_000)
         var openedURLs: [URL] = []

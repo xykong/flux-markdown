@@ -19,7 +19,7 @@
 
 import { createServer } from 'http';
 import { randomBytes } from 'crypto';
-import { readFileSync, readdirSync, realpathSync, statSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, linkSync } from 'fs';
+import { readFileSync, readdirSync, realpathSync, statSync, lstatSync, writeFileSync, mkdirSync, existsSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, linkSync } from 'fs';
 import { resolve, dirname, extname, relative, isAbsolute, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
@@ -531,6 +531,15 @@ export function writeAllAndFsyncSync(fd, buf, io = {}) {
   doFsync(fd);
 }
 
+export function fsyncDirectorySync(dirPath) {
+  const dfd = openSync(dirPath, 'r');
+  try {
+    fsyncSync(dfd);
+  } finally {
+    closeSync(dfd);
+  }
+}
+
 export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = {}) {
   mkdirSync(resultsDir, { recursive: true });
   const payload = JSON.stringify(report, null, 2);
@@ -542,11 +551,12 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   const doRename = ioHooks.renameSync || renameSync;
   const doUnlink = ioHooks.unlinkSync || unlinkSync;
   const doLink = ioHooks.linkSync || linkSync;
+  const doFsyncDir = ioHooks.fsyncDirSync || fsyncDirectorySync;
 
-  const writeCompleteTempFile = (tmpPath) => {
+  const writeCompleteTempFile = (tmpPath, bytesBuf = payloadBuf) => {
     const fd = doOpen(tmpPath, 'wx', 0o644);
     try {
-      writeAllAndFsyncSync(fd, payloadBuf, ioHooks);
+      writeAllAndFsyncSync(fd, bytesBuf, ioHooks);
     } catch (err) {
       try { doClose(fd); } catch {}
       try { doUnlink(tmpPath); } catch {}
@@ -571,9 +581,9 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
     }
   });
 
-  // F-12: Write, sync, and close a hidden sibling temp file first, then publish it under the
-  // final visible archive path with a no-clobber hard-link (`linkSync`) so readers NEVER observe
-  // a zero-byte or partial `.json` archive even if the writer pauses or crashes mid-write!
+  // F-12 & R54 B-05: Write, sync, and close a hidden sibling temp file first, then publish it under the
+  // final visible archive path with a no-clobber hard-link (`linkSync`) and checked parent-directory
+  // `fsync` so readers NEVER observe a partial archive and crash durability is preserved!
   let outPath = null;
   if (ioHooks.writeExclusive) {
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -611,10 +621,42 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   if (!outPath) {
     throw new Error(`Failed to allocate unique archive file in ${resultsDir}`);
   }
+  // R54 B-05: Sync resultsDir after archive hard-link BEFORE mutating *-latest.json!
+  doFsyncDir(resultsDir);
 
   const latestPath = resolve(resultsDir, `${prefix}-latest.json`);
+  let hadPriorLatest = false;
+  let priorLatestBuf = null;
+  try {
+    const st = lstatSync(latestPath);
+    if (st.isFile() && !st.isSymbolicLink()) {
+      hadPriorLatest = true;
+      priorLatestBuf = readFileSync(latestPath);
+    }
+  } catch {}
+
   const tmpLatest = resolve(resultsDir, `.${prefix}-latest.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
   writeTempAndRename(tmpLatest, latestPath, payload);
+  try {
+    doFsyncDir(resultsDir);
+  } catch (err) {
+    // Preserve previous latest report if post-rename directory sync fails!
+    try {
+      if (hadPriorLatest && priorLatestBuf !== null) {
+        const rbTmp = resolve(resultsDir, `.${prefix}-latest-rb.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+        const rbFd = openSync(rbTmp, 'wx', 0o644);
+        try {
+          writeAllAndFsyncSync(rbFd, priorLatestBuf);
+        } finally {
+          closeSync(rbFd);
+        }
+        renameSync(rbTmp, latestPath);
+      } else if (!hadPriorLatest) {
+        unlinkSync(latestPath);
+      }
+    } catch {}
+    throw err;
+  }
   return { outPath, latestPath };
 }
 

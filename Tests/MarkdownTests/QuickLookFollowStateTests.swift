@@ -92,7 +92,7 @@ final class QuickLookFollowButtonTests: XCTestCase {
     override func tearDownWithError() throws {
         if let prev = previousPrefsProvider { PreviewViewController.defaultAppearancePreferencesProvider = prev }
         if let prevBoot = previousBootstrapper { PreviewViewController.localizationBootstrapper = prevBoot }
-        if let suite = suiteName { UserDefaults().removePersistentDomain(forName: suite) }
+        if let suite = suiteName { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         if let dir = tempDir { try? FileManager.default.removeItem(at: dir) }
         try super.tearDownWithError()
     }
@@ -162,7 +162,7 @@ final class QuickLookEarlyCleanupTests: XCTestCase {
         defer {
             PreviewViewController.defaultAppearancePreferencesProvider = prevPrefs
             PreviewViewController.localizationBootstrapper = prevBoot
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: dir)
         }
         let controller = PreviewViewController()

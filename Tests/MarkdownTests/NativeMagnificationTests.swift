@@ -137,7 +137,7 @@ extension NativeMagnificationTests {
             history: nil
         )
         defer {
-            UserDefaults().removePersistentDomain(forName: suiteName)
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: dir)
         }
         pref.zoomLevel = 1.5

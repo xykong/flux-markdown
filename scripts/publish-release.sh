@@ -380,6 +380,13 @@ try:
     if live_cp_bytes != orig_cp_bytes and cp.get("homebrew") != "complete":
         sys.exit(f"❌ Publication checkpoint {cp_path} mutated unexpectedly during remote readback; leaving pending state untouched.")
 
+    def _fsync_dir(dir_path):
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
     cp["homebrew"] = "complete"
     cp_payload = json.dumps(cp, indent=2, sort_keys=True) + "\n"
     fd, tmp = tempfile.mkstemp(prefix=".pub-cp-", suffix=".tmp", dir=str(art_dir))
@@ -395,6 +402,7 @@ try:
         except OSError:
             pass
         raise
+    _fsync_dir(art_dir)
 
     status_line = f"github={cp['github']} sparkle={cp['sparkle']} homebrew=complete (v{ver})\n"
     for st_path in (art_dir / f"publication-status-v{ver}.txt",):
@@ -411,6 +419,7 @@ try:
             except OSError:
                 pass
             raise
+        _fsync_dir(art_dir)
     latest_status = art_dir / "publication-status.txt"
     # B25-19: Match exact delimited version `(vX.Y.Z)` or `(vX.Y.Z, ...)` — never prefix-match `1.2.34` onto `1.2.345`!
     if latest_status.is_file() and re.search(rf"\(v{re.escape(ver)}(?:\)|[,\s])", latest_status.read_text(encoding="utf-8", errors="replace")):
@@ -427,6 +436,7 @@ try:
             except OSError:
                 pass
             raise
+        _fsync_dir(art_dir)
 finally:
     try:
         if _mf_locked:
@@ -488,9 +498,21 @@ atomic_write_status() {
         return 1
     fi
     if ! /usr/bin/perl -e '
+        use strict;
+        use warnings;
+        use Fcntl qw(O_RDONLY);
+        use File::Basename qw(dirname);
+        use IO::Handle;
         my ($src, $dst, $expected) = @ARGV;
         die "target is directory or symlink\n" if -d $dst || -l $dst;
+        open(my $sfh, "<:raw", $src) or die "src open failed: $!\n";
+        defined($sfh->sync) or die "src sync failed: $!\n";
+        close($sfh) or die "src close failed: $!\n";
         rename($src, $dst) or die "rename failed: $!\n";
+        my $parent = dirname($dst);
+        sysopen(my $dfh, $parent, O_RDONLY) or die "parent dir open failed: $!\n";
+        defined($dfh->sync) or die "parent dir sync failed: $!\n";
+        close($dfh) or die "parent dir close failed: $!\n";
         die "installed status is not regular file\n" if -l $dst || !-f $dst;
         open(my $fh, "<:raw", $dst) or die "readback open failed: $!\n";
         my $got = do { local $/; <$fh> };
@@ -642,6 +664,11 @@ except BaseException:
     except OSError:
         pass
     raise
+_dfd = os.open(str(target.parent), os.O_RDONLY)
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 print(f"CONFIRMED_DURABLE_GITHUB={shlex.quote(merged_gh)}")
 print(f"CONFIRMED_DURABLE_SPARKLE={shlex.quote(merged_sp)}")
 print(f"CONFIRMED_DURABLE_HOMEBREW={shlex.quote(merged_hb)}")
@@ -1969,8 +1996,15 @@ try:
     rc_parts = recheck_lines[0].split('\t', 1)[0].split()
     if len(rc_parts) < 3 or rc_parts[2] != '0' or rc_parts[0] != cur_idx_mode or rc_parts[1] != cur_idx_oid:
         sys.exit('❌ Concurrent staged index edit on appcast.xml right before commit; leaving HEAD and index untouched.')
-    # B29-08: Persist exact pre-HEAD-advance transition journal BEFORE `git update-ref` so a crash
-    # between `update-ref` and index sync can safely reconcile on restart!
+    def _fsync_dir(dir_path):
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+    # B29-08 & R54 B-02: Persist exact pre-HEAD-advance transition journal BEFORE `git update-ref`
+    # and fsync its parent directory so a crash between `update-ref` and index sync can safely reconcile!
     ac_marker.parent.mkdir(parents=True, exist_ok=True)
     mfd, mtmp = tempfile.mkstemp(prefix='.ac-commit-', suffix='.tmp', dir=str(ac_marker.parent))
     try:
@@ -1994,6 +2028,7 @@ try:
         except OSError:
             pass
         raise
+    _fsync_dir(ac_marker.parent)
     _gis_pre = {}
     if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
         exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_pre)
@@ -2054,10 +2089,13 @@ if not reconciled:
         f'❌ Committed appcast.xml at {new_commit[:12]}, but live Git index remains stale for {stale_paths!r}; '
         f'retaining {ac_marker} for retry before pushing.'
     )
-try:
-    ac_marker.unlink(missing_ok=True)
-except OSError:
-    pass
+if ac_marker.exists() or ac_marker.is_symlink():
+    ac_marker.unlink()
+    _dfd_ac = os.open(str(ac_marker.parent), os.O_RDONLY)
+    try:
+        os.fsync(_dfd_ac)
+    finally:
+        os.close(_dfd_ac)
 print(new_commit)
 PY_COMMIT_APPCAST
 )

@@ -55,7 +55,7 @@ final class FeedbackFollowUpTests: XCTestCase {
         FeedbackGitHubFixture.incident = incident.id; FeedbackGitHubFixture.calls = []; FeedbackGitHubFixture.handler = nil
         let suite = "FeedbackFollowUpTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: "feedback.followReplies")
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [FeedbackGitHubFixture.self]
         let controller = FeedbackFollowUpController(
@@ -378,7 +378,7 @@ extension FeedbackFollowUpTests {
         try state.save(to: file)
         let suite = "FeedbackFollowUpTests.click.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
         var accepted = false, opened: URL?
         let controller = FeedbackFollowUpController(
             file: file,
@@ -406,7 +406,7 @@ extension FeedbackFollowUpTests {
         try state.save(to: file)
         let suite = "FeedbackFollowUpTests.etag.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: "feedback.followReplies")
         let counterLock = NSLock()
         var now = Date(), mode = 0, requests = 0, conditionalRequests = 0
@@ -513,7 +513,7 @@ extension FeedbackFollowUpTests {
         var state = FeedbackFollowUpState(); state.register(incident: id, date: Date()); try state.save(to: file)
         let suite = "FeedbackFollowUpTests.live.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomain(forName: suite) }
         let controller = FeedbackFollowUpController(file: file, defaults: defaults, attachmentJobsProvider: { [] })
         controller.link("https://github.com/xykong/flux-markdown/issues/73", incident: id)
         for _ in 0..<200 {

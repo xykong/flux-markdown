@@ -224,7 +224,7 @@ final class AuditEpic4Tests: XCTestCase {
         defer {
             DiagnosticEnvironment.defaultLanguageProvider = prevLang
             ErrorFeedback.preferenceProvider = prev
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: dir)
         }
 

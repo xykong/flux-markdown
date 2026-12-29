@@ -160,15 +160,8 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
         savedQLLocBootstrapper = PreviewViewController.localizationBootstrapper
         savedAlertPresenter = ErrorFeedback.alertPresenterForTesting
         savedCopyWriter = IncidentNotice.copyReportWriter
-        PreviewViewController.defaultAppearancePreferencesProvider = { [weak iso = self.iso] in
-            iso?.preference ?? AppearancePreference(
-                sharedStore: SharedPreferenceStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent("fallback-\(UUID().uuidString).plist"), alwaysReload: false),
-                localStore: UserDefaults(),
-                migrateFromAppGroup: false,
-                history: nil,
-                reportSaveFailures: false
-            )
-        }
+        let isolatedPref = iso.preference
+        PreviewViewController.defaultAppearancePreferencesProvider = { isolatedPref }
         PreviewViewController.localizationBootstrapper = { _ in }
         ErrorFeedback.clearHistory()
     }

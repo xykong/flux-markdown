@@ -634,7 +634,7 @@ final class Round2FeedbackConsentTests: XCTestCase {
 
         let suite = "Round2FeedbackConsentTests.\(UUID().uuidString)"
         let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        defer { isolatedDefaults.removePersistentDomain(forName: suite) }
         isolatedDefaults.set(true, forKey: "feedback.followReplies")
 
         let file = dir.appendingPathComponent("state.json")

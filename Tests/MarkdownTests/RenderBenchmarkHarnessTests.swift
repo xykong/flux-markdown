@@ -167,15 +167,19 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
         }
     }
 
-    // MARK: - B32-31 & B33-41: Validated benchmark run count overrides
+    // MARK: - B32-31, B33-41 & R54 B-01: Validated benchmark run count overrides
 
-    func testConfiguredRunCountsHonorsValidatedOverrides() {
-        let defaults = RenderBenchmarkTests.configuredRunCounts(env: [:])
+    func testConfiguredRunCountsHonorsValidatedOverrides() throws {
+        let defaults = try RenderBenchmarkTests.configuredRunCounts(env: [:])
         XCTAssertEqual(defaults.warmup, 3)
         XCTAssertEqual(defaults.iterations, 10)
         XCTAssertEqual(defaults.cold, 3)
 
-        let overridden = RenderBenchmarkTests.configuredRunCounts(env: [
+        // Canonical TEST_RUNNER_BENCH_* overrides take precedence over ambient legacy BENCH_*!
+        let overridden = try RenderBenchmarkTests.configuredRunCounts(env: [
+            "BENCH_WARMUP": "99",
+            "BENCH_ITERATIONS": "77",
+            "BENCH_COLD_RUNS": "88",
             "TEST_RUNNER_BENCH_WARMUP": "1",
             "TEST_RUNNER_BENCH_ITERATIONS": "2",
             "TEST_RUNNER_BENCH_COLD_RUNS": "4",
@@ -184,7 +188,7 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
         XCTAssertEqual(overridden.iterations, 2)
         XCTAssertEqual(overridden.cold, 4)
 
-        let zeroWarmup = RenderBenchmarkTests.configuredRunCounts(env: [
+        let zeroWarmup = try RenderBenchmarkTests.configuredRunCounts(env: [
             "BENCH_WARMUP": "0",
             "BENCH_ITERATIONS": "1",
             "BENCH_COLD_RUNS": "1",
@@ -193,14 +197,15 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
         XCTAssertEqual(zeroWarmup.iterations, 1)
         XCTAssertEqual(zeroWarmup.cold, 1)
 
-        let invalid = RenderBenchmarkTests.configuredRunCounts(env: [
-            "BENCH_WARMUP": "-1",
-            "BENCH_ITERATIONS": "0",
-            "BENCH_COLD_RUNS": "abc",
-        ])
-        XCTAssertEqual(invalid.warmup, 3)
-        XCTAssertEqual(invalid.iterations, 10)
-        XCTAssertEqual(invalid.cold, 3)
+        // Present-but-malformed keys MUST throw instead of silently falling through!
+        XCTAssertThrowsError(try RenderBenchmarkTests.configuredRunCounts(env: ["BENCH_WARMUP": "-1"]))
+        XCTAssertThrowsError(try RenderBenchmarkTests.configuredRunCounts(env: ["BENCH_ITERATIONS": "0"]))
+        XCTAssertThrowsError(try RenderBenchmarkTests.configuredRunCounts(env: ["BENCH_COLD_RUNS": "abc"]))
+        XCTAssertThrowsError(try RenderBenchmarkTests.configuredRunCounts(env: ["TEST_RUNNER_BENCH_ITERATIONS": ""]))
+        XCTAssertThrowsError(try RenderBenchmarkTests.configuredRunCounts(env: [
+            "TEST_RUNNER_BENCH_ITERATIONS": "bogus",
+            "BENCH_ITERATIONS": "5",
+        ]), "Malformed canonical TEST_RUNNER_BENCH_* must throw rather than falling through to legacy BENCH_*")
     }
 
     // MARK: - B33-28: Render deadline covers initial setup JS round trip + termination + idempotency
@@ -458,5 +463,60 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
         let remainingHidden = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
             .filter { $0.hasPrefix(".swift-bench-") }
         XCTAssertTrue(remainingHidden.isEmpty, "F-12: Hidden staging temp must be unlinked after publication: \(remainingHidden)")
+    }
+
+    func testR54F05_SwiftBenchmarkReportSyncsParentDirectoryAndPreservesLatestOnSyncFailure() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-r54-f05-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // 1. Seed a valid prior latest report and verify normal publication syncs resultsDir twice (archive + latest).
+        let priorPayload = Data("{\"run\":\"prior\"}\n".utf8)
+        var syncDirs: [String] = []
+        let first = try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+            data: priorPayload,
+            resultsDir: tmpDir,
+            prefix: "swift-bench",
+            timestamp: "2026-12-29_09-00-00",
+            fsyncDir: { dir in
+                syncDirs.append(dir)
+                return 0
+            }
+        )
+        XCTAssertEqual(syncDirs.count, 2, "R54 F-05: Must fsync parent dir after archive hard-link AND latest rename")
+        XCTAssertEqual(try Data(contentsOf: first.latestURL), priorPayload)
+
+        // 2. Failing parent-dir sync after archive link leaves prior latest untouched and throws!
+        let newPayload = Data("{\"run\":\"new-failed-archive-sync\"}\n".utf8)
+        XCTAssertThrowsError(try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+            data: newPayload,
+            resultsDir: tmpDir,
+            prefix: "swift-bench",
+            timestamp: "2026-12-29_09-01-00",
+            fsyncDir: { _ in
+                errno = EIO
+                return -1
+            }
+        ))
+        XCTAssertEqual(try Data(contentsOf: first.latestURL), priorPayload, "R54 F-05: Failed archive dir sync must preserve prior latest")
+
+        // 3. Failing parent-dir sync after latest rename rolls back prior latest and throws!
+        var callNum = 0
+        XCTAssertThrowsError(try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+            data: Data("{\"run\":\"new-failed-latest-sync\"}\n".utf8),
+            resultsDir: tmpDir,
+            prefix: "swift-bench",
+            timestamp: "2026-12-29_09-02-00",
+            fsyncDir: { _ in
+                callNum += 1
+                if callNum == 2 {
+                    errno = EIO
+                    return -1
+                }
+                return 0
+            }
+        ))
+        XCTAssertEqual(try Data(contentsOf: first.latestURL), priorPayload, "R54 F-05: Failed latest dir sync must restore prior latest")
     }
 }

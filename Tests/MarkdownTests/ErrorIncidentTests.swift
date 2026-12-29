@@ -47,7 +47,7 @@ final class ErrorIncidentTests: XCTestCase {
         }
         XCTAssertEqual(defaultLanguageProviderCalls, 0, "Production AppearancePreference.shared factory must never be called")
         if let suite = isolatedPrefSuite {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             isolatedPrefSuite = nil
         }
         if let dir = isolatedPrefDir {

@@ -65,7 +65,7 @@ final class Round8HostAppTests: XCTestCase {
         Round8MockGitHubProtocol.handler = nil
         Round8MockGitHubProtocol.lock.unlock()
         for suite in extraDefaultSuites {
-            UserDefaults().removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         extraDefaultSuites.removeAll()
         iso?.tearDown()
