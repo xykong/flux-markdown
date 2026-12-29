@@ -873,6 +873,8 @@ public class UpdateRestorationManager {
     var pendingSynchronizeForTesting: (() -> Bool)?
     /// Optional test seam for the post-removal durability sync (R53 Q-02).
     var pendingPostRemovalSynchronizeForTesting: (() -> Bool)?
+    /// Optional test seam for the durable marker-restoration sync on failure or timeout (R56 P2-02).
+    var pendingRestoreSynchronizeForTesting: (() -> Bool)?
     var pendingConsumptionOutcomeForTesting: ((PendingConsumptionOutcome) -> Void)?
 
     private func consumePendingRestorationSnapshotAsync(
@@ -916,6 +918,7 @@ public class UpdateRestorationManager {
 
         let customSync = pendingSynchronizeForTesting
         let customPostSync = pendingPostRemovalSynchronizeForTesting
+        let customRestoreSync = pendingRestoreSynchronizeForTesting
         pendingIOQueue.async { [weak self] in
             guard let self else {
                 _ = claim()
@@ -963,6 +966,11 @@ public class UpdateRestorationManager {
 
             guard postRemovalSyncOK else {
                 self.store.set(true, forKey: self.pendingUpdateKey)
+                // R56 P2-02: Durably synchronize restored marker back to preferences before reporting failure.
+                let restoreSyncOK = customRestoreSync?() ?? self.store.synchronize()
+                if !restoreSyncOK {
+                    os_log("Failed synchronizing restored pending update marker after post-removal sync failure", log: Self.logger, type: .error)
+                }
                 self.lock.lock()
                 self.cachedPendingUpdate = .value(true)
                 self.lock.unlock()
@@ -973,9 +981,13 @@ public class UpdateRestorationManager {
             }
 
             guard claim() else {
-                // Deadline expired while post-removal sync was blocked: restore the marker so
-                // the caller's `.timedOut` outcome matches durable state.
+                // Deadline expired while post-removal sync was blocked: restore and durably synchronize
+                // the marker so the caller's `.timedOut` outcome matches persisted preference state (R56 P2-02).
                 self.store.set(true, forKey: self.pendingUpdateKey)
+                let restoreSyncOK = customRestoreSync?() ?? self.store.synchronize()
+                if !restoreSyncOK {
+                    os_log("Failed synchronizing restored pending update marker after consumption timeout", log: Self.logger, type: .error)
+                }
                 self.lock.lock()
                 self.cachedPendingUpdate = .value(true)
                 self.lock.unlock()

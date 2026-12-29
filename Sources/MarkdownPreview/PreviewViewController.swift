@@ -3712,6 +3712,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 guard saveGate.isCurrent(saveSeq) else { return }
                 if let scrollY = result as? Double, scrollY >= 0 {
                     preferences.setScrollPosition(for: scrollKey, value: scrollY)
+                    // R56 P2-01: Flush debounced local scroll write immediately on disappearance so
+                    // Quick Look extension teardown never drops the final scroll offset.
+                    preferences.flushLocalPreferencesAsync(timeout: 0.5)
                     os_log("📊 [viewWillDisappear] Saved scroll position: %.0f for %{private}@",
                            log: log, type: .debug, scrollY, url.lastPathComponent)
                 } else if let error = error {
@@ -3723,6 +3726,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         } else {
             legacyScrollSaveGate.invalidate()
         }
+
+        // R56 P2-01: Drain any debounced local Quick Look size/zoom/scroll writes immediately before
+        // tearing down the preview controller so extension exit cannot discard the latest preferences.
+        appearancePreferences.flushLocalPreferencesAsync(timeout: 0.5)
         
         os_log("📊 [viewWillDisappear] Disabling tracking NOW", log: logger, type: .debug)
         isResizeTrackingEnabled = false
@@ -3814,6 +3821,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         cleanupWebView()
         stopFileMonitoring()
         stopSecurityScopedAccessIfNeeded()
+        if appearancePreferences.hasPendingLocalPreferenceWrites {
+            appearancePreferences.flushLocalPreferencesAsync(timeout: 0.5)
+        }
         NotificationCenter.default.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
         handshakeWorkItem?.cancel()

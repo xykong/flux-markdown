@@ -146,11 +146,61 @@ public class AppearancePreference: ObservableObject {
     private var hasCachedHostWindowFrame = false
     private var hostWindowFrameDirty = false
     private var hostWindowFramePersistenceSeq: UInt64 = 0
+    private var hostWindowFramePersistedSeq: UInt64 = 0
     private var pendingHostWindowFrameWorkItem: DispatchWorkItem?
     private let hostWindowFrameIOQueue = DispatchQueue(label: "com.xykong.Markdown.HostWindowFrameIO", qos: .utility)
     /// Test seams for debounced off-main window frame persistence and error surfacing (R53 Host F-03).
     internal var hostWindowFrameDebounceForTesting: TimeInterval?
     internal var hostWindowFrameWriterForTesting: ((CGRect?) -> Bool)?
+    /// Optional test seam for local UserDefaults synchronize during lifecycle flush (R56 P2-01).
+    internal var localStoreSynchronizeForTesting: (() -> Bool)?
+
+    @discardableResult
+    private func persistHostWindowFrame(expectedSeq: UInt64?) -> (saved: Bool, wroteLocalStore: Bool) {
+        hostWindowFrameLock.lock()
+        let currentSeq = hostWindowFramePersistenceSeq
+        if let expectedSeq, currentSeq != expectedSeq {
+            hostWindowFrameLock.unlock()
+            return (true, false)
+        }
+        if currentSeq == hostWindowFramePersistedSeq {
+            pendingHostWindowFrameWorkItem = nil
+            hostWindowFrameLock.unlock()
+            return (true, false)
+        }
+        let frameToWrite = cachedHostWindowFrame
+        let customWriter = hostWindowFrameWriterForTesting
+        hostWindowFrameLock.unlock()
+
+        let saved: Bool
+        let wroteLocalStore: Bool
+        if let customWriter {
+            saved = customWriter(frameToWrite)
+            wroteLocalStore = false
+        } else {
+            if let v = frameToWrite {
+                localStore.set(["x": v.origin.x, "y": v.origin.y, "w": v.width, "h": v.height], forKey: hostWindowFrameKey)
+            } else {
+                localStore.removeObject(forKey: hostWindowFrameKey)
+            }
+            saved = true
+            wroteLocalStore = true
+        }
+
+        if saved {
+            hostWindowFrameLock.lock()
+            if hostWindowFramePersistedSeq < currentSeq {
+                hostWindowFramePersistedSeq = currentSeq
+            }
+            if hostWindowFramePersistenceSeq == currentSeq {
+                pendingHostWindowFrameWorkItem = nil
+            }
+            hostWindowFrameLock.unlock()
+        } else {
+            recordSyncOutcome(false)
+        }
+        return (saved, wroteLocalStore)
+    }
 
     public var hostWindowFrame: CGRect? {
         get {
@@ -187,29 +237,7 @@ public class AppearancePreference: ObservableObject {
             let delay = max(0.01, hostWindowFrameDebounceForTesting ?? 0.25)
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
-                self.hostWindowFrameLock.lock()
-                guard self.hostWindowFramePersistenceSeq == capturedSeq else {
-                    self.hostWindowFrameLock.unlock()
-                    return
-                }
-                let frameToWrite = self.cachedHostWindowFrame
-                let customWriter = self.hostWindowFrameWriterForTesting
-                self.hostWindowFrameLock.unlock()
-
-                let saved: Bool
-                if let customWriter {
-                    saved = customWriter(frameToWrite)
-                } else {
-                    if let v = frameToWrite {
-                        self.localStore.set(["x": v.origin.x, "y": v.origin.y, "w": v.width, "h": v.height], forKey: self.hostWindowFrameKey)
-                    } else {
-                        self.localStore.removeObject(forKey: self.hostWindowFrameKey)
-                    }
-                    saved = true
-                }
-                if !saved {
-                    self.recordSyncOutcome(false)
-                }
+                _ = self.persistHostWindowFrame(expectedSeq: capturedSeq)
             }
             pendingHostWindowFrameWorkItem = work
             hostWindowFrameLock.unlock()
@@ -258,16 +286,19 @@ public class AppearancePreference: ObservableObject {
     private var hasCachedQuickLookSize = false
     private var quickLookSizeDirty = false
     private var quickLookSizeWriteSeq: UInt64 = 0
+    private var quickLookSizePersistedSeq: UInt64 = 0
     private var pendingQuickLookSizeWork: DispatchWorkItem?
     private var cachedZoomLevel: Double = 1.0
     private var hasCachedZoomLevel = false
     private var zoomLevelDirty = false
     private var zoomLevelWriteSeq: UInt64 = 0
+    private var zoomLevelPersistedSeq: UInt64 = 0
     private var pendingZoomLevelWork: DispatchWorkItem?
     private var cachedScrollPositions: [ScrollPosition] = []
     private var hasCachedScrollPositions = false
     private var scrollPositionsDirty = false
     private var scrollPositionsWriteSeq: UInt64 = 0
+    private var scrollPositionsPersistedSeq: UInt64 = 0
     private var pendingScrollPositionsWork: DispatchWorkItem?
     private var cachedSystemStyle: String?
     private var hasCachedSystemStyle = false
@@ -288,6 +319,138 @@ public class AppearancePreference: ObservableObject {
         return (CGSize(width: w, height: h), false)
     }
 
+    @discardableResult
+    private func persistQuickLookSize(expectedSeq: UInt64?) -> Bool {
+        localPrefsLock.lock()
+        let currentSeq = quickLookSizeWriteSeq
+        if let expectedSeq, currentSeq != expectedSeq {
+            localPrefsLock.unlock()
+            return false
+        }
+        if currentSeq == quickLookSizePersistedSeq {
+            pendingQuickLookSizeWork = nil
+            localPrefsLock.unlock()
+            return false
+        }
+        let value = cachedQuickLookSize
+        let observer = localStoreWriteObserverForTesting
+        localPrefsLock.unlock()
+
+        let wroteLocalStore: Bool
+        if let v = value, v.width.isFinite, v.height.isFinite, v.width > 0, v.height > 0 {
+            let dict: [String: Double] = ["w": Double(v.width), "h": Double(v.height)]
+            if let observer {
+                observer(quickLookSizeKey, dict)
+                wroteLocalStore = false
+            } else {
+                localStore.set(dict, forKey: quickLookSizeKey)
+                wroteLocalStore = true
+            }
+        } else {
+            if let observer {
+                observer(quickLookSizeKey, nil)
+                wroteLocalStore = false
+            } else {
+                localStore.removeObject(forKey: quickLookSizeKey)
+                wroteLocalStore = true
+            }
+        }
+
+        localPrefsLock.lock()
+        if quickLookSizePersistedSeq < currentSeq {
+            quickLookSizePersistedSeq = currentSeq
+        }
+        if quickLookSizeWriteSeq == currentSeq {
+            pendingQuickLookSizeWork = nil
+        }
+        localPrefsLock.unlock()
+        return wroteLocalStore
+    }
+
+    @discardableResult
+    private func persistZoomLevel(expectedSeq: UInt64?) -> Bool {
+        localPrefsLock.lock()
+        let currentSeq = zoomLevelWriteSeq
+        if let expectedSeq, currentSeq != expectedSeq {
+            localPrefsLock.unlock()
+            return false
+        }
+        if currentSeq == zoomLevelPersistedSeq {
+            pendingZoomLevelWork = nil
+            localPrefsLock.unlock()
+            return false
+        }
+        let clamped = cachedZoomLevel
+        let observer = localStoreWriteObserverForTesting
+        localPrefsLock.unlock()
+
+        let wroteLocalStore: Bool
+        if let observer {
+            observer(zoomLevelKey, clamped)
+            wroteLocalStore = false
+        } else {
+            localStore.set(clamped, forKey: zoomLevelKey)
+            wroteLocalStore = true
+        }
+
+        localPrefsLock.lock()
+        if zoomLevelPersistedSeq < currentSeq {
+            zoomLevelPersistedSeq = currentSeq
+        }
+        if zoomLevelWriteSeq == currentSeq {
+            pendingZoomLevelWork = nil
+        }
+        localPrefsLock.unlock()
+        return wroteLocalStore
+    }
+
+    @discardableResult
+    private func persistScrollPositions(expectedSeq: UInt64?) -> Bool {
+        localPrefsLock.lock()
+        let currentSeq = scrollPositionsWriteSeq
+        if let expectedSeq, currentSeq != expectedSeq {
+            localPrefsLock.unlock()
+            return false
+        }
+        if currentSeq == scrollPositionsPersistedSeq {
+            pendingScrollPositionsWork = nil
+            localPrefsLock.unlock()
+            return false
+        }
+        let payload = cachedScrollPositions.map { $0.toDictionary() }
+        let observer = localStoreWriteObserverForTesting
+        localPrefsLock.unlock()
+
+        let wroteLocalStore: Bool
+        if payload.isEmpty {
+            if let observer {
+                observer(scrollPositionsKey, nil)
+                wroteLocalStore = false
+            } else {
+                localStore.removeObject(forKey: scrollPositionsKey)
+                wroteLocalStore = true
+            }
+        } else {
+            if let observer {
+                observer(scrollPositionsKey, payload)
+                wroteLocalStore = false
+            } else {
+                localStore.set(payload, forKey: scrollPositionsKey)
+                wroteLocalStore = true
+            }
+        }
+
+        localPrefsLock.lock()
+        if scrollPositionsPersistedSeq < currentSeq {
+            scrollPositionsPersistedSeq = currentSeq
+        }
+        if scrollPositionsWriteSeq == currentSeq {
+            pendingScrollPositionsWork = nil
+        }
+        localPrefsLock.unlock()
+        return wroteLocalStore
+    }
+
     private func scheduleLocalQuickLookSizeWrite(_ value: CGSize?) {
         let delay = max(0.005, localPrefsDebounceForTesting ?? 0.15)
         localPrefsLock.lock()
@@ -296,21 +459,7 @@ public class AppearancePreference: ObservableObject {
         pendingQuickLookSizeWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.localPrefsLock.lock()
-            guard self.quickLookSizeWriteSeq == seq else {
-                self.localPrefsLock.unlock()
-                return
-            }
-            let observer = self.localStoreWriteObserverForTesting
-            self.localPrefsLock.unlock()
-            if let v = value, v.width.isFinite, v.height.isFinite, v.width > 0, v.height > 0 {
-                let dict: [String: Double] = ["w": Double(v.width), "h": Double(v.height)]
-                if let observer { observer(self.quickLookSizeKey, dict) }
-                else { self.localStore.set(dict, forKey: self.quickLookSizeKey) }
-            } else {
-                if let observer { observer(self.quickLookSizeKey, nil) }
-                else { self.localStore.removeObject(forKey: self.quickLookSizeKey) }
-            }
+            _ = self.persistQuickLookSize(expectedSeq: seq)
         }
         pendingQuickLookSizeWork = work
         localPrefsLock.unlock()
@@ -325,15 +474,7 @@ public class AppearancePreference: ObservableObject {
         pendingZoomLevelWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.localPrefsLock.lock()
-            guard self.zoomLevelWriteSeq == seq else {
-                self.localPrefsLock.unlock()
-                return
-            }
-            let observer = self.localStoreWriteObserverForTesting
-            self.localPrefsLock.unlock()
-            if let observer { observer(self.zoomLevelKey, clamped) }
-            else { self.localStore.set(clamped, forKey: self.zoomLevelKey) }
+            _ = self.persistZoomLevel(expectedSeq: seq)
         }
         pendingZoomLevelWork = work
         localPrefsLock.unlock()
@@ -342,27 +483,13 @@ public class AppearancePreference: ObservableObject {
 
     private func scheduleLocalScrollPositionsWrite(_ positions: [ScrollPosition]) {
         let delay = max(0.005, localPrefsDebounceForTesting ?? 0.15)
-        let payload = positions.map { $0.toDictionary() }
         localPrefsLock.lock()
         scrollPositionsWriteSeq &+= 1
         let seq = scrollPositionsWriteSeq
         pendingScrollPositionsWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.localPrefsLock.lock()
-            guard self.scrollPositionsWriteSeq == seq else {
-                self.localPrefsLock.unlock()
-                return
-            }
-            let observer = self.localStoreWriteObserverForTesting
-            self.localPrefsLock.unlock()
-            if payload.isEmpty {
-                if let observer { observer(self.scrollPositionsKey, nil) }
-                else { self.localStore.removeObject(forKey: self.scrollPositionsKey) }
-            } else {
-                if let observer { observer(self.scrollPositionsKey, payload) }
-                else { self.localStore.set(payload, forKey: self.scrollPositionsKey) }
-            }
+            _ = self.persistScrollPositions(expectedSeq: seq)
         }
         pendingScrollPositionsWork = work
         localPrefsLock.unlock()
@@ -1123,14 +1250,195 @@ public class AppearancePreference: ObservableObject {
         history?.hasPendingQuitBlockingWrites ?? false
     }
 
-    /// Returns true when local preference edits or writable settings history writes are queued and not yet confirmed on disk (H9-16, Q10-11, Q11-07).
-    public var hasPendingSharedPreferenceWrites: Bool {
-        hasPendingPreferencePlistWrites || hasPendingDiagnosticHistoryWrites
+    /// True when debounced local UserDefaults writes (host window frame, Quick Look size/zoom/scroll)
+    /// have not yet been persisted to the local store (R56 P2-01).
+    public var hasPendingLocalPreferenceWrites: Bool {
+        let hostPending: Bool = {
+            hostWindowFrameLock.lock()
+            defer { hostWindowFrameLock.unlock() }
+            return hostWindowFramePersistenceSeq != hostWindowFramePersistedSeq || pendingHostWindowFrameWorkItem != nil
+        }()
+        if hostPending { return true }
+        localPrefsLock.lock()
+        defer { localPrefsLock.unlock() }
+        return quickLookSizeWriteSeq != quickLookSizePersistedSeq
+            || pendingQuickLookSizeWork != nil
+            || zoomLevelWriteSeq != zoomLevelPersistedSeq
+            || pendingZoomLevelWork != nil
+            || scrollPositionsWriteSeq != scrollPositionsPersistedSeq
+            || pendingScrollPositionsWork != nil
     }
 
-    /// Force-flush shared preferences and diagnostic history under ONE shared deadline,
-    /// returning separate outcomes so an unreadable future-schema history file never falsely fails
-    /// a successful preference save on relaunch or quit (Q10-05, H10-19, Q11-07).
+    /// Returns true when local preference edits, shared preference plist edits, or writable
+    /// settings history writes are queued and not yet confirmed on disk (H9-16, Q10-11, Q11-07, R56 P2-01).
+    public var hasPendingSharedPreferenceWrites: Bool {
+        hasPendingPreferencePlistWrites || hasPendingDiagnosticHistoryWrites || hasPendingLocalPreferenceWrites
+    }
+
+    /// Coalesces and flushes any debounced local UserDefaults writes (host window frame, Quick Look
+    /// size, zoom level, and scroll positions) on their background queues under a bounded deadline (R56 P2-01).
+    public func flushLocalPreferencesAsync(
+        timeout: TimeInterval? = 1.0,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let needsHost: Bool = {
+            hostWindowFrameLock.lock()
+            defer { hostWindowFrameLock.unlock() }
+            pendingHostWindowFrameWorkItem?.cancel()
+            pendingHostWindowFrameWorkItem = nil
+            return hostWindowFramePersistenceSeq != hostWindowFramePersistedSeq
+        }()
+
+        let needsLocalPrefs: Bool = {
+            localPrefsLock.lock()
+            defer { localPrefsLock.unlock() }
+            pendingQuickLookSizeWork?.cancel()
+            pendingQuickLookSizeWork = nil
+            pendingZoomLevelWork?.cancel()
+            pendingZoomLevelWork = nil
+            pendingScrollPositionsWork?.cancel()
+            pendingScrollPositionsWork = nil
+            return quickLookSizeWriteSeq != quickLookSizePersistedSeq
+                || zoomLevelWriteSeq != zoomLevelPersistedSeq
+                || scrollPositionsWriteSeq != scrollPositionsPersistedSeq
+        }()
+
+        if !needsHost && !needsLocalPrefs {
+            if let completion {
+                if Thread.isMainThread { completion(true) }
+                else { DispatchQueue.main.async { completion(true) } }
+            }
+            return
+        }
+
+        let settleLock = NSLock()
+        var settled = false
+        var timer: DispatchSourceTimer?
+        func finishOnce(_ ok: Bool) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let activeTimer = timer
+            timer = nil
+            settleLock.unlock()
+            activeTimer?.cancel()
+            guard let completion else { return }
+            if Thread.isMainThread { completion(ok) }
+            else { DispatchQueue.main.async { completion(ok) } }
+        }
+
+        if let timeout {
+            let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            watchdog.schedule(deadline: .now() + max(0.05, timeout))
+            watchdog.setEventHandler {
+                finishOnce(false)
+            }
+            settleLock.lock()
+            timer = watchdog
+            settleLock.unlock()
+            watchdog.resume()
+        }
+
+        let group = DispatchGroup()
+        let resultLock = NSLock()
+        var hostOK = true
+        var wroteAnyLocalStore = false
+
+        if needsHost {
+            group.enter()
+            hostWindowFrameIOQueue.async {
+                let outcome = self.persistHostWindowFrame(expectedSeq: nil)
+                resultLock.lock()
+                if !outcome.saved { hostOK = false }
+                if outcome.wroteLocalStore { wroteAnyLocalStore = true }
+                resultLock.unlock()
+                group.leave()
+            }
+        }
+
+        if needsLocalPrefs {
+            group.enter()
+            localPrefsIOQueue.async {
+                let wroteSize = self.persistQuickLookSize(expectedSeq: nil)
+                let wroteZoom = self.persistZoomLevel(expectedSeq: nil)
+                let wroteScroll = self.persistScrollPositions(expectedSeq: nil)
+                resultLock.lock()
+                if wroteSize || wroteZoom || wroteScroll {
+                    wroteAnyLocalStore = true
+                }
+                resultLock.unlock()
+                group.leave()
+            }
+        }
+
+        let customSync = localStoreSynchronizeForTesting
+        group.notify(queue: localPrefsIOQueue) {
+            resultLock.lock()
+            let allWritesOK = hostOK
+            let shouldSync = wroteAnyLocalStore || customSync != nil
+            resultLock.unlock()
+            guard allWritesOK else {
+                finishOnce(false)
+                return
+            }
+            if shouldSync {
+                let synced = customSync?() ?? self.localStore.synchronize()
+                finishOnce(synced)
+            } else {
+                finishOnce(true)
+            }
+        }
+    }
+
+    @discardableResult
+    private func flushLocalPreferencesSync() -> Bool {
+        let needsHost: Bool = {
+            hostWindowFrameLock.lock()
+            defer { hostWindowFrameLock.unlock() }
+            pendingHostWindowFrameWorkItem?.cancel()
+            pendingHostWindowFrameWorkItem = nil
+            return hostWindowFramePersistenceSeq != hostWindowFramePersistedSeq
+        }()
+        let needsLocalPrefs: Bool = {
+            localPrefsLock.lock()
+            defer { localPrefsLock.unlock() }
+            pendingQuickLookSizeWork?.cancel()
+            pendingQuickLookSizeWork = nil
+            pendingZoomLevelWork?.cancel()
+            pendingZoomLevelWork = nil
+            pendingScrollPositionsWork?.cancel()
+            pendingScrollPositionsWork = nil
+            return quickLookSizeWriteSeq != quickLookSizePersistedSeq
+                || zoomLevelWriteSeq != zoomLevelPersistedSeq
+                || scrollPositionsWriteSeq != scrollPositionsPersistedSeq
+        }()
+        guard needsHost || needsLocalPrefs else { return true }
+        var ok = true
+        var wroteLocalStore = false
+        if needsHost {
+            let outcome = hostWindowFrameIOQueue.sync { self.persistHostWindowFrame(expectedSeq: nil) }
+            if !outcome.saved { ok = false }
+            if outcome.wroteLocalStore { wroteLocalStore = true }
+        }
+        if needsLocalPrefs {
+            let wroteLocal = localPrefsIOQueue.sync { () -> Bool in
+                let a = self.persistQuickLookSize(expectedSeq: nil)
+                let b = self.persistZoomLevel(expectedSeq: nil)
+                let c = self.persistScrollPositions(expectedSeq: nil)
+                return a || b || c
+            }
+            if wroteLocal { wroteLocalStore = true }
+        }
+        guard ok else { return false }
+        if wroteLocalStore || localStoreSynchronizeForTesting != nil {
+            return localStoreSynchronizeForTesting?() ?? localStore.synchronize()
+        }
+        return true
+    }
+
+    /// Force-flush shared preferences, deferred local preferences, and diagnostic history under ONE
+    /// shared deadline, returning separate outcomes so an unreadable future-schema history file never
+    /// falsely fails a successful preference save on relaunch or quit (Q10-05, H10-19, Q11-07, R56 P2-01).
     public func flushSharedPreferencesDetailedAsync(
         timeout: TimeInterval? = nil,
         completion: @escaping (SharedPreferenceFlushResult) -> Void
@@ -1176,31 +1484,62 @@ public class AppearancePreference: ObservableObject {
         }
 
         sharedStore.synchronizeAsync(timeout: timeout) { [weak self] saved in
-            settleLock.lock()
-            confirmedPreferencesSaved = saved
-            settleLock.unlock()
-            self?.recordSyncOutcome(saved)
-            guard let history = self?.history else {
-                finishOnce(SharedPreferenceFlushResult(preferencesSaved: saved, historySaved: true, historyUnreadableOnDisk: false))
+            guard let self else {
+                finishOnce(SharedPreferenceFlushResult(preferencesSaved: false, historySaved: false, historyUnreadableOnDisk: historyUnreadableAtStart))
                 return
             }
-            let remaining: TimeInterval?
+
+            let remainingForLocal: TimeInterval?
             if let deadlineUptime {
                 let left = deadlineUptime - ProcessInfo.processInfo.systemUptime
                 if left <= 0 {
-                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: saved, historySaved: false, historyUnreadableOnDisk: history.isUnreadableExistingFile))
+                    let combined = saved && !self.hasPendingLocalPreferenceWrites
+                    settleLock.lock()
+                    confirmedPreferencesSaved = combined
+                    settleLock.unlock()
+                    self.recordSyncOutcome(combined)
+                    let unreadable = self.history?.isUnreadableExistingFile ?? historyUnreadableAtStart
+                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: combined, historySaved: false, historyUnreadableOnDisk: unreadable))
                     return
                 }
-                remaining = left
+                remainingForLocal = left
             } else {
-                remaining = nil
+                remainingForLocal = nil
             }
-            history.flushAsync(timeout: remaining) { historyOK in
-                finishOnce(SharedPreferenceFlushResult(
-                    preferencesSaved: saved,
-                    historySaved: historyOK,
-                    historyUnreadableOnDisk: history.isUnreadableExistingFile
-                ))
+
+            self.flushLocalPreferencesAsync(timeout: remainingForLocal) { [weak self] localOK in
+                guard let self else {
+                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: false, historySaved: false, historyUnreadableOnDisk: historyUnreadableAtStart))
+                    return
+                }
+                let combinedPrefsSaved = saved && localOK
+                settleLock.lock()
+                confirmedPreferencesSaved = combinedPrefsSaved
+                settleLock.unlock()
+                self.recordSyncOutcome(combinedPrefsSaved)
+
+                guard let history = self.history else {
+                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: combinedPrefsSaved, historySaved: true, historyUnreadableOnDisk: false))
+                    return
+                }
+                let remainingForHistory: TimeInterval?
+                if let deadlineUptime {
+                    let left = deadlineUptime - ProcessInfo.processInfo.systemUptime
+                    if left <= 0 {
+                        finishOnce(SharedPreferenceFlushResult(preferencesSaved: combinedPrefsSaved, historySaved: false, historyUnreadableOnDisk: history.isUnreadableExistingFile))
+                        return
+                    }
+                    remainingForHistory = left
+                } else {
+                    remainingForHistory = nil
+                }
+                history.flushAsync(timeout: remainingForHistory) { historyOK in
+                    finishOnce(SharedPreferenceFlushResult(
+                        preferencesSaved: combinedPrefsSaved,
+                        historySaved: historyOK,
+                        historyUnreadableOnDisk: history.isUnreadableExistingFile
+                    ))
+                }
             }
         }
     }
@@ -1213,16 +1552,18 @@ public class AppearancePreference: ObservableObject {
         }
     }
 
-    /// Force-flush any pending shared preference writes to disk immediately.
-    /// Returns true if shared preferences were persisted (or there were no pending writes).
+    /// Force-flush any pending shared and deferred local preference writes to disk immediately.
+    /// Returns true if shared and local preferences were persisted (or there were no pending writes).
     @discardableResult
     public func flushSharedPreferences() -> Bool {
         pendingSyncWorkItem?.cancel()
         pendingSyncWorkItem = nil
         let saved = sharedStore.synchronize()
-        recordSyncOutcome(saved)
+        let localSaved = flushLocalPreferencesSync()
+        let combined = saved && localSaved
+        recordSyncOutcome(combined)
         history?.flush()
-        return saved
+        return combined
     }
 
     /// Retries persisting pending dirty settings without relaunching the application (H15).
