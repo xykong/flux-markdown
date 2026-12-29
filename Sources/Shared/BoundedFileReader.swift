@@ -3812,6 +3812,8 @@ final class BoundedProbeAdmission: @unchecked Sendable {
     private let maxStalledTotal: Int
     private var activeCount = 0
     private var reserveActiveCount = 0
+    private var reserveStalledCount = 0
+    private let maxReserveStalled = 1
     private var stalledCount = 0
     private var stalledByPath: [String: Int] = [:]
 
@@ -3831,10 +3833,11 @@ final class BoundedProbeAdmission: @unchecked Sendable {
             activeCount += 1
             return Ticket(owner: self, isReserve: false, pathKey: pathKey)
         }
-        // R52 Q-01: When the stalled quarantine is saturated, keep a single serialized healthy
-        // reserve lane open for paths that do NOT already have a stalled worker so healthy opens,
-        // links, Finder reveals, and monitor polls are never permanently starved.
-        if stalledCount >= maxStalledTotal && reserveActiveCount == 0 {
+        // R52 Q-01 & R54 Q-01: When the stalled quarantine is saturated, keep a single serialized
+        // healthy reserve lane open for paths that do NOT already have a stalled worker, while
+        // enforcing a hard reserve-stalled ceiling (`maxReserveStalled = 1`) so repeated reserve
+        // timeouts can never grow physical workers without bound.
+        if stalledCount >= maxStalledTotal && reserveActiveCount == 0 && reserveStalledCount < maxReserveStalled {
             if let pathKey, (stalledByPath[pathKey] ?? 0) > 0 {
                 return nil
             }
@@ -3879,6 +3882,7 @@ final class BoundedProbeAdmission: @unchecked Sendable {
             ticket.state = .retiredStalled
             if ticket.isReserve {
                 reserveActiveCount = max(0, reserveActiveCount - 1)
+                reserveStalledCount += 1
             } else {
                 activeCount = max(0, activeCount - 1)
             }
@@ -3905,6 +3909,9 @@ final class BoundedProbeAdmission: @unchecked Sendable {
         case .retiredStalled:
             ticket.state = .completed
             stalledCount = max(0, stalledCount - 1)
+            if ticket.isReserve {
+                reserveStalledCount = max(0, reserveStalledCount - 1)
+            }
             if let key = ticket.pathKey {
                 let rem = (stalledByPath[key] ?? 1) - 1
                 if rem <= 0 {

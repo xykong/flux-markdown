@@ -145,30 +145,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showWelcomeIfRestorationWasSkipped() {
-        guard !FeedbackPanelStyle.isRunningUnderXCTest,
-              !LaunchDocumentRestoration.isEnabled(in: .standard) else { return }
+        guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
 
-        // In a Resume launch, SwiftUI on some macOS versions doesn't create its
-        // WindowGroup when AppKit declines the saved window. Let SwiftUI and any
-        // explicit open event run first, then supply the same welcome view if needed.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self,
-                  !LaunchDocumentRestoration.isEnabled(in: .standard),
-                  NSDocumentController.shared.documents.isEmpty,
-                  !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) else { return }
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 720, height: 620),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            window.title = "FluxMarkdown"
-            window.isRestorable = false
-            window.contentViewController = NSHostingController(rootView: WelcomeView())
-            window.center()
-            let controller = NSWindowController(window: window)
-            self.launchWelcomeWindow = controller
-            controller.showWindow(nil)
+        // R54 Q-04: Read `reopenDocumentsOnLaunch` off the main thread under a bounded deadline so
+        // cold host launch never blocks AppKit startup on stalled `UserDefaults` / `cfprefsd`.
+        LaunchDocumentRestoration.readEnabledAsync(in: .standard) { [weak self] enabled in
+            guard let self, !enabled else { return }
+
+            // In a Resume launch, SwiftUI on some macOS versions doesn't create its
+            // WindowGroup when AppKit declines the saved window. Let SwiftUI and any
+            // explicit open event run first, then supply the same welcome view if needed.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self else { return }
+                LaunchDocumentRestoration.readEnabledAsync(in: .standard, fallback: false) { [weak self] stillEnabled in
+                    guard let self,
+                          !stillEnabled,
+                          NSDocumentController.shared.documents.isEmpty,
+                          !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) else { return }
+                    let window = NSWindow(
+                        contentRect: NSRect(x: 0, y: 0, width: 720, height: 620),
+                        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                        backing: .buffered,
+                        defer: false
+                    )
+                    window.title = "FluxMarkdown"
+                    window.isRestorable = false
+                    window.contentViewController = NSHostingController(rootView: WelcomeView())
+                    window.center()
+                    let controller = NSWindowController(window: window)
+                    self.launchWelcomeWindow = controller
+                    controller.showWindow(nil)
+                }
+            }
         }
     }
 

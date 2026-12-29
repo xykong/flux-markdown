@@ -74,7 +74,9 @@ final class ReadingJourneyStore:ObservableObject {
     private let deferInitialLoad: Bool
     private let ioQueue: DispatchQueue?
     private var isInitialLoadPending: Bool
+    private var didCompleteDiskHydration: Bool
     private var localModifiedPathsBeforeHydration: Set<String> = []
+    private var initialLoadWaiters: [() -> Void] = []
     private var persistenceGeneration: UInt64 = 0
     private var records: [Entry]=[]
     private(set) var history: [Entry]=[]
@@ -109,8 +111,11 @@ final class ReadingJourneyStore:ObservableObject {
             let queue = DispatchQueue(label: "com.xykong.Markdown.ReadingJourneyIO", qos: .utility)
             self.ioQueue = queue
             self.isInitialLoadPending = true
-            // R53 Host F-01: Hydrate reading snapshots off the main thread under a bounded
-            // deadline so cold host startup never blocks on UserDefaults / cfprefsd I/O.
+            self.didCompleteDiskHydration = false
+            // R53 Host F-01 & R54 Q-03: Hydrate reading snapshots off the main thread under a
+            // bounded watchdog so cold startup never blocks on UserDefaults / cfprefsd I/O, while
+            // still merging late valid snapshots for untouched documents and notifying observers
+            // when a temporarily slow preferences daemon recovers.
             let timeout = max(0.03, initialLoadTimeoutForTesting ?? 1.5)
             let settleLock = NSLock()
             var settled = false
@@ -129,8 +134,14 @@ final class ReadingJourneyStore:ObservableObject {
                 guard claim(), let self else { return }
                 self.recordsLock.lock()
                 self.isInitialLoadPending = false
-                self.localModifiedPathsBeforeHydration.removeAll()
+                let waiters = self.initialLoadWaiters
+                self.initialLoadWaiters.removeAll()
                 self.recordsLock.unlock()
+                if !waiters.isEmpty {
+                    DispatchQueue.main.async {
+                        for cb in waiters { cb() }
+                    }
+                }
             }
             settleLock.lock()
             timeoutItem = watchdog
@@ -148,10 +159,11 @@ final class ReadingJourneyStore:ObservableObject {
                 } else {
                     decoded = []
                 }
-                // Discard stale pre-timeout hydration if the watchdog already settled.
-                guard claim(), let self else { return }
+                _ = claim()
+                guard let self else { return }
                 self.recordsLock.lock()
                 self.isInitialLoadPending = false
+                self.didCompleteDiskHydration = true
                 if !decoded.isEmpty {
                     let localModified = self.localModifiedPathsBeforeHydration
                     let localEntries = self.records.filter { localModified.contains($0.path) }
@@ -159,20 +171,47 @@ final class ReadingJourneyStore:ObservableObject {
                     let merged = Array((localEntries + decoded.filter { !localPaths.contains($0.path) }).prefix(100))
                     self.records = merged
                 }
+                let waiters = self.initialLoadWaiters
+                self.initialLoadWaiters.removeAll()
                 self.localModifiedPathsBeforeHydration.removeAll()
                 self.recordsLock.unlock()
                 DispatchQueue.main.async { [weak self] in
+                    for cb in waiters { cb() }
                     self?.changed()
                 }
             }
         } else {
             self.ioQueue = nil
             self.isInitialLoadPending = false
+            self.didCompleteDiskHydration = true
             if let data = initialLoaderForTesting?() ?? defaults.data(forKey: key), data.count <= 1024 * 1024,
                let values = try? JSONDecoder().decode([Entry].self, from: data) {
                 records = Array(values.filter { $0.path.hasPrefix("/") && !$0.path.contains("\0") && $0.state.valid }.prefix(100))
             }
         }
+    }
+
+    func whenInitialLoadSettled(timeout: TimeInterval = 0.25, completion: @escaping () -> Void) {
+        recordsLock.lock()
+        if !isInitialLoadPending {
+            recordsLock.unlock()
+            if Thread.isMainThread { completion() }
+            else { DispatchQueue.main.async(execute: completion) }
+            return
+        }
+        let settleLock = NSLock()
+        var done = false
+        let fireOnce: () -> Void = {
+            settleLock.lock()
+            guard !done else { settleLock.unlock(); return }
+            done = true
+            settleLock.unlock()
+            if Thread.isMainThread { completion() }
+            else { DispatchQueue.main.async(execute: completion) }
+        }
+        initialLoadWaiters.append(fireOnce)
+        recordsLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, timeout), execute: fireOnce)
     }
 
     internal func waitForPersistenceForTesting(timeout: TimeInterval = 2.0) -> Bool {
@@ -212,7 +251,7 @@ final class ReadingJourneyStore:ObservableObject {
         recordsLock.lock()
         records.removeAll{$0.path==path};records.insert(Entry(path:path,state:state),at:0)
         records=Array(records.prefix(100))
-        if isInitialLoadPending {
+        if !didCompleteDiskHydration {
             localModifiedPathsBeforeHydration.insert(path)
         }
         let snapshotRecords = records

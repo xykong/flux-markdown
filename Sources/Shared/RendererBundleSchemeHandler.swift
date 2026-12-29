@@ -74,9 +74,11 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         private let lock = NSLock()
         private let maxActive: Int
         private let maxStalledTotal: Int
+        private let maxReserveStalled = 1
         private var activeCount = 0
         private var stalledCount = 0
         private var reserveActive = false
+        private var reserveStalledCount = 0
         private var stalledByPath: [String: Int] = [:]
         private var pending: [PendingRead] = []
         private let ioQueue = DispatchQueue(
@@ -99,8 +101,10 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
                 activeCount += 1
                 return Ticket(pool: self, pathKey: pathKey, usesReserveLane: false)
             }
+            // R54 Q-01: Bound reserve-lane timeouts with `maxReserveStalled` so repeated stalled
+            // reserve reads cannot grow the physical worker pool past `maxStalledTotal + 1`.
             if let pathKey, !pathKey.isEmpty, (stalledByPath[pathKey] ?? 0) == 0,
-               !reserveActive, activeCount < maxActive, stalledCount > 0 {
+               !reserveActive, reserveStalledCount < maxReserveStalled, activeCount < maxActive, stalledCount > 0 {
                 reserveActive = true
                 return Ticket(pool: self, pathKey: pathKey, usesReserveLane: true)
             }
@@ -111,6 +115,7 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             lock.lock()
             if usesReserveLane {
                 reserveActive = false
+                reserveStalledCount += 1
             } else {
                 activeCount = max(0, activeCount - 1)
             }
@@ -125,6 +130,9 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             lock.lock()
             if wasTimedOut {
                 stalledCount = max(0, stalledCount - 1)
+                if usesReserveLane {
+                    reserveStalledCount = max(0, reserveStalledCount - 1)
+                }
                 if let pathKey, let count = stalledByPath[pathKey] {
                     if count <= 1 {
                         stalledByPath.removeValue(forKey: pathKey)

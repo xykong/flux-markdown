@@ -248,39 +248,321 @@ public class AppearancePreference: ObservableObject {
         return 0
     }
 
+    private let localPrefsLock = NSLock()
+    private let localPrefsIOQueue = DispatchQueue(label: "com.xykong.Markdown.LocalAppearanceIO", qos: .utility)
+    private let deferLocalStoreIO: Bool
+    private var cachedQuickLookSize: CGSize?
+    private var hasCachedQuickLookSize = false
+    private var quickLookSizeDirty = false
+    private var quickLookSizeWriteSeq: UInt64 = 0
+    private var pendingQuickLookSizeWork: DispatchWorkItem?
+    private var cachedZoomLevel: Double = 1.0
+    private var hasCachedZoomLevel = false
+    private var zoomLevelDirty = false
+    private var zoomLevelWriteSeq: UInt64 = 0
+    private var pendingZoomLevelWork: DispatchWorkItem?
+    private var cachedScrollPositions: [ScrollPosition] = []
+    private var hasCachedScrollPositions = false
+    private var scrollPositionsDirty = false
+    private var scrollPositionsWriteSeq: UInt64 = 0
+    private var pendingScrollPositionsWork: DispatchWorkItem?
+    private var cachedSystemStyle: String?
+    private var hasCachedSystemStyle = false
+    internal var localPrefsDebounceForTesting: TimeInterval?
+    internal var localStoreDictionaryReaderForTesting: ((String) -> [String: Any]?)?
+    internal var localStoreDoubleReaderForTesting: ((String) -> Double)?
+    internal var localStoreArrayReaderForTesting: ((String) -> [Any]?)?
+    internal var localStoreStringReaderForTesting: ((String) -> String?)?
+    internal var localStoreWriteObserverForTesting: ((String, Any?) -> Void)?
+
+    private func decodeQuickLookSize(from dict: [String: Any]?) -> (size: CGSize?, hadInvalidStoredValue: Bool) {
+        guard let dict else { return (nil, false) }
+        let w = dict["w"] as? Double ?? 0
+        let h = dict["h"] as? Double ?? 0
+        guard w.isFinite, h.isFinite, w > 0, h > 0 else {
+            return (nil, true)
+        }
+        return (CGSize(width: w, height: h), false)
+    }
+
+    private func scheduleLocalQuickLookSizeWrite(_ value: CGSize?) {
+        let delay = max(0.005, localPrefsDebounceForTesting ?? 0.15)
+        localPrefsLock.lock()
+        quickLookSizeWriteSeq &+= 1
+        let seq = quickLookSizeWriteSeq
+        pendingQuickLookSizeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.localPrefsLock.lock()
+            guard self.quickLookSizeWriteSeq == seq else {
+                self.localPrefsLock.unlock()
+                return
+            }
+            let observer = self.localStoreWriteObserverForTesting
+            self.localPrefsLock.unlock()
+            if let v = value, v.width.isFinite, v.height.isFinite, v.width > 0, v.height > 0 {
+                let dict: [String: Double] = ["w": Double(v.width), "h": Double(v.height)]
+                if let observer { observer(self.quickLookSizeKey, dict) }
+                else { self.localStore.set(dict, forKey: self.quickLookSizeKey) }
+            } else {
+                if let observer { observer(self.quickLookSizeKey, nil) }
+                else { self.localStore.removeObject(forKey: self.quickLookSizeKey) }
+            }
+        }
+        pendingQuickLookSizeWork = work
+        localPrefsLock.unlock()
+        localPrefsIOQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func scheduleLocalZoomLevelWrite(_ clamped: Double) {
+        let delay = max(0.005, localPrefsDebounceForTesting ?? 0.15)
+        localPrefsLock.lock()
+        zoomLevelWriteSeq &+= 1
+        let seq = zoomLevelWriteSeq
+        pendingZoomLevelWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.localPrefsLock.lock()
+            guard self.zoomLevelWriteSeq == seq else {
+                self.localPrefsLock.unlock()
+                return
+            }
+            let observer = self.localStoreWriteObserverForTesting
+            self.localPrefsLock.unlock()
+            if let observer { observer(self.zoomLevelKey, clamped) }
+            else { self.localStore.set(clamped, forKey: self.zoomLevelKey) }
+        }
+        pendingZoomLevelWork = work
+        localPrefsLock.unlock()
+        localPrefsIOQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func scheduleLocalScrollPositionsWrite(_ positions: [ScrollPosition]) {
+        let delay = max(0.005, localPrefsDebounceForTesting ?? 0.15)
+        let payload = positions.map { $0.toDictionary() }
+        localPrefsLock.lock()
+        scrollPositionsWriteSeq &+= 1
+        let seq = scrollPositionsWriteSeq
+        pendingScrollPositionsWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.localPrefsLock.lock()
+            guard self.scrollPositionsWriteSeq == seq else {
+                self.localPrefsLock.unlock()
+                return
+            }
+            let observer = self.localStoreWriteObserverForTesting
+            self.localPrefsLock.unlock()
+            if payload.isEmpty {
+                if let observer { observer(self.scrollPositionsKey, nil) }
+                else { self.localStore.removeObject(forKey: self.scrollPositionsKey) }
+            } else {
+                if let observer { observer(self.scrollPositionsKey, payload) }
+                else { self.localStore.set(payload, forKey: self.scrollPositionsKey) }
+            }
+        }
+        pendingScrollPositionsWork = work
+        localPrefsLock.unlock()
+        localPrefsIOQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    internal func hydrateLocalPreferencesAsync(timeout: TimeInterval = 1.5, completion: (() -> Void)? = nil) {
+        let settleLock = NSLock()
+        var settled = false
+        var watchdog: DispatchWorkItem?
+        func claim() -> Bool {
+            settleLock.lock()
+            defer { settleLock.unlock() }
+            guard !settled else { return false }
+            settled = true
+            let item = watchdog
+            watchdog = nil
+            item?.cancel()
+            return true
+        }
+        let timer = DispatchWorkItem {
+            guard claim() else { return }
+            if let completion { DispatchQueue.main.async(execute: completion) }
+        }
+        settleLock.lock()
+        watchdog = timer
+        settleLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.02, timeout), execute: timer)
+
+        localPrefsIOQueue.async { [weak self] in
+            guard let self else { return }
+            let dictReader = self.localStoreDictionaryReaderForTesting ?? { self.localStore.dictionary(forKey: $0) }
+            let doubleReader = self.localStoreDoubleReaderForTesting ?? { self.localStore.double(forKey: $0) }
+            let arrayReader = self.localStoreArrayReaderForTesting ?? { self.localStore.array(forKey: $0) }
+            let stringReader = self.localStoreStringReaderForTesting ?? { self.localStore.string(forKey: $0) }
+
+            let decodedSize = self.decodeQuickLookSize(from: dictReader(self.quickLookSizeKey))
+            if decodedSize.hadInvalidStoredValue && self.localStoreWriteObserverForTesting == nil {
+                self.localStore.removeObject(forKey: self.quickLookSizeKey)
+            }
+            let rawZoom = doubleReader(self.zoomLevelKey)
+            let validZoom = (rawZoom.isFinite && rawZoom >= 0.5 && rawZoom <= 3.0) ? rawZoom : 1.0
+            let rawScrolls = (arrayReader(self.scrollPositionsKey) as? [[String: Any]]) ?? []
+            let validScrolls = rawScrolls.compactMap { ScrollPosition(dict: $0) }
+            let style = stringReader("AppleInterfaceStyle")
+
+            self.localPrefsLock.lock()
+            if !self.quickLookSizeDirty {
+                self.cachedQuickLookSize = decodedSize.size
+                self.hasCachedQuickLookSize = true
+            }
+            if !self.zoomLevelDirty {
+                self.cachedZoomLevel = validZoom
+                self.hasCachedZoomLevel = true
+            }
+            if !self.scrollPositionsDirty {
+                self.cachedScrollPositions = validScrolls
+                self.hasCachedScrollPositions = true
+            }
+            self.cachedSystemStyle = style
+            self.hasCachedSystemStyle = true
+            self.localPrefsLock.unlock()
+
+            guard claim() else { return }
+            if let completion {
+                DispatchQueue.main.async(execute: completion)
+            }
+        }
+    }
+
+    public var cachedSystemInterfaceStyle: String? {
+        localPrefsLock.lock()
+        let cached = hasCachedSystemStyle ? cachedSystemStyle : nil
+        let hasValue = hasCachedSystemStyle
+        localPrefsLock.unlock()
+        if hasValue || deferLocalStoreIO {
+            return cached
+        }
+        let fresh = localStoreStringReaderForTesting?("AppleInterfaceStyle") ?? localStore.string(forKey: "AppleInterfaceStyle")
+        localPrefsLock.lock()
+        cachedSystemStyle = fresh
+        hasCachedSystemStyle = true
+        localPrefsLock.unlock()
+        return fresh
+    }
+
+    public func refreshSystemInterfaceStyleAsync(timeout: TimeInterval = 0.75, completion: @escaping (String?) -> Void) {
+        let settleLock = NSLock()
+        var settled = false
+        var watchdog: DispatchWorkItem?
+        func claim() -> Bool {
+            settleLock.lock()
+            defer { settleLock.unlock() }
+            guard !settled else { return false }
+            settled = true
+            let item = watchdog
+            watchdog = nil
+            item?.cancel()
+            return true
+        }
+        let timer = DispatchWorkItem { [weak self] in
+            guard claim() else { return }
+            let fallback = self?.cachedSystemInterfaceStyle
+            DispatchQueue.main.async { completion(fallback) }
+        }
+        settleLock.lock()
+        watchdog = timer
+        settleLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.02, timeout), execute: timer)
+
+        localPrefsIOQueue.async { [weak self] in
+            guard let self else { return }
+            let fresh = self.localStoreStringReaderForTesting?("AppleInterfaceStyle") ?? self.localStore.string(forKey: "AppleInterfaceStyle")
+            self.localPrefsLock.lock()
+            self.cachedSystemStyle = fresh
+            self.hasCachedSystemStyle = true
+            self.localPrefsLock.unlock()
+            guard claim() else { return }
+            DispatchQueue.main.async { completion(fresh) }
+        }
+    }
+
     public var quickLookSize: CGSize? {
         get {
-            guard let dict = localStore.dictionary(forKey: quickLookSizeKey) else { return nil }
-
-            let w = dict["w"] as? Double ?? 0
-            let h = dict["h"] as? Double ?? 0
-
-            // Require strictly finite positive dimensions; remove corrupted/infinite stored entries (Q20-15).
-            guard w.isFinite, h.isFinite, w > 0, h > 0 else {
-                localStore.removeObject(forKey: quickLookSizeKey)
-                return nil
+            localPrefsLock.lock()
+            if hasCachedQuickLookSize || deferLocalStoreIO {
+                let v = cachedQuickLookSize
+                localPrefsLock.unlock()
+                return v
             }
-            return CGSize(width: w, height: h)
+            localPrefsLock.unlock()
+
+            let decoded = decodeQuickLookSize(from: localStoreDictionaryReaderForTesting?(quickLookSizeKey) ?? localStore.dictionary(forKey: quickLookSizeKey))
+            if decoded.hadInvalidStoredValue {
+                if let observer = localStoreWriteObserverForTesting {
+                    observer(quickLookSizeKey, nil)
+                } else {
+                    localStore.removeObject(forKey: quickLookSizeKey)
+                }
+            }
+            localPrefsLock.lock()
+            cachedQuickLookSize = decoded.size
+            hasCachedQuickLookSize = true
+            localPrefsLock.unlock()
+            return decoded.size
         }
         set {
+            let sanitized: CGSize?
             if let v = newValue, v.width.isFinite, v.height.isFinite, v.width > 0, v.height > 0 {
-                localStore.set(["w": Double(v.width), "h": Double(v.height)], forKey: quickLookSizeKey)
+                sanitized = v
             } else {
-                localStore.removeObject(forKey: quickLookSizeKey)
+                sanitized = nil
+            }
+            localPrefsLock.lock()
+            cachedQuickLookSize = sanitized
+            hasCachedQuickLookSize = true
+            quickLookSizeDirty = true
+            localPrefsLock.unlock()
+            if deferLocalStoreIO {
+                scheduleLocalQuickLookSizeWrite(sanitized)
+            } else if let v = sanitized {
+                let dict: [String: Double] = ["w": Double(v.width), "h": Double(v.height)]
+                if let observer = localStoreWriteObserverForTesting { observer(quickLookSizeKey, dict) }
+                else { localStore.set(dict, forKey: quickLookSizeKey) }
+            } else {
+                if let observer = localStoreWriteObserverForTesting { observer(quickLookSizeKey, nil) }
+                else { localStore.removeObject(forKey: quickLookSizeKey) }
             }
         }
     }
 
     public var zoomLevel: Double {
         get {
-            let level = localStore.double(forKey: zoomLevelKey)
-            guard level.isFinite, level >= 0.5, level <= 3.0 else { return 1.0 }
-            return level
+            localPrefsLock.lock()
+            if hasCachedZoomLevel || deferLocalStoreIO {
+                let v = cachedZoomLevel
+                localPrefsLock.unlock()
+                return v
+            }
+            localPrefsLock.unlock()
+
+            let level = localStoreDoubleReaderForTesting?(zoomLevelKey) ?? localStore.double(forKey: zoomLevelKey)
+            let valid = (level.isFinite && level >= 0.5 && level <= 3.0) ? level : 1.0
+            localPrefsLock.lock()
+            cachedZoomLevel = valid
+            hasCachedZoomLevel = true
+            localPrefsLock.unlock()
+            return valid
         }
         set {
             guard newValue.isFinite else { return }
             let clamped = min(3.0, max(0.5, newValue))
-            localStore.set(clamped, forKey: zoomLevelKey)
+            localPrefsLock.lock()
+            cachedZoomLevel = clamped
+            hasCachedZoomLevel = true
+            zoomLevelDirty = true
+            localPrefsLock.unlock()
+            if deferLocalStoreIO {
+                scheduleLocalZoomLevelWrite(clamped)
+            } else {
+                if let observer = localStoreWriteObserverForTesting { observer(zoomLevelKey, clamped) }
+                else { localStore.set(clamped, forKey: zoomLevelKey) }
+            }
         }
     }
     
@@ -578,11 +860,13 @@ public class AppearancePreference: ObservableObject {
 
     init(sharedStore: SharedPreferenceStore, localStore: UserDefaults, migrateFromAppGroup: Bool,
          history: SettingsHistoryStore? = nil, reportSaveFailures: Bool = true,
-         useCachedInitialRead: Bool = false, deferHostBootstrap: Bool = false) {
+         useCachedInitialRead: Bool = false, deferHostBootstrap: Bool = false,
+         deferLocalStoreIO: Bool? = nil) {
         self.sharedStore = sharedStore
         self.localStore = localStore
         self.history = history
         self.reportSaveFailures = reportSaveFailures
+        self.deferLocalStoreIO = deferLocalStoreIO ?? (useCachedInitialRead || deferHostBootstrap)
 
         // Migrate preferences from pre-Tahoe App Group UserDefaults on first launch (synchronous
         // only for explicit non-deferred test/CLI initializers).
@@ -610,6 +894,9 @@ public class AppearancePreference: ObservableObject {
 
         if deferHostBootstrap {
             startAsyncHostBootstrap(migrateFromAppGroup: true)
+        }
+        if self.deferLocalStoreIO {
+            hydrateLocalPreferencesAsync()
         }
     }
 
@@ -1231,14 +1518,35 @@ public class AppearancePreference: ObservableObject {
     
     private var scrollPositions: [ScrollPosition] {
         get {
-            guard let array = localStore.array(forKey: scrollPositionsKey) as? [[String: Any]] else {
-                return []
+            localPrefsLock.lock()
+            if hasCachedScrollPositions || deferLocalStoreIO {
+                let v = cachedScrollPositions
+                localPrefsLock.unlock()
+                return v
             }
-            return array.compactMap { ScrollPosition(dict: $0) }
+            localPrefsLock.unlock()
+
+            let array = (localStoreArrayReaderForTesting?(scrollPositionsKey) ?? localStore.array(forKey: scrollPositionsKey)) as? [[String: Any]] ?? []
+            let parsed = array.compactMap { ScrollPosition(dict: $0) }
+            localPrefsLock.lock()
+            cachedScrollPositions = parsed
+            hasCachedScrollPositions = true
+            localPrefsLock.unlock()
+            return parsed
         }
         set {
-            let array = newValue.map { $0.toDictionary() }
-            localStore.set(array, forKey: scrollPositionsKey)
+            localPrefsLock.lock()
+            cachedScrollPositions = newValue
+            hasCachedScrollPositions = true
+            scrollPositionsDirty = true
+            localPrefsLock.unlock()
+            if deferLocalStoreIO {
+                scheduleLocalScrollPositionsWrite(newValue)
+            } else {
+                let array = newValue.map { $0.toDictionary() }
+                if let observer = localStoreWriteObserverForTesting { observer(scrollPositionsKey, array) }
+                else { localStore.set(array, forKey: scrollPositionsKey) }
+            }
         }
     }
     
@@ -1260,7 +1568,17 @@ public class AppearancePreference: ObservableObject {
     }
     
     public func clearScrollPositions() {
-        localStore.removeObject(forKey: scrollPositionsKey)
+        localPrefsLock.lock()
+        cachedScrollPositions = []
+        hasCachedScrollPositions = true
+        scrollPositionsDirty = true
+        localPrefsLock.unlock()
+        if deferLocalStoreIO {
+            scheduleLocalScrollPositionsWrite([])
+        } else {
+            if let observer = localStoreWriteObserverForTesting { observer(scrollPositionsKey, nil) }
+            else { localStore.removeObject(forKey: scrollPositionsKey) }
+        }
     }
     
     // Helper to apply appearance to a view

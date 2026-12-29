@@ -5,9 +5,61 @@ import os.log
 enum LaunchDocumentRestoration {
     static let preferenceKey = "reopenDocumentsOnLaunch"
     static let defaultEnabled = true
+    private static let cacheLock = NSLock()
+    private static var cachedEnabledValue: Bool?
+    private static let ioQueue = DispatchQueue(label: "com.xykong.Markdown.LaunchRestorationPref", qos: .utility)
+    static var enabledReaderForTesting: ((UserDefaults) -> Bool)?
 
     static func isEnabled(in store: UserDefaults) -> Bool {
-        store.object(forKey: preferenceKey) as? Bool ?? defaultEnabled
+        let value = enabledReaderForTesting?(store) ?? (store.object(forKey: preferenceKey) as? Bool ?? defaultEnabled)
+        cacheLock.lock()
+        cachedEnabledValue = value
+        cacheLock.unlock()
+        return value
+    }
+
+    static var cachedEnabledOrDefault: Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedEnabledValue ?? defaultEnabled
+    }
+
+    /// Reads `reopenDocumentsOnLaunch` off the main thread under a bounded deadline so host
+    /// launch and restoration callbacks never block UI startup on stalled `UserDefaults` (R54 Q-04).
+    static func readEnabledAsync(
+        in store: UserDefaults,
+        timeout: TimeInterval = 0.25,
+        fallback: Bool? = nil,
+        completion: @escaping (Bool) -> Void
+    ) {
+        let settleLock = NSLock()
+        var settled = false
+        var watchdog: DispatchWorkItem?
+        func claim() -> Bool {
+            settleLock.lock()
+            defer { settleLock.unlock() }
+            guard !settled else { return false }
+            settled = true
+            let item = watchdog
+            watchdog = nil
+            item?.cancel()
+            return true
+        }
+        let fallbackValue = fallback ?? cachedEnabledOrDefault
+        let timer = DispatchWorkItem {
+            guard claim() else { return }
+            DispatchQueue.main.async { completion(fallbackValue) }
+        }
+        settleLock.lock()
+        watchdog = timer
+        settleLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.02, timeout), execute: timer)
+
+        ioQueue.async {
+            let value = isEnabled(in: store)
+            guard claim() else { return }
+            DispatchQueue.main.async { completion(value) }
+        }
     }
 }
 
@@ -28,6 +80,7 @@ public class UpdateRestorationManager {
     private var restorationGeneration: UInt64 = 0
     private var cachedLastOpenedPath: CachedSlot<String> = .uncached
     private var cachedPendingUpdate: CachedSlot<Bool> = .uncached
+    private var cachedRestorationEnabled: Bool = LaunchDocumentRestoration.defaultEnabled
     private var persistenceSequence: UInt64 = 0
     private let pendingIOQueue = DispatchQueue(label: "com.xykong.Markdown.UpdateRestoration", qos: .utility)
     private static let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "UpdateRestoration")
@@ -35,6 +88,30 @@ public class UpdateRestorationManager {
     /// Optional test seams for off-main persistence synchronization and bounded Sparkle handoff (R53 Q-01).
     var persistenceSynchronizeForTesting: (() -> Bool)?
     var handoffCommitTimeoutForTesting: TimeInterval?
+    var restorationPrefCheckTimeoutForTesting: TimeInterval?
+
+    private func verifyRestorationEnabledAsync(
+        expectedGeneration: UInt64,
+        fallback: Bool? = nil,
+        action: @escaping () -> Void
+    ) {
+        let fb: Bool = {
+            if let fallback { return fallback }
+            lock.lock()
+            defer { lock.unlock() }
+            return cachedRestorationEnabled
+        }()
+        let timeout = restorationPrefCheckTimeoutForTesting ?? 0.25
+        LaunchDocumentRestoration.readEnabledAsync(in: self.store, timeout: timeout, fallback: fb) { [weak self] enabled in
+            guard let self else { return }
+            self.lock.lock()
+            self.cachedRestorationEnabled = enabled
+            let stillCurrent = (self.restorationGeneration == expectedGeneration)
+            self.lock.unlock()
+            guard stillCurrent, enabled else { return }
+            action()
+        }
+    }
 
     init(store: UserDefaults = .standard) {
         // Main-app-only storage — no need for cross-process sharing.
@@ -459,103 +536,54 @@ public class UpdateRestorationManager {
             settleLock.unlock()
 
             DispatchQueue.main.async { [weak self] in
-                guard let self,
-                      self.isGenerationCurrent(generation),
-                      LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+                guard let self, self.isGenerationCurrent(generation) else { return }
+                self.verifyRestorationEnabledAsync(expectedGeneration: generation) { [weak self] in
+                    guard let self, self.isGenerationCurrent(generation) else { return }
+                    switch result {
+                    case .missing:
+                        // Keep the saved path intact when a removable/network volume is temporarily absent
+                        // and present nonblocking retry / choose-another recovery (H7-18, Q22-49).
+                        let missingError = CocoaError(.fileReadNoSuchFile, userInfo: [NSURLErrorKey: fileURL])
+                        DocumentOpenSupport.captureOpenFailureAsync(missingError, for: fileURL) { [weak self] incident in
+                            guard let self else { return }
+                            self.verifyRestorationEnabledAsync(expectedGeneration: generation) { [weak self] in
+                                guard let self else { return }
+                                let retry: () -> Void = { [weak self] in
+                                    guard let self, self.isGenerationCurrent(generation) else { return }
+                                    self.attemptRestoreUnavailableTarget(path: path, generation: generation, controller: controller)
+                                }
+                                let chooseAnother: () -> Void = { [weak self] in
+                                    self?.clearLastOpenedFile(ifMatchingPath: path)
+                                    controller.openDocument(nil)
+                                }
+                                let dismiss: () -> Void = { [weak self] in
+                                    self?.clearLastOpenedFile(ifMatchingPath: path)
+                                }
+                                if let hook = self.unavailablePresenterForTesting {
+                                    hook(incident, fileURL, retry, chooseAnother, dismiss)
+                                } else {
+                                    self.presentUnavailableRecoveryAlert(
+                                        incident: incident,
+                                        retry: retry,
+                                        chooseAnother: chooseAnother,
+                                        dismiss: dismiss
+                                    )
+                                }
+                            }
+                        }
 
-                switch result {
-                case .missing:
-                    // Keep the saved path intact when a removable/network volume is temporarily absent
-                    // and present nonblocking retry / choose-another recovery (H7-18, Q22-49).
-                    let missingError = CocoaError(.fileReadNoSuchFile, userInfo: [NSURLErrorKey: fileURL])
-                    DocumentOpenSupport.captureOpenFailureAsync(missingError, for: fileURL) { [weak self] incident in
-                        guard let self,
-                              self.isGenerationCurrent(generation),
-                              LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-                        let retry: () -> Void = { [weak self] in
-                            guard let self, self.isGenerationCurrent(generation) else { return }
-                            self.attemptRestoreUnavailableTarget(path: path, generation: generation, controller: controller)
+                    case .failed(let probeError):
+                        // Preserve permission denials, timeouts, and I/O errors instead of misreporting them
+                        // as a missing file, while keeping retry available on transient timeouts (Q22-49).
+                        let isTimeout = (probeError.domain == NSPOSIXErrorDomain && probeError.code == Int(ETIMEDOUT))
+                        if !isTimeout {
+                            self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
                         }
-                        let chooseAnother: () -> Void = { [weak self] in
-                            self?.clearLastOpenedFile(ifMatchingPath: path)
-                            controller.openDocument(nil)
-                        }
-                        let dismiss: () -> Void = { [weak self] in
-                            self?.clearLastOpenedFile(ifMatchingPath: path)
-                        }
-                        if let hook = self.unavailablePresenterForTesting {
-                            hook(incident, fileURL, retry, chooseAnother, dismiss)
-                        } else {
-                            self.presentUnavailableRecoveryAlert(
-                                incident: incident,
-                                retry: retry,
-                                chooseAnother: chooseAnother,
-                                dismiss: dismiss
-                            )
-                        }
-                    }
-
-                case .failed(let probeError):
-                    // Preserve permission denials, timeouts, and I/O errors instead of misreporting them
-                    // as a missing file, while keeping retry available on transient timeouts (Q22-49).
-                    let isTimeout = (probeError.domain == NSPOSIXErrorDomain && probeError.code == Int(ETIMEDOUT))
-                    if !isTimeout {
-                        self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
-                    }
-                    DocumentOpenSupport.captureOpenFailureAsync(probeError, for: fileURL) { [weak self] incident in
-                        guard let self,
-                              self.isGenerationCurrent(generation),
-                              LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-                        if isTimeout {
-                            let retry: () -> Void = { [weak self] in
-                                guard let self, self.isGenerationCurrent(generation) else { return }
-                                self.attemptRestoreUnavailableTarget(path: path, generation: generation, controller: controller)
-                            }
-                            let chooseAnother: () -> Void = { [weak self] in
-                                self?.clearLastOpenedFile(ifMatchingPath: path)
-                                controller.openDocument(nil)
-                            }
-                            let dismiss: () -> Void = { [weak self] in
-                                self?.clearLastOpenedFile(ifMatchingPath: path)
-                            }
-                            if let hook = self.unavailablePresenterForTesting {
-                                hook(incident, fileURL, retry, chooseAnother, dismiss)
-                            } else {
-                                self.presentUnavailableRecoveryAlert(
-                                    incident: incident,
-                                    retry: retry,
-                                    chooseAnother: chooseAnother,
-                                    dismiss: dismiss
-                                )
-                            }
-                        } else {
-                            self.presentRestorationFailureIfCurrent(
-                                incident: incident,
-                                targetURL: fileURL,
-                                generation: generation,
-                                controller: controller
-                            )
-                        }
-                    }
-
-                case .available:
-                    DocumentOpenSupport.resolveForOpeningAsync(fileURL) { [weak self] result in
-                        guard let self,
-                              self.isGenerationCurrent(generation),
-                              LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-                        switch result {
-                        case .failure(let error):
-                            let nsError = error as NSError
-                            let isTimeout = (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ETIMEDOUT))
-                            if isTimeout {
-                                // Q29-16: Route second-step resolution timeouts through the same
-                                // generation-checked unavailable-target recovery as probe timeouts,
-                                // retaining the saved path until explicit abandonment.
-                                os_log("Timed out resolving the previous document after the update", log: Self.logger, type: .error)
-                                DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
-                                    guard let self,
-                                          self.isGenerationCurrent(generation),
-                                          LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+                        DocumentOpenSupport.captureOpenFailureAsync(probeError, for: fileURL) { [weak self] incident in
+                            guard let self else { return }
+                            self.verifyRestorationEnabledAsync(expectedGeneration: generation) { [weak self] in
+                                guard let self else { return }
+                                if isTimeout {
                                     let retry: () -> Void = { [weak self] in
                                         guard let self, self.isGenerationCurrent(generation) else { return }
                                         self.attemptRestoreUnavailableTarget(path: path, generation: generation, controller: controller)
@@ -577,12 +605,8 @@ public class UpdateRestorationManager {
                                             dismiss: dismiss
                                         )
                                     }
-                                }
-                            } else {
-                                os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
-                                self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
-                                DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
-                                    self?.presentRestorationFailureIfCurrent(
+                                } else {
+                                    self.presentRestorationFailureIfCurrent(
                                         incident: incident,
                                         targetURL: fileURL,
                                         generation: generation,
@@ -590,25 +614,83 @@ public class UpdateRestorationManager {
                                     )
                                 }
                             }
-                        case .success(let resolvedURL):
-                            controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
-                                DispatchQueue.main.async { [weak self] in
-                                    guard let self,
-                                          self.isGenerationCurrent(generation),
-                                          LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-                                    if let error {
-                                        os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
+                        }
+
+                    case .available:
+                        DocumentOpenSupport.resolveForOpeningAsync(fileURL) { [weak self] result in
+                            guard let self else { return }
+                            self.verifyRestorationEnabledAsync(expectedGeneration: generation) { [weak self] in
+                                guard let self else { return }
+                                switch result {
+                                case .failure(let error):
+                                    let nsError = error as NSError
+                                    let isTimeout = (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ETIMEDOUT))
+                                    if isTimeout {
+                                        // Q29-16: Route second-step resolution timeouts through the same
+                                        // generation-checked unavailable-target recovery as probe timeouts,
+                                        // retaining the saved path until explicit abandonment.
+                                        os_log("Timed out resolving the previous document after the update", log: Self.logger, type: .error)
+                                        DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
+                                            guard let self else { return }
+                                            self.verifyRestorationEnabledAsync(expectedGeneration: generation) { [weak self] in
+                                                guard let self else { return }
+                                                let retry: () -> Void = { [weak self] in
+                                                    guard let self, self.isGenerationCurrent(generation) else { return }
+                                                    self.attemptRestoreUnavailableTarget(path: path, generation: generation, controller: controller)
+                                                }
+                                                let chooseAnother: () -> Void = { [weak self] in
+                                                    self?.clearLastOpenedFile(ifMatchingPath: path)
+                                                    controller.openDocument(nil)
+                                                }
+                                                let dismiss: () -> Void = { [weak self] in
+                                                    self?.clearLastOpenedFile(ifMatchingPath: path)
+                                                }
+                                                if let hook = self.unavailablePresenterForTesting {
+                                                    hook(incident, fileURL, retry, chooseAnother, dismiss)
+                                                } else {
+                                                    self.presentUnavailableRecoveryAlert(
+                                                        incident: incident,
+                                                        retry: retry,
+                                                        chooseAnother: chooseAnother,
+                                                        dismiss: dismiss
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
                                         self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
-                                        DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { [weak self] incident in
+                                        DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
                                             self?.presentRestorationFailureIfCurrent(
                                                 incident: incident,
-                                                targetURL: resolvedURL,
+                                                targetURL: fileURL,
                                                 generation: generation,
                                                 controller: controller
                                             )
                                         }
-                                    } else {
-                                        os_log("Reopened the previous document after the update", log: Self.logger, type: .info)
+                                    }
+                                case .success(let resolvedURL):
+                                    controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                                        DispatchQueue.main.async { [weak self] in
+                                            guard let self else { return }
+                                            self.verifyRestorationEnabledAsync(expectedGeneration: generation) { [weak self] in
+                                                guard let self else { return }
+                                                if let error {
+                                                    os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
+                                                    self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
+                                                    DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { [weak self] incident in
+                                                        self?.presentRestorationFailureIfCurrent(
+                                                            incident: incident,
+                                                            targetURL: resolvedURL,
+                                                            generation: generation,
+                                                            controller: controller
+                                                        )
+                                                    }
+                                                } else {
+                                                    os_log("Reopened the previous document after the update", log: Self.logger, type: .info)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -708,16 +790,17 @@ public class UpdateRestorationManager {
         generation: UInt64,
         controller: DocumentOpening
     ) {
-        guard isGenerationCurrent(generation),
-              LaunchDocumentRestoration.isEnabled(in: store) else { return }
-        if let hook = restorationFailurePresenterForTesting {
-            hook(incident, targetURL)
-            return
+        verifyRestorationEnabledAsync(expectedGeneration: generation) { [weak self] in
+            guard let self, self.isGenerationCurrent(generation) else { return }
+            if let hook = self.restorationFailurePresenterForTesting {
+                hook(incident, targetURL)
+                return
+            }
+            let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: targetURL) {
+                controller.openDocument(nil)
+            }
+            ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
         }
-        let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: targetURL) {
-            controller.openDocument(nil)
-        }
-        ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
     }
 
     private func presentUnavailableRecoveryAlert(
@@ -823,6 +906,9 @@ public class UpdateRestorationManager {
             // Read restoration fields and verify preference-daemon durability BEFORE clearing
             // `pendingUpdateKey` so a timeout or failed sync leaves the marker intact (R52 F-03).
             let enabled = LaunchDocumentRestoration.isEnabled(in: self.store)
+            self.lock.lock()
+            self.cachedRestorationEnabled = enabled
+            self.lock.unlock()
             let path = self.store.string(forKey: self.lastOpenedFileKey)
             let syncOK = customSync?() ?? self.store.synchronize()
             guard syncOK else {
@@ -897,14 +983,18 @@ public class UpdateRestorationManager {
             self.pendingConsumptionOutcomeForTesting?(outcome)
             guard case .scheduled(let path) = outcome else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self,
-                      self.isGenerationCurrent(expectedGeneration),
-                      LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-                self.attemptRestoreUnavailableTarget(
-                    path: path,
-                    generation: expectedGeneration,
-                    controller: controller
-                )
+                guard let self, self.isGenerationCurrent(expectedGeneration) else { return }
+                // R54 Q-04: Never re-read `UserDefaults` synchronously on the main thread after
+                // bounded background consumption; re-verify off-main with fallback to the already
+                // verified cached value before restoring the target.
+                self.verifyRestorationEnabledAsync(expectedGeneration: expectedGeneration, fallback: true) { [weak self] in
+                    guard let self, self.isGenerationCurrent(expectedGeneration) else { return }
+                    self.attemptRestoreUnavailableTarget(
+                        path: path,
+                        generation: expectedGeneration,
+                        controller: controller
+                    )
+                }
             }
         }
     }

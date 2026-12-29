@@ -509,8 +509,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         private let maxTotalSlots: Int
         private let maxPerPathSlots: Int
         private let maxStalledTotal: Int
+        private let maxReserveStalled = 1
         private var totalActive = 0
         private var reserveActive = 0
+        private var reserveStalled = 0
         private var totalStalled = 0
         private var activeByPath: [String: Int] = [:]
         private var stalledByPath: [String: Int] = [:]
@@ -529,9 +531,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             if totalActive < maxTotalSlots && totalStalled < maxStalledTotal {
                 return (true, false)
             }
-            // R53 Q-06: Even if the stalled quarantine is saturated, reserve one serialized
-            // healthy lane for unrelated paths that have no active or stalled worker.
-            if totalStalled >= maxStalledTotal && reserveActive == 0 {
+            // R53 Q-06 & R54 Q-01: Keep one serialized healthy reserve lane open for unrelated
+            // paths when the stalled quarantine is saturated, while enforcing a hard
+            // `maxReserveStalled = 1` cap so repeated reserve timeouts cannot grow physical reads.
+            if totalStalled >= maxStalledTotal && reserveActive == 0 && reserveStalled < maxReserveStalled {
                 return (true, true)
             }
             return (false, false)
@@ -569,6 +572,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 token.state = .retiredStalled
                 if token.isReserve {
                     reserveActive = max(0, reserveActive - 1)
+                    reserveStalled += 1
                 } else {
                     totalActive = max(0, totalActive - 1)
                 }
@@ -616,6 +620,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 token.state = .released
                 if token.isReserve {
                     reserveActive = max(0, reserveActive - 1)
+                    reserveStalled += 1
                 } else {
                     totalActive = max(0, totalActive - 1)
                 }
@@ -629,6 +634,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             case .retiredStalled:
                 token.state = .released
                 totalStalled = max(0, totalStalled - 1)
+                if token.isReserve {
+                    reserveStalled = max(0, reserveStalled - 1)
+                }
                 let rem = (stalledByPath[token.pathKey] ?? 1) - 1
                 if rem <= 0 {
                     stalledByPath.removeValue(forKey: token.pathKey)
@@ -851,7 +859,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     // repeated timeouts against a stalled volume cannot accumulate unbounded blocked workers,
     // while allowing healthy overlapping reloads (or retries right after an unblocked scan exits)
     // to acquire capacity cleanly without spurious ETIMEDOUT notices.
-    private final class PhysicalImageAnalysisLimiter: @unchecked Sendable {
+    internal final class PhysicalImageAnalysisLimiter: @unchecked Sendable {
         static let shared = PhysicalImageAnalysisLimiter()
 
         private struct ActiveSlot {
@@ -874,6 +882,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         private let lock = NSLock()
         private var activeSlots: [UUID: ActiveSlot] = [:]
         private var reserveSlot: ActiveSlot?
+        private var reserveStalledCount = 0
+        private let maxReserveStalled = 1
         private var stalledSlots: [UUID: ActiveSlot] = [:]
         private var activeByPath: [String: Int] = [:]
         private var stalledByPath: [String: Int] = [:]
@@ -894,9 +904,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 activeByPath[pathKey, default: 0] += 1
                 return token
             }
-            // R53 Q-07: Keep one serialized healthy reserve lane open for unrelated paths even
-            // when the stalled quarantine is saturated so timed-out scans never block healthy docs.
-            if stalledSlots.count >= maxStalled && reserveSlot == nil {
+            // R53 Q-07 & R54 Q-01: Keep one serialized healthy reserve lane open for unrelated
+            // paths when the stalled quarantine is saturated, while capping timed-out reserve
+            // workers at `maxReserveStalled = 1` so physical workers remain strictly bounded.
+            if stalledSlots.count >= maxStalled && reserveSlot == nil && reserveStalledCount < maxReserveStalled {
                 let token = UUID()
                 reserveSlot = ActiveSlot(token: token, pathKey: pathKey, isReserve: true)
                 activeByPath[pathKey, default: 0] += 1
@@ -948,6 +959,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 retiredSlot = slot
             } else if let r = reserveSlot, r.token == token {
                 reserveSlot = nil
+                reserveStalledCount += 1
                 retiredSlot = r
             }
             if let slot = retiredSlot {
@@ -994,6 +1006,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
                 granted = drainWaitersLocked()
             } else if let slot = stalledSlots.removeValue(forKey: token) {
+                if slot.isReserve {
+                    reserveStalledCount = max(0, reserveStalledCount - 1)
+                }
                 let rem = stalledByPath[slot.pathKey, default: 0] - 1
                 if rem <= 0 {
                     stalledByPath.removeValue(forKey: slot.pathKey)
@@ -4203,12 +4218,50 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
 
-    /// Resolve System from the global macOS preference, not Quick Look's host window.
+    /// Resolve System from the cached off-main global macOS preference, never blocking the main
+    /// thread on synchronous `UserDefaults.standard` I/O (R54 Q-02).
     private func currentThemeString() -> String {
         Self.resolvedTheme(
             mode: effectiveAppearanceMode,
-            systemInterfaceStyle: UserDefaults.standard.string(forKey: "AppleInterfaceStyle")
+            systemInterfaceStyle: appearancePreferences.cachedSystemInterfaceStyle
         )
+    }
+
+    private var appliedReadingSnapshotDocGen: Int = -1
+    private var userInteractedReadingDocGen: Int = -1
+    private var renderStartUserZoomRevisionForReading: UInt64 = 0
+    internal var readingRestoreAppliedForTesting: ((ReadingSnapshot) -> Void)?
+
+    @objc private func readingJourneyDidChange(_ notification: Notification) {
+        // R54 Q-03: If deferred ReadingJourneyStore hydration finishes after the first Quick Look
+        // render already submitted without a saved snapshot, restore the saved position/zoom once
+        // for the current document ONLY when the user has not manually scrolled or zoomed.
+        guard isWebViewLoaded,
+              hasCommittedUsableRenderForCurrentDocument,
+              !showsTailWindow,
+              !followState.enabled,
+              appliedReadingSnapshotDocGen != documentGeneration,
+              userInteractedReadingDocGen != documentGeneration,
+              let activeWebView = webView,
+              activeWebView.userZoomRevision == renderStartUserZoomRevisionForReading,
+              let path = committedDocumentCanonicalPath ?? currentDocumentCanonicalPath,
+              let snapshot = ReadingJourneyStore.shared.state(canonicalPath: path) else {
+            return
+        }
+        appliedReadingSnapshotDocGen = documentGeneration
+        let capturedZoomRev = renderStartUserZoomRevisionForReading
+        if let hook = readingRestoreAppliedForTesting {
+            hook(snapshot)
+        } else {
+            activeWebView.callAsyncJavaScript(
+                "window.closeDiagramFocus?.();window.restoreReadingState?.(state)",
+                arguments: ["state": snapshot.object],
+                in: nil,
+                in: .page,
+                completionHandler: nil
+            )
+            activeWebView.adoptRenderSnapshotZoom(CGFloat(snapshot.zoom), capturedUserZoomRevision: capturedZoomRev)
+        }
     }
 
     /// 调用 JS window.updateTheme()，不重新渲染文档（避免 DOM 重建）
@@ -4645,7 +4698,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if let canonicalPath, !showsTailWindow && !followState.enabled {
             sourceOptionsObject.merge(ReadingJourneyBridge.options(canonicalPath: canonicalPath)) { _, new in new }
         }
-        if sourceOptionsObject["readingState"] == nil {
+        if sourceOptionsObject["readingState"] != nil {
+            appliedReadingSnapshotDocGen = capturedDocGen
+        } else {
+            renderStartUserZoomRevisionForReading = webView?.userZoomRevision ?? 0
             // Pass validated Quick Look global/current zoom directly in render options so
             // `beginReadingRender` cancelling an unexecuted RAF never drops zoom back to 100% (Q15-06).
             let desiredZoomCG = pendingZoomToApplyAfterHandshake
@@ -6433,7 +6489,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             if isAutomaticFollowTail {
                 finalOptions["followAutomaticUpdate"] = true
             }
-            if finalOptions["readingState"] == nil {
+            if finalOptions["readingState"] != nil {
+                self.appliedReadingSnapshotDocGen = capturedDocGen
+            } else {
+                self.renderStartUserZoomRevisionForReading = currentWebView.userZoomRevision
                 // Forward Quick Look's validated zoom in render options so a fresh document render
                 // cancelling a queued RAF never drops saved zoom back to 100% (Q15-06).
                 let desiredZoomCG = self.pendingZoomToApplyAfterHandshake
@@ -7803,6 +7862,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         if message.name == "readingJourney" {
+            userInteractedReadingDocGen = documentGeneration
             ReadingJourneyBridge.handle(
                 message,
                 url: currentURL,
@@ -8249,6 +8309,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             name: NSWindow.didExitFullScreenNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(readingJourneyDidChange),
+            name: ReadingJourneyStore.changed,
+            object: nil
+        )
         DistributedNotificationCenter.default().addObserver(
             self,
             selector: #selector(systemAppearanceDidChange),
@@ -8389,10 +8455,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     @objc private func systemAppearanceDidChange(_ notification: Notification) {
         guard effectiveAppearanceMode == .system else { return }
-        applySelectedAppearanceToView()
-        applyThemeToWebView()
-        updateThemeButtonState()
-        os_log("🌓 [systemAppearance] Applied global macOS appearance", log: logger, type: .default)
+        appearancePreferences.refreshSystemInterfaceStyleAsync { [weak self] _ in
+            guard let self, self.effectiveAppearanceMode == .system else { return }
+            self.applySelectedAppearanceToView()
+            self.applyThemeToWebView()
+            self.updateThemeButtonState()
+            os_log("🌓 [systemAppearance] Applied global macOS appearance", log: self.logger, type: .default)
+        }
     }
 
     private func setFullScreenTransition(

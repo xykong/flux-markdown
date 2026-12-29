@@ -16,10 +16,12 @@ final class LocalSchemePhysicalReadPool {
     private final class SlotToken {
         let handlerGenKey: HandlerGenerationKey
         let canonicalPath: String
+        let isReserve: Bool
         var state: SlotState = .active
-        init(handlerGenKey: HandlerGenerationKey, canonicalPath: String) {
+        init(handlerGenKey: HandlerGenerationKey, canonicalPath: String, isReserve: Bool) {
             self.handlerGenKey = handlerGenKey
             self.canonicalPath = canonicalPath
+            self.isReserve = isReserve
         }
     }
 
@@ -39,9 +41,13 @@ final class LocalSchemePhysicalReadPool {
     private let lock = NSLock()
     private let maxConcurrent: Int
     private let maxStalledTotal: Int
+    private let maxReserveStalled = 1
     private var activeCount = 0
+    private var reserveActiveCount = 0
+    private var reserveStalledCount = 0
     private var stalledCount = 0
     private var activeByHandlerGen: [HandlerGenerationKey: Int] = [:]
+    private var stalledByHandlerGen: [HandlerGenerationKey: Int] = [:]
     private var stalledByPath: [String: Int] = [:]
     private var tokensByGroup: [UUID: SlotToken] = [:]
     private var pending: [PendingRead] = []
@@ -55,21 +61,28 @@ final class LocalSchemePhysicalReadPool {
         if stalledCount < maxStalledTotal && activeCount < maxConcurrent {
             activeCount += 1
             activeByHandlerGen[handlerGenKey, default: 0] += 1
-            tokensByGroup[groupID] = SlotToken(handlerGenKey: handlerGenKey, canonicalPath: canonicalPath)
+            tokensByGroup[groupID] = SlotToken(handlerGenKey: handlerGenKey, canonicalPath: canonicalPath, isReserve: false)
             return true
         }
         // Keep one reserve lane (active ceiling = maxConcurrent + 1 = 5) for a handler/generation
-        // with no currently active read, rejecting already-stalled paths once quarantine is full
-        // so rebuilt handlers against a hung volume cannot accumulate unbounded workers while
-        // healthy unrelated documents continue loading immediately (R45 F-05, R52 Q-02, R53 Q-05).
+        // with no currently active read, while enforcing a hard reserve-stalled ceiling
+        // (`maxReserveStalled = 1`) and rejecting already-stalled paths/generations once the
+        // stalled quarantine is saturated so repeated reserve timeouts never grow physical workers
+        // without bound while healthy unrelated documents load immediately (R45 F-05, R52 Q-02, R53 Q-05, R54 Q-01).
         let absoluteCeiling = maxConcurrent + 1
-        if (activeByHandlerGen[handlerGenKey] ?? 0) == 0 && activeCount < absoluteCeiling {
-            if stalledCount >= maxStalledTotal && (stalledByPath[canonicalPath] ?? 0) > 0 {
-                return false
+        if (activeByHandlerGen[handlerGenKey] ?? 0) == 0
+            && activeCount < absoluteCeiling
+            && reserveActiveCount == 0
+            && reserveStalledCount < maxReserveStalled {
+            if stalledCount >= maxStalledTotal {
+                if (stalledByPath[canonicalPath] ?? 0) > 0 || (stalledByHandlerGen[handlerGenKey] ?? 0) > 0 {
+                    return false
+                }
             }
             activeCount += 1
+            reserveActiveCount += 1
             activeByHandlerGen[handlerGenKey, default: 0] += 1
-            tokensByGroup[groupID] = SlotToken(handlerGenKey: handlerGenKey, canonicalPath: canonicalPath)
+            tokensByGroup[groupID] = SlotToken(handlerGenKey: handlerGenKey, canonicalPath: canonicalPath, isReserve: true)
             return true
         }
         return false
@@ -126,6 +139,9 @@ final class LocalSchemePhysicalReadPool {
             case .active:
                 token.state = .finished
                 activeCount = max(0, activeCount - 1)
+                if token.isReserve {
+                    reserveActiveCount = max(0, reserveActiveCount - 1)
+                }
                 let rem = (activeByHandlerGen[token.handlerGenKey] ?? 1) - 1
                 if rem <= 0 {
                     activeByHandlerGen.removeValue(forKey: token.handlerGenKey)
@@ -135,6 +151,15 @@ final class LocalSchemePhysicalReadPool {
             case .retiredStalled:
                 token.state = .finished
                 stalledCount = max(0, stalledCount - 1)
+                if token.isReserve {
+                    reserveStalledCount = max(0, reserveStalledCount - 1)
+                }
+                let remGen = (stalledByHandlerGen[token.handlerGenKey] ?? 1) - 1
+                if remGen <= 0 {
+                    stalledByHandlerGen.removeValue(forKey: token.handlerGenKey)
+                } else {
+                    stalledByHandlerGen[token.handlerGenKey] = remGen
+                }
                 let rem = (stalledByPath[token.canonicalPath] ?? 1) - 1
                 if rem <= 0 {
                     stalledByPath.removeValue(forKey: token.canonicalPath)
@@ -168,6 +193,10 @@ final class LocalSchemePhysicalReadPool {
         guard let token = tokensByGroup[groupID], token.state == .active else { return }
         token.state = .retiredStalled
         activeCount = max(0, activeCount - 1)
+        if token.isReserve {
+            reserveActiveCount = max(0, reserveActiveCount - 1)
+            reserveStalledCount += 1
+        }
         let rem = (activeByHandlerGen[token.handlerGenKey] ?? 1) - 1
         if rem <= 0 {
             activeByHandlerGen.removeValue(forKey: token.handlerGenKey)
@@ -175,6 +204,7 @@ final class LocalSchemePhysicalReadPool {
             activeByHandlerGen[token.handlerGenKey] = rem
         }
         stalledCount += 1
+        stalledByHandlerGen[token.handlerGenKey, default: 0] += 1
         stalledByPath[token.canonicalPath, default: 0] += 1
     }
 
