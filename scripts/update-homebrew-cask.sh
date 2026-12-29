@@ -537,14 +537,15 @@ if rec.get("new_commit") == cur_head_oid and isinstance(rec.get("entries"), dict
 PY_RECONCILE_HB_SYNC
 }
 
-# B29-09: Conditionally retire $PENDING_MANUAL_FILE ONLY when its live (dev:ino, sha256) still
-# matches the exact handoff snapshot processed under the tap lock!
+# B29-09 & R61 B-F06: Conditionally retire $PENDING_MANUAL_FILE ONLY when its live (dev:ino, sha256)
+# still matches the exact handoff snapshot processed under the tap lock, and NEVER report success
+# when an I/O or rename error leaves the exact owned handoff file behind!
 remove_pending_manual_if_unchanged() {
     local expected_dev_ino="${PENDING_MANUAL_DEV_INO:-}"
     local expected_sha="${PENDING_MANUAL_SHA256:-}"
     [ -n "$expected_dev_ino" ] && [ -n "$expected_sha" ] || return 0
     python3 - "$PENDING_MANUAL_FILE" "$expected_dev_ino" "$expected_sha" <<'PY_RM_PENDING_COND'
-import ctypes, hashlib, os, sys, tempfile
+import ctypes, errno, hashlib, os, sys, tempfile
 from pathlib import Path
 
 p = Path(sys.argv[1])
@@ -555,21 +556,66 @@ if not os.path.lexists(p) or p.is_symlink() or not p.is_file():
 _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 _libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
 _libc.renameatx_np.restype = ctypes.c_int
-def _excl(src: str, dst: str) -> bool:
-    return _libc.renameatx_np(-2, os.fsencode(src), -2, os.fsencode(dst), 0x00000004) == 0
+
+def _excl_errno(src: str, dst: str) -> int:
+    ctypes.set_errno(0)
+    rc = _libc.renameatx_np(-2, os.fsencode(src), -2, os.fsencode(dst), 0x00000004)
+    if rc == 0:
+        return 0
+    return ctypes.get_errno() or errno.EIO
+
+def _fsync_dir_local(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 
 qdir = Path(tempfile.mkdtemp(prefix=".flux-pending-rm.", dir=str(p.parent)))
 qfile = qdir / p.name
 try:
-    if not _excl(str(p), str(qfile)):
-        raise SystemExit(0)
+    mv_err = _excl_errno(str(p), str(qfile))
+    if mv_err != 0:
+        if mv_err == errno.ENOENT and not os.path.lexists(p):
+            raise SystemExit(0)
+        if not os.path.lexists(p):
+            raise SystemExit(0)
+        if p.is_symlink() or not p.is_file():
+            raise SystemExit(0)
+        try:
+            st_live = os.lstat(p)
+            live_id = f"{st_live.st_dev}:{st_live.st_ino}"
+            live_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError as inspect_err:
+            sys.stderr.write(
+                f"❌ Remote Homebrew tap is verified, but retiring processed handoff {p} failed "
+                f"({os.strerror(mv_err)}) and its live state could not be verified ({inspect_err}); "
+                f"handoff cleanup is still pending — retry --resume.\n"
+            )
+            raise SystemExit(1)
+        if live_id != exp_id or live_sha != exp_sha:
+            raise SystemExit(0)
+        sys.stderr.write(
+            f"❌ Remote Homebrew tap is verified, but retiring processed handoff {p} failed "
+            f"({os.strerror(mv_err)}); the processed handoff remains on disk — retry --resume "
+            f"to finish cleanup without committing or pushing again.\n"
+        )
+        raise SystemExit(1)
     st = os.lstat(qfile)
     got_id = f"{st.st_dev}:{st.st_ino}"
     got_sha = hashlib.sha256(qfile.read_bytes()).hexdigest()
     if got_id == exp_id and got_sha == exp_sha:
-        qfile.unlink(missing_ok=True)
+        try:
+            qfile.unlink(missing_ok=True)
+            _fsync_dir_local(p.parent)
+        except OSError as rm_err:
+            sys.stderr.write(
+                f"❌ Remote Homebrew tap is verified, but final removal of quarantined handoff {qfile} "
+                f"failed ({rm_err}); cleanup pending.\n"
+            )
+            raise SystemExit(1)
     else:
-        if not _excl(str(qfile), str(p)):
+        if _excl_errno(str(qfile), str(p)) != 0:
             sys.stderr.write(
                 f"⚠️  Pending handoff {p} changed concurrently; preserved replacement at {qfile}.\n"
             )

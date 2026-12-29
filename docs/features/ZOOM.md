@@ -141,9 +141,9 @@ log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
 Note that `log stream` only monitors real-time logs — it does not open Finder or start a QuickLook preview. Run `open -R Tests/fixtures/zoom-test.md` and press `Space` in Finder separately.
 
 Look for these log messages:
-- `readingZoom in` / `readingZoom out` / `readingZoom reset` - Native zoom step triggered
-- `performKeyEquivalent called` - Event intercepted before system
-- `handleKeyDownEvent` - Event being processed
+- `readingZoom in` / `readingZoom out` / `readingZoom reset` - Native zoom step applied
+- `Zoom In triggered` / `Zoom Out triggered` / `Reset Zoom triggered` - Keyboard zoom action handled by `PreviewViewController`
+- `performKeyEquivalent handled the event` - Emitted only when `performKeyEquivalent` consumes the key event directly
 
 ### Expected Behavior
 

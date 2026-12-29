@@ -653,6 +653,7 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
     mkdirSync(commonLockDir, { recursive: true, mode: 0o700 });
   }
   const latestLockPath = resolve(commonLockDir, `flux-bench-lock-${prefix}-${lockHash}.lock`);
+  const reclaimGuardPath = resolve(commonLockDir, `.flux-bench-reclaim-${prefix}-${lockHash}.guard`);
   const doLockOpen = ioHooks.lockOpenSync || openSync;
   const doLockWrite = ioHooks.lockWriteSync || writeSync;
   const doLockFsync = ioHooks.lockFsyncSync || fsyncSync;
@@ -698,6 +699,28 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
     doLockClose(closeLfd);
     const stagedLockStat = doLockLstat(tmpLockPath);
 
+    const isStaleLockFile = (lockFilePath) => {
+      const stBefore = doLockLstat(lockFilePath);
+      const rawOwner = String(doLockReadFile(lockFilePath, 'utf8')).trim();
+      const parsedPid = /^\d+$/.test(rawOwner) ? Number.parseInt(rawOwner, 10) : Number.NaN;
+      let canReclaim = false;
+      if (Number.isInteger(parsedPid) && parsedPid > 1) {
+        try {
+          doKill(parsedPid, 0);
+        } catch (killErr) {
+          if (killErr && killErr.code === 'ESRCH') {
+            canReclaim = true;
+          }
+        }
+      } else {
+        const ageMs = wallNow() - (stBefore.mtimeMs ?? 0);
+        if (ageMs >= emptyLockGraceMs) {
+          canReclaim = true;
+        }
+      }
+      return { stBefore, canReclaim };
+    };
+
     const lockDeadline = monoNow() + lockTimeoutMs;
     while (true) {
       try {
@@ -708,40 +731,89 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
         if (!lockErr || lockErr.code !== 'EEXIST') {
           throw lockErr;
         }
-        // Reclaim ONLY if owning PID is confirmed dead OR an empty/corrupt lock is older than grace;
-        // NEVER disturb an active owner, and ALWAYS enforce the monotonic deadline on EVERY retry!
+        // R61 B-F15: Serialize stale-lock inspection, unlink, and replacement under an atomic
+        // O_CREAT|O_EXCL reclaim guard so two concurrent processes inspecting the same dead lock
+        // can NEVER both reclaim and unlink the other's live lock!
         let unlinkedStale = false;
+        let acquiredViaGuard = false;
+        let guardHeld = false;
+        let guardOwnedStat = null;
         try {
-          const stBefore = doLockLstat(latestLockPath);
-          const rawOwner = String(doLockReadFile(latestLockPath, 'utf8')).trim();
-          const parsedPid = /^\d+$/.test(rawOwner) ? Number.parseInt(rawOwner, 10) : Number.NaN;
-          let canReclaim = false;
-          if (Number.isInteger(parsedPid) && parsedPid > 1) {
+          let gfd = null;
+          try {
+            gfd = doLockOpen(reclaimGuardPath, 'wx', 0o600);
             try {
-              doKill(parsedPid, 0);
-            } catch (killErr) {
-              if (killErr && killErr.code === 'ESRCH') {
-                canReclaim = true;
-              }
+              doLockWrite(gfd, pidBuf, 0, pidBuf.length);
+            } finally {
+              doLockClose(gfd);
+              gfd = null;
             }
-          } else {
-            const ageMs = wallNow() - (stBefore.mtimeMs ?? 0);
-            if (ageMs >= emptyLockGraceMs) {
-              canReclaim = true;
+            guardOwnedStat = doLockLstat(reclaimGuardPath);
+            guardHeld = true;
+          } catch (gErr) {
+            if (gfd !== null) {
+              try { doLockClose(gfd); } catch {}
+              gfd = null;
             }
-          }
-          if (canReclaim) {
-            const stCheck = doLockLstat(latestLockPath);
-            if (stCheck.dev === stBefore.dev && stCheck.ino === stBefore.ino) {
+            if (gErr && gErr.code === 'EEXIST') {
+              // Reclaim an abandoned guard only if its owner is dead/empty AND past grace!
               try {
-                doLockUnlink(latestLockPath);
+                const { stBefore: gst, canReclaim: guardStale } = isStaleLockFile(reclaimGuardPath);
+                const guardAgeMs = wallNow() - (gst.mtimeMs ?? 0);
+                if (guardStale && guardAgeMs >= Math.max(emptyLockGraceMs, 1000)) {
+                  const gstCheck = doLockLstat(reclaimGuardPath);
+                  if (gstCheck.dev === gst.dev && gstCheck.ino === gst.ino) {
+                    try { doLockUnlink(reclaimGuardPath); } catch {}
+                  }
+                }
+              } catch {}
+            }
+          }
+          if (guardHeld) {
+            try {
+              const { stBefore, canReclaim } = isStaleLockFile(latestLockPath);
+              if (canReclaim) {
+                const stCheck = doLockLstat(latestLockPath);
+                if (stCheck.dev === stBefore.dev && stCheck.ino === stBefore.ino) {
+                  try {
+                    doLockUnlink(latestLockPath);
+                    unlinkedStale = true;
+                  } catch {
+                    unlinkedStale = false;
+                  }
+                }
+              }
+              if (unlinkedStale) {
+                try {
+                  doLockLink(tmpLockPath, latestLockPath);
+                  lockOwnedStat = { dev: stagedLockStat.dev, ino: stagedLockStat.ino };
+                  acquiredViaGuard = true;
+                } catch (reLinkErr) {
+                  if (!reLinkErr || reLinkErr.code !== 'EEXIST') {
+                    throw reLinkErr;
+                  }
+                }
+              }
+            } catch (inspectErr) {
+              if (inspectErr && inspectErr.code === 'ENOENT') {
+                // Lock disappeared just before inspection; retry link immediately.
                 unlinkedStale = true;
-              } catch {
-                unlinkedStale = false;
               }
             }
           }
-        } catch {}
+        } finally {
+          if (guardHeld) {
+            try {
+              const curGuardSt = doLockLstat(reclaimGuardPath);
+              if (!guardOwnedStat || (curGuardSt.dev === guardOwnedStat.dev && curGuardSt.ino === guardOwnedStat.ino)) {
+                doLockUnlink(reclaimGuardPath);
+              }
+            } catch {}
+          }
+        }
+        if (acquiredViaGuard) {
+          break;
+        }
         const remainingMs = lockDeadline - monoNow();
         if (remainingMs <= 0) {
           throw new Error(`Timed out waiting for latest benchmark report lock ${latestLockPath}`);
@@ -845,8 +917,11 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
       let rollbackErr = null;
       let racePreservedCompeting = false;
       let preservedCompetingPath = null;
+      let preservedPriorBackupPath = null;
+      let preservedPriorBackupIdentity = null;
       try {
         let rbTmp = null;
+        let rbIdentity = null;
         if (hadPriorLatest && priorLatestBuf !== null) {
           rbTmp = resolve(resultsDir, `.${prefix}-latest-rb.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
           const rbFd = doOpen(rbTmp, 'wx', 0o644);
@@ -863,6 +938,12 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
             try { doUnlink(rbTmp); } catch {}
             throw rbCloseErr;
           }
+          try {
+            const rbSt = doLstat(rbTmp);
+            rbIdentity = { dev: rbSt.dev, ino: rbSt.ino, size: rbSt.size ?? priorLatestBuf.length };
+          } catch {
+            rbIdentity = { size: priorLatestBuf.length };
+          }
         }
 
         // Quarantine whatever currently occupies `latestPath` and verify its inode BEFORE restoring
@@ -871,10 +952,15 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
         try {
           doRename(latestPath, qPath);
         } catch (qRenameErr) {
-          if (rbTmp) { try { doUnlink(rbTmp); } catch {} }
           if (qRenameErr && qRenameErr.code === 'ENOENT') {
+            if (rbTmp) { try { doUnlink(rbTmp); } catch {} }
             racePreservedCompeting = true;
           } else {
+            // R61 B-F16: Preserve synced `rbTmp` on non-ENOENT quarantine rename failure!
+            if (rbTmp) {
+              preservedPriorBackupPath = rbTmp;
+              preservedPriorBackupIdentity = rbIdentity;
+            }
             throw qRenameErr;
           }
         }
@@ -899,21 +985,32 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
             }
             racePreservedCompeting = true;
           } else if (hadPriorLatest && rbTmp) {
+            // R61 B-F16: Preserve synced `rbTmp` on ANY non-EEXIST restoration failure or
+            // post-restore directory sync failure; unlink `rbTmp` ONLY after BOTH `doLink`
+            // AND `doFsyncDir(resultsDir)` succeed!
             try {
               doLink(rbTmp, latestPath);
             } catch (rbLinkErr) {
-              try { doUnlink(rbTmp); } catch {}
               try { doUnlink(qPath); } catch {}
               if (rbLinkErr && rbLinkErr.code === 'EEXIST') {
+                try { doUnlink(rbTmp); } catch {}
                 racePreservedCompeting = true;
               } else {
+                preservedPriorBackupPath = rbTmp;
+                preservedPriorBackupIdentity = rbIdentity;
                 throw rbLinkErr;
               }
             }
             if (!racePreservedCompeting) {
-              try { doUnlink(rbTmp); } catch {}
               try { doUnlink(qPath); } catch {}
-              doFsyncDir(resultsDir);
+              try {
+                doFsyncDir(resultsDir);
+              } catch (rbSyncErr) {
+                preservedPriorBackupPath = rbTmp;
+                preservedPriorBackupIdentity = rbIdentity;
+                throw rbSyncErr;
+              }
+              try { doUnlink(rbTmp); } catch {}
             }
           } else {
             try { doUnlink(qPath); } catch {}
@@ -939,14 +1036,21 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
           resultsDir,
           `.${prefix}-latest-rollback-unresolved.${process.pid}.${randomBytes(4).toString('hex')}.json`
         );
+        const unresolvedPayload = {
+          status: 'rollback-durability-unresolved',
+          latestPath,
+          hadPriorLatest,
+          primaryError: err?.message || String(err),
+          rollbackError: rollbackErr?.message || String(rollbackErr),
+        };
+        if (preservedPriorBackupPath) {
+          unresolvedPayload.preservedPriorBackupPath = preservedPriorBackupPath;
+          if (preservedPriorBackupIdentity) {
+            unresolvedPayload.preservedPriorBackupIdentity = preservedPriorBackupIdentity;
+          }
+        }
         const artifactBuf = Buffer.from(
-          JSON.stringify({
-            status: 'rollback-durability-unresolved',
-            latestPath,
-            hadPriorLatest,
-            primaryError: err?.message || String(err),
-            rollbackError: rollbackErr?.message || String(rollbackErr),
-          }, null, 2) + '\n',
+          JSON.stringify(unresolvedPayload, null, 2) + '\n',
           'utf8'
         );
         // R59 B-F22: Report artifact as retained ONLY after checked write, fsync, close, AND
@@ -1004,11 +1108,18 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
           detail = `unresolved rollback artifact unavailable (${artifactWriteErr?.message || String(artifactWriteErr)})`;
         }
         const unresolved = new Error(
-          `Latest report directory sync failed and rollback durability sync failed (${rbMsg}); ${detail}`
+          `Latest report directory sync failed and rollback durability sync failed (${rbMsg}); ${detail}` +
+          (preservedPriorBackupPath ? `; preserved prior report copy at ${preservedPriorBackupPath}` : '')
         );
         unresolved.code = err?.code || rollbackErr?.code || 'EIO';
         unresolved.unresolvedRollbackArtifact = reportedArtifactPath;
         unresolved.unresolvedRollbackArtifactDurabilityConfirmed = durabilityConfirmed;
+        if (preservedPriorBackupPath) {
+          unresolved.preservedPriorBackupPath = preservedPriorBackupPath;
+          if (preservedPriorBackupIdentity) {
+            unresolved.preservedPriorBackupIdentity = preservedPriorBackupIdentity;
+          }
+        }
         if (artifactWriteErr) unresolved.unresolvedRollbackArtifactError = artifactWriteErr;
         else if (artifactDirSyncErr) unresolved.unresolvedRollbackArtifactError = artifactDirSyncErr;
         unresolved.cause = err;

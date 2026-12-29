@@ -87,12 +87,31 @@ run_ql_bench() {
 }
 
 print_summary() {
+    local default_results_dir="$SCRIPT_DIR/results"
+    local ql_results_dir="${FLUX_QL_BENCH_RESULTS_DIR:-$default_results_dir}"
     echo ""
     echo "═══════════════════════════════════════════════════════════"
-    echo "  All benchmarks complete. Results in: $SCRIPT_DIR/results/"
+    if [ "$ql_results_dir" = "$default_results_dir" ]; then
+        echo "  All benchmarks complete. Results in: $default_results_dir/"
+    else
+        echo "  All benchmarks complete."
+        echo "  JS / Swift results dir: $default_results_dir"
+        echo "  QuickLook results dir:  $ql_results_dir"
+    fi
     echo "═══════════════════════════════════════════════════════════"
     echo "  Files:"
-    ls -lh "$SCRIPT_DIR/results/"*-latest.json 2>/dev/null | awk '{print "    " $NF}'
+    # R61 B-F19: Resolve each layer's effective output directory explicitly (including custom
+    # FLUX_QL_BENCH_RESULTS_DIR) and print full paths safely without `ls | awk` space truncation.
+    local path
+    for path in \
+        "$default_results_dir/js-bench-latest.json" \
+        "$default_results_dir/swift-bench-latest.json" \
+        "$ql_results_dir/ql-bench-latest.json"
+    do
+        if [ -f "$path" ]; then
+            printf '    %s\n' "$path"
+        fi
+    done
     echo ""
     echo "  To compare with a previous run:"
     echo "    python3 $SCRIPT_DIR/compare.py <before.json> <after.json>"

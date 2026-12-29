@@ -935,26 +935,44 @@ final class RenderBenchmarkTests: XCTestCase {
 
             afterRollbackOwnershipCheck?(latestURL)
 
-            // R56 F-02, R59 B-F22 & R60 B-F08: Quarantine live `latestURL`, verify its inode matches
-            // `placedStat`, restore previous latest exclusively via `Darwin.link` (or leave absent),
-            // and durably fsync resultsDir.
+            // R56 F-02, R59 B-F22, R60 B-F08 & R61 B-F16: Quarantine live `latestURL`, verify its
+            // inode matches `placedStat`, restore previous latest exclusively via `doLink` (or
+            // leave absent), and preserve the synced prior backup copy + record its path/identity
+            // whenever restoration or post-restore directory sync fails!
             var rollbackError: Error? = nil
             var racePreservedCompeting = false
             var preservedCompetingPath: String? = nil
+            var preservedPriorBackupPath: String? = nil
+            var preservedPriorBackupIdentity: [String: Any]? = nil
             do {
                 var rollbackTmp: URL? = nil
+                var rollbackIdentity: [String: Any]? = nil
                 if hadPriorLatest, let priorBytes = priorLatestBytes {
                     let rbURL = resultsDir.appendingPathComponent(".\(prefix)-latest-rb.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
                     try writeSyncedFileExclusively(at: rbURL, bytes: priorBytes)
                     rollbackTmp = rbURL
+                    var rbSt = stat()
+                    if Darwin.lstat(rbURL.path, &rbSt) == 0 {
+                        rollbackIdentity = [
+                            "dev": Int64(rbSt.st_dev),
+                            "ino": UInt64(rbSt.st_ino),
+                            "size": Int64(rbSt.st_size),
+                        ]
+                    } else {
+                        rollbackIdentity = ["size": priorBytes.count]
+                    }
                 }
                 let qURL = resultsDir.appendingPathComponent(".\(prefix)-latest-q.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
                 if Darwin.rename(latestURL.path, qURL.path) != 0 {
                     let qErr = errno
-                    if let rb = rollbackTmp { try? fm.removeItem(at: rb) }
                     if qErr == ENOENT {
+                        if let rb = rollbackTmp { try? fm.removeItem(at: rb) }
                         racePreservedCompeting = true
                     } else {
+                        if let rb = rollbackTmp {
+                            preservedPriorBackupPath = rb.path
+                            preservedPriorBackupIdentity = rollbackIdentity
+                        }
                         throw NSError(domain: NSPOSIXErrorDomain, code: Int(qErr))
                     }
                 }
@@ -964,7 +982,7 @@ final class RenderBenchmarkTests: XCTestCase {
                         && (qStat.st_dev == placedStat.st_dev && qStat.st_ino == placedStat.st_ino)
                     if !qMatches {
                         if let rb = rollbackTmp { try? fm.removeItem(at: rb) }
-                        if Darwin.link(qURL.path, latestURL.path) == 0 {
+                        if doLink(qURL.path, latestURL.path) == 0 {
                             try? fm.removeItem(at: qURL)
                             try? fsyncResultsDir()
                         } else {
@@ -972,19 +990,28 @@ final class RenderBenchmarkTests: XCTestCase {
                         }
                         racePreservedCompeting = true
                     } else if hadPriorLatest, let rb = rollbackTmp {
-                        if Darwin.link(rb.path, latestURL.path) != 0 {
+                        if doLink(rb.path, latestURL.path) != 0 {
                             let linkErr = errno
-                            try? fm.removeItem(at: rb)
                             try? fm.removeItem(at: qURL)
                             if linkErr == EEXIST {
+                                try? fm.removeItem(at: rb)
                                 racePreservedCompeting = true
                             } else {
+                                // R61 B-F16: Preserve synced `rb` on non-EEXIST restore failure!
+                                preservedPriorBackupPath = rb.path
+                                preservedPriorBackupIdentity = rollbackIdentity
                                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(linkErr))
                             }
                         } else {
-                            try? fm.removeItem(at: rb)
                             try? fm.removeItem(at: qURL)
-                            try fsyncResultsDir()
+                            do {
+                                try fsyncResultsDir()
+                            } catch {
+                                preservedPriorBackupPath = rb.path
+                                preservedPriorBackupIdentity = rollbackIdentity
+                                throw error
+                            }
+                            try? fm.removeItem(at: rb)
                         }
                     } else {
                         try? fm.removeItem(at: qURL)
@@ -1007,13 +1034,19 @@ final class RenderBenchmarkTests: XCTestCase {
             }
             if let rollbackError {
                 let artifactURL = resultsDir.appendingPathComponent(".\(prefix)-latest-rollback-unresolved.\(pid).\(UUID().uuidString.prefix(8).lowercased()).json")
-                let artifactDict: [String: Any] = [
+                var artifactDict: [String: Any] = [
                     "status": "rollback-durability-unresolved",
                     "latestPath": latestURL.path,
                     "hadPriorLatest": hadPriorLatest,
                     "primaryError": error.localizedDescription,
                     "rollbackError": rollbackError.localizedDescription,
                 ]
+                if let preservedPriorBackupPath {
+                    artifactDict["preservedPriorBackupPath"] = preservedPriorBackupPath
+                    if let preservedPriorBackupIdentity {
+                        artifactDict["preservedPriorBackupIdentity"] = preservedPriorBackupIdentity
+                    }
+                }
                 var artifactFileWritten = false
                 var artifactWriteErr: Error? = nil
                 var artifactDirSyncErr: Error? = nil
@@ -1034,6 +1067,12 @@ final class RenderBenchmarkTests: XCTestCase {
                     NSUnderlyingErrorKey: rollbackError,
                     "unresolvedRollbackArtifactDurabilityConfirmed": (artifactFileWritten && artifactDirSyncErr == nil),
                 ]
+                if let preservedPriorBackupPath {
+                    userInfo["preservedPriorBackupPath"] = preservedPriorBackupPath
+                    if let preservedPriorBackupIdentity {
+                        userInfo["preservedPriorBackupIdentity"] = preservedPriorBackupIdentity
+                    }
+                }
                 let detail: String
                 if artifactFileWritten && artifactDirSyncErr == nil {
                     userInfo["unresolvedRollbackArtifactPath"] = artifactURL.path
@@ -1047,7 +1086,8 @@ final class RenderBenchmarkTests: XCTestCase {
                     userInfo["unresolvedRollbackArtifactError"] = wErrDesc
                     detail = "unresolved rollback artifact unavailable (\(wErrDesc))"
                 }
-                userInfo[NSLocalizedDescriptionKey] = "Latest report directory sync failed and rollback durability sync failed (\(rollbackError.localizedDescription)); \(detail)"
+                let backupDetail = preservedPriorBackupPath.map { "; preserved prior report copy at \($0)" } ?? ""
+                userInfo[NSLocalizedDescriptionKey] = "Latest report directory sync failed and rollback durability sync failed (\(rollbackError.localizedDescription)); \(detail)\(backupDetail)"
                 throw NSError(domain: "Benchmark", code: 12, userInfo: userInfo)
             }
             throw error

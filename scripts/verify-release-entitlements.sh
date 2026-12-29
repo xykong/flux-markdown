@@ -221,10 +221,23 @@ for label, plist_path, expected_id, expected_exec in bundles:
         sys.exit(f"{label} declared CFBundleExecutable missing or symlinked: {exec_path}")
     if "FMDisplayVersion" in info:
         sys.exit(f"{label} contains development FMDisplayVersion marker; refusing release validation")
-    short_v = str(info.get("CFBundleShortVersionString") or "")
-    build_v = str(info.get("CFBundleVersion") or "")
-    if not re.fullmatch(r"\d+\.\d+\.\d+", short_v):
-        sys.exit(f"{label} invalid CFBundleShortVersionString: {short_v!r}")
+    # R61 B-F18: Require actual string plist types for BOTH CFBundleShortVersionString and
+    # CFBundleVersion across all 3 nested bundles (matching publish-release.sh / generate-appcast.sh)
+    # instead of silently coercing integers or booleans via str().
+    raw_short_v = info.get("CFBundleShortVersionString")
+    raw_build_v = info.get("CFBundleVersion")
+    if not isinstance(raw_short_v, str) or not re.fullmatch(r"\d+\.\d+\.\d+", raw_short_v):
+        sys.exit(
+            f"{label} invalid CFBundleShortVersionString (expected string MAJOR.MINOR.BUILD): "
+            f"{raw_short_v!r} ({type(raw_short_v).__name__})"
+        )
+    if not isinstance(raw_build_v, str):
+        sys.exit(
+            f"{label} invalid CFBundleVersion (expected string): "
+            f"{raw_build_v!r} ({type(raw_build_v).__name__})"
+        )
+    short_v = raw_short_v
+    build_v = raw_build_v
     expected_build = short_v.split(".")[2]
     if build_v != expected_build:
         sys.exit(f"{label} CFBundleVersion ({build_v!r}) does not match version build ({expected_build!r})")

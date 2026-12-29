@@ -6,7 +6,7 @@ Xcode 27 rejects the 11.0 target. Local `make app` detects this before invoking 
 
 Renderer checks: `npm ci`, `npm run typecheck`, `npm test -- --runInBand`, `npm run build` from web-renderer. `scripts/test-renderer-webkit.sh` then tests the actual bundle offline in WebKit, including native Typst fonts/WASM and diagram engines. Both CI renderer jobs build; the macOS jobs run real WebKit checks.
 
-`make app` uses incremental Xcode builds. Dependencies install with npm ci only when package.json/package-lock.json change or node_modules is missing. `make clean` explicitly cleans the native build. The renderer build uses a Vite HTML hook instead of macOS-specific sed.
+`make app` uses incremental Xcode builds. Make tracks renderer dependency freshness via the `web-renderer/node_modules/.dependencies-installed` stamp file (depending on `web-renderer/package.json` and `web-renderer/package-lock.json`), running `npm ci` whenever that stamp is missing or older than either manifest. Running `npm ci` directly inside `web-renderer/` leaves `.dependencies-installed` absent, so a subsequent `make app` or `make generate` will run `npm ci` again unless you install via `make build_renderer` / `make generate` (or create the stamp after a manual `npm ci`). `make clean` explicitly cleans the native build. The renderer build uses a Vite HTML hook instead of macOS-specific sed.
 
 ## Resource and export behavior
 

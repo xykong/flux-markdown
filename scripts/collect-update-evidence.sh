@@ -91,6 +91,7 @@ log_bin="${FLUX_LOG_BIN:-/usr/bin/log}"
 COLLECTOR_HAD_ERROR=0
 
 ACTIVE_CAPTURE_PID=""
+ACTIVE_CAPTURE_LABEL=""
 ACTIVE_CAPTURE_LAUNCHING=0
 DEFERRED_SIGNAL=""
 on_collector_signal() {
@@ -104,9 +105,19 @@ on_collector_signal() {
     return 0
   fi
   trap '' HUP INT TERM
+  local wait_rc=0
   if [ -n "${ACTIVE_CAPTURE_PID:-}" ]; then
     kill "-$sig" "$ACTIVE_CAPTURE_PID" 2>/dev/null || true
-    wait "$ACTIVE_CAPTURE_PID" 2>/dev/null || true
+    wait "$ACTIVE_CAPTURE_PID" 2>/dev/null || wait_rc=$?
+  fi
+  # R61 B-F13: Preserve unresolved process-group cleanup status (125) and record `unresolvedGroup=true`
+  # instead of discarding the supervisor wait status behind the ordinary signal exit code!
+  if [ "$wait_rc" -eq 125 ]; then
+    COLLECTOR_HAD_ERROR=1
+    if [ -n "${ACTIVE_CAPTURE_LABEL:-}" ] && [ -n "${output_dir:-}" ] && [ -d "${output_dir:-}" ]; then
+      printf '%s exit=125 timedOut=false truncated=false unresolvedGroup=true collectorError=true\n' "$ACTIVE_CAPTURE_LABEL" >> "$output_dir/checks.txt"
+    fi
+    exit 125
   fi
   exit $((128 + sig))
 }
@@ -124,6 +135,7 @@ capture() {
   # defer HUP/INT/TERM across BOTH the shell launch-to-PID window AND Perl fork so interrupting
   # evidence collection NEVER orphans the supervisor or diagnostic probe!
   DEFERRED_SIGNAL=""
+  ACTIVE_CAPTURE_LABEL="$label"
   ACTIVE_CAPTURE_LAUNCHING=1
   FLUX_EVIDENCE_LABEL="$label" /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
     my ($timeout_raw, $max_bytes_raw, $out_file, $meta_file, @cmd) = @ARGV;
@@ -311,6 +323,7 @@ capture() {
   fi
   wait "$ACTIVE_CAPTURE_PID" || perl_rc=$?
   ACTIVE_CAPTURE_PID=""
+  ACTIVE_CAPTURE_LABEL=""
   if [ "$perl_rc" -ge 128 ] && [ "$perl_rc" -le 159 ]; then
     exit "$perl_rc"
   fi

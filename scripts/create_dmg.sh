@@ -899,21 +899,23 @@ if digest_out:
     # run never overwrites a pending receipt-backed transaction!
     pass
 
-# Reconcile pre-existing destination publication intent unconditionally (even when dp is None, B27-09).
+# Reconcile pre-existing destination publication intent unconditionally (even when dp is None, B27-09 & R61 B-F04).
 if os.path.islink(pub_intent_candidate) or os.path.isdir(pub_intent_candidate):
     sys.exit(f"❌ Invalid existing DMG publication intent (symlink or directory): {pub_intent_candidate}")
 if pub_intent_candidate.is_file():
-    if dp is None:
-        sys.exit(
-            f"❌ Unresolved receipt-backed DMG publication intent exists at {pub_intent_candidate}; "
-            "re-run with FLUX_DMG_DIGEST_OUT to reconcile it before running standalone packaging."
-        )
     try:
         old_int = json.loads(pub_intent_candidate.read_text(encoding="utf-8"))
     except Exception as exc:
         sys.exit(f"❌ Unreadable prior DMG publication intent {pub_intent_candidate} ({exc}); refusing to overwrite.")
     if not isinstance(old_int, dict) or not isinstance(old_int.get("sha256"), str):
         sys.exit(f"❌ Malformed prior DMG publication intent {pub_intent_candidate}; refusing to overwrite.")
+    old_dp_raw = old_int.get("digest_path")
+    old_is_standalone = (old_dp_raw is None)
+    if dp is None and not old_is_standalone:
+        sys.exit(
+            f"❌ Unresolved receipt-backed DMG publication intent exists at {pub_intent_candidate}; "
+            "re-run with FLUX_DMG_DIGEST_OUT to reconcile it before running standalone packaging."
+        )
     old_sha = old_int["sha256"]
     old_size = old_int.get("size")
     old_prev = old_int.get("prev_backup")
@@ -923,8 +925,7 @@ if pub_intent_candidate.is_file():
     old_stg_path = old_int.get("staged_path")
     old_stg_dev = old_int.get("staged_dev")
     old_stg_ino = old_int.get("staged_ino")
-    old_dp_raw = old_int.get("digest_path")
-    old_dp = Path(old_dp_raw) if isinstance(old_dp_raw, str) and old_dp_raw else dp
+    old_dp = Path(old_dp_raw) if isinstance(old_dp_raw, str) and old_dp_raw else (None if old_is_standalone else dp)
 
     def _cleanup_verified_old_prev() -> tuple[bool, str]:
         """B30-18: Return `(True, '')` ONLY when any verified predecessor backup is absent or
@@ -966,15 +967,20 @@ if pub_intent_candidate.is_file():
         and dst_p.stat().st_size == old_size
         and _file_sha256(dst_p) == old_sha
     )
-    old_rec = _parse_dmg_digest_receipt(old_dp) if old_dp.is_file() and not old_dp.is_symlink() else None
+    old_rec = _parse_dmg_digest_receipt(old_dp) if (old_dp is not None and old_dp.is_file() and not old_dp.is_symlink()) else None
     live_dp_matches_old = (
-        isinstance(old_rec, dict)
+        not old_is_standalone
+        and isinstance(old_rec, dict)
         and old_rec.get("sha256") == old_sha
         and old_rec.get("size") == old_size
         and isinstance(old_rec.get("dmg_path"), str)
         and _same_target(_canonical_path(old_rec["dmg_path"]), _canonical_path(str(dst_p)))
     )
-    same_requested_receipt = _same_target(_canonical_path(str(old_dp)), _canonical_path(str(dp)))
+    same_requested_receipt = (
+        old_is_standalone and dp is None
+    ) or (
+        old_dp is not None and dp is not None and _same_target(_canonical_path(str(old_dp)), _canonical_path(str(dp)))
+    )
     # B35-15: Record and verify BOTH staged candidate DMG and staged receipt temporary file so
     # EVERY recoverable intent branch removes verified unused staged artifacts and empty private
     # staging directories before retiring the intent, while preserving any mismatched paths!
@@ -1042,10 +1048,9 @@ if pub_intent_candidate.is_file():
                 f"⚠️  Preserved mismatched staged artifact(s) during DMG intent recovery: {', '.join(mismatches)}\n"
             )
 
-    if live_dst_matches_old and live_dp_matches_old:
-        # R59 B-F05 & R60 B-F02: Ensure both DMG and receipt parent directories are durably synced
-        # BEFORE retiring the prior DMG backup and publication intent (recovering from any earlier
-        # `_DmgReceiptDirSyncError`). `old_dp` is already a Path (or None), never a str!
+    if live_dst_matches_old and (live_dp_matches_old or old_is_standalone):
+        # R59 B-F05, R60 B-F02 & R61 B-F04: Ensure both DMG and (if any) receipt parent directories
+        # are durably synced BEFORE retiring the prior DMG backup and publication intent.
         try:
             _fsync_dir(dst_p.parent)
             if old_dp is not None:
@@ -1070,32 +1075,33 @@ if pub_intent_candidate.is_file():
         pub_intent_candidate.unlink(missing_ok=True)
         if old_sha == actual_sha and old_size == expected["size"]:
             if same_requested_receipt:
-                # B27-08: Exact same destination + receipt already committed; verify & remove
+                # B27-08: Exact same destination + receipt (or standalone) already committed; verify & remove
                 # our unused rebuilt stage DMG before succeeding!
                 _remove_verified_unused_candidate()
                 raise SystemExit(0)
-            # Requested receipt path changed! Write the requested receipt via checked placement
-            # and verify & remove our unused rebuilt stage DMG instead of skipping the receipt!
-            dp.parent.mkdir(parents=True, exist_ok=True)
-            rfd, rtmp = tempfile.mkstemp(prefix=".dmg-sha.", suffix=".tmp", dir=str(dp.parent))
-            try:
-                rpayload_bytes = (json.dumps({"dmg_path": dst, "sha256": actual_sha, "size": expected["size"]}, sort_keys=True) + "\n").encode("utf-8")
-                with os.fdopen(rfd, "wb") as rh:
-                    rh.write(rpayload_bytes)
-                    rh.flush()
-                    os.fsync(rh.fileno())
-                _publish_checked_dmg_receipt(rtmp, dp, dp_orig_snap, rpayload_bytes)
-            except BaseException:
+            if dp is not None:
+                # Requested receipt path changed (or added)! Write the requested receipt via checked placement
+                # and verify & remove our unused rebuilt stage DMG instead of skipping the receipt!
+                dp.parent.mkdir(parents=True, exist_ok=True)
+                rfd, rtmp = tempfile.mkstemp(prefix=".dmg-sha.", suffix=".tmp", dir=str(dp.parent))
                 try:
-                    if os.path.lexists(rtmp) and Path(rtmp).read_bytes() == rpayload_bytes:
-                        os.unlink(rtmp)
-                except OSError:
-                    pass
-                raise
-            _remove_verified_unused_candidate()
-            raise SystemExit(0)
+                    rpayload_bytes = (json.dumps({"dmg_path": dst, "sha256": actual_sha, "size": expected["size"]}, sort_keys=True) + "\n").encode("utf-8")
+                    with os.fdopen(rfd, "wb") as rh:
+                        rh.write(rpayload_bytes)
+                        rh.flush()
+                        os.fsync(rh.fileno())
+                    _publish_checked_dmg_receipt(rtmp, dp, dp_orig_snap, rpayload_bytes)
+                except BaseException:
+                    try:
+                        if os.path.lexists(rtmp) and Path(rtmp).read_bytes() == rpayload_bytes:
+                            os.unlink(rtmp)
+                    except OSError:
+                        pass
+                    raise
+                _remove_verified_unused_candidate()
+                raise SystemExit(0)
         # Refresh pre-existing receipt snapshot if dp was updated by the reconciled commit.
-        if dp.is_file():
+        if dp is not None and dp.is_file():
             st_dp = os.lstat(dp)
             dp_orig_snap = (st_dp.st_dev, st_dp.st_ino, dp.read_bytes())
     elif not os.path.lexists(dst_p) and old_had_prev and isinstance(old_prev, str) and old_prev and os.path.isfile(old_prev) and not os.path.islink(old_prev):
@@ -1252,7 +1258,10 @@ try:
         os.close(bfd)
         os.unlink(prev_backup)
 
-    if dp is not None:
+    # R61 B-F04: Persist and sync the destination/candidate/predecessor publication intent for
+    # standalone replacement as well as receipt-backed publication so an interruption right after
+    # moving the previous DMG to `.dmg-prev.*.bak` reconciles cleanly on retry!
+    if dp is not None or prev_backup is not None:
         st_dtmp_intent = os.lstat(dtmp) if dtmp is not None else None
         src_parent_dir = str(Path(src).parent)
         ifd, itmp = tempfile.mkstemp(prefix=".dmg-intent.", suffix=".tmp", dir=str(dst_p.parent))
@@ -1260,7 +1269,8 @@ try:
             with os.fdopen(ifd, "w", encoding="utf-8") as ih:
                 ih.write(json.dumps({
                     "dmg_path": str(dst_p),
-                    "digest_path": str(dp),
+                    "digest_path": str(dp) if dp is not None else None,
+                    "standalone": (dp is None),
                     "staged_path": str(src),
                     "staged_parent_dir": src_parent_dir,
                     "staged_dev": st_src.st_dev,
@@ -1658,7 +1668,8 @@ if publication_committed:
             else:
                 sys.stderr.write(
                     f"❌ DMG was committed and verified at {dst}, but failed to remove prior DMG backup "
-                    f"{prev_backup} ({bak_rm_exc}); keeping committed DMG and prior backup intact.\n"
+                    f"{prev_backup} ({bak_rm_exc}); keeping committed DMG, prior backup, and publication intent "
+                    f"{pub_intent_path} intact.\n"
                 )
             raise SystemExit(1)
     if intent_installed_by_this_run and pub_intent_path is not None:

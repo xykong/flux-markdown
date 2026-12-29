@@ -60,6 +60,13 @@ app_dir="${app_dir_sentinel%x}"
 case "$app_dir" in
     *$'\n'*|*$'\r'*) printf '%s\n' 'Normalized application directory path contains unsupported newline characters.' >&2; exit 2 ;;
 esac
+# R61 B-F10: Enforce the exact same final-component non-symlink directory rule on install as on
+# uninstall BEFORE creating directories, staging files, or touching locks so an install can never
+# succeed under a symlinked --appdir that `--uninstall` refuses to remove.
+if [ -L "$app_dir" ] || { [ -e "$app_dir" ] && [ ! -d "$app_dir" ]; }; then
+    printf 'Refusing installation: application directory %s is a symlink or non-directory; pass the real directory path.\n' "$app_dir" >&2
+    exit 2
+fi
 # Keep $source_app strictly read-only: BEFORE creating directories or locks, resolve existing
 # ancestors, compare filesystem identities, and reject any containment of the staging parent
 # inside the source bundle OR any overlap between the source bundle and final target (B8-11, B32-07).
@@ -1587,7 +1594,7 @@ reconcile_pending_quarantine_cleanup() {
         my $pdir = Encode::encode("UTF-8", $rec->{parent_dir}, Encode::FB_CROAK | Encode::LEAVE_SRC);
         my $pid = defined($rec->{parent_dir_id}) && !ref($rec->{parent_dir_id}) ? $rec->{parent_dir_id} : "";
         die "Invalid target_name in quarantine journal $jpath\n" if $tname eq "." || $tname eq ".." || $tname =~ m{/};
-        die "Invalid quarantine directory basename in $jpath\n" unless basename($qdir) =~ /^\.flux-quarantine\./;
+        die "Invalid quarantine directory basename in $jpath\n" unless basename($qdir) =~ /^\.flux-(?:quarantine|uninstall)\./;
         if (!-e $qdir && !-l $qdir) {
             unlink($jpath) or die "Could not retire settled quarantine journal $jpath: $!\n";
             exit 0;
@@ -1816,10 +1823,28 @@ record_retained_stage_audit_vendor() {
         printf 'Injected failure writing retained-staging audit record for %s.\n' "$sdir" >&2
         return 1
     fi
-    /usr/bin/perl -MJSON::PP -MFile::Basename -MFcntl=:DEFAULT -e '
+    /usr/bin/perl -MEncode -MJSON::PP -MFile::Basename -MFcntl=:DEFAULT -e '
         use strict;
         use warnings;
         my ($txn_path, $sdir, $sdir_id, $target_app, $phase, $clean_rc, $owner_uid, $tx_id, $staged_id, $bak_id) = @ARGV;
+        # R61 B-F11: Strictly decode raw UTF-8 path arguments before JSON encoding so non-ASCII
+        # directory paths are persisted accurately (never Latin-1 double-encoded) and fail closed
+        # retaining the journal if decoding fails.
+        my $dec = sub {
+            my ($v) = @_;
+            return "" unless defined($v);
+            return Encode::decode("UTF-8", $v, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        };
+        my ($sdir_u, $target_u, $phase_u);
+        eval {
+            $sdir_u = $dec->($sdir);
+            $target_u = $dec->($target_app);
+            $phase_u = $dec->($phase);
+            1;
+        } or do {
+            warn "Invalid UTF-8 path while writing retained-stage audit record for $sdir: $@\n";
+            exit 1;
+        };
         my $dir = dirname($txn_path);
         my $base = basename($sdir || "stage");
         $base =~ s/[^A-Za-z0-9._-]+/_/g;
@@ -1831,15 +1856,15 @@ record_retained_stage_audit_vendor() {
             warn "Refusing to overwrite non-regular retained-stage audit path $record_path.\n";
             exit 1;
         }
-        my $payload = encode_json({
+        my $payload = JSON::PP->new->utf8->canonical->encode({
             schema_version => 1,
             writer => "vendor",
-            retained_stage_dir => $sdir,
+            retained_stage_dir => $sdir_u,
             retained_stage_dir_id => $sdir_id,
             reason => "ambiguous_or_unverified_stage_entries",
             cleanup_exit_code => int($clean_rc),
-            retired_phase => $phase,
-            target_app => $target_app,
+            retired_phase => $phase_u,
+            target_app => $target_u,
             tx_id => $tx_id,
             owner_uid => $owner_uid,
             staged_id => $staged_id,
@@ -2284,6 +2309,11 @@ acquire_lock() {
             return 1
         fi
     else
+        if [ -L "$app_dir" ] || { [ -e "$app_dir" ] && [ ! -d "$app_dir" ]; }; then
+            printf 'Refusing installation: application directory %s is a symlink or non-directory; pass the real directory path.\n' "$app_dir" >&2
+            release_lock
+            exit 2
+        fi
         mkdir -p "$app_dir"
         verify_source_distinct_from_destination || { release_lock; exit 2; }
     fi
@@ -6748,25 +6778,78 @@ perform_verified_uninstall() {
         release_lock
         return 1
     fi
-    # R59 B-F09: Validate staging directory allocation explicitly (perform_verified_uninstall runs
-    # inside `||`, where Bash suppresses errexit) so a failed mktemp never passes `/FluxMarkdown.app`.
+    # R59 B-F09 & R61 B-F12: Validate staging directory allocation explicitly AND durably journal
+    # parent, staging, and target bundle identities into `$quarantine_journal_file` BEFORE moving
+    # `$dst` so a crash after rename or partway through deletion reconciles cleanly on retry
+    # BEFORE the absent-target early exit!
     local qdir=""
     if ! qdir=$(umask 077 && mktemp -d "$app_dir/.flux-uninstall.XXXXXX") || [ -z "$qdir" ] || [ -L "$qdir" ] || [ ! -d "$qdir" ]; then
         printf 'Refusing to uninstall %s: could not allocate uninstall staging directory in %s; preserving untouched.\n' "$dst" "$app_dir" >&2
         release_lock
         return 1
     fi
-    local q_rc=0
-    /usr/bin/perl -e '
+    local qdir_id="" parent_id_uninst="" cur_uid_uninst=""
+    qdir_id=$(/usr/bin/stat -f '%d:%i' "$qdir" 2>/dev/null || true)
+    parent_id_uninst=$(/usr/bin/stat -f '%d:%i' "$app_dir" 2>/dev/null || true)
+    cur_uid_uninst=$(id -u)
+    if [ -z "$qdir_id" ] || [ -z "$parent_id_uninst" ]; then
+        rmdir "$qdir" 2>/dev/null || true
+        printf 'Refusing to uninstall %s: could not inspect uninstall staging/parent identities; preserving untouched.\n' "$dst" >&2
+        release_lock
+        return 1
+    fi
+    local q_journal="${quarantine_journal_file:-$app_dir/.flux-install.quarantine.json}"
+    if ! /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -MFcntl -MFile::Basename -e '
         use strict; use warnings;
-        my ($src, $dst_q, $expected_id) = @ARGV;
+        my ($jpath, $qdir_raw, $qid, $tname_raw, $bid, $pdir_raw, $pid, $uid) = @ARGV;
+        my $dec = sub { Encode::decode("UTF-8", $_[0], Encode::FB_CROAK | Encode::LEAVE_SRC) };
+        my $payload = eval {
+            {
+                schema_version => 1,
+                quarantine_dir => $dec->($qdir_raw),
+                quarantine_dir_id => $qid,
+                target_name => $dec->($tname_raw),
+                expected_bundle_id => $bid,
+                parent_dir => $dec->($pdir_raw),
+                parent_dir_id => $pid,
+                user_uid => "$uid",
+            };
+        };
+        exit 1 if $@ || !defined($payload);
+        my $json = JSON::PP->new->utf8->canonical->encode($payload);
+        my $tmp = "$jpath.tmp.$$";
+        open(my $fh, ">:raw", $tmp) or exit 1;
+        print $fh "$json\n" or do { close($fh); unlink($tmp); exit 1; };
+        $fh->flush() and defined($fh->sync()) or do { close($fh); unlink($tmp); exit 1; };
+        close($fh) or do { unlink($tmp); exit 1; };
+        rename($tmp, $jpath) or do { unlink($tmp); exit 1; };
+        sysopen(my $dfh, File::Basename::dirname($jpath), Fcntl::O_RDONLY()) or exit 1;
+        my $ok = defined($dfh->sync());
+        close($dfh) or $ok = 0;
+        exit($ok ? 0 : 1);
+    ' -- "$q_journal" "$qdir" "$qdir_id" "FluxMarkdown.app" "$pre_id" "$app_dir" "$parent_id_uninst" "$cur_uid_uninst"; then
+        rmdir "$qdir" 2>/dev/null || true
+        printf 'Refusing to uninstall %s: failed to persist uninstall cleanup journal %s; preserving untouched.\n' "$dst" "$q_journal" >&2
+        release_lock
+        return 1
+    fi
+    local q_rc=0
+    /usr/bin/perl -MIO::Handle -MFcntl -e '
+        use strict; use warnings;
+        my ($src, $dst_q, $expected_id, $pdir, $qdir) = @ARGV;
         my @st = lstat($src);
         exit 2 unless @st && !-l $src && -d _ && "$st[0]:$st[1]" eq $expected_id;
         rename($src, $dst_q) or exit 3;
         my @qst = lstat($dst_q);
         exit 4 unless @qst && !-l $dst_q && -d _ && "$qst[0]:$qst[1]" eq $expected_id;
+        for my $d ($qdir, $pdir) {
+            if (sysopen(my $dfh, $d, Fcntl::O_RDONLY())) {
+                $dfh->sync();
+                close($dfh);
+            }
+        }
         exit 0;
-    ' -- "$dst" "$qdir/FluxMarkdown.app" "$pre_id" || q_rc=$?
+    ' -- "$dst" "$qdir/FluxMarkdown.app" "$pre_id" "$app_dir" "$qdir" || q_rc=$?
     if [ "$q_rc" -ne 0 ]; then
         # R59 B-F02: NEVER `rm -rf "$qdir"` when identity verification fails! If a concurrent
         # replacement was moved into `$qdir/FluxMarkdown.app`, restore it exclusively via
@@ -6778,20 +6861,41 @@ function run(argv) {
     if ($.renameatx_np(-2, argv[0], -2, argv[1], 4) !== 0) $.exit(1);
 }
 JXA_UNINST_RESTORE
-                rmdir "$qdir" 2>/dev/null || true
+                rmdir "$qdir" 2>/dev/null && rm -f "$q_journal" 2>/dev/null || true
                 printf 'Refusing to uninstall %s: quarantined identity check failed (rc=%d); restored moved item untouched to %s.\n' "$dst" "$q_rc" "$dst" >&2
             else
                 printf 'Refusing to uninstall %s: quarantined identity check failed (rc=%d) and %s could not be restored exclusively; preserved moved item untouched at %s.\n' "$dst" "$q_rc" "$dst" "$qdir/FluxMarkdown.app" >&2
             fi
         else
-            rmdir "$qdir" 2>/dev/null || true
+            rmdir "$qdir" 2>/dev/null && rm -f "$q_journal" 2>/dev/null || true
             printf 'Refusing to uninstall %s: quarantined identity check failed (rc=%d); preserving untouched.\n' "$dst" "$q_rc" >&2
         fi
         release_lock
         return 1
     fi
-    rm -rf "$qdir" || {
-        printf 'Moved verified FluxMarkdown bundle to %s, but removal failed; remove %s manually.\n' "$qdir" "$qdir" >&2
+    if [ "${FLUX_TEST_KILL_AFTER_UNINSTALL_MOVE:-0}" = "1" ]; then
+        kill -9 $$
+    fi
+    # Remove ONLY the verified bundle inside `$qdir` (never blind `rm -rf "$qdir"`), then rmdir
+    # the empty container and retire `$q_journal`!
+    if [ "${FLUX_TEST_PARTIAL_UNINSTALL_REMOVE:-0}" = "1" ]; then
+        rm -f "$qdir/FluxMarkdown.app/Contents/Info.plist" 2>/dev/null || true
+        printf 'Simulated partial uninstall removal failure in %s; retaining cleanup journal %s.\n' "$qdir" "$q_journal" >&2
+        release_lock
+        return 1
+    fi
+    rm -rf "$qdir/FluxMarkdown.app" || {
+        printf 'Moved verified FluxMarkdown bundle to %s, but removal failed; retaining cleanup journal %s for retry.\n' "$qdir" "$q_journal" >&2
+        release_lock
+        return 1
+    }
+    if ! rmdir "$qdir" 2>/dev/null; then
+        printf 'Uninstall staging directory %s was not empty after removing verified bundle; retaining %s.\n' "$qdir" "$q_journal" >&2
+        release_lock
+        return 1
+    fi
+    rm -f "$q_journal" 2>/dev/null || {
+        printf 'Removed verified bundle from %s, but failed to retire cleanup journal %s.\n' "$qdir" "$q_journal" >&2
         release_lock
         return 1
     }

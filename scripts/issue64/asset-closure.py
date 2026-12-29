@@ -590,7 +590,8 @@ def _extract_css_local_dependencies(css_text: str, *, allow_imports: bool = True
     urls: list[str] = []
     brace_depth = 0
     imports_allowed = allow_imports
-    i = 0
+    # R61 B-F08: Skip a leading UTF-8 BOM (U+FEFF) so top-level @import rules remain active.
+    i = 1 if (n > 0 and css_text[0] == '\ufeff') else 0
     while i < n:
         ch = css_text[i]
         # Skip whitespace
@@ -693,7 +694,7 @@ _HTML5_ASCII_WS = frozenset('\t\n\f\r ')
 
 class EntryAssetParser:
     """Deterministic HTML5 entry scanner consistent across Python 3.9 through 3.14+ (B25-35, B29-17, B30-12, B31-11, B31-25)."""
-    _RESOURCE_ATTRS = frozenset({'type', 'src', 'srcset', 'imagesrcset', 'href', 'rel', 'media', 'disabled', 'nomodule', 'style'})
+    _RESOURCE_ATTRS = frozenset({'type', 'src', 'srcset', 'imagesrcset', 'poster', 'href', 'rel', 'media', 'disabled', 'nomodule', 'style'})
     # B32-10: In scripting-enabled HTML5 parsing, <noscript> is a RAWTEXT element (just like
     # <style>/<textarea>/<xmp>/<iframe>/<noembed>/<noframes>), so `</template>` inside `<noscript>`
     # is raw text and MUST NEVER close an enclosing `<template>`!
@@ -933,7 +934,7 @@ class EntryAssetParser:
             attr_map: dict[str, str | None] = {}
             for k, v in attrs:
                 if k in attr_map:
-                    if tag_l in ('script', 'link', 'base', 'img', 'source') and k in self._RESOURCE_ATTRS:
+                    if tag_l in ('script', 'link', 'base', 'img', 'source', 'video') and k in self._RESOURCE_ATTRS:
                         raise ValueError(
                             f'Duplicate resource-relevant attribute {k!r} on <{tag_l}> in index.html'
                         )
@@ -961,6 +962,14 @@ class EntryAssetParser:
                     self.image_refs.append(attr_map['src'])
                 if attr_map.get('srcset'):
                     self.image_refs.extend(_parse_html_srcset(attr_map['srcset']))
+                i = j
+                continue
+
+            if tag_l == 'video':
+                # R61 B-F09: Route active nonempty <video poster="..."> URLs through base-aware
+                # image dependency closure while skipping inert <template> subtrees automatically.
+                if attr_map.get('poster'):
+                    self.image_refs.append(attr_map['poster'])
                 i = j
                 continue
 
@@ -1405,7 +1414,7 @@ def verify_bundle(
             continue
         visited_css.add(css_rel)
         css_file_path = bundled_file(css_rel, is_url=False)
-        css_text = css_file_path.read_text(encoding='utf-8')
+        css_text = css_file_path.read_text(encoding='utf-8-sig')
         # B27-28: Percent-encode the filesystem path when constructing the CSS base URL so spaces
         # or literal `%` in stylesheet filenames resolve relative URLs identically to WebKit!
         css_base_url = urljoin(_SYNTHETIC_BASE, _url_quote(css_rel, safe='/'))

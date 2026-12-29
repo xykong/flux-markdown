@@ -135,7 +135,7 @@ fi
 if $RESUME && { [ -n "$RESUME_TRACKED_STATUS" ] || [ "$HAS_PENDING_EXPORT_INTENT" = true ]; }; then
     python3 - "$VERSION_FILE" "$CHANGELOG_FILE" <<'PY_RESUME_PRECOMMIT'
 from __future__ import annotations
-import hashlib, json, os, re, subprocess, sys
+import hashlib, json, os, re, stat, subprocess, sys
 from pathlib import Path
 
 version_file, changelog_file = sys.argv[1:3]
@@ -990,10 +990,14 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                 pass
             raise
 
-    # B19-08: Verify displaced original .version swap copy if recorded and not yet durably verified!
+    # B19-08 & R61 B-F01: Verify displaced original .version swap copy whenever not yet durably
+    # verified OR still present on disk (never trust a persisted verified flag to skip checking a
+    # surviving swap file that an open-fd writer could have modified after the earlier check!).
     ver_swap_raw = str(intent.get('version_swap_path') or '')
     expected_base_ver_sha = str(intent.get('base_version_sha256') or '')
-    if ver_swap_raw and intent.get('version_displaced_verified') is not True:
+    expected_ver_orig_id = str(intent.get('version_orig_dev_ino') or '')
+    expected_ver_orig_mode = intent.get('version_orig_mode')
+    if ver_swap_raw and (intent.get('version_displaced_verified') is not True or os.path.lexists(ver_swap_raw)):
         ver_swap_p = Path(ver_swap_raw)
         if not ver_swap_p.is_file() or ver_swap_p.is_symlink():
             sys.exit(
@@ -1001,13 +1005,21 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                 f'preserving {intent_path} untouched for manual reconciliation.'
             )
         try:
+            ver_swap_st = os.lstat(ver_swap_p)
+            disp_ver_id = f'{ver_swap_st.st_dev}:{ver_swap_st.st_ino}'
+            disp_ver_mode = stat.S_IMODE(ver_swap_st.st_mode)
             disp_ver_sha = hashlib.sha256(ver_swap_p.read_bytes()).hexdigest()
         except OSError as exc:
             sys.exit(
                 f'❌ Could not read displaced .version swap file {ver_swap_p} ({exc}); '
                 f'preserving {ver_swap_p} and {intent_path} untouched.'
             )
-        if not expected_base_ver_sha or disp_ver_sha != expected_base_ver_sha:
+        if (
+            not expected_base_ver_sha
+            or disp_ver_sha != expected_base_ver_sha
+            or (expected_ver_orig_id and disp_ver_id != expected_ver_orig_id)
+            or (isinstance(expected_ver_orig_mode, int) and disp_ver_mode != expected_ver_orig_mode)
+        ):
             sys.exit(
                 f'❌ Concurrent edit detected in displaced .version swap file {ver_swap_p} '
                 f'(sha256={disp_ver_sha[:12]} expected {expected_base_ver_sha[:12]}); '
@@ -1019,10 +1031,13 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
         ver_swap_p.unlink(missing_ok=True)
 
     if cl_sha == expected_new_cl_sha:
-        # B19-08: When the new CHANGELOG.md is already live, require proof that the displaced
-        # original CHANGELOG.md swap file matches base_changelog_sha256 until durably verified!
+        # B19-08 & R61 B-F01: When the new CHANGELOG.md is already live, require proof that the
+        # displaced original CHANGELOG.md swap file still matches identity, mode, and base digest
+        # whenever not yet verified OR still present on disk!
         cl_swap_raw = str(intent.get('changelog_swap_path') or '')
-        if cl_swap_raw and intent.get('changelog_displaced_verified') is not True:
+        expected_cl_orig_id = str(intent.get('changelog_orig_dev_ino') or '')
+        expected_cl_orig_mode = intent.get('changelog_orig_mode')
+        if cl_swap_raw and (intent.get('changelog_displaced_verified') is not True or os.path.lexists(cl_swap_raw)):
             cl_swap_p = Path(cl_swap_raw)
             if not cl_swap_p.is_file() or cl_swap_p.is_symlink():
                 sys.exit(
@@ -1030,13 +1045,21 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                     f'preserving {intent_path} untouched for manual reconciliation.'
                 )
             try:
+                cl_swap_st = os.lstat(cl_swap_p)
+                disp_cl_id = f'{cl_swap_st.st_dev}:{cl_swap_st.st_ino}'
+                disp_cl_mode = stat.S_IMODE(cl_swap_st.st_mode)
                 disp_cl_sha = hashlib.sha256(cl_swap_p.read_bytes()).hexdigest()
             except OSError as exc:
                 sys.exit(
                     f'❌ Could not read displaced CHANGELOG.md swap file {cl_swap_p} ({exc}); '
                     f'preserving {cl_swap_p} and {intent_path} untouched.'
                 )
-            if not expected_base_cl_sha or disp_cl_sha != expected_base_cl_sha:
+            if (
+                not expected_base_cl_sha
+                or disp_cl_sha != expected_base_cl_sha
+                or (expected_cl_orig_id and disp_cl_id != expected_cl_orig_id)
+                or (isinstance(expected_cl_orig_mode, int) and disp_cl_mode != expected_cl_orig_mode)
+            ):
                 sys.exit(
                     f'❌ Concurrent edit detected in displaced CHANGELOG.md swap file {cl_swap_p} '
                     f'(sha256={disp_cl_sha[:12]} expected {str(expected_base_cl_sha)[:12]}); '
@@ -2306,10 +2329,12 @@ payload = json.dumps({
 write_durable(Path(intent_path), payload.encode('utf-8'))
 PY_INTENT
 
-    # B15-05, B19-03, B19-08: Re-verify HEAD, index, and both original working files match BASE_COMMIT,
-    # record exact swap paths in prep-intent BEFORE swapping, verify displaced copies on reverse swap
-    # BEFORE unlinking, and mark displaced originals durably verified BEFORE cleanup!
-    python3 - "$BASE_COMMIT" "$VERSION_FILE" "$CHANGELOG_FILE" "$NEW_FULL_VERSION" "$TEMP_CHANGELOG" "$BASE_VERSION_BLOB_SHA" "$BASE_CHANGELOG_BLOB_SHA" "$INTENT_FILE" <<'PY_EXCHANGE_BUMP'
+    # B15-05, B19-03, B19-08 & R61 B-F01: Re-verify HEAD, index, and both original working files
+    # match BASE_COMMIT, record exact swap paths & original identities in prep-intent BEFORE
+    # swapping, verify displaced copies on reverse swap BEFORE unlinking, re-verify displaced
+    # copies AFTER intervening Git checks and durable intent updates, and retain them through
+    # PY_COMMIT_BUMP so open-descriptor edits saved during preparation are NEVER silently unlinked!
+    FLUX_RELEASE_RETAIN_DISPLACED_UNTIL_COMMIT=1 python3 - "$BASE_COMMIT" "$VERSION_FILE" "$CHANGELOG_FILE" "$NEW_FULL_VERSION" "$TEMP_CHANGELOG" "$BASE_VERSION_BLOB_SHA" "$BASE_CHANGELOG_BLOB_SHA" "$INTENT_FILE" <<'PY_EXCHANGE_BUMP'
 import ctypes, hashlib, json, os, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -2354,8 +2379,12 @@ cur_cl_sha = hashlib.sha256(cl_path.read_bytes()).hexdigest()
 if cur_ver_sha != exp_ver_sha or cur_cl_sha != exp_cl_sha:
     sys.exit("❌ Detected concurrent edit to .version or CHANGELOG.md after preflight; preserving working edits untouched and aborting.")
 
-ver_mode = stat.S_IMODE(ver_path.stat().st_mode)
-cl_mode = stat.S_IMODE(cl_path.stat().st_mode)
+ver_orig_st = os.lstat(ver_path)
+cl_orig_st = os.lstat(cl_path)
+ver_orig_id = (ver_orig_st.st_dev, ver_orig_st.st_ino)
+cl_orig_id = (cl_orig_st.st_dev, cl_orig_st.st_ino)
+ver_mode = stat.S_IMODE(ver_orig_st.st_mode)
+cl_mode = stat.S_IMODE(cl_orig_st.st_mode)
 new_ver_bytes = (new_ver + '\n').encode('utf-8')
 new_cl_bytes = temp_cl.read_bytes()
 
@@ -2373,11 +2402,15 @@ with os.fdopen(cfd, 'wb') as cf:
     cf.flush()
     os.fsync(cf.fileno())
 
-# B19-08: Record exact swap file paths BEFORE swapping either file so any interrupted exchange
-# requires verifying the displaced original bytes on --resume until durably marked verified!
+# B19-08 & R61 B-F01: Record exact swap file paths AND original (dev:ino, mode) BEFORE swapping
+# either file so any open-descriptor edit or interrupted exchange is caught and preserved!
 update_intent_durable(
     version_swap_path=ver_stage,
     changelog_swap_path=cl_stage,
+    version_orig_dev_ino=f'{ver_orig_id[0]}:{ver_orig_id[1]}',
+    changelog_orig_dev_ino=f'{cl_orig_id[0]}:{cl_orig_id[1]}',
+    version_orig_mode=ver_mode,
+    changelog_orig_mode=cl_mode,
     version_displaced_verified=False,
     changelog_displaced_verified=False,
 )
@@ -2469,11 +2502,65 @@ except BaseException as exc:
             except OSError: pass
     sys.exit(f"❌ Release version bump aborted without discarding concurrent edits: {exc}")
 
-for displaced in (ver_stage, cl_stage, str(temp_cl)):
+# R61 B-F01: Revalidate BOTH displaced original inodes (identity, mode, and exact SHA-256) AFTER
+# all intervening Git checks, directory syncs, and durable intent updates! Never unlink a displaced
+# file whose bytes or metadata changed (e.g., an open-descriptor edit saved and closed after swap).
+displaced_conflicts: list[str] = []
+ver_conflict = False
+cl_conflict = False
+for label, disp_path_s, exp_id, exp_mode, exp_sha in (
+    ('.version', ver_stage, ver_orig_id, ver_mode, exp_ver_sha),
+    ('CHANGELOG.md', cl_stage, cl_orig_id, cl_mode, exp_cl_sha),
+):
+    reason = None
     try:
-        os.unlink(displaced)
-    except OSError:
+        if not disp_path_s or os.path.islink(disp_path_s) or not os.path.isfile(disp_path_s):
+            reason = 'displaced copy is missing or non-regular'
+        else:
+            fst = os.lstat(disp_path_s)
+            fsha = hashlib.sha256(Path(disp_path_s).read_bytes()).hexdigest()
+            if (fst.st_dev, fst.st_ino) != exp_id:
+                reason = f'identity changed ({(fst.st_dev, fst.st_ino)} != {exp_id})'
+            elif stat.S_IMODE(fst.st_mode) != exp_mode:
+                reason = f'mode changed ({oct(stat.S_IMODE(fst.st_mode))} != {oct(exp_mode)})'
+            elif fsha != exp_sha:
+                reason = f'bytes changed after swap (sha256={fsha[:12]} expected {exp_sha[:12]}; open-descriptor edit detected)'
+    except OSError as inspect_err:
+        reason = f'could not inspect displaced copy ({inspect_err})'
+    if reason is not None:
+        displaced_conflicts.append(f'{label} ({disp_path_s}): {reason}')
+        if label == '.version':
+            ver_conflict = True
+        else:
+            cl_conflict = True
+
+if displaced_conflicts:
+    try:
+        update_intent_durable(
+            version_displaced_verified=not ver_conflict,
+            changelog_displaced_verified=not cl_conflict,
+            displaced_conflict_paths=[p for p, c in ((ver_stage, ver_conflict), (cl_stage, cl_conflict)) if c and p],
+        )
+    except BaseException:
         pass
+    sys.stderr.write(
+        '❌ Conflict detected on displaced release file backup(s) after exchange; '
+        'preserved modified copy/copies untouched:\n  - '
+        + '\n  - '.join(displaced_conflicts)
+        + '\n'
+    )
+    raise SystemExit(1)
+
+if os.environ.get('FLUX_RELEASE_RETAIN_DISPLACED_UNTIL_COMMIT') != '1':
+    for displaced in (ver_stage, cl_stage):
+        try:
+            os.unlink(displaced)
+        except OSError:
+            pass
+try:
+    os.unlink(str(temp_cl))
+except OSError:
+    pass
 PY_EXCHANGE_BUMP
 
     echo "💾 Committing version bump (isolated index from pinned parent & frozen bytes)..."
@@ -2562,6 +2649,57 @@ def verify_bump_targets():
         opt_removals[opt_rm] = (sm[0], sm[1])
     return captured, opt_removals
 
+def verify_displaced_swap_files(unlink_if_clean: bool = False) -> None:
+    """R61 B-F01: Revalidate retained displaced .version / CHANGELOG.md swap copies against
+    recorded original identity, mode, and base SHA-256 before commit and before unlinking."""
+    conflicts: list[str] = []
+    clean_paths: list[Path] = []
+    for label, p_key, id_key, mode_key, sha_key in (
+        ('.version', 'version_swap_path', 'version_orig_dev_ino', 'version_orig_mode', 'base_version_sha256'),
+        ('CHANGELOG.md', 'changelog_swap_path', 'changelog_orig_dev_ino', 'changelog_orig_mode', 'base_changelog_sha256'),
+    ):
+        raw_p = str(intent.get(p_key) or '')
+        if not raw_p or not os.path.lexists(raw_p):
+            continue
+        sp = Path(raw_p)
+        exp_sha = str(intent.get(sha_key) or '')
+        exp_id = str(intent.get(id_key) or '')
+        exp_mode = intent.get(mode_key)
+        reason = None
+        try:
+            if sp.is_symlink() or not sp.is_file():
+                reason = 'displaced copy is non-regular or symlinked'
+            else:
+                st = os.lstat(sp)
+                got_id = f'{st.st_dev}:{st.st_ino}'
+                got_mode = stat.S_IMODE(st.st_mode)
+                got_sha = hashlib.sha256(sp.read_bytes()).hexdigest()
+                if exp_id and got_id != exp_id:
+                    reason = f'identity changed ({got_id} != {exp_id})'
+                elif isinstance(exp_mode, int) and got_mode != exp_mode:
+                    reason = f'mode changed ({oct(got_mode)} != {oct(exp_mode)})'
+                elif not exp_sha or got_sha != exp_sha:
+                    reason = f'bytes changed (sha256={got_sha[:12]} expected {exp_sha[:12]}; open-descriptor edit detected)'
+        except OSError as exc:
+            reason = f'could not inspect displaced copy ({exc})'
+        if reason is not None:
+            conflicts.append(f'{label} ({sp}): {reason}')
+        else:
+            clean_paths.append(sp)
+    if conflicts:
+        sys.exit(
+            '❌ Conflict detected on retained displaced release file backup(s); '
+            'preserving modified copy/copies untouched:\n  - '
+            + '\n  - '.join(conflicts)
+        )
+    if unlink_if_clean:
+        for sp in clean_paths:
+            try:
+                sp.unlink(missing_ok=True)
+            except OSError as rm_exc:
+                sys.stderr.write(f'⚠️  Committed version bump, but could not remove verified displaced backup {sp}: {rm_exc}\n')
+
+verify_displaced_swap_files(unlink_if_clean=False)
 cap, opt_rm_map = verify_bump_targets()
 ver_blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=frozen_ver_bytes).decode('utf-8').strip()
 cl_blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=frozen_cl_bytes).decode('utf-8').strip()
@@ -2603,6 +2741,7 @@ try:
         while time.monotonic() < dl and not Path(os.environ['FLUX_TEST_BUMP_BEFORE_UPDATE_REF_RELEASE_FILE']).exists():
             time.sleep(0.02)
     recheck_cap, recheck_opt = verify_bump_targets()
+    verify_displaced_swap_files(unlink_if_clean=False)
     if recheck_cap != cap or recheck_opt != opt_rm_map:
         sys.exit('❌ Concurrent staged index edit detected right before release bump commit; leaving HEAD and index untouched.')
     bump_marker.parent.mkdir(parents=True, exist_ok=True)
@@ -2663,6 +2802,7 @@ if not reconciled:
 bump_marker.unlink(missing_ok=True)
 for opt_rm in sorted(opt_rm_map.keys()):
     Path(opt_rm).unlink(missing_ok=True)
+verify_displaced_swap_files(unlink_if_clean=True)
 print(new_commit)
 PY_COMMIT_BUMP
     )
@@ -3100,7 +3240,7 @@ if RELEASE_HOLDING_LOCK=1 FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" FLUX_
             # entry (mode + blob) against that exact parent immediately at commit time, construct
             # the tree and commit from approved_parent, and compare-and-swap master against approved_parent!
             PORTFILE_PUSH_COMMIT=$(python3 - "$TAG" "$EXPECTED_PORTFILE_SHA" "$APPROVED_PUSH_COMMIT" <<'PY_COMMIT_PF'
-import hashlib, json, os, re, subprocess, sys, tempfile
+import hashlib, json, os, re, stat, subprocess, sys, tempfile
 from pathlib import Path
 
 tag, expected_sha, approved_parent = sys.argv[1:4]

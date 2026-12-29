@@ -13,8 +13,8 @@ make app CONFIGURATION="$CONFIG"
 Resolve the exact build product path for this checkout from Xcode build settings (`TARGET_BUILD_DIR` + `FULL_PRODUCT_NAME`) instead of a DerivedData wildcard:
 ```bash
 BUILD_SETTINGS=$(xcodebuild -project FluxMarkdown.xcodeproj -target Markdown -configuration "$CONFIG" -showBuildSettings 2>/dev/null)
-TARGET_BUILD_DIR=$(printf '%s\n' "$BUILD_SETTINGS" | awk -F ' = ' '$1 ~ /^[[:space:]]*TARGET_BUILD_DIR$/ {print $2; exit}')
-FULL_PRODUCT_NAME=$(printf '%s\n' "$BUILD_SETTINGS" | awk -F ' = ' '$1 ~ /^[[:space:]]*FULL_PRODUCT_NAME$/ {print $2; exit}')
+TARGET_BUILD_DIR=$(printf '%s\n' "$BUILD_SETTINGS" | awk '/^[[:space:]]*TARGET_BUILD_DIR = / {sub(/^[[:space:]]*TARGET_BUILD_DIR = /, ""); print; exit}')
+FULL_PRODUCT_NAME=$(printf '%s\n' "$BUILD_SETTINGS" | awk '/^[[:space:]]*FULL_PRODUCT_NAME = / {sub(/^[[:space:]]*FULL_PRODUCT_NAME = /, ""); print; exit}')
 open "${TARGET_BUILD_DIR}/${FULL_PRODUCT_NAME}"
 ```
 

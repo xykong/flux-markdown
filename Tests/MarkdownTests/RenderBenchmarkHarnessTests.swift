@@ -802,4 +802,103 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
         XCTAssertTrue(RecentDocumentHistory.shared === iso.recentDocumentHistory,
                       "B-F14: TestEnvironmentIsolationGuard must redirect RecentDocumentHistory.shared to isolated defaults")
     }
+
+    // MARK: - R61 B-F16: Swift benchmark rollback preserves synced prior copy on non-EEXIST restore failure
+
+    func testR61_BF16_SwiftRollbackPreservesPriorCopyOnNonEEXISTLinkErrorAndHandlesCompetingWriter() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-r61-bf16-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let latestURL = tmpDir.appendingPathComponent("swift-bench-latest.json")
+        let priorData = Data("{\"prior\":\"keep-me-bf16\"}\n".utf8)
+        try priorData.write(to: latestURL)
+
+        // 1. Fail latest-dir fsync AND inject EIO on rollback link -> synced rbTmp MUST survive
+        // and be recorded in BOTH thrown NSError userInfo AND unresolved rollback artifact JSON!
+        var syncCount = 0
+        var linkCount = 0
+        var caught: NSError?
+        do {
+            _ = try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+                data: Data("{\"new\":\"attempt-bf16\"}\n".utf8),
+                resultsDir: tmpDir,
+                prefix: "swift-bench",
+                timestamp: "2026-12-30_05-30-00",
+                linkPath: { src, dst in
+                    linkCount += 1
+                    if dst == latestURL.path {
+                        errno = EIO
+                        return -1
+                    }
+                    return Darwin.link(src, dst)
+                },
+                fsyncDir: { _ in
+                    syncCount += 1
+                    if syncCount == 2 { errno = EIO; return -1 }
+                    return 0
+                }
+            )
+            XCTFail("Expected unresolved rollback error when rollback link fails with EIO")
+        } catch let err as NSError {
+            caught = err
+        }
+
+        XCTAssertEqual(caught?.domain, "Benchmark")
+        XCTAssertEqual(caught?.code, 12)
+        let preservedPath = try XCTUnwrap(caught?.userInfo["preservedPriorBackupPath"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: preservedPath),
+                      "R61 B-F16: Synced prior report backup MUST survive non-EEXIST restore failure")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: preservedPath)), priorData)
+        let preservedID = try XCTUnwrap(caught?.userInfo["preservedPriorBackupIdentity"] as? [String: Any])
+        XCTAssertEqual((preservedID["size"] as? NSNumber)?.intValue, priorData.count)
+
+        let artifactPath = try XCTUnwrap(caught?.userInfo["unresolvedRollbackArtifactPath"] as? String)
+        let artifactObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: artifactPath))) as? [String: Any]
+        )
+        XCTAssertEqual(artifactObj["preservedPriorBackupPath"] as? String, preservedPath)
+        XCTAssertNotNil(artifactObj["preservedPriorBackupIdentity"] as? [String: Any])
+
+        // 2. Separate competing-writer case (EEXIST on rollback link): competing writer wins cleanly
+        // without stranding rbTmp!
+        let tmpDir2 = tmpDir.appendingPathComponent("competing", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir2, withIntermediateDirectories: true)
+        let latestURL2 = tmpDir2.appendingPathComponent("swift-bench-latest.json")
+        try priorData.write(to: latestURL2)
+        let competitorData = Data("{\"winner\":\"competitor\"}\n".utf8)
+        var syncCount2 = 0
+        var caught2: NSError?
+        do {
+            _ = try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+                data: Data("{\"new\":\"loser\"}\n".utf8),
+                resultsDir: tmpDir2,
+                prefix: "swift-bench",
+                timestamp: "2026-12-30_05-30-01",
+                linkPath: { src, dst in
+                    if dst == latestURL2.path {
+                        try? competitorData.write(to: latestURL2)
+                        errno = EEXIST
+                        return -1
+                    }
+                    return Darwin.link(src, dst)
+                },
+                fsyncDir: { _ in
+                    syncCount2 += 1
+                    if syncCount2 == 2 { errno = EIO; return -1 }
+                    return 0
+                }
+            )
+            XCTFail("Expected competing writer preservation error")
+        } catch let err as NSError {
+            caught2 = err
+        }
+        XCTAssertEqual(caught2?.code, 13)
+        XCTAssertEqual(caught2?.userInfo["interveningWriterPreserved"] as? Bool, true)
+        XCTAssertEqual(try Data(contentsOf: latestURL2), competitorData)
+        let leftoverRb = try FileManager.default.contentsOfDirectory(atPath: tmpDir2.path)
+            .filter { $0.contains("-latest-rb.") }
+        XCTAssertTrue(leftoverRb.isEmpty, "EEXIST competing-writer path must clean up unused rollback temp")
+    }
 }

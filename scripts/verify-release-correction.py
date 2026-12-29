@@ -581,6 +581,47 @@ def _load_frozen_baseline_assets(root: Path, release_id: int) -> dict[str, tuple
     return out
 
 
+def _create_only_write_text(dest: Path, text: str) -> bool:
+    """R61 B-F05: Publish UTF-8 text strictly with create-only semantics (never replacing an
+    already-frozen destination). Returns True if this call created `dest`, or False if a
+    concurrent writer created `dest` first (FileExistsError)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp, dest)
+        except FileExistsError:
+            return False
+        except OSError:
+            # Filesystem without hard-link support: fall back to atomic O_CREAT|O_EXCL write.
+            try:
+                ex_fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            except FileExistsError:
+                return False
+            try:
+                with os.fdopen(ex_fd, "w", encoding="utf-8") as ex_fh:
+                    ex_fh.write(text)
+                    ex_fh.flush()
+                    os.fsync(ex_fh.fileno())
+            except BaseException:
+                try:
+                    os.unlink(dest)
+                except OSError:
+                    pass
+                raise
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    _fsync_dir(dest.parent)
+    return True
+
+
 def _save_frozen_baseline_assets(root: Path, release_id: int, norm_old: list[dict]) -> None:
     frozen_assets: dict[str, dict] = {}
     for item in norm_old:
@@ -603,7 +644,27 @@ def _save_frozen_baseline_assets(root: Path, release_id: int, norm_old: list[dic
         indent=2,
         sort_keys=True,
     ) + "\n"
-    _atomic_write_text(root / _BASELINE_ASSETS_FILENAME, payload)
+    frozen_path = root / _BASELINE_ASSETS_FILENAME
+    if _create_only_write_text(frozen_path, payload):
+        return
+    # R61 B-F05: Another concurrent invocation froze verified-baseline-assets.json first!
+    # Load and compare release ID, asset IDs, sizes, and digests strictly before allowing payload.json.
+    winning = _load_frozen_baseline_assets(root, release_id)
+    expected = {
+        name: (entry["id"], entry["size"], entry["sha256"])
+        for name, entry in frozen_assets.items()
+    }
+    if set(winning.keys()) != set(expected.keys()):
+        _fail(
+            f"Concurrent first-time frozen baseline at {frozen_path} recorded different asset set "
+            f"({sorted(winning.keys())!r} != {sorted(expected.keys())!r}); preserving frozen baseline untouched"
+        )
+    for name in sorted(expected.keys()):
+        if winning[name] != expected[name]:
+            _fail(
+                f"Concurrent first-time frozen baseline at {frozen_path} disagrees on {name!r}: "
+                f"frozen={winning[name]!r}, candidate={expected[name]!r}; preserving frozen baseline untouched"
+            )
 
 
 def _baseline_map_from_frozen(

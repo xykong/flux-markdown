@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -130,11 +131,17 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes: bytes) -> None:
-    """Publish updated appcast.xml while preserving EVERY concurrent external non-locking edit (B21-03, B22-26).
-    Re-verifies live bytes before publishing, performs same-volume RENAME_SWAP on macOS, verifies
-    displaced bytes equal expected_prior_bytes, and on reversal verifies BOTH live and displaced
-    ownership so a second concurrent save (B) can NEVER be deleted or falsely reported as recovered."""
+    """Publish updated appcast.xml while preserving EVERY concurrent external non-locking edit
+    (B21-03, B22-26, R61 B-F02). Re-verifies live bytes before publishing, gives the displaced
+    feed a durable recovery name in BOTH RENAME_SWAP and fallback branches, re-verifies displaced
+    identity, mode, and exact bytes AFTER parent-directory fsync right before retirement, and
+    preserves and reports any conflicting copy before returning or issuing a digest receipt."""
     generated_bytes = text.encode('utf-8')
+    orig_st = os.lstat(path)
+    if stat.S_ISLNK(orig_st.st_mode) or not stat.S_ISREG(orig_st.st_mode):
+        raise ValueError(f'Refusing to publish appcast onto non-regular destination: {path}')
+    orig_id = (orig_st.st_dev, orig_st.st_ino)
+    orig_mode = stat.S_IMODE(orig_st.st_mode)
     live_before = path.read_bytes()
     if live_before != expected_prior_bytes:
         raise ValueError(
@@ -142,10 +149,34 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
             'aborting write to preserve concurrent edits'
         )
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    # R61 B-F02: Use a durable recovery name for the staged/displaced file in BOTH branches so
+    # any preserved open-descriptor edit or sync conflict survives under an identifiable path.
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f'.{path.name}.displaced.{os.getpid()}.{time.time_ns()}.',
+        suffix='.bak',
+        dir=str(path.parent),
+    )
     tmp_path = Path(tmp_name)
     preserve_tmp_path = False
+
+    def _verify_displaced_unchanged_before_retire(displaced_p: Path) -> str | None:
+        try:
+            if displaced_p.is_symlink() or not displaced_p.is_file():
+                return 'displaced feed backup is missing or non-regular'
+            dst_st = os.lstat(displaced_p)
+            dst_bytes = displaced_p.read_bytes()
+            if (dst_st.st_dev, dst_st.st_ino) != orig_id:
+                return f'identity changed ({(dst_st.st_dev, dst_st.st_ino)} != {orig_id})'
+            if stat.S_IMODE(dst_st.st_mode) != orig_mode:
+                return f'mode changed ({oct(stat.S_IMODE(dst_st.st_mode))} != {oct(orig_mode)})'
+            if dst_bytes != expected_prior_bytes:
+                return 'bytes changed after placement (open-descriptor edit detected)'
+        except OSError as inspect_err:
+            return f'could not inspect displaced feed backup ({inspect_err})'
+        return None
+
     try:
+        os.fchmod(fd, orig_mode)
         with os.fdopen(fd, 'wb') as handle:
             handle.write(generated_bytes)
             handle.flush()
@@ -204,6 +235,16 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
                     'restored concurrent edits untouched'
                 )
             _fsync_dir(path.parent)
+            # R61 B-F02: Revalidate displaced original identity, mode, and exact bytes AFTER
+            # parent-directory fsync before retiring it so an open-descriptor edit completed during
+            # directory sync is preserved and reported as a conflict BEFORE any success receipt!
+            post_sync_conflict = _verify_displaced_unchanged_before_retire(tmp_path)
+            if post_sync_conflict is not None:
+                preserve_tmp_path = True
+                raise ValueError(
+                    f'Conflict detected on displaced appcast.xml backup ({tmp_path}) after directory sync: '
+                    f'{post_sync_conflict}; preserved displaced copy untouched'
+                )
             try:
                 os.unlink(tmp_name)
             except OSError:
@@ -279,14 +320,21 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
                     os.link(tmp_name, str(path))
                 except FileExistsError:
                     # Another editor recreated `path` right after os.rename; keep their live file!
-                    try:
-                        os.unlink(recovery_name)
-                    except OSError:
-                        pass
+                    # Re-verify recovery_path before retiring it so an open-fd edit is never lost.
+                    fe_conflict = _verify_displaced_unchanged_before_retire(recovery_path)
                     moved_live = False
+                    if fe_conflict is None:
+                        try:
+                            os.unlink(recovery_name)
+                        except OSError:
+                            pass
+                        raise ValueError(
+                            'Concurrent external save created appcast.xml during fallback publication; '
+                            'preserving concurrent file untouched'
+                        )
                     raise ValueError(
-                        'Concurrent external save created appcast.xml during fallback publication; '
-                        'preserving concurrent file untouched'
+                        'Concurrent external save created appcast.xml during fallback publication and '
+                        f'displaced backup also changed ({fe_conflict}); preserving live {path} and {recovery_path}'
                     )
                 except OSError as link_err:
                     # B30-05: Restore strictly via no-replace link; if live `path` was concurrently
@@ -303,14 +351,20 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
                         f'Fallback appcast placement cannot preserve concurrent edits safely ({link_err}); '
                         f'{rest_detail}'
                     ) from link_err
-                # Exclusive placement succeeded; durably fsync parent dir BEFORE unlinking
-                # staged temp and verified prior backup so final public placement is crash-durable (R57 F-01).
+                # Exclusive placement succeeded; durably fsync parent dir BEFORE re-verifying and
+                # unlinking staged temp and verified prior backup (R57 F-01, R61 B-F02).
                 _fsync_dir(path.parent)
                 moved_live = False
+                post_sync_conflict = _verify_displaced_unchanged_before_retire(recovery_path)
                 try:
                     os.unlink(tmp_name)
                 except OSError:
                     pass
+                if post_sync_conflict is not None:
+                    raise ValueError(
+                        f'Conflict detected on displaced appcast.xml backup ({recovery_path}) after directory sync: '
+                        f'{post_sync_conflict}; preserved displaced copy untouched'
+                    )
                 try:
                     os.unlink(recovery_name)
                 except OSError:

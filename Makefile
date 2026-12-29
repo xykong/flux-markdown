@@ -51,7 +51,7 @@ app: check_toolchain generate
 			echo "Error: failed to read Markdown build settings for packaged renderer verification." >&2; \
 			exit 1; \
 		fi; \
-		built_dir=$$(awk -F' = ' '/^[[:space:]]*BUILT_PRODUCTS_DIR = /{print $$2; exit}' "$$settings_out"); \
+		built_dir=$$(awk '/^[[:space:]]*BUILT_PRODUCTS_DIR = /{sub(/^[[:space:]]*BUILT_PRODUCTS_DIR = /, ""); print; exit}' "$$settings_out"); \
 		if [ -z "$$built_dir" ]; then \
 			echo "Error: BUILT_PRODUCTS_DIR missing from Markdown build settings; refusing to skip packaged renderer verification." >&2; \
 			exit 1; \

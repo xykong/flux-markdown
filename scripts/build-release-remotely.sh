@@ -1181,7 +1181,9 @@ def _recover_interrupted_promotions(
                         sys.stderr.write(f'ℹ️  Reclaimed pre-swap remote extraction candidate {prev_loc}.\n')
                         continue
                     elif cand_dev_ino and live_out_id == cand_dev_ino:
-                        # Interrupted AFTER swap: output_dir holds candidate, prev_loc holds displaced prev!
+                        # Interrupted AFTER swap: output_dir holds candidate, and displaced prev
+                        # may still be at `prev_loc` OR already moved to `q_dir_path / 'prev'`
+                        # (before `displaced_cleanup_pending` could be recorded) (R61 B-F03).
                         cur_o_plist = _bundle_plist_sha_or_none(output_dir)
                         cur_o_tree = _bundle_tree_inventory_sha_or_none(output_dir) if cand_tree_sha else None
                         if (cand_plist_sha and cur_o_plist != cand_plist_sha) or (cand_tree_sha and cur_o_tree != cand_tree_sha):
@@ -1189,7 +1191,8 @@ def _recover_interrupted_promotions(
                                 f'post-swap promoted output {output_dir} content mismatch during exchange recovery; '
                                 f'preserving displaced previous tree at {prev_loc} and sidecar {promo_state_path}'
                             )
-                        if prev_loc.exists() or prev_loc.is_symlink():
+                        prev_loc_present = prev_loc.exists() or prev_loc.is_symlink()
+                        if prev_loc_present:
                             if not prev_dev_ino or live_ext_id != prev_dev_ino:
                                 raise RuntimeError(
                                     f'post-swap displaced previous dir {prev_loc} identity mismatch '
@@ -1199,6 +1202,25 @@ def _recover_interrupted_promotions(
                         if q_dir_path is not None and (q_dir_path.exists() or q_dir_path.is_symlink()):
                             if stale_dir_dev_ino and _dir_identity_or_none(q_dir_path) != stale_dir_dev_ino:
                                 raise RuntimeError(f'exchange quarantine_dir {q_dir_path} identity mismatch')
+                            q_entries = set(os.listdir(q_dir_path))
+                            unexpected_q_siblings = sorted(q_entries - {'prev'})
+                            if unexpected_q_siblings:
+                                raise RuntimeError(
+                                    f'exchange quarantine_dir {q_dir_path} contains unexpected sibling entries {unexpected_q_siblings!r}'
+                                )
+                            if 'prev' in q_entries:
+                                if prev_loc_present:
+                                    raise RuntimeError(
+                                        f'exchange quarantine_dir {q_dir_path} has prev while {prev_loc} also existed; preserving untouched'
+                                    )
+                                q_prev = q_dir_path / 'prev'
+                                q_prev_id = _dir_identity_or_none(q_prev)
+                                if not prev_dev_ino or q_prev_id != prev_dev_ino:
+                                    raise RuntimeError(
+                                        f'exchange quarantine prev {q_prev} identity mismatch '
+                                        f'(live={q_prev_id!r}, expected={prev_dev_ino!r}); preserving untouched'
+                                    )
+                                _shutil_ex.rmtree(q_prev)
                             if os.listdir(q_dir_path):
                                 raise RuntimeError(f'exchange quarantine_dir {q_dir_path} is unexpectedly non-empty')
                             os.rmdir(q_dir_path)
@@ -2098,6 +2120,27 @@ def _run_remote_build() -> None:
                                     f'(observed={cur_disp_id!r}, expected={prev_dev_ino!r}); preserved untouched at '
                                     f'{restored_foreign_loc} with recovery sidecar {promo_state_path}'
                                 )
+                            # R61 B-F03: Sync BOTH parent directories and durably transition the
+                            # sidecar to `displaced_cleanup_pending` BEFORE starting recursive
+                            # removal so a hard stop during `rmtree` resumes cleanly without
+                            # tripping over a non-empty exchange quarantine directory!
+                            _fsync_dir(q_disp_dir)
+                            _fsync_dir(extract_dir.parent)
+                            if os.environ.get('FLUX_TEST_STOP_AFTER_QUARANTINE_MOVE') == '1':
+                                os._exit(96)
+                            atomic_write_json(promo_state_path, {
+                                'version': expected_version,
+                                'run_id': run_id,
+                                'phase': 'displaced_cleanup_pending',
+                                'displaced_layout': 'quarantine',
+                                'output_dir': str(output_dir),
+                                'displaced_prev': str(q_disp_prev),
+                                'stale_dir_dev_ino': q_disp_id,
+                                'prev_dev_ino': prev_dev_ino,
+                                'candidate_dev_ino': verified_cand_dev_ino,
+                                'candidate_plist_sha256': verified_cand_plist_sha,
+                                'candidate_tree_sha256': verified_cand_tree_sha,
+                            })
                             try:
                                 if os.environ.get('FLUX_TEST_FAIL_DISPLACED_CLEANUP') == '1':
                                     raise OSError('injected displaced directory cleanup failure')
@@ -2105,19 +2148,6 @@ def _run_remote_build() -> None:
                                 os.rmdir(q_disp_dir)
                                 _durable_unlink(promo_state_path)
                             except OSError as disp_rm_err:
-                                atomic_write_json(promo_state_path, {
-                                    'version': expected_version,
-                                    'run_id': run_id,
-                                    'phase': 'displaced_cleanup_pending',
-                                    'displaced_layout': 'quarantine',
-                                    'output_dir': str(output_dir),
-                                    'displaced_prev': str(q_disp_prev),
-                                    'stale_dir_dev_ino': q_disp_id,
-                                    'prev_dev_ino': prev_dev_ino,
-                                    'candidate_dev_ino': verified_cand_dev_ino,
-                                    'candidate_plist_sha256': verified_cand_plist_sha,
-                                    'candidate_tree_sha256': verified_cand_tree_sha,
-                                })
                                 raise RuntimeError(
                                     f'Promoted {output_dir}, but failed to remove verified displaced output '
                                     f'{q_disp_prev} ({disp_rm_err}); retained paths and sidecar {promo_state_path}'

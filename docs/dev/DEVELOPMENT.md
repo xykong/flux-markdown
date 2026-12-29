@@ -22,11 +22,13 @@ The renderer is a strict TypeScript + Vite 7 project (`web-renderer/src/`) compi
 ```bash
 node -v                 # Must satisfy ^20.19.0 || >=22.12.0 (CI uses Node 24)
 cd web-renderer
-npm ci                  # Install locked dependencies
+npm ci                  # Install locked dependencies (note: Make tracks freshness via node_modules/.dependencies-installed)
 npm run typecheck       # Strict TypeScript check (tsc --noEmit)
 npm test                # Jest unit test suite
 npm run build           # Typecheck + production Vite build -> dist/
 ```
+
+Note: `Makefile` tracks renderer dependency installation via `web-renderer/node_modules/.dependencies-installed` against `package.json` and `package-lock.json`. If you plan to run `make app` or `make generate` offline after a direct `npm ci`, either let `make build_renderer` perform the install or run `touch web-renderer/node_modules/.dependencies-installed` once `npm ci` succeeds so Make does not schedule a second `npm ci`.
 
 Verify bundle asset closure (non-UI, works without window focus) and real macOS WebKit rendering from the repository root:
 

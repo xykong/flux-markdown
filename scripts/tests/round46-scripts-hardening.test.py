@@ -1604,25 +1604,93 @@ class Round46ScriptsHardeningTests(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0, f"F-31: invalid timeout {bad_to!r} must fail")
                 self.assertFalse(marker.exists(), f"F-31: invalid timeout {bad_to!r} must fail before invoking qlmanage")
 
+            # R61 B-F17: Write a genuine valid 1x1 PNG thumbnail inside the test double so the
+            # fast control succeeds and the late-worker failure proves timeout / forced-cleanup
+            # rejection (NOT an unrelated missing-thumbnail error)!
+            png_helper = (
+                "import os, struct, sys, zlib\n"
+                "from pathlib import Path\n"
+                "def _chunk(tag, data):\n"
+                "    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xFFFFFFFF)\n"
+                "PNG_1X1 = (\n"
+                "    b'\\x89PNG\\r\\n\\x1a\\n'\n"
+                "    + _chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0))\n"
+                "    + _chunk(b'IDAT', zlib.compress(b'\\x00\\xff\\x00\\x00'))\n"
+                "    + _chunk(b'IEND', b'')\n"
+                ")\n"
+                "out_dir = None\n"
+                "fixture = None\n"
+                "args = sys.argv[1:]\n"
+                "i = 0\n"
+                "while i < len(args):\n"
+                "    if args[i] == '-o' and i + 1 < len(args):\n"
+                "        out_dir = args[i + 1]; i += 2\n"
+                "    elif args[i] in ('-s',):\n"
+                "        i += 2\n"
+                "    elif args[i].startswith('-'):\n"
+                "        i += 1\n"
+                "    else:\n"
+                "        fixture = args[i]; i += 1\n"
+                "if out_dir and fixture:\n"
+                "    Path(out_dir).mkdir(parents=True, exist_ok=True)\n"
+                "    (Path(out_dir) / (Path(fixture).name + '.png')).write_bytes(PNG_1X1)\n"
+            )
+            png_writer = tmp / "write_valid_png.py"
+            png_writer.write_text(png_helper, encoding="utf-8")
+
+            fast_ql = _make_exec(
+                tmp / "fast-qlmanage",
+                '#!/bin/bash\n'
+                'if [ "$1" = "-r" ]; then exit 0; fi\n'
+                f'"{sys.executable}" -B "{png_writer}" "$@"\n'
+                'exit 0\n',
+            )
+            res_fast = tmp / "res-fast"
+            r_fast = subprocess.run(
+                ["/usr/bin/env", "bash", str(ROOT / "benchmark/ql-bench/ql-bench.sh"), "--iterations", "1", "--warmup", "0", "--fixture", "01-"],
+                env=_clean_git_env(
+                    FLUX_QLMANAGE_BIN=str(fast_ql),
+                    FLUX_QL_BENCH_TIMEOUT_SECONDS="2.0",
+                    FLUX_QL_RESET_SLEEP_SECONDS="0",
+                    FLUX_QL_BENCH_RESULTS_DIR=str(res_fast),
+                ),
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(
+                r_fast.returncode, 0,
+                f"R61 B-F17: fast PNG control must succeed:\n{r_fast.stdout}\n{r_fast.stderr}",
+            )
+            self.assertTrue((res_fast / "ql-bench-latest.json").is_file(), "Fast control must publish latest result")
+
+            ready_marker = tmp / "late-child.ready"
             late_ql = _make_exec(
                 tmp / "late-qlmanage",
                 '#!/bin/bash\n'
                 'if [ "$1" = "-r" ]; then exit 0; fi\n'
-                f'"{sys.executable}" -c "import time; time.sleep(0.55)" >/dev/null 2>&1 &\n'
-                'sleep 0.35\n'
+                f'"{sys.executable}" -B "{png_writer}" "$@"\n'
+                f'"{sys.executable}" -B -c "from pathlib import Path; import time; Path({str(ready_marker)!r}).write_text(\'ready\'); time.sleep(3.0)" >/dev/null 2>&1 &\n'
+                f'for _ in $(seq 1 50); do [ -f "{ready_marker}" ] && break; sleep 0.01; done\n'
                 'exit 0\n',
             )
+            res_late = tmp / "res-late"
             r_late = subprocess.run(
                 ["/usr/bin/env", "bash", str(ROOT / "benchmark/ql-bench/ql-bench.sh"), "--iterations", "1", "--warmup", "0", "--fixture", "01-"],
                 env=_clean_git_env(
                     FLUX_QLMANAGE_BIN=str(late_ql),
                     FLUX_QL_BENCH_TIMEOUT_SECONDS="0.45",
                     FLUX_QL_RESET_SLEEP_SECONDS="0",
-                    FLUX_QL_BENCH_RESULTS_DIR=str(tmp / "res-late"),
+                    FLUX_QL_BENCH_RESULTS_DIR=str(res_late),
                 ),
                 capture_output=True, text=True, timeout=20,
             )
-            self.assertNotEqual(r_late.returncode, 0, f"F-31: late group drain must fail benchmark:\n{r_late.stdout}\n{r_late.stderr}")
+            combined_late = (r_late.stdout or "") + "\n" + (r_late.stderr or "")
+            self.assertNotEqual(r_late.returncode, 0, f"F-31: late group drain must fail benchmark:\n{combined_late}")
+            self.assertTrue(
+                ("forced cleanup" in combined_late) or ("timed out" in combined_late) or ("did not quiesce" in combined_late),
+                f"R61 B-F17: expected timeout or forced-cleanup diagnostic, got:\n{combined_late}",
+            )
+            self.assertNotIn("thumbnail", combined_late.lower(), f"R61 B-F17: must NOT fail on missing thumbnail:\n{combined_late}")
+            self.assertFalse((res_late / "ql-bench-latest.json").exists(), "R61 B-F17: failed late-worker run must not publish a sample")
 
     # ------------------------------------------------------------------
     # F-32, F-33, F-35, F-36 (P2/P3): Test runner & runbook hardening invariants

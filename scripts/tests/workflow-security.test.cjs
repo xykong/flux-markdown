@@ -1561,4 +1561,12 @@ test('R40 F-08: label-merged-pr checks uncertainty qualifiers on both sides befo
   assert.deepEqual(await runBody('The commit fixing #42 was reverted.'), []);
   assert.deepEqual(await runBody('The unrelated change was reverted; this PR fixes #42.'), [42]);
   assert.deepEqual(await runBody('Fixes #42 after the broken change was reverted.'), [42]);
+
+  // R61 B-F14: Ordinary leading and trailing conditional clauses (plain `if`, `unless`, arbitrary
+  // leading condition subjects) must NOT mark conditional issues pending release while adjacent
+  // affirmative sentences remain labeled!
+  assert.deepEqual(await runBody('This PR fixes #41 if #99 lands first. Fixes #42.'), [42]);
+  assert.deepEqual(await runBody('If the tests pass, this fixes #41. Fixes #42.'), [42]);
+  assert.deepEqual(await runBody('This PR fixes #41 only if #99 lands first. Fixes #42.'), [42]);
+  assert.deepEqual(await runBody('Unless CI rejects it, this fixes #41. Fixes #42.'), [42]);
 });

@@ -68,9 +68,20 @@ PR 合并后，Homebrew 的 `BrewTestBot` 会自动通过 livecheck 检测新版
 
 **备用：手动提 PR**
 
+请务必从对应版本的冻结发布清单（`build/artifacts/release-manifest-v<VERSION>.json`）解析版本化 DMG 路径，并与公网 GitHub Release 下载校验一致后再计算 `sha256`（不要直接对可变共享副本 `build/artifacts/FluxMarkdown.dmg` 求哈希）：
+
 ```bash
 VERSION="<NEW_VERSION>"
-SHA256=$(shasum -a 256 build/artifacts/FluxMarkdown.dmg | awk '{print $1}')
+MANIFEST="build/artifacts/release-manifest-v${VERSION}.json"
+DMG_PATH=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["dmg_path"])' "$MANIFEST")
+MANIFEST_SHA256=$(python3 -c 'import json, sys; m=json.load(open(sys.argv[1])); print(m["sha256"][m["dmg_path"]])' "$MANIFEST")
+LOCAL_SHA256=$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')
+TMP_DL=$(mktemp "${TMPDIR:-/tmp}/flux-hb-check.XXXXXX.dmg")
+trap 'rm -f "$TMP_DL"' EXIT
+curl -fsSL "https://github.com/xykong/flux-markdown/releases/download/v${VERSION}/FluxMarkdown-${VERSION}.dmg" -o "$TMP_DL"
+PUBLIC_SHA256=$(shasum -a 256 "$TMP_DL" | awk '{print $1}')
+[ "$LOCAL_SHA256" = "$MANIFEST_SHA256" ] && [ "$PUBLIC_SHA256" = "$MANIFEST_SHA256" ] || { echo "SHA256 mismatch!"; exit 1; }
+SHA256="$PUBLIC_SHA256"
 
 cd ~/your-fork/homebrew-cask
 git fetch upstream && git merge upstream/master
