@@ -1288,8 +1288,11 @@ def write_atomic(target: Path, data: bytes) -> None:
         raise
     try:
         fsync_dir(target.parent)
-    except BaseException:
-        # Preserve previous latest report if post-rename directory sync fails!
+    except BaseException as primary_exc:
+        # R56 F-02: Restore previous latest (or remove newly created latest) AND durably fsync
+        # parent directory after rollback; if rollback or its directory sync fails, retain an
+        # explicit unresolved rollback artifact and raise an unresolved durability error.
+        rollback_exc = None
         try:
             if had_prior and prior_bytes is not None:
                 rb_tmp = write_temp_synced(target.parent, f".{target.name}.rb.", prior_bytes)
@@ -1300,10 +1303,40 @@ def write_atomic(target: Path, data: bytes) -> None:
                         os.unlink(rb_tmp)
                     except OSError:
                         pass
+                    raise
             elif not had_prior:
                 target.unlink(missing_ok=True)
-        except OSError:
-            pass
+            fsync_dir(target.parent)
+        except BaseException as rb_err:
+            rollback_exc = rb_err
+        if rollback_exc is not None:
+            unresolved_path = target.parent / f".{target.name}.rollback-unresolved.{os.getpid()}.{secrets.token_hex(4)}.json"
+            try:
+                artifact_bytes = (json.dumps({
+                    "status": "rollback-durability-unresolved",
+                    "latest_path": str(target),
+                    "had_prior": had_prior,
+                    "primary_error": str(primary_exc),
+                    "rollback_error": str(rollback_exc),
+                }, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                afd = os.open(str(unresolved_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                try:
+                    with os.fdopen(afd, "wb") as afh:
+                        afh.write(artifact_bytes)
+                        afh.flush()
+                        os.fsync(afh.fileno())
+                except BaseException:
+                    try:
+                        os.close(afd)
+                    except OSError:
+                        pass
+                    raise
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"Latest report directory sync failed and rollback durability sync failed ({rollback_exc}); "
+                f"retained unresolved rollback artifact {unresolved_path}"
+            ) from primary_exc
         raise
 
 archive_path = publish_exclusive_archive(results_dir, f"ql-bench-{ts}", payload)

@@ -807,7 +807,8 @@ def main(argv=None) -> int:
             # restored after preflight!) AND atomically archiving any completed latest-only prior
             # version so pending Homebrew handoffs never lose their bound manifest!
             _check_latest_record_before_publish(allow_archive_other=True)
-            assert frozen_versioned_bytes is not None
+            if frozen_versioned_bytes is None:
+                raise RuntimeError('Frozen versioned manifest bytes unavailable before latest publication')
             latest_record.parent.mkdir(parents=True, exist_ok=True)
             lfd, ltmp = tempfile.mkstemp(prefix=f'.{latest_record.name}.', suffix='.tmp', dir=str(latest_record.parent))
             try:

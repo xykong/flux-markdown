@@ -1016,6 +1016,11 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                     ufh.flush()
                     os.fsync(ufh.fileno())
                 os.replace(utmp, path_obj)
+                _udfd = os.open(str(path_obj.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(_udfd)
+                finally:
+                    os.close(_udfd)
             except BaseException:
                 try:
                     os.unlink(utmp)
@@ -1182,6 +1187,11 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                         os.unlink(itmp)
                     except OSError:
                         pass
+                _idfd = os.open(str(cand_intent_path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(_idfd)
+                finally:
+                    os.close(_idfd)
                 export_intent_path = cand_intent_path
                 intent_installed_by_this_run = True
                 ist = os.lstat(export_intent_path)

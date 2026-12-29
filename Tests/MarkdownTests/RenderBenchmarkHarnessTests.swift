@@ -501,7 +501,8 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
         ))
         XCTAssertEqual(try Data(contentsOf: first.latestURL), priorPayload, "R54 F-05: Failed archive dir sync must preserve prior latest")
 
-        // 3. Failing parent-dir sync after latest rename rolls back prior latest and throws!
+        // 3. Failing parent-dir sync after latest rename rolls back prior latest AND syncs the
+        // rollback directory rename (3 total fsyncDir calls), then throws!
         var callNum = 0
         XCTAssertThrowsError(try RenderBenchmarkTests.writeBenchmarkReportAtomically(
             data: Data("{\"run\":\"new-failed-latest-sync\"}\n".utf8),
@@ -517,6 +518,36 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
                 return 0
             }
         ))
+        XCTAssertEqual(callNum, 3, "R56 F-02: Rollback rename must perform a 3rd parent-dir fsync")
         XCTAssertEqual(try Data(contentsOf: first.latestURL), priorPayload, "R54 F-05: Failed latest dir sync must restore prior latest")
+
+        // 4. R56 F-02: Failing BOTH latest dir sync (#2) AND rollback dir sync (#3) retains an
+        // explicit unresolved rollback artifact and throws a distinct unresolved durability error!
+        var doubleFailCalls = 0
+        var caughtDoubleError: NSError?
+        do {
+            _ = try RenderBenchmarkTests.writeBenchmarkReportAtomically(
+                data: Data("{\"run\":\"new-double-fail\"}\n".utf8),
+                resultsDir: tmpDir,
+                prefix: "swift-bench",
+                timestamp: "2026-12-29_09-03-00",
+                fsyncDir: { _ in
+                    doubleFailCalls += 1
+                    if doubleFailCalls >= 2 {
+                        errno = EIO
+                        return -1
+                    }
+                    return 0
+                }
+            )
+            XCTFail("Expected unresolved rollback durability error")
+        } catch let err as NSError {
+            caughtDoubleError = err
+        }
+        XCTAssertEqual(doubleFailCalls, 3, "R56 F-02: Must attempt 3rd dir sync during rollback before failing unresolved")
+        XCTAssertEqual(caughtDoubleError?.domain, "Benchmark")
+        XCTAssertEqual(caughtDoubleError?.code, 12)
+        let artifactPath = try XCTUnwrap(caughtDoubleError?.userInfo["unresolvedRollbackArtifactPath"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: artifactPath), "R56 F-02: Must retain explicit unresolved rollback artifact")
     }
 }

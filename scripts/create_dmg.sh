@@ -798,6 +798,14 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
                 pass
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def _write_pub_intent_atomic(target: Path, payload: dict) -> None:
     ifd, itmp = tempfile.mkstemp(prefix=".dmg-intent.", suffix=".tmp", dir=str(target.parent))
     try:
@@ -806,6 +814,7 @@ def _write_pub_intent_atomic(target: Path, payload: dict) -> None:
             ih.flush()
             os.fsync(ih.fileno())
         os.replace(itmp, target)
+        _fsync_dir(target.parent)
     except BaseException:
         try:
             os.unlink(itmp)
@@ -1225,6 +1234,7 @@ try:
             if os.environ.get("FLUX_TEST_FAIL_DMG_INTENT_RENAME") == "1":
                 raise OSError("injected DMG intent rename failure")
             os.replace(itmp, pub_intent_candidate)
+            _fsync_dir(pub_intent_candidate.parent)
             pub_intent_path = pub_intent_candidate
             intent_installed_by_this_run = True
             if os.environ.get("FLUX_TEST_STOP_AFTER_DMG_INTENT") == "1":
@@ -1299,6 +1309,7 @@ try:
             raise OSError(f"Refusing to overwrite concurrent DMG occupant at {dst}")
     else:
         os.replace(src, dst)
+        _fsync_dir(dst_p.parent)
     dmg_replaced = True
 
     if os.environ.get("FLUX_TEST_DMG_READY_FILE"):

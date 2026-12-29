@@ -38,7 +38,7 @@ _write_incomplete_stage_record() {
     [ -n "$run_dir" ] || return 0
     [ -d "$run_dir" ] || return 0
     python3 - "$run_dir/incomplete-stage.json" "$stage_name" "$status_label" "$exit_code" "$timeout_sec" "$stdout_path" "$stderr_path" <<'PY_INC'
-import json, math, os, sys
+import json, math, os, sys, tempfile
 from pathlib import Path
 
 out_path = Path(sys.argv[1])
@@ -59,9 +59,24 @@ rec = {
     'stdoutLog': sys.argv[6],
     'stderrLog': sys.argv[7],
 }
-tmp = out_path.with_name(f'{out_path.name}.tmp.{os.getpid()}')
-tmp.write_text(json.dumps(rec, sort_keys=True, indent=2) + '\n', encoding='utf-8')
-os.replace(tmp, out_path)
+fd, tmp_name = tempfile.mkstemp(prefix=f'.{out_path.name}.', suffix='.tmp', dir=str(out_path.parent))
+try:
+    with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+        fh.write(json.dumps(rec, sort_keys=True, indent=2) + '\n')
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_name, out_path)
+    dfd = os.open(str(out_path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except BaseException:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
 PY_INC
 }
 
@@ -456,18 +471,24 @@ run_supervised_stage_rc() {
         exit(1);
     ' "$timeout_sec" "$stdout_path" "$stderr_path" /usr/bin/env -i "FLUX_STAGE_CHILD_PGIDS_FILE=$extra_pgids_file" "${env_args[@]}" "$@" || rc=$?
 
+    local evidence_rc=0
     if [ "$rc" -eq 124 ]; then
-        _write_incomplete_stage_record "$run_dir" "$stage_name" "timed-out" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
+        _write_incomplete_stage_record "$run_dir" "$stage_name" "timed-out" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path" || evidence_rc=$?
         printf 'Issue 64 stage %s timed out after %ss\n' "$stage_name" "$timeout_sec" >&2
     elif [ "$rc" -eq 123 ]; then
-        _write_incomplete_stage_record "$run_dir" "$stage_name" "forced-cleanup" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
+        _write_incomplete_stage_record "$run_dir" "$stage_name" "forced-cleanup" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path" || evidence_rc=$?
         printf 'Issue 64 stage %s required forced cleanup of surviving descendants (drained cleanly)\n' "$stage_name" >&2
     elif [ "$rc" -eq 125 ]; then
-        _write_incomplete_stage_record "$run_dir" "$stage_name" "unresolved-group" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
+        _write_incomplete_stage_record "$run_dir" "$stage_name" "unresolved-group" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path" || evidence_rc=$?
         printf 'Issue 64 stage %s left unresolved process group or lost wait status\n' "$stage_name" >&2
     elif [ "$rc" -gt 128 ]; then
-        _write_incomplete_stage_record "$run_dir" "$stage_name" "interrupted" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
+        _write_incomplete_stage_record "$run_dir" "$stage_name" "interrupted" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path" || evidence_rc=$?
         printf 'Issue 64 stage %s interrupted (rc=%s)\n' "$stage_name" "$rc" >&2
+    fi
+    if [ "$evidence_rc" -ne 0 ]; then
+        printf 'Issue 64 stage %s unresolved evidence durability failure (rc=%s, evidence_rc=%s); preserving run directory %s\n' \
+            "$stage_name" "$rc" "$evidence_rc" "$run_dir" >&2
+        return 125
     fi
     return "$rc"
 }
@@ -485,7 +506,11 @@ run_supervised_stage() {
         # B25-44 & B32-28: Preserve `forced-cleanup` (123), `timed-out` (124), `unresolved-group` (125),
         # `interrupted` (>128), and `invalid-timeout` without overwriting them as `failed`!
         if [ "$rc" -ne 123 ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 125 ] && [ "$rc" -le 128 ] && [ ! -f "$run_dir/incomplete-stage.json" ]; then
-            _write_incomplete_stage_record "$run_dir" "$stage_name" "failed" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
+            if ! _write_incomplete_stage_record "$run_dir" "$stage_name" "failed" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"; then
+                printf 'Issue 64 stage %s unresolved evidence durability failure (rc=%s); preserving run directory %s\n' \
+                    "$stage_name" "$rc" "$run_dir" >&2
+                return 125
+            fi
         fi
         return "$rc"
     fi

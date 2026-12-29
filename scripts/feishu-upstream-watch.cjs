@@ -498,12 +498,40 @@ function sameTimestampInstant(a, b) {
   return compareTimestampInstants(a, b) === 0;
 }
 
+function fsyncParentDirSync(dir) {
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY || 0);
+  const dfd = fs.openSync(dir, openFlags);
+  try {
+    fs.fsyncSync(dfd);
+  } finally {
+    fs.closeSync(dfd);
+  }
+}
+
 function writeFileAtomic(file, content) {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmp, content, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    try {
+      const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+      let written = 0;
+      while (written < buf.length) {
+        const n = fs.writeSync(fd, buf, written, buf.length - written);
+        if (n <= 0) throw new Error(`Short write persisting ${tmp}`);
+        written += n;
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+    fsyncParentDirSync(dir);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
 }
 
 /**

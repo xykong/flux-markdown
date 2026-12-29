@@ -102,6 +102,14 @@ def _read_exact_text(path: Path) -> str:
     return path.read_bytes().decode('utf-8')
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    dfd = os.open(str(dir_path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     """Atomically write UTF-8 bytes preserving exact CRLF/LF line endings (B9-73)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -112,6 +120,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_name, path)
+        _fsync_dir(path.parent)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -242,6 +251,7 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
 
             try:
                 os.rename(path, recovery_path)
+                _fsync_dir(path.parent)
                 moved_live = True
                 displaced_bytes = recovery_path.read_bytes()
                 if displaced_bytes != expected_prior_bytes:
@@ -506,6 +516,7 @@ def _write_receipt_recovery(rec_map_path: Path, payload: dict) -> None:
             rfh.flush()
             os.fsync(rfh.fileno())
         os.replace(rtmp, rec_map_path)
+        _fsync_dir(rec_map_path.parent)
     except BaseException:
         try:
             os.unlink(rtmp)
@@ -776,6 +787,7 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                 'displaced_path': rec_name,
             })
             os.rename(out_sha_target, rec_path)
+            _fsync_dir(out_sha_target.parent)
 
             def _restore_displaced_or_record(reason_label: str, exc_obj: BaseException) -> None:
                 restored_loc = rec_name

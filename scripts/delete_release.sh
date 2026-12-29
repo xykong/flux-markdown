@@ -536,6 +536,11 @@ if existing is not None:
                     if staged_bytes != src_bytes or not isinstance(json.loads(staged_bytes.decode("utf-8")), dict):
                         raise ValueError(f"Staged deletion archive {atmp} failed byte/JSON verification")
                     os.replace(atmp, archive_path)
+                    _adfd = os.open(str(archive_path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                    try:
+                        os.fsync(_adfd)
+                    finally:
+                        os.close(_adfd)
                 except BaseException:
                     try:
                         os.unlink(atmp)
@@ -724,6 +729,11 @@ try:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, target)
+    _tdfd = os.open(str(target.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(_tdfd)
+    finally:
+        os.close(_tdfd)
 except BaseException:
     try:
         os.unlink(tmp)

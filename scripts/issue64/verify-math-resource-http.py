@@ -453,6 +453,11 @@ def _register_stage_child_pgid(pgid: int) -> bool:
             os.fsync(fh.fileno())
         os.replace(tmp, p)
         tmp = None
+        dfd = os.open(str(p.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
         return True
     except Exception:
         if tmp is not None:
@@ -480,6 +485,11 @@ def _unregister_stage_child_pgid(pgid: int) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, p)
+        dfd = os.open(str(p.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     except Exception:
         pass
 

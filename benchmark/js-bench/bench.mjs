@@ -640,7 +640,10 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
   try {
     doFsyncDir(resultsDir);
   } catch (err) {
-    // Preserve previous latest report if post-rename directory sync fails!
+    // R56 F-02: Preserve previous latest report AND durably fsync resultsDir after the
+    // compensating rename/unlink; if rollback or its directory sync fails, retain an explicit
+    // unresolved rollback artifact and raise an unresolved durability error.
+    let rollbackErr = null;
     try {
       if (hadPriorLatest && priorLatestBuf !== null) {
         const rbTmp = resolve(resultsDir, `.${prefix}-latest-rb.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
@@ -650,11 +653,50 @@ export function saveBenchmarkReportAtomic(resultsDir, prefix, report, ioHooks = 
         } finally {
           closeSync(rbFd);
         }
-        renameSync(rbTmp, latestPath);
+        try {
+          renameSync(rbTmp, latestPath);
+        } catch (renameErr) {
+          try { unlinkSync(rbTmp); } catch {}
+          throw renameErr;
+        }
       } else if (!hadPriorLatest) {
         unlinkSync(latestPath);
       }
-    } catch {}
+      doFsyncDir(resultsDir);
+    } catch (rbErr) {
+      rollbackErr = rbErr;
+    }
+    if (rollbackErr) {
+      const unresolvedPath = resolve(
+        resultsDir,
+        `.${prefix}-latest-rollback-unresolved.${process.pid}.${randomBytes(4).toString('hex')}.json`
+      );
+      try {
+        const artifactBuf = Buffer.from(
+          JSON.stringify({
+            status: 'rollback-durability-unresolved',
+            latestPath,
+            hadPriorLatest,
+            primaryError: err?.message || String(err),
+            rollbackError: rollbackErr?.message || String(rollbackErr),
+          }, null, 2) + '\n',
+          'utf8'
+        );
+        const afd = openSync(unresolvedPath, 'wx', 0o644);
+        try {
+          writeAllAndFsyncSync(afd, artifactBuf);
+        } finally {
+          closeSync(afd);
+        }
+      } catch {}
+      const unresolved = new Error(
+        `Latest report directory sync failed and rollback durability sync failed (${rollbackErr?.message || String(rollbackErr)}); retained unresolved rollback artifact ${unresolvedPath}`
+      );
+      unresolved.code = err?.code || rollbackErr?.code || 'EIO';
+      unresolved.unresolvedRollbackArtifact = unresolvedPath;
+      unresolved.cause = err;
+      throw unresolved;
+    }
     throw err;
   }
   return { outPath, latestPath };

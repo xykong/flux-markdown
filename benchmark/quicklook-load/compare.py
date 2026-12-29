@@ -270,7 +270,11 @@ def main():
                           Path(__file__).with_name("measure.js").read_text())
         source = directory / "fixture.md"
         source.write_text(fixture(args.case))
-        assert source.stat().st_size == SIZE
+        actual_size = source.stat().st_size
+        if actual_size != SIZE:
+            raise RuntimeError(
+                f"Generated fixture {args.case!r} size mismatch: expected {SIZE} bytes, got {actual_size} bytes"
+            )
         # Only the measurement width is controlled. Prevent inherited probe flags
         # from opening a UI, changing zoom, or interrupting the cold-start sample.
         env = {k: v for k, v in os.environ.items() if not k.startswith("FLUX_MATH_PROBE_")}

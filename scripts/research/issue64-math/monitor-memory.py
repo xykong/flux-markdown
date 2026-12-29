@@ -88,8 +88,8 @@ def processes(timeout: float = 5.0):
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
-    # R44 F-24: Create scratch file exclusively (O_CREAT | O_EXCL via mkstemp) and fsync before
-    # atomic replace so a pre-existing `.tmp` file is never silently truncated or overwritten.
+    # R44 F-24 & R56 F-03: Create scratch file exclusively (O_CREAT | O_EXCL via mkstemp), fsync
+    # both file bytes and parent directory after atomic replace so ownership/evidence records survive crashes.
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as fh:
@@ -97,6 +97,11 @@ def write_json_atomic(path: Path, payload: dict) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
+        dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     except BaseException:
         try:
             os.unlink(tmp_name)

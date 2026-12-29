@@ -450,7 +450,17 @@ my $write_atomic_owner = sub {
         unlink($tmp);
         return 0;
     }
-    return 1;
+    my $pdir = $path;
+    $pdir =~ s{/[^/]+$}{};
+    $pdir = "." if $pdir eq $path || !length($pdir);
+    opendir(my $dh, $pdir) or return 0;
+    my $dfd = fileno($dh);
+    if (!defined($dfd)) { closedir($dh); return 0; }
+    open(my $dfh, "<&", $dfd) or do { closedir($dh); return 0; };
+    my $dsync = defined($dfh->sync());
+    close($dfh);
+    closedir($dh);
+    return $dsync ? 1 : 0;
 };
 my $write_all_owners = sub {
     my $all_ok = 1;
@@ -2049,7 +2059,16 @@ JXA_ELEC
                 unlink($tmp);
                 die "rename tmp ledger failed: $!\n";
             }
-            if (opendir(my $dh, dirname($path))) { closedir($dh); }
+            my $pdir = dirname($path);
+            opendir(my $dh, $pdir) or die "opendir $pdir failed: $!\n";
+            my $dfd = fileno($dh);
+            if (!defined($dfd)) { closedir($dh); die "fileno $pdir failed\n"; }
+            open(my $dfh, "<&", $dfd) or do { my $e = $!; closedir($dh); die "dup $pdir failed: $e\n"; };
+            my $dsync = defined($dfh->sync());
+            my $se = $!;
+            close($dfh);
+            closedir($dh);
+            die "dir sync $pdir failed: $se\n" unless $dsync;
             open(my $vfh, "<:raw", $path) or die "readback open failed: $!\n";
             my $vraw = do { local $/; <$vfh> };
             close($vfh) or die "readback close failed: $!\n";
@@ -4533,7 +4552,7 @@ write_ql_snapshot_meta() {
     local meta_state="$1"
     local plist_path="${2:-}"
     local meta_out="$work/ql-domain-before.meta.json"
-    /usr/bin/perl -MDigest::SHA=sha256_hex -MJSON::PP -e '
+    /usr/bin/perl -MDigest::SHA=sha256_hex -MJSON::PP -MIO::Handle -MFile::Basename=dirname -e '
         my ($out, $st, $plist) = @ARGV;
         my %obj = (schema_version => 1, state => $st);
         if ($st eq "present") {
@@ -4546,7 +4565,17 @@ write_ql_snapshot_meta() {
         print $fh JSON::PP->new->utf8->canonical->encode(\%obj), "\n" or die "write failed: $!\n";
         $fh->flush() and defined($fh->sync()) or die "sync failed: $!\n";
         close($fh) or die "close failed: $!\n";
-        rename($tmp, $out) or die "rename failed: $!\n";
+        rename($tmp, $out) or do { unlink($tmp); die "rename failed: $!\n"; };
+        my $pdir = dirname($out);
+        opendir(my $dh, $pdir) or die "opendir $pdir failed: $!\n";
+        my $dfd = fileno($dh);
+        if (!defined($dfd)) { closedir($dh); die "fileno $pdir failed\n"; }
+        open(my $dfh, "<&", $dfd) or do { my $e = $!; closedir($dh); die "dup $pdir failed: $e\n"; };
+        my $dsync = defined($dfh->sync());
+        my $se = $!;
+        close($dfh);
+        closedir($dh);
+        die "dir sync $pdir failed: $se\n" unless $dsync;
     ' -- "$meta_out" "$meta_state" "$plist_path"
 }
 
@@ -4739,6 +4768,18 @@ function run(argv) {
         failSchema('Invalid Quick Look change ledger: userHasOrderedRestored must be boolean');
     }
     ObjC.bindFunction('rename', ['int', ['string', 'string']]);
+    ObjC.bindFunction('open', ['int', ['string', 'int']]);
+    ObjC.bindFunction('fsync', ['int', ['int']]);
+    ObjC.bindFunction('close', ['int', ['int']]);
+    function syncParentDir(filePath) {
+        var dirPath = $(filePath).stringByDeletingLastPathComponent.js;
+        if (!dirPath) dirPath = '.';
+        var dfd = $.open(dirPath, 0);
+        if (dfd < 0) return false;
+        var rc = $.fsync(dfd);
+        $.close(dfd);
+        return rc === 0;
+    }
     function persistLedgerCheckpoint() {
         var encoded = JSON.stringify(ledger) + '\n';
         var tmpPath = ledgerPath + '.ckpt.tmp';
@@ -4749,6 +4790,7 @@ function run(argv) {
             fm.removeItemAtPathError(tmpPath, $());
             return false;
         }
+        if (!syncParentDir(ledgerPath)) return false;
         return true;
     }
     if (ledger.wroteDisplayOrder) {
@@ -6554,7 +6596,14 @@ write_install_receipt_verified() {
         $fh->flush() and defined($fh->sync()) or do { close($fh); unlink($tmp); exit 1; };
         close($fh) or do { unlink($tmp); exit 1; };
         rename($tmp, $rpath) or do { unlink($tmp); exit 1; };
-        exit 0;
+        opendir(my $dh, $dir) or exit 1;
+        my $dfd = fileno($dh);
+        if (!defined($dfd)) { closedir($dh); exit 1; }
+        open(my $dfh, "<&", $dfd) or do { closedir($dh); exit 1; };
+        my $dsync = defined($dfh->sync());
+        close($dfh);
+        closedir($dh);
+        exit($dsync ? 0 : 1);
     ' -- "$placement_receipt_file" "$dst" "$obj_id" "$bver" "$sver" "$(id -u)" 2>/dev/null
 }
 
@@ -6784,6 +6833,18 @@ if [ "$editor_supports_roles" = true ]; then
             $out->flush() and defined($out->sync()) or die "Sync failed: $!\n";
             close($out) or die "Close failed: $!\n";
             rename($tmp, $out_path) or do { unlink($tmp); die "Rename failed: $!\n"; };
+            my $pdir = $out_path;
+            $pdir =~ s{/[^/]+$}{};
+            $pdir = "." if $pdir eq $out_path || !length($pdir);
+            opendir(my $dh, $pdir) or die "opendir $pdir failed: $!\n";
+            my $dfd = fileno($dh);
+            if (!defined($dfd)) { closedir($dh); die "fileno $pdir failed\n"; }
+            open(my $dfh, "<&", $dfd) or do { my $e = $!; closedir($dh); die "dup $pdir failed: $e\n"; };
+            my $dsync = defined($dfh->sync());
+            my $se = $!;
+            close($dfh);
+            closedir($dh);
+            die "dir sync $pdir failed: $se\n" unless $dsync;
         ' -- "$editor_roles_out" "$work/editor-state-before.json" 2>/dev/null; then
             editor_baseline_persisted=true
         fi
@@ -6833,6 +6894,18 @@ if [ "$editor_baseline_persisted" != true ]; then
         $out->flush() and defined($out->sync()) or die "Sync failed: $!\n";
         close($out) or die "Close failed: $!\n";
         rename($tmp, $out_path) or do { unlink($tmp); die "Rename failed: $!\n"; };
+        my $pdir = $out_path;
+        $pdir =~ s{/[^/]+$}{};
+        $pdir = "." if $pdir eq $out_path || !length($pdir);
+        opendir(my $dh, $pdir) or die "opendir $pdir failed: $!\n";
+        my $dfd = fileno($dh);
+        if (!defined($dfd)) { closedir($dh); die "fileno $pdir failed\n"; }
+        open(my $dfh, "<&", $dfd) or do { my $e = $!; closedir($dh); die "dup $pdir failed: $e\n"; };
+        my $dsync = defined($dfh->sync());
+        my $se = $!;
+        close($dfh);
+        closedir($dh);
+        die "dir sync $pdir failed: $se\n" unless $dsync;
     ' -- "$editor_state_out" "$work/editor-state-before.json"; then
         printf 'Failed to persist pre-registration editor baseline %s.\n' "$work/editor-state-before.json" >&2
         exit 1
@@ -6875,6 +6948,9 @@ ObjC.import('Foundation');
 ObjC.import('stdlib');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 ObjC.bindFunction('rename', ['int', ['string', 'string']]);
+ObjC.bindFunction('open', ['int', ['string', 'int']]);
+ObjC.bindFunction('fsync', ['int', ['int']]);
+ObjC.bindFunction('close', ['int', ['int']]);
 function devIno(path) {
     var attrs = $.NSFileManager.defaultManager.attributesOfItemAtPathError(path, null);
     if (!attrs || attrs.isNil()) return '';
@@ -6906,6 +6982,19 @@ function run(argv) {
     }
     if ($.rename(staged, prev) !== 0) {
         if ($.renameatx_np(-2, staged, -2, target, 2) !== 0) $.exit(4);
+        $.exit(3);
+    }
+    var prevDir = $(prev).stringByDeletingLastPathComponent.js;
+    var syncOk = false;
+    if (prevDir) {
+        var pdfd = $.open(prevDir, 0);
+        if (pdfd >= 0) {
+            syncOk = ($.fsync(pdfd) === 0);
+            $.close(pdfd);
+        }
+    }
+    if (!syncOk) {
+        if ($.renameatx_np(-2, prev, -2, target, 2) !== 0) $.exit(4);
         $.exit(3);
     }
 }

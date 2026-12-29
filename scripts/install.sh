@@ -317,7 +317,17 @@ my $write_one_owner = sub {
         unlink($tmp);
         return 0;
     }
-    return 1;
+    my $pdir = $p;
+    $pdir =~ s{/[^/]+$}{};
+    $pdir = "." if $pdir eq $p || !length($pdir);
+    opendir(my $dh, $pdir) or return 0;
+    my $dfd = fileno($dh);
+    if (!defined($dfd)) { closedir($dh); return 0; }
+    open(my $dfh, "<&", $dfd) or do { closedir($dh); return 0; };
+    my $dsync = defined($dfh->sync());
+    close($dfh);
+    closedir($dh);
+    return $dsync ? 1 : 0;
 };
 my $write_atomic_owner = sub {
     my $all_ok = 1;
@@ -813,6 +823,11 @@ try:
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(slot_tmp, marker_path)
+    dfd = os.open(str(marker_path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 except BaseException:
     try:
         os.unlink(slot_tmp)
@@ -2075,6 +2090,11 @@ def persist_retired_marker() -> None:
         if os.environ.get("FLUX_TEST_KILL_AFTER_ELECTION_RETIRE_TMP") == "1":
             os._exit(137)
         os.replace(tmp_p, mp)
+        dfd = os.open(str(mp.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     except BaseException:
         try:
             os.unlink(tmp_p)
@@ -3429,6 +3449,11 @@ def remove_verified_bundle_quarantined_py(bundle_path: str, expected_id: str, ex
                 qfh.flush()
                 os.fsync(qfh.fileno())
             os.replace(qtmp, qjournal_path)
+            qdfd = os.open(os.path.dirname(qjournal_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(qdfd)
+            finally:
+                os.close(qdfd)
         except BaseException:
             try:
                 os.unlink(qtmp)
@@ -6795,6 +6820,11 @@ with open(tmp_p, "w", encoding="utf-8") as fh:
     fh.flush()
     os.fsync(fh.fileno())
 os.replace(tmp_p, out_p)
+_dfd = os.open(str(out_p.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 print("ok")
 PY_SAVE_ED_ROLES
             )
@@ -6879,6 +6909,11 @@ with open(tmp_p, "w", encoding="utf-8") as fh:
     fh.flush()
     os.fsync(fh.fileno())
 os.replace(tmp_p, out_p)
+_dfd = os.open(str(out_p.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
 print("ok")
 PY_SAVE_ED_STATE
                 )
@@ -6976,6 +7011,16 @@ try:
     os.rename(staged, prev_path)
 except OSError:
     if libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), RENAME_SWAP) != 0:
+        raise SystemExit(4)
+    raise SystemExit(3)
+try:
+    _pfd = os.open(os.path.dirname(prev_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(_pfd)
+    finally:
+        os.close(_pfd)
+except OSError:
+    if libc.renameatx_np(-2, os.fsencode(prev_path), -2, os.fsencode(target), RENAME_SWAP) != 0:
         raise SystemExit(4)
     raise SystemExit(3)
 PY_SWAP
@@ -7249,6 +7294,11 @@ def write_journal_atomic(path_str: str, payload: dict) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, target_path)
+        dfd = os.open(str(target_path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     except BaseException:
         try:
             os.unlink(tmp)

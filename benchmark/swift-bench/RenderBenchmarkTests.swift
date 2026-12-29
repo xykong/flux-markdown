@@ -835,16 +835,48 @@ final class RenderBenchmarkTests: XCTestCase {
         do {
             try fsyncResultsDir()
         } catch {
-            // Best-effort rollback so failed post-rename directory sync preserves previous latest.
-            if hadPriorLatest, let priorBytes = priorLatestBytes {
-                let rollbackTmp = resultsDir.appendingPathComponent(".\(prefix)-latest-rb.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
-                if (try? writeSyncedFileExclusively(at: rollbackTmp, bytes: priorBytes)) != nil {
+            // R56 F-02: Restore previous latest report (or remove newly created latest) AND
+            // durably fsync resultsDir after the compensating rename/unlink. If rollback or its
+            // directory sync fails, retain an explicit unresolved rollback artifact and throw a
+            // distinct unresolved durability error instead of claiming preservation.
+            var rollbackError: Error? = nil
+            do {
+                if hadPriorLatest, let priorBytes = priorLatestBytes {
+                    let rollbackTmp = resultsDir.appendingPathComponent(".\(prefix)-latest-rb.\(pid).\(UUID().uuidString.prefix(8).lowercased()).tmp")
+                    try writeSyncedFileExclusively(at: rollbackTmp, bytes: priorBytes)
                     if Darwin.rename(rollbackTmp.path, latestURL.path) != 0 {
+                        let rbErrno = errno
                         try? fm.removeItem(at: rollbackTmp)
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(rbErrno))
                     }
+                } else if !hadPriorLatest {
+                    try fm.removeItem(at: latestURL)
                 }
-            } else if !hadPriorLatest {
-                try? fm.removeItem(at: latestURL)
+                try fsyncResultsDir()
+            } catch let rbErr {
+                rollbackError = rbErr
+            }
+            if let rollbackError {
+                let artifactURL = resultsDir.appendingPathComponent(".\(prefix)-latest-rollback-unresolved.\(pid).\(UUID().uuidString.prefix(8).lowercased()).json")
+                let artifactDict: [String: Any] = [
+                    "status": "rollback-durability-unresolved",
+                    "latestPath": latestURL.path,
+                    "hadPriorLatest": hadPriorLatest,
+                    "primaryError": error.localizedDescription,
+                    "rollbackError": rollbackError.localizedDescription,
+                ]
+                if let artifactData = try? JSONSerialization.data(withJSONObject: artifactDict, options: [.prettyPrinted, .sortedKeys]) {
+                    try? writeSyncedFileExclusively(at: artifactURL, bytes: artifactData)
+                }
+                throw NSError(
+                    domain: "Benchmark",
+                    code: 12,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Latest report directory sync failed and rollback durability sync failed (\(rollbackError.localizedDescription)); retained unresolved rollback artifact at \(artifactURL.path)",
+                        NSUnderlyingErrorKey: rollbackError,
+                        "unresolvedRollbackArtifactPath": artifactURL.path,
+                    ]
+                )
             }
             throw error
         }

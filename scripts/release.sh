@@ -406,6 +406,11 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
                 _nfh.flush()
                 os.fsync(_nfh.fileno())
             os.replace(_ntmp, live_notes_p)
+            _ndfd = os.open(str(live_notes_p.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(_ndfd)
+            finally:
+                os.close(_ndfd)
         except BaseException:
             try:
                 os.unlink(_ntmp)
@@ -433,6 +438,11 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
                 _ifh.flush()
                 os.fsync(_ifh.fileno())
             os.replace(_itmp, _ps_path)
+            _dfd = os.open(str(_ps_path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(_dfd)
+            finally:
+                os.close(_dfd)
         except BaseException:
             try:
                 os.unlink(_itmp)
@@ -843,6 +853,11 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
                 mfh.flush()
                 os.fsync(mfh.fileno())
             os.replace(mtmp, pf_marker)
+            _mdfd = os.open(str(pf_marker.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(_mdfd)
+            finally:
+                os.close(_mdfd)
         except BaseException:
             try:
                 os.unlink(mtmp)
@@ -944,6 +959,11 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                 pf.flush()
                 os.fsync(pf.fileno())
             os.replace(ptmp, intent_path)
+            _pdfd = os.open(str(intent_path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(_pdfd)
+            finally:
+                os.close(_pdfd)
         except BaseException:
             try:
                 os.unlink(ptmp)
@@ -1171,6 +1191,11 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                 bfh.flush()
                 os.fsync(bfh.fileno())
             os.replace(bmtmp, bump_marker_rb)
+            _bmdfd = os.open(str(bump_marker_rb.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(_bmdfd)
+            finally:
+                os.close(_bmdfd)
         except BaseException:
             try:
                 os.unlink(bmtmp)
@@ -1245,6 +1270,11 @@ if dirty_paths == {'macports/Portfile'}:
                     rh.flush()
                     os.fsync(rh.fileno())
                 os.replace(rtmp, path)
+                _rdfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+                try:
+                    os.fsync(_rdfd)
+                finally:
+                    os.close(_rdfd)
             except BaseException:
                 try:
                     os.unlink(rtmp)
@@ -1461,6 +1491,11 @@ if dirty_paths == {'macports/Portfile'}:
                         ih_u.flush()
                         os.fsync(ih_u.fileno())
                     os.replace(itmp_u, export_intent_path)
+                    _idfd = os.open(str(export_intent_path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+                    try:
+                        os.fsync(_idfd)
+                    finally:
+                        os.close(_idfd)
                 except BaseException:
                     try:
                         os.unlink(itmp_u)
@@ -1601,6 +1636,11 @@ if dirty_paths == {'macports/Portfile'}:
                         afh.flush()
                         os.fsync(afh.fileno())
                     os.replace(atmp, amb_path)
+                    _adfd = os.open(str(amb_path.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+                    try:
+                        os.fsync(_adfd)
+                    finally:
+                        os.close(_adfd)
                 except BaseException:
                     try:
                         os.unlink(atmp)
@@ -2003,6 +2043,11 @@ try:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, target)
+    _dfd = os.open(str(target.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(_dfd)
+    finally:
+        os.close(_dfd)
 except BaseException:
     try:
         os.unlink(tmp)
@@ -2192,6 +2237,11 @@ def write_durable(target: Path, data: bytes) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, target)
+        dfd = os.open(str(target.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -2245,6 +2295,11 @@ def update_intent_durable(**updates) -> None:
             ih.flush()
             os.fsync(ih.fileno())
         os.replace(itmp, intent_file)
+        dfd = os.open(str(intent_file.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     except BaseException:
         try:
             os.unlink(itmp)
@@ -2514,6 +2569,11 @@ try:
             mfh.flush()
             os.fsync(mfh.fileno())
         os.replace(mtmp, bump_marker)
+        _bmdfd = os.open(str(bump_marker.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(_bmdfd)
+        finally:
+            os.close(_bmdfd)
     except BaseException:
         try:
             os.unlink(mtmp)
@@ -2651,6 +2711,11 @@ try:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, target)
+    _dfd = os.open(str(target.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(_dfd)
+    finally:
+        os.close(_dfd)
 except BaseException:
     try:
         os.unlink(tmp)
@@ -2838,6 +2903,11 @@ try:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, out_p)
+    _dfd = os.open(str(out_p.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(_dfd)
+    finally:
+        os.close(_dfd)
 except BaseException:
     try: os.unlink(tmp)
     except OSError: pass
@@ -2930,6 +3000,11 @@ try:
     if staged_sha != expected_sha:
         raise OSError(f"staged release_notes.md digest mismatch ({staged_sha} != {expected_sha})")
     os.replace(tmp_path, dst_path)
+    _dfd = os.open(str(dst_path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(_dfd)
+    finally:
+        os.close(_dfd)
 except Exception as exc:
     try:
         tmp_path.unlink()
@@ -3055,6 +3130,11 @@ try:
             mfh.flush()
             os.fsync(mfh.fileno())
         os.replace(mtmp, pf_marker)
+        _mdfd = os.open(str(pf_marker.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(_mdfd)
+        finally:
+            os.close(_mdfd)
     except BaseException:
         try:
             os.unlink(mtmp)
