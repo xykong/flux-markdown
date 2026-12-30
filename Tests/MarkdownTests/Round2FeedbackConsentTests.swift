@@ -284,21 +284,38 @@ final class Round2FeedbackConsentTests: XCTestCase {
         )
         fullDraft.shareAttachment = true
 
-        // 1. Open report window with the full document first (and wait for it to prepare).
+        // 1. Open report window with the full document first (and wait boundedly for initial ZIP staging).
         ErrorFeedback.showDraft(fullDraft, bringForward: false)
-        defer { ErrorFeedback.windowForTesting(incidentID: incident.id)?.window?.close() }
-        try await Task.sleep(nanoseconds: 200_000_000)
+        defer {
+            if let win = ErrorFeedback.windowForTesting(incidentID: incident.id)?.window {
+                win.isReleasedWhenClosed = false
+                win.close()
+            }
+        }
+        let initialDeadline = Date(timeIntervalSinceNow: 5.0)
+        while fullDraft.attachmentURL == nil && Date() < initialDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let initialZip = fullDraft.attachmentURL
 
         // 2. Now select ONLY the short sample in FeedbackMaterialWindow and hand off to review.
         let matWindow = FeedbackMaterialWindow(fullDraft)
-        defer { matWindow.window?.close() }
+        defer {
+            if let win = matWindow.window {
+                win.isReleasedWhenClosed = false
+                win.close()
+            }
+        }
         matWindow.selectMode(0)
         matWindow.setEditorTextForTesting("$x+1$")
         matWindow.reportHandler = { handoff in
             ErrorFeedback.showDraft(handoff, bringForward: false)
         }
         matWindow.openPage()
-        try await Task.sleep(nanoseconds: 200_000_000)
+        let sampleDeadline = Date(timeIntervalSinceNow: 5.0)
+        while (fullDraft.attachmentURL == nil || fullDraft.attachmentURL == initialZip) && Date() < sampleDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
 
         // The remembered draft MUST now hold the explicit sample only, with public sharing reset!
         XCTAssertEqual(fullDraft.materialContext?.mode, "sample")
