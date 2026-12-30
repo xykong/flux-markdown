@@ -643,8 +643,9 @@ global.window = {
         m = re.search(
             r"python3 - \"\$ISSUE64_EXPORT\" \"\$FROZEN_APP\" \"\$ISSUE64_INVALID_EXIT\" \"\$ISSUE64_INVALID_REASON\" \\\n"
             r"    \"\$INITIAL_EXE_SHA\" \"\$INITIAL_INDEX_SHA\" \"\$FROZEN_FIXTURE\" \"\$INITIAL_FIXTURE_SHA\" \\\n"
-            r"    \"\$START_RUNNER_COMMIT\" \"\$START_RUNNER_STATUS_SHA\" \"\$START_RUNNER_DIRTY\" \"\$FROZEN_INSPECTOR\" \"\$INITIAL_INSPECTOR_SHA\"(?: \\\n"
-            r"    \"\$FROZEN_RENDERER_ROOT\" \"\$FROZEN_PROVENANCE_META\" \"\$FROZEN_ASSET_CLOSURE_OUT\" \"\$FROZEN_ASSET_CLOSURE_SHA\"| \"\$FROZEN_RENDERER_ROOT\")? <<'PY'\n(.*?)\nPY",
+            r"    \"\$START_RUNNER_COMMIT\" \"\$START_RUNNER_STATUS_SHA\" \"\$START_RUNNER_DIRTY\" \"\$FROZEN_INSPECTOR\" \"\$INITIAL_INSPECTOR_SHA\" \\\n"
+            r"    \"\$FROZEN_RENDERER_ROOT\" \"\$FROZEN_PROVENANCE_META\" \"\$FROZEN_ASSET_CLOSURE_OUT\" \"\$FROZEN_ASSET_CLOSURE_SHA\" \\\n"
+            r"    \"\$VALID_PDF_IDENTITY\" \"\$RECOVERY_PDF_IDENTITY\" <<'PY'\n(.*?)\nPY",
             script_text,
             re.S,
         )
@@ -687,6 +688,10 @@ global.window = {
                 out.mkdir()
                 for f in ('valid.pdf', 'recovery.pdf'):
                     (out / f).write_bytes(pdf_bytes)
+                vst = os.lstat(out / 'valid.pdf')
+                rst = os.lstat(out / 'recovery.pdf')
+                valid_pdf_id = f'{vst.st_dev}:{vst.st_ino}'
+                recovery_pdf_id = f'{rst.st_dev}:{rst.st_ino}'
                 for f in ('structure.json', 'recovery-structure.json'):
                     (out / f).write_text(json.dumps({
                         'pdfSha256': pdf_sha,
@@ -727,6 +732,7 @@ global.window = {
                         exe_sha, index_sha, str(fixture_p), fixture_sha,
                         runner_commit, runner_status_sha, runner_dirty, str(inspector_p), inspector_sha,
                         str(app / 'Contents/Resources/dist'), str(frozen_prov_meta), str(frozen_ac_path), frozen_ac_sha,
+                        valid_pdf_id, recovery_pdf_id,
                     ],
                     input=m.group(1), cwd=fake_repo, env=git_env, text=True, check=True,
                 )
@@ -745,6 +751,7 @@ global.window = {
                             '0' * 64, index_sha, str(fixture_p), fixture_sha,
                             runner_commit, runner_status_sha, runner_dirty, str(inspector_p), inspector_sha,
                             str(app / 'Contents/Resources/dist'), str(frozen_prov_meta), str(frozen_ac_path), frozen_ac_sha,
+                            valid_pdf_id, recovery_pdf_id,
                         ],
                         input=m.group(1), cwd=fake_repo, env=git_env, capture_output=True, text=True,
                     )

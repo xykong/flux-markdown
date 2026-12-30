@@ -693,8 +693,9 @@ assert.deepStrictEqual(parseIssues('Fixes #12 on macOS 11.0.'), [12]);
             frozen_dist = tmp / "dist"
             frozen_dist.mkdir()
             (frozen_dist / "index.html").write_text("<html></html>", encoding="utf-8")
+            index_sha = hashlib.sha256(b"<html></html>").hexdigest()
             dist_tree = hashlib.sha256(
-                json.dumps({"index.html": {"type": "file", "sha256": hashlib.sha256(b"<html></html>").hexdigest()}}, sort_keys=True).encode("utf-8")
+                json.dumps({"index.html": {"type": "file", "sha256": index_sha}}, sort_keys=True).encode("utf-8")
             ).hexdigest()
             frozen_val = tmp / "frozen-val"
             (frozen_val / "scripts/issue64").mkdir(parents=True)
@@ -707,8 +708,22 @@ assert.deepStrictEqual(parseIssues('Fixes #12 on macOS 11.0.'), [12]);
                 "validationSourceHashes": {},
                 "rendererInputTreeHashes": {},
             }), encoding="utf-8")
-            (run_dir / "frozen-dist-pin.json").write_text(json.dumps({"treeDigest": dist_tree}), encoding="utf-8")
-            (run_dir / "report.json").write_text(json.dumps({"nativeInteractiveSuite": "pending"}), encoding="utf-8")
+            (run_dir / "frozen-dist-pin.json").write_text(json.dumps({"treeDigest": dist_tree, "bundleIndexSha256": index_sha}), encoding="utf-8")
+            pending_bytes = json.dumps({
+                "sourceCommit": head_oid,
+                "startCommit": head_oid,
+                "bundleIndexSha256": index_sha,
+                "frozenBundleTreeSha256": dist_tree,
+                "fixtureManifestSha256": "0" * 64,
+                "mathCasesSha256": "0" * 64,
+                "inputPayloadSha256": "0" * 64,
+                "production": {}, "offline": {}, "assetClosure": {}, "resourceFailure": {},
+                "mathResourceBoundary": {}, "mathResourceHTTP": {}, "mathLayout": {}, "mathLayoutMatrix": {},
+                "referenceGeometry": {}, "firstLoadCompatibility": {},
+                "nativeInteractiveSuite": "pending",
+            }).encode("utf-8")
+            pending_sha = hashlib.sha256(pending_bytes).hexdigest()
+            (run_dir / "report.json").write_bytes(pending_bytes)
             (run_dir / "native-suite.log").write_text("PASS\n", encoding="utf-8")
             (run_dir / "math-resource-boundary.json").write_text(json.dumps(good) + "\n", encoding="utf-8")
             (run_dir / "math-resource-boundary.log").write_text("clean\n", encoding="utf-8")
@@ -718,15 +733,16 @@ assert.deepStrictEqual(parseIssues('Fixes #12 on macOS 11.0.'), [12]);
             )
             self.assertEqual(r_pin.returncode, 0, r_pin.stderr)
             r_nat = subprocess.run(
-                [sys.executable, "-B", "-c", m_nat.group(1), str(run_dir), "passed", "0", str(frozen_dist), str(frozen_val)],
+                [sys.executable, "-B", "-c", m_nat.group(1), str(run_dir), "passed", "0", str(frozen_dist), str(frozen_val), pending_sha],
                 cwd=repo, env=env, capture_output=True, text=True,
             )
             self.assertEqual(r_nat.returncode, 0, r_nat.stderr)
             self.assertEqual(json.loads((run_dir / "report.json").read_text(encoding="utf-8"))["nativeInteractiveSuite"], "passed")
             # Missing math-resource-boundary-pin.json MUST block status=='passed'!
+            (run_dir / "report.json").write_bytes(pending_bytes)
             (run_dir / "math-resource-boundary-pin.json").unlink()
             r_nat_missing = subprocess.run(
-                [sys.executable, "-B", "-c", m_nat.group(1), str(run_dir), "passed", "0", str(frozen_dist), str(frozen_val)],
+                [sys.executable, "-B", "-c", m_nat.group(1), str(run_dir), "passed", "0", str(frozen_dist), str(frozen_val), pending_sha],
                 cwd=repo, env=env, capture_output=True, text=True,
             )
             self.assertNotEqual(r_nat_missing.returncode, 0, "PYNATIVE status=='passed' must reject missing math-resource-boundary-pin.json")

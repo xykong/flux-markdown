@@ -1019,7 +1019,7 @@ exit 99
 
         # P3-25: Real native probe focus-loss message classifies as blocked-environment!
         import re
-        m = re.search(r"python3 - \"\$ISSUE64_RUN\" \"\$ISSUE64_NATIVE_STATUS\" \"\$ISSUE64_NATIVE_RC\" \"\$FROZEN_DIST\" \"\$FROZEN_VALIDATION_DIR\" <<'PYNATIVE'\n(.*?)\nPYNATIVE", math_sh, re.S)
+        m = re.search(r"python3 - \"\$ISSUE64_RUN\" \"\$ISSUE64_NATIVE_STATUS\" \"\$ISSUE64_NATIVE_RC\" \"\$FROZEN_DIST\" \"\$FROZEN_VALIDATION_DIR\" \"\$PENDING_REPORT_SHA256\" <<'PYNATIVE'\n(.*?)\nPYNATIVE", math_sh, re.S)
         self.assertIsNotNone(m)
         with tempfile.TemporaryDirectory(prefix='flux-focus-') as d:
             tmp_focus = Path(d)
@@ -1037,7 +1037,8 @@ exit 99
             frozen_dist = tmp_focus / 'dist'
             frozen_dist.mkdir()
             (frozen_dist / 'index.html').write_text('<html></html>', encoding='utf-8')
-            dist_tree = hashlib.sha256(json.dumps({'index.html': {'type': 'file', 'sha256': hashlib.sha256(b'<html></html>').hexdigest()}}, sort_keys=True).encode('utf-8')).hexdigest()
+            index_sha = hashlib.sha256(b'<html></html>').hexdigest()
+            dist_tree = hashlib.sha256(json.dumps({'index.html': {'type': 'file', 'sha256': index_sha}}, sort_keys=True).encode('utf-8')).hexdigest()
             frozen_val = tmp_focus / 'frozen-val'
             frozen_val.mkdir()
             run_dir = tmp_focus / 'run'
@@ -1049,11 +1050,25 @@ exit 99
                 'validationSourceHashes': {},
                 'rendererInputTreeHashes': {},
             }), encoding='utf-8')
-            (run_dir / 'frozen-dist-pin.json').write_text(json.dumps({'treeDigest': dist_tree}), encoding='utf-8')
-            (run_dir / 'report.json').write_text(json.dumps({'nativeInteractiveSuite': 'pending'}), encoding='utf-8')
+            (run_dir / 'frozen-dist-pin.json').write_text(json.dumps({'treeDigest': dist_tree, 'bundleIndexSha256': index_sha}), encoding='utf-8')
+            pending_bytes = json.dumps({
+                'sourceCommit': head_oid,
+                'startCommit': head_oid,
+                'bundleIndexSha256': index_sha,
+                'frozenBundleTreeSha256': dist_tree,
+                'fixtureManifestSha256': '0' * 64,
+                'mathCasesSha256': '0' * 64,
+                'inputPayloadSha256': '0' * 64,
+                'production': {}, 'offline': {}, 'assetClosure': {}, 'resourceFailure': {},
+                'mathResourceBoundary': {}, 'mathResourceHTTP': {}, 'mathLayout': {}, 'mathLayoutMatrix': {},
+                'referenceGeometry': {}, 'firstLoadCompatibility': {},
+                'nativeInteractiveSuite': 'pending',
+            }).encode('utf-8')
+            (run_dir / 'report.json').write_bytes(pending_bytes)
+            pending_sha = hashlib.sha256(pending_bytes).hexdigest()
             (run_dir / 'native-suite.log').write_text('Error: Foreground WebKit document did not receive focus\n', encoding='utf-8')
             r = subprocess.run(
-                [sys.executable, '-c', m.group(1), str(run_dir), 'failed', '1', str(frozen_dist), str(frozen_val)],
+                [sys.executable, '-c', m.group(1), str(run_dir), 'failed', '1', str(frozen_dist), str(frozen_val), pending_sha],
                 cwd=repo_dir, env=git_env, capture_output=True, text=True,
             )
             self.assertEqual(r.returncode, 0, r.stderr)

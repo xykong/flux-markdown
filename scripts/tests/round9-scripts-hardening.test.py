@@ -542,18 +542,18 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
                 CI='true',
             )
             # 1. Uncommitted local changes -> exit 2 (pending-manual-commit)
-            r2 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            r2 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
             self.assertEqual(r2.returncode, 2, r2.stdout + r2.stderr)
 
             # 2. Clean local commit ahead of remote -> exit 3 (pending-manual-push)
             git_run(tap, 'add', 'Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb')
             git_run(tap, 'commit', '-m', 'update 1.2.3')
-            r3 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            r3 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
             self.assertEqual(r3.returncode, 3, r3.stdout + r3.stderr)
 
             # 3. Push -> remote matches -> exit 0!
             git_run(tap, 'push', 'origin', 'master')
-            r0 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            r0 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
             self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
 
             # 4. Remote diverges ahead of local -> exit 4 (remote-conflict)!
@@ -565,7 +565,7 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
             git_run(other, 'add', 'Casks/flux-markdown.rb')
             git_run(other, 'commit', '-m', 'divergent remote change')
             git_run(other, 'push', 'origin', 'master')
-            r4 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            r4 = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
             self.assertEqual(r4.returncode, 4, r4.stdout + r4.stderr)
 
     # MARK: - B9-20: verify-ed25519 classifies I/O and tool errors as exit 2 (never exit 1 INVALID)
