@@ -18,9 +18,13 @@ assert(reference && reference.getAttribute('aria-label')==='(1)','Reference grap
 const pythagoreanContainers=[...root.querySelectorAll('mjx-container')].filter(node=>{
     const math=node.querySelector('mjx-assistive-mml math');
     if(!math)return false;
+    const isDisplay=node.getAttribute('display')==='true'||math.getAttribute('display')==='block';
+    if(!isDisplay)return false;
     const latex=(math.getAttribute('data-latex')||'').replace(/\s+/g,'');
     const text=(math.textContent||'').replace(/\s+/g,'');
-    return latex.includes('a^2+b^2=c^2')||(text.includes('a2+b2=c2')&&text.includes('(1)'));
+    const hasNumberOne=text.includes('(1)')||latex.includes('\\tag{1}');
+    const hasFormula=latex.includes('a^2+b^2=c^2')||text.includes('a2+b2=c2');
+    return hasNumberOne&&hasFormula;
 });
 assert(pythagoreanContainers.length===1,'Expected unique Pythagorean equation container');
 const eqContainer=pythagoreanContainers[0];

@@ -694,7 +694,7 @@ _HTML5_ASCII_WS = frozenset('\t\n\f\r ')
 
 class EntryAssetParser:
     """Deterministic HTML5 entry scanner consistent across Python 3.9 through 3.14+ (B25-35, B29-17, B30-12, B31-11, B31-25)."""
-    _RESOURCE_ATTRS = frozenset({'type', 'src', 'srcset', 'imagesrcset', 'poster', 'href', 'rel', 'media', 'disabled', 'nomodule', 'style'})
+    _RESOURCE_ATTRS = frozenset({'type', 'src', 'srcset', 'imagesrcset', 'poster', 'href', 'xlink:href', 'rel', 'media', 'disabled', 'nomodule', 'style'})
     # B32-10: In scripting-enabled HTML5 parsing, <noscript> is a RAWTEXT element (just like
     # <style>/<textarea>/<xmp>/<iframe>/<noembed>/<noframes>), so `</template>` inside `<noscript>`
     # is raw text and MUST NEVER close an enclosing `<template>`!
@@ -740,6 +740,7 @@ class EntryAssetParser:
         n = len(html)
         i = 0
         inert_stack: list[str] = []
+        svg_depth = 0
 
         while i < n:
             lt = html.find('<', i)
@@ -797,6 +798,8 @@ class EntryAssetParser:
                         if inert_stack[idx] == close_name:
                             del inert_stack[idx:]
                             break
+                elif not inert_stack and close_name == 'svg' and svg_depth > 0:
+                    svg_depth -= 1
                 i = gt + 1
                 continue
 
@@ -812,6 +815,7 @@ class EntryAssetParser:
 
             attrs: list[tuple[str, str | None]] = []
             tag_closed = False
+            self_closing = False
             while j < n:
                 while j < n and html[j] in _HTML5_ASCII_WS:
                     j += 1
@@ -825,6 +829,7 @@ class EntryAssetParser:
                     if j + 1 < n and html[j + 1] == '>':
                         j += 2
                         tag_closed = True
+                        self_closing = True
                         break
                     j += 1
                     continue
@@ -934,12 +939,15 @@ class EntryAssetParser:
             attr_map: dict[str, str | None] = {}
             for k, v in attrs:
                 if k in attr_map:
-                    if tag_l in ('script', 'link', 'base', 'img', 'source', 'video') and k in self._RESOURCE_ATTRS:
+                    if tag_l in ('script', 'link', 'base', 'img', 'source', 'video', 'image') and k in self._RESOURCE_ATTRS:
                         raise ValueError(
                             f'Duplicate resource-relevant attribute {k!r} on <{tag_l}> in index.html'
                         )
                     continue
                 attr_map[k] = v
+
+            if tag_l == 'svg' and not self_closing:
+                svg_depth += 1
 
             # R45 F-12: Collect active HTML style="..." attribute declarations outside inert subtrees
             # so CSS url(...) / image-set(...) dependencies in inline style attributes are verified!
@@ -954,6 +962,23 @@ class EntryAssetParser:
                     self.image_refs.append(attr_map['src'])
                 if attr_map.get('srcset'):
                     self.image_refs.extend(_parse_html_srcset(attr_map['srcset']))
+                i = j
+                continue
+
+            if tag_l == 'image':
+                # R62 B-F04: Inside active <svg>, <image> resolves href (preferred) or legacy
+                # xlink:href; outside <svg>, HTML5 parses <image> as <img> (src/srcset).
+                if svg_depth > 0:
+                    svg_img_href = attr_map.get('href')
+                    if svg_img_href is None or not svg_img_href.strip():
+                        svg_img_href = attr_map.get('xlink:href')
+                    if svg_img_href:
+                        self.image_refs.append(svg_img_href)
+                else:
+                    if attr_map.get('src'):
+                        self.image_refs.append(attr_map['src'])
+                    if attr_map.get('srcset'):
+                        self.image_refs.extend(_parse_html_srcset(attr_map['srcset']))
                 i = j
                 continue
 
@@ -1042,6 +1067,7 @@ RENDERER_BUNDLE_MAX_RESOURCE_BYTES = 32 * 1024 * 1024  # 33_554_432 bytes
 NONEMPTY_ASSET_SUFFIXES = frozenset({
     '.js', '.mjs', '.cjs', '.css', '.wasm', '.html', '.htm', '.json',
     '.woff', '.woff2', '.ttf', '.otf', '.svg',
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico', '.bmp', '.tif', '.tiff',
 })
 
 
@@ -1219,7 +1245,7 @@ def verify_bundle(
             img_fs = _url_path_to_fs_rel(clean_img)
             if extension_mode and is_host_only_typst_asset(img_fs):
                 raise ValueError(f'index.html image reference targets stripped host-only asset: {img_fs!r}')
-            bundled_file(clean_img, is_url=True)
+            bundled_file(clean_img, is_url=True, require_nonempty=True)
             entry_refs.append(img_fs)
     if not entry_refs:
         raise ValueError('index.html contains no local script or stylesheet references')

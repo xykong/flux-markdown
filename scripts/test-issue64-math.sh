@@ -162,7 +162,8 @@ PY_VERIFY_FROZEN
 source "$FROZEN_VALIDATION_DIR/scripts/issue64/stage-supervisor.sh"
 
 verify_frozen_validation_tree "corpus-preparation"
-python3 - "$ISSUE64_RUN" "$FROZEN_VALIDATION_DIR" <<'PY'
+PENDING_REPORT_DIGEST_FILE=$(umask 077 && mktemp)
+python3 - "$ISSUE64_RUN" "$FROZEN_VALIDATION_DIR" "$PENDING_REPORT_DIGEST_FILE" <<'PY'
 from pathlib import Path
 import json, hashlib, base64, sys
 out=Path(sys.argv[1]); frozen=Path(sys.argv[2]); fixture=frozen/'Tests/fixtures/issues/64'
@@ -583,11 +584,38 @@ report['firstLoadCompatibility']=json.loads((out/'first-load-compat.json').read_
 report['nativeInteractiveSuite']='pending'
 report['worktreeDirty']=start_pin['worktreeDirty']
 report['validationSourceHashes']=start_pin['validationSourceHashes']
-(out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
+pending_bytes=(json.dumps(report,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+pending_sha=hashlib.sha256(pending_bytes).hexdigest()
+import tempfile as _tf_pending
+_pfd, _ptmp = _tf_pending.mkstemp(prefix='.report.pending.', suffix='.tmp', dir=str(out))
+try:
+    with os.fdopen(_pfd, 'wb') as _pfh:
+        _pfh.write(pending_bytes)
+        _pfh.flush()
+        os.fsync(_pfh.fileno())
+    os.replace(_ptmp, out/'report.json')
+    _pdfd = os.open(str(out), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(_pdfd)
+    finally:
+        os.close(_pdfd)
+except BaseException:
+    try:
+        os.unlink(_ptmp)
+    except OSError:
+        pass
+    raise
+Path(sys.argv[3]).write_text(pending_sha + '\n', encoding='utf-8')
 print('PASS noninteractive renderer and standalone-HTML checks; native interaction remains pending')
 print('Evidence:',out)
 print('Not covered by this runner:',', '.join(report['notCovered']))
 PY
+PENDING_REPORT_SHA256=$(cat "$PENDING_REPORT_DIGEST_FILE")
+rm -f "$PENDING_REPORT_DIGEST_FILE"
+if ! [[ "$PENDING_REPORT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    printf 'Failed to capture valid pending report.json SHA-256 before native suite\n' >&2
+    exit 1
+fi
 verify_frozen_validation_tree "native-interactive-suite"
 ISSUE64_NATIVE_RC=0
 run_supervised_stage_rc "native-interactive-suite" "${ISSUE64_NATIVE_SUITE_TIMEOUT:-420}" \
@@ -610,14 +638,57 @@ else
     ISSUE64_NATIVE_STATUS=failed
 fi
 verify_frozen_validation_tree "completion"
-python3 - "$ISSUE64_RUN" "$ISSUE64_NATIVE_STATUS" "$ISSUE64_NATIVE_RC" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR" <<'PYNATIVE'
+python3 - "$ISSUE64_RUN" "$ISSUE64_NATIVE_STATUS" "$ISSUE64_NATIVE_RC" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR" "$PENDING_REPORT_SHA256" <<'PYNATIVE'
 from pathlib import Path
-import hashlib,json,os,stat,subprocess,sys
-out=Path(sys.argv[1]);p=out/'report.json';report=json.loads(p.read_text());status=sys.argv[2];native_rc=int(sys.argv[3]);frozen_dist=Path(sys.argv[4]);frozen_val=Path(sys.argv[5])
+import hashlib,json,os,stat,subprocess,sys,tempfile
+out=Path(sys.argv[1]);p=out/'report.json';status=sys.argv[2];native_rc=int(sys.argv[3]);frozen_dist=Path(sys.argv[4]);frozen_val=Path(sys.argv[5]);expected_pending_sha=sys.argv[6].strip().lower()
+# R62 B-F03: Bind the exact pending report.json serialized bytes (and pending schema + startCommit)
+# carried across the native suite call before promoting to completed report.json atomically!
+_o_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+try:
+    _rfd = os.open(str(p), _o_flags)
+except OSError as exc:
+    raise SystemExit(f'Pending report.json unavailable or symlinked after native suite ({p}): {exc}') from exc
+try:
+    _rst = os.fstat(_rfd)
+    if not stat.S_ISREG(_rst.st_mode):
+        raise SystemExit(f'Pending report.json is not a regular file: {p}')
+    pending_raw = b''
+    while True:
+        _chunk = os.read(_rfd, 65536)
+        if not _chunk:
+            break
+        pending_raw += _chunk
+finally:
+    os.close(_rfd)
+actual_pending_sha = hashlib.sha256(pending_raw).hexdigest()
+if actual_pending_sha != expected_pending_sha:
+    raise SystemExit(
+        f'Pending report.json changed during native interactive suite '
+        f'(expected={expected_pending_sha}, actual={actual_pending_sha}); refusing to promote replaced report.'
+    )
+report = json.loads(pending_raw.decode('utf-8'))
 # B15-30, B22-49 & B27-31: Verify checkout revision, working-tree status, source hashes, frozen
 # validation tree hashes, and frozen dist strict entry-type inventory did NOT drift!
 start_pin=json.loads((out/'start-pin.json').read_text(encoding='utf-8'))
 dist_pin=json.loads((out/'frozen-dist-pin.json').read_text(encoding='utf-8'))
+required_pending_keys = (
+    'sourceCommit', 'startCommit', 'bundleIndexSha256', 'frozenBundleTreeSha256',
+    'fixtureManifestSha256', 'mathCasesSha256', 'inputPayloadSha256',
+    'production', 'offline', 'assetClosure', 'resourceFailure',
+    'mathResourceBoundary', 'mathResourceHTTP', 'mathLayout', 'mathLayoutMatrix',
+    'referenceGeometry', 'firstLoadCompatibility', 'nativeInteractiveSuite',
+)
+if (
+    not isinstance(report, dict)
+    or any(k not in report for k in required_pending_keys)
+    or report.get('nativeInteractiveSuite') != 'pending'
+    or report.get('startCommit') != start_pin['startCommit']
+    or report.get('sourceCommit') != start_pin['startCommit']
+    or report.get('bundleIndexSha256') != dist_pin['bundleIndexSha256']
+    or report.get('frozenBundleTreeSha256') != dist_pin['treeDigest']
+):
+    raise SystemExit('Pending report.json failed pending-schema or startCommit verification; refusing promotion.')
 end_commit=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
 end_status_sha=hashlib.sha256(subprocess.check_output(['git','status','--porcelain','-z'])).hexdigest()
 end_src_hashes={n:hashlib.sha256(Path(n).read_bytes()).hexdigest() for n in start_pin['validationSourceHashes']}
@@ -717,7 +788,25 @@ if status=='failed' and any(reason in (out/'native-suite.log').read_text() for r
 report['endCommit']=end_commit
 report['nativeInteractiveSuite']=status
 report['nativeInteractiveExitCode']=native_rc
-p.write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
+final_bytes=(json.dumps(report,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+_ffd, _ftmp = tempfile.mkstemp(prefix='.report.final.', suffix='.tmp', dir=str(out))
+try:
+    with os.fdopen(_ffd, 'wb') as _ffh:
+        _ffh.write(final_bytes)
+        _ffh.flush()
+        os.fsync(_ffh.fileno())
+    os.replace(_ftmp, p)
+    _fdfd = os.open(str(out), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(_fdfd)
+    finally:
+        os.close(_fdfd)
+except BaseException:
+    try:
+        os.unlink(_ftmp)
+    except OSError:
+        pass
+    raise
 print('Native interactive suite:',status)
 PYNATIVE
 if [ "$ISSUE64_NATIVE_STATUS" != "passed" ]; then

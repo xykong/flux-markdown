@@ -640,10 +640,26 @@ for name in files:
         raise SystemExit('Packaged renderer differs from current build: '+name)
 PY
 
-# 1. Valid PDF export + PDF inspection (frozen fixture & frozen inspector, bounded deadlines — B13-35, B14-20, B14-27, B14-28)
+# 1. Valid PDF export + PDF inspection (frozen fixture & frozen inspector, bounded deadlines — B13-35, B14-20, B14-27, B14-28, R62 B-F02)
+if [ -e "$ISSUE64_EXPORT/valid.pdf" ] || [ -L "$ISSUE64_EXPORT/valid.pdf" ]; then
+    printf 'Expected absent output path before valid-export: %s\n' "$ISSUE64_EXPORT/valid.pdf" >&2
+    exit 1
+fi
 run_supervised_step valid-export "$STEP_TIMEOUT" "$ISSUE64_EXPORT/valid.log" "$ISSUE64_EXPORT/valid.log" \
     "$FROZEN_APP/Contents/MacOS/FluxMarkdown" --export-pdf "$FROZEN_FIXTURE" "$ISSUE64_EXPORT/valid.pdf"
 verify_frozen_inventory valid-export
+VALID_PDF_IDENTITY=$(python3 - "$ISSUE64_EXPORT/valid.pdf" <<'PY_ID'
+import os, stat, sys
+p = sys.argv[1]
+try:
+    st = os.lstat(p)
+except FileNotFoundError:
+    sys.exit(f'valid-export did not create {p}')
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    sys.exit(f'valid-export output must be a regular non-symlink file: {p}')
+print(f'{st.st_dev}:{st.st_ino}')
+PY_ID
+)
 run_supervised_step valid-inspect "$INSPECTOR_TIMEOUT" "$ISSUE64_EXPORT/structure.json" "$ISSUE64_EXPORT/valid-inspect.stderr" \
     "$SWIFT_BIN" "$FROZEN_INSPECTOR" "$ISSUE64_EXPORT/valid.pdf"
 
@@ -695,10 +711,29 @@ print('mathematics-blocker-prepare-export')
 PY
 )
 
-# 3. Verify clean recovery with a subsequent valid PDF export using the SAME frozen fixture & frozen inspector (B13-35, B14-27, B14-28)
+# 3. Verify clean recovery with a subsequent valid PDF export using the SAME frozen fixture & frozen inspector (B13-35, B14-27, B14-28, R62 B-F02)
+if [ -e "$ISSUE64_EXPORT/recovery.pdf" ] || [ -L "$ISSUE64_EXPORT/recovery.pdf" ]; then
+    printf 'Unexpected pre-existing entry at recovery output path before recovery-export: %s\n' "$ISSUE64_EXPORT/recovery.pdf" >&2
+    exit 1
+fi
 run_supervised_step recovery-export "$STEP_TIMEOUT" "$ISSUE64_EXPORT/recovery.log" "$ISSUE64_EXPORT/recovery.log" \
     "$FROZEN_APP/Contents/MacOS/FluxMarkdown" --export-pdf "$FROZEN_FIXTURE" "$ISSUE64_EXPORT/recovery.pdf"
 verify_frozen_inventory recovery-export
+RECOVERY_PDF_IDENTITY=$(python3 - "$ISSUE64_EXPORT/recovery.pdf" "$VALID_PDF_IDENTITY" <<'PY_REC_ID'
+import os, stat, sys
+p, valid_id = sys.argv[1:3]
+try:
+    st = os.lstat(p)
+except FileNotFoundError:
+    sys.exit(f'recovery-export did not create {p}')
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    sys.exit(f'recovery-export output must be a regular non-symlink file: {p}')
+rec_id = f'{st.st_dev}:{st.st_ino}'
+if rec_id == valid_id:
+    sys.exit(f'recovery.pdf shares file identity ({rec_id}) with valid.pdf; expected a freshly created file')
+print(rec_id)
+PY_REC_ID
+)
 # B23-40: Re-verify bundle signature AFTER all exports complete before recording signatureVerified: true!
 codesign --verify --deep --strict "$FROZEN_APP" > "$ISSUE64_EXPORT/signature-final.log" 2>&1
 run_supervised_step recovery-inspect "$INSPECTOR_TIMEOUT" "$ISSUE64_EXPORT/recovery-structure.json" "$ISSUE64_EXPORT/recovery-inspect.stderr" \
@@ -707,9 +742,10 @@ run_supervised_step recovery-inspect "$INSPECTOR_TIMEOUT" "$ISSUE64_EXPORT/recov
 python3 - "$ISSUE64_EXPORT" "$FROZEN_APP" "$ISSUE64_INVALID_EXIT" "$ISSUE64_INVALID_REASON" \
     "$INITIAL_EXE_SHA" "$INITIAL_INDEX_SHA" "$FROZEN_FIXTURE" "$INITIAL_FIXTURE_SHA" \
     "$START_RUNNER_COMMIT" "$START_RUNNER_STATUS_SHA" "$START_RUNNER_DIRTY" "$FROZEN_INSPECTOR" "$INITIAL_INSPECTOR_SHA" \
-    "$FROZEN_RENDERER_ROOT" "$FROZEN_PROVENANCE_META" "$FROZEN_ASSET_CLOSURE_OUT" "$FROZEN_ASSET_CLOSURE_SHA" <<'PY'
+    "$FROZEN_RENDERER_ROOT" "$FROZEN_PROVENANCE_META" "$FROZEN_ASSET_CLOSURE_OUT" "$FROZEN_ASSET_CLOSURE_SHA" \
+    "$VALID_PDF_IDENTITY" "$RECOVERY_PDF_IDENTITY" <<'PY'
 from pathlib import Path
-import hashlib, json, os, re, subprocess, sys
+import hashlib, json, os, re, stat, subprocess, sys
 
 out = Path(sys.argv[1])
 app = Path(sys.argv[2])
@@ -726,7 +762,34 @@ frozen_renderer_root = Path(sys.argv[14]) if len(sys.argv) > 14 else (app / 'Con
 frozen_prov_meta = Path(sys.argv[15])
 frozen_asset_closure_path = Path(sys.argv[16])
 frozen_asset_closure_sha = sys.argv[17].strip().lower()
+expected_valid_pdf_id = sys.argv[18].strip()
+expected_recovery_pdf_id = sys.argv[19].strip()
 digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+
+def digest_verified_regular_pdf(path: Path, expected_id: str, label: str) -> tuple[str, str]:
+    o_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(str(path), o_flags)
+    except OSError as exc:
+        raise SystemExit(f'{label}.pdf could not be opened as a non-symlink regular file ({path}): {exc}') from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f'{label}.pdf is not a regular file: {path}')
+        actual_id = f'{st.st_dev}:{st.st_ino}'
+        if actual_id != expected_id:
+            raise SystemExit(
+                f'{label}.pdf file identity changed before final digest ({expected_id} -> {actual_id})'
+            )
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            h.update(chunk)
+        return h.hexdigest(), actual_id
+    finally:
+        os.close(fd)
 executable_sha = digest(app / 'Contents/MacOS/FluxMarkdown')
 index_sha = digest(frozen_renderer_root / 'index.html')
 fixture_sha = digest(frozen_fixture)
@@ -885,8 +948,10 @@ if os.path.lexists(out / 'invalid.pdf'):
         f'Refusing to publish passing PDF export report: unexpected entry exists at {out / "invalid.pdf"}'
     )
 
-valid_pdf_sha = digest(out / 'valid.pdf')
-recovery_pdf_sha = digest(out / 'recovery.pdf')
+valid_pdf_sha, final_valid_id = digest_verified_regular_pdf(out / 'valid.pdf', expected_valid_pdf_id, 'valid')
+recovery_pdf_sha, final_recovery_id = digest_verified_regular_pdf(out / 'recovery.pdf', expected_recovery_pdf_id, 'recovery')
+if final_valid_id == final_recovery_id:
+    raise SystemExit(f'valid.pdf and recovery.pdf share the same file identity ({final_valid_id})')
 valid_structure = validate_inspector_structure(
     _loads_json_no_duplicates((out / 'structure.json').read_text(encoding='utf-8'), 'structure.json'), valid_pdf_sha, 'valid'
 )

@@ -394,13 +394,42 @@ function extractActiveLocalScripts(htmlPath) {
 
 function runRedirectCodes(codes, search) {
   const calls = [];
-  const sandbox = { URLSearchParams, location: { search, replace: v => calls.push(v) } };
+  // R62 B-F18: Trap ALL navigation paths (location.replace, location.assign, location.reload,
+  // setters on location.href/pathname/hash/search/etc., AND global location / window.location
+  // assignment) so fallback regressions navigating via setters or assign() can never evade CI!
+  const locationObj = {
+    replace: v => calls.push(v),
+    assign: v => calls.push({ navigation: 'assign', value: v }),
+    reload: () => calls.push({ navigation: 'reload' }),
+  };
+  let curSearch = search;
+  Object.defineProperty(locationObj, 'search', {
+    enumerable: true,
+    configurable: false,
+    get() { return curSearch; },
+    set(v) { calls.push({ navigation: 'location.search=', value: v }); },
+  });
+  for (const prop of ['href', 'pathname', 'hash', 'protocol', 'host', 'hostname', 'port', 'origin']) {
+    Object.defineProperty(locationObj, prop, {
+      enumerable: true,
+      configurable: false,
+      get() { return prop === 'href' ? `https://t.xykong.cc/go/${curSearch}` : ''; },
+      set(v) { calls.push({ navigation: `location.${prop}=`, value: v }); },
+    });
+  }
+  const sandbox = { URLSearchParams };
+  Object.defineProperty(sandbox, 'location', {
+    enumerable: true,
+    configurable: false,
+    get() { return locationObj; },
+    set(v) { calls.push({ navigation: 'location=', value: v }); },
+  });
   // R46 F-28: Isolate and synchronously drain VM microtasks after every script evaluation under a
   // bounded timeout so queued async redirects (`Promise.resolve().then(...)`, `queueMicrotask(...)`)
   // are captured BEFORE comparing the recorded call sequence!
   const ctx = vm.createContext(sandbox, { microtaskMode: 'afterEvaluate' });
   const evalOpts = { timeout: 1000 };
-  vm.runInContext('globalThis.queueMicrotask = fn => Promise.resolve().then(fn);', ctx, evalOpts);
+  vm.runInContext('globalThis.window = globalThis; globalThis.self = globalThis; globalThis.queueMicrotask = fn => Promise.resolve().then(fn);', ctx, evalOpts);
   for (const entry of codes) {
     const isObj = entry !== null && typeof entry === 'object';
     const code = isObj ? entry.code : entry;
@@ -453,6 +482,27 @@ if (require.main === module) {
     () => assert.deepEqual(runRedirect("location.replace('https://t.xykong.cc/p/1001');location.replace('https://t.xykong.cc/p/1001');", '?u=1001'), ['https://t.xykong.cc/p/1001']),
     assert.AssertionError,
     'Harness must reject duplicate location.replace calls'
+  );
+  // R62 B-F18: Negative controls proving setter and assign() navigations are recorded and rejected!
+  assert.throws(
+    () => assert.deepEqual(runRedirect("location.href = '/go/';", '?u=9999'), []),
+    assert.AssertionError,
+    'Harness must reject location.href assignment on unrecognized identifier'
+  );
+  assert.throws(
+    () => assert.deepEqual(runRedirect("location = '/go/';", '?u=9999'), []),
+    assert.AssertionError,
+    'Harness must reject global location assignment on unrecognized identifier'
+  );
+  assert.throws(
+    () => assert.deepEqual(runRedirect("window.location.assign('https://t.xykong.cc/p/1001');", '?u=1001'), ['https://t.xykong.cc/p/1001']),
+    assert.AssertionError,
+    'Harness must reject location.assign instead of location.replace'
+  );
+  assert.throws(
+    () => assert.deepEqual(runRedirect("location.replace('https://t.xykong.cc/p/1001'); location.href = '/extra';", '?u=1001'), ['https://t.xykong.cc/p/1001']),
+    assert.AssertionError,
+    'Harness must reject a second navigation after a valid location.replace'
   );
   console.log('PASS: shipping HTML script check, fixed numeric mapping, unknown/duplicate rejection, no open redirect, exact call-list verification');
 }

@@ -50,8 +50,34 @@ clearInterval(timer);
 queue.port1.close();
 queue.port2.close();
 observer.disconnect();
-if (firstDOM === null || !root.textContent.trimEnd().endsWith('LAST-MARKER')) {
+const activeCase = typeof fixtureCase === 'string' ? fixtureCase : 'dense';
+const text = root.textContent || '';
+const hasEndMarker = text.trimEnd().endsWith('LAST-MARKER');
+const headingEl = root.querySelector('h1');
+const hasSessionHeading = Boolean(headingEl && (headingEl.textContent || '').trim() === 'Session');
+const guideLinks = root.querySelectorAll('a[href="https://example.com/guide"]').length;
+let hasMiddleBlock = false;
+if (activeCase === 'prose') {
+    hasMiddleBlock = text.includes('Paragraph 0.') && text.includes('Paragraph 100.') && root.childElementCount >= 10;
+} else if (activeCase === 'chinese') {
+    hasMiddleBlock = text.includes('第 0 页') && text.includes('第 100 页') && root.childElementCount >= 10;
+} else if (activeCase === 'single') {
+    hasMiddleBlock = text.includes('PPPPPPPPPPPPPPPP');
+} else if (activeCase === 'html') {
+    hasMiddleBlock = text.includes('Turn 0') && text.includes('Turn 100') && root.querySelector('details') !== null && root.childElementCount >= 10;
+} else {
+    hasMiddleBlock = text.includes('Turn 0') && text.includes('Turn 100') && root.childElementCount >= 10;
+}
+if (firstDOM === null || !hasEndMarker) {
     throw new Error('The complete fixture was not rendered');
+}
+if (mode !== 'follow') {
+    if (!hasSessionHeading || !hasMiddleBlock) {
+        throw new Error(`Incomplete full-document render for case=${activeCase} mode=${mode} (heading=${hasSessionHeading}, middle=${hasMiddleBlock})`);
+    }
+    if (activeCase === 'refs' && guideLinks !== 1) {
+        throw new Error(`Expected exactly 1 resolved guide link for refs fixture (got ${guideLinks})`);
+    }
 }
 // Hash outside the timed region to compare the rendered DOM across builds.
 let hash = 2166136261;
@@ -61,5 +87,5 @@ return {
     visibility: document.visibilityState, bytes: new TextEncoder().encode(source).length,
     firstDOM, maxTurnGap, maxTimerDelay, complete: end - started, timerTicks, turns,
     firstBlockCount, firstHasEnd, blocks: root.childElementCount, domHash: hash >>> 0,
-    guideLinks: root.querySelectorAll('a[href="https://example.com/guide"]').length
+    guideLinks, hasSessionHeading, hasMiddleBlock, hasEndMarker
 };

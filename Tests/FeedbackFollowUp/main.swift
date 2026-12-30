@@ -485,24 +485,32 @@ private func runFeedbackFollowUpChecks() throws {
     try check(unchanged == snapshot.source, "original not modified")
 }
 
-private func markFollowUpProbeQuiescedIfRequested() {
+private func markFollowUpProbeQuiescedIfRequested() throws {
     guard let markerPath = ProcessInfo.processInfo.environment["FLUX_TEST_FEEDBACK_FOLLOWUP_QUIESCED_MARKER"],
           !markerPath.isEmpty else { return }
-    try? "quiesced\n".write(toFile: markerPath, atomically: true, encoding: .utf8)
+    try "quiesced\n".write(toFile: markerPath, atomically: true, encoding: .utf8)
 }
 
 do {
     try runFeedbackFollowUpChecks()
-    markFollowUpProbeQuiescedIfRequested()
+    try markFollowUpProbeQuiescedIfRequested()
     print("PASS feedback association, durable click-only unread, exact links, bounded ZIP and resource selection")
 } catch let err as FollowUpTestFailure {
     if !err.unresolvedOwnership {
-        markFollowUpProbeQuiescedIfRequested()
+        do {
+            try markFollowUpProbeQuiescedIfRequested()
+        } catch {
+            fputs("FAIL feedback follow-up: unable to persist quiesced marker: \(error)\n", stderr)
+        }
     }
     fputs("FAIL feedback follow-up: \(err.message)\n", stderr)
     exit(err.exitCode)
 } catch {
-    markFollowUpProbeQuiescedIfRequested()
+    do {
+        try markFollowUpProbeQuiescedIfRequested()
+    } catch let markerErr {
+        fputs("FAIL feedback follow-up: unable to persist quiesced marker: \(markerErr)\n", stderr)
+    }
     fputs("FAIL feedback follow-up: \(error)\n", stderr)
     exit(1)
 }

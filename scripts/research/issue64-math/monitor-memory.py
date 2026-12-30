@@ -718,15 +718,28 @@ try:
                 if exit_code is None:
                     exit_code = p.returncode
 
-            live_samples = [
+            def is_confirmed_live_sample(sample: dict) -> bool:
+                return (
+                    sample.get('processExists') is True
+                    and sample.get('identityBracketConfirmed') is True
+                    and sample.get('phaseTransitionAmbiguous') is False
+                )
+
+            live_samples = [s for s in samples if is_confirmed_live_sample(s)]
+            ambiguous_live_samples = [
                 s for s in samples
-                if s.get('processExists') and s.get('identityBracketConfirmed') is True
+                if s.get('processExists') is True and s.get('phaseTransitionAmbiguous') is True
             ]
             final_verified = identity_verified and not pid_reused and (process_error is None or isinstance(process_error, SystemExit))
-            # Compute final measurement verdict ONCE before writing JSON so zero live samples or
-            # non-zero probe exits NEVER produce contradictory `monitorStatus: "ok"` (B8-14).
+            # Compute final measurement verdict ONCE before writing JSON using the single
+            # phase-stable, identity-bracketed live-sample predicate (B8-14, R62 B-F22).
             zero_live_sample_error = (
-                'No live WebContent memory sample was captured during workload execution'
+                (
+                    f'No phase-stable live WebContent memory sample was captured during workload execution '
+                    f'({len(ambiguous_live_samples)} ambiguous transition sample(s) recorded)'
+                    if ambiguous_live_samples
+                    else 'No live WebContent memory sample was captured during workload execution'
+                )
                 if (process_error is None and final_verified and len(live_samples) == 0)
                 else None
             )
@@ -747,6 +760,7 @@ try:
                     existing_id['identityVerified'] = final_verified
                     existing_id['postExitIdentified'] = post_exit_identified
                     existing_id['liveSampleCount'] = len(live_samples)
+                    existing_id['ambiguousSampleCount'] = len(ambiguous_live_samples)
                     existing_id['monitorStatus'] = 'ok' if monitor_ok else 'error'
                     if not final_verified:
                         existing_id['identityFailureReason'] = identity_failure_reason or effective_monitor_error
@@ -775,6 +789,7 @@ try:
                 'identityFailureReason': identity_failure_reason,
                 'pidReused': pid_reused,
                 'liveSampleCount': len(live_samples),
+                'ambiguousSampleCount': len(ambiguous_live_samples),
                 'terminatedBySignal': terminated_by_signal,
                 'bundle': str(bundle),
                 'workload': str(workload),
@@ -786,8 +801,8 @@ try:
         raise SystemExit(exit_code if exit_code > 0 else 1)
     if pid_reused or not identity_verified:
         raise SystemExit(f'Owned WebContent identity was not verified ({identity_failure_reason or "no live WebContent process observed"})')
-    if not any(s.get('processExists') and s.get('identityBracketConfirmed') is True for s in samples):
-        raise SystemExit('No live WebContent memory sample was captured during workload execution')
+    if not any(is_confirmed_live_sample(s) for s in samples):
+        raise SystemExit(zero_live_sample_error or 'No phase-stable live WebContent memory sample was captured during workload execution')
 finally:
     try:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)

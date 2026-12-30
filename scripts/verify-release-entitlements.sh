@@ -70,7 +70,7 @@ while [ "$#" -gt 0 ]; do
                 TARGET_PATH="$1"
                 shift
             else
-                echo "Usage: $0 [--expected-version X.Y.Z] [--expected-sparkle-key KEY] [--expected-feed-url URL] [--allow-host-arch] [--skip-source-key-match] [APP_OR_DMG]" >&2
+                echo "Usage: $0 [--expected-version X.Y.Z] [--expected-sparkle-key KEY] [--expected-feed-url URL] [--expected-installer-sha256 SHA256 (DMG targets only)] [--allow-host-arch] [--skip-source-key-match] [APP_OR_DMG]" >&2
                 exit 2
             fi
             ;;
@@ -78,6 +78,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 TARGET_PATH="${TARGET_PATH:-build/artifacts/FluxMarkdown.dmg}"
+# R62 B-F15: Reject --expected-installer-sha256 for non-DMG targets before doing any verification!
+if [ -n "$EXPECTED_INSTALLER_SHA256" ] && [[ "$TARGET_PATH" != *.dmg ]]; then
+    echo "Usage: $0 [--expected-version X.Y.Z] [--expected-sparkle-key KEY] [--expected-feed-url URL] [--expected-installer-sha256 SHA256 (DMG targets only)] [--allow-host-arch] [--skip-source-key-match] [APP_OR_DMG]" >&2
+    echo "❌ --expected-installer-sha256 is only valid for .dmg targets (got: $TARGET_PATH)" >&2
+    exit 2
+fi
 APP_NAME="FluxMarkdown.app"
 APPEX_RELATIVE_PATH="Contents/PlugIns/MarkdownPreview.appex"
 LAUNCHER_RELATIVE_PATH="$APPEX_RELATIVE_PATH/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc"
@@ -386,6 +392,33 @@ if not target.is_dir():
 print(str(target))
 PY_SPK_DIR
 )
+# R62 B-F06: Bind each nested Sparkle helper bundle's Info.plist CFBundleExecutable to the exact
+# expected executable basename and confirm it is a regular non-symlink executable before running
+# lipo/vtool so a helper cannot declare a different binary than the one verified!
+python3 - "$SPARKLE_VER_DIR" <<'PY_SPK_EXEC'
+import os, plistlib, sys
+from pathlib import Path
+
+ver_dir = Path(sys.argv[1])
+helpers = [
+    ("Sparkle Updater.app", ver_dir / "Updater.app", "Updater"),
+    ("Sparkle Downloader.xpc", ver_dir / "XPCServices" / "Downloader.xpc", "Downloader"),
+    ("Sparkle Installer.xpc", ver_dir / "XPCServices" / "Installer.xpc", "Installer"),
+]
+for label, bundle_dir, expected_exec in helpers:
+    if bundle_dir.is_symlink() or not bundle_dir.is_dir():
+        sys.exit(f"Missing or symlinked {label} bundle: {bundle_dir}")
+    plist_path = bundle_dir / "Contents" / "Info.plist"
+    if plist_path.is_symlink() or not plist_path.is_file():
+        sys.exit(f"Missing or symlinked Info.plist for {label}: {plist_path}")
+    info = plistlib.loads(plist_path.read_bytes())
+    bundle_exec = info.get("CFBundleExecutable")
+    if not isinstance(bundle_exec, str) or bundle_exec != expected_exec or "/" in bundle_exec or "\\" in bundle_exec:
+        sys.exit(f"{label} CFBundleExecutable mismatch: expected {expected_exec!r}, got {bundle_exec!r}")
+    exec_path = bundle_dir / "Contents" / "MacOS" / bundle_exec
+    if exec_path.is_symlink() or not exec_path.is_file() or not os.access(exec_path, os.X_OK):
+        sys.exit(f"{label} declared CFBundleExecutable missing, symlinked, or non-executable: {exec_path}")
+PY_SPK_EXEC
 SPARKLE_BINARIES=(
     "$SPARKLE_VER_DIR/Sparkle"
     "$SPARKLE_VER_DIR/Autoupdate"

@@ -959,16 +959,31 @@ jobs:
                     prevWasOpenParagraph = continuesPara || (!prevWasOpenParagraph && lineOpensParagraph(stripped));
                     i++;
                   }
-                  // B10: Preserve GFM task checkbox state (`- [ ]` vs `- [x]`) during Markdown
-                  // list extraction; exclude unchecked task items from issue-closing detection
-                  // while retaining checked tasks (`- [x] Fixes #3`)!
+                  // B10 & R62 B-F16: Preserve GFM task checkbox state (`- [ ]` vs `- [x]`) on the
+                  // actual first paragraph of the list item (including when the marker line itself
+                  // is blank, e.g. `-\n  [ ] Fixes #42`), while keeping code blocks and nested lists
+                  // unaffected. Skip an unchecked task item's entire subtree!
                   const uncheckedTaskRe = /^[ \t]{0,3}\[[ \t]\](?:[ \t]+|$)/;
                   const checkedTaskRe = /^[ \t]{0,3}\[[xX]\](?:[ \t]+|$)/;
-                  if (uncheckedTaskRe.test(itemLines[0] || '')) {
-                    continue;
-                  }
-                  if (checkedTaskRe.test(itemLines[0] || '')) {
-                    itemLines[0] = itemLines[0].replace(checkedTaskRe, '');
+                  const firstContentIdx = itemLines.findIndex(ln => ln.trim().length > 0);
+                  if (firstContentIdx !== -1) {
+                    const firstContentLine = itemLines[firstContentIdx];
+                    const startsActualParagraph =
+                      expandLeadingColumns(firstContentLine).col < 4
+                      && !isAtxHeading(firstContentLine)
+                      && !isBlockquoteLine(firstContentLine)
+                      && !isThematicBreak(firstContentLine)
+                      && !matchOpenFence(firstContentLine)
+                      && matchHtmlBlockType(firstContentLine, false) === 0
+                      && !matchListItem(firstContentLine);
+                    if (startsActualParagraph) {
+                      if (uncheckedTaskRe.test(firstContentLine)) {
+                        continue;
+                      }
+                      if (checkedTaskRe.test(firstContentLine)) {
+                        itemLines[firstContentIdx] = firstContentLine.replace(checkedTaskRe, '');
+                      }
+                    }
                   }
                   paragraphs.push(...extractProseParagraphs(itemLines));
                   continue;

@@ -82,7 +82,12 @@ struct RegionContrastStats {
     let bgB: Int
 }
 
-func measureLocalContrast(on page: PDFPage, in pdfRect: CGRect, scale: CGFloat = 2.0) -> RegionContrastStats {
+func measureLocalContrast(
+    on page: PDFPage,
+    in pdfRect: CGRect,
+    scale: CGFloat = 2.0,
+    backgroundRGB: (Int, Int, Int)? = nil
+) -> RegionContrastStats {
     let clamped = pdfRect.intersection(mediaBox)
     guard !clamped.isNull && clamped.width >= 1.0 && clamped.height >= 1.0 else {
         return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, maxHorizontalTransitions: 0, bgR: 255, bgG: 255, bgB: 255)
@@ -118,34 +123,43 @@ func measureLocalContrast(on page: PDFPage, in pdfRect: CGRect, scale: CGFloat =
     guard rendered else {
         return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, maxHorizontalTransitions: 0, bgR: 255, bgG: 255, bgB: 255)
     }
-    // Sample local background along the crop's 1px perimeter (top/bottom rows + left/right columns).
-    var borderR: [Int] = []
-    var borderG: [Int] = []
-    var borderB: [Int] = []
-    borderR.reserveCapacity(2 * (pxW + pxH))
-    borderG.reserveCapacity(2 * (pxW + pxH))
-    borderB.reserveCapacity(2 * (pxW + pxH))
-    func appendBorderPixel(x: Int, y: Int) {
-        let off = y * bytesPerRow + x * 4
-        borderR.append(Int(pixels[off]))
-        borderG.append(Int(pixels[off + 1]))
-        borderB.append(Int(pixels[off + 2]))
-    }
-    for x in 0..<pxW {
-        appendBorderPixel(x: x, y: 0)
-        if pxH > 1 { appendBorderPixel(x: x, y: pxH - 1) }
-    }
-    if pxH > 2 {
-        for y in 1..<(pxH - 1) {
-            appendBorderPixel(x: 0, y: y)
-            if pxW > 1 { appendBorderPixel(x: pxW - 1, y: y) }
+    let bgR: Int
+    let bgG: Int
+    let bgB: Int
+    if let explicitBg = backgroundRGB {
+        bgR = explicitBg.0
+        bgG = explicitBg.1
+        bgB = explicitBg.2
+    } else {
+        // Sample local background along the crop's 1px perimeter (top/bottom rows + left/right columns).
+        var borderR: [Int] = []
+        var borderG: [Int] = []
+        var borderB: [Int] = []
+        borderR.reserveCapacity(2 * (pxW + pxH))
+        borderG.reserveCapacity(2 * (pxW + pxH))
+        borderB.reserveCapacity(2 * (pxW + pxH))
+        func appendBorderPixel(x: Int, y: Int) {
+            let off = y * bytesPerRow + x * 4
+            borderR.append(Int(pixels[off]))
+            borderG.append(Int(pixels[off + 1]))
+            borderB.append(Int(pixels[off + 2]))
         }
+        for x in 0..<pxW {
+            appendBorderPixel(x: x, y: 0)
+            if pxH > 1 { appendBorderPixel(x: x, y: pxH - 1) }
+        }
+        if pxH > 2 {
+            for y in 1..<(pxH - 1) {
+                appendBorderPixel(x: 0, y: y)
+                if pxW > 1 { appendBorderPixel(x: pxW - 1, y: y) }
+            }
+        }
+        borderR.sort(); borderG.sort(); borderB.sort()
+        let mid = borderR.count / 2
+        bgR = borderR.isEmpty ? 255 : borderR[mid]
+        bgG = borderG.isEmpty ? 255 : borderG[mid]
+        bgB = borderB.isEmpty ? 255 : borderB[mid]
     }
-    borderR.sort(); borderG.sort(); borderB.sort()
-    let mid = borderR.count / 2
-    let bgR = borderR.isEmpty ? 255 : borderR[mid]
-    let bgG = borderG.isEmpty ? 255 : borderG[mid]
-    let bgB = borderB.isEmpty ? 255 : borderB[mid]
 
     var fg = 0
     var bg = 0
@@ -177,10 +191,10 @@ func measureLocalContrast(on page: PDFPage, in pdfRect: CGRect, scale: CGFloat =
     return RegionContrastStats(foregroundPixels: fg, backgroundPixels: bg, maxHorizontalTransitions: maxTransitions, bgR: bgR, bgG: bgG, bgB: bgB)
 }
 
-// 1. B17-23 & B28-44: Verify clickable annotation covers the M10 `(1)` reference specifically AND
-// is tightly bounded on ALL four sides relative to the matched `(1)` glyphs or reviewed crop (so a
-// page-wide clickable strip never passes!), and measure reference contrast locally independent of
-// annotation width!
+// 1. B17-23, B28-44 & R62 B-F01: Verify clickable annotation genuinely covers the M10 `(1)`
+// reference itself (unpadded intersection covering center and >= 50% of width & height; keep
+// search tolerance separate), stays tightly bounded on ALL four sides, and measure ink strictly
+// inside the TRUE unpadded intersection against the local surrounding background!
 let annBounds = annotation.bounds
 let m10TextSearchRegion = expectedM10Rect.insetBy(dx: -18, dy: -18)
 let m10RefMatches = document.findString("(1)", withOptions: []).filter { sel in
@@ -192,19 +206,28 @@ let m10AnchorRect: CGRect
 let m10VisibleCheckRect: CGRect
 if !m10RefMatches.isEmpty {
     var matchedSelRect: CGRect?
+    var matchedDirectOverlap: CGRect?
     for sel in m10RefMatches {
         let selRect = sel.bounds(for: page2)
-        let overlap = annBounds.intersection(selRect.insetBy(dx: -4, dy: -4))
-        if !overlap.isNull && overlap.width >= 4.0 && overlap.height >= 4.0 {
+        guard selRect.width > 0 && selRect.height > 0 else { continue }
+        let directOverlap = annBounds.intersection(selRect)
+        let selCenter = CGPoint(x: selRect.midX, y: selRect.midY)
+        let minWidth = max(4.0, selRect.width * 0.5)
+        let minHeight = max(4.0, selRect.height * 0.5)
+        if !directOverlap.isNull
+            && annBounds.contains(selCenter)
+            && directOverlap.width >= minWidth
+            && directOverlap.height >= minHeight {
             matchedSelRect = selRect
+            matchedDirectOverlap = directOverlap
             break
         }
     }
-    annotationCoversM10 = (matchedSelRect != nil)
+    annotationCoversM10 = (matchedSelRect != nil && matchedDirectOverlap != nil)
     m10AnchorRect = matchedSelRect ?? expectedM10Rect
-    m10VisibleCheckRect = matchedSelRect ?? annBounds.intersection(expectedM10Rect)
+    m10VisibleCheckRect = matchedDirectOverlap ?? .null
 } else {
-    // Vector-only fallback: require direct meaningful overlap with the reviewed M10 `(1)` crop box.
+    // Vector-only fallback: require direct meaningful overlap covering center + >= 40% of reviewed crop.
     let directOverlap = annBounds.intersection(expectedM10Rect)
     let minRequiredWidth = min(annBounds.width, expectedM10Rect.width) * 0.4
     let minRequiredHeight = min(annBounds.height, expectedM10Rect.height) * 0.4
@@ -214,8 +237,8 @@ if !m10RefMatches.isEmpty {
     m10AnchorRect = expectedM10Rect
     m10VisibleCheckRect = directOverlap
 }
-guard annotationCoversM10 else {
-    let annText = (page2.selection(for: annBounds.insetBy(dx: -4, dy: -4))?.string ?? "")
+guard annotationCoversM10 && !m10VisibleCheckRect.isNull else {
+    let annText = (page2.selection(for: annBounds)?.string ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
     fputs("Equation-reference annotation bounds \(annBounds) do not cover M10 '(1)' reference at \(expectedM10Rect) (extracted=\(annText), m10RefMatches=\(m10RefMatches.count))\n", stderr)
     exit(1)
@@ -230,10 +253,16 @@ guard maxAllowedM10HitRect.contains(annBounds)
     exit(1)
 }
 let m10Contrast = measureLocalContrast(on: page2, in: m10VisibleCheckRect.insetBy(dx: -4, dy: -4))
-let m10AnnContrast = measureLocalContrast(on: page2, in: annBounds.intersection(maxAllowedM10HitRect).insetBy(dx: -2, dy: -2))
+// Evaluate ink STRICTLY inside the unpadded true intersection (`m10VisibleCheckRect`) relative to
+// the local surrounding background so adjacent ink outside the link box can never satisfy it.
+let m10AnnContrast = measureLocalContrast(
+    on: page2,
+    in: m10VisibleCheckRect,
+    backgroundRGB: (m10Contrast.bgR, m10Contrast.bgG, m10Contrast.bgB)
+)
 guard m10Contrast.foregroundPixels >= 8 && m10Contrast.backgroundPixels >= 16
     && m10AnnContrast.foregroundPixels >= 8 && m10AnnContrast.backgroundPixels >= 12 else {
-    fputs("Equation-reference source M10 region \(m10VisibleCheckRect) / annotation \(annBounds) lacks localized contrast against background rgb(\(m10Contrast.bgR),\(m10Contrast.bgG),\(m10Contrast.bgB)) (fg=\(m10Contrast.foregroundPixels), annFg=\(m10AnnContrast.foregroundPixels), bg=\(m10Contrast.backgroundPixels)); refusing blank/uniform source verification\n", stderr)
+    fputs("Equation-reference source M10 intersection \(m10VisibleCheckRect) / annotation \(annBounds) lacks localized contrast against background rgb(\(m10Contrast.bgR),\(m10Contrast.bgG),\(m10Contrast.bgB)) (fg=\(m10Contrast.foregroundPixels), annFg=\(m10AnnContrast.foregroundPixels), bg=\(m10Contrast.backgroundPixels), annBg=\(m10AnnContrast.backgroundPixels)); refusing blank/uniform source verification\n", stderr)
     exit(1)
 }
 if m10RefMatches.isEmpty && m10Contrast.maxHorizontalTransitions < 4 {

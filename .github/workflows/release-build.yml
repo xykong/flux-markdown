@@ -75,11 +75,14 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent build/release/FluxMarkdown.app build/artifacts/FluxMarkdown.app.zip
           git rev-parse HEAD > build/artifacts/commit.txt
           cp .version build/artifacts/version.txt
-          {
-            echo "xcode=$(xcodebuild -version | tr '\n' ' ')"
-            echo "xcodegen=$(xcodegen --version)"
-            echo "node=$(node --version)"
-          } > build/artifacts/toolchain.txt
+          xcode_raw="$(xcodebuild -version)"
+          xcode_ver="$(printf '%s' "$xcode_raw" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+          xcodegen_ver="$(xcodegen --version)"
+          node_ver="$(node --version)"
+          [ -n "$xcode_ver" ] || { echo "::error::Failed to capture non-empty xcodebuild version" >&2; exit 1; }
+          [ -n "$xcodegen_ver" ] || { echo "::error::Failed to capture non-empty xcodegen version" >&2; exit 1; }
+          [ -n "$node_ver" ] || { echo "::error::Failed to capture non-empty node version" >&2; exit 1; }
+          printf 'xcode=%s\nxcodegen=%s\nnode=%s\n' "$xcode_ver" "$xcodegen_ver" "$node_ver" > build/artifacts/toolchain.txt
           shasum -a 256 build/artifacts/FluxMarkdown.app.zip > build/artifacts/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -641,10 +641,15 @@ console.log('OK_B10');
         for label, duti_out, expect_verified in cases:
             with tempfile.TemporaryDirectory(prefix=f"flux-b11-{label}-") as d:
                 tmp = Path(d)
+                duti_lines = [ln for ln in duti_out.splitlines() if ln.strip()]
+                duti_bid = duti_lines[-1] if duti_lines else ""
+                duti_d_out = duti_bid + "\n"
                 duti_stub = f"""#!{sys.executable}
 import sys
 if len(sys.argv) >= 2 and sys.argv[1] == "-x":
     sys.stdout.write({duti_out!r})
+elif len(sys.argv) >= 2 and sys.argv[1] == "-d":
+    sys.stdout.write({duti_d_out!r})
 sys.exit(0)
 """
                 env, _, _ = _install_stub_env(tmp, duti_stub_body=duti_stub)
@@ -757,6 +762,8 @@ validatePhaseTimings({{
   t_js_total_ms: 2.1, t_md_render_ms: 0.8, t_dom_ms: 0.3, t_mermaid_ms: 0, mermaid_count: 0,
   render_status: 'completed', generation_advanced: true, had_error_log: false, error_ui_visible: false,
   completed_signal: true, has_expected_content: true,
+  tsv_row_count: 11, tsv_min_col_count: 7, tsv_max_col_count: 7,
+  tsv_first_header_cell: 'id', tsv_last_row_cells: ['10', 'search-index', 'ap-south', '3.9', '8.2', '13.4', 'ok'],
 }}, '09-table.tsv');
 
 // B20: Atomic latest replacement preserves previous latest on write failure + collision-resistant archive names!

@@ -2,14 +2,29 @@
 # Produce a locally signed acceptance bundle without changing release/build numbers.
 set -euo pipefail
 [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || { echo 'Usage: prepare-acceptance-app.sh BUILT_APP OUTPUT_APP [Debug|Release]' >&2; exit 2; }
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source_app="$1"
 output_app="$2"
 configuration="${3:-Debug}"
+launcher_entitlements="$PROJECT_ROOT/Sources/SearchLauncher/SearchLauncher.entitlements"
 case "$configuration" in
-    Debug) app_entitlements=Sources/Markdown/Markdown.entitlements; preview_entitlements=Sources/MarkdownPreview/MarkdownPreview.entitlements ;;
-    Release) app_entitlements=Sources/Markdown/MarkdownRelease.entitlements; preview_entitlements=Sources/MarkdownPreview/MarkdownPreviewRelease.entitlements ;;
+    Debug)
+        app_entitlements="$PROJECT_ROOT/Sources/Markdown/Markdown.entitlements"
+        preview_entitlements="$PROJECT_ROOT/Sources/MarkdownPreview/MarkdownPreview.entitlements"
+        ;;
+    Release)
+        app_entitlements="$PROJECT_ROOT/Sources/Markdown/MarkdownRelease.entitlements"
+        preview_entitlements="$PROJECT_ROOT/Sources/MarkdownPreview/MarkdownPreviewRelease.entitlements"
+        ;;
     *) echo 'Configuration must be Debug or Release' >&2; exit 2 ;;
 esac
+for ent_file in "$app_entitlements" "$preview_entitlements" "$launcher_entitlements"; do
+    if [ ! -f "$ent_file" ] || [ -L "$ent_file" ]; then
+        echo "Missing required entitlement plist in project checkout: $ent_file" >&2
+        exit 1
+    fi
+done
 [ ! -e "$output_app" ] && [ ! -L "$output_app" ] || { echo 'Output already exists' >&2; exit 2; }
 # B28-06, B12 & B08: Resolve prospective output against existing ancestors BEFORE any mkdir, reject
 # any `..` traversal following a missing component, match existing ancestors to protected roots by
@@ -175,7 +190,7 @@ PY_ENT
 launcher="$staged_app/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc"
 [ -d "$launcher" ] || { echo 'Missing FluxMarkdownSearchLauncher.xpc in acceptance bundle' >&2; exit 1; }
 [ -d "$staged_app/Contents/PlugIns/MarkdownPreview.appex" ] || { echo 'Missing MarkdownPreview.appex in acceptance bundle' >&2; exit 1; }
-/usr/bin/codesign --force --sign - --entitlements Sources/SearchLauncher/SearchLauncher.entitlements "$launcher"
+/usr/bin/codesign --force --sign - --entitlements "$launcher_entitlements" "$launcher"
 /usr/bin/codesign --force --sign - --entitlements "$entitlements" "$staged_app/Contents/PlugIns/MarkdownPreview.appex"
 /usr/bin/codesign --force --sign - --entitlements "$app_entitlements" "$staged_app"
 /usr/bin/codesign --verify --deep --strict "$staged_app"

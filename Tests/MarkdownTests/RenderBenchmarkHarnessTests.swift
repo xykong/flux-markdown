@@ -901,4 +901,88 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
             .filter { $0.contains("-latest-rb.") }
         XCTAssertTrue(leftoverRb.isEmpty, "EEXIST competing-writer path must clean up unused rollback temp")
     }
+
+    // MARK: - R62 B-F19 & B-F20: Swift TSV table validation & round-trip measurement excludes DOM inspection
+
+    func testR62_BF19_BF20_SwiftBenchmarkTSVValidationAndRoundtripExcludesDOMInspection() async throws {
+        let benchmarkDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("benchmark", isDirectory: true)
+        let tsvExp = try XCTUnwrap(RenderBenchmarkTests.expectedTsvFixture(for: "09-table.tsv", benchmarkDir: benchmarkDir))
+        XCTAssertEqual(tsvExp.rowCount, 11)
+        XCTAssertEqual(tsvExp.columnCount, 7)
+        XCTAssertEqual(tsvExp.firstHeaderCell, "id")
+        XCTAssertTrue(tsvExp.lastRowContains.contains("search-index"))
+
+        let harness = BenchmarkWebViewHarness()
+        defer { harness.dispose() }
+        try await harness.loadAndWaitForReady()
+
+        // 1. B-F19: Reject empty <table></table>, header-only table, missing final row, and ragged row.
+        let invalidTables = [
+            "<table></table>",
+            "<table><thead><tr><th>id</th><th>service</th><th>region</th><th>p50_ms</th><th>p95_ms</th><th>p99_ms</th><th>status</th></tr></thead></table>",
+            "<table>" + (0..<10).map { i in "<tr><td>\(i == 0 ? "id" : "\(i)")</td><td>s</td><td>r</td><td>1</td><td>2</td><td>3</td><td>ok</td></tr>" }.joined() + "</table>",
+            "<table>" + (0..<10).map { i in "<tr><td>\(i == 0 ? "id" : "\(i)")</td><td>s</td><td>r</td><td>1</td><td>2</td><td>3</td><td>ok</td></tr>" }.joined()
+                + "<tr><td>10</td><td>search-index</td><td>ap-south</td><td>ok</td></tr></table>",
+        ]
+        for badHTML in invalidTables {
+            let encoded = String(data: try JSONSerialization.data(withJSONObject: [badHTML]), encoding: .utf8)!
+            let safeHTML = String(encoded.dropFirst().dropLast())
+            _ = try await harness.webView.evaluateJavaScript("""
+                window.renderMarkdown = async function() {
+                    window.__gen = (window.__gen || 500) + 1;
+                    window.lastRenderStatus = () => ({ status: 'completed', generation: window.__gen });
+                    document.getElementById('markdown-preview').innerHTML = \(safeHTML);
+                };
+                true;
+            """)
+            do {
+                _ = try await harness.renderMarkdown(
+                    "id\tservice",
+                    options: ["format": "tsv", "context": "quicklook"],
+                    expectedTSV: tsvExp
+                )
+                XCTFail("B-F19: Invalid TSV table must be rejected: \(badHTML)")
+            } catch let err as NSError {
+                XCTAssertEqual(err.domain, "Benchmark")
+                XCTAssertEqual(err.code, 10)
+            }
+        }
+
+        // 2. B-F19 + B-F20: Complete 11x7 table passes, and a controlled 80ms post-render
+        // validation delay MUST NOT inflate measured `roundtripMs`!
+        let validRows = [
+            "<tr><th>id</th><th>service</th><th>region</th><th>p50_ms</th><th>p95_ms</th><th>p99_ms</th><th>status</th></tr>"
+        ] + (1...9).map { i in
+            "<tr><td>\(i)</td><td>svc-\(i)</td><td>us-west</td><td>1.0</td><td>2.0</td><td>3.0</td><td>ok</td></tr>"
+        } + [
+            "<tr><td>10</td><td>search-index</td><td>ap-south</td><td>3.9</td><td>8.2</td><td>13.4</td><td>ok</td></tr>"
+        ]
+        let validTable = "<table>" + validRows.joined() + "</table>"
+        let validEncoded = String(data: try JSONSerialization.data(withJSONObject: [validTable]), encoding: .utf8)!
+        let safeValidTable = String(validEncoded.dropFirst().dropLast())
+        _ = try await harness.webView.evaluateJavaScript("""
+            window.renderMarkdown = async function() {
+                window.__gen = (window.__gen || 600) + 1;
+                window.lastRenderStatus = () => ({ status: 'completed', generation: window.__gen });
+                document.getElementById('markdown-preview').innerHTML = \(safeValidTable);
+            };
+            window.__benchAfterRenderHook = () => new Promise(resolve => setTimeout(resolve, 80));
+            true;
+        """)
+        let delayedMeasurement = try await harness.renderMarkdown(
+            "id\tservice",
+            options: ["format": "tsv", "context": "quicklook"],
+            expectedTSV: tsvExp
+        )
+        XCTAssertLessThan(
+            delayedMeasurement.roundtripMs,
+            60.0,
+            "B-F20: 80ms post-render DOM validation delay must NOT be included in Swift roundtripMs (got \(delayedMeasurement.roundtripMs)ms)"
+        )
+        _ = try await harness.webView.evaluateJavaScript("delete window.__benchAfterRenderHook; true;")
+    }
 }

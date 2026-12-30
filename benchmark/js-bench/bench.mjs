@@ -341,6 +341,11 @@ export const INSTRUMENT_SCRIPT = `
       error_ui_visible: false,
       completed_signal: false,
       has_expected_content: false,
+      tsv_row_count: null,
+      tsv_min_col_count: null,
+      tsv_max_col_count: null,
+      tsv_first_header_cell: null,
+      tsv_last_row_cells: null,
     };
 
     const tracker = {
@@ -405,7 +410,23 @@ export const INSTRUMENT_SCRIPT = `
     result.completed_signal = isTsv ? (tracker.tsvRenderedAt !== null) : (tracker.completeAt !== null);
     if (outputDiv && !result.error_ui_visible) {
       if (isTsv) {
-        result.has_expected_content = Boolean(hasQuerySelector && outputDiv.querySelector('table'));
+        const table = hasQuerySelector ? outputDiv.querySelector('table') : null;
+        const rows = table && typeof table.querySelectorAll === 'function'
+          ? Array.from(table.querySelectorAll('tr'))
+          : [];
+        const rowCellCounts = rows.map(r =>
+          typeof r.querySelectorAll === 'function' ? r.querySelectorAll('th, td').length : 0
+        );
+        result.tsv_row_count = rows.length;
+        result.tsv_min_col_count = rowCellCounts.length > 0 ? Math.min(...rowCellCounts) : 0;
+        result.tsv_max_col_count = rowCellCounts.length > 0 ? Math.max(...rowCellCounts) : 0;
+        if (rows.length > 0 && typeof rows[0].querySelectorAll === 'function') {
+          const firstCells = Array.from(rows[0].querySelectorAll('th, td')).map(c => (c.textContent || '').trim());
+          result.tsv_first_header_cell = firstCells.length > 0 ? firstCells[0] : null;
+          const lastCells = Array.from(rows[rows.length - 1].querySelectorAll('th, td')).map(c => (c.textContent || '').trim());
+          result.tsv_last_row_cells = lastCells;
+        }
+        result.has_expected_content = Boolean(table && rows.length > 0 && result.tsv_min_col_count > 0);
       } else {
         const hasText = (outputDiv.textContent || '').trim().length > 0;
         const hasVisual = Boolean(hasQuerySelector && outputDiv.querySelector('svg, img, math, table, pre, code'));
@@ -462,10 +483,29 @@ function loadExpectedMermaidCounts() {
 
 export const EXPECTED_MERMAID_COUNTS = loadExpectedMermaidCounts();
 
+function loadExpectedTsvFixtures() {
+  try {
+    const parsed = JSON.parse(readFileSync(FIXTURE_EXPECTATIONS_PATH, 'utf8'));
+    if (parsed && typeof parsed.tsvFixtures === 'object' && parsed.tsvFixtures !== null) {
+      return Object.freeze({ ...parsed.tsvFixtures });
+    }
+  } catch {}
+  return Object.freeze({
+    '09-table.tsv': Object.freeze({
+      rowCount: 11,
+      columnCount: 7,
+      firstHeaderCell: 'id',
+      lastRowContains: ['10', 'search-index', 'ap-south', 'ok'],
+    }),
+  });
+}
+
+export const EXPECTED_TSV_FIXTURES = loadExpectedTsvFixtures();
+
 export function validatePhaseTimings(result, fixtureName) {
-  // B15 & B-15: Reject any render that logged ERROR, displayed error UI, failed to reach completed status
-  // on a newly observed generation, omitted expected fixture content, or rendered fewer/more Mermaid
-  // diagrams (or skipped Mermaid phase execution) than declared for the fixture!
+  // B15, B-15 & R62 B-F19: Reject any render that logged ERROR, displayed error UI, failed to reach
+  // completed status on a newly observed generation, omitted expected fixture content (including
+  // complete TSV table rows/columns/cells), or rendered fewer/more Mermaid diagrams than declared!
   if (result?.had_error_log === true) {
     throw new Error(`Render logged ERROR for ${fixtureName}: ${JSON.stringify(result)}`);
   }
@@ -483,6 +523,39 @@ export function validatePhaseTimings(result, fixtureName) {
   }
   if (result?.has_expected_content !== true) {
     throw new Error(`Rendered DOM did not contain expected fixture content for ${fixtureName}: ${JSON.stringify(result)}`);
+  }
+  const expectedTsv = EXPECTED_TSV_FIXTURES[fixtureName];
+  if (expectedTsv) {
+    if (result?.tsv_row_count !== expectedTsv.rowCount) {
+      throw new Error(
+        `TSV row count mismatch for ${fixtureName}: expected ${expectedTsv.rowCount}, got ${JSON.stringify(result?.tsv_row_count)}`
+      );
+    }
+    if (
+      result?.tsv_min_col_count !== expectedTsv.columnCount
+      || result?.tsv_max_col_count !== expectedTsv.columnCount
+    ) {
+      throw new Error(
+        `TSV column count mismatch for ${fixtureName}: expected uniform ${expectedTsv.columnCount} cells/row, got min=${JSON.stringify(result?.tsv_min_col_count)} max=${JSON.stringify(result?.tsv_max_col_count)}`
+      );
+    }
+    if (result?.tsv_first_header_cell !== expectedTsv.firstHeaderCell) {
+      throw new Error(
+        `TSV first header cell mismatch for ${fixtureName}: expected ${JSON.stringify(expectedTsv.firstHeaderCell)}, got ${JSON.stringify(result?.tsv_first_header_cell)}`
+      );
+    }
+    const lastRow = Array.isArray(result?.tsv_last_row_cells) ? result.tsv_last_row_cells : [];
+    for (const token of expectedTsv.lastRowContains || []) {
+      if (!lastRow.includes(token)) {
+        throw new Error(
+          `TSV final row missing expected cell ${JSON.stringify(token)} for ${fixtureName}: got ${JSON.stringify(lastRow)}`
+        );
+      }
+    }
+  } else if (fixtureName.endsWith('.tsv')) {
+    if (!Number.isInteger(result?.tsv_row_count) || result.tsv_row_count <= 0 || !Number.isInteger(result?.tsv_min_col_count) || result.tsv_min_col_count <= 0) {
+      throw new Error(`TSV fixture ${fixtureName} rendered an empty table: ${JSON.stringify(result)}`);
+    }
   }
   const expectedMermaid = EXPECTED_MERMAID_COUNTS[fixtureName] ?? 0;
   if (expectedMermaid > 0) {
@@ -1487,9 +1560,68 @@ export async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureNam
   };
 }
 
-// R43 F-19 & R45 F-22: Exported suite runner that validates timer options upfront (before
-// executing fixtures), guarantees bounded browser & HTTP server shutdown, and propagates browser
-// cleanup rejection/timeout BEFORE any report is published!
+// R62 B-F23: Bounded HTTP server shutdown awaiting completion callback (or returned Promise)
+// under a finite timer deadline and propagating synchronous or asynchronous close errors BEFORE
+// publishing results.
+export async function closeServerBounded(server, closeTimeoutMs = 5000) {
+  const effectiveTimeout = validateTimerTimeoutMs('serverCloseTimeoutMs', closeTimeoutMs, 5000);
+  if (!server || typeof server.close !== 'function') return;
+  let timer = null;
+  const rawClose = new Promise((resolveClose, rejectClose) => {
+    let settled = false;
+    const finishOk = () => {
+      if (!settled) { settled = true; resolveClose(); }
+    };
+    const finishErr = (err) => {
+      if (!settled) { settled = true; rejectClose(err); }
+    };
+    try {
+      const expectsCallback = typeof server.listening === 'boolean' || server.close.length >= 1;
+      if (expectsCallback) {
+        const ret = server.close((err) => {
+          if (err) finishErr(err);
+          else finishOk();
+        });
+        if (ret && typeof ret.then === 'function') {
+          ret.then(finishOk, finishErr);
+        }
+      } else {
+        const ret = server.close();
+        if (ret && typeof ret.then === 'function') {
+          ret.then(finishOk, finishErr);
+        } else {
+          finishOk();
+        }
+      }
+    } catch (syncErr) {
+      finishErr(syncErr);
+    }
+  });
+  rawClose.catch(() => {});
+  try {
+    await Promise.race([
+      rawClose.catch((err) => {
+        const wrapped = new Error(`Benchmark HTTP server cleanup failed: ${err?.message || String(err)}`);
+        wrapped.code = 'BENCH_SERVER_CLEANUP_FAILED';
+        wrapped.cause = err;
+        throw wrapped;
+      }),
+      new Promise((_, rejectTimeout) => {
+        timer = setTimeout(() => {
+          const timeoutErr = new Error(`Benchmark HTTP server cleanup timed out after ${effectiveTimeout}ms`);
+          timeoutErr.code = 'BENCH_SERVER_CLEANUP_TIMEOUT';
+          rejectTimeout(timeoutErr);
+        }, effectiveTimeout);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+// R43 F-19, R45 F-22 & R62 B-F23: Exported suite runner owning BOTH browser and HTTP server
+// cleanup in one scope (even when timer options are invalid!), awaiting bounded HTTP server
+// shutdown and propagating cleanup failures BEFORE any report is published!
 export async function runFixturesWithBrowserCleanup(
   browser,
   server,
@@ -1497,21 +1629,30 @@ export async function runFixturesWithBrowserCleanup(
   fixtures,
   runtimeOptions = {}
 ) {
-  const browserCloseTimeoutMs = validateTimerTimeoutMs(
-    'browserCloseTimeoutMs',
-    runtimeOptions?.browserCloseTimeoutMs,
-    5000
-  );
-  if (runtimeOptions?.closeTimeoutMs !== undefined && runtimeOptions?.closeTimeoutMs !== null) {
-    validateTimerTimeoutMs('closeTimeoutMs', runtimeOptions.closeTimeoutMs, 2000);
-  }
-  if (runtimeOptions?.timeoutMs !== undefined && runtimeOptions?.timeoutMs !== null) {
-    validateTimerTimeoutMs('timeoutMs', runtimeOptions.timeoutMs, DEFAULT_SAMPLE_TIMEOUT_MS);
-  }
+  let browserCloseTimeoutMs = 5000;
+  let serverCloseTimeoutMs = 5000;
   const results = [];
   let runErr = null;
   let cleanupErr = null;
   try {
+    browserCloseTimeoutMs = validateTimerTimeoutMs(
+      'browserCloseTimeoutMs',
+      runtimeOptions?.browserCloseTimeoutMs,
+      5000
+    );
+    if (runtimeOptions?.serverCloseTimeoutMs !== undefined && runtimeOptions?.serverCloseTimeoutMs !== null) {
+      serverCloseTimeoutMs = validateTimerTimeoutMs(
+        'serverCloseTimeoutMs',
+        runtimeOptions.serverCloseTimeoutMs,
+        5000
+      );
+    }
+    if (runtimeOptions?.closeTimeoutMs !== undefined && runtimeOptions?.closeTimeoutMs !== null) {
+      validateTimerTimeoutMs('closeTimeoutMs', runtimeOptions.closeTimeoutMs, 2000);
+    }
+    if (runtimeOptions?.timeoutMs !== undefined && runtimeOptions?.timeoutMs !== null) {
+      validateTimerTimeoutMs('timeoutMs', runtimeOptions.timeoutMs, DEFAULT_SAMPLE_TIMEOUT_MS);
+    }
     for (const fixture of fixtures) {
       const result = await benchmarkFixture(browser, baseUrl, fixture.path, fixture.name, runtimeOptions);
       results.push(result);
@@ -1525,9 +1666,9 @@ export async function runFixturesWithBrowserCleanup(
       cleanupErr = err;
     } finally {
       try {
-        if (server && typeof server.close === 'function') server.close();
-      } catch {
-        // best-effort shutdown
+        await closeServerBounded(server, serverCloseTimeoutMs);
+      } catch (serverErr) {
+        if (!cleanupErr) cleanupErr = serverErr;
       }
     }
   }
@@ -1579,7 +1720,13 @@ async function main() {
 
   const { chromium } = await import('playwright');
   const { server, url: baseUrl } = await startDistServer(DIST_DIR);
-  const browser = await chromium.launch({ headless: true });
+  let browser = null;
+  try {
+    browser = await chromium.launch({ headless: true });
+  } catch (launchErr) {
+    await closeServerBounded(server, 5000).catch(() => {});
+    throw launchErr;
+  }
   const results = await runFixturesWithBrowserCleanup(browser, server, baseUrl, fixtures);
 
   // ── Summary table ──────────────────────────────────────────────────────

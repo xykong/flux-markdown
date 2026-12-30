@@ -156,8 +156,90 @@ parent="${parent_sent%$'\nx'}"
   }
 ' -- "$app_orig" "$app" "$parent_orig" "$parent" || exit 2
 # Reject a different application rather than inspecting arbitrary bundles.
-bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)
-[ "$bundle_id" = com.xykong.Markdown ] || { echo 'Expected FluxMarkdown bundle identifier.' >&2; exit 2; }
+# R62 B-F05: Bound the initial CFBundleIdentifier read with a monotonic deadline and clean
+# process-group termination so a stalled volume or metadata reader fails early instead of hanging.
+PLISTBUDDY_BIN="${FLUX_PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}"
+INIT_META_TIMEOUT_MS=5000
+if [ -n "${FLUX_INIT_METADATA_TIMEOUT_MS:-}" ]; then
+  if [[ "${FLUX_INIT_METADATA_TIMEOUT_MS}" =~ ^[0-9]{1,7}$ ]] && [ "$((10#${FLUX_INIT_METADATA_TIMEOUT_MS}))" -ge 1 ] && [ "$((10#${FLUX_INIT_METADATA_TIMEOUT_MS}))" -le 60000 ]; then
+    INIT_META_TIMEOUT_MS=$((10#${FLUX_INIT_METADATA_TIMEOUT_MS}))
+  fi
+fi
+bundle_id_rc=0
+bundle_id=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
+  my ($budget_ms, $bin, $plist) = @ARGV;
+  pipe(my $r, my $w) or exit 1;
+  my $cpid = fork();
+  if (!defined $cpid) { close($r); close($w); exit 1; }
+  if ($cpid == 0) {
+    close($r);
+    POSIX::setpgid(0, 0);
+    open(STDOUT, ">&", $w) or exit 127;
+    open(STDERR, ">", "/dev/null");
+    exec { $bin } ($bin, "-c", "Print :CFBundleIdentifier", $plist);
+    exit 127;
+  }
+  close($w);
+  POSIX::setpgid($cpid, $cpid);
+  my $fl = fcntl($r, F_GETFL, 0);
+  fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
+  my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+  my ($reaped, $eof, $st, $out) = (0, 0, 0, "");
+  while (!$reaped || !$eof) {
+    my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
+    last if $rem <= 0;
+    if (!$eof) {
+      my $rin = "";
+      vec($rin, fileno($r), 1) = 1;
+      my $sl = $rem < 0.02 ? $rem : 0.02;
+      if (select($rin, undef, undef, $sl) > 0) {
+        my $buf = "";
+        my $n = sysread($r, $buf, 1024);
+        if (!defined $n) { if ($! != EAGAIN && $! != EINTR) { $eof = 1; } }
+        elsif ($n == 0) { $eof = 1; }
+        else { $out .= substr($buf, 0, 1024 - length($out)) if length($out) < 1024; }
+      }
+    } else {
+      sleep($rem < 0.01 ? $rem : 0.01);
+    }
+    if (!$reaped) {
+      my $wp = waitpid($cpid, WNOHANG);
+      if ($wp == $cpid) { $st = $?; $reaped = 1; }
+      elsif ($wp < 0) { $st = 1 << 8; $reaped = 1; }
+    }
+  }
+  my $grp_alive = sub { $! = 0; kill(0, -$cpid) > 0 || $! == POSIX::EPERM; };
+  if (!$reaped || !$eof || $grp_alive->() || clock_gettime(CLOCK_MONOTONIC) > $dl) {
+    kill("TERM", -$cpid); kill("TERM", $cpid);
+    my $td = clock_gettime(CLOCK_MONOTONIC) + 0.3;
+    while ((!$reaped || $grp_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+      if (!$reaped) { my $wp = waitpid($cpid, WNOHANG); $reaped = 1 if $wp == $cpid || $wp < 0; }
+      last if $reaped && !$grp_alive->();
+      sleep 0.01;
+    }
+    if (!$reaped || $grp_alive->()) {
+      kill("KILL", -$cpid); kill("KILL", $cpid);
+      my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+      while ((!$reaped || $grp_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+        if (!$reaped) { my $wp = waitpid($cpid, WNOHANG); $reaped = 1 if $wp == $cpid || $wp < 0; }
+        last if $reaped && !$grp_alive->();
+        sleep 0.01;
+      }
+    }
+    close($r);
+    exit((!$reaped || $grp_alive->()) ? 125 : 124);
+  }
+  close($r);
+  exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8)) if $st != 0;
+  $out =~ s/\r?\n\z//;
+  print $out;
+  exit 0;
+' -- "$INIT_META_TIMEOUT_MS" "$PLISTBUDDY_BIN" "$app/Contents/Info.plist" 2>/dev/null) || bundle_id_rc=$?
+if [ "$bundle_id_rc" -eq 124 ] || [ "$bundle_id_rc" -eq 125 ]; then
+  echo 'Timed out reading application CFBundleIdentifier.' >&2
+  exit "$bundle_id_rc"
+fi
+[ "$bundle_id_rc" -eq 0 ] && [ "$bundle_id" = com.xykong.Markdown ] || { echo 'Expected FluxMarkdown bundle identifier.' >&2; exit 2; }
 output=$(/usr/bin/mktemp -d "$parent/flux-update-session.XXXXXX") || exit 1
 mkdir "$output/raw" "$output/shareable" || exit 1
 raw="$output/raw"
@@ -1422,12 +1504,48 @@ capture_stdout_only() {
   return "$status"
 }
 metadata() {
-  local phase=$1 key value
+  # R62 B-F05: Bound both initial and final PlistBuddy version queries with a monotonic deadline
+  # and process-group supervision so a stalled metadata reader never wedges finalization!
+  local phase=$1 outer_dl_ms=${2:-} per_field_cap_ms=${3:-} key value rc=0 step_dl_ms now_ms tmp_out
   for key in CFBundleShortVersionString CFBundleVersion; do
-    value=$(/usr/libexec/PlistBuddy -c "Print :$key" "$app/Contents/Info.plist" 2>/dev/null)
-    if [[ "$value" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]]; then
-      printf '%s.%s=%s\n' "$phase" "$key" "$value" >> "$safe/session.txt"
-    else printf '%s.%s=unknown\n' "$phase" "$key" >> "$safe/session.txt"; fi
+    now_ms=$(mono_now_ms)
+    if [ -n "$outer_dl_ms" ] && [[ "$outer_dl_ms" =~ ^[0-9]+$ ]]; then
+      step_dl_ms="$outer_dl_ms"
+      if [ -n "$per_field_cap_ms" ] && [[ "$per_field_cap_ms" =~ ^[0-9]+$ ]] && [ "$per_field_cap_ms" -gt 0 ]; then
+        local capped_dl_ms=$(( now_ms + per_field_cap_ms ))
+        if [ "$capped_dl_ms" -lt "$step_dl_ms" ]; then
+          step_dl_ms="$capped_dl_ms"
+        fi
+      fi
+    else
+      step_dl_ms=$(( now_ms + ${INIT_META_TIMEOUT_MS:-5000} ))
+    fi
+    tmp_out="$raw/metadata-${phase}-${key}.txt"
+    /bin/rm -f "$tmp_out"
+    rc=0
+    run_packaging_step_bounded_out "$step_dl_ms" "$tmp_out" "$PLISTBUDDY_BIN" -c "Print :$key" "$app/Contents/Info.plist" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      value=$(/usr/bin/tr -d '\r\n' < "$tmp_out" 2>/dev/null || true)
+      if [[ "$value" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]]; then
+        printf '%s.%s=%s\n' "$phase" "$key" "$value" >> "$safe/session.txt"
+      else
+        printf '%s.%s=unknown\n' "$phase" "$key" >> "$safe/session.txt"
+      fi
+    else
+      printf '%s.%s=unavailable\n' "$phase" "$key" >> "$safe/session.txt"
+      printf 'metadata-%s-%s exit=%s\n' "$phase" "$key" "$rc" >> "$safe/checks.txt"
+      printf 'metadata-%s-%s exit=%s\n' "$phase" "$key" "$rc" >> "$raw/checks.txt"
+      if [ "$rc" -eq 124 ]; then
+        printf 'metadataTimeout=true\nmetadataTimeoutStage=metadata-%s-%s\n' "$phase" "$key" >> "$safe/session.txt"
+      elif [ "$rc" -eq 123 ]; then
+        printf 'metadataForcedCleanup=true\n' >> "$safe/session.txt"
+        printf 'packagingForcedCleanup=true stage=metadata-%s-%s\n' "$phase" "$key" >> "$raw/checks.txt"
+      elif [ "$rc" -eq 125 ]; then
+        pkg_unresolved=1
+        printf 'metadataUnresolvedOwner=true\nunresolvedCaptureSurvivor=true\n' >> "$safe/session.txt"
+        printf 'packagingUnresolvedOwner=true stage=metadata-%s-%s\n' "$phase" "$key" >> "$raw/checks.txt"
+      fi
+    fi
   done
 }
 # B22-44 & B33-30: Helper verifying a capture exited 0, did not time out, did not require forced
@@ -1594,19 +1712,19 @@ baseline() {
   fi
 }
 artifacts_and_crashes() {
-  local candidate i=0 before after hash cp_rc=0
+  local dl_ms=${1:-} candidate i=0 before after hash cp_rc=0
   local cache_root="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle"
   local crash_root="$HOME/Library/Logs/DiagnosticReports"
-  # B27-45: Use NUL-delimited `-print0` / `read -r -d ''` so filenames containing newlines can
-  # never split and select an unrelated prefix sentinel file!
-  if capture_stdout_only archive-index /usr/bin/find "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle" -maxdepth 6 -type f -mmin -10 \( -name '*.dmg' -o -name '*.zip' \) -print0; then
+  # B27-45 & R62 B-F05: Use NUL-delimited `-print0` / `read -r -d ''` and bound ALL final
+  # artifact/crash probes by the shared finalization deadline (`CAPTURE_DEADLINE_MS`).
+  if CAPTURE_DEADLINE_MS="$dl_ms" capture_stdout_only archive-index /usr/bin/find "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle" -maxdepth 6 -type f -mmin -10 \( -name '*.dmg' -o -name '*.zip' \) -print0; then
     while IFS= read -r -d '' candidate && [ "$i" -lt 2 ]; do
       case "$candidate" in "$cache_root"/*) ;; *) continue;; esac
       [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
       before=$(/usr/bin/stat -f '%z:%m' "$candidate" 2>/dev/null) || continue
       # Never hash an unbounded file; a stable hash is still only a candidate archive.
       [ "${before%%:*}" -le 268435456 ] || continue
-      if capture "archive-$i-hash" /usr/bin/shasum -a 256 "$candidate"; then
+      if CAPTURE_DEADLINE_MS="$dl_ms" capture "archive-$i-hash" /usr/bin/shasum -a 256 "$candidate"; then
         after=$(/usr/bin/stat -f '%z:%m' "$candidate" 2>/dev/null)
         hash=$(/usr/bin/awk 'length($1)==64 && $1 ~ /^[0-9a-f]+$/ {print $1}' "$raw/archive-$i-hash.txt")
         if [ "$before" = "$after" ] && [ -n "$hash" ]; then
@@ -1616,12 +1734,12 @@ artifacts_and_crashes() {
       i=$((i+1))
     done < "$raw/archive-index.txt"
   fi
-  if capture_stdout_only final-crash-index /usr/bin/find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -type f -mmin -10 \( -name 'Updater*.ips' -o -name 'Autoupdate*.ips' -o -name 'FluxMarkdown*.ips' -o -name 'Updater*.crash' -o -name 'Autoupdate*.crash' -o -name 'FluxMarkdown*.crash' \) -print0; then
+  if CAPTURE_DEADLINE_MS="$dl_ms" capture_stdout_only final-crash-index /usr/bin/find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -type f -mmin -10 \( -name 'Updater*.ips' -o -name 'Autoupdate*.ips' -o -name 'FluxMarkdown*.ips' -o -name 'Updater*.crash' -o -name 'Autoupdate*.crash' -o -name 'FluxMarkdown*.crash' \) -print0; then
     i=0
     while IFS= read -r -d '' candidate && [ "$i" -lt 3 ]; do
       case "$candidate" in "$crash_root"/*) ;; *) continue;; esac
       [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
-      cp_rc=0; capture "crash-$i-prefix" /usr/bin/head -c 30000 "$candidate" || cp_rc=$?
+      cp_rc=0; CAPTURE_DEADLINE_MS="$dl_ms" capture "crash-$i-prefix" /usr/bin/head -c 30000 "$candidate" || cp_rc=$?
       if _capture_complete_ok "crash-$i-prefix" "$cp_rc"; then
         /usr/bin/awk -v candidate="$i" '
           match($0,/EXC_[A-Z_]+/) { x=substr($0,RSTART,RLENGTH); if (x ~ /^(EXC_BAD_ACCESS|EXC_BAD_INSTRUCTION|EXC_ARITHMETIC|EXC_EMULATION|EXC_SOFTWARE|EXC_BREAKPOINT|EXC_SYSCALL|EXC_MACH_SYSCALL|EXC_RPC_ALERT|EXC_CRASH|EXC_RESOURCE|EXC_GUARD|EXC_CORPSE_NOTIFY)$/) print "candidate=" candidate " exception=" x }
@@ -1712,11 +1830,9 @@ finalize() {
   if [ -f "$raw/events.log" ] && [ "$(/usr/bin/stat -f %z "$raw/events.log")" -ge 8388608 ]; then
     echo 'streamOutputLimit=true' >> "$safe/session.txt"
   fi
-  metadata final
-  artifacts_and_crashes
-  # R45 F-10 & R47 F-04: Validate FLUX_PACKAGING_TIMEOUT_MS as a bounded positive decimal integer
-  # BEFORE any Bash arithmetic (preventing nounset crashes on non-numeric strings, octal errors,
-  # negative deadlines, and 64-bit integer overflow), then start the shared finalization deadline!
+  # R45 F-10, R47 F-04 & R62 B-F05: Validate FLUX_PACKAGING_TIMEOUT_MS and start the shared
+  # finalization deadline BEFORE final metadata collection and artifact/crash probes so a stalled
+  # PlistBuddy or artifact scan can never hang finalize() indefinitely!
   local pkg_budget_ms=12000
   local raw_pkg_ms="${FLUX_PACKAGING_TIMEOUT_MS:-}"
   if [ -n "$raw_pkg_ms" ]; then
@@ -1732,6 +1848,10 @@ finalize() {
   local pkg_pgid_file="$raw/packaging-unresolved-pgids.txt"
   /bin/rm -f "$pkg_pgid_file"
   export FLUX_PKG_UNRESOLVED_PGID_FILE="$pkg_pgid_file"
+  local meta_field_cap_ms=$(( pkg_budget_ms / 4 ))
+  [ "$meta_field_cap_ms" -gt 2000 ] && meta_field_cap_ms=2000
+  metadata final "$pkg_dl_ms" "$meta_field_cap_ms"
+  artifacts_and_crashes "$pkg_dl_ms"
   # JXA is supplied by macOS. Both passes open with O_NOFOLLOW + fstat(S_ISREG) + bounded single-handle reads.
   # R46 F-21: Pass the shared finalization deadline `CAPTURE_DEADLINE_MS="$pkg_dl_ms"` into ALL
   # finalization captures so no new capture runs past expiry!

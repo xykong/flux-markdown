@@ -196,6 +196,35 @@ def fixture(case):
     return "".join(parts) + "P" * (SIZE - used) + end
 
 
+def validate_sample_row(row: object, case: str, mode: str) -> dict:
+    """Validate rendered fixture completeness outside the timed interval (R62 B-F21)."""
+    if not isinstance(row, dict):
+        raise RuntimeError(f"Probe returned non-object JSON payload: {row!r}")
+    if row.get("bytes") != SIZE:
+        raise RuntimeError(f"Probe byte count mismatch for case={case!r} mode={mode!r}: expected {SIZE}, got {row.get('bytes')!r}")
+    if row.get("hasEndMarker") is not True:
+        raise RuntimeError(f"Probe did not render fixture end marker LAST-MARKER (case={case!r}, mode={mode!r})")
+    blocks = row.get("blocks")
+    if type(blocks) is not int or blocks < 1:
+        raise RuntimeError(f"Probe rendered invalid block count {blocks!r} (case={case!r}, mode={mode!r})")
+    dom_hash = row.get("domHash")
+    if type(dom_hash) is not int or dom_hash < 0:
+        raise RuntimeError(f"Probe returned invalid domHash {dom_hash!r} (case={case!r}, mode={mode!r})")
+    guide_links = row.get("guideLinks")
+    if type(guide_links) is not int or guide_links < 0:
+        raise RuntimeError(f"Probe returned invalid guideLinks {guide_links!r} (case={case!r}, mode={mode!r})")
+    if mode != "follow":
+        if row.get("hasSessionHeading") is not True:
+            raise RuntimeError(f"Full-document render missing '# Session' heading (case={case!r}, mode={mode!r})")
+        if row.get("hasMiddleBlock") is not True:
+            raise RuntimeError(f"Full-document render missing representative middle content (case={case!r}, mode={mode!r})")
+        if case == "refs" and guide_links != 1:
+            raise RuntimeError(
+                f"Full-document 'refs' render must resolve exactly 1 guide link (got {guide_links!r}, mode={mode!r})"
+            )
+    return row
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--renderer", nargs=2, metavar=("LABEL", "DIST"), action="append", required=True)
@@ -266,8 +295,11 @@ def main():
         )
         check_supervised_step(compile_res, "swiftc", "180s")
         script = directory / "measure.js"
-        script.write_text(f"const mode = {json.dumps(args.mode)};\n" +
-                          Path(__file__).with_name("measure.js").read_text())
+        script.write_text(
+            f"const mode = {json.dumps(args.mode)};\n"
+            f"const fixtureCase = {json.dumps(args.case)};\n"
+            + Path(__file__).with_name("measure.js").read_text()
+        )
         source = directory / "fixture.md"
         source.write_text(fixture(args.case))
         actual_size = source.stat().st_size
@@ -289,7 +321,7 @@ def main():
                     timeout_s=args.timeout,
                 )
                 check_supervised_step(res, f"{label}, repetition {run + 1}: probe", f"{args.timeout:g}s")
-                row = json.loads(res["stdout"])
+                row = validate_sample_row(json.loads(res["stdout"]), args.case, args.mode)
                 rows.append(dict(label=label, run=run + 1, **row))
         print(json.dumps(dict(fixture=args.case, mode=args.mode, samples=rows), indent=2))
     except _TerminatedBySignal as exc:

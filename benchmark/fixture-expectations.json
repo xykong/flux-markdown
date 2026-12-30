@@ -2,5 +2,13 @@
   "mermaidCounts": {
     "05-mermaid.md": 8,
     "07-mixed.md": 2
+  },
+  "tsvFixtures": {
+    "09-table.tsv": {
+      "rowCount": 11,
+      "columnCount": 7,
+      "firstHeaderCell": "id",
+      "lastRowContains": ["10", "search-index", "ap-south", "ok"]
+    }
   }
 }

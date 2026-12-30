@@ -369,10 +369,15 @@ generate_valid_uuid() {
  local val=""
  val=$("$uuidgen_bin" 2>/dev/null || true)
  [[ "$val" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
- printf '%s' "$val"
+ # R62 B-F24: Canonicalize generated UUIDs to uppercase once so shell and JXA summarizer agree.
+ printf '%s' "$val" | /usr/bin/tr 'a-f' 'A-F'
 }
 self_token=$(generate_valid_uuid) || { echo 'Cannot generate diagnostic self-test token; verify /usr/bin/uuidgen or retry.' >&2; exit 1; }
 finder_token=$(generate_valid_uuid) || { echo 'Cannot generate diagnostic Finder token; verify /usr/bin/uuidgen or retry.' >&2; exit 1; }
+if [ "$self_token" = "$finder_token" ]; then
+ echo 'Diagnostic UUID generator returned identical self and Finder tokens; verify /usr/bin/uuidgen or retry.' >&2
+ exit 1
+fi
 finder_nonce=$(generate_valid_uuid) || { echo 'Cannot generate diagnostic nonce; verify /usr/bin/uuidgen or retry.' >&2; exit 1; }
 # Use the same nonce-bearing filename and comment convention as QuickLookSelfTest so
 # PreviewViewController actually verifies the rendered fixture DOM before logging `rendered` (B11-25).
@@ -1401,10 +1406,10 @@ finish(){
  [ -f "$raw/events.jsonl" ] || : > "$raw/events.jsonl"
  bytes=$(/usr/bin/stat -f %z "$raw/events.jsonl" 2>/dev/null || echo 0)
  [ "$bytes" -lt 4194304 ] || stream_state=output-limit
- capture config 8 /usr/bin/osascript -l JavaScript -e 'function run(a){return JSON.stringify({expectedExecutable:a[0],version:a[1],build:a[2],selfToken:a[3],finderToken:a[4],observed:a[5],stream:a[6],selfTest:a[7],baselinePath:a[8],samplesPath:a[9],macOS:a[10],architecture:a[11],baselineState:a[12],baselineExit:a[13],streamExit:a[14],streamQuiesced:a[15]});}' "$ext" "$version" "$build" "$self_token" "$finder_token" "$observed" "$stream_state" "$self_state" "$raw/baseline.txt" "$raw/processes.txt" "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/uname -m)" "$baseline_state" "$baseline_exit" "$stream_exit" "$stream_quiesced" || :
- # B26-22 & R45 F-10: Start the shared finalization deadline & unresolved PGID ledger BEFORE
- # summary production/copy/validation so hanging shims (e.g. FLUX_CP_BIN, osascript, summarizer)
- # are supervised with bounded process-group cleanup under FLUX_PACKAGING_TIMEOUT_MS!
+ local config_rc=0
+ capture config 8 /usr/bin/osascript -l JavaScript -e 'function run(a){return JSON.stringify({expectedExecutable:a[0],version:a[1],build:a[2],selfToken:a[3],finderToken:a[4],observed:a[5],stream:a[6],selfTest:a[7],baselinePath:a[8],samplesPath:a[9],macOS:a[10],architecture:a[11],baselineState:a[12],baselineExit:a[13],streamExit:a[14],streamQuiesced:a[15]});}' "$ext" "$version" "$build" "$self_token" "$finder_token" "$observed" "$stream_state" "$self_state" "$raw/baseline.txt" "$raw/processes.txt" "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/uname -m)" "$baseline_state" "$baseline_exit" "$stream_exit" "$stream_quiesced" || config_rc=$?
+ # B26-22, R45 F-10 & R62 B-F10: Start the shared finalization deadline & unresolved PGID ledger
+ # BEFORE summary production/copy/validation, and NEVER summarize a failed/timed-out config capture!
  local zip_tmp="$output/shareable.zip.tmp"
  local pkg_pgid_file="$raw/packaging-unresolved-pgids.txt"
  local pkg_budget_ms
@@ -1416,8 +1421,23 @@ finish(){
  local report_tmp="$raw/report.json.staged.$$"
  local unavail_tmp="$raw/report.unavail.staged.$$"
  local summary_ready=0
+ local summary_unavail_stage=""
  local sum_prod_rc=0 sum_cp_rc=0 sum_cmp_rc=0 sum_val_rc=0
  /bin/rm -f "$report_tmp" "$unavail_tmp"
+ if [ "${config_rc:-0}" -ne 0 ]; then
+  summary_unavail_stage="config-capture"
+  printf 'config-capture-failed=yes\nconfig-capture-exit=%s\n' "${config_rc:-0}" >> "$safe/collection-health.txt"
+  if [ "${config_rc:-0}" -eq 123 ]; then
+   printf 'archive-forced-cleanup=yes stage=config-capture\n' >> "$raw/archive-health.txt"
+   printf 'config-capture-forced-cleanup=yes\n' >> "$safe/collection-health.txt"
+  elif [ "${config_rc:-0}" -eq 124 ]; then
+   printf 'config-capture-timeout=yes\n' >> "$safe/collection-health.txt"
+  elif [ "${config_rc:-0}" -eq 125 ]; then
+   zip_unresolved=1
+   printf 'archive-unresolved-owner=yes stage=config-capture\n' >> "$raw/archive-health.txt"
+   printf 'config-capture-unresolved=yes\n' >> "$safe/collection-health.txt"
+  fi
+ else
  run_packaging_step_bounded "$pkg_dl_ms" "$raw/summary.txt" /bin/bash "$0" --summarize "$raw/events.jsonl" "$raw/config.txt" || sum_prod_rc=$?
  if [ "$sum_prod_rc" -eq 123 ]; then
   printf 'archive-forced-cleanup=yes stage=summary-produce\n' >> "$raw/archive-health.txt"
@@ -1454,6 +1474,7 @@ finish(){
    fi
   fi
   if [ "$summary_ready" -ne 1 ]; then
+   summary_unavail_stage="summary-stage"
    if [ "$sum_cp_rc" -ne 125 ] && [ "$sum_cmp_rc" -ne 125 ] && [ "$sum_val_rc" -ne 125 ]; then
     /bin/rm -f "$report_tmp"
    fi
@@ -1463,16 +1484,25 @@ finish(){
    printf 'summary-stage-failed=yes\n' >> "$safe/collection-health.txt"
   fi
  else
+  summary_unavail_stage="summary-produce"
   if [ "$sum_prod_rc" -eq 124 ]; then
    printf 'summary-producer-timeout=yes\n' >> "$safe/collection-health.txt"
   fi
   printf 'summary-producer-failed=yes\n' >> "$safe/collection-health.txt"
  fi
+ fi
  if [ "$summary_ready" -ne 1 ]; then
-  printf '{"schema":1,"status":"summary-unavailable","absenceIsNotProof":true}\n' > "$unavail_tmp" \
-   && /bin/mv -f "$unavail_tmp" "$safe/report.json" \
-   || { /bin/rm -f "$unavail_tmp" "$safe/report.json"; archive_failed=1; }
+  if [ "$summary_unavail_stage" = "config-capture" ]; then
+   printf '{"schema":1,"status":"summary-unavailable","stage":"config-capture","exitCode":%s,"absenceIsNotProof":true}\n' "${config_rc:-0}" > "$unavail_tmp" \
+    && /bin/mv -f "$unavail_tmp" "$safe/report.json" \
+    || { /bin/rm -f "$unavail_tmp" "$safe/report.json"; archive_failed=1; }
+  else
+   printf '{"schema":1,"status":"summary-unavailable","absenceIsNotProof":true}\n' > "$unavail_tmp" \
+    && /bin/mv -f "$unavail_tmp" "$safe/report.json" \
+    || { /bin/rm -f "$unavail_tmp" "$safe/report.json"; archive_failed=1; }
+  fi
   printf 'summary-unavailable=yes\n' >> "$safe/collection-health.txt"
+  [ -n "$summary_unavail_stage" ] && printf 'summary-unavailable-stage=%s\n' "$summary_unavail_stage" >> "$safe/collection-health.txt"
   echo 'Summary failed; retain this folder. You can share collection-health.txt or rerun the tool.' >&2
  fi
  # B15-20: Drain ANY timed-out captures from config/summary BEFORE freezing shareable/!

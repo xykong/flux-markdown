@@ -63,14 +63,45 @@ bounded_ps_field() {
                 elsif ($wp < 0) { $status = 1 << 8; $reaped = 1; }
             }
         }
-        if (!$reaped || !$eof) {
-            kill("KILL", -$cpid); kill("KILL", $cpid);
+        my $grp_alive = sub {
+            $! = 0;
+            return kill(0, -$cpid) > 0 || $! == POSIX::EPERM;
+        };
+        if ($reaped && $eof && $grp_alive->()) {
+            my $now = clock_gettime(CLOCK_MONOTONIC);
+            my $rem = $dl - $now;
+            if ($rem > 0) {
+                my $nat_dl = $now + ($rem < 0.05 ? $rem : 0.05);
+                while ($grp_alive->() && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) {
+                    sleep 0.01;
+                }
+            }
+        }
+        # R62 B-F13: Require process-group quiescence after normal exit as well as timeout;
+        # terminate any surviving helper processes and discard incomplete identity results!
+        if (!$reaped || !$eof || $grp_alive->() || clock_gettime(CLOCK_MONOTONIC) > $dl) {
+            kill("TERM", -$cpid); kill("TERM", $cpid);
             close($r);
-            my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.1;
-            while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-                my $wp = waitpid($cpid, WNOHANG);
-                if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+            my $td = clock_gettime(CLOCK_MONOTONIC) + 0.25;
+            while ((!$reaped || $grp_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+                if (!$reaped) {
+                    my $wp = waitpid($cpid, WNOHANG);
+                    if ($wp == $cpid || $wp < 0) { $reaped = 1; }
+                }
+                last if $reaped && !$grp_alive->();
                 sleep 0.01;
+            }
+            if (!$reaped || $grp_alive->()) {
+                kill("KILL", -$cpid); kill("KILL", $cpid);
+                my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.25;
+                while ((!$reaped || $grp_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                    if (!$reaped) {
+                        my $wp = waitpid($cpid, WNOHANG);
+                        if ($wp == $cpid || $wp < 0) { $reaped = 1; }
+                    }
+                    last if $reaped && !$grp_alive->();
+                    sleep 0.01;
+                }
             }
             exit 0;
         }
@@ -389,9 +420,66 @@ with QuietServer(("127.0.0.1", 0), handler) as httpd:
     threading.Thread(target=watch_parent, daemon=True).start()
     port = httpd.server_address[1]
     pid = os.getpid()
+    def _ps_query_bounded(args, timeout_s=2.0):
+        import signal as _sig
+        dl = time.monotonic() + timeout_s
+        proc = subprocess.Popen(
+            [ps_bin, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+            env=dict(os.environ, LC_ALL="C"),
+        )
+        pgid = proc.pid
+        def _ga():
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+        out = ""
+        ok = True
+        try:
+            rem = max(0.0, dl - time.monotonic())
+            out, _ = proc.communicate(timeout=rem)
+            if proc.returncode != 0 or time.monotonic() > dl:
+                ok = False
+        except subprocess.TimeoutExpired:
+            ok = False
+        if ok and _ga():
+            rem_nat = max(0.0, dl - time.monotonic())
+            nat_dl = time.monotonic() + min(0.05, rem_nat)
+            while _ga() and time.monotonic() < nat_dl:
+                time.sleep(0.01)
+        if not ok or proc.poll() is None or _ga() or time.monotonic() > dl:
+            ok = False
+            try:
+                os.killpg(pgid, _sig.SIGTERM)
+            except OSError:
+                pass
+            td = time.monotonic() + 0.25
+            while (proc.poll() is None or _ga()) and time.monotonic() < td:
+                time.sleep(0.01)
+            if proc.poll() is None or _ga():
+                try:
+                    os.killpg(pgid, _sig.SIGKILL)
+                except OSError:
+                    pass
+                kd = time.monotonic() + 0.25
+                while (proc.poll() is None or _ga()) and time.monotonic() < kd:
+                    time.sleep(0.01)
+            try:
+                proc.communicate(timeout=0.05)
+            except Exception:
+                pass
+            return ""
+        return " ".join(out.split())
     try:
-        lstart = " ".join(subprocess.check_output([ps_bin, "-p", str(pid), "-o", "lstart="], text=True, timeout=2.0, env=dict(os.environ, LC_ALL="C")).split())
-    except (OSError, subprocess.SubprocessError):
+        lstart = _ps_query_bounded(["-p", str(pid), "-o", "lstart="], timeout_s=2.0)
+    except OSError:
         lstart = ""
     pathlib.Path(pid_path).write_text(str(pid), encoding="utf-8")
     tmp_info = info_path + ".tmp"
@@ -486,7 +574,7 @@ LOCAL_FEED_URL="http://127.0.0.1:${PORT}/appcast.xml"
 ACTUAL_MIN_OS=$(python3 - "$UPDATE_ZIP" "$LOCAL_FEED_URL" "$EPHEMERAL_PUBKEY" "$NEW_APP/Contents/MacOS/FluxMarkdown" <<'PY_VERIFY_NEW'
 from __future__ import annotations
 
-import plistlib, re, subprocess, sys, zipfile
+import platform, plistlib, re, subprocess, sys, zipfile
 from pathlib import Path
 zip_path, expected_feed, expected_key, bin_path = sys.argv[1:5]
 with zipfile.ZipFile(zip_path) as zf:
@@ -497,10 +585,13 @@ if info.get("SUFeedURL") != expected_feed:
 if info.get("SUPublicEDKey") != expected_key:
     sys.exit("❌ Archived new app SUPublicEDKey mismatch")
 
-def parse_ver_tuple(v: str) -> tuple[int, ...]:
-    parts = [int(p) for p in v.strip().split(".") if p.isdigit()]
-    if not parts:
-        raise ValueError(f"Invalid macOS version string: {v!r}")
+def parse_ver_tuple(v: object, label: str = "macOS version") -> tuple[int, ...]:
+    if not isinstance(v, str):
+        sys.exit(f"❌ Invalid {label} (expected string): {v!r}")
+    s = v.strip()
+    if not re.fullmatch(r"\d+(?:\.\d+)*", s):
+        sys.exit(f"❌ Malformed {label} string: {v!r}")
+    parts = [int(p) for p in s.split(".")]
     while len(parts) < 3:
         parts.append(0)
     return tuple(parts)
@@ -518,10 +609,16 @@ except OSError:
     is_macho = False
 
 candidates: list[str] = []
-plist_min = str(info.get("LSMinimumSystemVersion") or "").strip()
-if plist_min:
-    candidates.append(plist_min)
+raw_plist_min = info.get("LSMinimumSystemVersion")
+if raw_plist_min is not None:
+    parse_ver_tuple(raw_plist_min, "LSMinimumSystemVersion")
+    candidates.append(raw_plist_min.strip())
+
+advertised_archs: set[str] = set()
 if is_macho:
+    lipo = subprocess.run(["/usr/bin/lipo", "-archs", bin_path], capture_output=True, text=True, check=False)
+    if lipo.returncode == 0 and lipo.stdout.strip():
+        advertised_archs.update(lipo.stdout.strip().split())
     otool = subprocess.run(["/usr/bin/otool", "-l", bin_path], capture_output=True, text=True, check=False)
     macho_versions: list[str] = []
     if otool.returncode == 0:
@@ -535,11 +632,25 @@ if is_macho:
                         break
     if not macho_versions:
         sys.exit("❌ Could not determine minimum macOS version from archived Mach-O binary")
+    for mv in macho_versions:
+        parse_ver_tuple(mv, "Mach-O minimum OS")
     candidates.extend(macho_versions)
+
+host_arch = platform.machine()
+relevant_archs = advertised_archs if advertised_archs else {host_arch}
+by_arch = info.get("LSMinimumSystemVersionByArchitecture")
+if by_arch is not None:
+    if not isinstance(by_arch, dict):
+        sys.exit(f"❌ LSMinimumSystemVersionByArchitecture must be a dictionary (got {type(by_arch).__name__})")
+    for arch_key, arch_min in by_arch.items():
+        parse_ver_tuple(arch_min, f"LSMinimumSystemVersionByArchitecture[{arch_key!r}]")
+        if arch_key in relevant_archs:
+            candidates.append(arch_min.strip())
+
 if not candidates:
     # Minimal non-Mach-O test fixture omitting LSMinimumSystemVersion defaults to the project target.
     candidates.append("11.0")
-effective_min = max(candidates, key=parse_ver_tuple)
+effective_min = max(candidates, key=lambda s: parse_ver_tuple(s))
 print(effective_min)
 PY_VERIFY_NEW
 )
@@ -567,9 +678,11 @@ zip_rel_path = sys.argv[3]
 orig_version, orig_build, old_build, pub_date, update_sig, update_size, pubkey, verify_script, fetched_zip, actual_min_os = sys.argv[4:14]
 
 def ver_tuple(v: str) -> tuple[int, ...]:
-    parts = [int(p) for p in v.strip().split(".") if p.isdigit()]
-    if not parts:
+    import re as _re
+    s = v.strip()
+    if not _re.fullmatch(r"\d+(?:\.\d+)*", s):
         sys.exit(f"❌ Invalid minimumSystemVersion: {v!r}")
+    parts = [int(p) for p in s.split(".")]
     while len(parts) < 3:
         parts.append(0)
     return tuple(parts)
@@ -824,21 +937,65 @@ def is_pid_absent(target_pid):
     except PermissionError:
         return False
 
+def _run_ps_group_bounded(args, deadline_ts):
+    rem = deadline_ts - time.monotonic()
+    if rem <= 0:
+        raise subprocess.TimeoutExpired([ps_bin, *args], 0)
+    proc = subprocess.Popen(
+        [ps_bin, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    pgid = proc.pid
+    def _grp_alive():
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+    out = ''
+    failed = False
+    try:
+        out, _ = proc.communicate(timeout=max(0.0, deadline_ts - time.monotonic()))
+        if proc.returncode != 0 or time.monotonic() > deadline_ts:
+            failed = True
+    except subprocess.TimeoutExpired:
+        failed = True
+    if not failed and _grp_alive():
+        rem_nat = max(0.0, deadline_ts - time.monotonic())
+        nat_dl = time.monotonic() + min(0.05, rem_nat)
+        while _grp_alive() and time.monotonic() < nat_dl:
+            time.sleep(0.01)
+    if failed or proc.poll() is None or _grp_alive() or time.monotonic() > deadline_ts:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
+        td = time.monotonic() + 0.25
+        while (proc.poll() is None or _grp_alive()) and time.monotonic() < td:
+            time.sleep(0.01)
+        if proc.poll() is None or _grp_alive():
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            kd = time.monotonic() + 0.25
+            while (proc.poll() is None or _grp_alive()) and time.monotonic() < kd:
+                time.sleep(0.01)
+        try:
+            proc.communicate(timeout=0.05)
+        except Exception:
+            pass
+        raise subprocess.TimeoutExpired([ps_bin, *args], 0)
+    return out
+
 def query_identity(target_pid, deadline_ts):
-    rem1 = deadline_ts - time.monotonic()
-    if rem1 <= 0:
-        raise subprocess.TimeoutExpired([ps_bin], 0)
-    lstart_out = subprocess.check_output(
-        [ps_bin, '-p', str(target_pid), '-o', 'lstart='],
-        text=True, stderr=subprocess.DEVNULL, timeout=rem1,
-    )
-    rem2 = deadline_ts - time.monotonic()
-    if rem2 <= 0:
-        raise subprocess.TimeoutExpired([ps_bin], 0)
-    args_out = subprocess.check_output(
-        [ps_bin, '-p', str(target_pid), '-o', 'args='],
-        text=True, stderr=subprocess.DEVNULL, timeout=rem2,
-    )
+    lstart_out = _run_ps_group_bounded(['-p', str(target_pid), '-o', 'lstart='], deadline_ts)
+    args_out = _run_ps_group_bounded(['-p', str(target_pid), '-o', 'args='], deadline_ts)
     if time.monotonic() > deadline_ts:
         raise subprocess.TimeoutExpired([ps_bin], 0)
     return ' '.join(lstart_out.split()), args_out

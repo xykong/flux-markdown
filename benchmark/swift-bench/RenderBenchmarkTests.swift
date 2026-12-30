@@ -28,6 +28,13 @@ struct BenchmarkRenderMeasurement {
     let mermaidCount: Int
 }
 
+struct BenchmarkTSVExpectation {
+    let rowCount: Int
+    let columnCount: Int
+    let firstHeaderCell: String
+    let lastRowContains: [String]
+}
+
 private func stats(_ samples: [Double]) -> [String: Double] {
     guard !samples.isEmpty else { return [:] }
     let sorted = samples.sorted()
@@ -61,11 +68,17 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var renderContinuation: CheckedContinuation<BenchmarkRenderMeasurement, Error>?
     private var activeRenderID: String?
     private var activeRenderStartNanos: UInt64 = 0
+    private var activeRenderDoneArrivalNanos: UInt64?
+    private var activeRenderDoneJsDurationMs: Double?
     private var activeRenderLoggedError = false
+    private var activeRenderIsTsv = false
+    private var activeRenderExpectedTsv: BenchmarkTSVExpectation?
     private var activeRenderTimeoutWorkItem: DispatchWorkItem?
     private var readyAttempt = UUID()
     /// Injectable JS evaluator for deterministic harness testing (defaults to `webView.evaluateJavaScript`).
     var evaluateJS: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
+    /// Optional monotonic nanosecond clock override for deterministic round-trip tests (R62 B-F20).
+    var customNowNanos: (() -> UInt64)?
 
     override init() {
         super.init()
@@ -73,6 +86,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
         config.processPool = WebRendererHost.sharedProcessPool
         let ucc = WKUserContentController()
         ucc.add(self, name: "logger")
+        ucc.add(self, name: "benchRenderDone")
         ucc.add(self, name: "benchResult")
         config.userContentController = ucc
         if let root = findIndexHTML()?.deletingLastPathComponent() {
@@ -106,7 +120,11 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
         activeRenderTimeoutWorkItem?.cancel()
         activeRenderTimeoutWorkItem = nil
         activeRenderID = nil
+        activeRenderDoneArrivalNanos = nil
+        activeRenderDoneJsDurationMs = nil
         activeRenderLoggedError = false
+        activeRenderIsTsv = false
+        activeRenderExpectedTsv = nil
         guard let pending = renderContinuation else { return }
         renderContinuation = nil
         switch result {
@@ -148,6 +166,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
         finishActiveRender(requestID: nil, result: .failure(disposedError))
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "logger")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "benchRenderDone")
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "benchResult")
         webView.navigationDelegate = nil
     }
@@ -162,11 +181,12 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var activeRenderExpectedMermaidCount: Int = 0
 
     /// Render markdown and return monotonic Swift-measured round-trip latency, JS-only duration,
-    /// resulting HTML length, and verified Mermaid diagram count (B31-31, B31-32, B-15).
+    /// resulting HTML length, and verified Mermaid diagram count (B31-31, B31-32, B-15, R62 B-F19/B-F20).
     func renderMarkdown(
         _ content: String,
         options: [String: Any] = [:],
         expectedMermaidCount: Int = 0,
+        expectedTSV: BenchmarkTSVExpectation? = nil,
         timeoutSeconds: TimeInterval = 30.0
     ) async throws -> BenchmarkRenderMeasurement {
         guard renderContinuation == nil else {
@@ -211,8 +231,19 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                         }
                         await window.renderMarkdown(text, opts);
                         const t1 = performance.now();
-                        // B15: Inspect render completion status, generation advance, error UI, and
-                        // expected fixture DOM outside the timed render region!
+                        const jsDurationMs = t1 - t0;
+                        // R62 B-F20: Post request-scoped render completion IMMEDIATELY after
+                        // renderMarkdown finishes so Swift timestamps round-trip latency BEFORE
+                        // post-render DOM validation runs!
+                        window.webkit.messageHandlers.benchRenderDone.postMessage(
+                            JSON.stringify({ request_id: requestId, ok: true, duration_ms: jsDurationMs })
+                        );
+                        if (typeof window.__benchAfterRenderHook === 'function') {
+                            await window.__benchAfterRenderHook(requestId);
+                        }
+                        // B15 & R62 B-F19: Inspect render completion status, generation advance,
+                        // error UI, and full fixture DOM (including TSV rows/cells) OUTSIDE the
+                        // timed round-trip interval!
                         const afterStatus = typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;
                         const statusStr = (afterStatus && typeof afterStatus.status === 'string') ? afterStatus.status : '';
                         const afterGen = (afterStatus && typeof afterStatus.generation === 'number') ? afterStatus.generation : 0;
@@ -220,22 +251,46 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                         const htmlLen = root?.innerHTML?.length ?? 0;
                         const mermaidCount = root ? root.querySelectorAll('.mermaid svg').length : 0;
                         const hasErrorUi = Boolean(root && root.querySelector('.render-error, .error-message, .mermaid-error, .vega-error, .graphviz-error, .katex-error, .math-error, .typst-error, [data-render-error="true"]'));
-                        const hasExpectedContent = Boolean(root && !hasErrorUi && (
-                            isTsv
-                                ? root.querySelector('table') !== null
-                                : (root.innerHTML.trim().length > 0 && (((root.textContent || '').trim().length > 0) || root.querySelector('svg, img, math, table, pre, code') !== null))
-                        ));
+                        let tsvRowCount = null;
+                        let tsvMinColCount = null;
+                        let tsvMaxColCount = null;
+                        let tsvFirstHeaderCell = null;
+                        let tsvLastRowCells = null;
+                        let hasExpectedContent = false;
+                        if (root && !hasErrorUi) {
+                            if (isTsv) {
+                                const table = root.querySelector('table');
+                                const rows = table ? Array.from(table.querySelectorAll('tr')) : [];
+                                const counts = rows.map(r => r.querySelectorAll('th, td').length);
+                                tsvRowCount = rows.length;
+                                tsvMinColCount = counts.length > 0 ? Math.min(...counts) : 0;
+                                tsvMaxColCount = counts.length > 0 ? Math.max(...counts) : 0;
+                                if (rows.length > 0) {
+                                    const firstCells = Array.from(rows[0].querySelectorAll('th, td')).map(c => (c.textContent || '').trim());
+                                    tsvFirstHeaderCell = firstCells.length > 0 ? firstCells[0] : null;
+                                    tsvLastRowCells = Array.from(rows[rows.length - 1].querySelectorAll('th, td')).map(c => (c.textContent || '').trim());
+                                }
+                                hasExpectedContent = Boolean(table && rows.length > 0 && tsvMinColCount > 0);
+                            } else {
+                                hasExpectedContent = root.innerHTML.trim().length > 0 && (((root.textContent || '').trim().length > 0) || root.querySelector('svg, img, math, table, pre, code') !== null);
+                            }
+                        }
                         window.webkit.messageHandlers.benchResult.postMessage(
                             JSON.stringify({
                                 request_id: requestId,
                                 ok: true,
-                                duration_ms: t1 - t0,
+                                duration_ms: jsDurationMs,
                                 html_length: htmlLen,
                                 mermaid_count: mermaidCount,
                                 render_status: statusStr,
                                 generation_advanced: afterGen > prevGen,
                                 error_ui_visible: hasErrorUi,
-                                has_expected_content: hasExpectedContent
+                                has_expected_content: hasExpectedContent,
+                                tsv_row_count: tsvRowCount,
+                                tsv_min_col_count: tsvMinColCount,
+                                tsv_max_col_count: tsvMaxColCount,
+                                tsv_first_header_cell: tsvFirstHeaderCell,
+                                tsv_last_row_cells: tsvLastRowCells
                             })
                         );
                     } catch (err) {
@@ -263,9 +318,13 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
         return try await withCheckedThrowingContinuation { continuation in
             renderContinuation = continuation
             activeRenderID = requestID
+            activeRenderDoneArrivalNanos = nil
+            activeRenderDoneJsDurationMs = nil
             activeRenderLoggedError = false
+            activeRenderIsTsv = ((options["format"] as? String)?.lowercased() == "tsv")
+            activeRenderExpectedTsv = expectedTSV
             activeRenderExpectedMermaidCount = expectedMermaidCount
-            activeRenderStartNanos = DispatchTime.now().uptimeNanoseconds
+            activeRenderStartNanos = customNowNanos?() ?? DispatchTime.now().uptimeNanoseconds
 
             let timeoutItem = DispatchWorkItem { [weak self] in
                 Task { @MainActor in
@@ -290,7 +349,7 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                         self.finishActiveRender(requestID: requestID, result: .failure(setupError))
                         return
                     }
-                    self.activeRenderStartNanos = DispatchTime.now().uptimeNanoseconds
+                    self.activeRenderStartNanos = self.customNowNanos?() ?? DispatchTime.now().uptimeNanoseconds
                     evalJS(js) { [weak self] _, invokeError in
                         if let invokeError {
                             Task { @MainActor in
@@ -309,8 +368,9 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        let arrivalNanos = DispatchTime.now().uptimeNanoseconds
+        let defaultArrivalNanos = DispatchTime.now().uptimeNanoseconds
         Task { @MainActor in
+            let arrivalNanos = customNowNanos?() ?? defaultArrivalNanos
             let messageName = message.name
             let bodyString = message.body as? String
             if messageName == "logger", let body = bodyString {
@@ -320,6 +380,41 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                           (body.range(of: #"^\[renderMarkdown:\d+\]\s+ERROR\b"#, options: .regularExpression) != nil
                            || body.range(of: #"\b(?:Mermaid|Vega|Graphviz|Math|Typst)\s+render\s+error\b"#, options: [.regularExpression, .caseInsensitive]) != nil) {
                     activeRenderLoggedError = true
+                }
+            } else if messageName == "benchRenderDone" {
+                guard let body = bodyString,
+                      let data = body.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let replyID = json["request_id"] as? String else {
+                    finishActiveRender(
+                        requestID: nil,
+                        result: .failure(NSError(
+                            domain: "Benchmark",
+                            code: 7,
+                            userInfo: [NSLocalizedDescriptionKey: "Malformed benchRenderDone message"]
+                        ))
+                    )
+                    return
+                }
+                guard replyID == activeRenderID else {
+                    return
+                }
+                guard (json["ok"] as? Bool) == true,
+                      let jsDurationMs = json["duration_ms"] as? Double,
+                      jsDurationMs.isFinite else {
+                    finishActiveRender(
+                        requestID: replyID,
+                        result: .failure(NSError(
+                            domain: "Benchmark",
+                            code: 7,
+                            userInfo: [NSLocalizedDescriptionKey: "Malformed benchRenderDone fields: \(json)"]
+                        ))
+                    )
+                    return
+                }
+                if activeRenderDoneArrivalNanos == nil {
+                    activeRenderDoneArrivalNanos = arrivalNanos
+                    activeRenderDoneJsDurationMs = jsDurationMs
                 }
             } else if messageName == "benchResult" {
                 guard let body = bodyString,
@@ -376,37 +471,59 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                     )
                     return
                 }
-                // B15: Reject fulfilled renders that failed internally (error status, stale
-                // generation, visible `.render-error` UI, or missing expected content)!
+                // B15 & R62 B-F19: Reject fulfilled renders that failed internally (error status, stale
+                // generation, visible `.render-error` UI, missing expected content, or incomplete TSV rows/cells)!
                 let renderStatus = (json["render_status"] as? String) ?? ""
                 let generationAdvanced = (json["generation_advanced"] as? Bool) ?? false
                 let errorUiVisible = (json["error_ui_visible"] as? Bool) ?? true
                 let hasExpectedContent = (json["has_expected_content"] as? Bool) ?? false
                 let mermaidCount = (json["mermaid_count"] as? Int) ?? 0
                 let mermaidCountMatches = (activeRenderExpectedMermaidCount <= 0) || (mermaidCount == activeRenderExpectedMermaidCount)
+                var tsvValid = true
+                if let expectedTSV = activeRenderExpectedTsv {
+                    let rowCount = (json["tsv_row_count"] as? Int) ?? 0
+                    let minCols = (json["tsv_min_col_count"] as? Int) ?? 0
+                    let maxCols = (json["tsv_max_col_count"] as? Int) ?? 0
+                    let firstHeader = (json["tsv_first_header_cell"] as? String) ?? ""
+                    let lastRow = (json["tsv_last_row_cells"] as? [String]) ?? []
+                    tsvValid = (rowCount == expectedTSV.rowCount)
+                        && (minCols == expectedTSV.columnCount)
+                        && (maxCols == expectedTSV.columnCount)
+                        && (firstHeader == expectedTSV.firstHeaderCell)
+                        && expectedTSV.lastRowContains.allSatisfy { lastRow.contains($0) }
+                } else if activeRenderIsTsv {
+                    let rowCount = (json["tsv_row_count"] as? Int) ?? 0
+                    let minCols = (json["tsv_min_col_count"] as? Int) ?? 0
+                    tsvValid = (rowCount > 0 && minCols > 0)
+                }
                 guard !activeRenderLoggedError,
                       renderStatus == "completed",
                       generationAdvanced,
                       !errorUiVisible,
                       hasExpectedContent,
-                      mermaidCountMatches else {
+                      mermaidCountMatches,
+                      tsvValid else {
                     finishActiveRender(
                         requestID: replyID,
                         result: .failure(NSError(
                             domain: "Benchmark",
                             code: 10,
-                            userInfo: [NSLocalizedDescriptionKey: "renderMarkdown fulfilled without valid completed fixture render: loggedError=\(activeRenderLoggedError) status=\(renderStatus) generationAdvanced=\(generationAdvanced) errorUiVisible=\(errorUiVisible) hasExpectedContent=\(hasExpectedContent) mermaidCount=\(mermaidCount) expectedMermaid=\(activeRenderExpectedMermaidCount)"]
+                            userInfo: [NSLocalizedDescriptionKey: "renderMarkdown fulfilled without valid completed fixture render: loggedError=\(activeRenderLoggedError) status=\(renderStatus) generationAdvanced=\(generationAdvanced) errorUiVisible=\(errorUiVisible) hasExpectedContent=\(hasExpectedContent) mermaidCount=\(mermaidCount) expectedMermaid=\(activeRenderExpectedMermaidCount) tsvValid=\(tsvValid)"]
                         ))
                     )
                     return
                 }
-                let elapsedNanos = arrivalNanos >= activeRenderStartNanos ? (arrivalNanos - activeRenderStartNanos) : 0
+                // R62 B-F20: Measure roundtrip through arrival of `benchRenderDone` (BEFORE post-render
+                // DOM validation ran) while committing the sample ONLY now that `benchResult` validated!
+                let doneNanos = activeRenderDoneArrivalNanos ?? arrivalNanos
+                let effectiveJsMs = activeRenderDoneJsDurationMs ?? jsDurationMs
+                let elapsedNanos = doneNanos >= activeRenderStartNanos ? (doneNanos - activeRenderStartNanos) : 0
                 let roundtripMs = Double(elapsedNanos) / 1_000_000.0
                 finishActiveRender(
                     requestID: replyID,
                     result: .success(BenchmarkRenderMeasurement(
                         roundtripMs: roundtripMs,
-                        jsDurationMs: jsDurationMs,
+                        jsDurationMs: effectiveJsMs,
                         htmlLength: htmlLength,
                         mermaidCount: mermaidCount
                     ))
@@ -576,6 +693,46 @@ final class RenderBenchmarkTests: XCTestCase {
         return counts[fixtureName] ?? 0
     }
 
+    static let defaultExpectedTsvFixtures: [String: BenchmarkTSVExpectation] = [
+        "09-table.tsv": BenchmarkTSVExpectation(
+            rowCount: 11,
+            columnCount: 7,
+            firstHeaderCell: "id",
+            lastRowContains: ["10", "search-index", "ap-south", "ok"]
+        ),
+    ]
+
+    static func loadExpectedTsvFixtures(benchmarkDir: URL) -> [String: BenchmarkTSVExpectation] {
+        let expectationsURL = benchmarkDir.appendingPathComponent("fixture-expectations.json")
+        guard let data = try? Data(contentsOf: expectationsURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawFixtures = json["tsvFixtures"] as? [String: Any] else {
+            return defaultExpectedTsvFixtures
+        }
+        var parsed: [String: BenchmarkTSVExpectation] = [:]
+        for (name, val) in rawFixtures {
+            guard let entry = val as? [String: Any],
+                  let rowCount = (entry["rowCount"] as? NSNumber)?.intValue,
+                  let columnCount = (entry["columnCount"] as? NSNumber)?.intValue,
+                  let firstHeaderCell = entry["firstHeaderCell"] as? String,
+                  let lastRowContains = entry["lastRowContains"] as? [String] else {
+                continue
+            }
+            parsed[name] = BenchmarkTSVExpectation(
+                rowCount: rowCount,
+                columnCount: columnCount,
+                firstHeaderCell: firstHeaderCell,
+                lastRowContains: lastRowContains
+            )
+        }
+        return parsed.isEmpty ? defaultExpectedTsvFixtures : parsed
+    }
+
+    static func expectedTsvFixture(for fixtureName: String, benchmarkDir: URL? = nil) -> BenchmarkTSVExpectation? {
+        let fixtures = benchmarkDir.map { loadExpectedTsvFixtures(benchmarkDir: $0) } ?? defaultExpectedTsvFixtures
+        return fixtures[fixtureName]
+    }
+
     // MARK: - Benchmark a single fixture
 
     private func benchmarkFixture(_ fixturePath: URL) async throws -> [String: Any] {
@@ -595,9 +752,14 @@ final class RenderBenchmarkTests: XCTestCase {
         let renderOpts: [String: Any] = fixturePath.pathExtension.lowercased() == "tsv"
             ? ["format": "tsv", "context": "quicklook"]
             : ["context": "quicklook"]
+        let benchmarkDir = fixturesDir.deletingLastPathComponent()
         let expectedMermaidCount = Self.expectedMermaidCount(
             for: fixtureName,
-            benchmarkDir: fixturesDir.deletingLastPathComponent()
+            benchmarkDir: benchmarkDir
+        )
+        let expectedTSV = Self.expectedTsvFixture(
+            for: fixtureName,
+            benchmarkDir: benchmarkDir
         )
 
         // ── COLD: new WKWebView per run (measure T5 freshly per sample, B31-31, B-15) ──
@@ -610,7 +772,7 @@ final class RenderBenchmarkTests: XCTestCase {
             defer { harness.dispose() }
             try await harness.loadAndWaitForReady()
 
-            let measurement = try await harness.renderMarkdown(content, options: renderOpts, expectedMermaidCount: expectedMermaidCount)
+            let measurement = try await harness.renderMarkdown(content, options: renderOpts, expectedMermaidCount: expectedMermaidCount, expectedTSV: expectedTSV)
             coldRoundtripSamples.append(measurement.roundtripMs)
             coldJsSamples.append(measurement.jsDurationMs)
             print("     [cold-\(i)] T2_rt=\(String(format: "%.1f", measurement.roundtripMs))ms T2_js=\(String(format: "%.1f", measurement.jsDurationMs))ms T5=\(String(format: "%.3f", t5_ms))ms")
@@ -623,14 +785,14 @@ final class RenderBenchmarkTests: XCTestCase {
         try await warmHarness.loadAndWaitForReady()
 
         for i in 0..<warmupRuns {
-            let m = try await warmHarness.renderMarkdown(content, options: renderOpts, expectedMermaidCount: expectedMermaidCount)
+            let m = try await warmHarness.renderMarkdown(content, options: renderOpts, expectedMermaidCount: expectedMermaidCount, expectedTSV: expectedTSV)
             print("     [warmup-\(i)] T2_rt=\(String(format: "%.1f", m.roundtripMs))ms T2_js=\(String(format: "%.1f", m.jsDurationMs))ms")
         }
 
         for i in 0..<benchRuns {
             let t5_ms = measureCollectImageData(content: content, fileURL: fixturePath)
             warmCollectSamples.append(t5_ms)
-            let measurement = try await warmHarness.renderMarkdown(content, options: renderOpts, expectedMermaidCount: expectedMermaidCount)
+            let measurement = try await warmHarness.renderMarkdown(content, options: renderOpts, expectedMermaidCount: expectedMermaidCount, expectedTSV: expectedTSV)
             warmRoundtripSamples.append(measurement.roundtripMs)
             warmJsSamples.append(measurement.jsDurationMs)
             print("     [warm-\(i)] T2_rt=\(String(format: "%.1f", measurement.roundtripMs))ms T2_js=\(String(format: "%.1f", measurement.jsDurationMs))ms html=\(measurement.htmlLength/1024)KB")

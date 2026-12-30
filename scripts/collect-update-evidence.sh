@@ -89,6 +89,8 @@ pgrep_bin="${FLUX_PGREP_BIN:-/usr/bin/pgrep}"
 log_bin="${FLUX_LOG_BIN:-/usr/bin/log}"
 
 COLLECTOR_HAD_ERROR=0
+COLLECTOR_HAD_COMMIT_ERROR=0
+COLLECTOR_HAD_INCOMPLETE=0
 
 ACTIVE_CAPTURE_PID=""
 ACTIVE_CAPTURE_LABEL=""
@@ -221,6 +223,13 @@ capture() {
         if ($wp == $cpid) { $st = $?; $reaped = 1; }
         elsif ($wp < 0) { $st = 1 << 8; $reaped = 1; }
       }
+      if ($reaped && $eof && !$got_sig && clock_gettime(CLOCK_MONOTONIC) > $dl) {
+        $timed_out = 1;
+        last;
+      }
+    }
+    if (!$got_sig && !$timed_out && !$truncated && !$io_err && clock_gettime(CLOCK_MONOTONIC) > $dl) {
+      $timed_out = 1;
     }
     close($r);
     my $unresolved_group = 0;
@@ -233,9 +242,16 @@ capture() {
         return ($r > 0 || $! == POSIX::EPERM) ? 1 : 0;
       };
       if ($reaped && !$got_sig && !$timed_out && !$truncated && $group_alive->()) {
-        my $nat_dl = clock_gettime(CLOCK_MONOTONIC) + 0.05;
-        while ($group_alive->() && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) {
-          sleep 0.01;
+        my $now_nat = clock_gettime(CLOCK_MONOTONIC);
+        my $rem_nat = $dl - $now_nat;
+        if ($rem_nat > 0) {
+          my $nat_dl = $now_nat + ($rem_nat < 0.05 ? $rem_nat : 0.05);
+          while ($group_alive->() && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) {
+            sleep 0.01;
+          }
+        }
+        if (clock_gettime(CLOCK_MONOTONIC) > $dl) {
+          $timed_out = 1;
         }
       }
       if (!$reaped || $group_alive->()) {
@@ -350,11 +366,13 @@ capture() {
   if [ "$unresolved_group" = true ] || [ "$perl_rc" -eq 125 ]; then
     collector_error=true
     COLLECTOR_HAD_ERROR=1
+    COLLECTOR_HAD_COMMIT_ERROR=1
     status=125
     printf '%s exit=%s timedOut=%s truncated=%s%s unresolvedGroup=true collectorError=true\n' "$label" "$status" "$timed_out" "$truncated" "$fc_suffix" >> "$output_dir/checks.txt"
   elif [ "$perl_rc" -ne 0 ] || [ "$meta_parsed" != true ] || [ "$io_err" = true ]; then
     collector_error=true
     COLLECTOR_HAD_ERROR=1
+    COLLECTOR_HAD_COMMIT_ERROR=1
     if [ "$meta_parsed" != true ]; then
       status="${perl_rc:-98}"
       [ "$status" -eq 0 ] && status=98
@@ -364,11 +382,13 @@ capture() {
     fi
     printf '%s exit=%s timedOut=%s truncated=%s%s collectorError=true\n' "$label" "$status" "$timed_out" "$truncated" "$fc_suffix" >> "$output_dir/checks.txt"
   elif [ "$forced_cleanup" = true ] && [ "$timed_out" = false ] && [ "$truncated" = false ]; then
-    # B32-21: Surviving same-group child had to be terminated after leader exit; flag probe as incomplete!
+    # B32-21 & R62 B-F25: Surviving same-group child had to be terminated after leader exit; flag
+    # probe as incomplete separately from output/metadata commit failures!
     COLLECTOR_HAD_ERROR=1
+    COLLECTOR_HAD_INCOMPLETE=1
     printf '%s exit=%s timedOut=%s truncated=%s forcedCleanup=true incomplete=true\n' "$label" "$status" "$timed_out" "$truncated" >> "$output_dir/checks.txt"
   else
-    printf '%s exit=%s timedOut=%s truncated=%s\n' "$label" "$status" "$timed_out" "$truncated" >> "$output_dir/checks.txt"
+    printf '%s exit=%s timedOut=%s truncated=%s%s\n' "$label" "$status" "$timed_out" "$truncated" "$fc_suffix" >> "$output_dir/checks.txt"
   fi
 }
 cat > "$output_dir/README.txt" <<'NOTE'
@@ -404,6 +424,12 @@ predicate='subsystem == "org.sparkle-project.Sparkle" OR process == "Autoupdate"
 capture update-log "$log_bin" show --last 10m --style compact --info --debug --predicate "$predicate"
 printf 'Evidence saved locally: %s\nReview README.txt and checks.txt before sharing.\n' "$output_dir"
 if [ "$COLLECTOR_HAD_ERROR" -ne 0 ]; then
-  printf '❌ One or more evidence checks failed to commit output or metadata (collectorError=true); inspect %s/checks.txt.\n' "$output_dir" >&2
+  if [ "$COLLECTOR_HAD_COMMIT_ERROR" -ne 0 ] && [ "$COLLECTOR_HAD_INCOMPLETE" -ne 0 ]; then
+    printf '❌ One or more evidence checks failed to commit output or metadata (collectorError=true) and other checks required forced cleanup (forcedCleanup=true incomplete=true); inspect %s/checks.txt.\n' "$output_dir" >&2
+  elif [ "$COLLECTOR_HAD_COMMIT_ERROR" -ne 0 ]; then
+    printf '❌ One or more evidence checks failed to commit output or metadata (collectorError=true); inspect %s/checks.txt.\n' "$output_dir" >&2
+  else
+    printf '❌ One or more evidence checks were incomplete after forced descendant cleanup (forcedCleanup=true incomplete=true); inspect %s/checks.txt.\n' "$output_dir" >&2
+  fi
   exit 1
 fi
