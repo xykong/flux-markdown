@@ -970,6 +970,25 @@ function makeUniqueTokenPrefix(source: string, base: string): string {
     return prefix;
 }
 
+const UNICODE_TYPST_LARGE_OPERATORS: Record<string, string> = {
+    '\u2211': 'sum',            // ∑
+    '\u220F': 'product',        // ∏
+    '\u2210': 'product.co',     // ∐
+    '\u222B': 'integral',       // ∫
+    '\u222C': 'integral.double',// ∬
+    '\u222D': 'integral.triple',// ∭
+    '\u2A0C': 'integral.quad',  // ⨌
+    '\u222E': 'integral.cont',  // ∮
+    '\u222F': 'integral.surf',  // ∯
+    '\u2230': 'integral.vol',   // ∰
+    '\u22C2': 'inter.big',      // ⋂
+    '\u22C3': 'union.big',      // ⋃
+    '\u22C0': 'and.big',        // ⋀
+    '\u22C1': 'or.big',         // ⋁
+    '\u2A04': 'union.plus.big', // ⨄
+    '\u2A06': 'union.sq.big',   // ⨆
+};
+
 interface TypstMathToken {
     kind: 'ws' | 'str' | 'esc' | 'group' | 'atom' | 'op' | 'script' | 'slash' | 'bang' | 'prime' | 'radical';
     text: string;
@@ -1123,6 +1142,22 @@ function tokenizePreparedTypst(source: string): TypstMathToken[] {
         if (ch === '\u221A' || ch === '\u221B' || ch === '\u221C') {
             tokens.push({ kind: 'radical', text: ch });
             i += step;
+            continue;
+        }
+        // R62 W-F06: Convert supported Unicode large operators (`∑`, `∫`, `∏`, etc.) to their
+        // Typst named atom tokens outside quoted strings so attached limits (`∑_(i=0)^n i`,
+        // `∫_0^1 x dif x`) bind identically to their named controls in Quick Look / Finder.
+        const largeOpName = UNICODE_TYPST_LARGE_OPERATORS[ch];
+        if (largeOpName !== undefined) {
+            const prevTok = tokens.length > 0 ? tokens[tokens.length - 1] : undefined;
+            if (prevTok && prevTok.kind === 'atom' && /[A-Za-z0-9.]$/.test(prevTok.text)) {
+                tokens.push({ kind: 'ws', text: ' ' });
+            }
+            tokens.push({ kind: 'atom', text: largeOpName });
+            i += step;
+            if (i < len && /[A-Za-z0-9.]/.test(source[i])) {
+                tokens.push({ kind: 'ws', text: ' ' });
+            }
             continue;
         }
         if (ch === '/') {
@@ -2081,12 +2116,31 @@ export class TypstDependencyLoadError extends Error {
     }
 }
 
+function isTypstTimeoutError(err: unknown): boolean {
+    return err instanceof TypstStageTimeoutError
+        || (err instanceof Error && (
+            err.name === 'TypstTimeoutError'
+            || err.name === 'TypstStageTimeoutError'
+            || err.name === 'MathTimeoutError'
+        ));
+}
+
 function formatTypstError(typstCode: string, err: unknown): string {
     const lbl = rendererLabels();
     if (err instanceof TypstDependencyLoadError) {
         return `<div class="typst-math-block typst-error module-load-error">
             <div class="typst-error-title">${escapeHtml(lbl.typstModuleUnavailable)}</div>
             <p class="typst-error-guidance">${escapeHtml(lbl.diagramModuleUnavailableGuidance)}</p>
+            <details class="typst-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>
+            <pre class="typst-error-message">${escapeHtml(String(err))}</pre>
+            <pre class="typst-error-source">${escapeHtml(typstCode)}</pre>
+            </details>
+        </div>`;
+    }
+    if (isTypstTimeoutError(err)) {
+        return `<div class="typst-math-block typst-error typst-timeout-error" data-typst-failure="timeout">
+            <div class="typst-error-title">${escapeHtml(lbl.typstTimeoutError)}</div>
+            <p class="typst-error-guidance">${escapeHtml(lbl.typstTimeoutGuidance)}</p>
             <details class="typst-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>
             <pre class="typst-error-message">${escapeHtml(String(err))}</pre>
             <pre class="typst-error-source">${escapeHtml(typstCode)}</pre>
@@ -2126,7 +2180,7 @@ class TypstStageCancelledError extends Error {
     }
 }
 
-class TypstStageTimeoutError extends Error {
+export class TypstStageTimeoutError extends Error {
     constructor(message: string) {
         super(message);
         this.name = 'TypstStageTimeoutError';
@@ -2308,8 +2362,11 @@ export async function renderTypstBlock(
             if (err instanceof Error && err.name === 'TypstCompileError') {
                 return formatTypstError(typstCode, err);
             }
-            if (deadlineAt !== null && deadlineAt - Date.now() <= 0) {
+            if (isTypstTimeoutError(err)) {
                 return formatTypstError(typstCode, err);
+            }
+            if (deadlineAt !== null && deadlineAt - Date.now() <= 0) {
+                return formatTypstError(typstCode, new TypstStageTimeoutError('Typst native render timed out'));
             }
             // Fallback to transpilation ONLY when WASM runtime/module fails to load.
             // Never let a throwing logger bridge abort the fallback (W10-23).

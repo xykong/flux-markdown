@@ -61,6 +61,7 @@ export interface RenderStatusSnapshot {
     frontMatterTruncated?: boolean;
     themePending?: boolean;
     themeError?: boolean;
+    readingZoom?: number;
 }
 
 export interface ExportImageCandidate {

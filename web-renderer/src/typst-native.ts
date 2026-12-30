@@ -54,7 +54,7 @@ class TypstCancelledError extends Error {
     }
 }
 
-class TypstTimeoutError extends Error {
+export class TypstTimeoutError extends Error {
     constructor() {
         super('Typst native render timed out');
         this.name = 'TypstTimeoutError';

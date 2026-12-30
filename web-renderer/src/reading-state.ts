@@ -31,6 +31,8 @@ let renderStartZoomRev = 0;
 let renderStartHadQueuedZoom = false;
 let readingNavigationRevision = 0;
 let renderStartNavigationRev = 0;
+let userScrollInputRevision = 0;
+let renderStartUserInputRev = 0;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let nativeHistory=false;
 let localHistoryFallback=false;
@@ -216,6 +218,31 @@ export function sanitizeReadingSnapshot(state: ReadingState): ReadingState {
     return { ...state, id: '' };
 }
 
+function resolveOwnedTableRow(el: Element | null | undefined, root: HTMLElement | null): HTMLElement | null {
+    if (!el || !root || !root.contains(el)) return null;
+    const row = el.closest('tr');
+    if (!(row instanceof HTMLElement) || !root.contains(row)) return null;
+    if (!row.hasAttribute('data-source-line')) return null;
+    if (isRendererOwned(root, 'rendered-root') && !isRendererOwned(row, 'source-range')) return null;
+    const parsed = Number(row.getAttribute('data-source-line') || '');
+    return Number.isInteger(parsed) && parsed > 0 ? row : null;
+}
+
+function findVisibleOwnedTableRow(container: HTMLElement | undefined, root: HTMLElement | null, top: number): HTMLElement | null {
+    if (!container || !root) return null;
+    const table = container.tagName === 'TABLE'
+        ? container
+        : (container.classList.contains('tsv-preview') || isRendererOwned(container, 'ui-wrapper')
+            ? container.querySelector<HTMLElement>('table')
+            : null);
+    if (!table || !root.contains(table)) return null;
+    for (const row of Array.from(table.querySelectorAll<HTMLElement>('tr[data-source-line]'))) {
+        if (resolveOwnedTableRow(row, root) !== row) continue;
+        if (readingRect(row).bottom > top) return row;
+    }
+    return null;
+}
+
 export function captureReadingState(): ReadingState {
     const root=shellElementById('markdown-preview');
     const list=blocks();
@@ -223,13 +250,22 @@ export function captureReadingState(): ReadingState {
     const rect=root && readingRect(root);
     const top=Math.max(80,shellElementById('reading-controls')?.getBoundingClientRect().bottom || 0)+8;
     let element=rect && document.elementFromPoint?.(Math.max(2,rect.left)+Math.min(rect.width,innerWidth-Math.max(2,rect.left))/2,Math.min(top,innerHeight-2));
+    // R62 W-F02: Within a table, capture the renderer-owned row line and row-relative top
+    // before climbing to the top-level container so long tables preserve row position across
+    // Preview <-> Source switches and same-view reloads while keeping block index as fallback.
+    let tableRow: HTMLElement | null = null;
     if(isSource){
         element=element?.closest?.('.source-diff-line') || null;
     }else{
+        tableRow = resolveOwnedTableRow(element, root);
         while(element?.parentElement && element.parentElement!==root)element=element.parentElement;
     }
     const target=list.find(el=>el===element) || list.find(el=>readingRect(el).bottom>top) || list[0];
-    const lineNode=target?.hasAttribute('data-source-line') ? target : target?.querySelector<HTMLElement>(':scope > [data-source-line]');
+    if (!isSource && !tableRow && target) {
+        tableRow = findVisibleOwnedTableRow(target, root, top);
+    }
+    const anchor = tableRow ?? target;
+    const lineNode=anchor?.hasAttribute('data-source-line') ? anchor : anchor?.querySelector<HTMLElement>(':scope > [data-source-line]');
     const parsedLine=Number(lineNode?.getAttribute('data-source-line') || '');
     const sourceLine=Number.isInteger(parsedLine) && parsedLine>0 ? parsedLine : undefined;
     const capturedZoom = hasQueuedDocumentZoom()
@@ -241,7 +277,7 @@ export function captureReadingState(): ReadingState {
             ? (el.classList.contains('source-diff-line') && Boolean(el.getAttribute('id')?.trim() || el.getAttribute('data-heading-slug')?.trim()))
             : /^H[1-6]$/.test(el.tagName);
     };
-    const state: ReadingState={id:target?.id || '',hash:target?fingerprint(target):'',index:Math.max(0,list.indexOf(target)),top:(target && readingRect(target).top) || 0,scrollY:window.scrollY,zoom:capturedZoom,mode:isSource?'source':'preview',kind:isHeadingBlock(target)?'heading':'block'};
+    const state: ReadingState={id:anchor?.id || '',hash:anchor?fingerprint(anchor):'',index:Math.max(0,list.indexOf(target)),top:(anchor && readingRect(anchor).top) || 0,scrollY:window.scrollY,zoom:capturedZoom,mode:isSource?'source':'preview',kind:isHeadingBlock(anchor)?'heading':'block'};
     if(sourceLine!==undefined)state.sourceLine=sourceLine;
     return state;
 }
@@ -309,11 +345,110 @@ function isElementVisibleInLayout(el: Element, root: HTMLElement | null): boolea
     return true;
 }
 
+export interface RestoreReadingStateOptions {
+    preserveQueuedZoom?: boolean;
+    skipZoom?: boolean;
+    automaticSave?: boolean;
+    skipSave?: boolean;
+    /** Skip viewport scrolling when the reader has already moved since render entry (R62 H-F03). */
+    preserveUserViewport?: boolean;
+}
+
+export interface RestoreReadingStateResult {
+    restoredPosition: boolean;
+    appliedZoom: boolean;
+    preservedUserViewport: boolean;
+}
+
+export function hasUserScrollInputSinceRender(): boolean {
+    return userScrollInputRevision !== renderStartUserInputRev
+        || readingNavigationRevision !== renderStartNavigationRev
+        || (saveTimer !== undefined && !pendingDebouncedSaveAutomatic);
+}
+
+export function restoreReadingStateWithResult(
+    state: ReadingState,
+    options?: RestoreReadingStateOptions
+): RestoreReadingStateResult {
+    if (!state || !Number.isFinite(state.zoom) || !Number.isFinite(state.top) || !Number.isInteger(state.index)) {
+        return { restoredPosition: false, appliedZoom: false, preservedUserViewport: false };
+    }
+    if (options?.preserveUserViewport) {
+        const scrolledByUser = hasUserScrollInputSinceRender()
+            || Math.abs(window.scrollY) > 1
+            || Math.abs(window.scrollX) > 1;
+        if (scrolledByUser) {
+            const zoomChangedByUser = getReadingZoomRevision() !== renderStartZoomRev || hasQueuedDocumentZoom();
+            let appliedZoom = false;
+            if (!options.skipZoom && !zoomChangedByUser && Number.isFinite(state.zoom)) {
+                setReadingZoom(state.zoom, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
+                appliedZoom = true;
+            }
+            return { restoredPosition: false, appliedZoom, preservedUserViewport: true };
+        }
+    }
+    const skipZoom = options?.skipZoom === true
+        || (options?.preserveQueuedZoom === true && hasQueuedDocumentZoom());
+    const ok = restoreReadingState(state, { ...options, preserveUserViewport: false });
+    return { restoredPosition: ok, appliedZoom: ok && !skipZoom, preservedUserViewport: false };
+}
+
+/**
+ * Applies a legacy Quick Look scroll offset as a renderer-owned programmatic scroll so its
+ * resulting scroll event stays classified as automatic (never clobbering a hydrating semantic
+ * reading record) and aborts if the user already scrolled since render entry (R62 Q-F02, Q-F05).
+ */
+export function restoreLegacyScrollOffset(
+    top: number,
+    expectedGeneration?: string,
+    options?: { force?: boolean }
+): { applied: boolean; skippedUserInput: boolean } {
+    if (!Number.isFinite(top) || top < 0) {
+        return { applied: false, skippedUserInput: false };
+    }
+    if (expectedGeneration && feedbackGeneration() !== expectedGeneration) {
+        return { applied: false, skippedUserInput: false };
+    }
+    if (rendering || !isHistorySurfaceCommitted()) {
+        return { applied: false, skippedUserInput: false };
+    }
+    if (!options?.force && (hasUserScrollInputSinceRender() || Math.abs(window.scrollY) > 1 || Math.abs(window.scrollX) > 1)) {
+        return { applied: false, skippedUserInput: true };
+    }
+    clearScheduledScrollFrames();
+    const targetLeft = window.scrollX;
+    restoring = true;
+    expectedProgrammaticScroll = {
+        epoch: readingEpoch,
+        docId: documentId,
+        top,
+        left: targetLeft,
+        requestedTop: top,
+        requestedLeft: targetLeft,
+    };
+    window.scrollTo({ top, left: targetLeft, behavior: 'instant' as ScrollBehavior });
+    expectedProgrammaticScroll = {
+        epoch: readingEpoch,
+        docId: documentId,
+        top: window.scrollY,
+        left: window.scrollX,
+        requestedTop: top,
+        requestedLeft: targetLeft,
+    };
+    committedScrollY = window.scrollY;
+    committedScrollX = window.scrollX;
+    restoring = false;
+    return { applied: true, skippedUserInput: false };
+}
+
 export function restoreReadingState(
     state: ReadingState,
-    options?: { preserveQueuedZoom?: boolean; skipZoom?: boolean; automaticSave?: boolean; skipSave?: boolean }
+    options?: RestoreReadingStateOptions
 ): boolean {
     if(!state || !Number.isFinite(state.zoom) || !Number.isFinite(state.top) || !Number.isInteger(state.index))return false;
+    if (options?.preserveUserViewport) {
+        return restoreReadingStateWithResult(state, options).restoredPosition;
+    }
     restoring=true;
     if (!options?.skipZoom && !(options?.preserveQueuedZoom && hasQueuedDocumentZoom())) {
         setReadingZoom(state.zoom, undefined, { fromRestore: true });
@@ -408,17 +543,38 @@ export function restoreReadingState(
 
         const findBestFingerprintMatch = (): HTMLElement | undefined => {
             if (!state.hash) return undefined;
-            // Single O(N) indexed pass preserving the earlier candidate on distance ties (W15-19).
+            // Single O(N) indexed pass preserving the earlier candidate on distance ties (W15-19),
+            // including renderer-owned table rows for row-anchored Preview snapshots (R62 W-F02).
             let best: HTMLElement | undefined;
             let bestDistance = Number.POSITIVE_INFINITY;
             for (let i = 0; i < list.length; i++) {
                 const el = list[i];
-                if (fingerprint(el) !== state.hash) continue;
                 const distance = Math.abs(i - state.index);
-                if (distance < bestDistance) {
-                    bestDistance = distance;
-                    best = el;
-                    if (distance === 0) break;
+                if (fingerprint(el) === state.hash) {
+                    if (distance < bestDistance) {
+                        bestDistance = distance;
+                        best = el;
+                        if (distance === 0) break;
+                    }
+                    continue;
+                }
+                if (currentMode === 'preview' && distance < bestDistance) {
+                    const table = el.tagName === 'TABLE'
+                        ? el
+                        : (el.classList.contains('tsv-preview') || isRendererOwned(el, 'ui-wrapper')
+                            ? el.querySelector<HTMLElement>('table')
+                            : null);
+                    if (table) {
+                        for (const row of Array.from(table.querySelectorAll<HTMLElement>('tr[data-source-line]'))) {
+                            if (resolveOwnedTableRow(row, root) !== row) continue;
+                            if (fingerprint(row) === state.hash) {
+                                bestDistance = distance;
+                                best = row;
+                                break;
+                            }
+                        }
+                        if (bestDistance === 0) break;
+                    }
                 }
             }
             return best;
@@ -594,6 +750,7 @@ export function markCommittedViewportNavigation(): void {
         return;
     }
     ++readingNavigationRevision;
+    ++userScrollInputRevision;
 }
 
 /**
@@ -725,6 +882,7 @@ const onReadingWindowScroll = () => {
                     if (renderDomCommitted) {
                         if (Math.abs(window.scrollY - committedScrollY) > 1 || Math.abs(window.scrollX - committedScrollX) > 1) {
                             ++readingNavigationRevision;
+                            ++userScrollInputRevision;
                         } else {
                             scrollIsAutomatic = true;
                         }
@@ -738,6 +896,8 @@ const onReadingWindowScroll = () => {
                         // Synthetic scroll(0, 0) fired by beginReadingRender's top reset before commit.
                         scrollIsAutomatic = true;
                     }
+                } else if (!rendering && !helpOpen && !focusOpen) {
+                    ++userScrollInputRevision;
                 }
             }
         }
@@ -819,6 +979,7 @@ export function beginReadingRender(
         renderStartZoomRev = getReadingZoomRevision();
         renderStartHadQueuedZoom = false;
         renderStartNavigationRev = readingNavigationRevision;
+        renderStartUserInputRev = userScrollInputRevision;
         history = []; cursor = -1;
         localHistoryFallback = false;
         documentId = nextId || '';
@@ -842,6 +1003,7 @@ export function beginReadingRender(
         renderStartZoomRev = getReadingZoomRevision();
         renderStartHadQueuedZoom = hasQueuedDocumentZoom();
         renderStartNavigationRev = readingNavigationRevision;
+        renderStartUserInputRev = userScrollInputRevision;
     }
     documentId = nextId || '';
     localDocumentIdentity = nextLocalId;
@@ -871,6 +1033,7 @@ export function resetReadingHistory(): void {
     renderStartZoomRev = getReadingZoomRevision();
     renderStartHadQueuedZoom = false;
     renderStartNavigationRev = readingNavigationRevision;
+    renderStartUserInputRev = userScrollInputRevision;
     cachedNativeNavigation = null;
     rendering = false;
     renderDomCommitted = false;
@@ -966,15 +1129,30 @@ export function finishReadingRender(
  * already-bound different identities, preserves the user's current scroll/zoom if they already
  * moved, and otherwise applies any saved reading state cleanly.
  */
+export interface BindReadingDocumentIdentityResult {
+    bound: boolean;
+    restoredPosition: boolean;
+    appliedZoom: boolean;
+    preservedUserViewport: boolean;
+}
+
 export function bindReadingDocumentIdentityWithResult(
     nextDocumentId: string,
     expectedGeneration: string,
     saved?: ReadingState
-): { bound: boolean; restoredPosition: boolean; appliedZoom: boolean } {
-    if (!nextDocumentId || !expectedGeneration) return { bound: false, restoredPosition: false, appliedZoom: false };
-    if (rendering || !isHistorySurfaceCommitted()) return { bound: false, restoredPosition: false, appliedZoom: false };
-    if (feedbackGeneration() !== expectedGeneration) return { bound: false, restoredPosition: false, appliedZoom: false };
-    if (committedDocumentId && committedDocumentId !== nextDocumentId) return { bound: false, restoredPosition: false, appliedZoom: false };
+): BindReadingDocumentIdentityResult {
+    if (!nextDocumentId || !expectedGeneration) {
+        return { bound: false, restoredPosition: false, appliedZoom: false, preservedUserViewport: false };
+    }
+    if (rendering || !isHistorySurfaceCommitted()) {
+        return { bound: false, restoredPosition: false, appliedZoom: false, preservedUserViewport: false };
+    }
+    if (feedbackGeneration() !== expectedGeneration) {
+        return { bound: false, restoredPosition: false, appliedZoom: false, preservedUserViewport: false };
+    }
+    if (committedDocumentId && committedDocumentId !== nextDocumentId) {
+        return { bound: false, restoredPosition: false, appliedZoom: false, preservedUserViewport: false };
+    }
     const alreadyBoundSame = committedDocumentId === nextDocumentId;
     documentId = nextDocumentId;
     committedDocumentId = nextDocumentId;
@@ -984,21 +1162,25 @@ export function bindReadingDocumentIdentityWithResult(
     committedLocalDocumentIdentity = nextDocumentId;
     let restoredPosition = false;
     let appliedZoom = false;
-    if (!alreadyBoundSame && saved) {
-        const navigatedSinceRender = readingNavigationRevision !== renderStartNavigationRev;
+    let preservedUserViewport = false;
+    if (!alreadyBoundSame) {
+        const navigatedSinceRender = hasUserScrollInputSinceRender();
         const scrolledByUser = Math.abs(window.scrollY) > 1 || Math.abs(window.scrollX) > 1;
-        const zoomChangedByUser = getReadingZoomRevision() !== renderStartZoomRev || hasQueuedDocumentZoom();
-        if (!navigatedSinceRender && !scrolledByUser) {
-            const ok = restoreReadingState(saved, { preserveQueuedZoom: zoomChangedByUser, skipZoom: zoomChangedByUser });
-            restoredPosition = ok;
-            appliedZoom = ok && !zoomChangedByUser;
-        } else if (!zoomChangedByUser && Number.isFinite(saved.zoom)) {
-            setReadingZoom(saved.zoom, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
-            appliedZoom = true;
+        preservedUserViewport = navigatedSinceRender || scrolledByUser;
+        if (saved) {
+            const zoomChangedByUser = getReadingZoomRevision() !== renderStartZoomRev || hasQueuedDocumentZoom();
+            if (!preservedUserViewport) {
+                const ok = restoreReadingState(saved, { preserveQueuedZoom: zoomChangedByUser, skipZoom: zoomChangedByUser });
+                restoredPosition = ok;
+                appliedZoom = ok && !zoomChangedByUser;
+            } else if (!zoomChangedByUser && Number.isFinite(saved.zoom)) {
+                setReadingZoom(saved.zoom, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
+                appliedZoom = true;
+            }
         }
     }
     updateNavigation();
-    return { bound: true, restoredPosition, appliedZoom };
+    return { bound: true, restoredPosition, appliedZoom, preservedUserViewport };
 }
 export function bindReadingDocumentIdentity(
     nextDocumentId: string,
@@ -1040,19 +1222,21 @@ export function jumpToReadingTarget(target: Element, beforeOverride?: ReadingSta
     revealCollapsedAncestors(target,{focus:false});
     if(!isElementVisibleInLayout(target, root))return false;
     const list=blocks();
+    const isSourceMode = !!root?.classList.contains('source-mode');
+    const rowAnchor = !isSourceMode ? resolveOwnedTableRow(target, root) : null;
     let block:Element=target;
-    if(!root?.classList.contains('source-mode')){
+    if(!isSourceMode){
         while(block.parentElement && block.parentElement!==root)block=block.parentElement;
     }
+    const anchorEl: Element = rowAnchor ?? block;
     const zoom=before.zoom;
     const margin=viewportScrollMarginTop(target, root, zoom) ?? 0;
     const delta=readingRect(target).top-margin;
-    const parsedLine=Number(block.getAttribute('data-source-line') || '');
-    const isSourceMode = !!root?.classList.contains('source-mode');
+    const parsedLine=Number(anchorEl.getAttribute('data-source-line') || '');
     const isHeadingBlock = isSourceMode
-        ? (block.classList.contains('source-diff-line') && Boolean(block.getAttribute('id')?.trim() || block.getAttribute('data-heading-slug')?.trim()))
-        : /^H[1-6]$/.test(block.tagName);
-    const after:ReadingState={id:block.id,hash:fingerprint(block as HTMLElement),index:Math.max(0,list.indexOf(block as HTMLElement)),top:readingRect(block).top-delta,scrollY:Math.max(0,window.scrollY+delta),zoom,mode:isSourceMode?'source':'preview',kind:isHeadingBlock?'heading':'block'};
+        ? (anchorEl.classList.contains('source-diff-line') && Boolean(anchorEl.getAttribute('id')?.trim() || anchorEl.getAttribute('data-heading-slug')?.trim()))
+        : /^H[1-6]$/.test(anchorEl.tagName);
+    const after:ReadingState={id:anchorEl.id,hash:fingerprint(anchorEl as HTMLElement),index:Math.max(0,list.indexOf(block as HTMLElement)),top:readingRect(anchorEl).top-delta,scrollY:Math.max(0,window.scrollY+delta),zoom,mode:isSourceMode?'source':'preview',kind:isHeadingBlock?'heading':'block'};
     if(Number.isInteger(parsedLine) && parsedLine>0)after.sourceLine=parsedLine;
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     const immediate = reduced || (rendering && renderDomCommitted);

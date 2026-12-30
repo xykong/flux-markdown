@@ -138,6 +138,7 @@ export function clearRenderedSource(root: Element): void {
 /** Per-conversion token preventing authored `data-selection-*` attributes from forging serializer substitutions (R43 F-10). */
 let selectionConversionSeq = 0;
 let activeSelectionToken = '';
+let activeTableCodePlaceholders: string[] = [];
 const INTERNAL_SELECTION_ATTRS = [
     'data-selection-source',
     'data-selection-math',
@@ -169,12 +170,15 @@ function stampSelectionNode(el: HTMLElement, token: string): void {
 export function selectedContent(root: HTMLElement, range: Range, format: CopyFormat): string | null {
     if (range.collapsed || !root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
     const prevSelectionToken = activeSelectionToken;
+    const prevTableCodePlaceholders = activeTableCodePlaceholders;
     const token = `flux-sel-${++selectionConversionSeq}-${Math.random().toString(36).slice(2, 10)}`;
     activeSelectionToken = token;
+    activeTableCodePlaceholders = [];
     try {
         return selectedContentInternal(root, range, format, token);
     } finally {
         activeSelectionToken = prevSelectionToken;
+        activeTableCodePlaceholders = prevTableCodePlaceholders;
     }
 }
 
@@ -568,18 +572,49 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
         return blockLines.slice(0, lastNonBlank).join('\n');
     }
 
-    // R61 W-F03: Collect all relocated named footnote definition source line spans (both from the
-    // parser record, covering unreferenced definitions, and from rendered footnote items) so
-    // full-container raw source reuse never leaks unselected relocated definitions or duplicates
-    // them on Select All.
-    let cachedRelocatedFootnoteSpans: RelocatedFootnoteSpan[] | null = null;
-    const getRelocatedFootnoteSpans = (): readonly RelocatedFootnoteSpan[] => {
-        if (cachedRelocatedFootnoteSpans !== null) return cachedRelocatedFootnoteSpans;
-        const spans: RelocatedFootnoteSpan[] = [];
+    // R61 W-F03 & R62 W-F12: Build sorted, merged interval indexes ONCE per selection for all
+    // relocated footnote definition spans and for container-nested spans so every block and
+    // footnote definition checks overlap in O(log K) without repeated linear parser-span scans.
+    interface LineInterval { start: number; end: number }
+    const mergeLineIntervals = (raw: readonly LineInterval[]): LineInterval[] => {
+        if (raw.length === 0) return [];
+        const sorted = raw.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+        const merged: LineInterval[] = [{ start: sorted[0].start, end: sorted[0].end }];
+        for (let i = 1; i < sorted.length; i++) {
+            const prev = merged[merged.length - 1];
+            const cur = sorted[i];
+            if (cur.start <= prev.end + 1) {
+                if (cur.end > prev.end) prev.end = cur.end;
+            } else {
+                merged.push({ start: cur.start, end: cur.end });
+            }
+        }
+        return merged;
+    };
+    const hasOverlappingLineInterval = (intervals: readonly LineInterval[], start: number, end: number): boolean => {
+        let lo = 0;
+        let hi = intervals.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (intervals[mid].end < start) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo < intervals.length && intervals[lo].start <= end;
+    };
+    let cachedRelocatedFootnoteIndex: { all: LineInterval[]; nested: LineInterval[] } | null = null;
+    const getRelocatedFootnoteIndex = (): { all: LineInterval[]; nested: LineInterval[] } => {
+        if (cachedRelocatedFootnoteIndex !== null) return cachedRelocatedFootnoteIndex;
+        const allRaw: LineInterval[] = [];
+        const nestedRaw: LineInterval[] = [];
         if (rendered?.relocatedFootnoteSpans.length) {
             for (const s of rendered.relocatedFootnoteSpans) {
-                if (Number.isInteger(s.start) && Number.isInteger(s.end) && s.end >= s.start) {
-                    spans.push(s);
+                const startVal = s.start;
+                const endVal = s.end;
+                if (Number.isInteger(startVal) && Number.isInteger(endVal) && endVal >= startVal) {
+                    allRaw.push({ start: startVal, end: endVal });
+                    if (s.nestedInContainer === true) {
+                        nestedRaw.push({ start: startVal, end: endVal });
+                    }
                 }
             }
         }
@@ -600,11 +635,14 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
                 }
             }
             if (Number.isFinite(minStart) && maxEnd >= minStart) {
-                spans.push({ start: minStart, end: maxEnd });
+                allRaw.push({ start: minStart, end: maxEnd });
             }
         }
-        cachedRelocatedFootnoteSpans = spans;
-        return spans;
+        cachedRelocatedFootnoteIndex = {
+            all: mergeLineIntervals(allRaw),
+            nested: mergeLineIntervals(nestedRaw),
+        };
+        return cachedRelocatedFootnoteIndex;
     };
 
     /** The source lines of a whole top-level block, which keep its exact Markdown. Memoized per call (WR-09). */
@@ -620,12 +658,10 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
             if (rendered.requireOwnedSourceRange && !isRendererOwned(node, 'source-range')) return undefined;
             const start = Number(node.getAttribute('data-source-line')), end = Number(node.getAttribute('data-source-line-end'));
             if (!Number.isInteger(start) || !Number.isInteger(end) || start <= rendered.firstLine || end < start || end - rendered.firstLine > lines.length) return undefined;
-            // R61 W-F03: Bypass raw source restoration when any relocated footnote definition overlaps
-            // this container's source line span (e.g. a footnote defined inside a blockquote or list).
-            for (const fnSpan of getRelocatedFootnoteSpans()) {
-                if (fnSpan.start <= end && fnSpan.end >= start) {
-                    return undefined;
-                }
+            // R61 W-F03 & R62 W-F12: Bypass raw source restoration when any relocated footnote
+            // definition overlaps this container's source line span (O(log K) interval query).
+            if (hasOverlappingLineInterval(getRelocatedFootnoteIndex().all, start, end)) {
+                return undefined;
             }
             // If multiple sibling top-level elements share the same source range (e.g. a multi-root HTML block),
             // do not attribute the entire multi-element source range to a single element.
@@ -663,11 +699,24 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
         return value;
     }
     const emittedInlineFootnoteIds = new Set<string>();
+    const recordInlineFootnotesInSubtree = (container: Element, visited = new Set<Element>()): void => {
+        if (visited.has(container)) return;
+        visited.add(container);
+        for (const refSup of Array.from(container.querySelectorAll('sup.footnote-ref'))) {
+            if (!isGeneratedFootnoteRef(refSup)) continue;
+            const href = refSup.querySelector('a[href^="#"]')?.getAttribute('href') || '';
+            const targetItem = findFootnoteItemById(href.slice(1));
+            if (targetItem && targetItem.getAttribute('data-footnote-inline') === 'true' && targetItem.id) {
+                emittedInlineFootnoteIds.add(targetItem.id);
+                recordInlineFootnotesInSubtree(targetItem, visited);
+            }
+        }
+    };
     /**
      * Converts a footnote `<li>` item to Markdown while walking ORIGINAL DOM nodes so WeakMap-backed
-     * math and diagram raw sources survive before Turndown runs (W9-05, W9-06).
+     * math and diagram raw sources survive before Turndown runs (W9-05, W9-06, R62 W-F03).
      */
-    const convertFootnoteItemBody = (item: Element): string => {
+    const convertFootnoteItemBody = (item: Element, visitedItems = new Set<Element>([item])): string => {
         const cloneItemNode = (node: Node): Node | null => {
             if (isInsideClosedDetailsBody(node)) return null;
             if (node.nodeType === Node.TEXT_NODE) {
@@ -725,14 +774,28 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
                 if (isVisibilityHidden(node)) return null;
                 const href = node.querySelector('a[href^="#"]')?.getAttribute('href') || '';
                 const targetItem = findFootnoteItemById(href.slice(1));
-                if (targetItem && targetItem !== item) {
-                    const refLabel = targetItem.getAttribute('data-footnote-label');
-                    if (refLabel) {
-                        const span = document.createElement('span');
-                        span.textContent = `[^${refLabel}]`;
-                        span.dataset.selectionRaw = `[^${refLabel}]`;
-                        stampSelectionNode(span, token);
-                        return span;
+                if (targetItem && targetItem !== item && !visitedItems.has(targetItem)) {
+                    if (targetItem.getAttribute('data-footnote-inline') === 'true') {
+                        const nextVisited = new Set(visitedItems);
+                        nextVisited.add(targetItem);
+                        const inlineMd = inlineFootnoteMarkdown(targetItem, nextVisited);
+                        if (inlineMd) {
+                            if (targetItem.id) emittedInlineFootnoteIds.add(targetItem.id);
+                            const span = document.createElement('span');
+                            span.textContent = inlineMd;
+                            span.dataset.selectionRaw = inlineMd;
+                            stampSelectionNode(span, token);
+                            return span;
+                        }
+                    } else {
+                        const refLabel = targetItem.getAttribute('data-footnote-label');
+                        if (refLabel) {
+                            const span = document.createElement('span');
+                            span.textContent = `[^${refLabel}]`;
+                            span.dataset.selectionRaw = `[^${refLabel}]`;
+                            stampSelectionNode(span, token);
+                            return span;
+                        }
                     }
                 }
             }
@@ -756,8 +819,8 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
         prepareFragmentForTurndown(wrapper, token);
         return converter.turndown(wrapper).trim();
     };
-    const inlineFootnoteMarkdown = (item: Element): string | null => {
-        const body = convertFootnoteItemBody(item);
+    const inlineFootnoteMarkdown = (item: Element, visitedItems?: Set<Element>): string | null => {
+        const body = convertFootnoteItemBody(item, visitedItems);
         return body ? `^[${body}]` : null;
     };
     const namedFootnoteMarkdown = (item: Element): string | null => {
@@ -813,10 +876,17 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
                         const refLinks = footnoteRefsByTargetId.get(item.id) ?? [];
                         return refLinks.some(link => {
                             if (node.contains(link)) return false;
-                            const hostBlock = link.closest('[data-source-line]');
-                            // Only treat the inline footnote as restored in body when the host block
-                            // actually took exact source restoration via `blockSource` (W8-03, WR-09).
-                            return !!hostBlock && range.intersectsNode(hostBlock) && blockSource(hostBlock) !== undefined;
+                            // R62 W-F03: Walk all ancestors up to `root` so inline footnotes
+                            // inside nested mapped elements (such as a `<tr>` inside a verbatim
+                            // `<table>`) recognize their enclosing raw-restored block.
+                            let cur: Element | null = link.parentElement;
+                            while (cur && cur !== root) {
+                                if (cur.hasAttribute('data-source-line') && range.intersectsNode(cur) && blockSource(cur) !== undefined) {
+                                    return true;
+                                }
+                                cur = cur.parentElement;
+                            }
+                            return false;
                         });
                     };
 
@@ -838,85 +908,126 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
                         return { start: minStart, end: maxEnd };
                     };
 
+                    // R62 W-F03: Resolve complete named definitions FIRST so any inline footnote
+                    // nested inside a named definition (`[^a]: note ^[inline]`) is marked owned
+                    // before evaluating remaining inline items, and independently complete named
+                    // definitions survive even if another item in the selection is partial.
                     const seenRanges = new Set<string>();
+                    const resolvedNamedByItem = new Map<Element, { start?: number; end?: number; text: string }>();
                     const restoredBlocks: Array<{ start: number; end: number; text: string }> = [];
-                    let skippedInlineCount = 0;
-                    let allAccountedFor = true;
+                    const nestedRelocatedIntervals = getRelocatedFootnoteIndex().nested;
 
                     for (const item of items) {
+                        if (item.getAttribute('data-footnote-inline') === 'true' || !wholly(item)) continue;
+                        const span = resolveFootnoteLineRange(item);
+                        let fnText: string | null = null;
+                        if (span) {
+                            const key = `${span.start}:${span.end}`;
+                            if (seenRanges.has(key)) {
+                                // Duplicate item for an already-captured span: treat as accounted for.
+                                resolvedNamedByItem.set(item, { start: span.start, end: span.end, text: '' });
+                                continue;
+                            }
+                            seenRanges.add(key);
+                            const rawFn = stripTrailingBlankLines(lines.slice(span.start - 1 - rendered.firstLine, span.end - rendered.firstLine));
+                            if (rawFn) {
+                                // Apply the same hidden-descendant, pre-coverage, and external-reference
+                                // eligibility checks as `blockSource` before restoring raw footnote lines (W9-05, W22-26).
+                                // R61 W-F03 & R62 W-F12: Convert from DOM when the footnote definition
+                                // lived inside a container using the O(log K) nested-span index.
+                                const fnLabel = item.getAttribute('data-footnote-label') ?? '';
+                                const escapedFnLabel = fnLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                                const hasTopLevelHeader = fnLabel.length > 0
+                                    ? new RegExp(`^ {0,3}\\[\\^${escapedFnLabel}\\]:`).test(rawFn)
+                                    : /^ {0,3}\[\^[^\s\]]+\]:/.test(rawFn);
+                                const nestedInContainer = hasOverlappingLineInterval(nestedRelocatedIntervals, span.start, span.end);
+                                const preFullySelected = Array.from(item.querySelectorAll('pre')).every(pre => whollyPre(pre));
+                                const mustConvertFromDom = nestedInContainer
+                                    || !hasTopLevelHeader
+                                    || hasAuthoredHiddenDescendant(item)
+                                    || !preFullySelected
+                                    || hasExternalReferenceDependency(item, rawFn);
+                                fnText = mustConvertFromDom ? namedFootnoteMarkdown(item) : rawFn;
+                            }
+                        } else {
+                            fnText = namedFootnoteMarkdown(item);
+                        }
+                        if (fnText) {
+                            recordInlineFootnotesInSubtree(item);
+                            resolvedNamedByItem.set(item, { start: span?.start, end: span?.end, text: fnText });
+                            if (span) {
+                                restoredBlocks.push({ start: span.start, end: span.end, text: fnText });
+                            }
+                        }
+                    }
+
+                    let skippedInlineCount = 0;
+                    let allAccountedFor = true;
+                    for (const item of items) {
+                        if (resolvedNamedByItem.has(item)) continue;
                         if (isInlineAlreadyRestoredInBody(item)) {
                             skippedInlineCount++;
                             continue;
                         }
-                        const span = resolveFootnoteLineRange(item);
-                        if (item.getAttribute('data-footnote-inline') !== 'true' && wholly(item) && span) {
-                            const key = `${span.start}:${span.end}`;
-                            if (!seenRanges.has(key)) {
-                                seenRanges.add(key);
-                                const rawFn = stripTrailingBlankLines(lines.slice(span.start - 1 - rendered.firstLine, span.end - rendered.firstLine));
-                                if (rawFn) {
-                                    // Apply the same hidden-descendant, pre-coverage, and external-reference
-                                    // eligibility checks as `blockSource` before restoring raw footnote lines (W9-05, W22-26).
-                                    // R61 W-F03: Also convert from DOM when the footnote definition originally
-                                    // lived inside a container (e.g. `> [^x]: ...` or nested list) so container
-                                    // markers are never copied into a standalone footnote definition.
-                                    const fnLabel = item.getAttribute('data-footnote-label') ?? '';
-                                    const escapedFnLabel = fnLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                                    const hasTopLevelHeader = fnLabel.length > 0
-                                        ? new RegExp(`^ {0,3}\\[\\^${escapedFnLabel}\\]:`).test(rawFn)
-                                        : /^ {0,3}\[\^[^\s\]]+\]:/.test(rawFn);
-                                    const nestedInContainer = rendered.relocatedFootnoteSpans.some(
-                                        s => s.nestedInContainer === true && s.start <= span.end && s.end >= span.start
-                                    );
-                                    const preFullySelected = Array.from(item.querySelectorAll('pre')).every(pre => whollyPre(pre));
-                                    const mustConvertFromDom = nestedInContainer
-                                        || !hasTopLevelHeader
-                                        || hasAuthoredHiddenDescendant(item)
-                                        || !preFullySelected
-                                        || hasExternalReferenceDependency(item, rawFn);
-                                    if (mustConvertFromDom) {
-                                        const converted = namedFootnoteMarkdown(item);
-                                        if (converted) {
-                                            restoredBlocks.push({ start: span.start, end: span.end, text: converted });
-                                        }
-                                    } else {
-                                        restoredBlocks.push({ start: span.start, end: span.end, text: rawFn });
-                                    }
-                                }
-                            }
-                        } else {
-                            allAccountedFor = false;
-                        }
+                        allAccountedFor = false;
                     }
 
-                    if (allAccountedFor) {
+                    const makeNamedFootnoteBlock = (text: string, start?: number, end?: number): HTMLElement => {
+                        const block = document.createElement('div');
+                        block.textContent = text;
+                        block.dataset.selectionSource = text;
+                        block.dataset.selectionFootnote = 'true';
+                        ownedSourceClones.add(block);
+                        stampSelectionNode(block, token);
+                        if (start !== undefined && end !== undefined) {
+                            block.setAttribute('data-source-line', String(start));
+                            block.setAttribute('data-source-line-end', String(end));
+                        }
+                        return block;
+                    };
+
+                    if (allAccountedFor && resolvedNamedByItem.size === restoredBlocks.length) {
                         if (restoredBlocks.length === 0) return null;
                         restoredBlocks.sort((a, b) => a.start - b.start);
                         const frag = document.createDocumentFragment();
                         for (const fn of restoredBlocks) {
-                            const block = document.createElement('div');
-                            block.textContent = fn.text;
-                            block.dataset.selectionSource = fn.text;
-                            block.dataset.selectionFootnote = 'true';
-                            ownedSourceClones.add(block);
-                            stampSelectionNode(block, token);
-                            block.setAttribute('data-source-line', String(fn.start));
-                            block.setAttribute('data-source-line-end', String(fn.end));
-                            frag.append(block);
+                            frag.append(makeNamedFootnoteBlock(fn.text, fn.start, fn.end));
                         }
                         return frag;
                     }
-                    if (skippedInlineCount > 0) {
-                        // Mixed partial selection with an already-restored inline footnote:
-                        // clone only non-skipped items so inline footnotes are never duplicated.
-                        const partialList = document.createElement('ol');
-                        partialList.className = 'footnotes-list';
+                    if (skippedInlineCount > 0 || resolvedNamedByItem.size > 0) {
+                        // Mixed selection: keep independently complete named definitions intact
+                        // while cloning only remaining unowned/partial items and skipping
+                        // already-restored inline footnotes.
+                        const frag = document.createDocumentFragment();
+                        let partialList: HTMLOListElement | null = null;
+                        const flushPartialList = () => {
+                            if (partialList && partialList.childNodes.length > 0) {
+                                frag.append(partialList);
+                            }
+                            partialList = null;
+                        };
                         for (const item of items) {
+                            const named = resolvedNamedByItem.get(item);
+                            if (named) {
+                                flushPartialList();
+                                if (named.text) {
+                                    frag.append(makeNamedFootnoteBlock(named.text, named.start, named.end));
+                                }
+                                continue;
+                            }
                             if (isInlineAlreadyRestoredInBody(item)) continue;
                             const clonedItem = clone(item, true);
-                            if (clonedItem) partialList.append(clonedItem);
+                            if (clonedItem) {
+                                if (!partialList) {
+                                    partialList = document.createElement('ol');
+                                    partialList.className = 'footnotes-list';
+                                }
+                                partialList.append(clonedItem);
+                            }
                         }
-                        return partialList.childNodes.length ? partialList : null;
+                        flushPartialList();
+                        return frag.childNodes.length ? frag : null;
                     }
                 }
             }
@@ -936,6 +1047,7 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
             && (!rendered?.requireOwnedSourceRange || isRendererOwned(node, 'source-range'));
         const raw = sourceBlock ? blockSource(node) : undefined;
         if (raw !== undefined) {
+            recordInlineFootnotesInSubtree(node);
             const block = document.createElement('div'); block.textContent = raw; block.dataset.selectionSource = raw;
             ownedSourceClones.add(block);
             stampSelectionNode(block, token);
@@ -1441,9 +1553,24 @@ function escapeExclamationBeforeLinks(container: ParentNode, token: string): voi
     }
 }
 
+/**
+ * R62 W-F11: Copies explicit CSS `text-align` on cloned `<th>` elements to the `align` attribute
+ * read by `turndown-plugin-gfm` so table column alignment survives DOM-converted Markdown copies.
+ */
+function syncTableHeaderAlignForTurndown(container: ParentNode): void {
+    for (const th of Array.from(container.querySelectorAll('th'))) {
+        if (th.hasAttribute('align')) continue;
+        const textAlign = (th as HTMLElement).style?.textAlign?.trim().toLowerCase() || '';
+        if (textAlign === 'left' || textAlign === 'center' || textAlign === 'right') {
+            th.setAttribute('align', textAlign);
+        }
+    }
+}
+
 function prepareFragmentForTurndown(container: ParentNode, token: string): void {
     coalesceAdjacentEmphasis(container);
     escapeExclamationBeforeLinks(container, token);
+    syncTableHeaderAlignForTurndown(container);
 }
 
 /**
@@ -1604,7 +1731,16 @@ converter.addRule('flux-inline-code', {
         const raw = (node as HTMLElement).getAttribute('data-selection-code') ?? '';
         const prev = previousSignificantInlineNode(node);
         const adjacentCode = prev instanceof Element && prev.tagName === 'CODE';
-        return formatSafeInlineCodeMarkdown(raw, adjacentCode);
+        const formatted = formatSafeInlineCodeMarkdown(raw, adjacentCode);
+        // R62 W-F04: Protect inline code spans inside GFM table cells from parity-based generic
+        // cell escaping and add exactly one table escape (`\|`) per literal code pipe so any
+        // number of preceding backslashes (`x|y`, `x\|y`, `x\\|y`, `x\\\|y`) round-trips verbatim.
+        if (activeSelectionToken && (node as Element).closest?.('td, th')) {
+            const idx = activeTableCodePlaceholders.length;
+            activeTableCodePlaceholders.push(formatted.replace(/\|/g, '\\|'));
+            return `\uE000FLUXTCODE${activeSelectionToken}:${idx}\uE001`;
+        }
+        return formatted;
     },
 });
 // F-03 & R41 F-03: Preserve ordinary superscript/subscript semantics (e.g. `10^3^`, `H~2~O`)
@@ -1683,13 +1819,40 @@ function escapeGfmTableCellContent(content: string): string {
             slashes.length % 2 === 0 ? `${slashes}\\${pipe}` : `${slashes}${pipe}`
         );
 }
+function restoreTableCodePlaceholders(content: string): string {
+    if (!activeSelectionToken || activeTableCodePlaceholders.length === 0 || !content.includes('\uE000FLUXTCODE')) {
+        return content;
+    }
+    const prefix = `\uE000FLUXTCODE${activeSelectionToken}:`;
+    let out = '';
+    let pos = 0;
+    while (pos < content.length) {
+        const start = content.indexOf(prefix, pos);
+        if (start < 0) {
+            out += content.slice(pos);
+            break;
+        }
+        const end = content.indexOf('\uE001', start + prefix.length);
+        if (end < 0) {
+            out += content.slice(pos);
+            break;
+        }
+        const idx = Number(content.slice(start + prefix.length, end));
+        out += content.slice(pos, start);
+        out += Number.isInteger(idx) && idx >= 0 && idx < activeTableCodePlaceholders.length
+            ? activeTableCodePlaceholders[idx]
+            : content.slice(start, end + 1);
+        pos = end + 1;
+    }
+    return out;
+}
 converter.addRule('gfm-table-cell-escaped', {
     filter: ['th', 'td'],
     replacement: (content, node) => {
         const parent = node.parentNode;
         const index = parent ? Array.prototype.indexOf.call(parent.childNodes, node) : 0;
         const prefix = index === 0 ? '| ' : ' ';
-        return prefix + escapeGfmTableCellContent(content) + ' |';
+        return prefix + restoreTableCodePlaceholders(escapeGfmTableCellContent(content)) + ' |';
     },
 });
 converter.addRule('partial-selection-table', {

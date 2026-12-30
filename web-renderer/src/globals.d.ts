@@ -137,8 +137,11 @@ interface Window {
     scrollReadingSurface: (deltaX: number, deltaY: number) => void;
     diagramActionResult: (id: string, generation: string, status: string, effectiveAction?: string) => void;
     captureReadingState: () => import('./reading-state').ReadingState;
-    restoreReadingState: (state: import('./reading-state').ReadingState) => boolean;
+    restoreReadingState: (state: import('./reading-state').ReadingState, options?: import('./reading-state').RestoreReadingStateOptions) => boolean;
+    restoreReadingStateWithResult: (state: import('./reading-state').ReadingState, options?: import('./reading-state').RestoreReadingStateOptions) => import('./reading-state').RestoreReadingStateResult;
+    restoreLegacyScrollOffset: (top: number, expectedGeneration?: string, options?: { force?: boolean }) => { applied: boolean; skippedUserInput: boolean };
     bindReadingDocumentIdentity: (documentId: string, expectedGeneration: string, saved?: import('./reading-state').ReadingState) => boolean;
+    bindReadingDocumentIdentityWithResult: (documentId: string, expectedGeneration: string, saved?: import('./reading-state').ReadingState) => import('./reading-state').BindReadingDocumentIdentityResult;
     resyncScrollPosition: () => void;
     navigateReadingHistory: (direction: number) => void;
     updateReadingNavigation: (back?: boolean, forward?: boolean) => void;

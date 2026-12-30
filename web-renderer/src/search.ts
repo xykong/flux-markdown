@@ -5,6 +5,7 @@ import { expandCollapsedQuote, isRendererCollapsedQuote, revealCollapsedAncestor
 import { shellElementById } from './reading-controls';
 import { isReadingRenderInProgress, markCommittedViewportNavigation, recordProgrammaticFindScroll } from './reading-state';
 import { captureRootSelectionRestore } from './selection-preserve';
+import { decodeLocalSVGFragmentId } from './safe-html';
 
 let activeFindRevealListener: ((target: Element) => void) | null = null;
 /** Registers a callback notified when user-initiated Find reveals/scrolls to an active match (R44 F-06, R45 F-04). */
@@ -1359,8 +1360,11 @@ export class SearchEngine {
             const rawHref = hasHref
                 ? (useEl.getAttribute('href') ?? '').trim()
                 : (useEl.getAttributeNS(XLINK_NS, 'href') ?? useEl.getAttribute('xlink:href') ?? '').trim();
-            if (!rawHref.startsWith('#') || rawHref.length < 2) return null;
-            const targetId = rawHref.slice(1);
+            // R62 W-F10: Reuse `decodeLocalSVGFragmentId` so percent-encoded local SVG fragments
+            // (e.g. `#%E5%8C%BA` -> `区`, `#a%25b` -> `a%b`) match literal target IDs once without
+            // double-decoding or accepting non-local/malformed references.
+            const targetId = decodeLocalSVGFragmentId(rawHref);
+            if (targetId === null) return null;
             const outerSvg = outermostSvgFor(useEl);
             if (!outerSvg) return null;
             return getOuterSvgIdMap(outerSvg).get(targetId) ?? null;

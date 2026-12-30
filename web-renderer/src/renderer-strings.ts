@@ -11,6 +11,8 @@ export type RendererLabels = {
     typstLoading: string;
     typstRenderError: string;
     typstErrorGuidance: string;
+    typstTimeoutError: string;
+    typstTimeoutGuidance: string;
     typstModuleUnavailable: string;
     mermaidModuleUnavailable: string;
     vegaModuleUnavailable: string;
@@ -85,6 +87,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstLoading: 'Rendering Typst…',
         typstRenderError: '⚠️ Typst Render Error',
         typstErrorGuidance: 'This Typst math block could not be rendered. Check the Typst syntax in the source or open Technical Details.',
+        typstTimeoutError: '⚠️ Typst Rendering Timed Out',
+        typstTimeoutGuidance: 'This Typst math block did not finish rendering in time. Try again or reload the preview, or open Technical Details.',
         typstModuleUnavailable: '⚠️ Typst renderer unavailable',
         mermaidModuleUnavailable: '⚠️ Mermaid renderer unavailable',
         vegaModuleUnavailable: '⚠️ Vega renderer unavailable',
@@ -155,6 +159,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstLoading: '正在渲染 Typst…',
         typstRenderError: '⚠️ Typst 渲染错误',
         typstErrorGuidance: '无法渲染此 Typst 数学公式块。请检查源码中的 Typst 语法，或展开“技术详情”查看具体原因。',
+        typstTimeoutError: '⚠️ Typst 渲染超时',
+        typstTimeoutGuidance: '此 Typst 数学公式块未能在规定时间内完成渲染。请重试或重新加载预览，或展开“技术详情”查看原因。',
         typstModuleUnavailable: '⚠️ Typst 渲染模块不可用',
         mermaidModuleUnavailable: '⚠️ Mermaid 渲染模块不可用',
         vegaModuleUnavailable: '⚠️ Vega 渲染模块不可用',
@@ -225,6 +231,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstLoading: 'Typst wird gerendert…',
         typstRenderError: '⚠️ Typst-Renderfehler',
         typstErrorGuidance: 'Dieser Typst-Formelblock konnte nicht gerendert werden. Prüfe die Typst-Syntax in der Quelle oder öffne „Technische Details“.',
+        typstTimeoutError: '⚠️ Zeitüberschreitung beim Typst-Rendering',
+        typstTimeoutGuidance: 'Dieser Typst-Formelblock konnte nicht rechtzeitig gerendert werden. Versuche es erneut, lade die Vorschau neu oder öffne „Technische Details“.',
         typstModuleUnavailable: '⚠️ Typst-Renderer nicht verfügbar',
         mermaidModuleUnavailable: '⚠️ Mermaid-Renderer nicht verfügbar',
         vegaModuleUnavailable: '⚠️ Vega-Renderer nicht verfügbar',
@@ -295,6 +303,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstLoading: 'Rendu Typst…',
         typstRenderError: '⚠️ Erreur de rendu Typst',
         typstErrorGuidance: 'Impossible d’afficher ce bloc mathématique Typst. Vérifiez la syntaxe Typst dans la source ou ouvrez « Détails techniques ».',
+        typstTimeoutError: '⚠️ Délai d’affichage Typst dépassé',
+        typstTimeoutGuidance: 'Ce bloc mathématique Typst n’a pas terminé son rendu à temps. Réessayez, rechargez l’aperçu ou ouvrez « Détails techniques ».',
         typstModuleUnavailable: '⚠️ Module de rendu Typst indisponible',
         mermaidModuleUnavailable: '⚠️ Module de rendu Mermaid indisponible',
         vegaModuleUnavailable: '⚠️ Module de rendu Vega indisponible',
@@ -365,6 +375,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstLoading: 'Renderizando Typst…',
         typstRenderError: '⚠️ Error de renderizado de Typst',
         typstErrorGuidance: 'No se pudo renderizar este bloque matemático de Typst. Revisa la sintaxis de Typst en el origen o abre «Detalles técnicos».',
+        typstTimeoutError: '⚠️ Tiempo agotado al renderizar Typst',
+        typstTimeoutGuidance: 'Este bloque matemático de Typst no terminó de renderizarse a tiempo. Inténtalo de nuevo, recarga la vista previa o abre «Detalles técnicos».',
         typstModuleUnavailable: '⚠️ Renderizador de Typst no disponible',
         mermaidModuleUnavailable: '⚠️ Renderizador de Mermaid no disponible',
         vegaModuleUnavailable: '⚠️ Renderizador de Vega no disponible',
@@ -435,6 +447,8 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstLoading: 'جارٍ عرض Typst…',
         typstRenderError: '⚠️ خطأ في عرض Typst',
         typstErrorGuidance: 'تعذر عرض كتلة Typst الرياضية هذه. راجع صياغة Typst في المصدر أو افتح «التفاصيل التقنية».',
+        typstTimeoutError: '⚠️ انتهت مهلة عرض Typst',
+        typstTimeoutGuidance: 'لم يكتمل عرض كتلة Typst الرياضية هذه في الوقت المحدد. أعد المحاولة أو أعد تحميل المعاينة أو افتح «التفاصيل التقنية».',
         typstModuleUnavailable: '⚠️ وحدة عرض Typst غير متاحة',
         mermaidModuleUnavailable: '⚠️ وحدة عرض Mermaid غير متاحة',
         vegaModuleUnavailable: '⚠️ وحدة عرض Vega غير متاحة',

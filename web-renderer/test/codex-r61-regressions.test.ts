@@ -372,7 +372,7 @@ describe('Round 61 web-renderer regressions (W-F01..W-F15 + Q-F01/H-F02 automati
             resolveImage: (src) => ({ resolved: assetMap[src] ?? src, isSupported: true }),
             dotExecutor: (_src, _fmt, opts) => {
                 capturedRequests.push(opts ?? {});
-                return '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="80"><image href="b64.svg" width="260" height="20"/></svg>';
+                return '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="80"><image href="b64.svg" width="260" height="20"/><image href="pct.svg" width="260" height="20"/><image href="wide.png" width="240" height="40"/></svg>';
             },
         });
         expect(preview.querySelector('.graphviz-error')).toBeNull();

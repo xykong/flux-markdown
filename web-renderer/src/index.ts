@@ -54,8 +54,11 @@ import {
     recordProgrammaticJumpScroll,
     type ReadingState,
     refreshPreCommitReadingAnchor,
+    restoreLegacyScrollOffset,
     restoreReadingState,
+    restoreReadingStateWithResult,
     bindReadingDocumentIdentityWithResult,
+    type BindReadingDocumentIdentityResult,
     resyncScrollPosition,
     navigateReadingHistory,
     updateNavigation,
@@ -175,10 +178,14 @@ function fluxTaskLists(md: MarkdownIt): void {
                 && tokens[i - 1].type === 'paragraph_open'
                 && tokens[i - 2].type === 'list_item_open'
             ) {
-                const match = /^\[([ xX])\][ \t]/.exec(tok.content);
+                // R62 W-F05: Accept the full GFM §5.3 whitespace set ([ \t\n\v\f\r]) inside and
+                // after the task-list marker in normalized input, preserving line breaks and
+                // offsets while stripping the marker before inline link parsing runs.
+                const match = /^\[([ \t\n\v\f\rxX])\]([ \t\n\v\f\r])/.exec(tok.content);
                 if (!match) continue;
                 const checked = match[1] === 'x' || match[1] === 'X';
-                tok.content = ' ' + tok.content.slice(match[0].length);
+                const sep = (match[2] === '\n' || match[2] === '\r') ? match[2] : ' ';
+                tok.content = sep + tok.content.slice(match[0].length);
                 tok.meta = Object.assign(tok.meta || {}, { taskListChecked: checked });
                 const listItem = tokens[i - 2];
                 const existingItemClass = listItem.attrGet('class') || '';
@@ -2575,6 +2582,7 @@ window.lastRenderStatus = (): RenderStatusSnapshot => ({
     frontMatterTruncated: lastFrontMatterTruncated,
     themePending: committedThemeRevision !== themeRevision,
     themeError: lastThemeReconcileFailed,
+    readingZoom: getCurrentReadingZoom(),
 });
 
 function cancelUnpromotedDeferredRender(pending: PendingDeferredRender): void {
@@ -7130,7 +7138,10 @@ const windowBridgeExports: Pick<
     | 'diagramActionResult'
     | 'captureReadingState'
     | 'restoreReadingState'
+    | 'restoreReadingStateWithResult'
+    | 'restoreLegacyScrollOffset'
     | 'bindReadingDocumentIdentity'
+    | 'bindReadingDocumentIdentityWithResult'
     | 'resyncScrollPosition'
     | 'navigateReadingHistory'
     | 'updateReadingNavigation'
@@ -7169,13 +7180,15 @@ const windowBridgeExports: Pick<
     diagramActionResult,
     captureReadingState,
     restoreReadingState,
-    bindReadingDocumentIdentity: (
+    restoreReadingStateWithResult,
+    restoreLegacyScrollOffset,
+    bindReadingDocumentIdentityWithResult: (
         nextDocumentId: string,
         expectedGeneration: string,
         saved?: ReadingState
-    ): boolean => {
+    ): BindReadingDocumentIdentityResult => {
         const result = bindReadingDocumentIdentityWithResult(nextDocumentId, expectedGeneration, saved);
-        if (!result.bound) return false;
+        if (!result.bound) return result;
         const preview = shellElementById('markdown-preview');
         if (preview) {
             reconcileDiagramFocusReturnState(preview, result);
@@ -7203,8 +7216,13 @@ const windowBridgeExports: Pick<
                 documentIdentity: nextDocumentId,
             };
         }
-        return true;
+        return result;
     },
+    bindReadingDocumentIdentity: (
+        nextDocumentId: string,
+        expectedGeneration: string,
+        saved?: ReadingState
+    ): boolean => windowBridgeExports.bindReadingDocumentIdentityWithResult(nextDocumentId, expectedGeneration, saved).bound,
     resyncScrollPosition,
     navigateReadingHistory: (direction: number) => {
         // Suppress background document history navigation while Help or Diagram Focus owns focus (W18-04).

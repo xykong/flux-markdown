@@ -112,6 +112,7 @@ export function renderTSVTable(input: string, byteTruncated = false): { element:
         const tr = document.createElement('tr');
         tr.dataset.sourceLine = String(index + 1);
         tr.dataset.sourceLineEnd = String(index + 1);
+        markRendererOwned(tr, 'source-range');
         for (let i = 0; i < result.columns; i++) {
             const td = document.createElement('td');
             td.textContent = row[i] ?? '';
@@ -153,4 +154,5 @@ export function createTSVSourceNotice(input: string, byteTruncated = false): HTM
     return null;
 }
 import { rendererLabels } from './renderer-strings';
+import { markRendererOwned } from './renderer-owned';
 
