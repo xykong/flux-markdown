@@ -3893,15 +3893,52 @@ enum QuickLookRegistration {
     static func diagnosticSummary(
         appURL: URL = Bundle.main.bundleURL,
         fileURL: URL? = nil,
-        runner: Runner = run,
+        runner: Runner? = nil,
+        timedRunner: ((String, [String], TimeInterval) -> RegistrationCommandResult)? = nil,
+        deadlineUptime: TimeInterval? = nil,
+        uptimeProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         orderProvider: (() -> [String])? = nil,
         orderStateProvider: () -> SavedOrderState = { currentOrderState() },
         editorProvider: (String) -> String? = currentEditor,
         defaultsStore: UserDefaults = .standard,
         ledgerURL: URL? = nil
     ) -> String {
+        // R62 H-F08: Share one monotonic inner deadline across sequential `pluginkit` and
+        // `codesign` probes, reserving termination/pipe-drain cleanup time and reporting
+        // inconclusive timeout immediately when insufficient budget remains to launch a probe.
+        let cleanupReservePerProbe: TimeInterval = 1.5
+        let minimumUsefulProbeBudget: TimeInterval = 0.25
+        func runProbe(
+            _ executable: String,
+            _ arguments: [String],
+            capSeconds: TimeInterval,
+            reserveAfter: TimeInterval
+        ) -> RegistrationCommandResult {
+            if let deadlineUptime {
+                let remaining = deadlineUptime - uptimeProvider() - reserveAfter - cleanupReservePerProbe
+                guard remaining >= minimumUsefulProbeBudget else {
+                    return RegistrationCommandResult(status: -15, output: "")
+                }
+                let budget = min(capSeconds, remaining)
+                if let timedRunner {
+                    return timedRunner(executable, arguments, budget)
+                }
+                if let runner {
+                    return runner(executable, arguments)
+                }
+                return run(executable, arguments, timeout: budget)
+            }
+            if let timedRunner {
+                return timedRunner(executable, arguments, capSeconds)
+            }
+            if let runner {
+                return runner(executable, arguments)
+            }
+            return run(executable, arguments, timeout: capSeconds)
+        }
+
         let ext = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
-        let registration = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
+        let registration = runProbe("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier], capSeconds: 12.0, reserveAfter: 2.0)
         var fields: [String: String]
         if registration.status == 0 && registration.isOutputComplete {
             fields = registrationSummary(registration.output, expectedExtension: ext)
@@ -3917,7 +3954,7 @@ enum QuickLookRegistration {
             ]
         }
         let sigStatus = QuickLookSignatureStatus.classify(
-            status: runner("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path]).status
+            status: runProbe("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path], capSeconds: 12.0, reserveAfter: 0.0).status
         )
         fields["signature"] = sigStatus.rawValue
         fields["extensionVersion"] = Bundle(url: ext)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"

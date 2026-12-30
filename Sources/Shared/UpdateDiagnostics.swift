@@ -12,6 +12,13 @@ final class UpdateDiagnostics {
     private let sessionsKey = "updateSessions.v1"
     private let log = OSLog(subsystem: "com.markdownquicklook.app", category: "Updater")
     private let key = "lastUpdateFailure.v1"
+    private let summaryCacheLock = NSLock()
+    private let summaryIOQueue = DispatchQueue(label: "com.xykong.Markdown.UpdateDiagnosticsIO", qos: .utility)
+    private var cachedSummaryText: String?
+    private var summaryCacheGeneration: UInt64 = 0
+    /// Optional test seam for injecting a delayed or synthetic `lastUpdateFailure.v1` reader (R62 H-F07).
+    internal var failureDataReaderForTesting: (() -> Data?)?
+    private static let emptySummaryText = "\n\n## Last update failure\nNo recorded update failure. History starts with this version."
     private static let domains: Set<String> = [
         "SUSparkleErrorDomain", NSCocoaErrorDomain, NSPOSIXErrorDomain,
         NSURLErrorDomain, NSOSStatusErrorDomain
@@ -105,16 +112,78 @@ final class UpdateDiagnostics {
         }
         let failure = Failure(date: date, sourceVersion: DiagnosticEnvironment.version(sourceVersion),
                               targetVersion: DiagnosticEnvironment.version(targetVersion ?? "unknown"), errors: errors)
+        let formatted = Self.formatSummary(from: failure)
+        summaryCacheLock.lock()
+        summaryCacheGeneration &+= 1
+        cachedSummaryText = formatted
+        summaryCacheLock.unlock()
         if let data = try? JSONEncoder().encode(failure) { defaults.set(data, forKey: key) }
     }
 
+    /// Returns the in-memory cached update-failure summary with ZERO synchronous defaults I/O
+    /// on the calling thread (R62 H-F07). Call `refreshSummaryAsync` to hydrate off-main.
+    func cachedSummary() -> String {
+        summaryCacheLock.lock()
+        let cached = cachedSummaryText
+        summaryCacheLock.unlock()
+        return cached ?? Self.emptySummaryText
+    }
+
+    /// Refreshes the persisted `lastUpdateFailure.v1` summary off the main actor, updates the
+    /// in-memory cache unless superseded by a newer `record(...)` write, and delivers the result
+    /// on the main queue (R62 H-F07).
+    func refreshSummaryAsync(completion: @escaping (String) -> Void) {
+        summaryCacheLock.lock()
+        let capturedGen = summaryCacheGeneration
+        let reader = failureDataReaderForTesting
+        summaryCacheLock.unlock()
+        let targetDefaults = defaults
+        let storageKey = key
+        summaryIOQueue.async { [weak self] in
+            let data = reader?() ?? targetDefaults.data(forKey: storageKey)
+            let formatted = Self.formatSummary(from: data)
+            let effective: String
+            if let self {
+                self.summaryCacheLock.lock()
+                if self.summaryCacheGeneration == capturedGen {
+                    self.cachedSummaryText = formatted
+                    effective = formatted
+                } else {
+                    effective = self.cachedSummaryText ?? formatted
+                }
+                self.summaryCacheLock.unlock()
+            } else {
+                effective = formatted
+            }
+            DispatchQueue.main.async {
+                completion(effective)
+            }
+        }
+    }
+
     func summary() -> String {
-        let heading = "\n\n## Last update failure\n"
-        guard let data = defaults.data(forKey: key), data.count <= 8192,
+        summaryCacheLock.lock()
+        let reader = failureDataReaderForTesting
+        summaryCacheLock.unlock()
+        let data = reader?() ?? defaults.data(forKey: key)
+        let formatted = Self.formatSummary(from: data)
+        summaryCacheLock.lock()
+        cachedSummaryText = formatted
+        summaryCacheLock.unlock()
+        return formatted
+    }
+
+    private static func formatSummary(from data: Data?) -> String {
+        guard let data, data.count <= 8192,
               let failure = try? JSONDecoder().decode(Failure.self, from: data),
               failure.date.timeIntervalSince1970.isFinite else {
-            return heading + "No recorded update failure. History starts with this version."
+            return emptySummaryText
         }
+        return formatSummary(from: failure)
+    }
+
+    private static func formatSummary(from failure: Failure) -> String {
+        let heading = "\n\n## Last update failure\n"
         let codes = failure.errors.prefix(8).map { "\(Self.safeDomain($0.domain)):\($0.code)" }.joined(separator: " → ")
         return heading + "- date: \(ISO8601DateFormatter().string(from: failure.date))\n"
             + "- versions: \(DiagnosticEnvironment.version(failure.sourceVersion)) → \(DiagnosticEnvironment.version(failure.targetVersion))\n"

@@ -13,6 +13,19 @@ final class RecentDocumentOpenSequencer {
         let cancelledWindowIDs: Set<ObjectIdentifier>
     }
 
+    private struct AdoptedDocumentEntry {
+        weak var document: NSDocument?
+    }
+
+    private struct PendingDeferredClose {
+        var paths: Set<String>
+        weak var document: NSDocument?
+        let url: URL
+        let resolvedURL: URL
+        let activationSeq: UInt64
+        let closeAction: (NSDocument) -> Void
+    }
+
     private let lock = NSLock()
     private var latestActivationSequence: UInt64 = 0
     /// Tracks recently superseded Open Recent URLs bound to the cancelled document/window instance
@@ -21,6 +34,179 @@ final class RecentDocumentOpenSequencer {
     /// subsequent opens of the same file are never suppressed (R59 H-F13, R61 H-F05).
     private var suppressedScenesByPath: [String: SuppressedSceneEntry] = [:]
     private var closeObserversByToken: [UUID: [NSObjectProtocol]] = [:]
+    /// R62 H-F02: Tracks active open requests per standardized path, documents adopted by a
+    /// winning open, and deferred closes of superseded hidden opens so a stale callback can never
+    /// close a document reused by a newer competing open.
+    private var inFlightOpenRequestsByPath: [String: Set<UUID>] = [:]
+    private var adoptedDocumentsByID: [ObjectIdentifier: AdoptedDocumentEntry] = [:]
+    private var pendingDeferredClosesByDocID: [ObjectIdentifier: PendingDeferredClose] = [:]
+
+    func registerInFlightOpen(_ requestID: UUID, paths: [String]) {
+        lock.lock()
+        for path in paths where !path.isEmpty {
+            inFlightOpenRequestsByPath[path, default: []].insert(requestID)
+        }
+        lock.unlock()
+    }
+
+    func addInFlightOpenPaths(_ requestID: UUID, paths: [String]) {
+        registerInFlightOpen(requestID, paths: paths)
+    }
+
+    func markDocumentAdopted(_ document: NSDocument) {
+        let docID = ObjectIdentifier(document)
+        lock.lock()
+        adoptedDocumentsByID = adoptedDocumentsByID.filter { $0.value.document != nil }
+        adoptedDocumentsByID[docID] = AdoptedDocumentEntry(document: document)
+        pendingDeferredClosesByDocID.removeValue(forKey: docID)
+        lock.unlock()
+    }
+
+    func isDocumentAdopted(_ document: NSDocument) -> Bool {
+        let docID = ObjectIdentifier(document)
+        lock.lock()
+        defer { lock.unlock() }
+        return adoptedDocumentsByID[docID]?.document === document
+    }
+
+    private func isDocumentVisiblyPresentedOnMain(_ document: NSDocument) -> Bool {
+        document.windowControllers.contains { $0.isWindowLoaded && ($0.window?.isVisible == true) }
+    }
+
+    private func performUnadoptedCloseOnMain(
+        document: NSDocument,
+        url: URL,
+        resolvedURL: URL,
+        activationSeq: UInt64,
+        closeAction: (NSDocument) -> Void
+    ) {
+        guard !isDocumentAdopted(document), !isDocumentVisiblyPresentedOnMain(document) else {
+            return
+        }
+        if !document.windowControllers.isEmpty {
+            let cancelledWindows = document.windowControllers.compactMap {
+                $0.isWindowLoaded ? $0.window : nil
+            }
+            markSupersededScenePath(
+                url,
+                sequence: activationSeq,
+                document: document,
+                windows: cancelledWindows
+            )
+            if resolvedURL.standardizedFileURL.path != url.standardizedFileURL.path {
+                markSupersededScenePath(
+                    resolvedURL,
+                    sequence: activationSeq,
+                    document: document,
+                    windows: cancelledWindows
+                )
+            }
+        }
+        closeAction(document)
+    }
+
+    /// Defers disposal of a superseded hidden document while competing opens for any of its paths
+    /// remain in flight, and closes it once settled ONLY if no winner adopted or presented it (R62 H-F02).
+    func deferOrCloseSupersededDocument(
+        _ document: NSDocument,
+        requestID: UUID,
+        paths: [String],
+        url: URL,
+        resolvedURL: URL,
+        activationSeq: UInt64,
+        closeAction: @escaping (NSDocument) -> Void
+    ) {
+        let docID = ObjectIdentifier(document)
+        let normalizedPaths = Set(paths.filter { !$0.isEmpty })
+        lock.lock()
+        if adoptedDocumentsByID[docID]?.document === document {
+            lock.unlock()
+            return
+        }
+        let hasOtherCompetingOpen = normalizedPaths.contains { path in
+            guard let active = inFlightOpenRequestsByPath[path] else { return false }
+            return active.contains { $0 != requestID }
+        }
+        if hasOtherCompetingOpen {
+            if var existing = pendingDeferredClosesByDocID[docID] {
+                existing.paths.formUnion(normalizedPaths)
+                pendingDeferredClosesByDocID[docID] = existing
+            } else {
+                pendingDeferredClosesByDocID[docID] = PendingDeferredClose(
+                    paths: normalizedPaths,
+                    document: document,
+                    url: url,
+                    resolvedURL: resolvedURL,
+                    activationSeq: activationSeq,
+                    closeAction: closeAction
+                )
+            }
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        performUnadoptedCloseOnMain(
+            document: document,
+            url: url,
+            resolvedURL: resolvedURL,
+            activationSeq: activationSeq,
+            closeAction: closeAction
+        )
+    }
+
+    func finishInFlightOpen(_ requestID: UUID) {
+        var readyToDispose: [PendingDeferredClose] = []
+        lock.lock()
+        var emptiedPaths: [String] = []
+        for (path, var ids) in inFlightOpenRequestsByPath {
+            if ids.remove(requestID) != nil {
+                if ids.isEmpty {
+                    emptiedPaths.append(path)
+                } else {
+                    inFlightOpenRequestsByPath[path] = ids
+                }
+            }
+        }
+        for path in emptiedPaths {
+            inFlightOpenRequestsByPath.removeValue(forKey: path)
+        }
+        var remainingDeferred: [ObjectIdentifier: PendingDeferredClose] = [:]
+        for (docID, entry) in pendingDeferredClosesByDocID {
+            guard let doc = entry.document else { continue }
+            if adoptedDocumentsByID[docID]?.document === doc {
+                continue
+            }
+            let stillCompeting = entry.paths.contains { path in
+                !(inFlightOpenRequestsByPath[path]?.isEmpty ?? true)
+            }
+            if stillCompeting {
+                remainingDeferred[docID] = entry
+            } else {
+                readyToDispose.append(entry)
+            }
+        }
+        pendingDeferredClosesByDocID = remainingDeferred
+        lock.unlock()
+        guard !readyToDispose.isEmpty else { return }
+        let executeDisposals = { [weak self] in
+            guard let self else { return }
+            for entry in readyToDispose {
+                guard let doc = entry.document else { continue }
+                self.performUnadoptedCloseOnMain(
+                    document: doc,
+                    url: entry.url,
+                    resolvedURL: entry.resolvedURL,
+                    activationSeq: entry.activationSeq,
+                    closeAction: entry.closeAction
+                )
+            }
+        }
+        if Thread.isMainThread {
+            executeDisposals()
+        } else {
+            DispatchQueue.main.async(execute: executeDisposals)
+        }
+    }
 
     func nextActivationSequence() -> UInt64 {
         lock.lock()
@@ -169,6 +355,9 @@ final class RecentDocumentOpenSequencer {
         lock.lock()
         latestActivationSequence = 0
         suppressedScenesByPath.removeAll()
+        inFlightOpenRequestsByPath.removeAll()
+        adoptedDocumentsByID.removeAll()
+        pendingDeferredClosesByDocID.removeAll()
         let allObservers = closeObserversByToken.values.flatMap { $0 }
         closeObserversByToken.removeAll()
         lock.unlock()
@@ -283,7 +472,14 @@ struct RecentDocumentCommands: Commands {
         sequencer.clearSuppressedScenePath(url)
         let arrivalSeq = DocumentPositionStore.nextArrivalSequence()
         let requestedPath = url.standardizedFileURL.path
+        let openRequestID = UUID()
+        sequencer.registerInFlightOpen(openRequestID, paths: [requestedPath])
         let arrivalLease = AppDelegate.beginRequestedURLArrival(arrivalSeq, for: requestedPath)
+
+        func finishRequest() {
+            sequencer.finishInFlightOpen(openRequestID)
+            arrivalLease.finish()
+        }
 
         func isCurrent() -> Bool {
             sequencer.isActivationCurrent(activationSeq)
@@ -301,8 +497,10 @@ struct RecentDocumentCommands: Commands {
             history.record(resolvedURL, replacing: replacedURL)
         }
 
-        let showDoc: (NSDocument, Bool) -> Void = presentDocument ?? { doc, alreadyOpen in
-            if !alreadyOpen && doc.windowControllers.isEmpty {
+        // R62 H-F02: Always ensure a winning hidden open creates window controllers when the
+        // reused NSDocument currently has none, even if AppKit reported `alreadyOpen == true`.
+        let showDoc: (NSDocument, Bool) -> Void = presentDocument ?? { doc, _ in
+            if doc.windowControllers.isEmpty {
                 doc.makeWindowControllers()
             }
             doc.showWindows()
@@ -316,12 +514,12 @@ struct RecentDocumentCommands: Commands {
             switch result {
             case .failure(let error):
                 guard isCurrent() else {
-                    arrivalLease.finish()
+                    finishRequest()
                     onSuperseded?()
                     return
                 }
                 captureFailure(error, url) { incident in
-                    defer { arrivalLease.finish() }
+                    defer { finishRequest() }
                     guard isCurrent() else {
                         onSuperseded?()
                         return
@@ -329,11 +527,13 @@ struct RecentDocumentCommands: Commands {
                     presentRecovery(incident, url)
                 }
             case .success(let resolvedURL):
+                let resolvedPath = resolvedURL.standardizedFileURL.path
+                sequencer.addInFlightOpenPaths(openRequestID, paths: [resolvedPath])
                 guard isCurrent() else {
                     // R60 H-F04: No document was opened for this superseded request, so never
                     // install a dangling scene-appearance suppression marker that could suppress a
                     // later independent open of the same file.
-                    arrivalLease.finish()
+                    finishRequest()
                     onSuperseded?()
                     return
                 }
@@ -341,40 +541,27 @@ struct RecentDocumentCommands: Commands {
                 openDocument(resolvedURL) { document, documentWasAlreadyOpen, error in
                     DispatchQueue.main.async {
                         guard isCurrent() else {
-                            // R61 H-F05: Suppress SwiftUI scene appearance ONLY when this superseded
-                            // request actually created a window controller / scene that might emit a
-                            // late `onAppear`. A hidden `display: false` open whose `windowControllers`
-                            // is empty never created a scene and must not leave a dangling marker
-                            // that suppresses a subsequent independent open of the same file.
+                            // R61 H-F05 & R62 H-F02: Never close a document adopted or visibly
+                            // presented by a newer competing open, and defer disposal until
+                            // competing opens for the same path settle.
                             if let document, !documentWasAlreadyOpen {
-                                if !document.windowControllers.isEmpty {
-                                    let cancelledWindows = document.windowControllers.compactMap {
-                                        $0.isWindowLoaded ? $0.window : nil
-                                    }
-                                    sequencer.markSupersededScenePath(
-                                        url,
-                                        sequence: activationSeq,
-                                        document: document,
-                                        windows: cancelledWindows
-                                    )
-                                    if resolvedURL.standardizedFileURL.path != url.standardizedFileURL.path {
-                                        sequencer.markSupersededScenePath(
-                                            resolvedURL,
-                                            sequence: activationSeq,
-                                            document: document,
-                                            windows: cancelledWindows
-                                        )
-                                    }
-                                }
-                                closeDoc(document)
+                                sequencer.deferOrCloseSupersededDocument(
+                                    document,
+                                    requestID: openRequestID,
+                                    paths: [requestedPath, resolvedPath],
+                                    url: url,
+                                    resolvedURL: resolvedURL,
+                                    activationSeq: activationSeq,
+                                    closeAction: closeDoc
+                                )
                             }
-                            arrivalLease.finish()
+                            finishRequest()
                             onSuperseded?()
                             return
                         }
                         if let error {
                             captureFailure(error, resolvedURL) { incident in
-                                defer { arrivalLease.finish() }
+                                defer { finishRequest() }
                                 guard isCurrent() else {
                                     onSuperseded?()
                                     return
@@ -382,8 +569,9 @@ struct RecentDocumentCommands: Commands {
                                 presentRecovery(incident, resolvedURL)
                             }
                         } else {
-                            defer { arrivalLease.finish() }
+                            defer { finishRequest() }
                             if let document {
+                                sequencer.markDocumentAdopted(document)
                                 showDoc(document, documentWasAlreadyOpen)
                             }
                             commitHistory(resolvedURL, resolvedURL != url ? url : nil)

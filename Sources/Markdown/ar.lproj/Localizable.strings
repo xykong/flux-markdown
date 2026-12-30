@@ -970,7 +970,6 @@
 "Error: Another save changed '%1$@' during PDF export and rollback failed. The displaced file was preserved locally in a hidden temporary file at: %2$@\nCopy or move that file to a visible location so you do not lose it." = "خطأ: غيّرت عملية حفظ أخرى الملف «%1$@» أثناء تصدير PDF وفشل التراجع. تم حفظ الملف المُستبدل محليًا في ملف مؤقت مخفي في: %2$@\nانسخ هذا الملف أو انقله إلى موقع مرئي حتى لا تفقده.";
 "Error: Another save changed '%1$@' during PDF export. The displaced file was preserved locally at: %2$@\nInspect or move that preserved copy as needed." = "خطأ: غيّرت عملية حفظ أخرى الملف «%1$@» أثناء تصدير PDF. تم حفظ الملف المُستبدل محليًا في: %2$@\nافحص هذه النسخة المحفوظة أو انقلها حسب الحاجة.";
 
-"Save Incomplete Copy…" = "حفظ نسخة غير مكتملة…";
 "Saved an incomplete copy of your report. Previously saved draft could not be loaded from disk." = "تم حفظ نسخة غير مكتملة من تقريرك. تعذّر تحميل المسودة المحفوظة سابقًا من القرص.";
 "Saved an incomplete copy of your report. Previously saved draft is still loading from disk." = "تم حفظ نسخة غير مكتملة من تقريرك. لا تزال المسودة المحفوظة سابقًا قيد التحميل من القرص.";
 "Previously saved draft could not be loaded from disk. Retry loading or save an incomplete copy instead." = "تعذّر تحميل المسودة المحفوظة سابقًا من القرص. أعد محاولة التحميل أو احفظ نسخة غير مكتملة بدلًا من ذلك.";
@@ -980,3 +979,10 @@
 "Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable." = "تحتاج عدة نسخ محفوظة من هذه المسودة إلى اختيارك. اختر «حل تعارض المسودات…» لاختيار نسخة أو الاحتفاظ بكلتيهما، أو ابدأ تقريرًا جديدًا مع إبقائهما قابلتين للاسترداد.";
 "Preserved copy saved." = "تم حفظ النسخة المحفوظة.";
 "The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report." = "يتجاوز طلب الملاحظات المُرمَّز حد حجم النقل في المعاينة السريعة (16 كيلوبايت). اختصر الوصف أو انسخ التقرير الكامل.";
+"unsaved report recovery" = "بيانات استرداد التقارير غير المحفوظة";
+"Unsaved report recovery information could not be saved before quitting" = "تعذّر حفظ معلومات استرداد التقارير غير المحفوظة قبل الإنهاء";
+"Waiting will not resolve this error. Cancel quitting to keep your feedback window open and save a copy of your report, report this problem, or quit anyway." = "لن يؤدي الانتظار إلى حل هذا الخطأ. ألغِ الإنهاء لإبقاء نافذة الملاحظات مفتوحة وحفظ نسخة من تقريرك، أو أبلغ عن هذه المشكلة، أو أنهِ على أي حال.";
+"Unsaved report recovery information could not be saved before restarting" = "تعذّر حفظ معلومات استرداد التقارير غير المحفوظة قبل إعادة التشغيل";
+"Waiting will not resolve this error. Cancel restarting to keep your feedback window open and save a copy of your report, report this problem, or restart now." = "لن يؤدي الانتظار إلى حل هذا الخطأ. ألغِ إعادة التشغيل لإبقاء نافذة الملاحظات مفتوحة وحفظ نسخة من تقريرك، أو أبلغ عن هذه المشكلة، أو أعد التشغيل الآن.";
+"Could not save unsaved report recovery information, and still waiting to save: %@. Cancel quitting to keep your feedback window open and save a copy, report this problem, or quit now without waiting." = "تعذّر حفظ معلومات استرداد التقارير غير المحفوظة، ولا يزال بانتظار حفظ: %@. ألغِ الإنهاء لإبقاء نافذة الملاحظات مفتوحة وحفظ نسخة، أو أبلغ عن هذه المشكلة، أو أنهِ دون انتظار.";
+"Could not save unsaved report recovery information, and still waiting to save: %@. Cancel restarting to keep your feedback window open and save a copy, report this problem, or restart now without waiting." = "تعذّر حفظ معلومات استرداد التقارير غير المحفوظة، ولا يزال بانتظار حفظ: %@. ألغِ إعادة التشغيل لإبقاء نافذة الملاحظات مفتوحة وحفظ نسخة، أو أبلغ عن هذه المشكلة، أو أعد التشغيل دون انتظار.";

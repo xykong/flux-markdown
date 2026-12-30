@@ -975,7 +975,6 @@
 "Error: Another save changed '%1$@' during PDF export and rollback failed. The displaced file was preserved locally in a hidden temporary file at: %2$@\nCopy or move that file to a visible location so you do not lose it." = "错误：PDF 导出期间另一项保存修改了“%1$@”，且回滚失败。被替换的文件已本地保留在隐藏临时文件中：%2$@\n请将该文件复制或移动到可见位置以免丢失。";
 "Error: Another save changed '%1$@' during PDF export. The displaced file was preserved locally at: %2$@\nInspect or move that preserved copy as needed." = "错误：PDF 导出期间另一项保存修改了“%1$@”。被替换的文件已本地保留在：%2$@\n请按需检查或移动该保留副本。";
 
-"Save Incomplete Copy…" = "保存不完整副本…";
 "Saved an incomplete copy of your report. Previously saved draft could not be loaded from disk." = "已保存此报告的不完整副本。此前保存的草稿无法从磁盘加载。";
 "Saved an incomplete copy of your report. Previously saved draft is still loading from disk." = "已保存此报告的不完整副本。此前保存的草稿仍在从磁盘加载。";
 "Previously saved draft could not be loaded from disk. Retry loading or save an incomplete copy instead." = "此前保存的草稿无法从磁盘加载。请重试加载，或改为保存不完整副本。";
@@ -985,3 +984,10 @@
 "Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable." = "此草稿存在多个已保存版本，需要您做出选择。请选择“处理草稿冲突…”以挑选或保留全部版本，或新建报告并继续保留这些版本以便恢复。";
 "Preserved copy saved." = "已保存保留的副本。";
 "The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report." = "编码后的反馈请求超过快速查看的传输大小限制（16 KB）。请缩短说明或复制完整报告。";
+"unsaved report recovery" = "未保存报告的恢复信息";
+"Unsaved report recovery information could not be saved before quitting" = "退出前无法保存未保存报告的恢复信息";
+"Waiting will not resolve this error. Cancel quitting to keep your feedback window open and save a copy of your report, report this problem, or quit anyway." = "继续等待无法解决此错误。请取消退出以保持反馈窗口打开并保存报告副本、报告此问题，或仍然退出。";
+"Unsaved report recovery information could not be saved before restarting" = "重启前无法保存未保存报告的恢复信息";
+"Waiting will not resolve this error. Cancel restarting to keep your feedback window open and save a copy of your report, report this problem, or restart now." = "继续等待无法解决此错误。请取消重启以保持反馈窗口打开并保存报告副本、报告此问题，或立即重启。";
+"Could not save unsaved report recovery information, and still waiting to save: %@. Cancel quitting to keep your feedback window open and save a copy, report this problem, or quit now without waiting." = "无法保存未保存报告的恢复信息，且仍在等待保存：%@。请取消退出以保持反馈窗口打开并保存副本、报告此问题，或不等待直接退出。";
+"Could not save unsaved report recovery information, and still waiting to save: %@. Cancel restarting to keep your feedback window open and save a copy, report this problem, or restart now without waiting." = "无法保存未保存报告的恢复信息，且仍在等待保存：%@。请取消重启以保持反馈窗口打开并保存副本、报告此问题，或不等待立即重启。";

@@ -308,14 +308,16 @@ actor FeedbackGitHubClient {
 
     /// Bounded pagination returning projected rows plus accurate `hasMore` flag, `nextPage`,
     /// and the last page's final row. Supports custom `perPage` (1...100) for oversized-page step-down
-    /// (H12-20), validates every crossed intra-batch page boundary via `boundaryKey` (H12-02, H12-03),
-    /// and optionally emits verified collected prefix pages when interrupted by rate limiting (H22-56).
+    /// (H12-20), validates every crossed intra-batch page boundary via `boundaryKey` and optional
+    /// full-page `pageFingerprint` (H12-02, H12-03, R62 H-F01), and optionally emits verified
+    /// collected prefix pages when interrupted by rate limiting (H22-56).
     func pages(
         _ path: String,
         startPage: Int = 1,
         maxPages: Int = 20,
         perPage: Int = 100,
         boundaryKey: (@Sendable ([String: Any]) -> String?)? = nil,
+        pageFingerprint: (@Sendable ([[String: Any]]) -> String)? = nil,
         emitPartialOnRateLimit: Bool = false,
         shouldContinue: @Sendable () async -> Bool
     ) async throws -> (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?) {
@@ -332,6 +334,7 @@ actor FeedbackGitHubClient {
         var lastHasNextLink: Bool? = nil
         var lastRowCount = 0
         var prevPageLastKey: String? = nil
+        var prevPageFingerprint: String? = nil
         var lastPageLastRow: [String: Any]? = nil
         let separator = path.contains("?") ? "&" : "?"
         for page in firstPage...lastPage {
@@ -355,9 +358,11 @@ actor FeedbackGitHubClient {
             }
             let projected = rows.map(Self.projectMinimalRow)
             // Validate every crossed intra-batch page boundary (page - 1 -> page) by re-probing
-            // page - 1 (ETag-cached on GitHub) right after fetching `page` so a deletion/reorder
-            // between consecutive requests within one batch never skips a shifted row (H12-02, H12-03).
-            if page > firstPage, let boundaryKey, let expectedPrevKey = prevPageLastKey {
+            // page - 1 (ETag-cached on GitHub) right after fetching `page`. When `pageFingerprint`
+            // is supplied, verify the ENTIRE previous page (ordered issue numbers, update times,
+            // PR status, validity, and incident markers) so intra-page edits or reorders that leave
+            // row 100 unchanged still restart cleanly and invalidate stale cached matches (H12-02, H12-03, R62 H-F01).
+            if page > firstPage, (pageFingerprint != nil && prevPageFingerprint != nil) || (boundaryKey != nil && prevPageLastKey != nil) {
                 let recheckData: Data
                 do {
                     (recheckData, _) = try await fetchWithMeta(path + separator + "per_page=\(effectivePerPage)&page=\(page - 1)")
@@ -373,15 +378,24 @@ actor FeedbackGitHubClient {
                 guard let recheckRows = try JSONSerialization.jsonObject(with: recheckData) as? [[String: Any]] else {
                     throw FeedbackGitHubError.invalidData
                 }
-                let actualPrevKey = recheckRows.last.map(Self.projectMinimalRow).flatMap(boundaryKey)
-                guard actualPrevKey == expectedPrevKey else {
-                    throw FeedbackGitHubError.pageBoundaryDrifted
+                let recheckProjected = recheckRows.map(Self.projectMinimalRow)
+                if let pageFingerprint, let expectedPrevFingerprint = prevPageFingerprint {
+                    guard pageFingerprint(recheckProjected) == expectedPrevFingerprint else {
+                        throw FeedbackGitHubError.pageBoundaryDrifted
+                    }
+                }
+                if let boundaryKey, let expectedPrevKey = prevPageLastKey {
+                    let actualPrevKey = recheckProjected.last.flatMap(boundaryKey)
+                    guard actualPrevKey == expectedPrevKey else {
+                        throw FeedbackGitHubError.pageBoundaryDrifted
+                    }
                 }
             }
             all.append(contentsOf: projected)
             verifiedPageCount += 1
             lastHasNextLink = hasNextLink
             lastRowCount = projected.count
+            prevPageFingerprint = pageFingerprint?(projected)
             if let last = projected.last {
                 lastPageLastRow = last
                 prevPageLastKey = boundaryKey?(last)
@@ -2044,6 +2058,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         }
                     }
                 }
+                if self.pendingNotificationReconciliationAfterHistoryLoad && !self.historyUnavailable {
+                    self.pendingNotificationReconciliationAfterHistoryLoad = false
+                    self.notifyNewReplies()
+                }
                 if self.pendingRefreshAfterInitialLoad {
                     let forced = self.pendingForcedRefreshAfterInitialLoad
                     self.pendingRefreshAfterInitialLoad = false
@@ -2881,6 +2899,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     self.historyUnavailable = false
                     self.clearFailure(for: .historyLoad)
                     NSApp?.dockTile.badgeLabel = self.unreadCount > 0 ? String(self.unreadCount) : nil
+                    if self.pendingNotificationReconciliationAfterHistoryLoad {
+                        self.pendingNotificationReconciliationAfterHistoryLoad = false
+                        self.notifyNewReplies()
+                    }
                     self.persistRevision &+= 1
                     self.persistAsync(onSuccessStatusKey: "Feedback history restored and merged with this session.") { saved in
                         completion?(saved)
@@ -4193,6 +4215,23 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 guard let num = Self.decodeExactPositiveInt(row["number"]) else { return nil }
                 return "\(num)|\(row["updated_at"] as? String ?? "")"
             }
+            let issuePageFingerprint: @Sendable ([[String: Any]]) -> String = { rows in
+                rows.map { row in
+                    let num = Self.decodeExactPositiveInt(row["number"]).map(String.init) ?? "invalid-num"
+                    let updated = (row["updated_at"] as? String) ?? "invalid-updated"
+                    let isPR = (row["pull_request"] != nil) ? "1" : "0"
+                    let valid = (Self.issue(row) != nil) ? "v" : "x"
+                    let markers: String
+                    if let body = row["body"] as? String {
+                        markers = Self.extractIncidentMarkers(from: body).map(\.uuidString).sorted().joined(separator: ",")
+                    } else if row["body"] == nil || row["body"] is NSNull {
+                        markers = "nil-body"
+                    } else {
+                        markers = "invalid-body"
+                    }
+                    return "\(num)|\(updated)|\(isPR)|\(valid)|\(markers)"
+                }.joined(separator: "\n")
+            }
             let commentBoundaryKey: @Sendable ([String: Any]) -> String? = { row in
                 guard let id = Self.decodeExactPositiveInt64(row["id"]) else { return nil }
                 return String(id)
@@ -4348,6 +4387,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 maxPages: effectiveMaxPages,
                                 perPage: currentPerPage,
                                 boundaryKey: issueBoundaryKey,
+                                pageFingerprint: issuePageFingerprint,
                                 emitPartialOnRateLimit: emitPartialOnRateLimit,
                                 shouldContinue: canContinue
                             )
@@ -4746,6 +4786,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
                         var tailMatches = false
                         var tailProbeOversized = false
+                        var tailCheckItems: [[String: Any]]? = nil
                         if headMatches {
                             let lastScannedPage = progress.nextPage - 1
                             let tailCheck: (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?)?
@@ -4756,6 +4797,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 guard await canContinue() else { break }
                             }
                             if let tailCheck {
+                                tailCheckItems = tailCheck.items
                                 if let expectedLastNum = progress.lastPageLastIssueNumber {
                                     let currentLastNum = tailCheck.lastPageLastRow?["number"] as? Int
                                     let currentLastUpd = tailCheck.lastPageLastRow?["updated_at"] as? String
@@ -4872,10 +4914,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                     let postLastNum = postCheck.lastPageLastRow?["number"] as? Int
                                     let postLastUpd = postCheck.lastPageLastRow?["updated_at"] as? String
                                     let postStillMatches: Bool
+                                    let boundaryRowMatches: Bool
                                     if let expectedLastNum = progress.lastPageLastIssueNumber {
-                                        postStillMatches = (postLastNum == expectedLastNum && postLastUpd == progress.lastPageLastIssueUpdatedAt)
+                                        boundaryRowMatches = (postLastNum == expectedLastNum && postLastUpd == progress.lastPageLastIssueUpdatedAt)
                                     } else {
-                                        postStillMatches = (lastScannedPage == 1 && postCheck.items.count == 1 && postLastNum == progress.firstIssueNumber)
+                                        boundaryRowMatches = (lastScannedPage == 1 && postCheck.items.count == 1 && postLastNum == progress.firstIssueNumber)
+                                    }
+                                    if boundaryRowMatches, let tailItems = tailCheckItems {
+                                        postStillMatches = (issuePageFingerprint(postCheck.items) == issuePageFingerprint(tailItems))
+                                    } else {
+                                        postStillMatches = boundaryRowMatches
                                     }
                                     if !postStillMatches {
                                         pageResult = try await restartDiscoveryFromPage1WithSizeFallback(startingPerPage: effectivePerPage)
@@ -6085,17 +6133,29 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         )
     }
 
-    /// R45 Host F-12: Reconciles delivered Notification Center owners against the current unread set
-    /// so any issue whose previously notified reply was purged (e.g. a corrected self-reply whose
-    /// delivery callback had already succeeded) has its stale notification retired immediately while
-    /// retaining alerts still owned by an active unread reply.
+    /// R62 H-F05: Defers unread-based notification reconciliation and delivery while initial
+    /// history is loading or unavailable, replaying once history loads or recovers cleanly.
+    private var pendingNotificationReconciliationAfterHistoryLoad = false
+
+    /// R45 Host F-12 & R62 H-F05: Reconciles delivered Notification Center owners against the
+    /// current unread set so any issue whose previously notified reply was purged has its stale
+    /// notification retired immediately while retaining alerts still owned by an active unread
+    /// reply. Explicit disable (`!effectiveEnabled`) always retires immediately; unread-based
+    /// pruning waits until persisted history has loaded cleanly.
     private func reconcileDeliveredNotificationsWithUnread() {
         guard !activeNotificationOwnerByIssue.isEmpty else { return }
+        if !effectiveEnabled {
+            for issueNumber in activeNotificationOwnerByIssue.keys.sorted() {
+                retireIssueNotification(issueNumber: issueNumber)
+            }
+            return
+        }
+        if isLoadingInitialHistory || historyUnavailable {
+            pendingNotificationReconciliationAfterHistoryLoad = true
+            return
+        }
         let liveUnreadByIssue = Dictionary(grouping: state.unread, by: { $0.issue.number })
         let orphanedIssues: [Int] = activeNotificationOwnerByIssue.compactMap { issueNumber, owner in
-            if !effectiveEnabled {
-                return issueNumber
-            }
             guard let items = liveUnreadByIssue[issueNumber],
                   items.contains(where: { $0.id == owner.replyID }) else {
                 return issueNumber
@@ -6111,6 +6171,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         pruneFailedNotificationAttempts()
         reconcileDeliveredNotificationsWithUnread()
         guard (systemNotificationsAvailable || notificationAdder != nil), effectiveEnabled else { return }
+        if isLoadingInitialHistory || historyUnavailable {
+            pendingNotificationReconciliationAfterHistoryLoad = true
+            return
+        }
         if deferDefaultsIO && !isNotifiedLogResolved {
             // R59 H-F05: Hold notification scheduling until `feedback.notifiedReplies` is
             // authoritatively loaded so a slow startup read never fires duplicate notifications

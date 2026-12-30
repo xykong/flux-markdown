@@ -1531,6 +1531,13 @@ struct MarkdownWebView: NSViewRepresentable {
         private let pollingInterval: TimeInterval = 2.0
         internal var pollingIntervalForTesting: TimeInterval?
         private var hasAppliedInitialZoomReset: Bool = false
+        /// R62 H-F04: Tracks whether the window's initial zoom came from an unresolved local
+        /// preference default so hydrating the real global zoom updates an untouched window once
+        /// without overriding user zoom or per-document reading snapshots.
+        private var appliedProvisionalInitialZoom: Bool = false
+        private var provisionalInitialZoomUserRevision: UInt64 = 0
+        internal var bindReadingIdentityResultProviderForTesting: ((String, String, [String: Any]?) -> [String: Any]?)?
+        internal var deferredColdRestoreResultProviderForTesting: (([String: Any]) -> [String: Any]?)?
         private let renderVersion = RenderVersionCounter()
         private var navigationRenderVersion = 0
         private var requestedNativeGeneration = 0
@@ -1624,6 +1631,69 @@ struct MarkdownWebView: NSViewRepresentable {
                 name: .openInExternalEditor,
                 object: nil
             )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleLocalPreferencesHydrated(_:)),
+                name: AppearancePreference.localPreferencesHydratedNotification,
+                object: nil
+            )
+        }
+
+        @objc private func handleLocalPreferencesHydrated(_ notification: Notification) {
+            if let sender = notification.object as? AppearancePreference, sender !== appearancePreferences {
+                return
+            }
+            guard appliedProvisionalInitialZoom,
+                  appearancePreferences.hasHydratedLocalZoomLevel,
+                  let webView = currentWebView as? NativeMagnifyingWebView else {
+                return
+            }
+            guard webView.userZoomRevision == provisionalInitialZoomUserRevision else {
+                appliedProvisionalInitialZoom = false
+                return
+            }
+            let activeGen = committedDOMGeneration
+            let hasAppliedSnapshot = (activeGen != nil && appliedReadingSnapshotGeneration == activeGen)
+            let canonicalPath = committedDOMCanonicalPath ?? currentCanonicalFilePath
+            let hasDocumentSnapshot = hasAppliedSnapshot
+                || (canonicalPath.flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) } != nil)
+            guard !hasDocumentSnapshot else {
+                appliedProvisionalInitialZoom = false
+                return
+            }
+            appliedProvisionalInitialZoom = false
+            let hydratedZoom = NativeMagnifyingWebView.initialReadingZoom(from: appearancePreferences)
+            webView.applyHydratedGlobalZoom(hydratedZoom)
+        }
+
+        internal func applyInitialZoomAtRendererReady(in webView: NativeMagnifyingWebView) {
+            // Never resolve symlinks synchronously on the main thread when the background
+            // worker has not resolved `currentCanonicalFilePath` yet; the first render
+            // adopts the worker-resolved snapshot zoom right on commit (H10-07).
+            let savedSnapshot = currentCanonicalFilePath.flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) }
+            if !hasAppliedInitialZoomReset {
+                hasAppliedInitialZoomReset = true
+                let initial = NativeMagnifyingWebView.initialReadingZoom(from: appearancePreferences)
+                if let savedSnapshot {
+                    appliedProvisionalInitialZoom = false
+                    // Adopt the saved reading snapshot's zoom so PDF export defaults match visual zoom (H9-08).
+                    webView.adoptReadingZoom(CGFloat(savedSnapshot.zoom))
+                } else {
+                    let wasHydrated = appearancePreferences.hasHydratedLocalZoomLevel
+                    webView.readingZoom = initial
+                    appliedProvisionalInitialZoom = !wasHydrated
+                    provisionalInitialZoomUserRevision = webView.userZoomRevision
+                }
+                os_log("🔵 Initial readingZoom restored to %.2f at rendererReady", log: logger, type: .debug, webView.readingZoom)
+            } else if let savedSnapshot {
+                appliedProvisionalInitialZoom = false
+                webView.adoptReadingZoom(CGFloat(savedSnapshot.zoom))
+            } else {
+                // Re-sync current window zoom into freshly reloaded JS runtime after retryPreview / reload (H5-02).
+                let currentZoom = webView.readingZoom
+                webView.readingZoom = currentZoom
+                os_log("🔵 Re-synced window readingZoom %.2f at rendererReady", log: logger, type: .debug, currentZoom)
+            }
         }
         
         /// R44 Host F-07: Pending PDF/HTML preserved-conflict recoveries owned independently of
@@ -1863,19 +1933,54 @@ struct MarkdownWebView: NSViewRepresentable {
             pendingDeferredColdReadingRestore = false
             let capturedZoomRev = renderStartUserZoomRevisionForReading
             if let hook = lateReadingRestoreAppliedForTesting {
+                appliedProvisionalInitialZoom = false
                 hook(snapshot)
+            } else if let provider = deferredColdRestoreResultProviderForTesting {
+                let outcome = provider(snapshot.object)
+                let preserved = (outcome?["preservedUserViewport"] as? Bool) == true
+                if preserved {
+                    userInteractedReadingGeneration = gen
+                } else {
+                    appliedProvisionalInitialZoom = false
+                    (webView as? NativeMagnifyingWebView)?.adoptRenderSnapshotZoom(
+                        CGFloat(snapshot.zoom),
+                        capturedUserZoomRevision: capturedZoomRev
+                    )
+                }
             } else {
+                // R62 H-F03: Use `restoreReadingStateWithResult(..., { preserveUserViewport: true })`
+                // so a deferred cold restore never undoes a deliberate user scroll that occurred
+                // before the reading snapshot or canonical identity arrived.
                 webView.callAsyncJavaScript(
-                    "window.closeDiagramFocus?.();window.restoreReadingState?.(state)",
+                    """
+                    window.closeDiagramFocus?.();
+                    if (typeof window.restoreReadingStateWithResult === 'function') {
+                        return window.restoreReadingStateWithResult(state, { preserveUserViewport: true });
+                    }
+                    window.restoreReadingState?.(state);
+                    return { applied: true, preservedUserViewport: false };
+                    """,
                     arguments: ["state": snapshot.object],
                     in: nil,
-                    in: .page,
-                    completionHandler: nil
-                )
-                (webView as? NativeMagnifyingWebView)?.adoptRenderSnapshotZoom(
-                    CGFloat(snapshot.zoom),
-                    capturedUserZoomRevision: capturedZoomRev
-                )
+                    in: .page
+                ) { [weak self, weak webView] outcome in
+                    DispatchQueue.main.async {
+                        guard let self, let webView,
+                              self.currentWebView === webView,
+                              self.committedDOMGeneration == gen else { return }
+                        if case .success(let value) = outcome,
+                           let dict = value as? [String: Any],
+                           (dict["preservedUserViewport"] as? Bool) == true {
+                            self.userInteractedReadingGeneration = gen
+                            return
+                        }
+                        self.appliedProvisionalInitialZoom = false
+                        (webView as? NativeMagnifyingWebView)?.adoptRenderSnapshotZoom(
+                            CGFloat(snapshot.zoom),
+                            capturedUserZoomRevision: capturedZoomRev
+                        )
+                    }
+                }
             }
         }
 
@@ -4963,6 +5068,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     if renderedSnapshotZoom != nil {
                         self.appliedReadingSnapshotGeneration = feedbackGeneration
                         self.pendingDeferredColdReadingRestore = false
+                        self.appliedProvisionalInitialZoom = false
                     } else if !isSameDocumentUpdate {
                         self.appliedReadingSnapshotGeneration = nil
                         self.userInteractedReadingGeneration = nil
@@ -5339,22 +5445,12 @@ struct MarkdownWebView: NSViewRepresentable {
             let savedState = ReadingJourneyStore.shared.state(canonicalPath: canonicalPath)
             let savedObj = savedState?.object
             bindReadingIdentityEvaluatorForTesting?(docID, boundGeneration, savedObj)
-            // H32-04: Always pass `saved` (using NSNull() when no saved state exists) so
-            // WKWebView's `callAsyncJavaScript` never throws `ReferenceError: saved is not defined`,
-            // and require a `true` result for the same render generation before considering the
-            // renderer's reading identity bound.
+            // H32-04 & R62 H-F03: Always pass `saved` (using NSNull() when no saved state exists)
+            // and call `bindReadingDocumentIdentityWithResult` so Swift receives the renderer's
+            // exact position/zoom decision (including `preservedUserViewport`) and never runs a
+            // second plain `restoreReadingState` that undoes an early deliberate user scroll.
             inFlightLateCanonicalBind = (boundGeneration, canonicalPath)
-            let jsArgs: [String: Any] = [
-                "docId": docID,
-                "generation": boundGeneration,
-                "saved": savedObj ?? NSNull(),
-            ]
-            webView.callAsyncJavaScript(
-                "return window.bindReadingDocumentIdentity?.(docId, generation, saved) ?? false;",
-                arguments: jsArgs,
-                in: nil,
-                in: .page
-            ) { [weak self, weak webView] result in
+            let handleBindOutcome: (Result<Any, Error>) -> Void = { [weak self, weak webView] result in
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if self.inFlightLateCanonicalBind?.generation == boundGeneration
@@ -5370,11 +5466,27 @@ struct MarkdownWebView: NSViewRepresentable {
                         return
                     }
                     let bound: Bool
+                    let hadSavedState: Bool
+                    let preservedUserViewport: Bool
+                    let appliedZoom: Bool
                     switch result {
                     case .success(let value):
-                        bound = (value as? Bool) == true
+                        if let dict = value as? [String: Any] {
+                            bound = (dict["bound"] as? Bool) == true
+                            hadSavedState = (dict["hadSavedState"] as? Bool) ?? (savedObj != nil)
+                            preservedUserViewport = (dict["preservedUserViewport"] as? Bool) == true
+                            appliedZoom = (dict["appliedZoom"] as? Bool) == true
+                        } else {
+                            bound = (value as? Bool) == true
+                            hadSavedState = (savedObj != nil)
+                            preservedUserViewport = false
+                            appliedZoom = false
+                        }
                     case .failure(let error):
                         bound = false
+                        hadSavedState = false
+                        preservedUserViewport = false
+                        appliedZoom = false
                         os_log("Late reading identity bind failed: %{public}@", log: self.logger, type: .error, error.localizedDescription)
                     }
                     self.lastLateReadingIdentityBindResultForTesting = (boundGeneration, bound)
@@ -5385,7 +5497,26 @@ struct MarkdownWebView: NSViewRepresentable {
                         let claimedExplicitPosition = self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
                         if claimedExplicitPosition {
                             self.userInteractedReadingGeneration = boundGeneration
+                            self.appliedReadingSnapshotGeneration = boundGeneration
                             self.pendingDeferredColdReadingRestore = false
+                            self.appliedProvisionalInitialZoom = false
+                        } else if preservedUserViewport {
+                            // User already scrolled deliberately before canonical identity arrived:
+                            // preserve the user's viewport and do NOT issue a fallback restore.
+                            self.userInteractedReadingGeneration = boundGeneration
+                            self.appliedReadingSnapshotGeneration = boundGeneration
+                            self.pendingDeferredColdReadingRestore = false
+                        } else if hadSavedState {
+                            // The supplied snapshot was handled directly by `bindReadingDocumentIdentityWithResult`.
+                            self.appliedReadingSnapshotGeneration = boundGeneration
+                            self.pendingDeferredColdReadingRestore = false
+                            self.appliedProvisionalInitialZoom = false
+                            if appliedZoom, let zoom = savedState?.zoom {
+                                (webView as? NativeMagnifyingWebView)?.adoptRenderSnapshotZoom(
+                                    CGFloat(zoom),
+                                    capturedUserZoomRevision: self.renderStartUserZoomRevisionForReading
+                                )
+                            }
                         } else if self.pendingDeferredColdReadingRestore
                             || self.appliedReadingSnapshotGeneration != boundGeneration {
                             self.applyDeferredColdReadingSnapshotIfEligible()
@@ -5398,6 +5529,29 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                 }
             }
+            if let provider = bindReadingIdentityResultProviderForTesting,
+               let synthetic = provider(docID, boundGeneration, savedObj) {
+                handleBindOutcome(.success(synthetic))
+                return
+            }
+            let jsArgs: [String: Any] = [
+                "docId": docID,
+                "generation": boundGeneration,
+                "saved": savedObj ?? NSNull(),
+            ]
+            webView.callAsyncJavaScript(
+                """
+                if (typeof window.bindReadingDocumentIdentityWithResult === 'function') {
+                    return window.bindReadingDocumentIdentityWithResult(docId, generation, saved);
+                }
+                const bound = !!(window.bindReadingDocumentIdentity?.(docId, generation, saved));
+                return { bound, hadSavedState: !!saved, appliedPosition: false, preservedUserViewport: false, appliedZoom: false };
+                """,
+                arguments: jsArgs,
+                in: nil,
+                in: .page,
+                completionHandler: handleBindOutcome
+            )
         }
 
         private func dispatchNextThemeUpdate(in webView: WKWebView) {
@@ -5866,7 +6020,7 @@ struct MarkdownWebView: NSViewRepresentable {
         internal func configureColdOpenReadingStateForTesting(
             webView: NativeMagnifyingWebView,
             fileURL: URL,
-            canonicalPath: String,
+            canonicalPath: String?,
             appliedSnapshot: Bool = false
         ) -> String {
             let gen = errorRegistry.beginDocument()
@@ -5922,28 +6076,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     if !isWebViewLoaded {
                         isWebViewLoaded = true
                         if let webView = message.webView as? NativeMagnifyingWebView {
-                            // Never resolve symlinks synchronously on the main thread when the background
-                            // worker has not resolved `currentCanonicalFilePath` yet; the first render
-                            // adopts the worker-resolved snapshot zoom right on commit (H10-07).
-                            let savedSnapshot = currentCanonicalFilePath.flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) }
-                            if !hasAppliedInitialZoomReset {
-                                hasAppliedInitialZoomReset = true
-                                let initial = NativeMagnifyingWebView.initialReadingZoom(from: appearancePreferences)
-                                if let savedSnapshot {
-                                    // Adopt the saved reading snapshot's zoom so PDF export defaults match visual zoom (H9-08).
-                                    webView.adoptReadingZoom(CGFloat(savedSnapshot.zoom))
-                                } else {
-                                    webView.readingZoom = initial
-                                }
-                                os_log("🔵 Initial readingZoom restored to %.2f at rendererReady", log: logger, type: .debug, webView.readingZoom)
-                            } else if let savedSnapshot {
-                                webView.adoptReadingZoom(CGFloat(savedSnapshot.zoom))
-                            } else {
-                                // Re-sync current window zoom into freshly reloaded JS runtime after retryPreview / reload (H5-02).
-                                let currentZoom = webView.readingZoom
-                                webView.readingZoom = currentZoom
-                                os_log("🔵 Re-synced window readingZoom %.2f at rendererReady", log: logger, type: .debug, currentZoom)
-                            }
+                            applyInitialZoomAtRendererReady(in: webView)
                         }
                         flushPendingRender()
                         if pendingRenderRequest == nil, let webView = message.webView ?? currentWebView {

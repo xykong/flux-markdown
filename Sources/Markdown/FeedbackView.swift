@@ -1522,6 +1522,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         return try body()
     }
 
+    /// R62 H-F09: Distinguishes an active/timed-out recovery write from a completed recovery
+    /// write failure so quit/restart alerts never instruct the user to keep waiting when recovery
+    /// persistence has already failed.
+    struct RecoveryPersistenceFlushResult: Equatable {
+        let saved: Bool
+        let completedFailure: Bool
+    }
+
     // Thread-safe termination tracking covering BOTH failed-report payload spills AND durable
     // index commits per entry and index generation so resolving/dismissing the final failed save
     // clears its quit warning while independent unresolved entries stay blocked (H25-13, H26-16).
@@ -1531,7 +1539,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         var failedEntryIDs: Set<UUID> = []
         var failedIndexGeneration: UInt64? = nil
         var nextIndexGeneration: UInt64 = 0
-        var waiters: [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)] = []
+        var waiters: [(id: UUID, timer: DispatchSourceTimer, completion: (RecoveryPersistenceFlushResult) -> Void)] = []
 
         var hasFailureLocked: Bool {
             !failedEntryIDs.isEmpty || failedIndexGeneration != nil
@@ -1544,6 +1552,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         tracker.lock.lock()
         defer { tracker.lock.unlock() }
         return !tracker.activeTokens.isEmpty || tracker.hasFailureLocked
+    }
+
+    nonisolated var hasCompletedRecoveryPersistenceFailure: Bool {
+        let tracker = recoveryPersistenceTracker
+        tracker.lock.lock()
+        defer { tracker.lock.unlock() }
+        return tracker.activeTokens.isEmpty && tracker.hasFailureLocked
     }
 
     nonisolated func beginRecoveryPersistenceToken() -> UUID {
@@ -1605,7 +1620,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
         let isEmpty = tracker.activeTokens.isEmpty
         let ok = !tracker.hasFailureLocked
-        let waitersToRun: [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)]
+        let result = RecoveryPersistenceFlushResult(saved: ok, completedFailure: !ok)
+        let waitersToRun: [(id: UUID, timer: DispatchSourceTimer, completion: (RecoveryPersistenceFlushResult) -> Void)]
         if isEmpty {
             waitersToRun = tracker.waiters
             tracker.waiters.removeAll()
@@ -1615,7 +1631,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         tracker.lock.unlock()
         for waiter in waitersToRun {
             waiter.timer.cancel()
-            DispatchQueue.main.async { waiter.completion(ok) }
+            DispatchQueue.main.async { waiter.completion(result) }
         }
     }
 
@@ -1637,12 +1653,22 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     nonisolated func waitForPendingRecoveryPersistenceAsync(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
+        waitForPendingRecoveryPersistenceDetailedAsync(timeout: timeout) { res in
+            completion(res.saved)
+        }
+    }
+
+    nonisolated func waitForPendingRecoveryPersistenceDetailedAsync(
+        timeout: TimeInterval,
+        completion: @escaping (RecoveryPersistenceFlushResult) -> Void
+    ) {
         let tracker = recoveryPersistenceTracker
         tracker.lock.lock()
         if tracker.activeTokens.isEmpty {
             let ok = !tracker.hasFailureLocked
+            let result = RecoveryPersistenceFlushResult(saved: ok, completedFailure: !ok)
             tracker.lock.unlock()
-            DispatchQueue.main.async { completion(ok) }
+            DispatchQueue.main.async { completion(result) }
             return
         }
         let waiterID = UUID()
@@ -1654,7 +1680,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 let removed = tracker.waiters.remove(at: idx)
                 tracker.lock.unlock()
                 removed.timer.cancel()
-                DispatchQueue.main.async { removed.completion(false) }
+                DispatchQueue.main.async {
+                    removed.completion(RecoveryPersistenceFlushResult(saved: false, completedFailure: false))
+                }
             } else {
                 tracker.lock.unlock()
             }
@@ -4999,8 +5027,19 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         return false
     }
 
+    /// Optional test seam for injecting an isolated `UpdateDiagnostics` store during recovery
+    /// diagnostics regeneration (R62 H-F07).
+    internal var updateDiagnosticsForTesting: UpdateDiagnostics?
+
+    /// R62 H-F06: Pure UI predicate governing `Save Report Only…` / `Copy Report Only`.
+    /// Corrupted snapshots must expose only explicit salvage controls (`Save Incomplete Copy…` /
+    /// `Copy Incomplete Copy`) rather than report-only actions that always reject them.
+    static func shouldOfferReportOnlyRecoveryActions(for failedSave: FailedReportSave) -> Bool {
+        !failedSave.snapshotCorrupted && failedSave.needsMaterialReassembly && failedSave.materialReadFailed
+    }
+
     /// Generates fresh base diagnostics for `incidentID` after restoring a notes-only unsent draft
-    /// when diagnostics inclusion is enabled and no custom payload exists (H-20, F-10).
+    /// when diagnostics inclusion is enabled and no custom payload exists (H-20, F-10, R62 H-F07).
     func regenerateDiagnosticsIfNeededAfterRecovery(for incidentID: UUID, advanceContentRevision: Bool = false) {
         guard !isDiscardingDraft,
               trackingIncident.id == incidentID,
@@ -5012,18 +5051,24 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let shouldRefreshEnvAsync: Bool
         let capturedLang = AppearancePreference.shared.cachedUILanguage
         let capturedSettings = AppearancePreference.shared.cachedDiagnosticSettings
+        let updateDiag = updateDiagnosticsForTesting ?? UpdateDiagnostics.shared
+        var latestEnvironment = DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: capturedLang)
+        var latestUpdateSummary = updateDiag.cachedSummary()
+        func buildRecoveryBase(environment: [String: String], updateSummary: String) -> String {
+            let preference = AppearancePreference.shared
+            var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
+            if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
+            return FeedbackReport.markdown(
+                settings: capturedSettings,
+                environment: environment,
+                history: history
+            ) + updateSummary
+        }
         if let customGen = recoveredDiagnosticsGeneratorForTesting {
             base = customGen()
             shouldRefreshEnvAsync = false
         } else {
-            let preference = AppearancePreference.shared
-            var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
-            if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
-            base = FeedbackReport.markdown(
-                settings: capturedSettings,
-                environment: DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: capturedLang),
-                history: history
-            ) + UpdateDiagnostics.shared.summary()
+            base = buildRecoveryBase(environment: latestEnvironment, updateSummary: latestUpdateSummary)
             shouldRefreshEnvAsync = true
         }
         guard trackingIncident.id == incidentID,
@@ -5046,14 +5091,20 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             DiagnosticEnvironment.refreshAsync(languagePreference: capturedLang) { [weak self] refreshedEnv in
                 Task { @MainActor in
                     guard let self else { return }
-                    let preference = AppearancePreference.shared
-                    var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
-                    if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
-                    let refreshedBase = FeedbackReport.markdown(
-                        settings: capturedSettings,
-                        environment: refreshedEnv,
-                        history: history
-                    ) + UpdateDiagnostics.shared.summary()
+                    latestEnvironment = refreshedEnv
+                    let refreshedBase = buildRecoveryBase(environment: latestEnvironment, updateSummary: latestUpdateSummary)
+                    self.replaceAsyncGeneratedDiagnosticsIfUnedited(
+                        refreshedBase,
+                        expectingIncidentID: incidentID,
+                        generation: capturedDiagGen
+                    )
+                }
+            }
+            updateDiag.refreshSummaryAsync { [weak self] refreshedUpdate in
+                Task { @MainActor in
+                    guard let self, refreshedUpdate != latestUpdateSummary else { return }
+                    latestUpdateSummary = refreshedUpdate
+                    let refreshedBase = buildRecoveryBase(environment: latestEnvironment, updateSummary: latestUpdateSummary)
                     self.replaceAsyncGeneratedDiagnosticsIfUnedited(
                         refreshedBase,
                         expectingIncidentID: incidentID,
@@ -9587,7 +9638,7 @@ struct FeedbackView: View {
                                     }
                                     .disabled(draft.isDiscardingDraft)
                                 }
-                                if failedSave.needsMaterialReassembly && failedSave.materialReadFailed {
+                                if GeneralFeedbackDraftStore.shouldOfferReportOnlyRecoveryActions(for: failedSave) {
                                     Button(feedbackText("Save Report Only…")) {
                                         let panel = NSSavePanel()
                                         panel.nameFieldStringValue = failedSave.defaultFilename
@@ -9903,21 +9954,29 @@ struct FeedbackView: View {
         )
     }
 
-    /// Populates diagnostics immediately from cached in-memory preferences (ZERO synchronous disk
-    /// reads on main), refreshes shared preferences and Quick Look diagnostics asynchronously off-main,
-    /// and guards every late update against user edits or draft switches (H8-21, H9-38, R41 F-10).
+    /// Populates diagnostics immediately from cached in-memory preferences and cached update
+    /// history (ZERO synchronous disk/defaults reads on main), refreshes shared preferences,
+    /// update history, and Quick Look diagnostics asynchronously off-main, and guards every late
+    /// update against user edits or draft switches (H8-21, H9-38, R41 F-10, R62 H-F07).
     @MainActor
     static func refreshDraftDiagnosticsNonBlocking(
         draft: GeneralFeedbackDraftStore,
         preference: AppearancePreference,
         fileURL: URL? = nil,
+        updateDiagnostics: UpdateDiagnostics = .shared,
         quickLookSummaryProvider: @escaping @Sendable (URL?) -> String = { QuickLookRegistration.diagnosticSummary(fileURL: $0) }
     ) {
         preference.flushSharedPreferencesAsync { _ in }
         var latestSettings = preference.cachedDiagnosticSettings
         var latestLanguage = preference.cachedUILanguage
         var latestEnvironment = DiagnosticEnvironment.cachedOrFastSnapshot(languagePreference: latestLanguage)
-        func buildBase(settings: [String: Any], language: String, environment: [String: String]) -> String {
+        var latestUpdateSummary = updateDiagnostics.cachedSummary()
+        func buildBase(
+            settings: [String: Any],
+            language: String,
+            environment: [String: String],
+            updateSummary: String
+        ) -> String {
             var history = preference.history?.snapshot() ?? SettingsHistorySnapshot()
             if preference.history == nil { history.warning = "history-unavailable-or-incomplete" }
             var mergedEnv = environment
@@ -9926,19 +9985,44 @@ struct FeedbackView: View {
                 settings: settings,
                 environment: mergedEnv,
                 history: history
-            ) + UpdateDiagnostics.shared.summary()
+            ) + updateSummary
         }
         var currentBase = buildBase(
             settings: latestSettings,
             language: latestLanguage,
-            environment: latestEnvironment
+            environment: latestEnvironment,
+            updateSummary: latestUpdateSummary
         )
         var latestQLSummary: String? = nil
         let requestToken = draft.applyGeneratedDiagnostics(currentBase)
         DiagnosticEnvironment.refreshAsync(languagePreference: latestLanguage) { refreshedEnv in
             Task { @MainActor in
                 latestEnvironment = refreshedEnv
-                let nextBase = buildBase(settings: latestSettings, language: latestLanguage, environment: latestEnvironment)
+                let nextBase = buildBase(
+                    settings: latestSettings,
+                    language: latestLanguage,
+                    environment: latestEnvironment,
+                    updateSummary: latestUpdateSummary
+                )
+                currentBase = nextBase
+                let combined = nextBase + (latestQLSummary ?? "")
+                draft.replaceAsyncGeneratedDiagnosticsIfUnedited(
+                    combined,
+                    expectingIncidentID: requestToken.incidentID,
+                    generation: requestToken.generation
+                )
+            }
+        }
+        updateDiagnostics.refreshSummaryAsync { refreshedUpdate in
+            Task { @MainActor in
+                guard refreshedUpdate != latestUpdateSummary else { return }
+                latestUpdateSummary = refreshedUpdate
+                let nextBase = buildBase(
+                    settings: latestSettings,
+                    language: latestLanguage,
+                    environment: latestEnvironment,
+                    updateSummary: latestUpdateSummary
+                )
                 currentBase = nextBase
                 let combined = nextBase + (latestQLSummary ?? "")
                 draft.replaceAsyncGeneratedDiagnosticsIfUnedited(
@@ -9952,7 +10036,12 @@ struct FeedbackView: View {
             Task { @MainActor in
                 latestSettings = AppearancePreference.diagnosticSettings(from: refreshedSnap)
                 latestLanguage = AppearancePreference.validatedUILanguage(refreshedSnap["uiLanguage"] as? String)
-                let nextBase = buildBase(settings: latestSettings, language: latestLanguage, environment: latestEnvironment)
+                let nextBase = buildBase(
+                    settings: latestSettings,
+                    language: latestLanguage,
+                    environment: latestEnvironment,
+                    updateSummary: latestUpdateSummary
+                )
                 currentBase = nextBase
                 let combined = nextBase + (latestQLSummary ?? "")
                 draft.replaceAsyncGeneratedDiagnosticsIfUnedited(

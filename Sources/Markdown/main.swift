@@ -145,9 +145,13 @@ case .repairQuickLook(let editorStateJSON):
     exit(exitCode)
 
 case .quickLookDiagnostics:
+    // R62 H-F08: Propagate a shared 25s monotonic inner budget inside the 30s outer last-resort
+    // deadline so sequential `pluginkit` + `codesign` probes clamp to remaining time, reap children
+    // cleanly, and deliver structured diagnostics before the process timer expires.
+    let diagnosticsDeadline = ProcessInfo.processInfo.systemUptime + 25.0
     armCLIModeDeadline(seconds: 30.0, modeLabel: "quicklook-diagnostics")
     let lang = AppearancePreference.readOnlyUILanguage()
-    let summary = QuickLookRegistration.diagnosticSummary()
+    let summary = QuickLookRegistration.diagnosticSummary(deadlineUptime: diagnosticsDeadline)
     let exitCode = CLITerminalIO.deliverQuickLookDiagnosticsResult(
         summary: summary,
         languagePreference: lang

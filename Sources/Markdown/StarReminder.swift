@@ -22,7 +22,11 @@ final class StarReminderStore: ObservableObject {
     private var latestEncodedSnapshot: Data?
     private var pendingWriteSequence: UInt64 = 0
     private var completedWriteSequence: UInt64 = 0
-    private var flushWaiters: [(id: UUID, targetSeq: UInt64, completion: (Bool) -> Void)] = []
+    /// R62 H-F10: Tracks in-memory reading dates recorded while baseline hydration is still pending
+    /// (`loading` or `unknownAfterTimeout`) so quit flushing waits within its bounded deadline for
+    /// the baseline merge and resulting write instead of reporting immediate success at sequence 0.
+    private var hasUnmergedReadingDatesLocked: Bool = false
+    private var flushWaiters: [(id: UUID, targetSeq: UInt64, requiresMergeCompletion: Bool, completion: (Bool) -> Void)] = []
     private var baselineLoadState: BaselineLoadState
     private var initialLoadInFlight: Bool = false
     private var isInitialLoadPending: Bool { baselineLoadState != .loaded }
@@ -47,18 +51,21 @@ final class StarReminderStore: ObservableObject {
     }
     internal var writerForTesting: ((Data) -> Void)?
 
-    /// True while an asynchronous Star reminder preference write has not yet settled on `ioQueue` (R58 H-02).
+    /// True while an asynchronous Star reminder preference write OR an unmerged reading date
+    /// awaiting baseline hydration has not yet durably settled on `ioQueue` (R58 H-02, R62 H-F10).
     var hasPendingPersistence: Bool {
         persistenceLock.lock()
         defer { persistenceLock.unlock() }
-        return pendingWriteSequence > completedWriteSequence
+        return pendingWriteSequence > completedWriteSequence || hasUnmergedReadingDatesLocked
     }
 
-    /// Waits boundedly for all currently queued Star reminder writes to settle off-main before quit (R58 H-02, R59 H-F16).
+    /// Waits boundedly for all currently queued Star reminder writes (and any unmerged reading
+    /// dates awaiting initial baseline hydration) to settle off-main before quit (R58 H-02, R59 H-F16, R62 H-F10).
     func waitForPendingPersistenceAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
         persistenceLock.lock()
         let targetSeq = pendingWriteSequence
-        if completedWriteSequence >= targetSeq {
+        let needsMerge = hasUnmergedReadingDatesLocked
+        if !needsMerge && completedWriteSequence >= targetSeq {
             persistenceLock.unlock()
             DispatchQueue.main.async { completion(true) }
             return
@@ -82,7 +89,7 @@ final class StarReminderStore: ObservableObject {
             }
             DispatchQueue.main.async { completion(ok) }
         }
-        flushWaiters.append((id: waiterID, targetSeq: targetSeq, completion: finish))
+        flushWaiters.append((id: waiterID, targetSeq: targetSeq, requiresMergeCompletion: needsMerge, completion: finish))
         persistenceLock.unlock()
 
         let work = DispatchWorkItem { finish(false) }
@@ -152,16 +159,23 @@ final class StarReminderStore: ObservableObject {
                             merged.recordReading(at: d)
                         }
                         self.state = merged
-                        if self.hasExplicitLocalStopOrReenable || !self.localReadingDatesBeforeHydration.isEmpty {
-                            self.save()
+                        let shouldSaveMerged = self.hasExplicitLocalStopOrReenable || !self.localReadingDatesBeforeHydration.isEmpty
+                        self.hasExplicitLocalStopOrReenable = false
+                        self.pendingReenableTimestampBeforeHydration = nil
+                        self.pendingFinalStopReasonBeforeHydration = nil
+                        self.localReadingDatesBeforeHydration.removeAll()
+                        if shouldSaveMerged {
+                            self.save(completingPendingBaselineMerge: true)
+                        } else {
+                            self.clearPendingBaselineMergeWithoutSave()
                         }
                     } else {
-                        self.save()
+                        self.hasExplicitLocalStopOrReenable = false
+                        self.pendingReenableTimestampBeforeHydration = nil
+                        self.pendingFinalStopReasonBeforeHydration = nil
+                        self.localReadingDatesBeforeHydration.removeAll()
+                        self.save(completingPendingBaselineMerge: true)
                     }
-                    self.hasExplicitLocalStopOrReenable = false
-                    self.pendingReenableTimestampBeforeHydration = nil
-                    self.pendingFinalStopReasonBeforeHydration = nil
-                    self.localReadingDatesBeforeHydration.removeAll()
                 }
             }
         } else {
@@ -176,13 +190,43 @@ final class StarReminderStore: ObservableObject {
             object: nil, queue: .main) { [weak self] _ in self?.stop(.supportLinkOpened) }
     }
     deinit { if let observer { notificationCenter.removeObserver(observer) } }
-    private func save() {
-        guard let data = try? JSONEncoder().encode(state) else { return }
+    private func clearPendingBaselineMergeWithoutSave() {
+        var toNotify: [(Bool) -> Void] = []
+        persistenceLock.lock()
+        hasUnmergedReadingDatesLocked = false
+        var remaining: [(id: UUID, targetSeq: UInt64, requiresMergeCompletion: Bool, completion: (Bool) -> Void)] = []
+        for var waiter in flushWaiters {
+            waiter.requiresMergeCompletion = false
+            if completedWriteSequence >= waiter.targetSeq {
+                toNotify.append(waiter.completion)
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        flushWaiters = remaining
+        persistenceLock.unlock()
+        for cb in toNotify { cb(true) }
+    }
+
+    private func save(completingPendingBaselineMerge: Bool = false) {
+        guard let data = try? JSONEncoder().encode(state) else {
+            if completingPendingBaselineMerge {
+                clearPendingBaselineMergeWithoutSave()
+            }
+            return
+        }
         if let ioQueue {
             persistenceLock.lock()
             latestEncodedSnapshot = data
             pendingWriteSequence &+= 1
             let seq = pendingWriteSequence
+            if completingPendingBaselineMerge {
+                hasUnmergedReadingDatesLocked = false
+                for i in flushWaiters.indices where flushWaiters[i].requiresMergeCompletion {
+                    flushWaiters[i].targetSeq = max(flushWaiters[i].targetSeq, seq)
+                    flushWaiters[i].requiresMergeCompletion = false
+                }
+            }
             persistenceLock.unlock()
             let targetDefaults = defaults
             ioQueue.async { [weak self] in
@@ -206,9 +250,9 @@ final class StarReminderStore: ObservableObject {
                 if settledSeq > self.completedWriteSequence {
                     self.completedWriteSequence = settledSeq
                 }
-                var remaining: [(id: UUID, targetSeq: UInt64, completion: (Bool) -> Void)] = []
+                var remaining: [(id: UUID, targetSeq: UInt64, requiresMergeCompletion: Bool, completion: (Bool) -> Void)] = []
                 for waiter in self.flushWaiters {
-                    if self.completedWriteSequence >= waiter.targetSeq {
+                    if !waiter.requiresMergeCompletion && self.completedWriteSequence >= waiter.targetSeq {
                         toNotify.append(waiter.completion)
                     } else {
                         remaining.append(waiter)
@@ -223,6 +267,9 @@ final class StarReminderStore: ObservableObject {
                 writer(data)
             } else {
                 defaults.set(data, forKey: Self.key)
+            }
+            if completingPendingBaselineMerge {
+                clearPendingBaselineMergeWithoutSave()
             }
         }
     }
@@ -254,10 +301,14 @@ final class StarReminderStore: ObservableObject {
         readingSeconds += seconds
         if readingSeconds >= 30, state.lastReadingDate.map({ date > $0 }) ?? true {
             if isInitialLoadPending {
-                // R59 H-F07: Keep automatic reading progress strictly in-memory while baseline is
-                // loading or unknown after timeout so we NEVER overwrite a persisted opt-out,
-                // starred state, or cooldown on disk before the authoritative baseline settles.
+                // R59 H-F07 & R62 H-F10: Keep automatic reading progress strictly in-memory while
+                // baseline is loading or unknown after timeout so we NEVER overwrite a persisted
+                // opt-out, starred state, or cooldown on disk before the authoritative baseline
+                // settles, while marking the unmerged date pending for bounded quit flushing.
                 localReadingDatesBeforeHydration.append(now)
+                persistenceLock.lock()
+                hasUnmergedReadingDatesLocked = true
+                persistenceLock.unlock()
                 state.recordReading(at: now)
                 return
             }

@@ -158,7 +158,7 @@ struct ErrorIncident: Codable {
 
     static let allowedStages: Set<String> = [
         "preference-save", "diagnostic-history-save", "relaunch",
-        "quit-save", "quit-save-preferences", "quit-save-history", "quit-save-followup", "quit-save-telemetry", "quit-save-publication", "quit-save-quicklook-repair", "quit-save-history-clear", "quit-save-material-spill", "quit-save-multiple",
+        "quit-save", "quit-save-preferences", "quit-save-history", "quit-save-followup", "quit-save-telemetry", "quit-save-publication", "quit-save-recovery", "quit-save-quicklook-repair", "quit-save-history-clear", "quit-save-material-spill", "quit-save-multiple",
         "history-clear", "help-open", "promotion-claim",
         "usage-enable", "usage-disable", "usage-read",
         "signature-launch", "signature-timeout", "signature-invalid",
