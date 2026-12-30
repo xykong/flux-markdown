@@ -428,3 +428,5 @@
 "Reveal Preserved Copy" = "Reveal Preserved Copy";
 "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it.";
 "Another save changed the destination during export. The other saved file was preserved alongside it." = "Another save changed the destination during export. The other saved file was preserved alongside it.";
+"Preserved copy saved." = "Preserved copy saved.";
+"The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report." = "The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report.";

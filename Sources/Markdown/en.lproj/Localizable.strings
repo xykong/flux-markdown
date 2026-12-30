@@ -983,3 +983,5 @@
 "Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy." = "Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy.";
 "Use Current Version Only" = "Use Current Version Only";
 "Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable." = "Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable.";
+"Preserved copy saved." = "Preserved copy saved.";
+"The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report." = "The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report.";

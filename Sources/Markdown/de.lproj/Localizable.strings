@@ -983,3 +983,5 @@
 "Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy." = "Der zuvor gespeicherte Entwurf wurde nicht geladen. Der angezeigte Bericht ist möglicherweise unvollständig. Versuchen Sie erneut zu laden oder verwenden Sie diese Kopie weiter.";
 "Use Current Version Only" = "Nur aktuelle Version verwenden";
 "Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable." = "Mehrere gespeicherte Versionen dieses Entwurfs erfordern Ihre Auswahl. Wählen Sie „Entwürfe auflösen…“, um eine Version zu wählen oder beide zu behalten, oder starten Sie einen neuen Bericht und behalten Sie sie wiederherstellbar.";
+"Preserved copy saved." = "Gesicherte Kopie gespeichert.";
+"The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report." = "Die codierte Feedback-Anfrage überschreitet das Quick-Look-Übertragungslimit (16 KB). Kürze die Beschreibung oder kopiere den vollständigen Bericht.";

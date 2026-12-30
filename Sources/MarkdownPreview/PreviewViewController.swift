@@ -3696,6 +3696,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // an unrendered/failed preview never overwrites a saved reading position (Q9-19, Q14-15).
         let wasFollowing = followState.enabled
         let hadVisibleCommittedRender = hasCommittedUsableRenderForCurrentDocument && (webView?.isHidden == false)
+        let closingDocGen = documentGeneration
+        let hadPendingLegacyScrollWorkItem = (pendingLegacyScrollWorkItem != nil)
         documentGeneration += 1
         currentNoticeDocumentToken = nil
         lastSubmittedRenderingPreferences = nil
@@ -3792,7 +3794,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let legacyScrollKey: String? = (currentURLOriginallySymlink == true)
             ? (committedDocumentCanonicalPath ?? currentDocumentCanonicalPath)
             : currentURL?.path
-        if let url = currentURL, let scrollKey = legacyScrollKey, hadVisibleCommittedRender, !showsTailWindow, !committedShowsTailWindow, !wasFollowing, !followState.enabled {
+        // R62 Q-F06: Do not overwrite an unhydrated or still-pending legacy scroll offset with 0
+        // when closing an untouched preview before local preferences or reading history settle.
+        let canPersistLegacyScroll = (userInteractedReadingDocGen == closingDocGen)
+            || (appearancePreferences.hasHydratedLocalScrollPositions
+                && !ReadingJourneyStore.shared.isAwaitingInitialDiskHydration
+                && legacyScrollFallbackResolvedDocGen == closingDocGen
+                && !hadPendingLegacyScrollWorkItem)
+        if let url = currentURL, let scrollKey = legacyScrollKey, hadVisibleCommittedRender, canPersistLegacyScroll, !showsTailWindow, !committedShowsTailWindow, !wasFollowing, !followState.enabled {
             let log = self.logger
             let preferences = self.appearancePreferences
             let saveGate = self.legacyScrollSaveGate
@@ -4377,6 +4386,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if pendingLegacyScrollWorkItem != nil {
             return true
         }
+        // R62 Q-F02 & Q-F06: Suppress automatic top-of-page saves until both ReadingJourney
+        // disk hydration and deferred local scroll defaults settle.
+        if ReadingJourneyStore.shared.isAwaitingInitialDiskHydration
+            || !appearancePreferences.hasHydratedLocalScrollPositions {
+            return true
+        }
         guard let key = legacyScrollLookupKey(canonicalPath: canonicalPath),
               let savedY = appearancePreferences.getScrollPosition(for: key),
               savedY > 0 else {
@@ -4431,12 +4446,28 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
             }
         }
+
+        // R62 Q-F06: Once deferred local scroll positions hydrate on an untouched committed render,
+        // re-evaluate initial legacy scroll restoration cleanly.
+        if isWebViewLoaded,
+           hasCommittedUsableRenderForCurrentDocument,
+           let activeWebView = webView {
+            resolveInitialReadingPositionAfterCommit(
+                forDocGen: documentGeneration,
+                renderVersion: renderVersion.current,
+                url: currentURL,
+                canonicalPath: committedDocumentCanonicalPath ?? currentDocumentCanonicalPath,
+                webView: activeWebView,
+                feedbackGeneration: errorRegistry.scope.uuidString
+            )
+        }
     }
 
     @objc private func readingJourneyDidChange(_ notification: Notification) {
-        // R54 Q-03 & R60 Q-F01: If deferred ReadingJourneyStore hydration finishes during
+        // R54 Q-03, R60 Q-F01 & R62 Q-F02: If deferred ReadingJourneyStore hydration finishes during
         // preparation (before DOM commit), remember the pending restore so it applies right as the
-        // render commits; if already committed, restore once unless the user interacted/zoomed.
+        // render commits; if already committed, restore semantic state first, or fall back to legacy
+        // scroll once disk hydration settles with no semantic snapshot for this path.
         guard !showsTailWindow,
               !followState.enabled,
               appliedReadingSnapshotDocGen != documentGeneration,
@@ -4448,6 +4479,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         applyDeferredReadingSnapshotIfEligible()
+        if appliedReadingSnapshotDocGen != documentGeneration,
+           !ReadingJourneyStore.shared.isAwaitingInitialDiskHydration,
+           let activeWebView = webView {
+            resolveInitialReadingPositionAfterCommit(
+                forDocGen: documentGeneration,
+                renderVersion: renderVersion.current,
+                url: currentURL,
+                canonicalPath: committedDocumentCanonicalPath ?? currentDocumentCanonicalPath,
+                webView: activeWebView,
+                feedbackGeneration: errorRegistry.scope.uuidString
+            )
+        }
     }
 
     private func applyDeferredReadingSnapshotIfEligible() {
@@ -4466,6 +4509,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         cancelPendingLegacyScrollFallback()
         appliedReadingSnapshotDocGen = documentGeneration
+        legacyScrollFallbackResolvedDocGen = documentGeneration
         pendingDeferredReadingRestoreDocGen = -1
         let capturedZoomRev = renderStartUserZoomRevisionForReading
         if let hook = readingRestoreAppliedForTesting {
@@ -4480,6 +4524,114 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             )
             activeWebView.adoptRenderSnapshotZoom(CGFloat(snapshot.zoom), capturedUserZoomRevision: capturedZoomRev)
         }
+    }
+
+    /// R62 Q-F02, Q-F05, Q-F06 & Q-F07: Shared initial-position and legacy-scroll resolver invoked
+    /// on BOTH Preview and Source commits and on deferred store hydration. Waits for both
+    /// ReadingJourney disk hydration and local scroll-defaults hydration, then restores via the
+    /// renderer's generation- and interaction-guarded `restoreLegacyScrollOffset` so programmatic
+    /// legacy jumps stay automatic and never undo an early real user scroll.
+    private func resolveInitialReadingPositionAfterCommit(
+        forDocGen capturedDocGen: Int,
+        renderVersion capturedRenderVersion: Int,
+        url capturedURL: URL?,
+        canonicalPath resolvedCanonicalPath: String?,
+        webView currentWebView: WKWebView,
+        feedbackGeneration: String
+    ) {
+        guard self.webView === currentWebView,
+              self.documentGeneration == capturedDocGen,
+              self.renderVersion.isCurrent(capturedRenderVersion),
+              self.currentURL == capturedURL else {
+            return
+        }
+        cancelPendingLegacyScrollFallback()
+        if scrollToTopAfterRender {
+            scrollToTopAfterRender = false
+            legacyScrollFallbackResolvedDocGen = capturedDocGen
+            currentWebView.callAsyncJavaScript(
+                "if (typeof window.restoreLegacyScrollOffset === 'function') { window.restoreLegacyScrollOffset(0, gen, { force: true }); } else { window.scrollTo({ top: 0, behavior: 'auto' }); }",
+                arguments: ["gen": feedbackGeneration],
+                in: nil,
+                in: .page,
+                completionHandler: nil
+            )
+            return
+        }
+        guard !followState.enabled,
+              !showsTailWindow,
+              !committedShowsTailWindow,
+              appliedReadingSnapshotDocGen != capturedDocGen,
+              userInteractedReadingDocGen != capturedDocGen,
+              legacyScrollFallbackResolvedDocGen != capturedDocGen else {
+            return
+        }
+        let effectivePath = resolvedCanonicalPath ?? committedDocumentCanonicalPath ?? currentDocumentCanonicalPath
+        // Q-F02: Wait for ReadingJourney disk hydration before falling back to legacy scroll offsets.
+        if ReadingJourneyStore.shared.isAwaitingInitialDiskHydration {
+            pendingDeferredReadingRestoreDocGen = capturedDocGen
+            return
+        }
+        if let effectivePath, ReadingJourneyStore.shared.state(canonicalPath: effectivePath) != nil {
+            applyDeferredReadingSnapshotIfEligible()
+            return
+        }
+        // Q-F06: Wait for deferred local scroll defaults to hydrate before treating empty cache as absence.
+        if !appearancePreferences.hasHydratedLocalScrollPositions {
+            return
+        }
+        guard let url = currentURL,
+              let legacyScrollKey = legacyScrollLookupKey(canonicalPath: effectivePath),
+              let savedScrollY = appearancePreferences.getScrollPosition(for: legacyScrollKey),
+              savedScrollY > 0 else {
+            legacyScrollFallbackResolvedDocGen = capturedDocGen
+            return
+        }
+        let work = DispatchWorkItem { [weak self, weak currentWebView] in
+            guard let self else { return }
+            self.pendingLegacyScrollWorkItem = nil
+            guard let currentWebView, self.webView === currentWebView,
+                  self.documentGeneration == capturedDocGen,
+                  self.renderVersion.isCurrent(capturedRenderVersion),
+                  self.currentURL == capturedURL,
+                  !self.followState.enabled,
+                  !self.showsTailWindow,
+                  !self.committedShowsTailWindow,
+                  self.appliedReadingSnapshotDocGen != capturedDocGen,
+                  self.userInteractedReadingDocGen != capturedDocGen,
+                  !ReadingJourneyStore.shared.isAwaitingInitialDiskHydration,
+                  ((resolvedCanonicalPath ?? self.committedDocumentCanonicalPath ?? self.currentDocumentCanonicalPath).flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) } == nil) else { return }
+            self.legacyScrollFallbackResolvedDocGen = capturedDocGen
+            if let hook = self.legacyScrollAppliedForTesting {
+                hook(savedScrollY)
+                return
+            }
+            currentWebView.callAsyncJavaScript(
+                "if (typeof window.restoreLegacyScrollOffset === 'function') { return window.restoreLegacyScrollOffset(offset, gen); } window.scrollTo({ top: offset, behavior: 'auto' }); return { applied: true, skippedUserInput: false };",
+                arguments: ["offset": savedScrollY, "gen": feedbackGeneration],
+                in: nil,
+                in: .page
+            ) { [weak self] outcome in
+                guard let self else { return }
+                switch outcome {
+                case .success(let value):
+                    if let dict = value as? [String: Any], (dict["skippedUserInput"] as? Bool) == true {
+                        if self.documentGeneration == capturedDocGen {
+                            self.userInteractedReadingDocGen = capturedDocGen
+                        }
+                        return
+                    }
+                    os_log("📊 [resolveInitialReadingPositionAfterCommit] Restored scroll position: %.0f for %{private}@",
+                           log: self.logger, type: .debug, savedScrollY, url.lastPathComponent)
+                case .failure(let error):
+                    let nsError = error as NSError
+                    os_log("🔴 [resolveInitialReadingPositionAfterCommit] Failed to restore scroll position (domain=%{public}@ code=%ld)",
+                           log: self.logger, type: .error, nsError.domain, nsError.code)
+                }
+            }
+        }
+        pendingLegacyScrollWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
     }
 
     /// 调用 JS window.updateTheme()，不重新渲染文档（避免 DOM 重建）
@@ -4916,12 +5068,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if let canonicalPath, !showsTailWindow && !followState.enabled {
             sourceOptionsObject.merge(ReadingJourneyBridge.options(canonicalPath: canonicalPath)) { _, new in new }
         }
+        let capturedZoomRevForSnapshot = activeWebView.userZoomRevision
+        let submittedSnapshotZoom: Double? = (sourceOptionsObject["readingState"] as? [String: Any])?["zoom"] as? Double
         if sourceOptionsObject["readingState"] != nil {
             appliedReadingSnapshotDocGen = capturedDocGen
+            legacyScrollFallbackResolvedDocGen = capturedDocGen
             pendingDeferredReadingRestoreDocGen = -1
             cancelPendingLegacyScrollFallback()
         } else {
-            renderStartUserZoomRevisionForReading = webView?.userZoomRevision ?? 0
+            renderStartUserZoomRevisionForReading = capturedZoomRevForSnapshot
             // Pass validated Quick Look global/current zoom directly in render options so
             // `beginReadingRender` cancelling an unexecuted RAF never drops zoom back to 100% (Q15-06).
             let desiredZoomCG = pendingZoomToApplyAfterHandshake
@@ -4960,8 +5115,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 var status = statusObj && typeof statusObj.status === 'string' ? statusObj.status : 'unverified';
                 var statusGen = statusObj && typeof statusObj.documentGeneration === 'string' ? statusObj.documentGeneration : null;
                 var statusVer = statusObj && typeof statusObj.renderVersion === 'number' ? statusObj.renderVersion : null;
+                var readingZoom = statusObj && typeof statusObj.readingZoom === 'number' ? statusObj.readingZoom : (typeof window.getReadingZoom === 'function' ? window.getReadingZoom() : null);
                 var genMatches = (statusGen === '\(feedbackGeneration)') && (statusVer === \(usageRenderVersion));
-                return { ok: status === 'completed' && genMatches, status: genMatches ? status : 'superseded', documentGeneration: statusGen, renderVersion: statusVer };
+                return { ok: status === 'completed' && genMatches, status: genMatches ? status : 'superseded', documentGeneration: statusGen, renderVersion: statusVer, readingZoom: readingZoom };
             } catch(e) {
                 return { ok: false, status: 'failed' };
             }
@@ -4974,8 +5130,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             const status = statusObj && typeof statusObj.status === 'string' ? statusObj.status : 'unverified';
             const statusGen = statusObj && typeof statusObj.documentGeneration === 'string' ? statusObj.documentGeneration : null;
             const statusVer = statusObj && typeof statusObj.renderVersion === 'number' ? statusObj.renderVersion : null;
+            const readingZoom = statusObj && typeof statusObj.readingZoom === 'number' ? statusObj.readingZoom : (typeof window.getReadingZoom === 'function' ? window.getReadingZoom() : null);
             const genMatches = (statusGen === '\(feedbackGeneration)') && (statusVer === \(usageRenderVersion));
-            return { ok: status === 'completed' && genMatches, status: genMatches ? status : 'superseded', documentGeneration: statusGen, renderVersion: statusVer };
+            return { ok: status === 'completed' && genMatches, status: genMatches ? status : 'superseded', documentGeneration: statusGen, renderVersion: statusVer, readingZoom: readingZoom };
         } catch(e) {
             return { ok: false, status: 'failed' };
         }
@@ -5035,11 +5192,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 sourceOwner.settle(.cancelled)
                 return
             }
-            if self.scrollToTopAfterRender {
-                self.scrollToTopAfterRender = false
-                activeWebView.evaluateJavaScript("window.scrollTo({ top: 0, behavior: 'auto' });", completionHandler: nil)
-            }
             if let innerError = innerError {
+                self.scrollToTopAfterRender = false
                 let nsError = innerError as NSError
                 os_log("🔴 JS Execution Error (renderSource domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
                 self.usageReady = false
@@ -5104,12 +5258,31 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                     self.hasCommittedUsableRenderForCurrentDocument = true
                     self.commitDOMGeneration(feedbackGeneration)
-                    // R61 Q-F03: Apply any deferred ReadingJourney snapshot in Source View just
-                    // like Preview completion when history hydrated before commit.
+                    // R62 Q-F04: Adopt the renderer's effective zoom (including snapshot zoom
+                    // passed inline in render options) so the first pinch starts from it.
+                    let effectiveSourceZoom = (statusDict?["readingZoom"] as? NSNumber)?.doubleValue
+                        ?? ((statusDict?["status"] as? [String: Any])?["readingZoom"] as? NSNumber)?.doubleValue
+                        ?? submittedSnapshotZoom
+                    if let effectiveSourceZoom, effectiveSourceZoom.isFinite, effectiveSourceZoom > 0 {
+                        activeWebView.adoptRenderSnapshotZoom(
+                            CGFloat(effectiveSourceZoom),
+                            capturedUserZoomRevision: capturedZoomRevForSnapshot
+                        )
+                    }
+                    // R61 Q-F03 & R62 Q-F07: Apply deferred semantic snapshot OR legacy scroll
+                    // fallback on initial Source View commit just like Preview completion.
                     if self.pendingDeferredReadingRestoreDocGen == capturedDocGen
                         || self.appliedReadingSnapshotDocGen != capturedDocGen {
                         self.applyDeferredReadingSnapshotIfEligible()
                     }
+                    self.resolveInitialReadingPositionAfterCommit(
+                        forDocGen: capturedDocGen,
+                        renderVersion: usageRenderVersion,
+                        url: sourceURL,
+                        canonicalPath: canonicalPath,
+                        webView: activeWebView,
+                        feedbackGeneration: feedbackGeneration
+                    )
                     activeWebView.isHidden = false
                     self.removeResolvedRenderNotices()
                     self.refreshLimitRecovery()
@@ -6760,12 +6933,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                let latestSnapshot = ReadingJourneyStore.shared.state(canonicalPath: latestPath) {
                 finalOptions["readingState"] = latestSnapshot.object
             }
+            let capturedZoomRevForSnapshot = currentWebView.userZoomRevision
+            let submittedSnapshotZoom: Double? = (finalOptions["readingState"] as? [String: Any])?["zoom"] as? Double
             if finalOptions["readingState"] != nil {
                 self.appliedReadingSnapshotDocGen = capturedDocGen
+                self.legacyScrollFallbackResolvedDocGen = capturedDocGen
                 self.pendingDeferredReadingRestoreDocGen = -1
                 self.cancelPendingLegacyScrollFallback()
             } else {
-                self.renderStartUserZoomRevisionForReading = currentWebView.userZoomRevision
+                self.renderStartUserZoomRevisionForReading = capturedZoomRevForSnapshot
                 // Forward Quick Look's validated zoom in render options so a fresh document render
                 // cancelling a queued RAF never drops saved zoom back to 100% (Q15-06).
                 let desiredZoomCG = self.pendingZoomToApplyAfterHandshake
@@ -7115,6 +7291,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     currentWebView.isHidden = false
                     self.hasCommittedUsableRenderForCurrentDocument = true
                     self.commitDOMGeneration(feedbackGeneration, renderVersion: capturedRenderVersion)
+                    // R62 Q-F04: Adopt the renderer's effective zoom (including snapshot zoom
+                    // submitted inline in render options) so the first pinch never shrinks back
+                    // to the global default zoom.
+                    let effectivePreviewZoom = (statusObj?["readingZoom"] as? NSNumber)?.doubleValue
+                        ?? (envelope?["readingZoom"] as? NSNumber)?.doubleValue
+                        ?? submittedSnapshotZoom
+                    if let effectivePreviewZoom, effectivePreviewZoom.isFinite, effectivePreviewZoom > 0 {
+                        currentWebView.adoptRenderSnapshotZoom(
+                            CGFloat(effectivePreviewZoom),
+                            capturedUserZoomRevision: capturedZoomRevForSnapshot
+                        )
+                    }
                     if self.pendingDeferredReadingRestoreDocGen == capturedDocGen
                         || self.appliedReadingSnapshotDocGen != capturedDocGen {
                         self.applyDeferredReadingSnapshotIfEligible()
@@ -7228,57 +7416,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     self.flushPendingPreferenceReRenderIfNeeded(forDocGen: capturedDocGen)
                 }
                 
-                self.cancelPendingLegacyScrollFallback()
-                if self.scrollToTopAfterRender {
-                    self.scrollToTopAfterRender = false
-                    self.legacyScrollFallbackResolvedDocGen = capturedDocGen
-                    currentWebView.evaluateJavaScript("window.scrollTo({ top: 0, behavior: 'auto' });", completionHandler: nil)
-                } else if !self.followState.enabled,
-                   self.appliedReadingSnapshotDocGen != capturedDocGen,
-                   self.userInteractedReadingDocGen != capturedDocGen,
-                   self.legacyScrollFallbackResolvedDocGen != capturedDocGen,
-                   let url = self.currentURL,
-                   let legacyScrollKey = self.legacyScrollLookupKey(canonicalPath: resolvedCanonicalPath),
-                   let savedScrollY = self.appearancePreferences.getScrollPosition(for: legacyScrollKey),
-                   savedScrollY > 0,
-                   ((resolvedCanonicalPath ?? self.committedDocumentCanonicalPath ?? self.currentDocumentCanonicalPath).flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) } == nil) {
-                    // R60 Q-F02 & R61 Q-F04: Track the delayed legacy scroll in a cancellable work
-                    // item and suppress automatic zero-position saves until the fallback resolves
-                    // so a first-render automatic save cannot preempt the legacy scroll offset.
-                    let work = DispatchWorkItem { [weak self, weak currentWebView] in
-                        guard let self else { return }
-                        self.pendingLegacyScrollWorkItem = nil
-                        guard let currentWebView, self.webView === currentWebView,
-                              self.documentGeneration == capturedDocGen,
-                              self.renderVersion.isCurrent(capturedRenderVersion),
-                              self.currentURL == capturedURL,
-                              !self.followState.enabled,
-                              self.appliedReadingSnapshotDocGen != capturedDocGen,
-                              self.userInteractedReadingDocGen != capturedDocGen,
-                              ((resolvedCanonicalPath ?? self.committedDocumentCanonicalPath ?? self.currentDocumentCanonicalPath).flatMap { ReadingJourneyStore.shared.state(canonicalPath: $0) } == nil) else { return }
-                        self.legacyScrollFallbackResolvedDocGen = capturedDocGen
-                        if let hook = self.legacyScrollAppliedForTesting {
-                            hook(savedScrollY)
-                            return
-                        }
-                        let scrollJS = "window.scrollTo({ top: \(savedScrollY), behavior: 'auto' });"
-                        currentWebView.evaluateJavaScript(scrollJS) { [weak self] _, error in
-                            guard let self else { return }
-                            if error == nil {
-                                os_log("📊 [renderPendingMarkdown] Restored scroll position: %.0f for %{private}@",
-                                       log: self.logger, type: .debug, savedScrollY, url.lastPathComponent)
-                            } else {
-                                let nsError = error! as NSError
-                                os_log("🔴 [renderPendingMarkdown] Failed to restore scroll position (domain=%{public}@ code=%ld)",
-                                       log: self.logger, type: .error, nsError.domain, nsError.code)
-                            }
-                        }
-                    }
-                    self.pendingLegacyScrollWorkItem = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
-                } else {
-                    self.legacyScrollFallbackResolvedDocGen = capturedDocGen
-                }
+                self.resolveInitialReadingPositionAfterCommit(
+                    forDocGen: capturedDocGen,
+                    renderVersion: capturedRenderVersion,
+                    url: capturedURL,
+                    canonicalPath: resolvedCanonicalPath,
+                    webView: currentWebView,
+                    feedbackGeneration: feedbackGeneration
+                )
             }
             // Arm bounded post-handshake render deadline on `renderOwner` via a controller method
             // so neither `RenderSubmissionOwner` nor the probe closure holds a strong reference
@@ -10565,6 +10710,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal func currentAllNoticesForTesting() -> [IncidentNotice] {
         view.subviews.compactMap { $0 as? IncidentNotice }
     }
+
+    internal var legacyScrollFallbackResolvedDocGenForTesting: Int { legacyScrollFallbackResolvedDocGen }
 
     internal func triggerPreviewRenderForTesting(completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
         renderPendingMarkdown(completion: completion)

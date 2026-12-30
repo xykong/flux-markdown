@@ -154,6 +154,8 @@ public class AppearancePreference: ObservableObject {
     internal var hostWindowFrameWriterForTesting: ((CGRect?) -> Bool)?
     /// Optional test seam for local UserDefaults synchronize during lifecycle flush (R56 P2-01).
     internal var localStoreSynchronizeForTesting: (() -> Bool)?
+    /// Optional test seam paused between registering local sync obligation and publishing frame completion (R62 Q-F09).
+    internal var afterFrameSyncRegisteredBeforePublishForTesting: (() -> Void)?
 
     @discardableResult
     private func persistHostWindowFrame(expectedSeq: UInt64?) -> (saved: Bool, wroteLocalStore: Bool) {
@@ -188,6 +190,15 @@ public class AppearancePreference: ObservableObject {
         }
 
         if saved {
+            // R62 Q-F09: Register the local-store synchronization obligation BEFORE publishing
+            // frame write completion so `hasPendingLocalPreferenceWrites` and
+            // `flushLocalPreferencesAsync` never observe an intermediate clean gap.
+            if wroteLocalStore {
+                localPrefsLock.lock()
+                localStoreSyncPendingSeq &+= 1
+                localPrefsLock.unlock()
+                afterFrameSyncRegisteredBeforePublishForTesting?()
+            }
             hostWindowFrameLock.lock()
             if hostWindowFramePersistedSeq < currentSeq {
                 hostWindowFramePersistedSeq = currentSeq
@@ -196,11 +207,6 @@ public class AppearancePreference: ObservableObject {
                 pendingHostWindowFrameWorkItem = nil
             }
             hostWindowFrameLock.unlock()
-            if wroteLocalStore {
-                localPrefsLock.lock()
-                localStoreSyncPendingSeq &+= 1
-                localPrefsLock.unlock()
-            }
         } else {
             recordSyncOutcome(false)
         }
@@ -1608,9 +1614,28 @@ public class AppearancePreference: ObservableObject {
         return true
     }
 
+    /// True once deferred local `UserDefaults` scroll positions have finished hydrating (or
+    /// immediately when `deferLocalStoreIO == false`) so callers can distinguish genuine absence
+    /// from an unhydrated empty cache (R62 Q-F06).
+    public var hasHydratedLocalScrollPositions: Bool {
+        if !deferLocalStoreIO { return true }
+        localPrefsLock.lock()
+        defer { localPrefsLock.unlock() }
+        return hasHydratedScrollPositionsFromDefaults
+    }
+
+    /// True once deferred local `UserDefaults` zoom preference has hydrated (or immediately when
+    /// `deferLocalStoreIO == false`) so untouched windows can adopt late-arriving saved zoom (R62 H-F04).
+    public var hasHydratedLocalZoomLevel: Bool {
+        if !deferLocalStoreIO { return true }
+        localPrefsLock.lock()
+        defer { localPrefsLock.unlock() }
+        return hasCachedZoomLevel
+    }
+
     /// Force-flush shared preferences, deferred local preferences, and diagnostic history under ONE
     /// shared deadline, returning separate outcomes so an unreadable future-schema history file never
-    /// falsely fails a successful preference save on relaunch or quit (Q10-05, H10-19, Q11-07, R56 P2-01).
+    /// falsely fails a successful preference save on relaunch or quit (Q10-05, H10-19, Q11-07, R56 P2-01, R62 Q-F03).
     public func flushSharedPreferencesDetailedAsync(
         timeout: TimeInterval? = nil,
         completion: @escaping (SharedPreferenceFlushResult) -> Void
@@ -1623,6 +1648,12 @@ public class AppearancePreference: ObservableObject {
         var confirmedPreferencesSaved: Bool? = nil
         var outerTimer: DispatchSourceTimer?
         let historyUnreadableAtStart = history?.isUnreadableExistingFile ?? false
+
+        func isSettled() -> Bool {
+            settleLock.lock()
+            defer { settleLock.unlock() }
+            return settled
+        }
 
         func finishOnce(_ result: SharedPreferenceFlushResult) {
             settleLock.lock()
@@ -1655,65 +1686,150 @@ public class AppearancePreference: ObservableObject {
             timer.resume()
         }
 
-        sharedStore.synchronizeAsync(timeout: timeout) { [weak self] saved in
-            guard let self else {
-                finishOnce(SharedPreferenceFlushResult(preferencesSaved: false, historySaved: false, historyUnreadableOnDisk: historyUnreadableAtStart))
-                return
-            }
+        func remainingBudget() -> TimeInterval? {
+            guard let deadlineUptime else { return nil }
+            return deadlineUptime - ProcessInfo.processInfo.systemUptime
+        }
 
-            let remainingForLocal: TimeInterval?
-            if let deadlineUptime {
-                let left = deadlineUptime - ProcessInfo.processInfo.systemUptime
-                if left <= 0 {
-                    let combined = saved && !self.hasPendingLocalPreferenceWrites
-                    settleLock.lock()
-                    confirmedPreferencesSaved = combined
-                    settleLock.unlock()
-                    self.recordSyncOutcome(combined)
-                    let unreadable = self.history?.isUnreadableExistingFile ?? historyUnreadableAtStart
-                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: combined, historySaved: false, historyUnreadableOnDisk: unreadable))
-                    return
-                }
-                remainingForLocal = left
-            } else {
-                remainingForLocal = nil
-            }
-
-            self.flushLocalPreferencesAsync(timeout: remainingForLocal) { [weak self] localOK in
-                guard let self else {
-                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: false, historySaved: false, historyUnreadableOnDisk: historyUnreadableAtStart))
-                    return
-                }
-                let combinedPrefsSaved = saved && localOK
-                settleLock.lock()
-                confirmedPreferencesSaved = combinedPrefsSaved
-                settleLock.unlock()
-                self.recordSyncOutcome(combinedPrefsSaved)
-
-                guard let history = self.history else {
-                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: combinedPrefsSaved, historySaved: true, historyUnreadableOnDisk: false))
-                    return
-                }
-                let remainingForHistory: TimeInterval?
-                if let deadlineUptime {
-                    let left = deadlineUptime - ProcessInfo.processInfo.systemUptime
-                    if left <= 0 {
-                        finishOnce(SharedPreferenceFlushResult(preferencesSaved: combinedPrefsSaved, historySaved: false, historyUnreadableOnDisk: history.isUnreadableExistingFile))
+        // R62 Q-F03: Drain late main-thread preference edits that arrived while an earlier
+        // `synchronizeAsync` write was in flight so a flush never acknowledges revision A as
+        // saved while a newer revision B remains dirty behind the 300ms debounce timer.
+        func drainSharedAndLocalPreferences(pass: Int) {
+            guard !isSettled() else { return }
+            let runPassOnMain: () -> Void = { [weak self] in
+                guard let self, !isSettled() else { return }
+                self.pendingSyncWorkItem?.cancel()
+                self.pendingSyncWorkItem = nil
+                let sharedTimeout: TimeInterval?
+                if let left = remainingBudget() {
+                    if left <= 0.01 {
+                        let clean = !self.hasPendingPreferencePlistWrites && !self.hasPendingLocalPreferenceWrites
+                        settleLock.lock()
+                        confirmedPreferencesSaved = clean
+                        settleLock.unlock()
+                        self.recordSyncOutcome(clean)
+                        let unreadable = self.history?.isUnreadableExistingFile ?? historyUnreadableAtStart
+                        finishOnce(SharedPreferenceFlushResult(preferencesSaved: clean, historySaved: false, historyUnreadableOnDisk: unreadable))
                         return
                     }
-                    remainingForHistory = left
+                    sharedTimeout = left
                 } else {
-                    remainingForHistory = nil
+                    sharedTimeout = nil
                 }
-                history.flushAsync(timeout: remainingForHistory) { historyOK in
-                    finishOnce(SharedPreferenceFlushResult(
-                        preferencesSaved: combinedPrefsSaved,
-                        historySaved: historyOK,
-                        historyUnreadableOnDisk: history.isUnreadableExistingFile
-                    ))
+
+                self.sharedStore.synchronizeAsync(timeout: sharedTimeout) { [weak self] saved in
+                    guard let self, !isSettled() else { return }
+                    DispatchQueue.main.async {
+                        guard !isSettled() else { return }
+                        if saved && self.hasPendingPreferencePlistWrites {
+                            if pass < 16 {
+                                if let left = remainingBudget(), left <= 0.02 {
+                                    settleLock.lock()
+                                    confirmedPreferencesSaved = false
+                                    settleLock.unlock()
+                                    self.recordSyncOutcome(false)
+                                    let unreadable = self.history?.isUnreadableExistingFile ?? historyUnreadableAtStart
+                                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: false, historySaved: false, historyUnreadableOnDisk: unreadable))
+                                } else {
+                                    drainSharedAndLocalPreferences(pass: pass + 1)
+                                }
+                                return
+                            }
+                        }
+
+                        let remainingForLocal: TimeInterval?
+                        if let left = remainingBudget() {
+                            if left <= 0 {
+                                let combined = saved && !self.hasPendingPreferencePlistWrites && !self.hasPendingLocalPreferenceWrites
+                                settleLock.lock()
+                                confirmedPreferencesSaved = combined
+                                settleLock.unlock()
+                                self.recordSyncOutcome(combined)
+                                let unreadable = self.history?.isUnreadableExistingFile ?? historyUnreadableAtStart
+                                finishOnce(SharedPreferenceFlushResult(preferencesSaved: combined, historySaved: false, historyUnreadableOnDisk: unreadable))
+                                return
+                            }
+                            remainingForLocal = left
+                        } else {
+                            remainingForLocal = nil
+                        }
+
+                        self.flushLocalPreferencesAsync(timeout: remainingForLocal) { [weak self] localOK in
+                            guard let self, !isSettled() else { return }
+                            DispatchQueue.main.async {
+                                guard !isSettled() else { return }
+                                // Recheck after local flush in case another shared or local edit arrived in flight.
+                                if saved && localOK && (self.hasPendingPreferencePlistWrites || self.hasPendingLocalPreferenceWrites) {
+                                    if pass < 16 {
+                                        if let left = remainingBudget(), left <= 0.02 {
+                                            settleLock.lock()
+                                            confirmedPreferencesSaved = false
+                                            settleLock.unlock()
+                                            self.recordSyncOutcome(false)
+                                            let unreadable = self.history?.isUnreadableExistingFile ?? historyUnreadableAtStart
+                                            finishOnce(SharedPreferenceFlushResult(preferencesSaved: false, historySaved: false, historyUnreadableOnDisk: unreadable))
+                                        } else {
+                                            drainSharedAndLocalPreferences(pass: pass + 1)
+                                        }
+                                        return
+                                    }
+                                }
+
+                                let combinedPrefsSaved = saved && localOK && !self.hasPendingPreferencePlistWrites && !self.hasPendingLocalPreferenceWrites
+                                settleLock.lock()
+                                confirmedPreferencesSaved = combinedPrefsSaved
+                                settleLock.unlock()
+                                self.recordSyncOutcome(combinedPrefsSaved)
+
+                                guard let history = self.history else {
+                                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: combinedPrefsSaved, historySaved: true, historyUnreadableOnDisk: false))
+                                    return
+                                }
+                                let remainingForHistory: TimeInterval?
+                                if let left = remainingBudget() {
+                                    if left <= 0 {
+                                        finishOnce(SharedPreferenceFlushResult(preferencesSaved: combinedPrefsSaved, historySaved: false, historyUnreadableOnDisk: history.isUnreadableExistingFile))
+                                        return
+                                    }
+                                    remainingForHistory = left
+                                } else {
+                                    remainingForHistory = nil
+                                }
+                                history.flushAsync(timeout: remainingForHistory) { historyOK in
+                                    DispatchQueue.main.async {
+                                        guard !isSettled() else { return }
+                                        if combinedPrefsSaved && (self.hasPendingPreferencePlistWrites || self.hasPendingLocalPreferenceWrites) {
+                                            if pass < 16 {
+                                                if let left = remainingBudget(), left <= 0.02 {
+                                                    finishOnce(SharedPreferenceFlushResult(preferencesSaved: false, historySaved: historyOK, historyUnreadableOnDisk: history.isUnreadableExistingFile))
+                                                } else {
+                                                    drainSharedAndLocalPreferences(pass: pass + 1)
+                                                }
+                                                return
+                                            }
+                                            finishOnce(SharedPreferenceFlushResult(preferencesSaved: false, historySaved: historyOK, historyUnreadableOnDisk: history.isUnreadableExistingFile))
+                                            return
+                                        }
+                                        finishOnce(SharedPreferenceFlushResult(
+                                            preferencesSaved: combinedPrefsSaved,
+                                            historySaved: historyOK,
+                                            historyUnreadableOnDisk: history.isUnreadableExistingFile
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            if Thread.isMainThread {
+                runPassOnMain()
+            } else {
+                DispatchQueue.main.async(execute: runPassOnMain)
+            }
         }
+
+        drainSharedAndLocalPreferences(pass: 0)
     }
 
     /// Force-flush any pending shared preference writes and settings history to disk asynchronously

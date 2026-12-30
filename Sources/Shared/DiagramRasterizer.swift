@@ -359,13 +359,40 @@ final class DiagramExportService {
     private final class PendingValidationJob {
         let key: String
         let isCopy: Bool
-        var cancelled = false
         let completion: (Result<Data, Error>) -> Void
+        private let stateLock = NSLock()
+        private var pendingSVG: String?
+        private var cancelledFlag = false
 
-        init(key: String, isCopy: Bool, completion: @escaping (Result<Data, Error>) -> Void) {
+        init(key: String, isCopy: Bool, svg: String, completion: @escaping (Result<Data, Error>) -> Void) {
             self.key = key
             self.isCopy = isCopy
+            self.pendingSVG = svg
             self.completion = completion
+        }
+
+        /// R62 Q-F10: Immediately releases the queued SVG payload (up to 8 MiB) on cancellation
+        /// and marks the job retired so `validationQueue` skips XML parsing entirely.
+        func cancelAndReleasePayload() {
+            stateLock.lock()
+            cancelledFlag = true
+            pendingSVG = nil
+            stateLock.unlock()
+        }
+
+        /// Atomically claims and releases the queued SVG payload when validation actually begins.
+        func claimSVGForValidation() -> String? {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            guard !cancelledFlag, let svg = pendingSVG else { return nil }
+            pendingSVG = nil
+            return svg
+        }
+
+        var isCancelled: Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return cancelledFlag
         }
     }
 
@@ -381,7 +408,7 @@ final class DiagramExportService {
         let pendingVal = Array(pendingValidations.values)
         pendingValidations.removeAll()
         for v in pendingVal {
-            v.cancelled = true
+            v.cancelAndReleasePayload()
             v.completion(.failure(CocoaError(.userCancelled)))
         }
         let pending = Array(activeJobs.values)
@@ -398,7 +425,7 @@ final class DiagramExportService {
         var cancelledValidations: [PendingValidationJob] = []
         for k in valCopyKeys {
             if let v = pendingValidations.removeValue(forKey: k) {
-                v.cancelled = true
+                v.cancelAndReleasePayload()
                 cancelledValidations.append(v)
             }
         }
@@ -479,20 +506,24 @@ final class DiagramExportService {
             cancelPendingCopies()
         }
         let key = request.generation + ":" + request.id + ":" + UUID().uuidString
-        let pendingVal = PendingValidationJob(key: key, isCopy: isCopy, completion: completion)
+        let pendingVal = PendingValidationJob(key: key, isCopy: isCopy, svg: request.svg, completion: completion)
         pendingValidations[key] = pendingVal
-        let svg = request.svg
         let action = request.action
         let validationObserver = onValidationThreadForTesting
 
         Self.validationQueue.async { [weak self, weak pendingVal] in
+            // R62 Q-F10: Skip validation completely if this queued job was superseded or cancelled
+            // before reaching the front of `validationQueue` (and never retain its SVG string).
+            guard let pendingVal, let svg = pendingVal.claimSVGForValidation() else {
+                return
+            }
             validationObserver?(Thread.isMainThread)
             let plan = DiagramRasterizer.rasterizationPlan(svg)
             DispatchQueue.main.async {
                 guard let self,
                       let entry = self.pendingValidations.removeValue(forKey: key),
                       entry === pendingVal,
-                      !entry.cancelled else {
+                      !entry.isCancelled else {
                     return
                 }
                 guard let plan else {

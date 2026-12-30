@@ -38,7 +38,10 @@ final class RecentDocumentHistory: ObservableObject {
     private var removedPathsBeforeHydration: Set<String> = []
     private var pendingWriteSequence: UInt64 = 0
     private var completedWriteSequence: UInt64 = 0
-    private var flushWaiters: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, completion: (Bool) -> Void)] = []
+    /// R62 Q-F08: Count of admitted/queued move probes awaiting main-queue settlement and
+    /// potential removal write registration, protected by `persistenceLock`.
+    private var pendingMoveProbeBarrierCount: Int = 0
+    private var flushWaiters: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, requiresMoveProbeSettlement: Bool, completion: (Bool) -> Void)] = []
     private var clearGeneration: UInt64 = 0
     private var pathRecordSequence: UInt64 = 0
     private var lastRecordedSequenceByPath: [String: UInt64] = [:]
@@ -76,23 +79,26 @@ final class RecentDocumentHistory: ObservableObject {
         }
     }
 
-    /// True while one or more serialized off-main `UserDefaults` writes (or pre-hydration edits
-    /// awaiting baseline reconciliation and their merged write) are still pending (R58 Q-04, R60 Q-F03).
+    /// True while one or more serialized off-main `UserDefaults` writes, pre-hydration edits
+    /// awaiting baseline reconciliation, or admitted/queued move probes awaiting settlement and
+    /// removal write registration are still pending (R58 Q-04, R60 Q-F03, R62 Q-F08).
     var hasPendingPersistence: Bool {
         persistenceLock.lock()
         defer { persistenceLock.unlock() }
         return pendingWriteSequence > completedWriteSequence
             || (preHydrationMutationPending && !hydrationReconciled)
+            || pendingMoveProbeBarrierCount > 0
     }
 
-    /// Waits boundedly for all currently queued recent-document history writes — including any
-    /// pre-hydration edits that must first reconcile with the stored baseline and flush the merged
-    /// list — to finish off-main (R58 Q-04, R60 Q-F03).
+    /// Waits boundedly for all currently queued recent-document history writes — including
+    /// pre-hydration baseline merges and admitted/queued rename probes plus their resulting
+    /// removal writes — to finish off-main (R58 Q-04, R60 Q-F03, R62 Q-F08).
     func waitForPendingPersistenceAsync(timeout: TimeInterval = 2.0, completion: @escaping (Bool) -> Void) {
         persistenceLock.lock()
         let needsReconciliation = preHydrationMutationPending && !hydrationReconciled
+        let needsMoveProbes = pendingMoveProbeBarrierCount > 0
         let targetSeq = pendingWriteSequence
-        if !needsReconciliation && completedWriteSequence >= targetSeq {
+        if !needsReconciliation && !needsMoveProbes && completedWriteSequence >= targetSeq {
             persistenceLock.unlock()
             DispatchQueue.main.async { completion(true) }
             return
@@ -113,6 +119,7 @@ final class RecentDocumentHistory: ObservableObject {
         flushWaiters.append((
             targetSeq: targetSeq,
             requiresHydrationReconciliation: needsReconciliation,
+            requiresMoveProbeSettlement: needsMoveProbes,
             completion: finish
         ))
         persistenceLock.unlock()
@@ -197,17 +204,22 @@ final class RecentDocumentHistory: ObservableObject {
                 self.hydrationReconciled = true
                 self.preHydrationMutationPending = false
                 let reconciledSeq = self.pendingWriteSequence
-                var remaining: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, completion: (Bool) -> Void)] = []
+                var remaining: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, requiresMoveProbeSettlement: Bool, completion: (Bool) -> Void)] = []
                 for waiter in self.flushWaiters {
                     let effectiveTarget = waiter.requiresHydrationReconciliation
                         ? max(waiter.targetSeq, reconciledSeq)
                         : waiter.targetSeq
-                    if self.completedWriteSequence >= effectiveTarget {
+                    let stillNeedsProbes = waiter.requiresMoveProbeSettlement && self.pendingMoveProbeBarrierCount > 0
+                    let finalTarget = (waiter.requiresMoveProbeSettlement && !stillNeedsProbes)
+                        ? max(effectiveTarget, reconciledSeq)
+                        : effectiveTarget
+                    if !stillNeedsProbes && self.completedWriteSequence >= finalTarget {
                         toNotify.append(waiter.completion)
                     } else {
                         remaining.append((
-                            targetSeq: effectiveTarget,
+                            targetSeq: finalTarget,
                             requiresHydrationReconciliation: false,
+                            requiresMoveProbeSettlement: stillNeedsProbes,
                             completion: waiter.completion
                         ))
                     }
@@ -251,9 +263,11 @@ final class RecentDocumentHistory: ObservableObject {
                 if seq > self.completedWriteSequence {
                     self.completedWriteSequence = seq
                 }
-                var remaining: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, completion: (Bool) -> Void)] = []
+                var remaining: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, requiresMoveProbeSettlement: Bool, completion: (Bool) -> Void)] = []
                 for waiter in self.flushWaiters {
-                    if !waiter.requiresHydrationReconciliation && self.completedWriteSequence >= waiter.targetSeq {
+                    if !waiter.requiresHydrationReconciliation
+                        && !waiter.requiresMoveProbeSettlement
+                        && self.completedWriteSequence >= waiter.targetSeq {
                         toNotify.append(waiter.completion)
                     } else {
                         remaining.append(waiter)
@@ -556,6 +570,39 @@ final class RecentDocumentHistory: ObservableObject {
                     }
                     self.pruneRecordedSequences(retaining: self.currentPathsSnapshot())
                 }
+                if let self {
+                    // R62 Q-F08: Release the move-probe persistence barrier ONLY AFTER any
+                    // confirmed removal write has been registered on MainActor, then wake waiters
+                    // once that final write sequence completes.
+                    var toNotify: [(Bool) -> Void] = []
+                    self.persistenceLock.lock()
+                    if self.clearGeneration == expectedClearGen {
+                        self.pendingMoveProbeBarrierCount = max(0, self.pendingMoveProbeBarrierCount - 1)
+                    }
+                    let latestSeq = self.pendingWriteSequence
+                    let probesDrained = (self.pendingMoveProbeBarrierCount == 0)
+                    if probesDrained {
+                        var remaining: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, requiresMoveProbeSettlement: Bool, completion: (Bool) -> Void)] = []
+                        for waiter in self.flushWaiters {
+                            let effectiveTarget = waiter.requiresMoveProbeSettlement
+                                ? max(waiter.targetSeq, latestSeq)
+                                : waiter.targetSeq
+                            if !waiter.requiresHydrationReconciliation && self.completedWriteSequence >= effectiveTarget {
+                                toNotify.append(waiter.completion)
+                            } else {
+                                remaining.append((
+                                    targetSeq: effectiveTarget,
+                                    requiresHydrationReconciliation: waiter.requiresHydrationReconciliation,
+                                    requiresMoveProbeSettlement: false,
+                                    completion: waiter.completion
+                                ))
+                            }
+                        }
+                        self.flushWaiters = remaining
+                    }
+                    self.persistenceLock.unlock()
+                    for cb in toNotify { cb(true) }
+                }
                 completion?()
             }
         }
@@ -598,6 +645,9 @@ final class RecentDocumentHistory: ObservableObject {
                 preProbeBaselinePaths = urls.map { $0.standardizedFileURL.path }
             }
             pendingMoveProbeCount += 1
+            persistenceLock.lock()
+            pendingMoveProbeBarrierCount += 1
+            persistenceLock.unlock()
             activeMoveProbePaths[previousPath, default: 0] += 1
             record(newURL)
             if case .admitted(let ticket) = outcome {
@@ -642,6 +692,27 @@ final class RecentDocumentHistory: ObservableObject {
         preProbeBaselinePaths.removeAll()
         objectWillChange.send()
         persistPaths([])
+        var toNotify: [(Bool) -> Void] = []
+        persistenceLock.lock()
+        pendingMoveProbeBarrierCount = 0
+        let latestSeq = pendingWriteSequence
+        var remaining: [(targetSeq: UInt64, requiresHydrationReconciliation: Bool, requiresMoveProbeSettlement: Bool, completion: (Bool) -> Void)] = []
+        for waiter in flushWaiters {
+            let effectiveTarget = waiter.requiresMoveProbeSettlement ? max(waiter.targetSeq, latestSeq) : waiter.targetSeq
+            if !waiter.requiresHydrationReconciliation && completedWriteSequence >= effectiveTarget {
+                toNotify.append(waiter.completion)
+            } else {
+                remaining.append((
+                    targetSeq: effectiveTarget,
+                    requiresHydrationReconciliation: waiter.requiresHydrationReconciliation,
+                    requiresMoveProbeSettlement: false,
+                    completion: waiter.completion
+                ))
+            }
+        }
+        flushWaiters = remaining
+        persistenceLock.unlock()
+        for cb in toNotify { cb(true) }
     }
 
     private func save(_ urls: [URL]) {

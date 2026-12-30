@@ -163,10 +163,18 @@ final class IncidentNotice: NSView {
     /// to retire or update it once a retry of that matching Review Feedback handoff confirms.
     private var fallbackTransport: ErrorFeedback.QuickLookFeedbackTransport?
     private var onFallbackReviewConfirmed: (() -> Void)?
-    private weak var preservedConflictActionButton: NSButton?
-    private var preservedConflictTitleKey: String?
+    private struct FallbackPreservedConflictEntry {
+        let id: UUID
+        let button: ErrorActionButton
+        let titleKey: String
+        let preservedURL: URL
+        let attemptID: UInt64
+    }
+    private var preservedConflictEntries: [FallbackPreservedConflictEntry] = []
     internal var fallbackActionTitleKeyForTesting: String? { fallbackActionTitleKey }
-    internal var preservedConflictTitleKeyForTesting: String? { preservedConflictTitleKey }
+    internal var preservedConflictTitleKeyForTesting: String? { preservedConflictEntries.last?.titleKey }
+    internal var preservedConflictActionCountForTesting: Int { preservedConflictEntries.count }
+    internal var preservedConflictURLsForTesting: [URL] { preservedConflictEntries.map(\.preservedURL) }
     private var refreshAdditionalLocalization: (() -> Void)?
     private let contentStack = NSStackView()
     private let outerScrollView = NSScrollView()
@@ -562,8 +570,12 @@ final class IncidentNotice: NSView {
         return { [weak self] _ in
             guard let self, self.isFallbackOverlay, !self.isTrackingPendingOverlay, let hostView, !flag.dismissed else { return }
             guard Self.documentToken(for: hostView) == capturedToken else { return }
-            // Q34-07 & Q35-03: Retire a failed-launch fallback overlay once a direct retry confirms
-            // launch, but never dismiss an unrelated reply-tracking retry warning overlay.
+            // Q34-07, Q35-03 & R62 Q-F14: Retire a failed-launch fallback overlay once a direct
+            // retry confirms launch, while preserving unresolved preserved-conflict file recoveries
+            // and never dismissing an unrelated reply-tracking retry warning overlay.
+            if !self.preservedConflictEntries.isEmpty {
+                return
+            }
             self.removeFromSuperview()
         }
     }
@@ -1189,7 +1201,12 @@ final class IncidentNotice: NSView {
                                                 if noticeActiveForAttempt {
                                                     if let pubErr = writeError as? DestinationPublicationError,
                                                        let preservedURL = pubErr.preservedConflictFileURL {
-                                                        // R42 F-05: Surface direct recovery for a competing displaced file.
+                                                        // R42 F-05, R62 Q-F12 & Q-F13: Give each unresolved preserved file
+                                                        // its own independent recovery button & ID so later failures or
+                                                        // out-of-order rescues never drop another file's action, and report
+                                                        // "Preserved copy saved." (updating `currentStatusKey`) without
+                                                        // misclaiming "Report saved." or overwriting a newer report error.
+                                                        let recoveryID = UUID()
                                                         let recovery = Self.makePreservedConflictRecovery(
                                                             preservedURL: preservedURL,
                                                             isHidden: pubErr.isPreservedConflictHidden,
@@ -1199,13 +1216,18 @@ final class IncidentNotice: NSView {
                                                             hostWindow: mountedNotice?.window,
                                                             onOutcome: { [weak mountedNotice, weak status] outcome in
                                                                 guard case .success = outcome, pubErr.isPreservedConflictHidden else { return }
-                                                                if let btn = mountedNotice?.preservedConflictActionButton {
-                                                                    mountedNotice?.buttonStack?.removeArrangedSubview(btn)
-                                                                    btn.removeFromSuperview()
-                                                                    mountedNotice?.preservedConflictActionButton = nil
-                                                                    mountedNotice?.preservedConflictTitleKey = nil
+                                                                if let activeNotice = mountedNotice,
+                                                                   let idx = activeNotice.preservedConflictEntries.firstIndex(where: { $0.id == recoveryID }) {
+                                                                    let removed = activeNotice.preservedConflictEntries.remove(at: idx)
+                                                                    activeNotice.buttonStack?.removeArrangedSubview(removed.button)
+                                                                    removed.button.removeFromSuperview()
+                                                                    if activeNotice.saveReportAttemptID == attemptID {
+                                                                        currentStatusKey = "Preserved copy saved."
+                                                                        status?.stringValue = ErrorFeedback.text(currentStatusKey)
+                                                                    }
+                                                                    activeNotice.updatePreferredScrollHeight()
+                                                                    activeNotice.needsLayout = true
                                                                 }
-                                                                status?.stringValue = ErrorFeedback.text("Report saved.")
                                                             }
                                                         )
                                                         Self.preservedConflictObserverForTesting?(
@@ -1220,12 +1242,15 @@ final class IncidentNotice: NSView {
                                                             recovery.action()
                                                         }
                                                         rescueBtn.userInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
-                                                        if let prevRescue = mountedNotice?.preservedConflictActionButton {
-                                                            mountedNotice?.buttonStack?.removeArrangedSubview(prevRescue)
-                                                            prevRescue.removeFromSuperview()
-                                                        }
-                                                        mountedNotice?.preservedConflictActionButton = rescueBtn
-                                                        mountedNotice?.preservedConflictTitleKey = recovery.title
+                                                        mountedNotice?.preservedConflictEntries.append(
+                                                            FallbackPreservedConflictEntry(
+                                                                id: recoveryID,
+                                                                button: rescueBtn,
+                                                                titleKey: recovery.title,
+                                                                preservedURL: preservedURL,
+                                                                attemptID: attemptID
+                                                            )
+                                                        )
                                                         mountedNotice?.buttonStack?.addArrangedSubview(rescueBtn)
                                                         mountedNotice?.updatePreferredScrollHeight()
                                                         mountedNotice?.needsLayout = true
@@ -1316,10 +1341,10 @@ final class IncidentNotice: NSView {
                     actionBtn.title = ErrorFeedback.text(key)
                 }
             }
-            if let rescueBtn = notice?.preservedConflictActionButton {
-                rescueBtn.userInterfaceLayoutDirection = dir
-                if let key = notice?.preservedConflictTitleKey {
-                    rescueBtn.title = ErrorFeedback.text(key)
+            if let entries = notice?.preservedConflictEntries {
+                for entry in entries {
+                    entry.button.userInterfaceLayoutDirection = dir
+                    entry.button.title = ErrorFeedback.text(entry.titleKey)
                 }
             }
         }

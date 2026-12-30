@@ -1675,7 +1675,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     private func syncManualCopyFallbackIfVisible() {
         guard let box = manualCopyBox, !box.isHidden else { return }
-        draft.notes = notes.string
+        // R62 Q-F01: Refresh manual-copy text strictly from `draft.finalReportText` without
+        // writing stale editor text back into `draft.notes` while a newer revision is pending.
         manualCopyText.string = draft.finalReportText
     }
 
@@ -1687,6 +1688,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             return ErrorFeedback.text("The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.")
         case .combinedPayloadExceeded:
             return ErrorFeedback.text("The combined report and captured fragment exceed Quick Look's handoff size limit (16 KB). Copy the full report, shorten the notes, or continue without the captured fragment.")
+        case .encodedPayloadExceeded:
+            return ErrorFeedback.text("The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report.")
         case .invalidTransferMetadata:
             return ErrorFeedback.text("This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file.")
         }
@@ -1694,7 +1697,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     private func revalidateQuickLookPayloadSizeErrorIfNeeded() {
         guard let pendingValidation = quickLookPayloadSizeValidationAction else { return }
-        draft.notes = notes.string
+        if hasSyncedDisplayedNotes {
+            draft.notes = notes.string
+        }
         let violation: ErrorFeedback.QuickLookPayloadLimitViolation?
         switch pendingValidation {
         case .hostMaterials:
@@ -1736,7 +1741,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let effectiveViolation: ErrorFeedback.QuickLookPayloadLimitViolation
         if violation == .combinedPayloadExceeded
             && !ErrorFeedback.canResolvePayloadOverflowByDroppingSample(draft, transport: transport) {
-            effectiveViolation = .notesExceeded
+            effectiveViolation = draft.notes.utf8.count > 8000 ? .notesExceeded : .encodedPayloadExceeded
         } else {
             effectiveViolation = violation
         }
@@ -3201,6 +3206,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // Invalidate any in-flight preparation/verification AND retire any active document replacement
         // BEFORE Delete begins so an in-flight replacement reader cannot leave the editor disabled (H03, Q7-20).
         activeDocumentReplaceToken = nil
+        let startMaterialRevision = draft.materialRevision
         invalidateInFlightAttachmentWork()
         setEditingEnabled(false)
         let client = self.attachmentClient()
@@ -3224,17 +3230,22 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     )
                 }
                 self.lastObservedRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incidentID)
+                // R62 Q-F01: Keep post-delete draft/UI cleanup scoped to the original job so a
+                // newer material handoff merged while revocation was in flight survives intact.
+                let stillOriginalMaterialRevision = (self.draft.materialRevision == startMaterialRevision)
                 switch outcome {
                 case .localDiscarded:
-                    self.draft.uploadedAttachment = nil
-                    self.draft.uploadedAttachmentReference = nil
-                    self.draft.restoredUpload = false
-                    self.cachedMetadataInspection = .absent
-                    self.displayedDeleteJobState = .none
-                    self.invalidateInFlightAttachmentWork()
-                    self.deleteAttachment.isHidden = true
-                    self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
-                    self.clearDeleteStatusErrorIfCurrent()
+                    if stillOriginalMaterialRevision {
+                        self.draft.uploadedAttachment = nil
+                        self.draft.uploadedAttachmentReference = nil
+                        self.draft.restoredUpload = false
+                        self.cachedMetadataInspection = .absent
+                        self.displayedDeleteJobState = .none
+                        self.invalidateInFlightAttachmentWork()
+                        self.deleteAttachment.isHidden = true
+                        self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
+                        self.clearDeleteStatusErrorIfCurrent()
+                    }
                     self.syncManualCopyFallbackIfVisible()
                 case .keyMismatch:
                     // Another process replaced the job with a new key; rebind off-main and require renewed review (H5-09, H9-32, Q11-15).
@@ -3248,49 +3259,55 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     // H30-04: Missing local record proves only local absence — never claim the
                     // local draft was discarded or that a remote upload was removed! Match My Feedback's
                     // honest unconfirmed-remote guidance and expose Open My Feedback for refresh/follow-up.
-                    let savedReference = self.draft.uploadedAttachmentReference
-                        ?? (self.cachedMetadataInspection.flatMap { inspection -> String? in
-                            if case .loaded(let meta) = inspection { return meta.receipt?.reference }
-                            return nil
-                        })
-                    self.draft.uploadedAttachment = nil
-                    self.draft.uploadedAttachmentReference = nil
-                    self.draft.restoredUpload = false
-                    self.cachedMetadataInspection = .absent
-                    self.displayedDeleteJobState = .none
-                    self.invalidateInFlightAttachmentWork()
-                    self.deleteAttachment.isHidden = true
-                    self.manageAttachmentsButton.isHidden = false
-                    let missingMsg = ErrorFeedback.text("Local attachment record was already missing. Remote upload status could not be confirmed.")
-                    if let savedReference, !savedReference.isEmpty {
-                        self.attachmentInfo.stringValue = "\(missingMsg) (\(savedReference))"
-                    } else {
-                        self.attachmentInfo.stringValue = missingMsg
+                    if stillOriginalMaterialRevision {
+                        let savedReference = self.draft.uploadedAttachmentReference
+                            ?? (self.cachedMetadataInspection.flatMap { inspection -> String? in
+                                if case .loaded(let meta) = inspection { return meta.receipt?.reference }
+                                return nil
+                            })
+                        self.draft.uploadedAttachment = nil
+                        self.draft.uploadedAttachmentReference = nil
+                        self.draft.restoredUpload = false
+                        self.cachedMetadataInspection = .absent
+                        self.displayedDeleteJobState = .none
+                        self.invalidateInFlightAttachmentWork()
+                        self.deleteAttachment.isHidden = true
+                        self.manageAttachmentsButton.isHidden = false
+                        let missingMsg = ErrorFeedback.text("Local attachment record was already missing. Remote upload status could not be confirmed.")
+                        if let savedReference, !savedReference.isEmpty {
+                            self.attachmentInfo.stringValue = "\(missingMsg) (\(savedReference))"
+                        } else {
+                            self.attachmentInfo.stringValue = missingMsg
+                        }
+                        self.deleteStatusErrorRevision = nil
+                        self.setActionableStatusError(missingMsg)
                     }
-                    self.deleteStatusErrorRevision = nil
-                    self.setActionableStatusError(missingMsg)
                     self.syncManualCopyFallbackIfVisible()
                 case .serverRevoked:
-                    self.draft.uploadedAttachment = nil
-                    self.draft.uploadedAttachmentReference = nil
-                    self.draft.restoredUpload = false
-                    self.cachedMetadataInspection = .absent
-                    self.displayedDeleteJobState = .none
-                    self.invalidateInFlightAttachmentWork()
-                    self.deleteAttachment.isHidden = true
-                    self.attachmentInfo.stringValue = ErrorFeedback.text("Uploaded attachment deleted.")
-                    self.clearDeleteStatusErrorIfCurrent()
+                    if stillOriginalMaterialRevision {
+                        self.draft.uploadedAttachment = nil
+                        self.draft.uploadedAttachmentReference = nil
+                        self.draft.restoredUpload = false
+                        self.cachedMetadataInspection = .absent
+                        self.displayedDeleteJobState = .none
+                        self.invalidateInFlightAttachmentWork()
+                        self.deleteAttachment.isHidden = true
+                        self.attachmentInfo.stringValue = ErrorFeedback.text("Uploaded attachment deleted.")
+                        self.clearDeleteStatusErrorIfCurrent()
+                    }
                     self.syncManualCopyFallbackIfVisible()
                 case .absentOnServerDiscarded:
-                    self.draft.uploadedAttachment = nil
-                    self.draft.uploadedAttachmentReference = nil
-                    self.draft.restoredUpload = false
-                    self.cachedMetadataInspection = .absent
-                    self.displayedDeleteJobState = .none
-                    self.invalidateInFlightAttachmentWork()
-                    self.deleteAttachment.isHidden = true
-                    self.attachmentInfo.stringValue = ErrorFeedback.text("No server upload was found; local draft removed.")
-                    self.clearDeleteStatusErrorIfCurrent()
+                    if stillOriginalMaterialRevision {
+                        self.draft.uploadedAttachment = nil
+                        self.draft.uploadedAttachmentReference = nil
+                        self.draft.restoredUpload = false
+                        self.cachedMetadataInspection = .absent
+                        self.displayedDeleteJobState = .none
+                        self.invalidateInFlightAttachmentWork()
+                        self.deleteAttachment.isHidden = true
+                        self.attachmentInfo.stringValue = ErrorFeedback.text("No server upload was found; local draft removed.")
+                        self.clearDeleteStatusErrorIfCurrent()
+                    }
                     self.syncManualCopyFallbackIfVisible()
                 case .recoveredValid:
                     let fresh = await self.inspectMetadataOffMain(incidentID)

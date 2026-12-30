@@ -905,7 +905,7 @@ final class DiagramExportBridge {
                     recovery: recoverAction,
                     dismissesOnRecovery: false,
                     attemptSequence: initialSequence,
-                    noticeGroupKey: "diagram-export"
+                    noticeGroupKey: "preserved-conflict-diagram-\(UUID().uuidString)"
                 )
                 mountedNotice = attached
                 notice = attached

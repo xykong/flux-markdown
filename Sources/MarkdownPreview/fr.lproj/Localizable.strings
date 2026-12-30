@@ -428,3 +428,5 @@
 "Reveal Preserved Copy" = "Afficher la copie conservée";
 "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "Un autre enregistrement a modifié la destination pendant l’exportation. L’autre fichier enregistré a été conservé localement dans un fichier temporaire masqué. Enregistrez une copie visible pour ne pas le perdre.";
 "Another save changed the destination during export. The other saved file was preserved alongside it." = "Un autre enregistrement a modifié la destination pendant l’exportation. L’autre fichier enregistré a été conservé à côté.";
+"Preserved copy saved." = "Copie conservée enregistrée.";
+"The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report." = "La requête de retour encodée dépasse la limite de transfert de Coup d’œil (16 Ko). Raccourcissez la description ou copiez le rapport complet.";

@@ -428,3 +428,5 @@
 "Reveal Preserved Copy" = "在访达中显示保留的副本";
 "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "导出期间其他保存操作修改了目标文件。另一份已保存的内容已保留在本地隐藏临时文件中，请另存为可见副本以免丢失。";
 "Another save changed the destination during export. The other saved file was preserved alongside it." = "导出期间其他保存操作修改了目标文件。另一份已保存的内容已保留在同一目录的副本中。";
+"Preserved copy saved." = "已保存保留的副本。";
+"The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report." = "编码后的反馈请求超过快速查看的传输大小限制（16 KB）。请缩短说明或复制完整报告。";

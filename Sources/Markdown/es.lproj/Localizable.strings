@@ -983,3 +983,5 @@
 "Previously saved draft was not loaded. The report shown may be incomplete. Retry loading or keep using this copy." = "No se cargó el borrador guardado anteriormente. Es posible que el informe mostrado esté incompleto. Vuelva a intentar cargarlo o siga usando esta copia.";
 "Use Current Version Only" = "Usar solo la versión actual";
 "Multiple saved versions of this draft need your choice. Choose Resolve Drafts… to pick or keep both versions, or start a new report while keeping them recoverable." = "Varias versiones guardadas de este borrador requieren su elección. Elija «Resolver borradores…» para elegir o conservar ambas versiones, o inicie un nuevo informe manteniéndolas recuperables.";
+"Preserved copy saved." = "Copia conservada guardada.";
+"The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report." = "La solicitud de comentarios codificada supera el límite de transferencia de Vista rápida (16 KB). Acorta la descripción o copia el informe completo.";

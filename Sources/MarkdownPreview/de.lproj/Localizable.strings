@@ -90,7 +90,7 @@
 "Open in FluxMarkdown" = "In FluxMarkdown öffnen";
 "How to Install…" = "So installierst du…";
 "Download and open FluxMarkdown.dmg, quit FluxMarkdown, then drag the app into Applications and choose Replace." = "Lade FluxMarkdown.dmg herunter und öffne die Datei. Beende FluxMarkdown, ziehe die App in „Programme“ und wähle „Ersetzen“.";
-"Could not save the report. You can copy it instead." = "Der Bericht konnte nicht gespeichert werden. Sie können ihn kopieren.";
+"Could not save the report. You can copy it instead." = "Der Bericht konnte nicht gespeichert werden. Du kannst ihn stattdessen kopieren.";
 "Copy Link" = "Link kopieren";
 "Preview could not start" = "Vorschau konnte nicht gestartet werden";
 "Download and reinstall FluxMarkdown, or open the document in your editor." = "Lade FluxMarkdown herunter und installiere es erneut, oder öffne das Dokument in deinem Editor.";
@@ -111,15 +111,15 @@
 
 "Promotion source could not be linked" = "Die Werbequelle konnte nicht verknüpft werden";
 
-"Source association is optional. Try again if the connection failed, or return to the promotion page for a fresh link. Your documents are unaffected." = "Die Quellenzuordnung ist optional. Versuchen Sie es bei Verbindungsproblemen erneut oder holen Sie auf der Aktionsseite einen neuen Link. Ihre Dokumente bleiben unverändert.";
+"Source association is optional. Try again if the connection failed, or return to the promotion page for a fresh link. Your documents are unaffected." = "Die Quellenzuordnung ist optional. Versuche es bei Verbindungsproblemen erneut oder hole dir auf der Aktionsseite einen neuen Link. Deine Dokumente bleiben unverändert.";
 
 "Usage Statistics Are Off" = "Nutzungsstatistiken sind deaktiviert";
 
-"No promotion source will be shared. You can keep using FluxMarkdown with statistics turned off." = "Es wird keine Werbequelle übermittelt. Sie können FluxMarkdown weiterhin ohne Nutzungsstatistiken verwenden.";
+"No promotion source will be shared. You can keep using FluxMarkdown with statistics turned off." = "Es wird keine Werbequelle übermittelt. Du kannst FluxMarkdown weiterhin ohne Nutzungsstatistiken verwenden.";
 
 "Share This Promotion Source?" = "Diese Werbequelle teilen?";
 
-"Link this promotion to your random installation identifier to help measure its effectiveness. No document information is sent. This is optional and does not count as reading activity." = "Verknüpfen Sie diese Aktion mit Ihrer zufälligen Installationskennung, um ihre Wirkung zu messen. Es werden keine Dokumentinformationen gesendet. Dies ist optional und zählt nicht als Leseaktivität.";
+"Link this promotion to your random installation identifier to help measure its effectiveness. No document information is sent. This is optional and does not count as reading activity." = "Verknüpfe diese Aktion mit deiner zufälligen Installationskennung, um ihre Wirkung zu messen. Es werden keine Dokumentinformationen gesendet. Dies ist optional und zählt nicht als Leseaktivität.";
 
 "Share Source" = "Quelle teilen";
 
@@ -228,10 +228,10 @@
 
 "A previous upload is saved. Continue to verify its receipt." = "Vorheriger Upload gespeichert. Weiter, um die Empfangsbestätigung zu prüfen.";
 
-"Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Maintainers retrieve private files through audited access, and host administrators have storage access; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here." = "Anhänge werden standardmäßig privat an FluxMarkdown (t.xykong.cc) gesendet. Verantwortliche rufen private Dateien über protokollierten Zugriff ab, und Host-Administratoren haben Speicherzugriff; GitHub zeigt nur eine Referenz. Öffentliche Links erfordern Ihre Auswahl. Ohne Issue: 7 Tage; privat höchstens 30 Tage. Hier können Sie Uploads löschen.";
+"Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Maintainers retrieve private files through audited access, and host administrators have storage access; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here." = "Anhänge werden standardmäßig privat an FluxMarkdown (t.xykong.cc) gesendet. Verantwortliche rufen private Dateien über protokollierten Zugriff ab, und Host-Administratoren haben Speicherzugriff; GitHub zeigt nur eine Referenz. Öffentliche Links erfordern deine Auswahl. Ohne Issue: 7 Tage; privat höchstens 30 Tage. Hier kannst du Uploads löschen.";
 
-"Opens the feedback window to review or exclude diagnostics locally before you confirm on GitHub." = "Öffnet das Feedback-Fenster, um Diagnosedaten lokal zu prüfen oder auszuschließen, bevor Sie auf GitHub bestätigen.";
-"Opens the feedback window to review or exclude diagnostics and inspect the captured document locally before you confirm on GitHub." = "Öffnet das Feedback-Fenster, um Diagnosedaten lokal zu prüfen oder auszuschließen und das erfasste Dokument anzusehen, bevor Sie auf GitHub bestätigen.";
+"Opens the feedback window to review or exclude diagnostics locally before you confirm on GitHub." = "Öffnet das Feedback-Fenster, um Diagnosedaten lokal zu prüfen oder auszuschließen, bevor du auf GitHub bestätigst.";
+"Opens the feedback window to review or exclude diagnostics and inspect the captured document locally before you confirm on GitHub." = "Öffnet das Feedback-Fenster, um Diagnosedaten lokal zu prüfen oder auszuschließen und das erfasste Dokument anzusehen, bevor du auf GitHub bestätigst.";
 
 "Diagram could not be copied or saved" = "Diagramm konnte nicht kopiert oder gespeichert werden";
 
@@ -253,19 +253,19 @@
 "Clear Menu" = "Menü löschen";
 
 "FluxMarkdown could not relaunch automatically" = "FluxMarkdown konnte nicht automatisch neu gestartet werden";
-"Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "Ihre Einstellung wurde gespeichert. Beenden Sie FluxMarkdown und öffnen Sie es erneut, um die Änderung anzuwenden.";
+"Your preference has been saved. Quit FluxMarkdown and open it again to apply the change." = "Deine Einstellung wurde gespeichert. Beende FluxMarkdown und öffne es erneut, um die Änderung anzuwenden.";
 "Quit FluxMarkdown" = "FluxMarkdown beenden";
 "The document could not be revealed in Finder. Open its containing folder or copy its path to locate it." = "Das Dokument konnte nicht im Finder angezeigt werden. Öffne den übergeordneten Ordner oder kopiere den Pfad, um es zu finden.";
 
 "Report copied." = "Bericht kopiert.";
-"Could not copy the report. Select the text or save it instead." = "Der Bericht konnte nicht kopiert werden. Markieren Sie den Text oder speichern Sie ihn stattdessen.";
-"The attachment package does not match the reviewed file. Delete it or prepare it again before continuing." = "Das Anhangspaket stimmt nicht mit der geprüften Datei überein. Löschen Sie es oder bereiten Sie es erneut vor, bevor Sie fortfahren.";
+"Could not copy the report. Select the text or save it instead." = "Der Bericht konnte nicht kopiert werden. Markiere den Text oder speichere ihn stattdessen.";
+"The attachment package does not match the reviewed file. Delete it or prepare it again before continuing." = "Das Anhangspaket stimmt nicht mit der geprüften Datei überein. Lösche es oder bereite es erneut vor, bevor du fortfährst.";
 
 "Report an Issue" = "Problem melden";
-"Review your report before continuing. The summary will be sent to GitHub; submitted issues are public." = "Prüfen Sie den Bericht. Die Zusammenfassung wird an GitHub gesendet; eingereichte Meldungen sind öffentlich.";
-"Referenced files changed since review. Review the updated attachment before continuing." = "Referenzierte Dateien wurden seit der Prüfung geändert. Prüfen Sie den aktualisierten Anhang, bevor Sie fortfahren.";
+"Review your report before continuing. The summary will be sent to GitHub; submitted issues are public." = "Prüfe den Bericht. Die Zusammenfassung wird an GitHub gesendet; eingereichte Meldungen sind öffentlich.";
+"Referenced files changed since review. Review the updated attachment before continuing." = "Referenzierte Dateien wurden seit der Prüfung geändert. Prüfe den aktualisierten Anhang, bevor du fortfährst.";
 "Local attachment draft discarded." = "Lokaler Anhangsentwurf verworfen.";
-"Deletion pending confirmation. Keep this entry and retry Delete shortly." = "Löschung wartet auf Bestätigung. Behalten Sie diesen Eintrag und versuchen Sie das Löschen in Kürze erneut.";
+"Deletion pending confirmation. Keep this entry and retry Delete shortly." = "Löschung wartet auf Bestätigung. Behalte diesen Eintrag und versuche das Löschen in Kürze erneut.";
 "Feedback Attachments" = "Feedback-Anhänge";
 "Staged locally (not uploaded)" = "Lokal vorbereitet (nicht hochgeladen)";
 "Uploading attachment…" = "Anhang wird hochgeladen…";
@@ -273,26 +273,26 @@
 "Deletion pending confirmation" = "Löschung wartet auf Bestätigung";
 "Uploaded (private)" = "Hochgeladen (privat)";
 "Uploaded (public link)" = "Hochgeladen (öffentlicher Link)";
-"Could not clear settings history on disk. Try again or check disk permissions." = "Der Einstellungsverlauf konnte nicht auf der Festplatte gelöscht werden. Versuchen Sie es erneut oder prüfen Sie die Zugriffsrechte.";
-"Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "Ihre Einstellung konnte nicht gespeichert werden. Lassen Sie FluxMarkdown geöffnet und versuchen Sie es erneut, oder prüfen Sie Speicherplatz und Zugriffsrechte.";
-"Could not copy the link. Select it below to copy manually." = "Der Link konnte nicht kopiert werden. Markieren Sie ihn unten zum manuellen Kopieren.";
+"Could not clear settings history on disk. Try again or check disk permissions." = "Der Einstellungsverlauf konnte nicht auf der Festplatte gelöscht werden. Versuche es erneut oder prüfe die Zugriffsrechte.";
+"Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions." = "Deine Einstellung konnte nicht gespeichert werden. Lass FluxMarkdown geöffnet und versuche es erneut, oder prüfe Speicherplatz und Zugriffsrechte.";
+"Could not copy the link. Select it below to copy manually." = "Der Link konnte nicht kopiert werden. Markiere ihn unten zum manuellen Kopieren.";
 
 "Report saved." = "Bericht gespeichert.";
 "Could not save the report." = "Der Bericht konnte nicht gespeichert werden.";
 "Turn On Usage Statistics" = "Nutzungsstatistiken aktivieren";
-"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again." = "FluxMarkdown konnte Ihre Einstellung für Nutzungsstatistiken nicht speichern. Versuchen Sie erneut, die Nutzungsstatistiken zu aktivieren.";
-"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics off again." = "FluxMarkdown konnte Ihre Einstellung für Nutzungsstatistiken nicht speichern. Versuchen Sie erneut, die Nutzungsstatistiken zu deaktivieren.";
+"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again." = "FluxMarkdown konnte deine Einstellung für Nutzungsstatistiken nicht speichern. Versuche erneut, die Nutzungsstatistiken zu aktivieren.";
+"FluxMarkdown could not save your usage statistics preference. Try turning usage statistics off again." = "FluxMarkdown konnte deine Einstellung für Nutzungsstatistiken nicht speichern. Versuche erneut, die Nutzungsstatistiken zu deaktivieren.";
 "Preference could not be saved" = "Einstellung konnte nicht gespeichert werden";
-"Some images could not be loaded for export. Choose the image folder or check the image paths, then try again." = "Einige Bilder konnten für den Export nicht geladen werden. Wählen Sie den Bildordner oder prüfen Sie die Bildpfade und versuchen Sie es erneut.";
-"Export preparation timed out while waiting for the page to finish rendering. Try exporting again." = "Zeitüberschreitung bei der Exportvorbereitung während des Wartens auf das Rendern der Seite. Versuchen Sie den Export erneut.";
+"Some images could not be loaded for export. Choose the image folder or check the image paths, then try again." = "Einige Bilder konnten für den Export nicht geladen werden. Wähle den Bildordner oder prüfe die Bildpfade und versuche es erneut.";
+"Export preparation timed out while waiting for the page to finish rendering. Try exporting again." = "Zeitüberschreitung bei der Exportvorbereitung während des Wartens auf das Rendern der Seite. Versuche den Export erneut.";
 "Restore Previous Document" = "Vorheriges Dokument wiederherstellen";
-"Could not verify Quick Look signature in time. Try repairing Quick Look again." = "Die Quick-Look-Signatur konnte nicht rechtzeitig geprüft werden. Versuchen Sie erneut, Quick Look zu reparieren.";
-"Selection changed. Save a new ZIP before attaching it on GitHub." = "Auswahl geändert. Speichern Sie vor dem Anhängen auf GitHub ein neues ZIP.";
-"Deletion pending confirmation. Retry Delete shortly to confirm removal." = "Löschung wartet auf Bestätigung. Versuchen Sie das Löschen in Kürze erneut.";
-"Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "Upload-Status unbestätigt. Fahren Sie fort, um die Quittung zu prüfen, oder löschen Sie zum Abbrechen.";
-"Legacy restored report: review diagnostic text before continuing." = "Wiederhergestellter älterer Bericht: Prüfen Sie den Diagnosetext vor dem Fortfahren.";
+"Could not verify Quick Look signature in time. Try repairing Quick Look again." = "Die Quick-Look-Signatur konnte nicht rechtzeitig geprüft werden. Versuche erneut, Quick Look zu reparieren.";
+"Selection changed. Save a new ZIP before attaching it on GitHub." = "Auswahl geändert. Speichere vor dem Anhängen auf GitHub ein neues ZIP.";
+"Deletion pending confirmation. Retry Delete shortly to confirm removal." = "Löschung wartet auf Bestätigung. Versuche das Löschen in Kürze erneut.";
+"Upload status unconfirmed. Continue to verify receipt or Delete to cancel." = "Upload-Status unbestätigt. Fahre fort, um die Quittung zu prüfen, oder lösche zum Abbrechen.";
+"Legacy restored report: review diagnostic text before continuing." = "Wiederhergestellter älterer Bericht: Prüfe den Diagnosetext vor dem Fortfahren.";
 "Choose Image Folder…" = "Bildordner auswählen…";
-"Could not start the system code-signature check. Try repairing Quick Look again." = "Die System-Codesignaturprüfung konnte nicht gestartet werden. Versuchen Sie erneut, Übersicht zu reparieren.";
+"Could not start the system code-signature check. Try repairing Quick Look again." = "Die System-Codesignaturprüfung konnte nicht gestartet werden. Versuche erneut, Übersicht zu reparieren.";
 "collapsed" = "eingeklappt";
 "expanded" = "ausgeklappt";
 
@@ -307,24 +307,24 @@
 "Conflict: saved history points to #%d, while this session linked #%d." = "Konflikt: Der gespeicherte Verlauf verweist auf #%1$d, diese Sitzung auf #%2$d.";
 
 /* Round 7 Quick Look, Handoff & Recovery Feedback */
-"Opens FluxMarkdown to review this error and system information before you confirm on GitHub." = "Öffnet FluxMarkdown, damit Sie diesen Fehler und Systeminformationen prüfen können, bevor Sie auf GitHub bestätigen.";
+"Opens FluxMarkdown to review this error and system information before you confirm on GitHub." = "Öffnet FluxMarkdown, damit du diesen Fehler und Systeminformationen prüfen kannst, bevor du auf GitHub bestätigst.";
 "No server upload was found; local draft removed." = "Auf dem Server wurde kein Upload gefunden; lokaler Entwurf entfernt.";
-"The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here." = "Die Quick-Look-Feedbackübergabe ist abgelaufen oder konnte nicht gelesen werden. Sie können das Problem trotzdem hier beschreiben und fortfahren.";
-"The attached Quick Look document expired or could not be transferred. Choose the file again or continue without it." = "Das angehängte Quick-Look-Dokument ist abgelaufen oder konnte nicht übertragen werden. Wählen Sie die Datei erneut aus oder fahren Sie ohne sie fort.";
-"The previous document is currently unavailable. Reconnect its drive and try again, or choose another file." = "Das vorherige Dokument ist derzeit nicht verfügbar. Verbinden Sie das Laufwerk erneut und versuchen Sie es noch einmal, oder wählen Sie eine andere Datei.";
+"The Quick Look feedback handoff expired or could not be read. You can still describe the issue and continue here." = "Die Quick-Look-Feedbackübergabe ist abgelaufen oder konnte nicht gelesen werden. Du kannst das Problem trotzdem hier beschreiben und fortfahren.";
+"The attached Quick Look document expired or could not be transferred. Choose the file again or continue without it." = "Das angehängte Quick-Look-Dokument ist abgelaufen oder konnte nicht übertragen werden. Wähle die Datei erneut aus oder fahre ohne sie fort.";
+"The previous document is currently unavailable. Reconnect its drive and try again, or choose another file." = "Das vorherige Dokument ist derzeit nicht verfügbar. Verbinde das Laufwerk erneut und versuche es noch einmal, oder wähle eine andere Datei.";
 "Choose Another File…" = "Andere Datei auswählen …";
 
 /* Round 7 Host App, Telemetry Disclosure & Follow-up Feedback */
 "Unknown author" = "Unbekannter Autor";
-"Issue #%d is already linked to another report. Dismiss this conflict or link a different Issue." = "Issue #%d ist bereits mit einem anderen Bericht verknüpft. Verwerfen Sie diesen Konflikt oder verknüpfen Sie ein anderes Issue.";
+"Issue #%d is already linked to another report. Dismiss this conflict or link a different Issue." = "Issue #%d ist bereits mit einem anderen Bericht verknüpft. Verwirf diesen Konflikt oder verknüpfe ein anderes Issue.";
 "Dismiss Conflict" = "Konflikt verwerfen";
-"Settings history cleared. Your edited diagnostic text was preserved." = "Einstellungsverlauf gelöscht. Ihr bearbeiteter Diagnosetext wurde beibehalten.";
-"Usage statistics status could not be read. Try again or turn statistics off explicitly." = "Der Status der Nutzungsstatistiken konnte nicht gelesen werden. Versuchen Sie es erneut oder deaktivieren Sie die Statistiken ausdrücklich.";
+"Settings history cleared. Your edited diagnostic text was preserved." = "Einstellungsverlauf gelöscht. Dein bearbeiteter Diagnosetext wurde beibehalten.";
+"Usage statistics status could not be read. Try again or turn statistics off explicitly." = "Der Status der Nutzungsstatistiken konnte nicht gelesen werden. Versuche es erneut oder deaktiviere die Statistiken ausdrücklich.";
 "Share a random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. Uploads occur at most hourly while in use." = "Teilt eine zufällige Installationskennung, App-/Systemversionen, CPU-Architektur, Systemzeitzone, tägliche Lesezeit, Ansichtsanzahl und Erstnutzungsmessung. Keine Dokumentnamen oder -inhalte. Übertragungen erfolgen während der Nutzung höchstens stündlich.";
 "What is shared…" = "Was geteilt wird …";
 "Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look) with a random daily counter ID and update sequence, and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected." = "Enthaltene Felder: zufällige Installations-UUID (wird beim Aus- und Wiedereinschalten zurückgesetzt), App-Version, macOS-Version, CPU-Architektur, Zeitzone, Übertragungszeitstempel, tägliche aktive Sekunden und Ansichtsanzahl je Quelle (App oder Quick Look) mit zufälliger täglicher Zähler-ID und Aktualisierungssequenz sowie einmalige Erstnutzungs-Ereignismetadaten (Ereignis-ID, Zeitstempel, Quelle, Kennungsherkunft). Dokumentpfade, Titel und Inhalte werden niemals erfasst.";
-"%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "%d Dateien konnten nicht geöffnet werden. Prüfen Sie, ob es lesbare Markdown-Dateien innerhalb des 32-MB-Limits sind, oder wählen Sie andere Dateien.";
-"Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "Nutzungsstatistiken sind aktiv: zufällige Installationskennung, App-/Systemversionen, CPU-Architektur, Systemzeitzone, tägliche Lesezeit, Ansichtsanzahl und Erstnutzungsmessung. Keine Dokumentnamen oder -inhalte. Sie können dies in den Einstellungen deaktivieren.";
+"%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "%d Dateien konnten nicht geöffnet werden. Prüfe, ob es lesbare Markdown-Dateien innerhalb des 32-MB-Limits sind, oder wähle andere Dateien.";
+"Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "Nutzungsstatistiken sind aktiv: zufällige Installationskennung, App-/Systemversionen, CPU-Architektur, Systemzeitzone, tägliche Lesezeit, Ansichtsanzahl und Erstnutzungsmessung. Keine Dokumentnamen oder -inhalte. Du kannst dies in den Einstellungen deaktivieren.";
 
 /* Round 10 Quick Look & Shared Core */
 "Copy PNG" = "PNG kopieren";
@@ -335,68 +335,68 @@
 "Discard Damaged Local Attachment Record?" = "Beschädigten lokalen Anhangseintrag verwerfen?";
 "This local upload record is damaged and cannot be used to delete any file already uploaded to the server. Any previously uploaded file may remain available remotely. Discard the damaged local record anyway?" = "Dieser lokale Upload-Eintrag ist beschädigt und kann nicht zum Löschen bereits auf den Server hochgeladener Dateien verwendet werden. Zuvor hochgeladene Dateien bleiben möglicherweise extern verfügbar. Beschädigten lokalen Eintrag trotzdem verwerfen?";
 "Discard Local Record" = "Lokalen Eintrag verwerfen";
-"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "Der Anhangseintrag ist wieder lesbar. Prüfen Sie ihn und klicken Sie auf „Hochgeladenen Anhang löschen“, um ihn zu entfernen.";
-"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Anhangsmetadaten konnten nicht gelesen werden. Der lokale Löscheintrag wurde beibehalten; prüfen Sie die Berechtigungen und versuchen Sie es erneut.";
-"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "Der lokale Anhangseintrag ist beschädigt und kann entfernte Uploads nicht löschen. Klicken Sie erneut, um ihn lokal zu verwerfen.";
-"Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "Direktes Speichern ist in dieser übergroßen Vorschau nicht verfügbar. Sie können dieses Diagramm stattdessen als PNG kopieren.";
+"Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it." = "Der Anhangseintrag ist wieder lesbar. Prüfe ihn und klicke auf „Hochgeladenen Anhang löschen“, um ihn zu entfernen.";
+"Could not read attachment metadata. Local deletion record was preserved; check permissions and retry." = "Anhangsmetadaten konnten nicht gelesen werden. Der lokale Löscheintrag wurde beibehalten; prüfe die Berechtigungen und versuche es erneut.";
+"Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally." = "Der lokale Anhangseintrag ist beschädigt und kann entfernte Uploads nicht löschen. Klicke erneut, um ihn lokal zu verwerfen.";
+"Direct saving is unavailable for this oversized preview. You can copy this diagram as PNG instead." = "Direktes Speichern ist in dieser übergroßen Vorschau nicht verfügbar. Du kannst dieses Diagramm stattdessen als PNG kopieren.";
 
 /* Round 14 Quick Look & Shared Core */
-"FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "FluxMarkdown hat das Öffnen dieses Berichts nicht rechtzeitig bestätigt. Wenn sich das Berichtsfenster nicht geöffnet hat, kopieren Sie den Bericht oder versuchen Sie es erneut.";
-"Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again." = "Das Öffnen der Feedbackseite konnte nicht rechtzeitig bestätigt werden. Wenn sich die GitHub-Seite nicht in Ihrem Browser geöffnet hat, kopieren Sie den Bericht oder versuchen Sie es erneut.";
-"Could not open FluxMarkdown to review this report. Copy the report, then use Help → Report an Issue in FluxMarkdown." = "FluxMarkdown konnte zum Prüfen dieses Berichts nicht geöffnet werden. Kopieren Sie den Bericht und wählen Sie in FluxMarkdown Hilfe → Problem melden.";
-"Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "Die Vorbereitung des Anhangs hat das Zeitlimit überschritten. Versuchen Sie es erneut, wählen Sie ein anderes Dokument oder fahren Sie ohne Anhang fort.";
-"The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "Das Speicherlimit für Anhänge (100 gespeicherte Anhänge) wurde erreicht. Öffnen Sie „Mein Feedback“, um einen älteren Anhang zu löschen, und versuchen Sie es erneut, oder schließen Sie die Datei aus, um fortzufahren.";
+"FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again." = "FluxMarkdown hat das Öffnen dieses Berichts nicht rechtzeitig bestätigt. Wenn sich das Berichtsfenster nicht geöffnet hat, kopiere den Bericht oder versuche es erneut.";
+"Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again." = "Das Öffnen der Feedbackseite konnte nicht rechtzeitig bestätigt werden. Wenn sich die GitHub-Seite nicht in deinem Browser geöffnet hat, kopiere den Bericht oder versuche es erneut.";
+"Could not open FluxMarkdown to review this report. Copy the report, then use Help → Report an Issue in FluxMarkdown." = "FluxMarkdown konnte zum Prüfen dieses Berichts nicht geöffnet werden. Kopiere den Bericht und wähle in FluxMarkdown Hilfe → Problem melden.";
+"Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment." = "Die Vorbereitung des Anhangs hat das Zeitlimit überschritten. Versuche es erneut, wähle ein anderes Dokument oder fahre ohne Anhang fort.";
+"The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue." = "Das Speicherlimit für Anhänge (100 gespeicherte Anhänge) wurde erreicht. Öffne „Mein Feedback“, um einen älteren Anhang zu löschen, und versuche es erneut, oder schließe die Datei aus, um fortzufahren.";
 "Open My Feedback" = "Mein Feedback öffnen";
-"Choose another folder to save this report, or copy it to the clipboard instead." = "Wählen Sie einen anderen Ordner zum Speichern dieses Berichts oder kopieren Sie ihn stattdessen in die Zwischenablage.";
+"Choose another folder to save this report, or copy it to the clipboard instead." = "Wähle einen anderen Ordner zum Speichern dieses Berichts oder kopiere ihn stattdessen in die Zwischenablage.";
 
 /* Round 14 host app & shared error guidance */
-"Could not copy the document path. Select it below to copy manually." = "Der Dokumentpfad konnte nicht kopiert werden. Wählen Sie ihn unten aus, um ihn manuell zu kopieren.";
+"Could not copy the document path. Select it below to copy manually." = "Der Dokumentpfad konnte nicht kopiert werden. Wähle ihn unten aus, um ihn manuell zu kopieren.";
 "Previous report snapshot saved. Current edits are not in that file." = "Früherer Berichtsstand gespeichert. Aktuelle Änderungen sind in dieser Datei nicht enthalten.";
 
 /* Round 16 Quick Look & Shared Core */
-"Opens FluxMarkdown to review this error, system information, and the captured preview locally before you confirm on GitHub." = "Öffnet FluxMarkdown, um diesen Fehler, Systeminformationen und die erfasste Vorschau lokal zu prüfen, bevor Sie auf GitHub bestätigen.";
-"Could not open this document in FluxMarkdown to save the diagram. You can copy this diagram as PNG instead." = "Dieses Dokument konnte zum Speichern des Diagramms nicht in FluxMarkdown geöffnet werden. Sie können das Diagramm stattdessen als PNG kopieren.";
-"FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "FluxMarkdown hat das Öffnen dieses Dokuments zum Speichern des Diagramms nicht rechtzeitig bestätigt. Falls es nicht geöffnet wurde, können Sie das Diagramm stattdessen als PNG kopieren.";
+"Opens FluxMarkdown to review this error, system information, and the captured preview locally before you confirm on GitHub." = "Öffnet FluxMarkdown, um diesen Fehler, Systeminformationen und die erfasste Vorschau lokal zu prüfen, bevor du auf GitHub bestätigst.";
+"Could not open this document in FluxMarkdown to save the diagram. You can copy this diagram as PNG instead." = "Dieses Dokument konnte zum Speichern des Diagramms nicht in FluxMarkdown geöffnet werden. Du kannst das Diagramm stattdessen als PNG kopieren.";
+"FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "FluxMarkdown hat das Öffnen dieses Dokuments zum Speichern des Diagramms nicht rechtzeitig bestätigt. Falls es nicht geöffnet wurde, kannst du das Diagramm stattdessen als PNG kopieren.";
 "Include captured preview excerpt (beginning)" = "Erfassten Vorschauauszug einschließen (Anfang)";
 "Include captured preview excerpt (end)" = "Erfassten Vorschauauszug einschließen (Ende)";
 "Include captured file content" = "Erfassten Dateiinhalt einschließen";
 "Usage statistics status could not be read" = "Status der Nutzungsstatistiken konnte nicht gelesen werden";
-"FluxMarkdown could not be opened to attach materials. Copy or save this report, or try opening FluxMarkdown again." = "FluxMarkdown konnte zum Anhängen von Materialien nicht geöffnet werden. Kopieren oder speichern Sie diesen Bericht oder versuchen Sie erneut, FluxMarkdown zu öffnen.";
-"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report." = "FluxMarkdown hat das Öffnen zum Anhängen von Materialien noch nicht bestätigt. Es wird möglicherweise noch geöffnet – warten Sie kurz, wiederholen Sie dieselbe Anfrage oder kopieren oder speichern Sie diesen Bericht.";
-"FluxMarkdown could not be opened to show My Feedback. Try opening My Feedback again, or open FluxMarkdown directly." = "FluxMarkdown konnte nicht geöffnet werden, um „Mein Feedback“ anzuzeigen. Versuchen Sie erneut, „Mein Feedback“ zu öffnen, oder öffnen Sie FluxMarkdown direkt.";
-"FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request." = "FluxMarkdown hat das Öffnen von „Mein Feedback“ noch nicht bestätigt. Es wird möglicherweise noch geöffnet – warten Sie kurz oder wiederholen Sie dieselbe Anfrage.";
+"FluxMarkdown could not be opened to attach materials. Copy or save this report, or try opening FluxMarkdown again." = "FluxMarkdown konnte zum Anhängen von Materialien nicht geöffnet werden. Kopiere oder speichere diesen Bericht oder versuche erneut, FluxMarkdown zu öffnen.";
+"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report." = "FluxMarkdown hat das Öffnen zum Anhängen von Materialien noch nicht bestätigt. Es wird möglicherweise noch geöffnet – warte kurz, wiederhole dieselbe Anfrage oder kopiere oder speichere diesen Bericht.";
+"FluxMarkdown could not be opened to show My Feedback. Try opening My Feedback again, or open FluxMarkdown directly." = "FluxMarkdown konnte nicht geöffnet werden, um „Mein Feedback“ anzuzeigen. Versuche erneut, „Mein Feedback“ zu öffnen, oder öffne FluxMarkdown direkt.";
+"FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request." = "FluxMarkdown hat das Öffnen von „Mein Feedback“ noch nicht bestätigt. Es wird möglicherweise noch geöffnet – warte kurz oder wiederhole dieselbe Anfrage.";
 
 /* Round 22 shared feedback & recovery */
 "The original document excerpt is no longer retained after many errors. The original error details were preserved." = "Der ursprüngliche Dokumentausschnitt wird nach vielen Fehlern nicht mehr vorgehalten. Die ursprünglichen Fehlerdetails wurden bewahrt.";
-"GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "GitHub wurde geöffnet, aber die automatische Antwortverfolgung konnte derzeit nicht registriert werden. Öffnen Sie „Mein Feedback“ in FluxMarkdown, um diesen Bericht zu verfolgen.";
-"The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "Der zuvor gespeicherte Anhang-Upload ist auf dem Server nicht mehr verfügbar. Klicken Sie auf „Fortfahren“, um eine neue Kopie hochzuladen, oder deaktivieren Sie den Anhang, um ohne ihn fortzufahren.";
+"GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "GitHub wurde geöffnet, aber die automatische Antwortverfolgung konnte derzeit nicht registriert werden. Öffne „Mein Feedback“ in FluxMarkdown, um diesen Bericht zu verfolgen.";
+"The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "Der zuvor gespeicherte Anhang-Upload ist auf dem Server nicht mehr verfügbar. Klicke auf „Fortfahren“, um eine neue Kopie hochzuladen, oder deaktiviere den Anhang, um ohne ihn fortzufahren.";
 
 /* Round 23 Quick Look recovery & preflight */
 "Open Containing Folder" = "Übergeordneten Ordner öffnen";
 "Copy Document Path" = "Dokumentpfad kopieren";
-"Preview update paused while text is selected. Reload when ready to apply the latest changes." = "Die Vorschauaktualisierung wird angehalten, solange Text ausgewählt ist. Laden Sie neu, sobald Sie die neuesten Änderungen übernehmen möchten.";
-"Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder." = "Die Dateigröße konnte vor dem Öffnen von FluxMarkdown nicht rechtzeitig geprüft werden. Versuchen Sie es erneut oder zeigen Sie die Datei im Finder an.";
-"Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder." = "Die Dateigröße konnte vor dem Öffnen von FluxMarkdown nicht geprüft werden. Versuchen Sie es erneut oder zeigen Sie die Datei im Finder an.";
+"Preview update paused while text is selected. Reload when ready to apply the latest changes." = "Die Vorschauaktualisierung wird angehalten, solange Text ausgewählt ist. Lade neu, sobald du die neuesten Änderungen übernehmen möchtest.";
+"Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder." = "Die Dateigröße konnte vor dem Öffnen von FluxMarkdown nicht rechtzeitig geprüft werden. Versuche es erneut oder zeige die Datei im Finder an.";
+"Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder." = "Die Dateigröße konnte vor dem Öffnen von FluxMarkdown nicht geprüft werden. Versuche es erneut oder zeige die Datei im Finder an.";
 
 /* Round 24 Quick Look feedback recovery */
-"Could not copy the report. Select the text below or choose Review Feedback." = "Der Bericht konnte nicht kopiert werden. Wählen Sie den Text unten aus oder wählen Sie „Feedback prüfen“.";
-"Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "FluxMarkdown konnte nicht geöffnet werden, um diesen Bericht zu prüfen. Wählen Sie den Text unten aus, um ihn manuell zu kopieren.";
-"FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown hat das Öffnen dieses Berichts nicht rechtzeitig bestätigt. Wenn sich das Prüffenster nicht geöffnet hat, wählen Sie den Text unten aus, um ihn manuell zu kopieren.";
+"Could not copy the report. Select the text below or choose Review Feedback." = "Der Bericht konnte nicht kopiert werden. Wähle den Text unten aus oder wähle „Feedback prüfen“.";
+"Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "FluxMarkdown konnte nicht geöffnet werden, um diesen Bericht zu prüfen. Wähle den Text unten aus, um ihn manuell zu kopieren.";
+"FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown hat das Öffnen dieses Berichts nicht rechtzeitig bestätigt. Wenn sich das Prüffenster nicht geöffnet hat, wähle den Text unten aus, um ihn manuell zu kopieren.";
 "Opened FluxMarkdown to review this report." = "FluxMarkdown wurde geöffnet, um diesen Bericht zu prüfen.";
-"FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again." = "FluxMarkdown konnte zum Anhängen von Materialien nicht geöffnet werden. Kopieren Sie diesen Bericht oder versuchen Sie erneut, FluxMarkdown zu öffnen.";
-"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report." = "FluxMarkdown hat das Öffnen zum Anhängen von Materialien noch nicht bestätigt. Es wird möglicherweise noch geöffnet – warten Sie kurz, wiederholen Sie dieselbe Anfrage oder kopieren Sie diesen Bericht.";
-"GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "Das GitHub-Vorausfüllen wurde wegen URL-Grenzen gekürzt. Verwenden Sie „Bericht kopieren“, um den vollständigen Text einzufügen.";
-"Could not copy the report. Select the text below to copy it." = "Der Bericht konnte nicht kopiert werden. Wählen Sie den Text unten aus, um ihn zu kopieren.";
-"The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "Die Problembeschreibung ist zu lang, um direkt aus Quick Look gesendet zu werden (maximal 8.000 Byte). Kürzen Sie die Beschreibung oder kopieren Sie den vollständigen Bericht.";
+"FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again." = "FluxMarkdown konnte zum Anhängen von Materialien nicht geöffnet werden. Kopiere diesen Bericht oder versuche erneut, FluxMarkdown zu öffnen.";
+"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report." = "FluxMarkdown hat das Öffnen zum Anhängen von Materialien noch nicht bestätigt. Es wird möglicherweise noch geöffnet – warte kurz, wiederhole dieselbe Anfrage oder kopiere diesen Bericht.";
+"GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "Das GitHub-Vorausfüllen wurde wegen URL-Grenzen gekürzt. Verwende „Bericht kopieren“, um den vollständigen Text einzufügen.";
+"Could not copy the report. Select the text below to copy it." = "Der Bericht konnte nicht kopiert werden. Wähle den Text unten aus, um ihn zu kopieren.";
+"The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "Die Problembeschreibung ist zu lang, um direkt aus Quick Look gesendet zu werden (maximal 8.000 Byte). Kürze die Beschreibung oder kopiere den vollständigen Bericht.";
 "Replace existing file?" = "Vorhandene Datei ersetzen?";
 "“%@” already exists at this location. Replace it with this export?" = "„%@“ existiert an diesem Speicherort bereits. Durch diesen Export ersetzen?";
 "Replace" = "Ersetzen";
-"The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "Die Problembeschreibung oder Anhangs-Metadaten überschreiten das lokale Metadatenlimit. Kürzen Sie die Beschreibung oder entfernen Sie den Anhang, um fortzufahren.";
-"A different uploaded attachment already exists on the server for this report. Delete the uploaded attachment before retrying, or uncheck the attachment to continue." = "Für diesen Bericht existiert auf dem Server bereits ein anderer hochgeladener Anhang. Löschen Sie den hochgeladenen Anhang vor einem erneuten Versuch oder deaktivieren Sie den Anhang, um fortzufahren.";
-"The combined report and captured fragment exceed Quick Look's handoff size limit (16 KB). Copy the full report, shorten the notes, or continue without the captured fragment." = "Der kombinierte Bericht und das erfasste Fragment überschreiten das Quick-Look-Übertragungslimit (16 KB). Kopieren Sie den vollständigen Bericht, kürzen Sie die Notizen oder fahren Sie ohne das Fragment fort.";
+"The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "Die Problembeschreibung oder Anhangs-Metadaten überschreiten das lokale Metadatenlimit. Kürze die Beschreibung oder entferne den Anhang, um fortzufahren.";
+"A different uploaded attachment already exists on the server for this report. Delete the uploaded attachment before retrying, or uncheck the attachment to continue." = "Für diesen Bericht existiert auf dem Server bereits ein anderer hochgeladener Anhang. Lösche den hochgeladenen Anhang vor einem erneuten Versuch oder deaktiviere den Anhang, um fortzufahren.";
+"The combined report and captured fragment exceed Quick Look's handoff size limit (16 KB). Copy the full report, shorten the notes, or continue without the captured fragment." = "Der kombinierte Bericht und das erfasste Fragment überschreiten das Quick-Look-Übertragungslimit (16 KB). Kopiere den vollständigen Bericht, kürze die Notizen oder fahre ohne das Fragment fort.";
 "Continue Without Fragment" = "Ohne Fragment fortfahren";
 "Retry Reply Tracking" = "Antwortverfolgung wiederholen";
-"Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue." = "Das ausgewählte Dokument konnte nicht gelesen werden. Der zuvor erfasste Inhalt wurde beibehalten; wählen Sie eine andere Datei oder deaktivieren Sie den Anhang, um fortzufahren.";
+"Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue." = "Das ausgewählte Dokument konnte nicht gelesen werden. Der zuvor erfasste Inhalt wurde beibehalten; wähle eine andere Datei oder deaktiviere den Anhang, um fortzufahren.";
 
 /* Round 29 Host App & CLI feedback/recovery strings */
 "Shortened GitHub link copied. Copy or save the full report if needed." = "Gekürzter GitHub-Link kopiert. Kopiere oder sichere bei Bedarf den vollständigen Bericht.";
@@ -412,19 +412,21 @@
 "A selected linked resource file could not be read. Reselect or remove unavailable resources, or uncheck the attachment to continue." = "Eine ausgewählte verknüpfte Ressourcendatei konnte nicht gelesen werden. Wähle nicht verfügbare Ressourcen erneut aus, entferne sie oder deaktiviere den Anhang, um fortzufahren.";
 "Attachment uploaded, but the local record could not be verified in time. Click Retry Reading Attachment to check status before continuing." = "Der Anhang wurde hochgeladen, aber der lokale Datensatz konnte nicht rechtzeitig geprüft werden. Klicke auf „Anhang erneut lesen“, um den Status vor dem Fortfahren zu prüfen.";
 "File could not be saved" = "Datei konnte nicht gesichert werden";
-"Choose another writable folder, or copy the report instead." = "Wählen Sie einen anderen beschreibbaren Ordner oder kopieren Sie den Bericht stattdessen.";
-"Not enough local disk space to prepare the attachment. Free up space and retry, or uncheck the attachment to continue." = "Nicht genügend lokaler Speicherplatz, um den Anhang vorzubereiten. Geben Sie Speicherplatz frei und versuchen Sie es erneut, oder deaktivieren Sie den Anhang, um fortzufahren.";
-"Could not prepare the attachment locally. Retry, or uncheck the attachment to continue." = "Der Anhang konnte lokal nicht vorbereitet werden. Versuchen Sie es erneut oder deaktivieren Sie den Anhang, um fortzufahren.";
+"Choose another writable folder, or copy the report instead." = "Wähle einen anderen beschreibbaren Ordner oder kopiere den Bericht stattdessen.";
+"Not enough local disk space to prepare the attachment. Free up space and retry, or uncheck the attachment to continue." = "Nicht genügend lokaler Speicherplatz, um den Anhang vorzubereiten. Gib Speicherplatz frei und versuche es erneut, oder deaktiviere den Anhang, um fortzufahren.";
+"Could not prepare the attachment locally. Retry, or uncheck the attachment to continue." = "Der Anhang konnte lokal nicht vorbereitet werden. Versuche es erneut oder deaktiviere den Anhang, um fortzufahren.";
 "Local attachment record was already missing. Remote upload status could not be confirmed." = "Der lokale Anhangseintrag fehlte bereits. Der Status des entfernten Uploads konnte nicht bestätigt werden.";
 "Opens GitHub with this error without system information. You confirm publication there." = "Öffnet GitHub mit diesem Fehler ohne Systeminformationen. Du bestätigst die Veröffentlichung dort.";
 "This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "Dieser Dokumentauszug konnte nicht aus Übersicht übergeben werden. Kopiere den Bericht oder öffne FluxMarkdown direkt, um die Datei anzuhängen.";
 "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "Die Dateigröße konnte für die Suche nicht geprüft werden. Lade die Vorschau neu oder doppelklicke auf die Datei und drücke ⌘F.";
-"The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "Das Anhangspaket überschreitet das Limit von 20 MB. Kürzen Sie die Hinweise, schließen Sie Diagnosedaten aus oder deaktivieren Sie den Anhang, um fortzufahren.";
+"The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "Das Anhangspaket überschreitet das Limit von 20 MB. Kürze die Hinweise, schließe Diagnosedaten aus oder deaktiviere den Anhang, um fortzufahren.";
 "Could not read this document because its text encoding is not supported. Convert it to UTF-8 or choose another file." = "Dieses Dokument konnte nicht gelesen werden, da seine Textcodierung nicht unterstützt wird. Konvertiere es in UTF-8 oder wähle eine andere Datei.";
 "Could not read the selected document in time. Try again or choose another file." = "Das ausgewählte Dokument konnte nicht rechtzeitig gelesen werden. Versuche es erneut oder wähle eine andere Datei.";
 "Could not read the selected document. Choose another file or continue without an attachment." = "Das ausgewählte Dokument konnte nicht gelesen werden. Wähle eine andere Datei oder fahre ohne Anhang fort.";
 "Image analysis did not finish in time. Reload to check images again." = "Die Bildanalyse wurde nicht rechtzeitig abgeschlossen. Lade neu, um Bilder erneut zu prüfen.";
 "Save Preserved Copy…" = "Gesicherte Kopie speichern…";
 "Reveal Preserved Copy" = "Gesicherte Kopie zeigen";
-"Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "Während des Exports hat ein anderer Speichervorgang das Ziel geändert. Die andere gespeicherte Datei wurde lokal in einer ausgeblendeten temporären Datei erhalten. Speichern Sie eine sichtbare Kopie, um sie nicht zu verlieren.";
+"Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "Während des Exports hat ein anderer Speichervorgang das Ziel geändert. Die andere gespeicherte Datei wurde lokal in einer ausgeblendeten temporären Datei erhalten. Speichere eine sichtbare Kopie, um sie nicht zu verlieren.";
 "Another save changed the destination during export. The other saved file was preserved alongside it." = "Während des Exports hat ein anderer Speichervorgang das Ziel geändert. Die andere gespeicherte Datei wurde daneben erhalten.";
+"Preserved copy saved." = "Gesicherte Kopie gespeichert.";
+"The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report." = "Die codierte Feedback-Anfrage überschreitet das Quick-Look-Übertragungslimit (16 KB). Kürze die Beschreibung oder kopiere den vollständigen Bericht.";

@@ -423,3 +423,5 @@
 "Reveal Preserved Copy" = "إظهار النسخة المحفوظة";
 "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it." = "أدى حفظ آخر إلى تغيير الوجهة أثناء التصدير. تم الاحتفاظ بالملف المحفوظ الآخر محليًا في ملف مؤقت مخفي. احفظ نسخة مرئية حتى لا تفقدها.";
 "Another save changed the destination during export. The other saved file was preserved alongside it." = "أدى حفظ آخر إلى تغيير الوجهة أثناء التصدير. تم الاحتفاظ بالملف المحفوظ الآخر بجانبه.";
+"Preserved copy saved." = "تم حفظ النسخة المحفوظة.";
+"The encoded feedback request exceeds Quick Look's handoff size limit (16 KB). Shorten the description or copy the full report." = "يتجاوز طلب الملاحظات المُرمَّز حد حجم النقل في المعاينة السريعة (16 كيلوبايت). اختصر الوصف أو انسخ التقرير الكامل.";

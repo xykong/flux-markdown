@@ -774,14 +774,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
 
-                func evaluateAndReply(finalFollowUpSaved: Bool, finalRecoverySaved: Bool) {
+                func evaluateAndReply(
+                    finalFollowUpSaved: Bool,
+                    finalRecoverySaved: Bool,
+                    finalPrefResult: AppearancePreference.SharedPreferenceFlushResult = pResult
+                ) {
                     let hasUnresolvedSpillFailureOrProbe = (Self.terminationMaterialSpillFlusherForTesting == nil && Self.terminationNeedsFlushOverrideForTesting == nil && Self.terminationNeedsMaterialSpillFlushOverrideForTesting == nil)
                         ? MainActor.assumeIsolated { FeedbackMaterialWindow.hasUnresolvedSpillFailures || FeedbackMaterialWindow.hasOpenWindowsWithPendingSpillProbe }
                         : false
                     let effectiveSpillDone = spillDone && !hasUnresolvedSpillFailureOrProbe
                     let effectivePubDone = pubSaved && finalRecoverySaved
-                    let pSaved = pResult.preferencesSaved && localDone
-                    let hSaved = pResult.historySaved
+                    let pSaved = finalPrefResult.preferencesSaved && localDone
+                    let hSaved = finalPrefResult.historySaved
                     if pSaved && hSaved && finalFollowUpSaved && tSaved && effectivePubDone && repairDone && clearDone && effectiveSpillDone {
                         finishReply(true)
                         return
@@ -790,7 +794,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     let effectivePrefResult = AppearancePreference.SharedPreferenceFlushResult(
                         preferencesSaved: pSaved,
                         historySaved: hSaved,
-                        historyUnreadableOnDisk: pResult.historyUnreadableOnDisk
+                        historyUnreadableOnDisk: finalPrefResult.historyUnreadableOnDisk
                     )
                     if let fullDecider = Self.terminationFailureDeciderFullForTesting {
                         finishReply(fullDecider(effectivePrefResult, finalFollowUpSaved, allAuxSaved))
@@ -863,7 +867,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     let affirmativeTitle: String
                     // Require ALL non-history subsystems (including pubSaved, repairDone, clearDone, spillDone) to succeed
                     // before showing the history-only message, and pick quit vs restart wording from actual relaunch state (H14-06, H16-26).
-                    if pSaved && finalFollowUpSaved && tSaved && effectivePubDone && repairDone && clearDone && effectiveSpillDone && !hSaved && pResult.historyUnreadableOnDisk {
+                    if pSaved && finalFollowUpSaved && tSaved && effectivePubDone && repairDone && clearDone && effectiveSpillDone && !hSaved && finalPrefResult.historyUnreadableOnDisk {
                         alert.messageText = NSLocalizedString("Preferences saved, but diagnostic history could not be updated", comment: "Termination warning when only unreadable history failed")
                         if willRelaunch {
                             alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.", comment: "Termination detail when unreadable history preserved with pending relaunch")
@@ -908,6 +912,57 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
 
+                // R62 Q-F03: Recheck pending shared/local preference writes on MainActor before
+                // approving quit so edits accepted while an earlier quit flush was in flight are
+                // drained within the original deadline or explicitly reported as unsaved.
+                func finishWithPreferenceRecheck(
+                    finalFollowUpSaved: Bool,
+                    finalRecoverySaved: Bool
+                ) {
+                    let usesRealPreferences = (Self.terminationPrefDetailedFlusherForTesting == nil
+                        && Self.terminationPrefFlusherForTesting == nil
+                        && Self.terminationNeedsFlushOverrideForTesting == nil)
+                    let hasLatePreferences = usesRealPreferences
+                        && (AppearancePreference.shared.hasPendingPreferencePlistWrites
+                            || AppearancePreference.shared.hasPendingLocalPreferenceWrites)
+                    if pResult.preferencesSaved && hasLatePreferences {
+                        let remaining = deadlineMonotonic - ProcessInfo.processInfo.systemUptime
+                        if remaining <= 0.02 {
+                            let failedPref = AppearancePreference.SharedPreferenceFlushResult(
+                                preferencesSaved: false,
+                                historySaved: pResult.historySaved,
+                                historyUnreadableOnDisk: pResult.historyUnreadableOnDisk
+                            )
+                            evaluateAndReply(
+                                finalFollowUpSaved: finalFollowUpSaved,
+                                finalRecoverySaved: finalRecoverySaved,
+                                finalPrefResult: failedPref
+                            )
+                        } else {
+                            AppearancePreference.shared.flushSharedPreferencesDetailedAsync(timeout: remaining) { latePref in
+                                let stillDirty = AppearancePreference.shared.hasPendingPreferencePlistWrites
+                                    || AppearancePreference.shared.hasPendingLocalPreferenceWrites
+                                let mergedPref = AppearancePreference.SharedPreferenceFlushResult(
+                                    preferencesSaved: latePref.preferencesSaved && !stillDirty,
+                                    historySaved: pResult.historySaved && latePref.historySaved,
+                                    historyUnreadableOnDisk: latePref.historyUnreadableOnDisk
+                                )
+                                evaluateAndReply(
+                                    finalFollowUpSaved: finalFollowUpSaved,
+                                    finalRecoverySaved: finalRecoverySaved,
+                                    finalPrefResult: mergedPref
+                                )
+                            }
+                        }
+                        return
+                    }
+                    evaluateAndReply(
+                        finalFollowUpSaved: finalFollowUpSaved,
+                        finalRecoverySaved: finalRecoverySaved,
+                        finalPrefResult: pResult
+                    )
+                }
+
                 // Recheck BOTH follow-up persistence AND late-arriving failed-report recovery spills
                 // (e.g., a destination write that failed during quit deferral and handed off to
                 // `failedSaveSpillIOQueue`) within the same remaining deadline before approving exit (H12-12, H25-13).
@@ -917,15 +972,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     if recoveryDone && hasLateRecovery {
                         let remaining = deadlineMonotonic - ProcessInfo.processInfo.systemUptime
                         if remaining <= 0.02 {
-                            evaluateAndReply(finalFollowUpSaved: finalFollowUpSaved, finalRecoverySaved: false)
+                            finishWithPreferenceRecheck(finalFollowUpSaved: finalFollowUpSaved, finalRecoverySaved: false)
                         } else {
                             GeneralFeedbackDraftStore.shared.waitForPendingRecoveryPersistenceAsync(timeout: remaining) { lateRecoveryOK in
-                                evaluateAndReply(finalFollowUpSaved: finalFollowUpSaved, finalRecoverySaved: lateRecoveryOK)
+                                finishWithPreferenceRecheck(finalFollowUpSaved: finalFollowUpSaved, finalRecoverySaved: lateRecoveryOK)
                             }
                         }
                         return
                     }
-                    evaluateAndReply(finalFollowUpSaved: finalFollowUpSaved, finalRecoverySaved: recoveryDone)
+                    finishWithPreferenceRecheck(finalFollowUpSaved: finalFollowUpSaved, finalRecoverySaved: recoveryDone)
                 }
 
                 let hasUnflushedFollowUp = (Self.terminationFollowUpFlusherForTesting == nil && Self.terminationNeedsFlushOverrideForTesting == nil)

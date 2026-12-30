@@ -459,23 +459,83 @@ struct FeedbackMaterialContext {
     var windowScope: FeedbackPreviewWindowScope = .full
     var startLineUnknown: Bool = false
 
-    private static func withReferenceContext(_ fragment: String, document: String) -> String {
-        guard fragment.contains("\\ref{") || fragment.contains("\\eqref{"),
-              let refs = try? NSRegularExpression(pattern: #"\\(?:eqref|ref)\{([^{}]+)\}"#) else { return fragment }
-        let matches = refs.matches(in: fragment, range: NSRange(fragment.startIndex..., in: fragment))
-        let labels = Set(matches.compactMap { Range($0.range(at: 1), in: fragment).map { String(fragment[$0]) } })
-        guard !labels.isEmpty,
-              let formulas = try? NSRegularExpression(pattern: #"(?s)\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)|\$[^$\n]+\$|(?m)^```(?:math|latex|tex)[^\n]*\n.*?^```"#) else {
-            return fragment
+    private static let refPattern = try? NSRegularExpression(pattern: #"\\(?:eqref|ref)\{([^{}]+)\}"#)
+    private static let labelPattern = try? NSRegularExpression(pattern: #"\\label\{([^{}]+)\}"#)
+    private static let formulaPattern = try? NSRegularExpression(pattern: #"(?s)\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)|\$[^$\n]+\$|(?m)^```(?:math|latex|tex)[^\n]*\n.*?^```"#)
+
+    /// Extracts ordered unique referenced equation labels (`\ref{...}` / `\eqref{...}`) from a short excerpt.
+    static func extractReferenceLabels(from fragment: String) -> [String] {
+        guard (fragment.contains("\\ref{") || fragment.contains("\\eqref{")),
+              let refs = refPattern else { return [] }
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for match in refs.matches(in: fragment, range: NSRange(fragment.startIndex..., in: fragment)) {
+            guard let range = Range(match.range(at: 1), in: fragment) else { continue }
+            let label = String(fragment[range])
+            if seen.insert(label).inserted {
+                ordered.append(label)
+            }
         }
+        return ordered
+    }
+
+    /// Appends referenced formula definitions from a pre-built bounded label index within the 6,000-byte budget.
+    static func appendReferenceContext(_ fragment: String, labels: [String], index: [String: String]) -> String {
+        guard !labels.isEmpty, !index.isEmpty else { return fragment }
         var result = fragment
-        for match in formulas.matches(in: document, range: NSRange(document.startIndex..., in: document)) {
-            guard let range = Range(match.range, in: document) else { continue }
-            let formula = String(document[range])
-            guard labels.contains(where: { formula.contains("\\label{" + $0 + "}") }), !result.contains(formula) else { continue }
-            if result.utf8.count + formula.utf8.count + 2 <= 6000 { result += "\n\n" + formula }
+        for label in labels {
+            guard let formula = index[label], !result.contains(formula) else { continue }
+            if result.utf8.count + formula.utf8.count + 2 <= 6000 {
+                result += "\n\n" + formula
+            }
         }
         return result
+    }
+
+    /// Builds a bounded `label -> formula` index in a single pass with scan-count and wall-clock caps (R62 Q-F11).
+    static func buildBoundedLabeledFormulaIndex(
+        in document: String,
+        maxScannedFormulas: Int = 2000,
+        budgetSeconds: TimeInterval = 0.25
+    ) -> [String: String] {
+        LineIndex.referenceFormulaScanCountForTesting &+= 1
+        if Thread.isMainThread {
+            LineIndex.referenceFormulaScanRanOnMainThreadForTesting = true
+        }
+        guard document.contains("\\label{"),
+              let formulas = formulaPattern,
+              let labelRe = labelPattern else {
+            return [:]
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0.01, budgetSeconds)
+        var map: [String: String] = [:]
+        var scanned = 0
+        formulas.enumerateMatches(in: document, range: NSRange(document.startIndex..., in: document)) { match, _, stop in
+            scanned += 1
+            if scanned > maxScannedFormulas || (scanned % 64 == 0 && ProcessInfo.processInfo.systemUptime >= deadline) {
+                stop.pointee = true
+                return
+            }
+            guard let match, let range = Range(match.range, in: document) else { return }
+            let slice = document[range]
+            guard slice.contains("\\label{"), slice.utf8.count <= 6000 else { return }
+            let formula = String(slice)
+            for lm in labelRe.matches(in: formula, range: NSRange(formula.startIndex..., in: formula)) {
+                guard let lr = Range(lm.range(at: 1), in: formula) else { continue }
+                let label = String(formula[lr])
+                if map[label] == nil {
+                    map[label] = formula
+                }
+            }
+        }
+        return map
+    }
+
+    private static func withReferenceContext(_ fragment: String, document: String) -> String {
+        let labels = extractReferenceLabels(from: fragment)
+        guard !labels.isEmpty else { return fragment }
+        let index = buildBoundedLabeledFormulaIndex(in: document)
+        return appendReferenceContext(fragment, labels: labels, index: index)
     }
 
     /// Slices 1-based inclusive line range `[first...last]` in a single pass without splitting the entire document.
@@ -573,6 +633,65 @@ struct FeedbackMaterialContext {
 
         /// Test-only counter tracking `LineIndex` allocations on immutable snapshots.
         nonisolated(unsafe) static var scanCountForTesting: Int = 0
+        /// Test-only counters observing whole-document formula reference scans (R62 Q-F11).
+        nonisolated(unsafe) static var referenceFormulaScanCountForTesting: Int = 0
+        nonisolated(unsafe) static var referenceFormulaScanRanOnMainThreadForTesting: Bool = false
+
+        private static let referenceIndexQueue = DispatchQueue(
+            label: "com.xykong.Markdown.FeedbackReferenceIndex",
+            qos: .utility
+        )
+        private var labeledFormulasCache: [String: String]?
+        private var referenceIndexInFlight = false
+        private var referenceIndexWaiters: [([String: String]) -> Void] = []
+
+        func cachedLabeledFormulasIfReady() -> [String: String]? {
+            lock.lock()
+            defer { lock.unlock() }
+            return labeledFormulasCache
+        }
+
+        /// Builds or reuses the bounded labeled-formula index ONCE off the main thread per frozen
+        /// document snapshot so recording renderer formula errors never stalls the UI thread (R62 Q-F11).
+        func loadLabeledFormulasAsync(
+            maxScannedFormulas: Int = 2000,
+            budgetSeconds: TimeInterval = 0.25,
+            completion: @escaping ([String: String]) -> Void
+        ) {
+            lock.lock()
+            if let ready = labeledFormulasCache {
+                lock.unlock()
+                if Thread.isMainThread { completion(ready) }
+                else { DispatchQueue.main.async { completion(ready) } }
+                return
+            }
+            referenceIndexWaiters.append(completion)
+            if referenceIndexInFlight {
+                lock.unlock()
+                return
+            }
+            referenceIndexInFlight = true
+            let doc = document
+            lock.unlock()
+
+            Self.referenceIndexQueue.async { [weak self] in
+                let built = FeedbackMaterialContext.buildBoundedLabeledFormulaIndex(
+                    in: doc,
+                    maxScannedFormulas: maxScannedFormulas,
+                    budgetSeconds: budgetSeconds
+                )
+                guard let self else { return }
+                self.lock.lock()
+                self.labeledFormulasCache = built
+                self.referenceIndexInFlight = false
+                let waiters = self.referenceIndexWaiters
+                self.referenceIndexWaiters.removeAll()
+                self.lock.unlock()
+                DispatchQueue.main.async {
+                    for cb in waiters { cb(built) }
+                }
+            }
+        }
 
         init(document: String) {
             Self.scanCountForTesting &+= 1
@@ -719,7 +838,8 @@ struct FeedbackMaterialContext {
         sourceFormat: FeedbackDocumentFormat? = nil,
         windowScope: FeedbackPreviewWindowScope = .full,
         startLineUnknown: Bool = false,
-        lineIndex: LineIndex? = nil
+        lineIndex: LineIndex? = nil,
+        includeReferenceContextSynchronously: Bool = true
     ) -> Self {
         var sample: String?
         let safeOffset = startLineUnknown ? 0 : max(0, startLineOffset)
@@ -755,7 +875,19 @@ struct FeedbackMaterialContext {
                     sliced = nil
                 }
                 if let value = sliced {
-                    sample = FeedbackMaterialContext.withReferenceContext(value, document: document)
+                    if includeReferenceContextSynchronously {
+                        if let cached = lineIndex?.cachedLabeledFormulasIfReady() {
+                            let labels = FeedbackMaterialContext.extractReferenceLabels(from: value)
+                            sample = FeedbackMaterialContext.appendReferenceContext(value, labels: labels, index: cached)
+                        } else {
+                            sample = FeedbackMaterialContext.withReferenceContext(value, document: document)
+                        }
+                    } else if let cached = lineIndex?.cachedLabeledFormulasIfReady() {
+                        let labels = FeedbackMaterialContext.extractReferenceLabels(from: value)
+                        sample = FeedbackMaterialContext.appendReferenceContext(value, labels: labels, index: cached)
+                    } else {
+                        sample = value
+                    }
                 }
             }
         }
