@@ -1,4 +1,4 @@
-.PHONY: all check_node build_renderer generate app test install install-debug dmg release delete-release check_toolchain clean
+.PHONY: all check_node build_renderer generate app app-debug test doctor install install-debug dmg release delete-release check_toolchain clean
 
 HOST_ARCH := $(shell uname -m)
 
@@ -14,6 +14,9 @@ web-renderer/node_modules/.dependencies-installed: web-renderer/package.json web
 
 build_renderer: check_node web-renderer/node_modules/.dependencies-installed
 	cd web-renderer && npm run build
+	@if [ -f scripts/issue64/asset-closure.py ]; then \
+		bash scripts/lib/python.sh scripts/issue64/asset-closure.py >/dev/null || exit 1; \
+	fi
 
 generate: build_renderer
 	@if ! command -v xcodegen >/dev/null; then \
@@ -58,10 +61,22 @@ app: check_toolchain generate
 		fi; \
 		app_bundle="$$built_dir/FluxMarkdown.app"; \
 		appex_bundle="$$app_bundle/Contents/PlugIns/MarkdownPreview.appex"; \
-		PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/issue64/asset-closure.py --extension-bundle "$$appex_bundle" >/dev/null || exit 1; \
-		PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/issue64/asset-closure.py "$$app_bundle" >/dev/null || exit 1; \
+		bash scripts/lib/python.sh scripts/issue64/asset-closure.py --extension-bundle "$$appex_bundle" >/dev/null || exit 1; \
+		bash scripts/lib/python.sh scripts/issue64/asset-closure.py "$$app_bundle" >/dev/null || exit 1; \
 	fi
 	@echo "✅ Build completed: $(or $(CONFIGURATION),Release) configuration"
+
+app-debug:
+	@$(MAKE) app CONFIGURATION=Debug
+
+doctor:
+	@echo "=== FluxMarkdown Toolchain Doctor ==="
+	@echo "Host arch:   $(HOST_ARCH)"
+	@echo "Node:        $$(node --version 2>/dev/null || echo MISSING)"
+	@echo "Xcode:       $$(xcodebuild -version 2>/dev/null | tr '\n' ' ' || echo MISSING)"
+	@echo "XcodeGen:    $$(xcodegen --version 2>/dev/null || echo MISSING)"
+	@echo "uv:          $$(uv --version 2>/dev/null || echo MISSING)"
+	@echo "Python 3.14: $$(bash scripts/lib/python.sh 2>&1 || true)"
 
 test: check_toolchain generate
 	@cd web-renderer && npm run typecheck && npm test && npm run test:bundle

@@ -215,16 +215,9 @@ class AppcastTests(unittest.TestCase):
             self.assertEqual(ossl_bad.returncode, 1, ossl_bad.stdout + ossl_bad.stderr)
             self.assertIn('VERIFICATION_RESULT=INVALID', ossl_bad.stderr)
 
-        # On macOS, explicitly verify stock /usr/bin/python3 (3.9), CryptoKit backend, AND LibreSSL returning exit 2.
+        # On macOS, explicitly verify unified Python, CryptoKit backend, AND LibreSSL returning exit 2.
         if sys.platform == 'darwin':
             payload.write_bytes(RFC8032_V2_MSG)
-            if Path('/usr/bin/python3').is_file():
-                sys_py = subprocess.run(
-                    ['/usr/bin/python3', '-B', str(ROOT / 'scripts/verify-ed25519.py'), str(payload), sig_b64, pub_b64],
-                    capture_output=True, text=True
-                )
-                self.assertEqual(sys_py.returncode, 0, sys_py.stdout + sys_py.stderr)
-
             ck_ok = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/verify-ed25519.py'), '--backend', 'cryptokit', str(payload), sig_b64, pub_b64],
                 capture_output=True, text=True

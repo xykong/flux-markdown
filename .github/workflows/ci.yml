@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -11,6 +15,7 @@ jobs:
   docs-and-renderer:
     name: Docs links + renderer tests
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     env:
       CI: true
     steps:
@@ -26,12 +31,15 @@ jobs:
           cache: npm
           cache-dependency-path: web-renderer/package-lock.json
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-python: true
+          ignore-nothing-to-cache: true
+
       - name: Setup uv Python 3.14
         run: |
-          if ! command -v uv >/dev/null 2>&1; then
-            echo "❌ uv is required to provision unified Python 3.14" >&2
-            exit 1
-          fi
           uv python install --managed-python 3.14
           py_bin="$(uv python find --managed-python 3.14)"
           echo "$(dirname "$py_bin")" >> "$GITHUB_PATH"
@@ -68,26 +76,21 @@ jobs:
       - name: Verify redirect registry integrity
         run: node go/check.cjs
 
-      - name: Test release failure and retry behavior
-        run: python3 scripts/tests/release-publication.test.py
-
       - name: Test, build, and verify web renderer bundle
         working-directory: web-renderer
         run: |
           npm run typecheck
           npm test
-          npm run build
+          npx vite build
           npm run test:bundle
 
       - name: Verify production renderer asset closure
         run: python3 scripts/issue64/asset-closure.py
 
-      - name: Test appcast generation and reporter credits
-        run: python3 scripts/tests/appcast-generation.test.py
-
   macos-build-test:
     name: macOS build + XCTest
     runs-on: macos-15
+    timeout-minutes: 90
     env:
       CI: true
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
@@ -106,28 +109,25 @@ jobs:
           cache: npm
           cache-dependency-path: web-renderer/package-lock.json
 
-      - name: Setup uv Python 3.14
-        run: |
-          if ! command -v uv >/dev/null 2>&1; then
-            echo "❌ uv is required to provision unified Python 3.14" >&2
-            exit 1
-          fi
-          uv python install --managed-python 3.14
-          py_bin="$(uv python find --managed-python 3.14)"
-          echo "$(dirname "$py_bin")" >> "$GITHUB_PATH"
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-python: true
+          ignore-nothing-to-cache: true
 
-      - name: Install xcodegen and uv (Python 3.14)
+      - name: Setup uv Python 3.14 and xcodegen
         run: |
-          brew install xcodegen uv
           uv python install --managed-python 3.14
           py_bin="$(uv python find --managed-python 3.14)"
           echo "$(dirname "$py_bin")" >> "$GITHUB_PATH"
+          brew install xcodegen
 
       - name: Build web renderer
         working-directory: web-renderer
         run: |
           npm ci
-          npm run build
+          npx vite build
 
       - name: Test production renderer in WebKit
         run: FLUX_TEST_WINDOW_POLICY=ci-foreground scripts/test-renderer-webkit.sh
@@ -147,7 +147,17 @@ jobs:
             -configuration Debug \
             -destination 'platform=macOS' \
             -skip-testing:MarkdownTests/RenderBenchmarkTests \
+            -showBuildTimingSummary \
+            -resultBundlePath build/ci-native-tests.xcresult \
             CODE_SIGNING_ALLOWED=NO
+
+      - name: Upload native test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-native-tests
+          path: build/ci-native-tests.xcresult
+          retention-days: 7
 
       - name: Run standalone macOS packaging, signing and integration tests
         run: |

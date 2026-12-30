@@ -493,10 +493,12 @@ csp='<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; s
 (out/'production-summary.json').write_text(json.dumps(result,indent=2)+'\n')
 PY
 run_supervised_stage "offline-export" 45 "$ISSUE64_RUN/offline.json" "$ISSUE64_RUN/offline.log" "$ISSUE64_RUN" -- "$ISSUE64_RUN/probe" 'flux-renderer://bundle/offline.html' "$ISSUE64_RUN" "$FROZEN_VALIDATION_DIR/scripts/issue64/offline-export.js" "$ISSUE64_RUN/input.json" 30
-python3 - "$ISSUE64_RUN" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR" <<'PY'
+python3 - "$ISSUE64_RUN" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR" "$PENDING_REPORT_DIGEST_FILE" <<'PY'
 from pathlib import Path
-import importlib.util,json,sys,subprocess,hashlib
-out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2]);frozen_val=Path(sys.argv[3])
+import importlib.util,json,os,sys,subprocess,hashlib
+out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2]);frozen_val=Path(sys.argv[3]);digest_out=Path(sys.argv[4])
+if digest_out.is_dir():
+    raise SystemExit(f'Expected file path for pending digest output, got directory: {digest_out}')
 if 'CSP ' in (out/'offline.log').read_text():
     raise SystemExit('Offline export requested blocked resources')
 start_pin=json.loads((out/'start-pin.json').read_text(encoding='utf-8'))
@@ -605,7 +607,7 @@ except BaseException:
     except OSError:
         pass
     raise
-Path(sys.argv[3]).write_text(pending_sha + '\n', encoding='utf-8')
+digest_out.write_text(pending_sha + '\n', encoding='utf-8')
 print('PASS noninteractive renderer and standalone-HTML checks; native interaction remains pending')
 print('Evidence:',out)
 print('Not covered by this runner:',', '.join(report['notCovered']))

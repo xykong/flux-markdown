@@ -1,8 +1,9 @@
 # Project Rules
 
 ## 1. Development Process
-- **TDD (Test-Driven Development)**: Always write a verifiable test case or define a strict acceptance metric BEFORE writing implementation code.
+- **TDD (Test-Driven Development)**: Always write a verifiable behavioral test case or define a strict acceptance metric BEFORE writing implementation code. Place regression tests in the relevant domain test file (never create new `RoundN` / `codex-rN` chronological files, and avoid raw source-text regex tests).
 - **Red-Green-Refactor**: Ensure tests fail before fixing them.
+- **Tiered Rigor & Simplicity**: Follow the Tier-0/1/2 rules and Audit Stop Rules in `AGENTS.md` — keep auxiliary UX and maintainer scripts simple rather than stacking speculative hardening layers.
 - **Automatic Conventional Commits**: After completing and verifying each important, self-contained work item, automatically create a Conventional Commit (matching `AGENTS.md`) unless the user explicitly asks not to commit. Stage only files belonging to the work item.
 
 ## 2. Ecosystem & Dependencies

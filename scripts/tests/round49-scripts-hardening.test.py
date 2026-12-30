@@ -298,8 +298,9 @@ class Round49ScriptsHardeningTests(unittest.TestCase):
     def test_f02_ci_workflow_exercises_and_enforces_python_3_14_compatibility_column(self) -> None:
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
-        # 1) Workflow must provision unified Python 3.14 via uv (not python@3.13, and no apple-python3 matrix).
-        self.assertIn("brew install xcodegen uv", ci_text)
+        # 1) Workflow must provision unified Python 3.14 via pinned astral-sh/setup-uv (not python@3.13, and no apple-python3 matrix).
+        self.assertIn("uses: astral-sh/setup-uv@", ci_text)
+        self.assertIn("brew install xcodegen", ci_text)
         self.assertIn("uv python install --managed-python 3.14", ci_text)
         self.assertIn('py_bin="$(uv python find --managed-python 3.14)"', ci_text)
         self.assertNotIn("python@3.13", ci_text, "CI must not install outdated python@3.13")

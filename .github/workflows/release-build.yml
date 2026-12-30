@@ -26,7 +26,18 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: web-renderer/package-lock.json
-      - run: brew install xcodegen
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-python: true
+          ignore-nothing-to-cache: true
+      - name: Setup uv Python 3.14 and xcodegen
+        run: |
+          uv python install --managed-python 3.14
+          py_bin="$(uv python find --managed-python 3.14)"
+          echo "$(dirname "$py_bin")" >> "$GITHUB_PATH"
+          brew install xcodegen
       - name: Verify MacPorts export transforms
         run: python3 scripts/tests/macports-export.test.py
       - name: Build renderer, verify dist assertions, and generate project
@@ -34,9 +45,9 @@ jobs:
           cd web-renderer
           npm ci
           npm run typecheck
-          npm run build
+          npx vite build
           npm run test:bundle
-          npm test -- --runInBand
+          npm test -- --maxWorkers=3
           cd ..
           python3 scripts/issue64/asset-closure.py
           MARKETING_VERSION="$(cat .version)" CURRENT_PROJECT_VERSION="$(cut -d. -f3 .version)" xcodegen generate --quiet

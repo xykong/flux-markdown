@@ -138,14 +138,16 @@ targets:
               printf '%s\n' "$SURVIVING_HITS" >&2
               exit 1
             fi
+            ROOT_PARENT="$(dirname "$ASSETS_DIR")"
+            if [ -L "$ROOT_PARENT/index.html" ] || [ ! -f "$ROOT_PARENT/index.html" ]; then
+              echo "error: QuickLook WebRenderer index.html is missing or symlinked: $ROOT_PARENT/index.html" >&2
+              exit 1
+            fi
+            if [ -L "$ROOT_PARENT/.vite/manifest.json" ] || [ ! -f "$ROOT_PARENT/.vite/manifest.json" ]; then
+              echo "error: QuickLook WebRenderer .vite/manifest.json is missing or symlinked: $ROOT_PARENT/.vite/manifest.json" >&2
+              exit 1
+            fi
           done
-          CLOSURE_SCRIPT="${SRCROOT}/scripts/issue64/asset-closure.py"
-          if [ ! -f "$CLOSURE_SCRIPT" ] || [ -L "$CLOSURE_SCRIPT" ]; then
-            echo "error: Missing QuickLook asset-closure verifier: $CLOSURE_SCRIPT" >&2
-            exit 1
-          fi
-          PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B "$CLOSURE_SCRIPT" \
-            --extension-bundle "${TARGET_BUILD_DIR}/${WRAPPER_NAME}" >/dev/null
 
   SearchLauncher:
     type: xpc-service

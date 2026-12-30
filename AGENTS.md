@@ -123,6 +123,12 @@ or a link to an empty feedback form does not satisfy them.
   accessibility support. Native feedback must survive renderer failure. Document
   system-owned/unreachable surfaces honestly. Reviews must demonstrate both an
   executable next step and a usable contextual report without manual troubleshooting.
+- **Keep the feedback implementation lightweight (maintainer decision, 2026-12-30).**
+  The two core user promises above — **executable recovery** and **one-action safe
+  contextual feedback** (opening a prefilled GitHub Issue URL or offering copy/save
+  fallback) — do **not** require a heavy multi-stage local CRM/ticketing/follow-up
+  engine inside the app. Prefer a lean, bounded feedback implementation over
+  speculative local persistence or follow-up state machines.
 
 ## GITHUB ISSUE MANAGEMENT
 
@@ -224,7 +230,35 @@ log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
   engineering, build, release, and test scripts.
 - Standardize on **one unified Python version (`3.14`, pinned in `.python-version`)**
   provisioned and invoked via **`uv`** (`uv python install --managed-python 3.14`,
-  `uv run --python 3.14 --no-project python <script>`).
+  `uv run --python 3.14 --no-project python <script>` or `scripts/lib/python.sh`).
 - **Never run or reintroduce a dual Python interpreter matrix** (such as running
   test suites twice under both Python 3.14 and Apple Python 3.9) in CI or local
   verification.
+
+## Engineering Tiers, Audit Stop Rules & Test Hygiene (maintainer decision, 2026-12-30)
+
+- **Three Engineering Tiers**:
+  - **Tier-0 (Core Product — Maximum Rigor)**: Markdown/Math/Diagram/Typst rendering
+    (`web-renderer/src/`), HTML/SVG sanitization, QuickLook extension, Host document
+    viewer, bounded file I/O, local scheme handler, XPC search broker, PDF/HTML export.
+  - **Tier-1 (Auxiliary App UX — Bounded Complexity)**: Error Feedback, Updater UX,
+    QuickLook registration helper, Star reminder, Telemetry. Keep auxiliary subsystems
+    lean and strictly bounded relative to core product code.
+  - **Tier-2 (Maintainer Scripts & CI — Simplicity = Reliability)**: Release, DMG,
+    Homebrew/MacPorts, diagnostic, and CI scripts. Prefer small, idempotent, fail-fast
+    code over multi-file speculative crash-recovery layers.
+- **Audit Acceptance & Stop Rules**:
+  - Every audit finding must state concrete user impact, a reproducible trigger, and
+    its tier. Speculative Tier-2 edge cases without real failure evidence go to a
+    backlog rather than straight into code patches.
+  - Stop audit rounds once accepted P0/P1 findings reach `0` or the release audit
+    budget is reached; never run unbounded back-to-back audit rounds.
+- **Test & Branch Hygiene**:
+  - **No new `RoundN` test files**: Do not create new `RoundN*.swift`,
+    `codex-rN*.test.ts`, or `roundN-*.test.py` files. Place new regression tests in
+    the appropriate domain test file with a concise comment citing the issue/commit.
+  - **Behavioral over source-grep tests**: New tests must exercise real behavior or
+    compiled bundle outputs; raw regex/substring matching on production source files
+    does not count as a behavioral regression test.
+  - **Continuous CI Signal**: Keep unpushed local `master` commits ≤ 1 working day
+    and verify green GitHub Actions CI (Xcode 16.4 / macOS 11 target) routinely.

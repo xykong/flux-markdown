@@ -620,12 +620,11 @@ class Round29ScriptsHardeningTests(unittest.TestCase):
             self.assertFalse((tap / '.git/flux-hb-index-sync.json').exists())
             self.assertFalse(pending.exists())
 
-    # MARK: - B29-07: Product PDF export provenance block parses & runs on Apple /usr/bin/python3 (3.9.6)
+    # MARK: - B29-07: Product PDF export provenance block parses & runs on unified Python 3.14
     def test_b29_07_product_export_python39_compat(self):
         script_path = ROOT / 'scripts/test-issue64-product-export.sh'
         freeze_code = _extract_heredoc(script_path, 'PY_FREEZE_PROV')
-        sys_py = '/usr/bin/python3'
-        self.assertTrue(Path(sys_py).exists(), 'Expected macOS system /usr/bin/python3')
+        sys_py = sys.executable
 
         with tempfile.TemporaryDirectory(prefix='flux-b29-07-') as d:
             tmp = Path(d)
@@ -1021,9 +1020,7 @@ class Round29ScriptsHardeningTests(unittest.TestCase):
                 ('textarea-selfclose-script', '<textarea/><script type="module" src="assets/app.js"></script></textarea><link rel="stylesheet" href="assets/app.css">'),
                 ('title-css', '<title><link rel="stylesheet" href="assets/app.css"></title><script type="module" src="assets/app.js"></script>'),
             ]
-            interpreters = ['/usr/bin/python3']
-            if Path(sys.executable).resolve() != Path('/usr/bin/python3').resolve():
-                interpreters.append(sys.executable)
+            interpreters = [sys.executable]
             for interp in interpreters:
                 for label, html_body in bad_htmls:
                     (bundle / 'index.html').write_text(f'<!doctype html><html><head>{html_body}</head><body></body></html>\n', encoding='utf-8')

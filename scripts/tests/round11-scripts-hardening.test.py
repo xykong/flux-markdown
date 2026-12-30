@@ -1442,15 +1442,18 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
 
         # B12-47: Extract and execute the ACTUAL guard block embedded in .github/workflows/ci.yml
         # against both the complete list (pass) and an omitted list (fail naming the missing file)!
-        m_guard = re.search(r"python3 - \"\$\{executed_suites\[@\]\}\" <<'PY'\n(.*?)\n\s*PY\b", ci_text, re.S)
+        m_guard = re.search(r"\"\$py_bin\" - \"\$\{executed_suite_records\[@\]\}\" <<'PY_SUITE_GUARD'\n(.*?)\n\s*PY_SUITE_GUARD\b", ci_text, re.S)
         self.assertIsNotNone(m_guard, 'Could not locate actual Python registration guard in .github/workflows/ci.yml')
         import textwrap
         actual_guard = textwrap.dedent(m_guard.group(1))
-        ok_chk = subprocess.run([sys.executable, '-c', actual_guard, *sorted(discovered)], cwd=ROOT, capture_output=True, text=True)
+        py_real = os.path.realpath(sys.executable)
+        guard_env = clean_git_env(EXPECTED_PY_REAL=py_real, EXPECTED_PY_VER='3.14')
+        full_recs = [f'python3.14|full|{s}|{py_real}' for s in sorted(discovered)]
+        ok_chk = subprocess.run([sys.executable, '-c', actual_guard, *full_recs], cwd=ROOT, env=guard_env, capture_output=True, text=True)
         self.assertEqual(ok_chk.returncode, 0, f'Actual CI guard rejected complete list: {ok_chk.stderr}')
         missing_suite = sorted(discovered)[-1]
-        omitted = sorted(discovered)[:-1]
-        bad_chk = subprocess.run([sys.executable, '-c', actual_guard, *omitted], cwd=ROOT, capture_output=True, text=True)
+        omitted = full_recs[:-1]
+        bad_chk = subprocess.run([sys.executable, '-c', actual_guard, *omitted], cwd=ROOT, env=guard_env, capture_output=True, text=True)
         self.assertNotEqual(bad_chk.returncode, 0, 'Actual CI guard must reject omitted suite')
         self.assertIn(missing_suite, bad_chk.stderr, f'Actual CI guard failure must name missing suite {missing_suite}: {bad_chk.stderr}')
 

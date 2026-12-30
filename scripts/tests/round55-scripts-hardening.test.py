@@ -105,7 +105,8 @@ class Round55ScriptsHardeningTests(unittest.TestCase):
             else:
                 break
         strip_script = "\n".join(lines) + "\n"
-        self.assertIn("asset-closure.py", strip_script)
+        self.assertNotIn("/usr/bin/python3", strip_script)
+        self.assertIn(".vite/manifest.json", strip_script)
 
         # 1. Symlinked host-only asset inside assets/ must fail the strip script!
         with tempfile.TemporaryDirectory(prefix="r55-f02-sym-") as td:
