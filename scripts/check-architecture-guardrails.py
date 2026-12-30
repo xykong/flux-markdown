@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # Frozen upper bounds at 2026-12-30 (monotonically decrease as legacy RoundN suites are retired).
 MAX_LEGACY_SWIFT_ROUND_FILES = 123
 MAX_LEGACY_TS_ROUND_FILES = 64
-MAX_LEGACY_PY_ROUND_FILES = 58
+MAX_LEGACY_PY_ROUND_FILES = 0
 
 
 def main() -> int:

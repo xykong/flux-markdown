@@ -48,8 +48,10 @@ jobs:
         working-directory: web-renderer
         run: npm ci
 
-      - name: Check internal Markdown links
-        run: bash scripts/check-links.sh
+      - name: Check internal Markdown links and architecture guardrails
+        run: |
+          bash scripts/check-links.sh
+          python3 scripts/check-architecture-guardrails.py
 
       - name: Test workflow security and Feishu notification payloads
         run: |
@@ -90,7 +92,7 @@ jobs:
   macos-build-test:
     name: macOS build + XCTest
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 45
     env:
       CI: true
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
@@ -187,68 +189,11 @@ jobs:
           }
           ALL_PY_SUITES=(
             scripts/tests/appcast-generation.test.py
-            scripts/tests/release-publication.test.py
+            scripts/tests/asset-closure-and-ci.test.py
             scripts/tests/macports-export.test.py
             scripts/tests/quicklook-session.test.py
+            scripts/tests/release-publication.test.py
             scripts/tests/update-diagnostics.test.py
-            scripts/tests/round2-scripts-hardening.test.py
-            scripts/tests/round6-scripts-hardening.test.py
-            scripts/tests/round7-scripts-hardening.test.py
-            scripts/tests/round8-scripts-hardening.test.py
-            scripts/tests/round9-scripts-hardening.test.py
-            scripts/tests/round10-scripts-hardening.test.py
-            scripts/tests/round11-scripts-hardening.test.py
-            scripts/tests/round12-scripts-hardening.test.py
-            scripts/tests/round13-scripts-hardening.test.py
-            scripts/tests/round14-scripts-hardening.test.py
-            scripts/tests/round15-scripts-hardening.test.py
-            scripts/tests/round16-scripts-hardening.test.py
-            scripts/tests/round17-scripts-hardening.test.py
-            scripts/tests/round18-scripts-hardening.test.py
-            scripts/tests/round19-scripts-hardening.test.py
-            scripts/tests/round20-scripts-hardening.test.py
-            scripts/tests/round21-scripts-hardening.test.py
-            scripts/tests/round22-scripts-hardening.test.py
-            scripts/tests/round23-scripts-hardening.test.py
-            scripts/tests/round24-scripts-hardening.test.py
-            scripts/tests/round25-scripts-hardening.test.py
-            scripts/tests/round26-scripts-hardening.test.py
-            scripts/tests/round27-scripts-hardening.test.py
-            scripts/tests/round28-scripts-hardening.test.py
-            scripts/tests/round29-scripts-hardening.test.py
-            scripts/tests/round30-scripts-hardening.test.py
-            scripts/tests/round31-scripts-hardening.test.py
-            scripts/tests/round32-scripts-hardening.test.py
-            scripts/tests/round33-scripts-hardening.test.py
-            scripts/tests/round34-scripts-hardening.test.py
-            scripts/tests/round35-scripts-hardening.test.py
-            scripts/tests/round36-scripts-hardening.test.py
-            scripts/tests/round37-scripts-hardening.test.py
-            scripts/tests/round38-scripts-hardening.test.py
-            scripts/tests/round39-scripts-hardening.test.py
-            scripts/tests/round40-scripts-hardening.test.py
-            scripts/tests/round41-scripts-hardening.test.py
-            scripts/tests/round42-scripts-hardening.test.py
-            scripts/tests/round43-scripts-hardening.test.py
-            scripts/tests/round44-scripts-hardening.test.py
-            scripts/tests/round45-scripts-hardening.test.py
-            scripts/tests/round46-scripts-hardening.test.py
-            scripts/tests/round47-scripts-hardening.test.py
-            scripts/tests/round48-scripts-hardening.test.py
-            scripts/tests/round49-scripts-hardening.test.py
-            scripts/tests/round50-scripts-hardening.test.py
-            scripts/tests/round51-scripts-hardening.test.py
-            scripts/tests/round52-scripts-hardening.test.py
-            scripts/tests/round53-scripts-hardening.test.py
-            scripts/tests/round54-scripts-hardening.test.py
-            scripts/tests/round55-scripts-hardening.test.py
-            scripts/tests/round56-scripts-hardening.test.py
-            scripts/tests/round57-scripts-hardening.test.py
-            scripts/tests/round58-scripts-hardening.test.py
-            scripts/tests/round59-scripts-hardening.test.py
-            scripts/tests/round60-scripts-hardening.test.py
-            scripts/tests/round61-scripts-hardening.test.py
-            scripts/tests/round62-scripts-hardening.test.py
           )
           for suite in "${ALL_PY_SUITES[@]}"; do
             if [ "$suite" = "scripts/tests/release-publication.test.py" ]; then
