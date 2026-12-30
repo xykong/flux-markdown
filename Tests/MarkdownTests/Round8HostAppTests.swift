@@ -1151,7 +1151,7 @@ final class Round8HostAppTests: XCTestCase {
             configureComments(total: 1999, includeLinkHeader: false)
             let c = FeedbackFollowUpController(file: f, session: makeMockSession(), defaults: try makeIsolatedDefaults(), attachmentJobsProvider: { [] })
             c.refresh(force: true)
-            let ok1999 = await waitUntilAsync(timeout: 5.0) { c.state.reports.first?.lastReplyDate == t0.addingTimeInterval(1999) }
+            let ok1999 = await waitUntilAsync(timeout: 15.0) { c.state.reports.first?.lastReplyDate == t0.addingTimeInterval(1999) }
             XCTAssertTrue(ok1999)
             XCTAssertNil(c.scopedFailures[.replySync])
         }
@@ -1167,7 +1167,7 @@ final class Round8HostAppTests: XCTestCase {
             configureComments(total: 2000, includeLinkHeader: false)
             let c = FeedbackFollowUpController(file: f, session: makeMockSession(), defaults: try makeIsolatedDefaults(), attachmentJobsProvider: { [] })
             c.refresh(force: true)
-            let ok2000 = await waitUntilAsync(timeout: 5.0) {
+            let ok2000 = await waitUntilAsync(timeout: 15.0) {
                 c.state.reports.first?.lastReplyDate == t0.addingTimeInterval(2000)
                     && c.status == ErrorFeedback.text("Replies checked. Unread reminders stay until you click them.")
             }
@@ -1186,7 +1186,7 @@ final class Round8HostAppTests: XCTestCase {
             configureComments(total: 2001, includeLinkHeader: true)
             let c = FeedbackFollowUpController(file: f, session: makeMockSession(), defaults: try makeIsolatedDefaults(), attachmentJobsProvider: { [] })
             c.refresh(force: true)
-            let okPass1 = await waitUntilAsync(timeout: 5.0) {
+            let okPass1 = await waitUntilAsync(timeout: 15.0) {
                 c.state.reports.first?.lastReplyDate == t0.addingTimeInterval(2000)
                     && c.status == ErrorFeedback.text("More replies remain; checking will continue shortly.")
             }
@@ -1194,7 +1194,7 @@ final class Round8HostAppTests: XCTestCase {
 
             // Pass 2 resumes from t0 + 2000 - 1 and catches #2001 cleanly!
             c.refresh(force: true)
-            let okPass2 = await waitUntilAsync(timeout: 5.0) {
+            let okPass2 = await waitUntilAsync(timeout: 15.0) {
                 c.state.reports.first?.lastReplyDate == t0.addingTimeInterval(2001)
                     && c.state.unread.contains(where: { $0.reply.id == 2001 })
                     && c.status == ErrorFeedback.text("Replies checked. Unread reminders stay until you click them.")

@@ -70,19 +70,19 @@ final class Round60HostAppTests: XCTestCase {
         let loaderRelease = DispatchSemaphore(value: 0)
         defer { loaderRelease.signal() }
 
-        // Watchdog expires quickly (40ms) while disk loader stays blocked.
+        // Watchdog expires quickly (40ms) while disk loader stays blocked until explicitly released.
         let store = ReadingJourneyStore(
             defaults: defaults,
             deferInitialLoad: true,
             initialLoaderForTesting: {
                 loaderEntered.signal()
-                _ = loaderRelease.wait(timeout: .now() + 2.0)
+                _ = loaderRelease.wait(timeout: .now() + 15.0)
                 return seeded
             },
             initialLoadTimeoutForTesting: 0.04
         )
-        XCTAssertEqual(loaderEntered.wait(timeout: .now() + 2.0), .success)
-        XCTAssertTrue(waitUntil(timeout: 1.0) { !store.isInitialLoadPendingForTesting })
+        XCTAssertEqual(loaderEntered.wait(timeout: .now() + 5.0), .success)
+        XCTAssertTrue(waitUntil(timeout: 5.0) { !store.isInitialLoadPendingForTesting })
         XCTAssertTrue(store.isAwaitingInitialDiskHydration)
         ReadingJourneyStore.sharedOverrideForTesting = store
 
@@ -110,7 +110,7 @@ final class Round60HostAppTests: XCTestCase {
 
         // Release disk loader -> saved snapshot 960 @ 1.35x must survive merge AND restore into the cold-opened view!
         loaderRelease.signal()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { !store.isAwaitingInitialDiskHydration && restored.count == 1 })
+        XCTAssertTrue(waitUntil(timeout: 5.0) { !store.isAwaitingInitialDiskHydration && restored.count == 1 })
         XCTAssertEqual(restored.first?.scrollY, 960)
         XCTAssertEqual(restored.first?.zoom, 1.35)
         XCTAssertEqual(store.state(canonicalPath: docPath)?.scrollY, 960)

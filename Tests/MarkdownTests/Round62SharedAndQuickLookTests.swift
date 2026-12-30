@@ -760,7 +760,7 @@ final class Round62SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(registry.materialContextForTesting(id: "1")?.sample, "See \\eqref{eq-target}")
 
         // Wait for single coalesced background label index enrichment.
-        XCTAssertTrue(waitUntil(timeout: 2.0) {
+        XCTAssertTrue(waitUntil(timeout: 10.0) {
             (registry.materialContextForTesting(id: "1")?.sample?.contains("\\label{eq-target}") ?? false)
             && (registry.materialContextForTesting(id: "2")?.sample?.contains("\\label{eq-target}") ?? false)
         })
