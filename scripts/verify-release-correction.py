@@ -7,6 +7,8 @@ running under `PYTHONOPTIMIZE=1` or `python3 -O` never removes safeguards.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -60,6 +62,39 @@ def _require_positive_release_id(release: dict, label: str) -> int:
     if type(raw_id) is not int or raw_id <= 0:
         _fail(f"Missing or invalid positive integer release id in {label}: {raw_id!r}")
     return raw_id
+
+
+def _validate_release_snapshot_fields(release: dict, label: str, *, require_body: bool = True) -> None:
+    """R62 RC-F18: Require explicit presence and valid types for every required release metadata
+    field and `body` before comparing two release snapshots so omitted fields can never compare
+    equal or be conflated with explicit null."""
+    _require_positive_release_id(release, label)
+    for field in ("id", "tag_name", "target_commitish", "name", "draft", "prerelease"):
+        if field not in release:
+            _fail(f"Missing required release metadata field {field!r} in {label}")
+    tag_name = release.get("tag_name")
+    if not isinstance(tag_name, str) or not tag_name.strip():
+        _fail(f"Invalid tag_name in {label}: {tag_name!r}")
+    target_commitish = release.get("target_commitish")
+    if not isinstance(target_commitish, str) or not target_commitish.strip():
+        _fail(f"Invalid target_commitish in {label}: {target_commitish!r}")
+    name = release.get("name")
+    if name is not None and not isinstance(name, str):
+        _fail(f"Invalid name in {label}: {name!r}")
+    if type(release.get("draft")) is not bool:
+        _fail(f"Invalid draft flag in {label}: {release.get('draft')!r}")
+    if type(release.get("prerelease")) is not bool:
+        _fail(f"Invalid prerelease flag in {label}: {release.get('prerelease')!r}")
+    if "published_at" in release:
+        pub_at = release.get("published_at")
+        if pub_at is not None and not isinstance(pub_at, str):
+            _fail(f"Invalid published_at in {label}: {pub_at!r}")
+    if require_body:
+        if "body" not in release:
+            _fail(f"Missing required release field 'body' in {label}")
+        body_val = release.get("body")
+        if body_val is not None and not isinstance(body_val, str):
+            _fail(f"Invalid release 'body' type in {label}: {type(body_val).__name__}")
 
 
 def _fail(msg: str) -> None:
@@ -187,9 +222,24 @@ def _resolve_manifest_dmg(version: str, manifest_path: Path, artifacts_dir: Path
     return dmg_path, expected_sha, manifest_sha
 
 
+def _select_manifest_path(version: str, explicit_manifest: str, artifacts_dir: Path) -> Path:
+    """R62 RC-F14: Prefer versioned `release-manifest-v<version>.json` (failing closed if present
+    but symlinked/invalid), falling back to `release-manifest.json` only when the versioned file
+    is absent (downstream `_resolve_manifest_dmg` still requires exact version and digest match)."""
+    if explicit_manifest:
+        return Path(explicit_manifest)
+    versioned = artifacts_dir / f"release-manifest-v{version}.json"
+    if versioned.exists() or versioned.is_symlink():
+        return versioned
+    latest = artifacts_dir / "release-manifest.json"
+    if latest.is_file() and not latest.is_symlink():
+        return latest
+    return versioned
+
+
 def cmd_resolve_manifest_dmg(args: argparse.Namespace) -> int:
     artifacts_dir = Path(args.artifacts_dir)
-    manifest_path = Path(args.manifest) if args.manifest else (artifacts_dir / f"release-manifest-v{args.version}.json")
+    manifest_path = _select_manifest_path(args.version, args.manifest, artifacts_dir)
     dmg_path, sha, manifest_sha = _resolve_manifest_dmg(args.version, manifest_path, artifacts_dir)
     print(json.dumps({
         "version": args.version,
@@ -266,7 +316,7 @@ def cmd_verify_homebrew(args: argparse.Namespace) -> int:
         _fail(f"Invalid release version: {version!r}")
     artifacts_dir = Path(args.artifacts_dir)
     tap_dir = Path(args.tap_dir)
-    manifest_path = Path(args.manifest) if args.manifest else (artifacts_dir / f"release-manifest-v{version}.json")
+    manifest_path = _select_manifest_path(version, args.manifest, artifacts_dir)
     _, checksum, manifest_sha = _resolve_manifest_dmg(version, manifest_path, artifacts_dir)
 
     rendered_digests: dict[str, str] = {}
@@ -581,12 +631,32 @@ def _load_frozen_baseline_assets(root: Path, release_id: int) -> dict[str, tuple
     return out
 
 
+def _rename_excl(src: str, dst: str) -> str:
+    """Atomic create-only rename using macOS `renamex_np(..., RENAME_EXCL)`.
+    Returns `'created'` on success, `'exists'` on EEXIST, or raises OSError if unsupported."""
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    renamex_np = getattr(libc, "renamex_np", None)
+    if renamex_np is None:
+        raise OSError(errno.ENOSYS, "renamex_np unavailable")
+    renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    renamex_np.restype = ctypes.c_int
+    rc = renamex_np(os.fsencode(src), os.fsencode(dst), 0x00000004)  # RENAME_EXCL
+    if rc == 0:
+        return "created"
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        return "exists"
+    raise OSError(err, os.strerror(err), src, None, dst)
+
+
 def _create_only_write_text(dest: Path, text: str) -> bool:
-    """R61 B-F05: Publish UTF-8 text strictly with create-only semantics (never replacing an
-    already-frozen destination). Returns True if this call created `dest`, or False if a
-    concurrent writer created `dest` first (FileExistsError)."""
+    """R61 B-F05 & R62 RC-F17: Publish UTF-8 text strictly with atomic create-only semantics
+    (never replacing an already-frozen destination and never exposing a partial/empty file at
+    `dest` before syncing). Returns True if this call created `dest`, or False if a concurrent
+    writer created `dest` first (EEXIST)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_moved = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
@@ -596,28 +666,26 @@ def _create_only_write_text(dest: Path, text: str) -> bool:
             os.link(tmp, dest)
         except FileExistsError:
             return False
-        except OSError:
-            # Filesystem without hard-link support: fall back to atomic O_CREAT|O_EXCL write.
+        except OSError as link_err:
+            # Filesystem without hard-link support: publish the fully synced temp file atomically
+            # via macOS RENAME_EXCL instead of opening `dest` with O_CREAT|O_EXCL (which would
+            # expose an empty/partial file on crash before flush). Fail closed if unavailable.
             try:
-                ex_fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-            except FileExistsError:
+                status = _rename_excl(tmp, str(dest))
+            except OSError as ren_err:
+                raise OSError(
+                    ren_err.errno or errno.ENOTSUP,
+                    f"Atomic create-only publication unavailable for {dest} (link: {link_err}; renamex_np: {ren_err})",
+                ) from ren_err
+            if status == "exists":
                 return False
-            try:
-                with os.fdopen(ex_fd, "w", encoding="utf-8") as ex_fh:
-                    ex_fh.write(text)
-                    ex_fh.flush()
-                    os.fsync(ex_fh.fileno())
-            except BaseException:
-                try:
-                    os.unlink(dest)
-                except OSError:
-                    pass
-                raise
+            tmp_moved = True
     finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if not tmp_moved:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     _fsync_dir(dest.parent)
     return True
 
@@ -706,12 +774,15 @@ def cmd_prepare_release_patch(args: argparse.Namespace) -> int:
     verified_files = {name: (size, sha) for name, (size, sha, _d, _i, _c) in verified_records.items()}
     explicit_baseline_entries = getattr(args, "verified_baseline_asset_file", None) or []
     old_id = _require_positive_release_id(old, "release-before.json")
-    _require_positive_release_id(current, "release-current.json")
-    if current.get("body") != old.get("body"):
+    _validate_release_snapshot_fields(old, "release-before.json", require_body=True)
+    _validate_release_snapshot_fields(current, "release-current.json", require_body=True)
+    if current["body"] != old["body"]:
         _fail("Concurrent body edit detected: merge latest release body before publishing")
     for field in RELEASE_METADATA_FIELDS:
-        if current.get(field) != old.get(field):
-            _fail(f"Concurrent release metadata change in field {field!r}: {old.get(field)!r} -> {current.get(field)!r}")
+        if (field in old) != (field in current):
+            _fail(f"Concurrent release metadata presence change in field {field!r}: before={field in old}, current={field in current}")
+        if field in old and current[field] != old[field]:
+            _fail(f"Concurrent release metadata change in field {field!r}: {old[field]!r} -> {current[field]!r}")
 
     # R46 F-18 & R60 B-F06: Never compare one file/inode with itself across current and baseline
     # inputs, and NEVER overwrite an already-frozen baseline during routine prepare-release-patch!
@@ -781,15 +852,18 @@ def cmd_verify_release_readback(args: argparse.Namespace) -> int:
     verified_files = {name: (size, sha) for name, (size, sha, _d, _i, _c) in verified_records.items()}
     explicit_baseline_entries = getattr(args, "verified_baseline_asset_file", None) or []
     old_id = _require_positive_release_id(old, "release-before.json")
-    _require_positive_release_id(new, "release-after.json")
-    actual_body = new.get("body")
+    _validate_release_snapshot_fields(old, "release-before.json", require_body=True)
+    _validate_release_snapshot_fields(new, "release-after.json", require_body=True)
+    actual_body = new["body"]
     if not isinstance(actual_body, str) or not actual_body.strip():
         _fail("Post-PATCH readback body is missing, empty, or whitespace-only")
     if actual_body != expected_body:
         _fail("Post-PATCH readback body differs from notes-after.md")
     for field in RELEASE_METADATA_FIELDS:
-        if new.get(field) != old.get(field):
-            _fail(f"Post-PATCH metadata field {field!r} changed unexpectedly: {old.get(field)!r} -> {new.get(field)!r}")
+        if (field in old) != (field in new):
+            _fail(f"Post-PATCH metadata field presence change in {field!r}: before={field in old}, after={field in new}")
+        if field in old and new[field] != old[field]:
+            _fail(f"Post-PATCH metadata field {field!r} changed unexpectedly: {old[field]!r} -> {new[field]!r}")
 
     # R46 F-18 & R60 B-F06: Readback MUST compare fresh post-PATCH `--verified-asset-file` bytes
     # against independent baseline evidence — rejecting path/hard-link aliases AND requiring any

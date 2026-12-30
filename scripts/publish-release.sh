@@ -470,6 +470,7 @@ TMP_BASELINE=""
 TMP_NOTES_PATCH=""
 TMP_APPCAST_DIGEST=""
 TMP_PUBLIC_FEED=""
+TMP_PUB_ASSET_DIR=""
 COMPLETED=0
 LOCK_HELD=0
 CHECKOUT_LOCK_HELD=0
@@ -738,6 +739,9 @@ cleanup() {
         elif [ -f "$TMP_PUBLIC_FEED" ]; then
             rm -f "$TMP_PUBLIC_FEED"
         fi
+    fi
+    if [ -n "$TMP_PUB_ASSET_DIR" ] && [ -d "$TMP_PUB_ASSET_DIR" ]; then
+        rm -rf "$TMP_PUB_ASSET_DIR"
     fi
     release_release_operation_lock
     LOCK_HELD=0
@@ -1809,6 +1813,7 @@ PY_PUB_ASSET_CFG
 
     local pub_dir
     pub_dir=$(umask 077 && mktemp -d)
+    TMP_PUB_ASSET_DIR="$pub_dir"
     local asset name expected_sha expected_size encoded_name pub_url
     for asset in "${ASSETS[@]}"; do
         name=$(basename "$asset")
@@ -1859,6 +1864,7 @@ PY_CHECK_PUB_ASSET
         done
         if [ "$ok" -ne 1 ]; then
             rm -rf "$pub_dir"
+            TMP_PUB_ASSET_DIR=""
             GITHUB_CHANNEL_STATUS="public-assets-pending"
             record "github=public-assets-pending sparkle=pending homebrew=pending (v$NEW_FULL_VERSION)" 1 || true
             echo "❌ Public GitHub release asset availability check failed for $name after ${PUB_ASSET_RETRIES} attempt(s): $last_err" >&2
@@ -1866,6 +1872,7 @@ PY_CHECK_PUB_ASSET
         fi
     done
     rm -rf "$pub_dir"
+    TMP_PUB_ASSET_DIR=""
     return 0
 }
 
@@ -2241,11 +2248,59 @@ STAGE=homebrew
 # Pin canonical tap identity and reject local-origin bypasses; pass frozen private DMG snapshot & SHA-256
 # and prevent any checkout GIT_INDEX_FILE from reaching the tap repository (B7-04, B10-04, B11-15, B22-25, B32-04).
 env -u GIT_INDEX_FILE \
+    FLUX_PUBLISHER_HOLDING_CHECKOUT_LOCK=1 \
     HOMEBREW_TAP_REPO="$CANONICAL_HOMEBREW_TAP_REPO" \
     FLUX_ALLOW_LOCAL_TAP_ORIGIN=0 \
     FLUX_DMG_PATH="$PRIVATE_DMG_SNAPSHOT" \
     FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" \
     ./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
+# R62 RC-F10/PC-F04: Require a matching, canonical, manifest- and DMG-bound verified Homebrew
+# receipt on disk BEFORE advancing the durable publication checkpoint to homebrew=complete!
+python3 - "build/artifacts/homebrew-verified-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$CANONICAL_HOMEBREW_TAP_REPO" "$MANIFEST_SHA256" "$FROZEN_DMG_SHA256" <<'PY_VERIFY_HB_RECEIPT'
+import json, re, sys
+from pathlib import Path
+
+def _no_dup_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+rec_p = Path(sys.argv[1])
+ver, canon_repo, expected_mf_sha, expected_dmg_sha = sys.argv[2:6]
+if rec_p.is_symlink() or not rec_p.is_file():
+    sys.exit(
+        f"❌ Homebrew updater returned 0, but required canonical verified receipt {rec_p} is missing; "
+        "refusing to mark homebrew=complete."
+    )
+try:
+    rec = json.loads(rec_p.read_text(encoding="utf-8"), object_pairs_hook=_no_dup_pairs)
+except Exception as exc:
+    sys.exit(f"❌ Unreadable canonical Homebrew receipt {rec_p}: {exc}; refusing to mark homebrew=complete.")
+if not isinstance(rec, dict) or rec.get("version") != ver:
+    sys.exit(f"❌ Canonical Homebrew receipt {rec_p} version ({rec.get('version')!r}) does not match {ver!r}.")
+if str(rec.get("tap_repo") or "").strip().lower() != canon_repo.strip().lower():
+    sys.exit(f"❌ Canonical Homebrew receipt {rec_p} tap_repo ({rec.get('tap_repo')!r}) does not match {canon_repo!r}.")
+if rec.get("canonical_origin_verified") is not True or rec.get("local_test_origin") is not False:
+    sys.exit(f"❌ Canonical Homebrew receipt {rec_p} is not a verified canonical-origin receipt.")
+if rec.get("manifest_sha256") != expected_mf_sha:
+    sys.exit(
+        f"❌ Canonical Homebrew receipt {rec_p} manifest_sha256 ({rec.get('manifest_sha256')!r}) "
+        f"does not match frozen manifest ({expected_mf_sha!r})."
+    )
+if rec.get("dmg_sha256") != expected_dmg_sha:
+    sys.exit(
+        f"❌ Canonical Homebrew receipt {rec_p} dmg_sha256 ({rec.get('dmg_sha256')!r}) "
+        f"does not match frozen DMG ({expected_dmg_sha!r})."
+    )
+if not (isinstance(rec.get("remote_master_oid"), str) and re.fullmatch(r"[0-9a-f]{40}", rec["remote_master_oid"])):
+    sys.exit(f"❌ Canonical Homebrew receipt {rec_p} has invalid remote_master_oid.")
+for key in ("rendered_tap_sha256", "rendered_official_sha256"):
+    if not (isinstance(rec.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", rec[key])):
+        sys.exit(f"❌ Canonical Homebrew receipt {rec_p} has invalid {key}.")
+PY_VERIFY_HB_RECEIPT
 HOMEBREW_CHANNEL_STATUS="complete"
 STAGE="finalization"
 record "github=complete sparkle=complete homebrew=complete (v$NEW_FULL_VERSION)" 1

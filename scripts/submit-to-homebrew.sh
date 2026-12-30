@@ -303,7 +303,12 @@ if ! xcrun stapler validate "$APP_PATH" >/dev/null 2>&1 && ! xcrun stapler valid
     exit 1
 fi
 
-detach_dmg_mount_verified "$MOUNT_DIR" "$DMG_FILE" "$MOUNT_DEV" || { echo "❌ Failed to detach DMG mount: $MOUNT_DIR" >&2; exit 1; }
+DETACH_RC=0
+detach_dmg_mount_verified "$MOUNT_DIR" "$DMG_FILE" "$MOUNT_DEV" || DETACH_RC=$?
+if [ "$DETACH_RC" -ne 0 ]; then
+    echo "❌ Failed to detach DMG mount (rc=$DETACH_RC): $MOUNT_DIR" >&2
+    exit "$DETACH_RC"
+fi
 MOUNT_DIR=""
 MOUNT_DEV=""
 ATTACH_ATTEMPTED=0

@@ -28,12 +28,12 @@ PINNED_OID=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --output)
-            [ "$#" -ge 2 ] || { echo "❌ Missing value for --output" >&2; exit 2; }
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "❌ Missing or empty value for --output" >&2; exit 2; }
             DMG_OUTPUT="$2"
             shift 2
             ;;
         --commit)
-            [ "$#" -ge 2 ] || { echo "❌ Missing value for --commit" >&2; exit 2; }
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "❌ Missing or empty value for --commit" >&2; exit 2; }
             PACKAGE_COMMIT="$2"
             shift 2
             ;;
@@ -47,6 +47,13 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+case "$DMG_OUTPUT" in
+    ""|*/)
+        echo "❌ --output must be a non-empty file path without a trailing slash: $DMG_OUTPUT" >&2
+        exit 2
+        ;;
+esac
 
 cleanup() {
     local code=$?
@@ -132,9 +139,9 @@ if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
     exit 1
 fi
 
-# B12-35: Reject directory destinations up front before building or staging.
-if [ -d "$DMG_OUTPUT" ]; then
-    echo "❌ --output must be a file path, not an existing directory: $DMG_OUTPUT" >&2
+# B12-35 & R62 PC-F06: Reject symlink and directory destinations up front before building or staging.
+if [ -L "$DMG_OUTPUT" ] || [ -d "$DMG_OUTPUT" ]; then
+    echo "❌ --output must be a regular file path, not a symlink or existing directory: $DMG_OUTPUT" >&2
     exit 2
 fi
 
@@ -503,7 +510,7 @@ mkdir -p "$DMG_OUTPUT_DIR"
 # 4. Prepare temporary folder (extracting installer & artwork from pinned commit when releasing — B10-07)
 TMP_DIR=$(mktemp -d)
 echo "📂 Preparing DMG content in $TMP_DIR..."
-cp -R "$APP_PATH" "$TMP_DIR/"
+cp -R "${APP_PATH%/}" "$TMP_DIR/$APP_BUNDLE"
 # B32-05: Verify private staged app copy immediately after copy (eliminating TOCTOU swap window!).
 verify_app_bundle_tree_digest "$TMP_DIR/$APP_BUNDLE" "$EXPECTED_APP_TREE_SHA256" "private staged DMG copy"
 mkdir -p "$TMP_DIR/.background"
@@ -631,8 +638,8 @@ if (
         f"(expected dev:ino={expected['dev']}:{expected['ino']} size={expected['size']} sha={expected['sha256'][:12]}, "
         f"got dev:ino={st_src.st_dev}:{st_src.st_ino} size={st_src.st_size} sha={actual_sha[:12]}); refusing placement"
     )
-if os.path.isdir(dst) and not os.path.islink(dst):
-    sys.exit(f"❌ Refusing to publish DMG onto directory destination: {dst}")
+if os.path.islink(dst) or os.path.isdir(dst):
+    sys.exit(f"❌ Refusing to publish DMG onto symlink or directory destination: {dst}")
 
 _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 _libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
@@ -654,7 +661,7 @@ def _file_sha256(p: Path) -> str:
 def _parse_dmg_digest_receipt(p: Path) -> dict | None:
     try:
         raw = p.read_text(encoding="utf-8", errors="strict").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     if not raw:
         return {}
@@ -730,13 +737,43 @@ class _DmgReceiptDirSyncError(OSError):
     Outer recovery MUST NOT infer confirmed durability or discard backup DMG / publication intent."""
 
 
-def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, payload_bytes: bytes) -> None:
-    """B30-16, B31-03, R57 F-01 & R59 B-F05: Takes EXCLUSIVE ownership of `rtmp_path` before
-    publishing DMG digest receipt via exclusive insertion when absent or reversible RENAME_SWAP
-    with displaced identity+bytes verification when pre-existing, followed by checked parent-dir fsync."""
+class _DmgReceiptPreSwapError(OSError):
+    """R62 PC-F01: Receipt publication failed before installing our staged receipt at `target_dp`.
+    Outer recovery MUST roll back the DMG and MUST NOT infer `publication_committed`."""
+
+
+class _DmgReceiptReversedConflictError(OSError):
+    """R62 PC-F01: Concurrent receipt conflict or inspection error occurred and reverse-swap cleanly
+    restored the original receipt at `target_dp`. Outer recovery MUST roll back the DMG."""
+
+
+class _DmgReceiptUnreversedConflictError(OSError):
+    """R62 PC-F01: Post-swap receipt conflict or inspection error occurred and reverse-swap could
+    not restore `target_dp`. Outer recovery MUST preserve live DMG, receipt, displaced copy,
+    `prev_backup`, and `pub_intent_path` without inferring `publication_committed`."""
+
+
+class _DmgReceiptConcurrentMatchError(OSError):
+    """R62 PC-F01 & R42 F-05: Exclusive receipt insertion failed because a concurrent file already
+    occupies `target_dp` with exact matching receipt bytes. Outer recovery MUST preserve the
+    already-matching live DMG+receipt pair AND keep `prev_backup` and `pub_intent_path` untouched
+    (never inferring `publication_committed = True` and never rolling back the matching live DMG)."""
+
+
+def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, payload_bytes: bytes) -> tuple[int, int]:
+    """B30-16, B31-03, R57 F-01, R59 B-F05 & R62 PC-F01: Takes EXCLUSIVE ownership of `rtmp_path`
+    before publishing DMG digest receipt via exclusive insertion when absent or reversible RENAME_SWAP
+    with displaced identity+bytes verification when pre-existing, followed by checked parent-dir fsync.
+    Returns `(st_dev, st_ino)` of our durably committed receipt ONLY after `_fsync_dir` succeeds."""
     try:
         st_r = os.lstat(rtmp_path)
         rtmp_id = (st_r.st_dev, st_r.st_ino)
+    except OSError as stat_err:
+        try:
+            os.unlink(rtmp_path)
+        except OSError:
+            pass
+        raise _DmgReceiptPreSwapError(f"Could not stat staged DMG receipt {rtmp_path}: {stat_err}") from stat_err
     except BaseException:
         try:
             os.unlink(rtmp_path)
@@ -749,20 +786,30 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
                 os.unlink(rtmp_path)
             except OSError:
                 pass
-            raise OSError(f"Concurrent file appeared at FLUX_DMG_DIGEST_OUT ({target_dp}) before commit")
+            concurrent_matches = False
+            try:
+                if target_dp.is_file() and not target_dp.is_symlink() and target_dp.read_bytes() == payload_bytes:
+                    concurrent_matches = True
+            except OSError:
+                concurrent_matches = False
+            if concurrent_matches:
+                raise _DmgReceiptConcurrentMatchError(
+                    f"Concurrent matching receipt appeared at FLUX_DMG_DIGEST_OUT ({target_dp}) before commit"
+                )
+            raise _DmgReceiptPreSwapError(f"Concurrent file appeared at FLUX_DMG_DIGEST_OUT ({target_dp}) before commit")
         try:
             _fsync_dir(target_dp.parent)
         except OSError as sync_err:
             raise _DmgReceiptDirSyncError(
                 f"Receipt parent-directory fsync failed for {target_dp}: {sync_err}"
             ) from sync_err
-        return
+        return rtmp_id
     if not _rename_swap(rtmp_path, str(target_dp)):
         try:
             os.unlink(rtmp_path)
         except OSError:
             pass
-        raise OSError(f"Pre-existing DMG receipt {target_dp} changed or disappeared before atomic swap")
+        raise _DmgReceiptPreSwapError(f"Pre-existing DMG receipt {target_dp} changed or disappeared before atomic swap")
     # B31-03: Swap succeeded — `rtmp_path` now holds whatever was at `target_dp`! Default to
     # preserving `rtmp_path` across ANY inspection or reverse-swap error until positively proven safe.
     preserve_rtmp = True
@@ -784,12 +831,14 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
                             rev_ok = True
             except OSError:
                 rev_ok = False
-            raise OSError(
+            err_cls = _DmgReceiptReversedConflictError if rev_ok else _DmgReceiptUnreversedConflictError
+            raise err_cls(
                 f"Could not verify displaced DMG receipt for {target_dp} ({inspect_err})"
                 + ("; restored original receipt untouched" if rev_ok else f"; preserved displaced copy at {rtmp_path}")
             ) from inspect_err
         if (disp_st.st_dev, disp_st.st_ino) != (orig_snap[0], orig_snap[1]) or disp_bytes != orig_snap[2]:
             live_ok = False
+            rev_ok = False
             try:
                 ls = os.lstat(target_dp)
                 live_ok = (ls.st_dev, ls.st_ino) == rtmp_id and target_dp.read_bytes() == payload_bytes
@@ -800,9 +849,12 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
                     if Path(rtmp_path).read_bytes() == payload_bytes:
                         _fsync_dir(target_dp.parent)
                         preserve_rtmp = False
+                        rev_ok = True
                 except OSError:
                     preserve_rtmp = True
-            raise OSError(
+                    rev_ok = False
+            err_cls = _DmgReceiptReversedConflictError if rev_ok else _DmgReceiptUnreversedConflictError
+            raise err_cls(
                 f"Pre-existing DMG receipt {target_dp} was modified concurrently before commit"
                 + (f"; preserved competing copy at {rtmp_path}" if preserve_rtmp else "; restored competing copy untouched")
             )
@@ -815,6 +867,7 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
                 f"Receipt parent-directory fsync failed for {target_dp} (displaced receipt preserved at {rtmp_path}): {sync_err}"
             ) from sync_err
         preserve_rtmp = False
+        return rtmp_id
     finally:
         if not preserve_rtmp:
             try:
@@ -1394,6 +1447,8 @@ try:
         # so SIGINT right after installing the receipt can NEVER roll back the DMG while stranding the receipt!
         receipt_tmp_owned = dtmp
         receipt_payload_bytes = Path(receipt_tmp_owned).read_bytes()
+        receipt_committed_dev_ino: tuple[int, int] | None = None
+        receipt_durably_committed = False
         dtmp = None
         import signal as _dmg_signal
         _prev_commit_handlers: dict[int, object] = {}
@@ -1408,7 +1463,8 @@ try:
                 except (ValueError, OSError):
                     pass
         try:
-            _publish_checked_dmg_receipt(receipt_tmp_owned, dp, dp_orig_snap, receipt_payload_bytes)
+            receipt_committed_dev_ino = _publish_checked_dmg_receipt(receipt_tmp_owned, dp, dp_orig_snap, receipt_payload_bytes)
+            receipt_durably_committed = True
             if os.environ.get("FLUX_TEST_SIGINT_AFTER_DMG_RECEIPT_COMMIT") == "1":
                 os.kill(os.getpid(), _dmg_signal.SIGINT)
             elif os.environ.get("FLUX_TEST_SIGTERM_AFTER_DMG_RECEIPT_COMMIT") == "1":
@@ -1425,26 +1481,30 @@ try:
     else:
         publication_committed = True
 except BaseException as outer_exc:
-    # R59 B-F05: Distinguish a known post-placement receipt parent-directory sync failure from an
-    # interruption after a confirmed durable commit! NEVER infer `publication_committed` or discard
-    # `prev_backup` / `pub_intent_path` when `_fsync_dir(target_dp.parent)` failed!
-    if isinstance(outer_exc, _DmgReceiptDirSyncError):
+    # R59 B-F05, R42 F-05 & R62 PC-F01: Distinguish a post-placement receipt dir-sync failure,
+    # an un-reversed post-swap receipt conflict, OR a concurrent matching receipt at `target_dp`
+    # from a confirmed durable commit! NEVER roll back a matching live pair and NEVER infer
+    # `publication_committed` or discard `prev_backup` / `pub_intent_path`!
+    if isinstance(outer_exc, (_DmgReceiptDirSyncError, _DmgReceiptUnreversedConflictError, _DmgReceiptConcurrentMatchError)):
         if dtmp is not None:
             try:
                 os.unlink(dtmp)
             except OSError:
                 pass
         sys.stderr.write(
-            f"⚠️  DMG receipt directory sync failed ({outer_exc}); keeping live DMG ({dst}), "
+            f"⚠️  DMG receipt commit was not finalized cleanly ({outer_exc}); keeping live DMG ({dst}), "
             f"receipt ({dp}), prior backup ({prev_backup}), and publication intent ({pub_intent_path}) intact.\n"
         )
         raise
-    # B35-09 & R42 F-05: Before rolling back the DMG on an ambiguous exception, inspect BOTH the
-    # live receipt and live DMG together under the lock — limit the inner try/except strictly to
-    # inspection OSError, and NEVER let a bare `raise` re-enter pre-commit rollback once the pair
-    # is verified as committed!
+    # B35-09, R42 F-05 & R62 PC-F01: Only infer `publication_committed = True` when
+    # `_publish_checked_dmg_receipt` actually returned a durably synced `(dev, ino)` AND both the
+    # live receipt inode+bytes and live DMG inode+digest still match! Pre-swap / reversed-conflict
+    # failures must ALWAYS fall through to DMG rollback without discarding `prev_backup`.
     if (
         not publication_committed
+        and not isinstance(outer_exc, (_DmgReceiptPreSwapError, _DmgReceiptReversedConflictError))
+        and locals().get("receipt_durably_committed") is True
+        and locals().get("receipt_committed_dev_ino") is not None
         and dp is not None
         and receipt_payload_bytes is not None
         and dmg_replaced
@@ -1456,8 +1516,10 @@ except BaseException as outer_exc:
         pair_already_committed = False
         try:
             st_live_dmg = os.lstat(dst_p)
+            st_live_dp = os.lstat(dp)
             if (
-                dp.read_bytes() == receipt_payload_bytes
+                (st_live_dp.st_dev, st_live_dp.st_ino) == locals().get("receipt_committed_dev_ino")
+                and dp.read_bytes() == receipt_payload_bytes
                 and (st_live_dmg.st_dev, st_live_dmg.st_ino) == (st_src.st_dev, st_src.st_ino)
                 and _file_sha256(dst_p) == actual_sha
             ):

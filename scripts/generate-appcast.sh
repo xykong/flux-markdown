@@ -86,11 +86,12 @@ CHANGELOG_FILE_OVERRIDE=""
 PACKAGED_INFO_PLIST_OVERRIDE=""
 OUTPUT_SHA256_FILE="${APPCAST_DIGEST_OUT:-}"
 DMG_FILE=""
+DMG_ARG_PROVIDED=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --changelog-file)
-            [ "$#" -ge 2 ] || { echo "❌ Missing value for --changelog-file" >&2; exit 2; }
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "❌ Missing or empty value for --changelog-file" >&2; exit 2; }
             CHANGELOG_FILE_OVERRIDE="$2"
             shift 2
             ;;
@@ -99,7 +100,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --packaged-info-plist)
-            [ "$#" -ge 2 ] || { echo "❌ Missing value for --packaged-info-plist" >&2; exit 2; }
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "❌ Missing or empty value for --packaged-info-plist" >&2; exit 2; }
             PACKAGED_INFO_PLIST_OVERRIDE="$2"
             shift 2
             ;;
@@ -112,7 +113,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --output-sha256-file)
-            [ "$#" -ge 2 ] || { echo "❌ Missing value for --output-sha256-file" >&2; exit 2; }
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "❌ Missing or empty value for --output-sha256-file" >&2; exit 2; }
             OUTPUT_SHA256_FILE="$2"
             shift 2
             ;;
@@ -120,9 +121,15 @@ while [ "$#" -gt 0 ]; do
             echo "Usage: $0 [--from-tag] [--changelog-file PATH] [--require-packaged-key] [--packaged-info-plist PATH] [--allow-backfill] [--output-sha256-file PATH] <path-to-dmg>"
             exit 0
             ;;
+        -*)
+            echo "❌ Error: Unknown option: $1" >&2
+            exit 2
+            ;;
         *)
-            if [ -z "$DMG_FILE" ]; then
+            if [ "$DMG_ARG_PROVIDED" -eq 0 ]; then
+                [ -n "$1" ] || { echo "❌ Error: DMG path must not be empty" >&2; exit 2; }
                 DMG_FILE="$1"
+                DMG_ARG_PROVIDED=1
                 shift
             else
                 echo "❌ Error: Unexpected argument: $1" >&2
@@ -172,13 +179,15 @@ SOURCE_INFO_PLIST="$PROJECT_ROOT/Sources/Markdown/Info.plist"
 APPCAST_RECEIPT_SNAPSHOT_JSON=""
 if [ -n "$OUTPUT_SHA256_FILE" ]; then
     APPCAST_RECEIPT_SNAPSHOT_JSON=$(python3 - "$OUTPUT_SHA256_FILE" "$APPCAST_FILE" "${APPCAST_FILE}.lock" "$DMG_FILE" "${CHANGELOG_FILE_OVERRIDE:-}" "${PACKAGED_INFO_PLIST_OVERRIDE:-}" "$SOURCE_INFO_PLIST" "$PROJECT_ROOT/CHANGELOG.md" "$PROJECT_ROOT/.version" <<'PY_CHECK_OUT_ALIAS'
-import base64, json, os, re, sys
+import base64, json, os, re, stat, sys
 from pathlib import Path
 
 out_raw = sys.argv[1]
 out_p = Path(out_raw)
-if out_p.is_symlink() or out_p.is_dir():
-    sys.exit(f"❌ Refusing to write appcast digest to {out_raw!r}: destination must be a regular file, not a symlink or directory.")
+if os.path.lexists(out_raw):
+    pre_st = os.lstat(out_p)
+    if not stat.S_ISREG(pre_st.st_mode):
+        sys.exit(f"❌ Refusing to write appcast digest to {out_raw!r}: destination must be a regular file, not a symlink, directory, or special file.")
 out_real = os.path.realpath(out_raw)
 protected = [
     ("appcast feed", sys.argv[2]),
@@ -209,10 +218,15 @@ snap = {
     "dev_ino": None,
     "bytes_b64": "",
 }
-if out_p.is_file():
+if os.path.lexists(out_raw):
     st = os.lstat(out_p)
-    existing_raw = out_p.read_bytes()
-    if existing_raw and not re.fullmatch(rb'[0-9a-f]{64}\r?\n?', existing_raw):
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(f"❌ Refusing to write appcast digest to {out_raw!r}: destination must be a regular file, not a symlink, directory, or special file.")
+    if st.st_size > 128:
+        sys.exit(f"❌ Refusing to overwrite existing unrelated non-empty file {out_raw!r} as APPCAST_DIGEST_OUT.")
+    with open(out_p, "rb") as rf:
+        existing_raw = rf.read(129)
+    if len(existing_raw) > 128 or (existing_raw and not re.fullmatch(rb'[0-9a-f]{64}\r?\n?', existing_raw)):
         sys.exit(f"❌ Refusing to overwrite existing unrelated non-empty file {out_raw!r} as APPCAST_DIGEST_OUT.")
     snap = {
         "raw_path": out_raw,
@@ -234,16 +248,21 @@ DMG_MOUNT=""
 DMG_SNAPSHOT_DIR=""
 DMG_SNAPSHOT=""
 DMG_DEV=""
+ATTACH_ATTEMPTED=0
 cleanup() {
     local code=$?
     local detach_ok=true
+    local detach_rc=0
     if [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
         detach_ok=false
-    elif [ -n "$DMG_MOUNT" ] || [ -n "$DMG_SNAPSHOT" ] || [ -n "$DMG_DEV" ]; then
+        detach_rc=125
+    elif [ "${ATTACH_ATTEMPTED:-0}" -eq 1 ] || [ -n "$DMG_MOUNT" ] || [ -n "$DMG_DEV" ]; then
         if detach_dmg_mount_verified "${DMG_MOUNT:-}" "${DMG_SNAPSHOT:-}" "${DMG_DEV:-}"; then
             DMG_MOUNT=""
             DMG_DEV=""
+            ATTACH_ATTEMPTED=0
         else
+            detach_rc=$?
             detach_ok=false
         fi
     fi
@@ -256,7 +275,10 @@ cleanup() {
         rm -rf "$TMP_WORK"
     fi
     if [ "$detach_ok" != true ] && [ "$code" -eq 0 ]; then
-        exit 125
+        if [ "$detach_rc" -eq 125 ] || [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
+            exit 125
+        fi
+        exit 1
     fi
 }
 trap cleanup EXIT
@@ -489,6 +511,7 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
         VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_INFO_PLIST_OVERRIDE" "$FULL_VERSION" "$BUILD_NUMBER")
     elif [ "$REQUIRE_PACKAGED_KEY" = "1" ]; then
         DMG_MOUNT=$(mktemp -d)
+        ATTACH_ATTEMPTED=1
         ATTACH_RC=0
         attach_dmg_mount_bounded "$DMG_SNAPSHOT" "$DMG_MOUNT" "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" || ATTACH_RC=$?
         DMG_DEV="$ATTACHED_DMG_DEV"
@@ -509,6 +532,7 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
         fi
         DMG_MOUNT=""
         DMG_DEV=""
+        ATTACH_ATTEMPTED=0
     else
         VERIFY_PUBKEY="$APPROVED_SOURCE_KEY"
     fi

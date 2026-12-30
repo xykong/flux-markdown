@@ -122,11 +122,12 @@ cleanup() {
 trap cleanup EXIT
 
 VERSION=""
+VERSION_ARG_PROVIDED=0
 PINNED_COMMIT="${RELEASE_PACKAGE_COMMIT:-}"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --commit)
-            [ "$#" -ge 2 ] || { echo "❌ Missing value for --commit" >&2; exit 2; }
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "❌ Missing or empty value for --commit" >&2; exit 2; }
             PINNED_COMMIT="$2"
             shift 2
             ;;
@@ -139,17 +140,23 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
         *)
-            if [ -n "$VERSION" ]; then
+            if [ "$VERSION_ARG_PROVIDED" -ne 0 ]; then
                 echo "❌ Unexpected positional argument: $1" >&2
                 exit 2
             fi
+            [ -n "$1" ] || { echo "❌ VERSION argument must not be empty" >&2; exit 2; }
             VERSION="$1"
+            VERSION_ARG_PROVIDED=1
             shift
             ;;
     esac
 done
-if [ -z "$VERSION" ]; then
+if [ "$VERSION_ARG_PROVIDED" -eq 0 ]; then
     VERSION="$(tr -d '[:space:]' < .version)"
+fi
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "❌ Invalid VERSION format '$VERSION' (expected MAJOR.MINOR.BUILD)" >&2
+    exit 2
 fi
 TARBALL_NAME="FluxMarkdown-${VERSION}-macports-source.tar.gz"
 OUTPUT_DIR="build/artifacts"
@@ -239,20 +246,37 @@ for aux_name, aux_p, aux_c in aux_targets:
                     "64-hex Portfile digest receipt; preserving file untouched."
                 )
         else:
-            # B27-23 & B28-21: Refuse to overwrite ANY non-empty pre-existing export intent record
-            # from another transaction UNLESS it is a verified `tarball_rollback_pending` record
-            # for this exact version (which we reconcile cleanly under the export lock below!).
+            # B27-23, B28-21 & R62 PC-F03: Refuse to overwrite ANY non-empty pre-existing export
+            # intent record from another transaction UNLESS it is a verified pending rollback
+            # record (`tarball_rollback_pending`, `portfile_rollback_sync_pending`, or an untagged
+            # R60 B-F04 unsynced Portfile rollback whose live Portfile already matches the recorded
+            # original digest) for this exact version (reconciled cleanly under the export lock!).
             if raw_existing:
                 allow_pending_rb = False
                 try:
                     existing_obj = json.loads(raw_existing)
-                    if (
-                        isinstance(existing_obj, dict)
-                        and existing_obj.get("version") == ver
-                        and existing_obj.get("rollback_phase") == "tarball_rollback_pending"
-                    ):
-                        allow_pending_rb = True
-                except (json.JSONDecodeError, ValueError, TypeError):
+                    if isinstance(existing_obj, dict) and existing_obj.get("version") == ver:
+                        rb_phase = existing_obj.get("rollback_phase")
+                        if rb_phase in ("tarball_rollback_pending", "portfile_rollback_sync_pending"):
+                            allow_pending_rb = True
+                        elif not rb_phase:
+                            import hashlib as _hl
+                            _orig_sha = str(existing_obj.get("original_portfile_sha256") or "")
+                            _rend_sha = str(existing_obj.get("rendered_portfile_sha256") or "")
+                            _disp_pf = str(existing_obj.get("displaced_portfile_path") or "")
+                            if (
+                                re.fullmatch(r"[0-9a-f]{64}", _orig_sha)
+                                and re.fullmatch(r"[0-9a-f]{64}", _rend_sha)
+                                and _disp_pf
+                                and portfile_p.is_file()
+                                and not portfile_p.is_symlink()
+                                and _hl.sha256(portfile_p.read_bytes()).hexdigest() == _orig_sha
+                                and Path(_disp_pf).is_file()
+                                and not Path(_disp_pf).is_symlink()
+                                and _hl.sha256(Path(_disp_pf).read_bytes()).hexdigest() == _rend_sha
+                            ):
+                                allow_pending_rb = True
+                except (json.JSONDecodeError, ValueError, TypeError, OSError):
                     allow_pending_rb = False
                 if not allow_pending_rb:
                     sys.exit(
@@ -959,6 +983,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                         if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") == "1":
                             sys.exit(f"❌ Injected tarball rollback failure; preserving {_pre_intent_path}.")
                         final_tarball.unlink()
+                        _fsync_dir(final_tarball.parent)
                 if _rb_staged_path and Path(_rb_staged_path).is_file() and not Path(_rb_staged_path).is_symlink():
                     try:
                         if hashlib.sha256(Path(_rb_staged_path).read_bytes()).hexdigest() == _rb_staged_sha:
@@ -966,13 +991,14 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                     except OSError:
                         pass
                 _pre_intent_path.unlink(missing_ok=True)
+                _fsync_dir(_pre_intent_path.parent)
                 sys.stderr.write(f"ℹ️  Completed pending MacPorts archive rollback from {_pre_intent_path}.\n")
                 if os.environ.get("FLUX_TEST_MACPORTS_RECONCILE_ONLY") == "1":
                     raise SystemExit(0)
             elif (
                 isinstance(_pre_intent_obj, dict)
                 and _pre_intent_obj.get("version") == version
-                and not _pre_intent_obj.get("rollback_phase")
+                and _pre_intent_obj.get("rollback_phase") in (None, "", "portfile_rollback_sync_pending")
             ):
                 # R60 B-F04: Reconcile a retained pre-tarball-replace export intent left after an
                 # unsynced Portfile reverse swap (when the original Portfile is visible and the
@@ -1364,17 +1390,23 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
             else:
                 if not _rename_swap(tmp_tar, str(final_tarball)):
                     raise OSError(f"Atomic RENAME_SWAP failed for {final_tarball} (destination may have been removed concurrently)")
-                # B26-04: Immediately mark displaced-file ownership & intent retention BEFORE any
-                # fallible lstat/read! If inspecting `tmp_tar` raises EIO/OSError, BOTH the displaced
-                # file at `tmp_tar` AND the installed tarball + intent + backup stay preserved!
+                # B26-04 & R62 PC-F02: Immediately mark displaced-file ownership & intent retention
+                # BEFORE any fallible lstat/read, tracking `tar_inspect_failed` separately so outer
+                # recovery ONLY skips Portfile rollback when post-swap inspection actually failed
+                # while our staged tarball still occupies `final_tarball`!
                 tar_replaced = True
+                tar_inspect_failed = False
                 placed_tar_dev_ino = staged_tar_dev_ino
                 preserve_tmp_tar = True
                 preserve_tar_backup = True
                 retain_export_intent = True
-                displaced_tar_st = os.lstat(tmp_tar)
-                displaced_tar_id = f"{displaced_tar_st.st_dev}:{displaced_tar_st.st_ino}"
-                displaced_tar_bytes = Path(tmp_tar).read_bytes()
+                try:
+                    displaced_tar_st = os.lstat(tmp_tar)
+                    displaced_tar_id = f"{displaced_tar_st.st_dev}:{displaced_tar_st.st_ino}"
+                    displaced_tar_bytes = Path(tmp_tar).read_bytes()
+                except OSError:
+                    tar_inspect_failed = True
+                    raise
                 if displaced_tar_id != orig_tar_dev_ino or displaced_tar_bytes != orig_tar_bytes:
                     # Concurrent tarball replacement detected! Verify live candidate identity
                     # BEFORE reversing so we never clobber a third concurrent write!
@@ -1415,6 +1447,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                             rev_tmp_ok = False
                             rev_live_ok = False
                         if rev_tmp_ok and rev_live_ok:
+                            tar_replaced = False
                             try:
                                 _fsync_dir(final_tarball.parent)
                             except OSError:
@@ -1422,7 +1455,6 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                 preserve_tar_backup = True
                                 retain_export_intent = True
                             else:
-                                tar_replaced = False
                                 preserve_tmp_tar = False
                                 preserve_tar_backup = False
                                 retain_export_intent = False
@@ -1449,6 +1481,11 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                 f"preserved divergent archive at {tmp_tar} and recovery mapping at {export_intent_path}.\n"
                             )
                     else:
+                        if not live_cand_ok:
+                            # R62 PC-F02: A foreign file already replaced `final_tarball`, so our
+                            # staged tarball is no longer live — clear `tar_replaced` so outer
+                            # rollback cleanly restores `macports/Portfile`!
+                            tar_replaced = False
                         sys.stderr.write(
                             f"⚠️  Concurrent tarball edit detected at {final_tarball} and safe reverse-swap could not be verified; "
                             f"preserved displaced concurrent tarball untouched at {tmp_tar}\n"
@@ -1608,6 +1645,10 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                         digest_placed = False
                                         digest_displaced_tmp = None
                                         preserve_digest_displaced = False
+                                    else:
+                                        preserve_dtmp = True
+                                        retain_export_intent = True
+                                        digest_placed = False
                                 except OSError:
                                     preserve_dtmp = True
                                     retain_export_intent = True
@@ -1715,12 +1756,10 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                 pass
             ptmp = None
         except BaseException:
-            # B26-04: When post-swap displaced inspection failed (`preserve_tmp_tar` and
-            # `retain_export_intent` both True while `tar_replaced` is True), preserve BOTH the
-            # displaced file at `tmp_tar`, the installed tarball at `final_tarball`, `ptmp`,
-            # `tar_backup`, and `export_intent_path` without overwriting `final_tarball` or
-            # creating an inconsistent Portfile/tarball pair!
-            if tar_replaced and preserve_tmp_tar and retain_export_intent:
+            # B26-04 & R62 PC-F02: Skip Portfile rollback ONLY when post-swap displaced tarball
+            # inspection actually failed (`tar_inspect_failed` is True while `tar_replaced` is True)
+            # so our staged tarball is still live at `final_tarball`.
+            if tar_replaced and locals().get("tar_inspect_failed") is True:
                 preserve_tar_backup = True
                 ptmp = None
                 sys.stderr.write(
@@ -1757,6 +1796,15 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                             retain_export_intent = True
                             preserve_tmp_tar = True
                             preserve_tar_backup = True
+                            if export_intent_path is not None and intent_installed_by_this_run:
+                                sync_pending_intent = dict(export_intent_dict)
+                                sync_pending_intent["rollback_phase"] = "portfile_rollback_sync_pending"
+                                try:
+                                    installed_intent_dev_ino, installed_intent_bytes = _persist_export_intent_update(
+                                        export_intent_path, sync_pending_intent
+                                    )
+                                except OSError:
+                                    pass
                             sys.stderr.write(
                                 f"⚠️  Restored macports/Portfile during rollback, but parent directory sync failed ({sync_err}); "
                                 f"preserved displaced temp at {ptmp} and retained export intent at {export_intent_path}\n"

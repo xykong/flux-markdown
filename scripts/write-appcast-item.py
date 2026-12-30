@@ -1014,9 +1014,6 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                 'prior_dev_ino': prior_dev_ino_list,
                 'displaced_path': rec_name,
             })
-            os.rename(out_sha_target, rec_path)
-            _fsync_dir(out_sha_target.parent)
-
             def _restore_displaced_or_record(reason_label: str, exc_obj: BaseException) -> None:
                 nonlocal owned_rec
                 restored_loc = rec_name
@@ -1053,6 +1050,12 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                     f'prior receipt preserved at {restored_loc}, computed appcast sha256={written_sha}, '
                     f'recovery mapping recorded at {rec_map_path}'
                 ) from exc_obj
+
+            os.rename(out_sha_target, rec_path)
+            try:
+                _fsync_dir(out_sha_target.parent)
+            except OSError as sync_err:
+                _restore_displaced_or_record('displaced-dir-sync-error', sync_err)
 
             try:
                 disp_st = os.lstat(rec_path)

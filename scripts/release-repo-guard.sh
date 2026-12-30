@@ -166,9 +166,11 @@ try:
     if rem_comm <= 0:
         quiesced = _quiesce_group(proc)
         raise SystemExit(124 if quiesced else 125)
-    out, _ = proc.communicate(timeout=rem_comm)
-    # B22-20: Verify complete process-group quiescence BEFORE returning leader status;
-    # if surviving descendants cannot be quiesced, return 125 (unresolved), NEVER 0!
+    out, err = proc.communicate(timeout=rem_comm)
+    # B22-20 & R62 RC-F19: Verify complete process-group quiescence BEFORE returning leader status;
+    # if surviving descendants cannot be quiesced, return 125 (unresolved); if forced termination
+    # was required after a zero-exit leader, return 123 instead of 0!
+    forced_cleanup = False
     if _group_alive(proc.pid):
         nat_dl = time.monotonic() + min(0.15, max(0.0, abs_dl - time.monotonic()))
         while _group_alive(proc.pid) and time.monotonic() < nat_dl:
@@ -176,11 +178,20 @@ try:
         if _group_alive(proc.pid):
             quiesced = _quiesce_group(proc)
             if not quiesced:
+                if err:
+                    sys.stderr.buffer.write(err)
+                    sys.stderr.buffer.flush()
                 raise SystemExit(125)
+            forced_cleanup = True
     if out:
         sys.stdout.buffer.write(out)
         sys.stdout.buffer.flush()
-    raise SystemExit(proc.returncode)
+    final_rc = 123 if (forced_cleanup and proc.returncode == 0) else proc.returncode
+    # R62 RC-F22: Forward captured child stderr on failure while reserving stdout for parsed output.
+    if final_rc != 0 and err:
+        sys.stderr.buffer.write(err)
+        sys.stderr.buffer.flush()
+    raise SystemExit(final_rc)
 except subprocess.TimeoutExpired:
     assert proc is not None
     quiesced = _quiesce_group(proc)
@@ -740,6 +751,7 @@ PY_DL
         local mid_state
         mid_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
         if [ "$mid_state" = "unresolved" ]; then
+            FLUX_HDIUTIL_UNRESOLVED_GROUP=1
             echo "⚠️  hdiutil process group remained unresolved after detach of $target; preserving backing image." >&2
             return 125
         fi
@@ -752,6 +764,7 @@ PY_DL
         # B19-04 (P1): Revalidate ownership of THIS exact target right before `-force`!
         own_state=$(_verify_dmg_target_ownership "$target" "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
         if [ "$own_state" = "unresolved" ]; then
+            FLUX_HDIUTIL_UNRESOLVED_GROUP=1
             echo "⚠️  hdiutil process group remained unresolved before forced detach of $target; preserving backing image." >&2
             return 125
         fi
@@ -765,6 +778,7 @@ PY_DL
         detach_rc=0
         _run_hdiutil_with_deadline "$deadline_mono" "$cmd_cap" hdiutil detach -force "$target" -quiet >/dev/null || detach_rc=$?
         if [ "$detach_rc" -eq 125 ]; then
+            FLUX_HDIUTIL_UNRESOLVED_GROUP=1
             echo "⚠️  hdiutil detach -force left an unresolved utility group for $target; stopping retries and preserving backing image." >&2
             return 125
         fi
@@ -773,6 +787,7 @@ PY_DL
         fi
         mid_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
         if [ "$mid_state" = "unresolved" ]; then
+            FLUX_HDIUTIL_UNRESOLVED_GROUP=1
             echo "⚠️  hdiutil process group remained unresolved after forced detach of $target; preserving backing image." >&2
             return 125
         fi
@@ -784,6 +799,7 @@ PY_DL
     local post_state
     post_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
     if [ "$post_state" = "unresolved" ]; then
+        FLUX_HDIUTIL_UNRESOLVED_GROUP=1
         echo "⚠️  hdiutil process group remained unresolved during final verification for ${mount_point:-$backing_image}; preserving backing image ${backing_image:-$mount_point}." >&2
         return 125
     fi

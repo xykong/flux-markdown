@@ -206,17 +206,26 @@ def _reconcile_clean_tree_macports_intent() -> None:
     displaced_pf_raw = str(exp_intent.get('displaced_portfile_path') or '')
     rollback_phase = str(exp_intent.get('rollback_phase') or '')
 
+    def _fsync_dir_rb(dir_path: Path) -> None:
+        dfd_rb = os.open(str(dir_path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(dfd_rb)
+        finally:
+            os.close(dfd_rb)
+
     if rollback_phase == 'tarball_rollback_pending':
         import ctypes as _ct_rb
         _libc_rb = _ct_rb.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
         _libc_rb.renameatx_np.argtypes = [_ct_rb.c_int, _ct_rb.c_char_p, _ct_rb.c_int, _ct_rb.c_char_p, _ct_rb.c_uint]
         _libc_rb.renameatx_np.restype = _ct_rb.c_int
-        def _fsync_dir_rb(dir_path: Path) -> None:
-            dfd_rb = os.open(str(dir_path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-            try:
-                os.fsync(dfd_rb)
-            finally:
-                os.close(dfd_rb)
+        # R62 RC-F08: Ensure macports/Portfile parent directory sync reaches disk before retiring rollback evidence.
+        try:
+            _fsync_dir_rb(pf_path.parent)
+        except OSError as sync_err:
+            sys.exit(
+                f'❌ Failed to sync {pf_path.parent} during pending MacPorts rollback ({sync_err}); '
+                f'preserving staging files and {export_intent_path} untouched.'
+            )
         placed_id = str(exp_intent.get('placed_tarball_dev_ino') or '')
         if had_existing:
             live_tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest() if (tar_path.is_file() and not tar_path.is_symlink()) else ''
@@ -257,11 +266,19 @@ def _reconcile_clean_tree_macports_intent() -> None:
             if hashlib.sha256(Path(staged_tar_raw).read_bytes()).hexdigest() == staged_tar_sha:
                 Path(staged_tar_raw).unlink(missing_ok=True)
         export_intent_path.unlink(missing_ok=True)
+        _fsync_dir_rb(export_intent_path.parent)
         sys.stderr.write(f'ℹ️  Reconciled pending MacPorts archive rollback for v{cur_ver}.\n')
         return
 
-    # Pre-swap crash reconciliation (B28-19): live Portfile is still exact original inode/sha AND
-    # live tarball is still in its exact pre-swap state -> verify & retire ONLY verified unused staging files!
+    if rollback_phase not in ('', 'portfile_rollback_sync_pending'):
+        sys.exit(
+            f'❌ Unsupported rollback_phase {rollback_phase!r} in {export_intent_path}; '
+            'preserving staging files and intent untouched.'
+        )
+
+    # Pre-swap / Portfile rollback crash reconciliation (B28-19 & R62 RC-F08): live Portfile is still
+    # exact original inode/sha AND live tarball is still in its exact pre-swap state -> confirm
+    # Portfile parent directory sync reaches disk BEFORE retiring any verified unused staging files!
     if orig_pf_id and pf_id != orig_pf_id:
         sys.exit(
             f'❌ Live macports/Portfile identity ({pf_id}) disagrees with pre-swap intent ({orig_pf_id}); '
@@ -277,6 +294,18 @@ def _reconcile_clean_tree_macports_intent() -> None:
     else:
         if os.path.lexists(tar_path):
             sys.exit(f'❌ Unexpected archive appeared at {tar_path} relative to pre-swap intent; preserving occupant and intent.')
+
+    # R62 RC-F08: Sync macports/Portfile parent (and archive parent if rollback sync was pending)
+    # BEFORE unlinking any staged/backup files or retiring export_intent_path!
+    try:
+        _fsync_dir_rb(pf_path.parent)
+        if rollback_phase == 'portfile_rollback_sync_pending' and tar_path.parent.is_dir():
+            _fsync_dir_rb(tar_path.parent)
+    except OSError as sync_err:
+        sys.exit(
+            f'❌ Failed to sync {pf_path.parent} before cleaning MacPorts rollback/pre-swap evidence ({sync_err}); '
+            f'preserving staging files and {export_intent_path} untouched.'
+        )
 
     for label, raw_p, exp_sha in (
         ('staged Portfile', displaced_pf_raw, rendered_pf_sha),
@@ -294,6 +323,7 @@ def _reconcile_clean_tree_macports_intent() -> None:
             sys.exit(f'❌ Pre-swap {label} {p_obj} diverged from recorded digest; preserving file and intent untouched.')
         p_obj.unlink()
     export_intent_path.unlink(missing_ok=True)
+    _fsync_dir_rb(export_intent_path.parent)
     sys.stderr.write(f'ℹ️  Cleaned verified pre-swap MacPorts export intent for v{cur_ver}.\n')
 
 def _reconcile_clean_tree_preswap_intent() -> bool:
@@ -388,54 +418,94 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
         sys.exit(f'❌ Missing or modified staged version file {_ps_stage_ver} for pre-swap resume.')
     if not _ps_stage_cl.is_file() or hashlib.sha256(_ps_stage_cl.read_bytes()).hexdigest() != _ps_new_cl_sha:
         sys.exit(f'❌ Missing or modified staged changelog file {_ps_stage_cl} for pre-swap resume.')
-    if not _ps_notes.is_file() or hashlib.sha256(_ps_notes.read_bytes()).hexdigest() != _ps_notes_sha:
+    if not _ps_notes.is_file() or _ps_notes.is_symlink():
+        sys.exit(f'❌ Missing or invalid staged release notes {_ps_notes} for pre-swap resume.')
+    _ps_notes_bytes = _ps_notes.read_bytes()
+    if hashlib.sha256(_ps_notes_bytes).hexdigest() != _ps_notes_sha:
         sys.exit(f'❌ Missing or modified staged release notes {_ps_notes} for pre-swap resume.')
 
-    # B32-03: Inspect live release_notes_tmp.md BEFORE either source exchange. Recreate ONLY if
-    # absent; preserve any user-modified bytes untouched and report the conflict!
-    live_notes_p = Path('release_notes_tmp.md')
-    if os.path.lexists(live_notes_p):
-        if live_notes_p.is_symlink() or not live_notes_p.is_file():
+    # B32-03 & R62 RC-F03: Inspect live release_notes_tmp.md BEFORE either source exchange.
+    # Recreate ONLY with atomic create-only RENAME_EXCL so a newly saved maintainer copy appearing
+    # concurrently can NEVER be overwritten — validate any existing or newly appeared file and stop
+    # on differing bytes!
+    import ctypes as _ct_ps, errno as _errno_ps, stat as _st_ps, tempfile as _tf_ps
+    _libc_ps = _ct_ps.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    _libc_ps.renameatx_np.argtypes = [_ct_ps.c_int, _ct_ps.c_char_p, _ct_ps.c_int, _ct_ps.c_char_p, _ct_ps.c_uint]
+    _libc_ps.renameatx_np.restype = _ct_ps.c_int
+    _RENAME_SWAP_PS = 0x00000002
+    _RENAME_EXCL_PS = 0x00000004
+
+    def _fsync_dir_ps(dir_p: Path) -> None:
+        _dfd = os.open(str(dir_p), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(_dfd)
+        finally:
+            os.close(_dfd)
+
+    def _validate_existing_live_notes(live_p: Path) -> None:
+        if live_p.is_symlink() or not live_p.is_file():
             sys.exit(
-                f'❌ Live {live_notes_p} is not a regular file during pre-swap resume; '
+                f'❌ Live {live_p} is not a regular file during pre-swap resume; '
                 f'preserving files and {_ps_path} untouched.'
             )
-        live_notes_sha = hashlib.sha256(live_notes_p.read_bytes()).hexdigest()
-        if live_notes_sha != _ps_notes_sha:
+        live_sha = hashlib.sha256(live_p.read_bytes()).hexdigest()
+        if live_sha != _ps_notes_sha:
             sys.exit(
-                f'❌ Live {live_notes_p} ({live_notes_sha[:12]}) was modified since pre-swap intent '
+                f'❌ Live {live_p} ({live_sha[:12]}) was modified since pre-swap intent '
                 f'{_ps_path} ({_ps_notes_sha[:12]}); preserving edited notes and working tree untouched.'
             )
+
+    live_notes_p = Path('release_notes_tmp.md')
+    if os.path.lexists(live_notes_p):
+        _validate_existing_live_notes(live_notes_p)
     else:
-        import tempfile as _tf_notes
-        _nfd, _ntmp = _tf_notes.mkstemp(prefix='.release_notes_tmp.', dir='.')
+        _nfd, _ntmp = _tf_ps.mkstemp(prefix='.release_notes_tmp.', dir='.')
         try:
             with os.fdopen(_nfd, 'wb') as _nfh:
-                _nfh.write(_ps_notes.read_bytes())
+                _nfh.write(_ps_notes_bytes)
                 _nfh.flush()
                 os.fsync(_nfh.fileno())
-            os.replace(_ntmp, live_notes_p)
-            _ndfd = os.open(str(live_notes_p.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-            try:
-                os.fsync(_ndfd)
-            finally:
-                os.close(_ndfd)
+            _ct_ps.set_errno(0)
+            _excl_rc = _libc_ps.renameatx_np(-2, os.fsencode(_ntmp), -2, os.fsencode(str(live_notes_p)), _RENAME_EXCL_PS)
+            if _excl_rc == 0:
+                _ntmp = None
+                _fsync_dir_ps(live_notes_p.parent)
+                _validate_existing_live_notes(live_notes_p)
+            else:
+                _excl_err = _ct_ps.get_errno() or _errno_ps.EIO
+                try:
+                    os.unlink(_ntmp)
+                except OSError:
+                    pass
+                _ntmp = None
+                if _excl_err == _errno_ps.EEXIST or os.path.lexists(live_notes_p):
+                    _validate_existing_live_notes(live_notes_p)
+                else:
+                    sys.exit(
+                        f'❌ Failed to install missing {live_notes_p} atomically ({os.strerror(_excl_err)}); '
+                        f'preserving working tree and {_ps_path} untouched.'
+                    )
         except BaseException:
-            try:
-                os.unlink(_ntmp)
-            except OSError:
-                pass
+            if _ntmp is not None:
+                try:
+                    os.unlink(_ntmp)
+                except OSError:
+                    pass
             raise
 
-    # B32-01 & B32-02: Reuse the exact Darwin RENAME_SWAP exchange protocol on resume, persisting
-    # the active swap paths BEFORE either exchange, verifying each displaced original's hash AND
-    # POSIX mode, reversing safely on any concurrent edit without losing bytes, and persisting each
-    # `*_displaced_verified=True` flag durably BEFORE unlinking the displaced copy!
-    import ctypes as _ct_ps, stat as _st_ps, tempfile as _tf_ps
+    # B32-01, B32-02 & R62 RC-F01: Reuse the exact Darwin RENAME_SWAP exchange protocol on resume,
+    # recording original (dev:ino, mode) and swap paths BEFORE either exchange, verifying each
+    # displaced original's identity, hash, AND POSIX mode, reversing safely on any concurrent edit
+    # without losing bytes, and KEEPING displaced copies on disk through Case 1's commit checks so
+    # late open-descriptor edits are detected and preserved before removal!
     ver_p = Path(version_file)
     cl_p = Path(changelog_file)
-    ver_mode = _st_ps.S_IMODE(ver_p.stat().st_mode)
-    cl_mode = _st_ps.S_IMODE(cl_p.stat().st_mode)
+    ver_orig_st = os.lstat(ver_p)
+    cl_orig_st = os.lstat(cl_p)
+    ver_orig_id = f'{ver_orig_st.st_dev}:{ver_orig_st.st_ino}'
+    cl_orig_id = f'{cl_orig_st.st_dev}:{cl_orig_st.st_ino}'
+    ver_mode = _st_ps.S_IMODE(ver_orig_st.st_mode)
+    cl_mode = _st_ps.S_IMODE(cl_orig_st.st_mode)
     new_ver_bytes = _ps_stage_ver.read_bytes()
     new_cl_bytes = _ps_stage_cl.read_bytes()
 
@@ -487,6 +557,10 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
     _ps_upd = dict(_ps)
     _ps_upd['version_swap_path'] = ver_swap_s
     _ps_upd['changelog_swap_path'] = cl_swap_s
+    _ps_upd['version_orig_dev_ino'] = ver_orig_id
+    _ps_upd['changelog_orig_dev_ino'] = cl_orig_id
+    _ps_upd['version_orig_mode'] = ver_mode
+    _ps_upd['changelog_orig_mode'] = cl_mode
     _ps_upd['version_displaced_verified'] = False
     _ps_upd['changelog_displaced_verified'] = False
     _persist_ps_intent(_ps_upd)
@@ -494,18 +568,6 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
         _verified_ver_swap.unlink(missing_ok=True)
     if _verified_cl_swap is not None and str(_verified_cl_swap) != cl_swap_s:
         _verified_cl_swap.unlink(missing_ok=True)
-
-    _libc_ps = _ct_ps.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
-    _libc_ps.renameatx_np.argtypes = [_ct_ps.c_int, _ct_ps.c_char_p, _ct_ps.c_int, _ct_ps.c_char_p, _ct_ps.c_uint]
-    _libc_ps.renameatx_np.restype = _ct_ps.c_int
-    _RENAME_SWAP_PS = 0x00000002
-
-    def _fsync_dir_ps(dir_p: Path) -> None:
-        _dfd = os.open(str(dir_p), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
-        try:
-            os.fsync(_dfd)
-        finally:
-            os.close(_dfd)
 
     def _swap_ps(a: str, b: str) -> bool:
         return _libc_ps.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), _RENAME_SWAP_PS) == 0
@@ -535,16 +597,14 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
         if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_VERSION_SWAP') == '1':
             os._exit(137)
         disp_ver_st = os.lstat(ver_swap_s)
+        disp_ver_id = f'{disp_ver_st.st_dev}:{disp_ver_st.st_ino}'
         disp_ver_sha = hashlib.sha256(Path(ver_swap_s).read_bytes()).hexdigest()
-        if disp_ver_sha != _ps_base_ver_sha or _st_ps.S_IMODE(disp_ver_st.st_mode) != ver_mode:
+        if disp_ver_sha != _ps_base_ver_sha or disp_ver_id != ver_orig_id or _st_ps.S_IMODE(disp_ver_st.st_mode) != ver_mode:
             raise ValueError('concurrent edit or mode change detected on .version during pre-swap resume')
         _fsync_dir_ps(ver_p.parent)
         _ps_upd['version_displaced_verified'] = True
         _persist_ps_intent(_ps_upd)
         if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_VERSION_VERIFIED') == '1':
-            os._exit(137)
-        Path(ver_swap_s).unlink(missing_ok=True)
-        if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_VERSION_UNLINK') == '1':
             os._exit(137)
 
         if os.environ.get('FLUX_TEST_RESUME_EDIT_CHANGELOG_BEFORE_SWAP'):
@@ -558,16 +618,14 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
         if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_CHANGELOG_SWAP') == '1':
             os._exit(137)
         disp_cl_st = os.lstat(cl_swap_s)
+        disp_cl_id = f'{disp_cl_st.st_dev}:{disp_cl_st.st_ino}'
         disp_cl_sha = hashlib.sha256(Path(cl_swap_s).read_bytes()).hexdigest()
-        if disp_cl_sha != _ps_base_cl_sha or _st_ps.S_IMODE(disp_cl_st.st_mode) != cl_mode:
+        if disp_cl_sha != _ps_base_cl_sha or disp_cl_id != cl_orig_id or _st_ps.S_IMODE(disp_cl_st.st_mode) != cl_mode:
             raise ValueError('concurrent edit or mode change detected on CHANGELOG.md during pre-swap resume')
         _fsync_dir_ps(cl_p.parent)
         _ps_upd['changelog_displaced_verified'] = True
         _persist_ps_intent(_ps_upd)
         if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_CHANGELOG_VERIFIED') == '1':
-            os._exit(137)
-        Path(cl_swap_s).unlink(missing_ok=True)
-        if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_CHANGELOG_UNLINK') == '1':
             os._exit(137)
     except BaseException as _ps_exc:
         if cl_swapped:
@@ -787,13 +845,14 @@ if _reconcile_interrupted_bump_commit_index() or _reconcile_interrupted_portfile
         raise SystemExit(0)
 
 
-def check_index_matches_worktree(path_s: str, expected_bytes: bytes) -> tuple[str, str, str]:
+def check_index_matches_worktree(path_s: str, expected_bytes: bytes, approved_parent: str | None = None) -> tuple[str, str, str]:
     """B25-16 & B27-22: Reconcile any exact interrupted Portfile index update first, then verify
-    full stage-0 entry (mode + stage uniqueness + blob) against HEAD and expected bytes."""
+    full stage-0 entry (mode + stage uniqueness + blob) against pinned parent/HEAD and expected bytes."""
     _reconcile_interrupted_portfile_commit_index(path_s, expected_bytes)
-    tree_lines = [l for l in git_out('ls-tree', 'HEAD', '--', path_s).splitlines() if l.strip()]
+    tree_ref = approved_parent or 'HEAD'
+    tree_lines = [l for l in git_out('ls-tree', tree_ref, '--', path_s).splitlines() if l.strip()]
     if len(tree_lines) != 1:
-        sys.exit(f'❌ Unexpected HEAD tree entry for {path_s}: {tree_lines!r}')
+        sys.exit(f'❌ Unexpected {tree_ref} tree entry for {path_s}: {tree_lines!r}')
     head_meta = tree_lines[0].split('\t', 1)[0].split()
     head_mode, head_oid = head_meta[0], head_meta[2]
     stage_lines = [l for l in git_out('ls-files', '--stage', '--', path_s).splitlines() if l.strip()]
@@ -818,13 +877,19 @@ def check_index_matches_worktree(path_s: str, expected_bytes: bytes) -> tuple[st
     return head_mode, idx_mode, idx_oid
 
 
-def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg: str) -> str:
-    """B25-16: Verify stage-0 mode+blob at commit time, commit verified bytes via an isolated
-    GIT_INDEX_FILE, atomically advance HEAD via update-ref CAS, and reconcile the real index
-    ONLY if its stage-0 entry still matches the captured pre-commit entry!"""
+def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg: str, approved_parent: str | None = None) -> str:
+    """B25-16 & R62 RC-F06: Verify pinned approved parent and stage-0 mode+blob at commit time,
+    commit verified bytes via an isolated GIT_INDEX_FILE, atomically advance HEAD via update-ref
+    CAS strictly from the approved parent, and reconcile the real index ONLY if unchanged!"""
     import tempfile as _tf
-    old_head = git_out('rev-parse', '--verify', 'HEAD').strip()
-    head_mode, orig_idx_mode, orig_idx_oid = check_index_matches_worktree(path_s, expected_bytes)
+    cur_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+    if approved_parent is not None and cur_head != approved_parent:
+        sys.exit(
+            f'❌ Refusing --resume commit for {path_s}: local HEAD ({cur_head[:12]}) moved away '
+            f'from validated parent ({approved_parent[:12]}); leaving master untouched.'
+        )
+    old_head = approved_parent or cur_head
+    head_mode, orig_idx_mode, orig_idx_oid = check_index_matches_worktree(path_s, expected_bytes, approved_parent=old_head)
     other_staged = [
         p for p in git_out('diff', '--cached', '--name-only').splitlines()
         if p.strip() and p.strip() != path_s
@@ -848,8 +913,13 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
             ['git', 'commit-tree', tree_oid, '-p', old_head, '-m', commit_msg],
             env=iso_env, text=True,
         ).strip()
-        # Re-check real index stage-0 entry immediately before advancing HEAD!
-        _, pre_ref_mode, pre_ref_oid = check_index_matches_worktree(path_s, expected_bytes)
+        # Re-check pinned parent and real index stage-0 entry immediately before advancing HEAD!
+        if git_out('rev-parse', '--verify', 'HEAD').strip() != old_head:
+            sys.exit(
+                f'❌ Concurrent branch move away from validated parent ({old_head[:12]}) right before committing {path_s}; '
+                'leaving master untouched.'
+            )
+        _, pre_ref_mode, pre_ref_oid = check_index_matches_worktree(path_s, expected_bytes, approved_parent=old_head)
         if (pre_ref_mode, pre_ref_oid) != (orig_idx_mode, orig_idx_oid):
             sys.exit(f'❌ Concurrent staged index edit detected on {path_s} right before commit; leaving HEAD and index untouched.')
         # B27-22: Record exact commit/index transition BEFORE moving HEAD so an interruption between
@@ -990,9 +1060,9 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                 pass
             raise
 
-    # B19-08 & R61 B-F01: Verify displaced original .version swap copy whenever not yet durably
-    # verified OR still present on disk (never trust a persisted verified flag to skip checking a
-    # surviving swap file that an open-fd writer could have modified after the earlier check!).
+    # B19-08, R61 B-F01 & R62 RC-F01: Verify displaced original .version swap copy whenever not yet
+    # durably verified OR still present on disk, and KEEP it on disk through commit checks so any
+    # late open-descriptor edit is caught immediately before final removal!
     ver_swap_raw = str(intent.get('version_swap_path') or '')
     expected_base_ver_sha = str(intent.get('base_version_sha256') or '')
     expected_ver_orig_id = str(intent.get('version_orig_dev_ino') or '')
@@ -1028,12 +1098,13 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
         intent = dict(intent)
         intent['version_displaced_verified'] = True
         persist_intent_update(intent)
-        ver_swap_p.unlink(missing_ok=True)
 
+    frozen_ver_bytes = ver_bytes
+    frozen_cl_bytes = None
     if cl_sha == expected_new_cl_sha:
-        # B19-08 & R61 B-F01: When the new CHANGELOG.md is already live, require proof that the
-        # displaced original CHANGELOG.md swap file still matches identity, mode, and base digest
-        # whenever not yet verified OR still present on disk!
+        # B19-08, R61 B-F01 & R62 RC-F01: When the new CHANGELOG.md is already live, require proof
+        # that the displaced original CHANGELOG.md swap file still matches identity, mode, and base
+        # digest whenever not yet verified OR still present on disk, and KEEP it through commit!
         cl_swap_raw = str(intent.get('changelog_swap_path') or '')
         expected_cl_orig_id = str(intent.get('changelog_orig_dev_ino') or '')
         expected_cl_orig_mode = intent.get('changelog_orig_mode')
@@ -1069,7 +1140,7 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
             intent = dict(intent)
             intent['changelog_displaced_verified'] = True
             persist_intent_update(intent)
-            cl_swap_p.unlink(missing_ok=True)
+        frozen_cl_bytes = cl_bytes
     elif cl_sha != expected_new_cl_sha:
         # B17-09: Reconcile provable mixed pair ONLY when CHANGELOG.md still matches the exact
         # base commit digest, has no conflicting staged edit, and the staged new changelog matches
@@ -1083,18 +1154,22 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
             and cl_sha == base_cl_blob_sha
             and staged_cl_p is not None
             and staged_cl_p.is_file()
-            and hashlib.sha256(staged_cl_p.read_bytes()).hexdigest() == expected_new_cl_sha
+            and not staged_cl_p.is_symlink()
         ):
-            check_index_matches_worktree(version_file, ver_bytes)
-            check_index_matches_worktree(changelog_file, cl_bytes)
-            import ctypes, stat, tempfile
-            cl_path = Path(changelog_file)
-            cl_mode = stat.S_IMODE(cl_path.stat().st_mode)
             new_cl_bytes = staged_cl_p.read_bytes()
+            if hashlib.sha256(new_cl_bytes).hexdigest() != expected_new_cl_sha:
+                sys.exit('❌ Staged CHANGELOG.md snapshot diverges from pre-bump intent; preserving edits and aborting --resume.')
+            check_index_matches_worktree(version_file, frozen_ver_bytes, approved_parent=head)
+            check_index_matches_worktree(changelog_file, cl_bytes, approved_parent=head)
+            import ctypes, tempfile
+            cl_path = Path(changelog_file)
+            cl_orig_st = os.lstat(cl_path)
+            cl_orig_id = f'{cl_orig_st.st_dev}:{cl_orig_st.st_ino}'
+            cl_mode = stat.S_IMODE(cl_orig_st.st_mode)
             cfd, cl_tmp = tempfile.mkstemp(prefix='.CHANGELOG.resume.', dir=str(cl_path.parent))
-            # B18-13 & B20-06: Record the recovery swap path in prep-intent BEFORE swapping and
-            # persist changelog_displaced_verified=True BEFORE unlinking cl_tmp so a later --resume
-            # after a failed commit never tries to re-read a stale or deleted swap file!
+            # B18-13, B20-06 & R62 RC-F01: Record recovery swap path AND original (dev:ino, mode)
+            # in prep-intent BEFORE swapping, persist changelog_displaced_verified=True after swap,
+            # and KEEP cl_tmp on disk through commit checks so late open-fd edits cannot be lost!
             prev_cl_swap_raw = str(intent.get('changelog_swap_path') or '')
             cl_tmp_safe_to_unlink = True
             try:
@@ -1105,6 +1180,8 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                     os.fsync(cf.fileno())
                 intent = dict(intent)
                 intent['changelog_swap_path'] = cl_tmp
+                intent['changelog_orig_dev_ino'] = cl_orig_id
+                intent['changelog_orig_mode'] = cl_mode
                 intent['changelog_displaced_verified'] = False
                 persist_intent_update(intent)
                 libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
@@ -1120,13 +1197,20 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                     finally:
                         os.close(dfd_cl)
                 try:
+                    disp_cl_st_rec = os.lstat(cl_tmp)
+                    disp_cl_id_rec = f'{disp_cl_st_rec.st_dev}:{disp_cl_st_rec.st_ino}'
+                    disp_cl_mode_rec = stat.S_IMODE(disp_cl_st_rec.st_mode)
                     displaced_cl_bytes = Path(cl_tmp).read_bytes()
                 except OSError as read_err:
                     sys.exit(
                         f'❌ Could not verify displaced CHANGELOG.md bytes after swap ({read_err}); '
                         f'preserving displaced file untouched at {cl_tmp}.'
                     )
-                if hashlib.sha256(displaced_cl_bytes).hexdigest() != expected_base_cl_sha:
+                if (
+                    hashlib.sha256(displaced_cl_bytes).hexdigest() != expected_base_cl_sha
+                    or disp_cl_id_rec != cl_orig_id
+                    or disp_cl_mode_rec != cl_mode
+                ):
                     rev_rc = libc.renameatx_np(-2, os.fsencode(cl_tmp), -2, os.fsencode(str(cl_path)), 0x00000002)
                     if rev_rc == 0:
                         _fsync_cl_dir(cl_path.parent)
@@ -1147,7 +1231,7 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                 intent = dict(intent)
                 intent['changelog_displaced_verified'] = True
                 persist_intent_update(intent)
-                cl_tmp_safe_to_unlink = True
+                # Keep cl_tmp on disk through commit checks (verified & removed immediately after commit!).
                 # Clean up any leftover unexchanged swap file from the earlier interrupted run ONLY
                 # if its bytes match the exact generated new changelog (never deleting user edits!).
                 if prev_cl_swap_raw and prev_cl_swap_raw != cl_tmp:
@@ -1164,11 +1248,114 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                         os.unlink(cl_tmp)
                     except OSError:
                         pass
-            cl_bytes = Path(changelog_file).read_bytes()
-            cl_sha = hashlib.sha256(cl_bytes).hexdigest()
+            frozen_cl_bytes = new_cl_bytes
             sys.stderr.write(f'ℹ️  Completed interrupted .version/CHANGELOG.md exchange for v{cur_ver}.\n')
         else:
             sys.exit('❌ Working CHANGELOG.md differs from recorded pre-bump intent digest; preserving edits and aborting --resume.')
+
+    # R62 RC-F05: Verify the immutable staged bytes against prep-intent AND verify BOTH live
+    # working-tree files match those exact immutable bytes (and modes) BEFORE committing!
+    if frozen_cl_bytes is None or hashlib.sha256(frozen_cl_bytes).hexdigest() != expected_new_cl_sha:
+        sys.exit('❌ Resumed CHANGELOG.md bytes diverge from pre-bump intent digest; aborting --resume.')
+    if hashlib.sha256(frozen_ver_bytes).hexdigest() != expected_new_ver_sha:
+        sys.exit('❌ Resumed .version bytes diverge from pre-bump intent digest; aborting --resume.')
+
+    def _verify_resume_displaced_copies(unlink_if_clean: bool = False) -> None:
+        """R62 RC-F01: Keep displaced .version & CHANGELOG.md originals through commit checks,
+        re-verifying each copy's exact (dev:ino, mode, sha256) immediately before removal so late
+        open-descriptor saves remain recoverable and block completion!"""
+        global intent
+        conflicts: list[str] = []
+        conflict_paths: list[str] = []
+        ver_conf = False
+        cl_conf = False
+        specs = (
+            ('.version', 'version_swap_path', 'version_orig_dev_ino', 'version_orig_mode', 'base_version_sha256', 'version_displaced_verified', 'FLUX_TEST_RESUME_KILL_AFTER_VERSION_UNLINK'),
+            ('CHANGELOG.md', 'changelog_swap_path', 'changelog_orig_dev_ino', 'changelog_orig_mode', 'base_changelog_sha256', 'changelog_displaced_verified', 'FLUX_TEST_RESUME_KILL_AFTER_CHANGELOG_UNLINK'),
+        )
+        for label, p_key, id_key, mode_key, sha_key, ver_flag_key, kill_env in specs:
+            raw_p = str(intent.get(p_key) or '')
+            if not raw_p:
+                continue
+            sp = Path(raw_p)
+            if not os.path.lexists(sp):
+                if intent.get(ver_flag_key) is not True:
+                    conflicts.append(f'{label} ({sp}): unverified displaced copy is missing')
+                    conflict_paths.append(str(sp))
+                    if label == '.version':
+                        ver_conf = True
+                    else:
+                        cl_conf = True
+                continue
+            exp_sha = str(intent.get(sha_key) or '')
+            exp_id = str(intent.get(id_key) or '')
+            exp_mode = intent.get(mode_key)
+            reason = None
+            try:
+                if sp.is_symlink() or not sp.is_file():
+                    reason = 'displaced copy is non-regular or symlinked'
+                else:
+                    st_d = os.lstat(sp)
+                    got_id = f'{st_d.st_dev}:{st_d.st_ino}'
+                    got_mode = stat.S_IMODE(st_d.st_mode)
+                    got_sha = hashlib.sha256(sp.read_bytes()).hexdigest()
+                    if exp_id and got_id != exp_id:
+                        reason = f'identity changed ({got_id} != {exp_id})'
+                    elif isinstance(exp_mode, int) and got_mode != exp_mode:
+                        reason = f'mode changed ({oct(got_mode)} != {oct(exp_mode)})'
+                    elif not exp_sha or got_sha != exp_sha:
+                        reason = f'bytes changed (sha256={got_sha[:12]} expected {exp_sha[:12]}; open-descriptor edit detected)'
+            except OSError as exc:
+                reason = f'could not inspect displaced copy ({exc})'
+            if reason is not None:
+                conflicts.append(f'{label} ({sp}): {reason}')
+                conflict_paths.append(str(sp))
+                if label == '.version':
+                    ver_conf = True
+                else:
+                    cl_conf = True
+                continue
+            if unlink_if_clean:
+                try:
+                    sp.unlink(missing_ok=True)
+                except OSError as rm_exc:
+                    sys.stderr.write(f'⚠️  Committed resumed version bump, but could not remove verified displaced backup {sp}: {rm_exc}\n')
+                if os.environ.get(kill_env) == '1':
+                    os._exit(137)
+        if conflicts:
+            intent = dict(intent)
+            if ver_conf:
+                intent['version_displaced_verified'] = False
+            if cl_conf:
+                intent['changelog_displaced_verified'] = False
+            intent['displaced_conflict_paths'] = conflict_paths
+            try:
+                persist_intent_update(intent)
+            except BaseException:
+                pass
+            sys.exit(
+                '❌ Conflict detected on displaced release file backup(s) during --resume; '
+                'preserving modified copy/copies untouched:\n  - '
+                + '\n  - '.join(conflicts)
+            )
+
+    def _verify_live_bump_worktree(v_mode: str, c_mode: str) -> None:
+        for rel, exp_bytes, exp_mode in ((version_file, frozen_ver_bytes, v_mode), (changelog_file, frozen_cl_bytes, c_mode)):
+            p = Path(rel)
+            try:
+                wst = os.lstat(p)
+            except OSError as exc:
+                sys.exit(f'❌ Could not inspect live {rel} during --resume ({exc}); preserving edits untouched.')
+            if stat.S_ISLNK(wst.st_mode) or not stat.S_ISREG(wst.st_mode):
+                sys.exit(f'❌ Live {rel} is no longer a regular file during --resume; leaving HEAD and index untouched.')
+            wt_mode = '100755' if (wst.st_mode & 0o111) else '100644'
+            if wt_mode != exp_mode:
+                sys.exit(f'❌ Live {rel} mode ({wt_mode}) differs from HEAD mode ({exp_mode}) during --resume; leaving HEAD and index untouched.')
+            if p.read_bytes() != exp_bytes:
+                sys.exit(
+                    f'❌ Live {rel} changed on disk after recovery swap; preserving your edit untouched and '
+                    'leaving HEAD and index at base commit.'
+                )
 
     # B30-01: Build the resumed version-bump commit tree in a private index from the pinned parent
     # and frozen verified bump bytes, advance refs/heads/master atomically, journal original live
@@ -1176,8 +1363,10 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
     import tempfile as _tf_rb
     gis_rb = _load_git_index_sync_ns()
     lock_to_rb = gis_rb['parse_git_index_lock_timeout']()
-    v_head_mode, v_orig_m, v_orig_o = check_index_matches_worktree(version_file, ver_bytes)
-    c_head_mode, c_orig_m, c_orig_o = check_index_matches_worktree(changelog_file, cl_bytes)
+    v_head_mode, v_orig_m, v_orig_o = check_index_matches_worktree(version_file, frozen_ver_bytes, approved_parent=head)
+    c_head_mode, c_orig_m, c_orig_o = check_index_matches_worktree(changelog_file, frozen_cl_bytes, approved_parent=head)
+    _verify_live_bump_worktree(v_head_mode, c_head_mode)
+    _verify_resume_displaced_copies(unlink_if_clean=False)
     opt_removals: list[tuple[str, str, str]] = []
     for opt_rm in ('.build_number', 'scripts/increment_version.sh'):
         if opt_rm in dirty_paths and Path(opt_rm).exists():
@@ -1195,8 +1384,8 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                 opt_removals.append((opt_rm, '', ''))
             else:
                 sys.exit(f'❌ Unexpected index state for {opt_rm} during --resume; resolve manually.')
-    ver_blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=ver_bytes).decode('utf-8').strip()
-    cl_blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=cl_bytes).decode('utf-8').strip()
+    ver_blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=frozen_ver_bytes).decode('utf-8').strip()
+    cl_blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=frozen_cl_bytes).decode('utf-8').strip()
     git_dir_rb = gis_rb['resolve_git_dir']('.')
     tfd_rb, tmp_idx_rb = _tf_rb.mkstemp(prefix='flux-bump-resume-idx-', dir=str(git_dir_rb))
     os.close(tfd_rb)
@@ -1222,9 +1411,11 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
             ['git', 'commit-tree', tree_oid_rb, '-p', head, '-m', commit_msg_rb],
             env=iso_env_rb, text=True,
         ).strip()
-        # Re-verify live index entries immediately before advancing branch ref so concurrent staged edits abort cleanly!
-        _, rv_m, rv_o = check_index_matches_worktree(version_file, ver_bytes)
-        _, rc_m, rc_o = check_index_matches_worktree(changelog_file, cl_bytes)
+        # Re-verify live files, displaced copies, and live index entries immediately before advancing branch ref!
+        _verify_live_bump_worktree(v_head_mode, c_head_mode)
+        _verify_resume_displaced_copies(unlink_if_clean=False)
+        _, rv_m, rv_o = check_index_matches_worktree(version_file, frozen_ver_bytes, approved_parent=head)
+        _, rc_m, rc_o = check_index_matches_worktree(changelog_file, frozen_cl_bytes, approved_parent=head)
         if (rv_m, rv_o) != (v_orig_m, v_orig_o) or (rc_m, rc_o) != (c_orig_m, c_orig_o):
             sys.exit('❌ Concurrent staged index edit detected on .version or CHANGELOG.md right before --resume commit; leaving HEAD and index untouched.')
         bump_marker_rb.parent.mkdir(parents=True, exist_ok=True)
@@ -1279,6 +1470,7 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
     bump_marker_rb.unlink(missing_ok=True)
     for opt_rm, _, _ in opt_removals:
         Path(opt_rm).unlink(missing_ok=True)
+    _verify_resume_displaced_copies(unlink_if_clean=True)
     for k in ('staged_version_path', 'staged_changelog_path'):
         sp = str(intent.get(k) or '')
         if sp:
@@ -1351,6 +1543,9 @@ if dirty_paths == {'macports/Portfile'}:
             displaced_pf_raw = str(exp_intent.get('displaced_portfile_path') or '')
             cleanup_phase_rec = str(exp_intent.get('cleanup_phase') or '')
             cleanup_qmap_rec = exp_intent.get('cleanup_quarantine_paths') if isinstance(exp_intent.get('cleanup_quarantine_paths'), dict) else {}
+            retired_keys: set[str] = {
+                k for k in (exp_intent.get('cleanup_retired_keys') or []) if isinstance(k, str)
+            }
             if not re.fullmatch(r'[0-9a-f]{64}', orig_pf_sha) or not displaced_pf_raw:
                 sys.exit(
                     f'❌ MacPorts export intent {export_intent_path} is missing original Portfile verification metadata; '
@@ -1361,19 +1556,21 @@ if dirty_paths == {'macports/Portfile'}:
             if isinstance(q_displaced_raw, str) and q_displaced_raw.strip():
                 displaced_pf_candidates.append(Path(q_displaced_raw))
             displaced_pf_p = next((p for p in displaced_pf_candidates if p.is_file() and not p.is_symlink()), None)
-            # If a prior resume ALREADY entered cleanup_phase=='retiring' AND receipt + tarball are
-            # already durable and verified, the displaced proof may already have been unlinked!
+            # If a prior resume ALREADY entered cleanup_phase=='retiring' (or durably retired
+            # displaced_portfile_path) AND receipt + tarball are durable and verified, the displaced
+            # proof may already have been unlinked!
             receipt_already_matches = (
                 receipt_path.is_file()
                 and not receipt_path.is_symlink()
                 and receipt_path.read_text(encoding='utf-8', errors='replace').strip() == actual_sha
             )
             if displaced_pf_p is None:
-                if not (cleanup_phase_rec == 'retiring' and receipt_already_matches):
+                if not ((cleanup_phase_rec == 'retiring' or 'displaced_portfile_path' in retired_keys) and receipt_already_matches):
                     sys.exit(
                         f'❌ Displaced Portfile {displaced_pf_candidates[0]} recorded by {export_intent_path} is missing or unreadable; '
                         'preserving intent and tarball untouched for manual reconciliation.'
                     )
+                retired_keys.add('displaced_portfile_path')
             else:
                 try:
                     displaced_st = os.lstat(displaced_pf_p)
@@ -1427,6 +1624,19 @@ if dirty_paths == {'macports/Portfile'}:
                 _dl_res = _t_res.monotonic() + 10.0
                 while _t_res.monotonic() < _dl_res and not Path(os.environ['FLUX_TEST_MACPORTS_RESUME_RELEASE_FILE']).exists():
                     _t_res.sleep(0.02)
+
+            # R62 RC-F06: Require HEAD to still match the originally verified parent BEFORE installing
+            # the tarball, writing the receipt, or retiring any cleanup evidence!
+            def _require_pinned_portfile_head(stage_label: str) -> None:
+                cur_h = git_out('rev-parse', '--verify', 'HEAD').strip()
+                cur_sym = subprocess.run(['git', 'symbolic-ref', '-q', 'HEAD'], capture_output=True, text=True).stdout.strip()
+                if cur_h != head or cur_sym != 'refs/heads/master':
+                    sys.exit(
+                        f'❌ Local HEAD ({cur_h[:12]}, symref={cur_sym!r}) moved away from validated parent '
+                        f'({head[:12]}) before {stage_label}; preserving release evidence and leaving master untouched.'
+                    )
+
+            _require_pinned_portfile_head('MacPorts tarball installation')
             if need_install_tar:
                 # B25-14: Verify staged file on disk STILL matches staged_tar_sha, then install
                 # using exclusive RENAME_EXCL (when originally absent) or atomic RENAME_SWAP with
@@ -1529,6 +1739,7 @@ if dirty_paths == {'macports/Portfile'}:
                     raise
             if not tarball_path.is_file() or tarball_path.is_symlink() or hashlib.sha256(tarball_path.read_bytes()).hexdigest() != staged_tar_sha:
                 sys.exit('❌ Final installed MacPorts tarball failed post-install SHA-256 verification; preserving intent and recovery copies untouched.')
+            _require_pinned_portfile_head('MacPorts cleanup and commit')
             write_receipt_atomic(receipt_path, actual_sha)
             # B25-15, B26-16, B26-17: Persist cleanup_phase + planned quarantine paths in
             # export_intent_path BEFORE moving any file into quarantine! Recognize EITHER the new
@@ -1608,11 +1819,16 @@ if dirty_paths == {'macports/Portfile'}:
                 active_cleanup_items.append((cleanup_key, cp_path, q_dir, q_file, acceptable_identities))
 
             if active_cleanup_items and not ambiguous_entries:
-                exp_intent['cleanup_phase'] = 'quarantining'
+                # R62 RC-F07: Keep cleanup_phase monotonic — NEVER downgrade 'retiring' back to
+                # 'quarantining' when resuming remaining archive cleanup after displaced_portfile_path
+                # was already retired!
+                if exp_intent.get('cleanup_phase') != 'retiring':
+                    exp_intent['cleanup_phase'] = 'quarantining'
                 exp_intent['cleanup_quarantine_paths'] = planned_q_paths
+                exp_intent['cleanup_retired_keys'] = sorted(retired_keys)
                 _persist_export_intent(exp_intent)
 
-            quarantined_verified: list[tuple[str, Path, Path, Path]] = []
+            quarantined_verified: list[tuple[str, Path, Path, Path, list[tuple[str, str]]]] = []
             for cleanup_key, cp_path, q_dir, q_file, acceptable_identities in active_cleanup_items:
                 if not os.path.lexists(q_file):
                     if not os.path.lexists(cp_path):
@@ -1670,17 +1886,12 @@ if dirty_paths == {'macports/Portfile'}:
                         'expected_sha256': acceptable_identities[0][0],
                     })
                 else:
-                    quarantined_verified.append((cleanup_key, cp_path, q_dir, q_file))
+                    quarantined_verified.append((cleanup_key, cp_path, q_dir, q_file, acceptable_identities))
 
-            if ambiguous_entries:
-                # Restore any verified quarantined files back before failing closed so intent stays resumable!
-                for _ck, orig_p, q_dir, q_file in quarantined_verified:
-                    if _q_excl(str(q_file), str(orig_p)):
-                        try:
-                            q_dir.rmdir()
-                        except OSError:
-                            pass
+            def _record_ambiguous_cleanup_and_exit(mismatches: list[dict[str, str]]) -> None:
                 exp_intent['cleanup_phase'] = 'ambiguous'
+                exp_intent['cleanup_quarantine_paths'] = planned_q_paths
+                exp_intent['cleanup_retired_keys'] = sorted(retired_keys)
                 _persist_export_intent(exp_intent)
                 amb_path = Path(f'build/artifacts/.portfile-cleanup-ambiguous-v{cur_ver}.json')
                 amb_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1690,7 +1901,7 @@ if dirty_paths == {'macports/Portfile'}:
                         afh.write(json.dumps({
                             'version': cur_ver,
                             'intent_path': str(export_intent_path),
-                            'mismatches': ambiguous_entries,
+                            'mismatches': mismatches,
                         }, indent=2, sort_keys=True) + '\n')
                         afh.flush()
                         os.fsync(afh.fileno())
@@ -1708,23 +1919,90 @@ if dirty_paths == {'macports/Portfile'}:
                     raise
                 sys.exit(
                     f'❌ Ambiguous MacPorts recovery cleanup: replaced/unrecognized file(s) preserved untouched '
-                    f'(details: {amb_path}, mismatches={ambiguous_entries!r}); retaining export intent {export_intent_path}.'
+                    f'(details: {amb_path}, mismatches={mismatches!r}); retaining export intent {export_intent_path}.'
                 )
 
-            # B26-17: Record cleanup_phase='retiring' BEFORE unlinking verified quarantined files,
-            # unlink them while their paths are still durable in the intent, and retire
+            if ambiguous_entries:
+                # Restore any verified quarantined files back before failing closed so intent stays resumable!
+                for _ck, orig_p, q_dir, q_file, _acc in quarantined_verified:
+                    if _q_excl(str(q_file), str(orig_p)):
+                        try:
+                            q_dir.rmdir()
+                        except OSError:
+                            pass
+                _record_ambiguous_cleanup_and_exit(ambiguous_entries)
+
+            # B26-17, R62 RC-F02 & R62 RC-F07: Record cleanup_phase='retiring' BEFORE unlinking
+            # verified quarantined files, REVALIDATE each file's exact (dev:ino, sha256) immediately
+            # before unlink so an edit saved during the retiring write is preserved untouched with its
+            # journal mapping, record per-file retirement progress monotonically, and retire
             # export_intent_path LAST once recovery no longer depends on any volatile path!
+            _require_pinned_portfile_head('MacPorts cleanup retirement')
             exp_intent['cleanup_phase'] = 'retiring'
             exp_intent['cleanup_quarantine_paths'] = planned_q_paths
+            exp_intent['cleanup_retired_keys'] = sorted(retired_keys)
             _persist_export_intent(exp_intent)
-            for cleanup_key, _orig_p, q_dir, q_file in quarantined_verified:
+            late_mismatches: list[dict[str, str]] = []
+            for cleanup_key, orig_p, q_dir, q_file, acceptable_identities in quarantined_verified:
+                if not os.path.lexists(q_file):
+                    if cleanup_key in retired_keys:
+                        continue
+                    late_mismatches.append({
+                        'key': cleanup_key,
+                        'path': str(orig_p),
+                        'preserved_at': str(q_file),
+                        'reason': 'quarantined-file-disappeared-before-unlink',
+                    })
+                    continue
+                if os.path.islink(q_file) or os.path.isdir(q_file):
+                    late_mismatches.append({
+                        'key': cleanup_key,
+                        'path': str(orig_p),
+                        'preserved_at': str(q_file),
+                        'reason': 'symlink-or-directory-before-unlink',
+                    })
+                    continue
+                try:
+                    rq_st = os.lstat(q_file)
+                    rq_id = f'{rq_st.st_dev}:{rq_st.st_ino}'
+                    rq_sha = hashlib.sha256(q_file.read_bytes()).hexdigest()
+                except OSError as rq_err:
+                    late_mismatches.append({
+                        'key': cleanup_key,
+                        'path': str(orig_p),
+                        'preserved_at': str(q_file),
+                        'reason': f'unreadable-before-unlink:{rq_err}',
+                    })
+                    continue
+                rq_matched = False
+                for exp_c_sha, exp_c_id in acceptable_identities:
+                    id_ok = (not exp_c_id) or (rq_id == exp_c_id)
+                    sha_ok = bool(re.fullmatch(r'[0-9a-f]{64}', exp_c_sha)) and (rq_sha == exp_c_sha)
+                    if sha_ok and id_ok:
+                        rq_matched = True
+                        break
+                if not rq_matched:
+                    late_mismatches.append({
+                        'key': cleanup_key,
+                        'path': str(orig_p),
+                        'preserved_at': str(q_file),
+                        'observed_sha256': rq_sha,
+                        'expected_sha256': acceptable_identities[0][0],
+                        'reason': 'modified-after-retiring-persist',
+                    })
+                    continue
                 q_file.unlink(missing_ok=True)
                 try:
                     q_dir.rmdir()
                 except OSError:
                     pass
+                retired_keys.add(cleanup_key)
+                exp_intent['cleanup_retired_keys'] = sorted(retired_keys)
+                _persist_export_intent(exp_intent)
                 if cleanup_key == 'displaced_portfile_path' and os.environ.get('FLUX_TEST_MACPORTS_RESUME_EXIT_AFTER_DISPLACED_UNLINK') == '1':
                     os._exit(137)
+            if late_mismatches:
+                _record_ambiguous_cleanup_and_exit(late_mismatches)
             if os.environ.get('FLUX_TEST_MACPORTS_RESUME_FAIL_INTENT_UNLINK') == '1':
                 raise OSError('injected MacPorts resume intent unlink failure')
             export_intent_path.unlink(missing_ok=True)
@@ -1744,9 +2022,14 @@ if dirty_paths == {'macports/Portfile'}:
             if derived_bytes != pf_bytes:
                 sys.exit('❌ Working macports/Portfile does not match independently derived Portfile bytes from tag + tarball; preserving edits and aborting --resume.')
 
-        # B25-16: Verify full stage-0 entry immediately at commit time and commit verified bytes
-        # through an isolated index, reconciling the real index only if unchanged!
-        new_head = commit_verified_file_isolated('macports/Portfile', pf_bytes, f'chore(macports): update Portfile checksums for {tag}')
+        # B25-16 & R62 RC-F06: Verify pinned parent + full stage-0 entry immediately at commit time
+        # and commit verified bytes through an isolated index, reconciling the real index only if unchanged!
+        new_head = commit_verified_file_isolated(
+            'macports/Portfile',
+            pf_bytes,
+            f'chore(macports): update Portfile checksums for {tag}',
+            approved_parent=head,
+        )
         subprocess.run(['python3', 'scripts/release-manifest.py', 'verify-history', '--prep-only', tag_commit, new_head], check=True)
         subprocess.run(['python3', 'scripts/release-manifest.py', 'verify-portfile-blob', new_head, cur_ver, expected_sha, tag_commit], check=True)
         sys.stderr.write(f'ℹ️  Reconciled verified pre-commit macports/Portfile update for {tag}.\n')
@@ -1796,27 +2079,34 @@ prev_build="${BASH_REMATCH[3]}"
 # concurrent local source commit landing before `git commit` is caught and rejected (B10-03).
 BASE_COMMIT=$(git rev-parse --verify HEAD)
 
-COMMIT_COUNT=$(git rev-list --count "$BASE_COMMIT")
-if ! [[ "$COMMIT_COUNT" =~ ^[0-9]+$ ]]; then
-    echo "❌ Error: Invalid git commit count: '$COMMIT_COUNT'" >&2
-    exit 1
-fi
+# R62 RC-F21: Skip version-bump arithmetic & banner when resuming so `--resume` reports only the
+# locked version being resumed rather than announcing a phantom patch bump!
+if $RESUME; then
+    NEW_FULL_VERSION="$CURRENT_FULL_VERSION"
+    echo "🔁 Resuming Release Preparation: v$NEW_FULL_VERSION"
+else
+    COMMIT_COUNT=$(git rev-list --count "$BASE_COMMIT")
+    if ! [[ "$COMMIT_COUNT" =~ ^[0-9]+$ ]]; then
+        echo "❌ Error: Invalid git commit count: '$COMMIT_COUNT'" >&2
+        exit 1
+    fi
 
-if [[ "$BUMP_TYPE" == "major" ]]; then
-    major=$((10#$major + 1))
-    minor=0
-    build=$((10#$COMMIT_COUNT))
-    echo "🚀 Bumping Major Version: $CURRENT_FULL_VERSION -> $major.$minor.$build (aligned with commit #$COMMIT_COUNT)"
-elif [[ "$BUMP_TYPE" == "minor" ]]; then
-    minor=$((10#$minor + 1))
-    build=$((10#$COMMIT_COUNT))
-    echo "🚀 Bumping Minor Version: $CURRENT_FULL_VERSION -> $major.$minor.$build (aligned with commit #$COMMIT_COUNT)"
-elif [[ "$BUMP_TYPE" == "patch" ]]; then
-    build=$((10#$COMMIT_COUNT))
-    echo "🚀 Patch Version: $CURRENT_FULL_VERSION -> $major.$minor.$build (aligned with commit #$COMMIT_COUNT)"
-fi
+    if [[ "$BUMP_TYPE" == "major" ]]; then
+        major=$((10#$major + 1))
+        minor=0
+        build=$((10#$COMMIT_COUNT))
+        echo "🚀 Bumping Major Version: $CURRENT_FULL_VERSION -> $major.$minor.$build (aligned with commit #$COMMIT_COUNT)"
+    elif [[ "$BUMP_TYPE" == "minor" ]]; then
+        minor=$((10#$minor + 1))
+        build=$((10#$COMMIT_COUNT))
+        echo "🚀 Bumping Minor Version: $CURRENT_FULL_VERSION -> $major.$minor.$build (aligned with commit #$COMMIT_COUNT)"
+    elif [[ "$BUMP_TYPE" == "patch" ]]; then
+        build=$((10#$COMMIT_COUNT))
+        echo "🚀 Patch Version: $CURRENT_FULL_VERSION -> $major.$minor.$build (aligned with commit #$COMMIT_COUNT)"
+    fi
 
-NEW_FULL_VERSION="$major.$minor.$build"
+    NEW_FULL_VERSION="$major.$minor.$build"
+fi
 
 check_remote_release_not_published() {
     local tag="$1"
@@ -2043,13 +2333,69 @@ if $RESUME; then
         if [ -f "$INTENT_FILE" ]; then
             check_remote_release_not_published "$TAG"
             python3 - "$INTENT_FILE" "$PREP_FILE" "$NEW_FULL_VERSION" "$TAG" <<'PY_RECOVER_INTENT'
-import hashlib, json, os, subprocess, sys, tempfile
+import hashlib, json, os, stat, subprocess, sys, tempfile
 from pathlib import Path
 
 intent_path, prep_path, version, tag = sys.argv[1:5]
 intent = json.loads(Path(intent_path).read_text(encoding='utf-8'))
 if intent.get('version') != version or intent.get('tag') != tag:
     sys.exit(f"❌ Preparation intent {intent_path} does not match target v{version}; refusing automatic recovery.")
+
+# R62 RC-F04: Run the exact retained displaced-backup verification BEFORE creating the tag or
+# retiring the intent record so a conflict detected after the bump commit can NEVER be bypassed
+# by a clean-tree `--resume` retry!
+displaced_conflicts: list[str] = []
+clean_retained_backups: list[Path] = []
+recorded_conflicts = [p for p in (intent.get('displaced_conflict_paths') or []) if isinstance(p, str) and p]
+for label, p_key, id_key, mode_key, sha_key, ver_flag_key in (
+    ('.version', 'version_swap_path', 'version_orig_dev_ino', 'version_orig_mode', 'base_version_sha256', 'version_displaced_verified'),
+    ('CHANGELOG.md', 'changelog_swap_path', 'changelog_orig_dev_ino', 'changelog_orig_mode', 'base_changelog_sha256', 'changelog_displaced_verified'),
+):
+    raw_p = str(intent.get(p_key) or '')
+    if not raw_p:
+        continue
+    sp = Path(raw_p)
+    if not os.path.lexists(sp):
+        if intent.get(ver_flag_key) is False or raw_p in recorded_conflicts:
+            displaced_conflicts.append(
+                f"{label} ({sp}): prior backup conflict recorded in {intent_path}; resolve explicitly before resuming"
+            )
+        continue
+    exp_sha = str(intent.get(sha_key) or '')
+    exp_id = str(intent.get(id_key) or '')
+    exp_mode = intent.get(mode_key)
+    reason = None
+    try:
+        if sp.is_symlink() or not sp.is_file():
+            reason = 'displaced copy is non-regular or symlinked'
+        else:
+            st = os.lstat(sp)
+            got_id = f'{st.st_dev}:{st.st_ino}'
+            got_mode = stat.S_IMODE(st.st_mode)
+            got_sha = hashlib.sha256(sp.read_bytes()).hexdigest()
+            if exp_id and got_id != exp_id:
+                reason = f'identity changed ({got_id} != {exp_id})'
+            elif isinstance(exp_mode, int) and got_mode != exp_mode:
+                reason = f'mode changed ({oct(got_mode)} != {oct(exp_mode)})'
+            elif not exp_sha or got_sha != exp_sha:
+                reason = f'bytes changed (sha256={got_sha[:12]} expected {exp_sha[:12]}; open-descriptor edit detected)'
+    except OSError as exc:
+        reason = f'could not inspect displaced copy ({exc})'
+    if reason is not None:
+        displaced_conflicts.append(f'{label} ({sp}): {reason}')
+    else:
+        clean_retained_backups.append(sp)
+if displaced_conflicts:
+    sys.exit(
+        f"❌ Unresolved conflict on displaced release file backup(s); preserving backup(s) and {intent_path} "
+        "untouched without tagging or pushing:\n  - "
+        + "\n  - ".join(displaced_conflicts)
+    )
+for sp in clean_retained_backups:
+    try:
+        sp.unlink(missing_ok=True)
+    except OSError as rm_exc:
+        sys.stderr.write(f"⚠️  Could not remove verified displaced backup {sp}: {rm_exc}\n")
 
 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 parent_line = subprocess.check_output(['git', 'rev-list', '--parents', '-n', '1', head], text=True).strip().split()
@@ -2138,19 +2484,33 @@ PY_RECOVER_INTENT
         exit 1
     }
     python3 - "$PREP_FILE" "$NEW_FULL_VERSION" "$TAG_COMMIT" "release_notes_tmp.md" <<'PY'
-import hashlib, json, sys
+import hashlib, json, re, sys
 from pathlib import Path
 
 prep_path, version, tag_commit, notes_path = sys.argv[1:5]
 prep = json.loads(Path(prep_path).read_text(encoding='utf-8'))
 if prep.get('version') != version or prep.get('commit') != tag_commit:
     sys.exit(f"❌ Preparation metadata in {prep_path} does not match v{version} ({tag_commit})")
-notes_bytes = Path(notes_path).read_bytes()
-if not notes_bytes.strip():
-    sys.exit("❌ release_notes_tmp.md is empty; refusing resume")
-actual_sha = hashlib.sha256(notes_bytes).hexdigest()
-if actual_sha != prep.get('notes_sha256'):
-    sys.exit(f"❌ release_notes_tmp.md digest ({actual_sha}) differs from frozen preparation digest ({prep.get('notes_sha256')})")
+expected_notes_sha = str(prep.get('notes_sha256') or '')
+if not re.fullmatch(r'[0-9a-f]{64}', expected_notes_sha):
+    sys.exit(f"❌ Preparation metadata in {prep_path} lacks a valid notes_sha256")
+versioned_notes_raw = str(prep.get('notes_path') or '').strip()
+if not versioned_notes_raw:
+    sys.exit(f"❌ Preparation metadata in {prep_path} lacks notes_path; refusing resume")
+# R62 RC-F09: Validate BOTH shared release_notes_tmp.md AND the frozen versioned notes file
+# against prep.notes_sha256 BEFORE any resumed push or build starts!
+for label, target_p in (('release_notes_tmp.md', Path(notes_path)), (f'versioned notes ({versioned_notes_raw})', Path(versioned_notes_raw))):
+    if target_p.is_symlink() or not target_p.is_file():
+        sys.exit(f"❌ Missing or non-regular {label} at {target_p}; refusing resume before push")
+    raw_bytes = target_p.read_bytes()
+    if not raw_bytes.strip():
+        sys.exit(f"❌ {label} is empty; refusing resume before push")
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha != expected_notes_sha:
+        sys.exit(
+            f"❌ {label} digest ({actual_sha}) differs from frozen preparation digest ({expected_notes_sha}); "
+            "preserving files untouched and refusing resume before push"
+        )
 PY
 
     # If remote tag exists, ensure it points to the exact same commit before pushing.
@@ -2650,9 +3010,13 @@ def verify_bump_targets():
     return captured, opt_removals
 
 def verify_displaced_swap_files(unlink_if_clean: bool = False) -> None:
-    """R61 B-F01: Revalidate retained displaced .version / CHANGELOG.md swap copies against
-    recorded original identity, mode, and base SHA-256 before commit and before unlinking."""
+    """R61 B-F01 & R62 RC-F04: Revalidate retained displaced .version / CHANGELOG.md swap copies
+    against recorded original identity, mode, and base SHA-256 before commit and before unlinking;
+    persist any detected conflict into prep-intent so a clean-tree `--resume` retry cannot skip it."""
     conflicts: list[str] = []
+    conflict_paths: list[str] = []
+    ver_conf = False
+    cl_conf = False
     clean_paths: list[Path] = []
     for label, p_key, id_key, mode_key, sha_key in (
         ('.version', 'version_swap_path', 'version_orig_dev_ino', 'version_orig_mode', 'base_version_sha256'),
@@ -2684,9 +3048,35 @@ def verify_displaced_swap_files(unlink_if_clean: bool = False) -> None:
             reason = f'could not inspect displaced copy ({exc})'
         if reason is not None:
             conflicts.append(f'{label} ({sp}): {reason}')
+            conflict_paths.append(str(sp))
+            if label == '.version':
+                ver_conf = True
+            else:
+                cl_conf = True
         else:
             clean_paths.append(sp)
     if conflicts:
+        intent_p = Path(intent_path_s)
+        updated_i = dict(intent)
+        if ver_conf:
+            updated_i['version_displaced_verified'] = False
+        if cl_conf:
+            updated_i['changelog_displaced_verified'] = False
+        updated_i['displaced_conflict_paths'] = conflict_paths
+        try:
+            ifd_c, itmp_c = tempfile.mkstemp(prefix=f'.{intent_p.name}.', suffix='.tmp', dir=str(intent_p.parent))
+            with os.fdopen(ifd_c, 'w', encoding='utf-8') as ifh_c:
+                ifh_c.write(json.dumps(updated_i, indent=2, sort_keys=True) + '\n')
+                ifh_c.flush()
+                os.fsync(ifh_c.fileno())
+            os.replace(itmp_c, intent_p)
+            idfd_c = os.open(str(intent_p.parent), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(idfd_c)
+            finally:
+                os.close(idfd_c)
+        except BaseException:
+            pass
         sys.exit(
             '❌ Conflict detected on retained displaced release file backup(s); '
             'preserving modified copy/copies untouched:\n  - '
@@ -2939,6 +3329,18 @@ if subprocess.check_output(['git', 'show', f'{tag_commit}:.version'], text=True)
 cl_sha = hashlib.sha256(subprocess.check_output(['git', 'show', f'{tag_commit}:CHANGELOG.md'])).hexdigest()
 if cl_sha != prep.get('changelog_sha256'):
     sys.exit(f"❌ Pre-push CHANGELOG.md digest mismatch for {tag}")
+# R62 RC-F09: Require BOTH frozen versioned notes AND shared release_notes_tmp.md to exist and
+# match prep.notes_sha256 immediately before pushing!
+expected_notes_sha = str(prep.get('notes_sha256') or '')
+versioned_notes_raw = str(prep.get('notes_path') or '').strip()
+if not expected_notes_sha or not versioned_notes_raw:
+    sys.exit(f"❌ Pre-push prep metadata {prep_path} is missing notes_path or notes_sha256")
+for label, np in (('release_notes_tmp.md', Path('release_notes_tmp.md')), (f'versioned notes ({versioned_notes_raw})', Path(versioned_notes_raw))):
+    if np.is_symlink() or not np.is_file():
+        sys.exit(f"❌ Pre-push {label} missing or non-regular at {np}; aborting before push")
+    n_bytes = np.read_bytes()
+    if not n_bytes.strip() or hashlib.sha256(n_bytes).hexdigest() != expected_notes_sha:
+        sys.exit(f"❌ Pre-push {label} digest differs from frozen preparation digest ({expected_notes_sha}); aborting before push")
 PY_PREPUSH
 python3 scripts/release-manifest.py verify-history --prep-only "$TAG_COMMIT" "$APPROVED_PUSH_COMMIT"
 

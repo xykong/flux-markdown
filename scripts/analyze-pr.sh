@@ -80,26 +80,26 @@ echo ""
 SCOPE="TODO"
 CATEGORY="TODO"
 
-if printf '%s\n' "$FILES" | grep -q "Sources/MarkdownPreview/"; then
+if grep -q "Sources/MarkdownPreview/" <<< "$FILES"; then
     SCOPE="QuickLook"
 fi
-if printf '%s\n' "$FILES" | grep -q "Sources/Markdown/"; then
+if grep -q "Sources/Markdown/" <<< "$FILES"; then
     SCOPE="App"
 fi
-if printf '%s\n' "$FILES" | grep -q "web-renderer/"; then
+if grep -q "web-renderer/" <<< "$FILES"; then
     SCOPE="渲染器 (Renderer)"
 fi
-if printf '%s\n' "$FILES" | grep -qE "Makefile|project\.yml|scripts/"; then
+if grep -qE "Makefile|project\.yml|scripts/" <<< "$FILES"; then
     SCOPE="构建系统 (Build)"
 fi
 
-if printf '%s\n' "$PR_TITLE" | grep -qiE "fix|bug|修复"; then
+if grep -qiE "fix|bug|修复" <<< "$PR_TITLE"; then
     CATEGORY="Fixed"
-elif printf '%s\n' "$PR_TITLE" | grep -qiE "add|feat|新增"; then
+elif grep -qiE "add|feat|新增" <<< "$PR_TITLE"; then
     CATEGORY="Added"
-elif printf '%s\n' "$PR_TITLE" | grep -qiE "update|improve|优化|改进"; then
+elif grep -qiE "update|improve|优化|改进" <<< "$PR_TITLE"; then
     CATEGORY="Changed"
-elif printf '%s\n' "$PR_TITLE" | grep -qiE "remove|delete|删除"; then
+elif grep -qiE "remove|delete|删除" <<< "$PR_TITLE"; then
     CATEGORY="Removed"
 fi
 

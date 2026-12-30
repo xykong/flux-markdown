@@ -282,6 +282,7 @@ def build_manifest(
     preferred_dmg_path=None,
     portfile_commit=None,
     expected_dmg_sha256=None,
+    check_worktree_portfile: bool = False,
 ) -> dict:
     tag = 'v' + version
     tag_oid = git_text('rev-parse', '--verify', f'refs/tags/{tag}')
@@ -364,27 +365,39 @@ def build_manifest(
         portfile = Path('macports/Portfile')
         _require_regular_non_symlink_file(portfile, 'macports/Portfile')
         pf_bytes = portfile.read_bytes()
-    pf_active = strip_tcl_comments(pf_bytes.decode('utf-8'))
-    ver_matches = re.findall(r'^\s*github\.setup\s+xykong\s+flux-markdown\s+(\S+)\s+v\b', pf_active, re.M)
-    rmd_matches = re.findall(r'\brmd160\s+([0-9a-f]+)\b', pf_active)
-    sha_matches = re.findall(r'\bsha256\s+([0-9a-f]+)\b', pf_active)
-    size_matches = re.findall(r'\bsize\s+(\d+)\b', pf_active)
-    if ver_matches != [version]:
-        sys.exit(f'macports/Portfile version mismatch: expected [{version!r}], found {ver_matches!r}')
-    if rmd_matches != [tarball_rmd160]:
-        sys.exit(f'macports/Portfile rmd160 mismatch: expected [{tarball_rmd160!r}], found {rmd_matches!r}')
-    if sha_matches != [tarball_sha256]:
-        sys.exit(f'macports/Portfile sha256 mismatch: expected [{tarball_sha256!r}], found {sha_matches!r}')
-    if [int(s) for s in size_matches] != [tarball_size]:
-        sys.exit(f'macports/Portfile size mismatch: expected [{tarball_size}], found {size_matches!r}')
-    # B14-02: Verify complete Portfile bytes match independent derivation from tag commit blob so
-    # unrelated packaging edits can never sneak into a checksum-only Portfile commit.
-    expected_pf_bytes = derive_expected_portfile_bytes(commit, version, tarball_rmd160, tarball_sha256, tarball_size)
-    if pf_bytes != expected_pf_bytes:
-        sys.exit(
-            f'macports/Portfile differs outside generated checksum/version fields relative to tag commit {commit[:12]}; '
-            'refusing release manifest'
-        )
+    def _validate_portfile_bytes(cand_bytes: bytes) -> None:
+        pf_active = strip_tcl_comments(cand_bytes.decode('utf-8'))
+        ver_matches = re.findall(r'^\s*github\.setup\s+xykong\s+flux-markdown\s+(\S+)\s+v\b', pf_active, re.M)
+        rmd_matches = re.findall(r'\brmd160\s+([0-9a-f]+)\b', pf_active)
+        sha_matches = re.findall(r'\bsha256\s+([0-9a-f]+)\b', pf_active)
+        size_matches = re.findall(r'\bsize\s+(\d+)\b', pf_active)
+        if ver_matches != [version]:
+            sys.exit(f'macports/Portfile version mismatch: expected [{version!r}], found {ver_matches!r}')
+        if rmd_matches != [tarball_rmd160]:
+            sys.exit(f'macports/Portfile rmd160 mismatch: expected [{tarball_rmd160!r}], found {rmd_matches!r}')
+        if sha_matches != [tarball_sha256]:
+            sys.exit(f'macports/Portfile sha256 mismatch: expected [{tarball_sha256!r}], found {sha_matches!r}')
+        if [int(s) for s in size_matches] != [tarball_size]:
+            sys.exit(f'macports/Portfile size mismatch: expected [{tarball_size}], found {size_matches!r}')
+        # B14-02: Verify complete Portfile bytes match independent derivation from tag commit blob so
+        # unrelated packaging edits can never sneak into a checksum-only Portfile commit.
+        expected_pf_bytes = derive_expected_portfile_bytes(commit, version, tarball_rmd160, tarball_sha256, tarball_size)
+        if cand_bytes != expected_pf_bytes:
+            sys.exit(
+                f'macports/Portfile differs outside generated checksum/version fields relative to tag commit {commit[:12]}; '
+                'refusing release manifest'
+            )
+
+    _validate_portfile_bytes(pf_bytes)
+    if check_worktree_portfile:
+        portfile = Path('macports/Portfile')
+        if not portfile.exists() and not portfile.is_symlink():
+            sys.exit('Missing required macports/Portfile; refusing publication manifest')
+        _require_regular_non_symlink_file(portfile, 'macports/Portfile')
+        wt_pf_bytes = portfile.read_bytes()
+        _validate_portfile_bytes(wt_pf_bytes)
+        if wt_pf_bytes != pf_bytes:
+            sys.exit('Working-tree macports/Portfile differs from committed Portfile; refusing publication manifest')
 
     manifest = {
         'version': version,
@@ -502,7 +515,7 @@ def main(argv=None) -> int:
     versioned_record = Path(f'build/artifacts/release-manifest-v{version}.json')
     latest_record = Path('build/artifacts/release-manifest.json')
 
-    def parse_commit_flags(flag_args: list[str]) -> tuple[str | None, str | None, str | None, bool, str | None]:
+    def parse_commit_flags(flag_args: list[str]) -> tuple[str | None, str | None, str | None, bool, str | None, str | None, str | None, bool]:
         t_commit = None
         pf_commit = None
         feed_base = None
@@ -511,16 +524,31 @@ def main(argv=None) -> int:
         expected_dmg_path = None
         expected_dmg_sha = None
         repair_latest_alias = False
+        seen_target = False
+        seen_portfile = False
+        seen_feed_base = False
+        seen_manifest_sha = False
+        seen_dmg_path = False
+        seen_dmg_sha = False
         i = 0
         while i < len(flag_args):
             tok = flag_args[i]
             if tok in ('--target-commit', '--history-commit') and i + 1 < len(flag_args):
+                if seen_target:
+                    sys.exit('Conflicting or duplicate --target-commit / --history-commit flag; specify at most once')
+                seen_target = True
                 t_commit = git_text('rev-parse', '--verify', flag_args[i + 1])
                 i += 2
             elif tok == '--portfile-commit' and i + 1 < len(flag_args):
+                if seen_portfile:
+                    sys.exit('Duplicate --portfile-commit flag; specify at most once')
+                seen_portfile = True
                 pf_commit = git_text('rev-parse', '--verify', flag_args[i + 1])
                 i += 2
             elif tok == '--feed-base' and i + 1 < len(flag_args):
+                if seen_feed_base:
+                    sys.exit('Duplicate --feed-base flag; specify at most once')
+                seen_feed_base = True
                 feed_base = git_text('rev-parse', '--verify', flag_args[i + 1])
                 i += 2
             elif tok == '--print-snapshot':
@@ -530,16 +558,25 @@ def main(argv=None) -> int:
                 repair_latest_alias = True
                 i += 1
             elif tok == '--expected-manifest-sha256' and i + 1 < len(flag_args):
+                if seen_manifest_sha:
+                    sys.exit('Duplicate --expected-manifest-sha256 flag; specify at most once')
+                seen_manifest_sha = True
                 expected_manifest_sha = flag_args[i + 1].strip().lower()
                 if not re.fullmatch(r'[0-9a-f]{64}', expected_manifest_sha):
                     sys.exit(f'Invalid --expected-manifest-sha256 value: {flag_args[i + 1]!r}')
                 i += 2
             elif tok == '--expected-dmg-path' and i + 1 < len(flag_args):
+                if seen_dmg_path:
+                    sys.exit('Duplicate --expected-dmg-path flag; specify at most once')
+                seen_dmg_path = True
                 expected_dmg_path = flag_args[i + 1].strip()
                 if not expected_dmg_path:
                     sys.exit('Invalid empty --expected-dmg-path value')
                 i += 2
             elif tok == '--expected-dmg-sha256' and i + 1 < len(flag_args):
+                if seen_dmg_sha:
+                    sys.exit('Duplicate --expected-dmg-sha256 flag; specify at most once')
+                seen_dmg_sha = True
                 expected_dmg_sha = flag_args[i + 1].strip().lower()
                 if not re.fullmatch(r'[0-9a-f]{64}', expected_dmg_sha):
                     sys.exit(f'Invalid --expected-dmg-sha256 value: {flag_args[i + 1]!r}')
@@ -558,14 +595,12 @@ def main(argv=None) -> int:
         if feed_base is not None or print_snapshot or expected_manifest_sha is not None or repair_latest_alias:
             sys.exit('--feed-base, --print-snapshot, --expected-manifest-sha256, and --repair-latest-alias are only valid with verify')
         tag_commit = git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
-        # B19-10 & B26-12: Whenever a commit-bound `portfile_commit` will be recorded in a newly
-        # written manifest (from explicit `--portfile-commit` or `--target-commit`), resolve ONE
-        # single effective target OID and use it consistently for ancestry, allowed paths, Portfile
-        # byte comparison, AND manifest construction before linking the immutable manifest!
-        resolved_write_pf: str | None = None
-        effective_write_target: str | None = target_commit
+        # B19-10, B26-12 & R62 RC-F12: Always resolve ONE effective target commit (defaulting to
+        # HEAD when omitted) and derive the prep-only `portfile_commit` from committed Git history
+        # so default `write` never freezes an uncommitted worktree Portfile.
+        effective_write_target: str = target_commit or git_text('rev-parse', '--verify', 'HEAD')
+        resolved_write_pf: str
         if portfile_commit is not None:
-            effective_write_target = target_commit or git_text('rev-parse', '--verify', 'HEAD')
             verify_post_tag_history(tag_commit, effective_write_target, prep_only=False)
             verify_post_tag_history(tag_commit, portfile_commit, prep_only=True)
             if subprocess.run(['git', 'merge-base', '--is-ancestor', portfile_commit, effective_write_target]).returncode != 0:
@@ -574,13 +609,13 @@ def main(argv=None) -> int:
                     f'target commit {effective_write_target[:12]}; refusing manifest creation'
                 )
             resolved_write_pf = portfile_commit
-        elif target_commit is not None:
-            verify_post_tag_history(tag_commit, target_commit, prep_only=False)
+        else:
+            verify_post_tag_history(tag_commit, effective_write_target, prep_only=False)
             derived_pf = tag_commit
             saw_appcast = False
             commits = [
                 line.strip()
-                for line in git_text('rev-list', '--reverse', f'{tag_commit}..{target_commit}').splitlines()
+                for line in git_text('rev-list', '--reverse', f'{tag_commit}..{effective_write_target}').splitlines()
                 if line.strip()
             ]
             for cid in commits:
@@ -908,13 +943,20 @@ def main(argv=None) -> int:
                 if effective_target_commit is None:
                     effective_target_commit = head_bound
             else:
-                resolved_pf_commit = target_commit
+                # R62 RC-F12: Even for legacy manifests omitting `portfile_commit`, resolve the
+                # outgoing target commit (defaulting to HEAD) so default `verify` checks committed
+                # Git blobs consistently with `verify --target-commit HEAD` and publication!
+                head_bound = target_commit or git_text('rev-parse', '--verify', 'HEAD')
+                if effective_target_commit is None:
+                    effective_target_commit = head_bound
+                resolved_pf_commit = head_bound
         manifest = build_manifest(
             version,
             require_prep=require_prep,
             target_commit=effective_target_commit,
             preferred_dmg_path=stored_dmg_path,
             portfile_commit=resolved_pf_commit,
+            check_worktree_portfile=(target_commit is None and portfile_commit is None and feed_base is None),
         )
         # Backward compatibility for pre-B10-04 / pre-B11-29 / pre-B17-01 legacy manifests.
         if 'dmg_path' not in stored:

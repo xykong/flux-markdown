@@ -580,7 +580,32 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
                 f'#!/bin/bash\necho "$*" > "{ent_log}"\nexit 0\n', encoding='utf-8'
             )
             (pub_repo / 'scripts/verify-release-entitlements.sh').chmod(0o755)
-            (pub_repo / 'scripts/update-homebrew-cask.sh').write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
+            (pub_repo / 'scripts/update-homebrew-cask.sh').write_text(
+                '#!/bin/bash\nset -e\nVER="${1:-$(tr -d \'[:space:]\' < .version)}"\n'
+                f'"{sys.executable}" - "$VER" "${{HOMEBREW_TAP_REPO:-xykong/homebrew-tap}}" "${{FLUX_EXPECTED_DMG_SHA256:-}}" <<\'PY_STUB_HB\'\n'
+                'import hashlib, json, sys\n'
+                'from pathlib import Path\n'
+                'ver, tap_repo, dmg_sha = sys.argv[1:4]\n'
+                'mf_p = Path(f"build/artifacts/release-manifest-v{ver}.json")\n'
+                'if not mf_p.is_file():\n'
+                '    mf_p = Path("build/artifacts/release-manifest.json")\n'
+                'mf_sha = hashlib.sha256(mf_p.read_bytes()).hexdigest() if mf_p.is_file() else ""\n'
+                'rec = {\n'
+                '    "schema_version": 2,\n'
+                '    "version": ver,\n'
+                '    "tap_repo": tap_repo.lower(),\n'
+                '    "canonical_origin_verified": True,\n'
+                '    "local_test_origin": False,\n'
+                '    "manifest_sha256": mf_sha,\n'
+                '    "dmg_sha256": dmg_sha,\n'
+                '    "remote_master_oid": "a" * 40,\n'
+                '    "rendered_tap_sha256": "b" * 64,\n'
+                '    "rendered_official_sha256": "c" * 64,\n'
+                '}\n'
+                'Path(f"build/artifacts/homebrew-verified-v{ver}.json").write_text(json.dumps(rec, indent=2, sort_keys=True) + "\\n", encoding="utf-8")\n'
+                'PY_STUB_HB\nexit 0\n',
+                encoding='utf-8',
+            )
             (pub_repo / 'scripts/update-homebrew-cask.sh').chmod(0o755)
             (pub_repo / 'scripts/generate-appcast.sh').write_text(
                 f'#!/bin/bash\nset -e\nSIG="${{TEST_SIG:-{RFC8032_V2_SIG_B64}}}"\n'

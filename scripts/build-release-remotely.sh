@@ -175,7 +175,11 @@ finally:
 PY_CLEAR_PENDING
 fi
 
-ref=${1:?Usage: build-release-remotely.sh REF [EXPECTED_COMMIT]}
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "${1:-}" ] || { [ "$#" -eq 2 ] && [ -z "${2:-}" ]; }; then
+    echo "Usage: build-release-remotely.sh REF [EXPECTED_COMMIT]" >&2
+    exit 2
+fi
+ref="$1"
 pinned_commit="${2:-}"
 # B18-08: Parse and validate the shared deadline BEFORE any GitHub access preflight so a stalled
 # repository lookup can never bypass RELEASE_REMOTE_BUILD_TIMEOUT_SECONDS and hold release locks!
@@ -1910,11 +1914,12 @@ def _run_remote_build() -> None:
             raise SystemExit(1)
 
         rc, _, _ = run_bounded([verify_script, '--expected-version', expected_version, str(staged_app_path)], capture_stdout=False, stream_to_stderr=True)
-        if rc in (124, 126):
+        if rc == 124:
             sys.stderr.write(f'❌ Timed out verifying remote release entitlements/signatures for run {run_id}; recorded resumable run at {run_state_path}.\n')
             raise SystemExit(124)
         if rc != 0:
-            raise SystemExit(rc or 1)
+            sys.stderr.write(f'❌ Verifying remote release entitlements/signatures failed (exit {rc}) for run {run_id}; recorded resumable run at {run_state_path}.\n')
+            raise SystemExit(rc)
         # B23-13: Final monotonic deadline check immediately BEFORE promoting the extracted app!
         if remaining_budget() <= 0:
             sys.stderr.write(f'❌ Shared remote release build deadline exceeded after final verification for run {run_id}; preserving previous extraction.\n')

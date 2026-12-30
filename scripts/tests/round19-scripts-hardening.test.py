@@ -445,10 +445,12 @@ class Round19ScriptsHardeningTests(unittest.TestCase):
             )
             r = subprocess.run([sys.executable, '-c', harness], env=clean_git_env(), capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
-            self.assertEqual(tap_p.read_bytes(), orig_tap)
+            # R62 PC-F13: Never overwrite a live concurrent Edit B with stale orig_tap during rollback;
+            # keep Edit B live at tap_p AND preserve displaced orig_tap untouched in .cask.swap.*!
+            self.assertIn(b'# USER-TAP-EDIT', tap_p.read_bytes())
             preserved = list(tmp.glob('.cask.swap.*'))
-            self.assertEqual(len(preserved), 1, f'Concurrent tap edit must be retained:\n{r.stderr}')
-            self.assertIn(b'# USER-TAP-EDIT', preserved[0].read_bytes())
+            self.assertEqual(len(preserved), 1, f'Displaced original tap copy must be retained:\n{r.stderr}')
+            self.assertEqual(preserved[0].read_bytes(), orig_tap)
 
     # MARK: - B19-04 (P1) & B19-15 (P2): Reused DMG device ownership check + unparseable mount inventory returns unknown
 

@@ -118,6 +118,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ "$REFRESH_HANDOFF_BASE" -eq 1 ] && [ "$RESUME_MANUAL" -eq 1 ]; then
+    echo "❌ Error: --refresh-handoff-base and --resume-manual are mutually exclusive." >&2
+    exit 5
+fi
+
 if { [ "$RESUME_MANUAL" -eq 1 ] || [ "$REFRESH_HANDOFF_BASE" -eq 1 ]; } && [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
     # B24-19 & B34-20: Allow --resume-manual <VERSION> and --refresh-handoff-base <VERSION>
     # to operate on an earlier version's preserved handoff from any working directory AND even
@@ -308,6 +313,7 @@ TAP_LOCK_TIMEOUT="${FLUX_HOMEBREW_LOCK_TIMEOUT:-60}"
 # ownership so inherited shell variables can NEVER authorize deletion of a parent's files!
 verify_mount=""
 verify_mount_dev=""
+ATTACH_ATTEMPTED=0
 DMG_SNAPSHOT=""
 DMG_SNAPSHOT_DIR=""
 DMG_SNAPSHOT_DIR_ID=""
@@ -341,13 +347,19 @@ _remove_owned_file_verified() {
 
 unmount_dmg() {
     local detach_ok=true
-    if [ -n "${verify_mount:-}" ] || [ -n "${DMG_SNAPSHOT:-}" ] || [ -n "${verify_mount_dev:-}" ]; then
+    local detach_rc=0
+    if [ "${ATTACH_ATTEMPTED:-0}" -eq 1 ] || [ -n "${verify_mount:-}" ] || [ -n "${verify_mount_dev:-}" ]; then
         if detach_dmg_mount_verified "${verify_mount:-}" "${DMG_SNAPSHOT:-}" "${verify_mount_dev:-}"; then
             verify_mount=""
             verify_mount_dev=""
+            DMG_SNAPSHOT=""
+            ATTACH_ATTEMPTED=0
         else
+            detach_rc=$?
             detach_ok=false
         fi
+    else
+        DMG_SNAPSHOT=""
     fi
     # Remove snapshot ONLY after detach is confirmed AND directory identity/ownership match (B10-29, B13-19, B15-16, B22-12).
     if [ "$detach_ok" = true ] && [ -n "${DMG_SNAPSHOT_DIR:-}" ] && [ -n "${DMG_SNAPSHOT_DIR_ID:-}" ] && [ -d "$DMG_SNAPSHOT_DIR" ] && [ ! -L "$DMG_SNAPSHOT_DIR" ]; then
@@ -360,10 +372,17 @@ unmount_dmg() {
         DMG_SNAPSHOT_DIR=""
         DMG_SNAPSHOT_DIR_ID=""
     fi
-    [ "$detach_ok" = true ]
+    if [ "$detach_ok" != true ]; then
+        if [ "$detach_rc" -eq 125 ] || [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
+            return 125
+        fi
+        return 1
+    fi
+    return 0
 }
 
 cleanup_all() {
+    local code=$?
     _remove_owned_file_verified "${DIGESTS_FILE:-}" "${DIGESTS_FILE_ID:-}"
     DIGESTS_FILE=""
     DIGESTS_FILE_ID=""
@@ -373,8 +392,18 @@ cleanup_all() {
     _remove_owned_file_verified "${TEMPLATE_SNAP:-}" "${TEMPLATE_SNAP_ID:-}"
     TEMPLATE_SNAP=""
     TEMPLATE_SNAP_ID=""
-    unmount_dmg
+    local umount_rc=0
+    unmount_dmg || umount_rc=$?
     release_tap_lock
+    if [ "$umount_rc" -ne 0 ]; then
+        if [ "$umount_rc" -eq 125 ] || [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
+            if [ "$code" -eq 0 ] || [ "$code" -eq 1 ]; then
+                exit 125
+            fi
+        elif [ "$code" -eq 0 ]; then
+            exit 1
+        fi
+    fi
 }
 # Keep FD 7 tap lock held through rendering, atomic replacement, commit, push, and remote readback (B7-03).
 trap cleanup_all EXIT
@@ -629,6 +658,60 @@ finally:
 PY_RM_PENDING_COND
 }
 
+# R62 RC-F10/PC-F04: Shared verified Homebrew receipt writer used by BOTH --resume-manual AND
+# normal/interactive verified-remote completion paths so independent verifiers and publisher
+# completion checks always have a manifest- and DMG-bound canonical receipt on disk.
+LAST_WRITTEN_HB_RECEIPT=""
+write_homebrew_verified_receipt() {
+    local remote_oid="$1"
+    local verified_dmg_sha="$2"
+    local bound_mf_sha="$3"
+    local canon_verified="${4:-0}"
+    local local_test="${5:-0}"
+    mkdir -p "$ARTIFACTS_DIR"
+    local receipt_file="$ARTIFACTS_DIR/homebrew-verified-v${VERSION}.json"
+    if [ "$canon_verified" -ne 1 ]; then
+        receipt_file="$ARTIFACTS_DIR/homebrew-verified-test-v${VERSION}.json"
+    fi
+    LAST_WRITTEN_HB_RECEIPT="$receipt_file"
+    python3 - "$receipt_file" "$VERSION" "$bound_mf_sha" "$verified_dmg_sha" "$remote_oid" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$EXPECTED_TAP_REPO_LOWER" "$canon_verified" "$local_test" <<'PY_WRITE_HB_REC'
+import json, os, sys, tempfile
+from pathlib import Path
+out_p, ver, mf_sha, dmg_sha, rem_oid, tap_sha, off_sha, tap_repo, canon_raw, local_raw = sys.argv[1:11]
+payload = {
+    "schema_version": 2,
+    "version": ver,
+    "tap_repo": tap_repo,
+    "canonical_origin_verified": (canon_raw == "1"),
+    "local_test_origin": (local_raw == "1"),
+    "manifest_sha256": mf_sha,
+    "dmg_sha256": dmg_sha,
+    "remote_master_oid": rem_oid,
+    "rendered_tap_sha256": tap_sha,
+    "rendered_official_sha256": off_sha,
+}
+p = Path(out_p)
+fd, tmp = tempfile.mkstemp(prefix=".hb-verified-", suffix=".tmp", dir=str(p.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+_dfd = os.open(str(p.parent), os.O_RDONLY)
+try:
+    os.fsync(_dfd)
+finally:
+    os.close(_dfd)
+PY_WRITE_HB_REC
+}
+
 # B33-13: Guarded handoff base refresh (`--refresh-handoff-base`): after an unrelated upstream
 # commit fast-forwards origin/master, require strict fast-forward ancestry AND prove neither remote
 # cask blob nor Git tree mode changed between the recorded base and origin/master, then atomically
@@ -636,7 +719,7 @@ PY_RM_PENDING_COND
 if [ "$REFRESH_HANDOFF_BASE" -eq 1 ]; then
     if [ "$RESUME_MANUAL" -eq 1 ]; then
         echo "❌ Error: --refresh-handoff-base and --resume-manual are mutually exclusive." >&2
-        exit 2
+        exit 5
     fi
     if [ -L "$PENDING_MANUAL_FILE" ] || [ ! -f "$PENDING_MANUAL_FILE" ]; then
         echo "❌ Error: No pending manual Homebrew cask handoff record found at $PENDING_MANUAL_FILE." >&2
@@ -657,8 +740,11 @@ if data.get("version") != expected_ver:
 if not data.get("tap_has_origin"):
     sys.exit(f"❌ Pending manual handoff {p} has tap_has_origin=false; nothing to refresh from origin.")
 handoff_tap_repo = data.get("tap_repo")
-if handoff_tap_repo is not None and handoff_tap_repo.strip().lower() != expected_tap_repo_lower:
-    sys.exit(f"❌ Pending manual handoff tap_repo ({handoff_tap_repo!r}) does not match target tap ({expected_tap_repo_lower!r}).")
+if handoff_tap_repo is not None:
+    if not isinstance(handoff_tap_repo, str) or not handoff_tap_repo.strip():
+        sys.exit(f"❌ Invalid tap_repo in {p}: {handoff_tap_repo!r}")
+    if handoff_tap_repo.strip().lower() != expected_tap_repo_lower:
+        sys.exit(f"❌ Pending manual handoff tap_repo ({handoff_tap_repo!r}) does not match target tap ({expected_tap_repo_lower!r}).")
 handoff_mf_sha = data.get("manifest_sha256")
 if handoff_mf_sha:
     if not current_mf_sha or handoff_mf_sha != current_mf_sha:
@@ -960,47 +1046,8 @@ PY_RECONCILE_CASK_SHA
         local remote_oid="$1"
         local verified_dmg_sha="${RESUME_EXPECTED_DMG_SHA:-$HANDOFF_DMG_SHA256}"
         local bound_mf_sha="${MANIFEST_RECORD_SHA256:-$HANDOFF_MANIFEST_SHA256}"
-        mkdir -p "$ARTIFACTS_DIR"
-        local receipt_file="$ARTIFACTS_DIR/homebrew-verified-v${VERSION}.json"
-        if [ "$CANONICAL_TAP_VERIFIED" -ne 1 ]; then
-            receipt_file="$ARTIFACTS_DIR/homebrew-verified-test-v${VERSION}.json"
-        fi
-        python3 - "$receipt_file" "$VERSION" "$bound_mf_sha" "$verified_dmg_sha" "$remote_oid" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$EXPECTED_TAP_REPO_LOWER" "$CANONICAL_TAP_VERIFIED" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" <<'PY_WRITE_HB_REC'
-import json, os, sys, tempfile
-from pathlib import Path
-out_p, ver, mf_sha, dmg_sha, rem_oid, tap_sha, off_sha, tap_repo, canon_raw, local_raw = sys.argv[1:11]
-payload = {
-    "schema_version": 2,
-    "version": ver,
-    "tap_repo": tap_repo,
-    "canonical_origin_verified": (canon_raw == "1"),
-    "local_test_origin": (local_raw == "1"),
-    "manifest_sha256": mf_sha,
-    "dmg_sha256": dmg_sha,
-    "remote_master_oid": rem_oid,
-    "rendered_tap_sha256": tap_sha,
-    "rendered_official_sha256": off_sha,
-}
-p = Path(out_p)
-fd, tmp = tempfile.mkstemp(prefix=".hb-verified-", suffix=".tmp", dir=str(p.parent))
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, p)
-except BaseException:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
-_dfd = os.open(str(p.parent), os.O_RDONLY)
-try:
-    os.fsync(_dfd)
-finally:
-    os.close(_dfd)
-PY_WRITE_HB_REC
+        write_homebrew_verified_receipt "$remote_oid" "$verified_dmg_sha" "$bound_mf_sha" "$CANONICAL_TAP_VERIFIED" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}"
+        local receipt_file="$LAST_WRITTEN_HB_RECEIPT"
         if [ "$CANONICAL_TAP_VERIFIED" -ne 1 ]; then
             echo "ℹ️  Non-canonical or local-origin tap ($EXPECTED_TAP_REPO_LOWER, local=${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}) verified; wrote test receipt $receipt_file and left formal publication checkpoint unchanged." >&2
             return 0
@@ -1641,12 +1688,16 @@ fi
 
 verify_mount=$(mktemp -d)
 ATTACH_RC=0
+ATTACH_ATTEMPTED=1
 attach_dmg_mount_bounded "$DMG_SNAPSHOT" "$verify_mount" "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" || ATTACH_RC=$?
 verify_mount_dev="$ATTACHED_DMG_DEV"
 if [ "$ATTACH_RC" -ne 0 ]; then
     if [ "$ATTACH_RC" -eq 124 ]; then
         echo "❌ Timed out attaching DMG for cask verification; refusing cask update" >&2
         exit 124
+    elif [ "$ATTACH_RC" -eq 125 ] || [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
+        echo "❌ Unresolved hdiutil process group while attaching DMG for cask verification; refusing cask update" >&2
+        exit 125
     else
         echo "❌ Failed to attach DMG for cask verification (rc=$ATTACH_RC); refusing cask update" >&2
         # B19-14: Map attach failures to exit 1 so publish-release.sh never misclassifies them as tap outcomes 2-5!
@@ -1678,7 +1729,15 @@ if [ "$MOUNTED_ID" != "com.xykong.Markdown" ] || [ "$MOUNTED_VER" != "$VERSION" 
     exit 1
 fi
 # Unmount the snapshot only — keep FD 7 tap lock AND EXIT trap active through commit & remote verification (B7-03, B10-29).
-unmount_dmg || { echo "❌ Failed to detach temporary DMG mount; refusing to proceed with active mount." >&2; exit 1; }
+UMOUNT_RC=0
+unmount_dmg || UMOUNT_RC=$?
+if [ "$UMOUNT_RC" -ne 0 ]; then
+    echo "❌ Failed to detach temporary DMG mount; refusing to proceed with active mount." >&2
+    if [ "$UMOUNT_RC" -eq 125 ] || [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
+        exit 125
+    fi
+    exit 1
+fi
 
 # B10-13: Fetch remote master base BEFORE modifying files so unrelated unpushed commits in the tap
 # are detected before editing or pushing.
@@ -2024,6 +2083,8 @@ try:
         original_official_id = (_off_pre_st.st_dev, _off_pre_st.st_ino)
     tap_tmp = stage_temp_bytes(tap_path, expected_tap_bytes, original_tap_mode) if need_tap else None
     official_tmp = stage_temp_bytes(official_path, updated_official_bytes, original_official_mode) if need_official else None
+    staged_tap_id = (lambda s: (s.st_dev, s.st_ino))(os.lstat(tap_tmp)) if tap_tmp is not None else None
+    staged_official_id = (lambda s: (s.st_dev, s.st_ino))(os.lstat(official_tmp)) if official_tmp is not None else None
 
     if deferred_sig:
         raise SystemExit(128 + deferred_sig[0])
@@ -2118,11 +2179,30 @@ try:
         raise SystemExit(1)
 except BaseException:
     if not committed:
-        # B19-03 (P1): After ANY compensating reverse swap, verify displaced temp bytes match the
-        # exact generated cask bytes we wrote BEFORE allowing `finally` to unlink; retain and
-        # report any concurrent user edits!
+        # B19-03 (P1) & R62 PC-F13: Before ANY compensating reverse swap, confirm the live target
+        # still matches our exact staged (dev, ino) and rendered bytes so a concurrent replacement
+        # saved between swaps is NEVER overwritten! After a reverse swap, also verify displaced temp
+        # bytes match the exact generated cask bytes we wrote BEFORE allowing `finally` to unlink;
+        # retain and report any concurrent user edits!
         if official_replaced and official_tmp is not None:
-            if _swap_files(official_tmp, str(official_path)):
+            live_off_matches = False
+            try:
+                if not os.path.islink(official_path) and os.path.isfile(official_path):
+                    live_off_st = os.lstat(official_path)
+                    if (
+                        (live_off_st.st_dev, live_off_st.st_ino) == staged_official_id
+                        and official_path.read_bytes() == updated_official_bytes
+                    ):
+                        live_off_matches = True
+            except OSError:
+                live_off_matches = False
+            if not live_off_matches:
+                sys.stderr.write(
+                    f"⚠️  Live {official_path} changed concurrently after exchange; leaving live file untouched "
+                    f"and preserving displaced original at {official_tmp}\n"
+                )
+                official_tmp = None
+            elif _swap_files(official_tmp, str(official_path)):
                 official_replaced = False
                 try:
                     _fsync_dir_path(official_path.parent)
@@ -2139,7 +2219,24 @@ except BaseException:
                 sys.stderr.write(f"⚠️  Failed to restore displaced {official_path}; preserved at {official_tmp}\n")
                 official_tmp = None
         if tap_replaced and tap_tmp is not None:
-            if _swap_files(tap_tmp, str(tap_path)):
+            live_tap_matches = False
+            try:
+                if not os.path.islink(tap_path) and os.path.isfile(tap_path):
+                    live_tap_st = os.lstat(tap_path)
+                    if (
+                        (live_tap_st.st_dev, live_tap_st.st_ino) == staged_tap_id
+                        and tap_path.read_bytes() == expected_tap_bytes
+                    ):
+                        live_tap_matches = True
+            except OSError:
+                live_tap_matches = False
+            if not live_tap_matches:
+                sys.stderr.write(
+                    f"⚠️  Live {tap_path} changed concurrently after exchange; leaving live file untouched "
+                    f"and preserving displaced original at {tap_tmp}\n"
+                )
+                tap_tmp = None
+            elif _swap_files(tap_tmp, str(tap_path)):
                 tap_replaced = False
                 try:
                     _fsync_dir_path(tap_path.parent)
@@ -2606,6 +2703,10 @@ PY_COMMIT_INT
             if [ "$TAP_HAS_ORIGIN" -eq 1 ]; then
                 verify_outgoing_tap_commits_allowed "$TAP_REMOTE_BASE_OID" "$COMMITTED_TAP_OID" 0
             fi
+            if [ "$TAP_HAS_ORIGIN" -ne 1 ]; then
+                echo "⚠️  Committed locally at ${COMMITTED_TAP_OID}, but no 'origin' remote is configured; cannot push or verify origin/master." >&2
+                exit 3
+            fi
             # B30-02: Refuse push if HEAD switched away from refs/heads/master or refs/heads/master moved!
             INT_PUSH_SYMREF=$(git symbolic-ref -q HEAD || true)
             INT_PUSH_MASTER_OID=$(git rev-parse --verify refs/heads/master 2>/dev/null || true)
@@ -2673,6 +2774,11 @@ PY_STRICT_MODE
     ) || exit $?
 fi
 
+if [ "$TAP_HAS_ORIGIN" -ne 1 ]; then
+    echo "⚠️  Both cask files match local homebrew-tap for v$VERSION, but no 'origin' remote is configured; cannot verify published tap remote." >&2
+    exit 3
+fi
+
 # Verify BOTH remote origin/master blobs AND modes from the SAME captured REMOTE_MASTER_NOW OID (never
 # mutable FETCH_HEAD) and reconfirm origin's advertised master OID before reporting success (B7-03, B12-19, B31-29).
 git fetch origin master
@@ -2705,15 +2811,16 @@ if [ -z "$ADVERTISED_MASTER_OID" ] || [ "$ADVERTISED_MASTER_OID" != "$REMOTE_MAS
     echo "❌ Remote origin/master advertised OID (${ADVERTISED_MASTER_OID:-<empty>}) moved away from verified commit (${REMOTE_MASTER_NOW}); refusing completion." >&2
     exit 4
 fi
+NORMAL_CANONICAL_TAP_VERIFIED=0
+if [ "${TAP_HAS_ORIGIN:-0}" -eq 1 ] && [ "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" != "1" ] && [ "$EXPECTED_TAP_REPO_LOWER" = "$CANONICAL_TAP_REPO" ]; then
+    verify_origin_matches_target_repo "$CANONICAL_TAP_REPO" "$TAP_DIR"
+    NORMAL_CANONICAL_TAP_VERIFIED=1
+fi
 if [ "$EXISTING_PENDING_MATCH" -eq 1 ]; then
     # B35-06: Compute canonical-origin status in the normal path too, and NEVER discard a formal or
     # manifest-bound pending manual handoff from the ordinary updater unless BOTH a matching verified
     # receipt AND (when canonical) a completed publication checkpoint have already been read back on
     # disk! Otherwise preserve the handoff and instruct guarded --resume-manual.
-    NORMAL_CANONICAL_TAP_VERIFIED=0
-    if [ "${TAP_HAS_ORIGIN:-0}" -eq 1 ] && [ "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" != "1" ] && [ "$EXPECTED_TAP_REPO_LOWER" = "$CANONICAL_TAP_REPO" ]; then
-        NORMAL_CANONICAL_TAP_VERIFIED=1
-    fi
     if [ "$NORMAL_CANONICAL_TAP_VERIFIED" -eq 1 ] || [ -n "${MANIFEST_RECORD_SHA256:-}" ]; then
         CAN_RETIRE_PENDING=0
         if python3 - "$ARTIFACTS_DIR" "$VERSION" "$MANIFEST_RECORD_SHA256" "$REMOTE_MASTER_NOW" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$EXPECTED_TAP_REPO_LOWER" "$NORMAL_CANONICAL_TAP_VERIFIED" <<'PY_CHK_PENDING_RETIRE'
@@ -2773,8 +2880,13 @@ PY_CHK_PENDING_RETIRE
             exit 6
         fi
     else
+        write_homebrew_verified_receipt "$REMOTE_MASTER_NOW" "$SHA256" "$MANIFEST_RECORD_SHA256" "$NORMAL_CANONICAL_TAP_VERIFIED" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}"
         remove_pending_manual_if_unchanged
     fi
+else
+    # R62 RC-F10/PC-F04: Always emit the verified Homebrew receipt on normal/interactive remote
+    # readback completion so independent verifiers and publish-release.sh have bound evidence.
+    write_homebrew_verified_receipt "$REMOTE_MASTER_NOW" "$SHA256" "$MANIFEST_RECORD_SHA256" "$NORMAL_CANONICAL_TAP_VERIFIED" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}"
 fi
 echo "✅ Both cask files match the published tap."
 

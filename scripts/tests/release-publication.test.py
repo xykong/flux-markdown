@@ -125,8 +125,33 @@ class PublicationTests(unittest.TestCase):
         # Generate real versioned & shared release manifests with REAL release-manifest.py!
         subprocess.run([sys.executable, 'scripts/release-manifest.py', 'write'], cwd=self.root, env=clean_git_env(), check=True)
 
-        for script in ['verify-release-entitlements.sh', 'update-homebrew-cask.sh']:
-            self.write_script('scripts/' + script, 'exit 0')
+        self.write_script('scripts/verify-release-entitlements.sh', 'exit 0')
+        self.write_script('scripts/update-homebrew-cask.sh', f'''
+VER="${{1:-$(tr -d '[:space:]' < .version)}}"
+"{sys.executable}" - "$VER" "${{HOMEBREW_TAP_REPO:-xykong/homebrew-tap}}" "${{FLUX_EXPECTED_DMG_SHA256:-}}" <<'PY_STUB_HB'
+import hashlib, json, sys
+from pathlib import Path
+ver, tap_repo, dmg_sha = sys.argv[1:4]
+mf_p = Path(f"build/artifacts/release-manifest-v{{ver}}.json")
+if not mf_p.is_file():
+    mf_p = Path("build/artifacts/release-manifest.json")
+mf_sha = hashlib.sha256(mf_p.read_bytes()).hexdigest() if mf_p.is_file() else ""
+rec = {{
+    "schema_version": 2,
+    "version": ver,
+    "tap_repo": tap_repo.lower(),
+    "canonical_origin_verified": True,
+    "local_test_origin": False,
+    "manifest_sha256": mf_sha,
+    "dmg_sha256": dmg_sha,
+    "remote_master_oid": "a" * 40,
+    "rendered_tap_sha256": "b" * 64,
+    "rendered_official_sha256": "c" * 64,
+}}
+Path(f"build/artifacts/homebrew-verified-v{{ver}}.json").write_text(json.dumps(rec, indent=2, sort_keys=True) + "\\n", encoding="utf-8")
+PY_STUB_HB
+exit 0
+''')
         # Use REAL write-appcast-item.py in the generate-appcast mock so commits, retry dedup & baseline checks run for real (P3-14, B7-10).
         self.write_script('scripts/generate-appcast.sh', f'''
 VER=$(tr -d '[:space:]' < .version)
