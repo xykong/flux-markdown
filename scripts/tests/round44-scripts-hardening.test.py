@@ -965,12 +965,12 @@ class Round44ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual(res_f15["mode"], "host")
 
     # ------------------------------------------------------------------
-    # F-10 (P1): CI Python matrix requires distinct interpreters and 4-field executable identity
+    # F-10 (P1): CI unified Python 3.14 guard verifies canonical executable identity and 4-field records
     # ------------------------------------------------------------------
     def test_f10_ci_matrix_rejects_identical_interpreters_symlinks_and_missing_fourth_field(self) -> None:
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn('[ "$path_py_real" = "$apple_py_real" ]', ci_text)
-        m_mat = re.search(r"PY_MATRIX_GUARD'\n(.*?)\n\s*PY_MATRIX_GUARD\b", ci_text, re.S)
+        self.assertIn('[ -z "$py_real" ] || [ "$py_ver" != "3.14" ]', ci_text)
+        m_mat = re.search(r"PY_SUITE_GUARD'\n(.*?)\n\s*PY_SUITE_GUARD\b", ci_text, re.S)
         self.assertIsNotNone(m_mat)
         mat_code = textwrap.dedent(m_mat.group(1))
         discovered = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "scripts" / "tests").glob("*.test.py"))
@@ -982,24 +982,24 @@ class Round44ScriptsHardeningTests(unittest.TestCase):
             alias_b = tmp / "py-b-alias"
             alias_b.symlink_to(real_b)
 
-            # 1) Positive control: two distinct executables, 4 fields -> PASS!
-            good = [f"path-python3|full|{s}|{real_a}" for s in discovered] + [f"apple-python3|full|{s}|{real_b}" for s in discovered]
-            r_ok = subprocess.run([sys.executable, "-c", mat_code, *good], cwd=ROOT, env=_clean_git_env(EXPECTED_PATH_PY_REAL=str(real_a), EXPECTED_APPLE_PY_REAL=str(real_b)), capture_output=True, text=True)
+            # 1) Positive control: exact expected Python 3.14 executable, 4 fields -> PASS!
+            good = [f"python3.14|full|{s}|{real_a}" for s in discovered]
+            r_ok = subprocess.run([sys.executable, "-c", mat_code, *good], cwd=ROOT, env=_clean_git_env(EXPECTED_PY_REAL=str(real_a), EXPECTED_PY_VER="3.14"), capture_output=True, text=True)
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
 
-            # 2) Identical expected executables -> FAIL!
-            same = [f"path-python3|full|{s}|{real_b}" for s in discovered] + [f"apple-python3|full|{s}|{real_b}" for s in discovered]
-            r_same = subprocess.run([sys.executable, "-c", mat_code, *same], cwd=ROOT, env=_clean_git_env(EXPECTED_PATH_PY_REAL=str(real_b), EXPECTED_APPLE_PY_REAL=str(real_b)), capture_output=True, text=True)
-            self.assertNotEqual(r_same.returncode, 0)
+            # 2) Wrong executable path recorded -> FAIL!
+            wrong = [f"python3.14|full|{s}|{real_b}" for s in discovered]
+            r_wrong = subprocess.run([sys.executable, "-c", mat_code, *wrong], cwd=ROOT, env=_clean_git_env(EXPECTED_PY_REAL=str(real_a), EXPECTED_PY_VER="3.14"), capture_output=True, text=True)
+            self.assertNotEqual(r_wrong.returncode, 0)
 
-            # 3) Symlink alias resolving to same realpath -> FAIL!
-            aliased = [f"path-python3|full|{s}|{alias_b}" for s in discovered] + [f"apple-python3|full|{s}|{real_b}" for s in discovered]
-            r_alias = subprocess.run([sys.executable, "-c", mat_code, *aliased], cwd=ROOT, env=_clean_git_env(EXPECTED_PATH_PY_REAL=str(alias_b), EXPECTED_APPLE_PY_REAL=str(real_b)), capture_output=True, text=True)
+            # 3) Symlink alias mismatching expected canonical realpath -> FAIL!
+            aliased = [f"python3.14|full|{s}|{alias_b}" for s in discovered]
+            r_alias = subprocess.run([sys.executable, "-c", mat_code, *aliased], cwd=ROOT, env=_clean_git_env(EXPECTED_PY_REAL=str(real_a), EXPECTED_PY_VER="3.14"), capture_output=True, text=True)
             self.assertNotEqual(r_alias.returncode, 0)
 
             # 4) 3-field records missing fourth identity field -> FAIL!
-            three_f = [f"path-python3|full|{s}" for s in discovered] + [f"apple-python3|full|{s}" for s in discovered]
-            r_3f = subprocess.run([sys.executable, "-c", mat_code, *three_f], cwd=ROOT, env=_clean_git_env(EXPECTED_PATH_PY_REAL=str(real_a), EXPECTED_APPLE_PY_REAL=str(real_b)), capture_output=True, text=True)
+            three_f = [f"python3.14|full|{s}" for s in discovered]
+            r_3f = subprocess.run([sys.executable, "-c", mat_code, *three_f], cwd=ROOT, env=_clean_git_env(EXPECTED_PY_REAL=str(real_a), EXPECTED_PY_VER="3.14"), capture_output=True, text=True)
             self.assertNotEqual(r_3f.returncode, 0)
 
     # ------------------------------------------------------------------

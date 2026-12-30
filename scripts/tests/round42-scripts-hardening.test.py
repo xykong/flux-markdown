@@ -831,47 +831,41 @@ class Round42ScriptsHardeningTests(unittest.TestCase):
             self.assertGreater(ext_res["verifiedAgainstReferenceDist"], 40)
 
     # ------------------------------------------------------------------
-    # F-10 (P1): CI enforces full matrix across BOTH interpreters + Node suite discovery guard
+    # F-10 (P1): CI enforces full suite coverage under unified uv Python 3.14 + Node suite guard
     # ------------------------------------------------------------------
     def test_f10_ci_matrix_and_node_suite_guards_reject_omissions_and_partial_runs(self) -> None:
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        # 1) Extract PY_MATRIX_GUARD and verify complete 4-field distinct-interpreter matrix passes,
-        # missing interpreter/suite fails, partial fails, and 3-field identity-less records fail (R44 F-10)!
-        m_mat = re.search(r"python3 - \"\$\{executed_matrix_records\[@\]\}\" <<'PY_MATRIX_GUARD'\n(.*?)\n\s*PY_MATRIX_GUARD\b", ci_text, re.S)
-        self.assertIsNotNone(m_mat, "F-10: Missing PY_MATRIX_GUARD in ci.yml")
+        self.assertNotIn("apple-python3", ci_text, "CI must use one unified uv-managed Python 3.14 (no dual Python matrix)")
+        # 1) Extract PY_SUITE_GUARD and verify complete 4-field unified Python 3.14 coverage passes,
+        # missing suite fails, partial fails, and 3-field identity-less records fail!
+        m_mat = re.search(r"\"\$py_bin\" - \"\$\{executed_suite_records\[@\]\}\" <<'PY_SUITE_GUARD'\n(.*?)\n\s*PY_SUITE_GUARD\b", ci_text, re.S)
+        self.assertIsNotNone(m_mat, "F-10: Missing PY_SUITE_GUARD in ci.yml")
         mat_code = textwrap.dedent(m_mat.group(1))
         discovered_py = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "scripts" / "tests").glob("*.test.py"))
-        m_formula = re.search(r"brew install[^\n]*\bpython@(\d+\.\d+)\b", ci_text)
-        self.assertIsNotNone(m_formula, "F-10: CI workflow must declare an explicit Homebrew python@X.Y formula")
-        declared_py_ver = m_formula.group(1)
-        self.assertEqual(declared_py_ver, "3.14", "F-10: CI Homebrew Python formula must match advertised 3.14 compatibility column")
-        declared_path_py = f"/opt/homebrew/bin/python{declared_py_ver}"
-        full_records = (
-            [f"path-python3|full|{s}|{declared_path_py}" for s in discovered_py]
-            + [f"apple-python3|full|{s}|/usr/bin/python3" for s in discovered_py]
-        )
+        self.assertIn("uv python install --managed-python 3.14", ci_text)
+        self.assertEqual((ROOT / ".python-version").read_text(encoding="utf-8").strip(), "3.14")
+        declared_path_py = "/Users/runner/.local/share/uv/python/cpython-3.14/bin/python3.14"
+        full_records = [f"python3.14|full|{s}|{declared_path_py}" for s in discovered_py]
         guard_env = _clean_git_env(
-            EXPECTED_PATH_PY_REAL=declared_path_py,
-            EXPECTED_APPLE_PY_REAL="/usr/bin/python3",
-            EXPECTED_PATH_PY_VER=declared_py_ver,
-            EXPECTED_APPLE_PY_VER="3.9",
+            EXPECTED_PY_REAL=declared_path_py,
+            EXPECTED_PY_VER="3.14",
         )
 
         r_ok = subprocess.run([sys.executable, "-c", mat_code, *full_records], cwd=ROOT, env=guard_env, capture_output=True, text=True)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
 
-        # Missing one apple-python3 suite -> MUST FAIL!
+        # Missing one suite -> MUST FAIL!
         r_miss = subprocess.run([sys.executable, "-c", mat_code, *full_records[:-1]], cwd=ROOT, env=guard_env, capture_output=True, text=True)
         self.assertNotEqual(r_miss.returncode, 0)
-        self.assertIn("apple-python3", r_miss.stderr)
+        self.assertIn(discovered_py[-1], r_miss.stderr)
 
         # Selected-method/partial run instead of full -> MUST FAIL!
-        partial_records = full_records[:-1] + [f"apple-python3|partial|{discovered_py[-1]}|/usr/bin/python3"]
+        partial_records = full_records[:-1] + [f"python3.14|partial|{discovered_py[-1]}|{declared_path_py}"]
         r_part = subprocess.run([sys.executable, "-c", mat_code, *partial_records], cwd=ROOT, env=guard_env, capture_output=True, text=True)
         self.assertNotEqual(r_part.returncode, 0)
 
         # 3-field records missing executable identity -> MUST FAIL (R44 F-10)!
-        no_id_records = [f"path-python3|full|{s}" for s in discovered_py] + [f"apple-python3|full|{s}" for s in discovered_py]
+        no_id_records = [f"python3.14|full|{s}" for s in discovered_py]
         r_noid = subprocess.run([sys.executable, "-c", mat_code, *no_id_records], cwd=ROOT, env=guard_env, capture_output=True, text=True)
         self.assertNotEqual(r_noid.returncode, 0)
 

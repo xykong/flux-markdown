@@ -13,7 +13,8 @@ See [`AGENTS.md`](../../AGENTS.md) and [`.clinerules`](../../.clinerules) for pr
 
 - macOS with Xcode (Release builds target macOS 11.0 with Xcode 16.4; on newer local Xcodes such as Xcode 27 that drop SDK deployment target 11.0, pass `LOCAL_DEPLOYMENT_TARGET=12.0` / `MACOSX_DEPLOYMENT_TARGET=12.0` temporarily on CLI without changing `project.yml`).
 - `xcodegen` (`brew install xcodegen`)
-- Node.js `^20.19.0 || >=22.12.0` (Vite 7 engine requirement; CI uses Node.js 24) and Python 3
+- Node.js `^20.19.0 || >=22.12.0` (Vite 7 engine requirement; CI uses Node.js 24)
+- `uv` (`brew install uv`) with unified Python `3.14` (pinned in `.python-version`; run `uv python install --managed-python 3.14`)
 
 ## Web Renderer (`web-renderer/`)
 
@@ -59,12 +60,12 @@ make clean                                            # Clean Xcode build produc
 bash scripts/check-links.sh                           # Internal Markdown link check
 node --test scripts/tests/feishu-notify.test.cjs scripts/tests/feishu-upstream-watch.test.cjs scripts/tests/workflow-security.test.cjs
 node go/check.cjs
-python3 scripts/tests/appcast-generation.test.py
-python3 scripts/tests/release-publication.test.py
-python3 scripts/tests/macports-export.test.py
-python3 scripts/tests/quicklook-session.test.py
-python3 scripts/tests/update-diagnostics.test.py
-python3 Tests/scripts/test-vendor-installer.py
+uv run --python 3.14 --no-project python scripts/tests/appcast-generation.test.py
+uv run --python 3.14 --no-project python scripts/tests/release-publication.test.py
+uv run --python 3.14 --no-project python scripts/tests/macports-export.test.py
+uv run --python 3.14 --no-project python scripts/tests/quicklook-session.test.py
+uv run --python 3.14 --no-project python scripts/tests/update-diagnostics.test.py
+uv run --python 3.14 --no-project python Tests/scripts/test-vendor-installer.py
 bash scripts/test-install-signing.sh
 bash scripts/test-feedback-follow-up.sh
 bash scripts/test-recent-document-history.sh

@@ -293,73 +293,56 @@ class Round49ScriptsHardeningTests(unittest.TestCase):
                         self.assertEqual(rec["retired_phase"], phase)
 
     # ------------------------------------------------------------------
-    # F-02 (P2): CI explicitly installs and enforces Python 3.14 alongside Apple Python 3.9
+    # F-02 (P2): CI installs and enforces unified Python 3.14 via uv (no dual-Python matrix)
     # ------------------------------------------------------------------
     def test_f02_ci_workflow_exercises_and_enforces_python_3_14_compatibility_column(self) -> None:
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
-        # 1) Workflow must install python@3.14 (not python@3.13) and expose its libexec/bin on GITHUB_PATH.
-        self.assertIn("brew install xcodegen python@3.14", ci_text)
-        self.assertIn('$(brew --prefix python@3.14)/libexec/bin', ci_text)
-        self.assertNotIn("python@3.13", ci_text, "CI must not install outdated python@3.13 for the 3.14 column")
+        # 1) Workflow must provision unified Python 3.14 via uv (not python@3.13, and no apple-python3 matrix).
+        self.assertIn("brew install xcodegen uv", ci_text)
+        self.assertIn("uv python install --managed-python 3.14", ci_text)
+        self.assertIn('py_bin="$(uv python find --managed-python 3.14)"', ci_text)
+        self.assertNotIn("python@3.13", ci_text, "CI must not install outdated python@3.13")
+        self.assertNotIn("apple-python3", ci_text, "CI must not run a dual Python matrix")
 
-        # 2) Workflow must explicitly check interpreter versions before running the matrix.
-        self.assertIn('if [ "$path_py_ver" != "3.14" ] || [ "$apple_py_ver" != "3.9" ]; then', ci_text)
-        self.assertIn('EXPECTED_PATH_PY_VER="$path_py_ver"', ci_text)
-        self.assertIn('EXPECTED_APPLE_PY_VER="$apple_py_ver"', ci_text)
+        # 2) Workflow must explicitly check Python 3.14 version before running suites.
+        self.assertIn('if [ -z "$py_real" ] || [ "$py_ver" != "3.14" ]; then', ci_text)
+        self.assertIn('EXPECTED_PY_VER="$py_ver"', ci_text)
 
-        # 3) Extracted PY_MATRIX_GUARD must reject mismatched versions (e.g. 3.13) and accept 3.14 + 3.9!
-        m_mat = re.search(r"PY_MATRIX_GUARD'\n(.*?)\n\s*PY_MATRIX_GUARD\b", ci_text, re.S)
+        # 3) Extracted PY_SUITE_GUARD must reject mismatched versions (3.13 / 3.9) and accept 3.14!
+        m_mat = re.search(r"PY_SUITE_GUARD'\n(.*?)\n\s*PY_SUITE_GUARD\b", ci_text, re.S)
         self.assertIsNotNone(m_mat)
         mat_code = textwrap.dedent(m_mat.group(1))
         discovered = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "scripts" / "tests").glob("*.test.py"))
         self.assertIn("scripts/tests/round49-scripts-hardening.test.py", discovered)
 
-        recs = [f"path-python3|full|{s}|/opt/homebrew/bin/python3.14" for s in discovered] + [
-            f"apple-python3|full|{s}|/usr/bin/python3" for s in discovered
-        ]
+        uv_py = "/Users/runner/.local/share/uv/python/cpython-3.14/bin/python3.14"
+        recs = [f"python3.14|full|{s}|{uv_py}" for s in discovered]
         r_good = subprocess.run(
             [sys.executable, "-c", mat_code, *recs],
             cwd=ROOT,
             env=_clean_env(
-                EXPECTED_PATH_PY_REAL="/opt/homebrew/bin/python3.14",
-                EXPECTED_APPLE_PY_REAL="/usr/bin/python3",
-                EXPECTED_PATH_PY_VER="3.14",
-                EXPECTED_APPLE_PY_VER="3.9",
+                EXPECTED_PY_REAL=uv_py,
+                EXPECTED_PY_VER="3.14",
             ),
             capture_output=True,
             text=True,
         )
         self.assertEqual(r_good.returncode, 0, r_good.stderr)
 
-        r_wrong_313 = subprocess.run(
-            [sys.executable, "-c", mat_code, *recs],
-            cwd=ROOT,
-            env=_clean_env(
-                EXPECTED_PATH_PY_REAL="/opt/homebrew/bin/python3.14",
-                EXPECTED_APPLE_PY_REAL="/usr/bin/python3",
-                EXPECTED_PATH_PY_VER="3.13",
-                EXPECTED_APPLE_PY_VER="3.9",
-            ),
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(r_wrong_313.returncode, 0, "Matrix guard must fail when Homebrew column is 3.13 instead of 3.14")
-        self.assertIn("3.14", r_wrong_313.stderr)
-
-        r_wrong_apple = subprocess.run(
-            [sys.executable, "-c", mat_code, *recs],
-            cwd=ROOT,
-            env=_clean_env(
-                EXPECTED_PATH_PY_REAL="/opt/homebrew/bin/python3.14",
-                EXPECTED_APPLE_PY_REAL="/usr/bin/python3",
-                EXPECTED_PATH_PY_VER="3.14",
-                EXPECTED_APPLE_PY_VER="3.10",
-            ),
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(r_wrong_apple.returncode, 0, "Matrix guard must fail when Apple column is not 3.9")
+        for wrong_ver in ("3.13", "3.9"):
+            r_wrong = subprocess.run(
+                [sys.executable, "-c", mat_code, *recs],
+                cwd=ROOT,
+                env=_clean_env(
+                    EXPECTED_PY_REAL=uv_py,
+                    EXPECTED_PY_VER=wrong_ver,
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_wrong.returncode, 0, f"Suite guard must fail when Python version is {wrong_ver} instead of 3.14")
+            self.assertIn("3.14", r_wrong.stderr)
 
 
 if __name__ == "__main__":

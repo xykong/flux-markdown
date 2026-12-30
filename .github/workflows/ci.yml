@@ -26,6 +26,16 @@ jobs:
           cache: npm
           cache-dependency-path: web-renderer/package-lock.json
 
+      - name: Setup uv Python 3.14
+        run: |
+          if ! command -v uv >/dev/null 2>&1; then
+            echo "❌ uv is required to provision unified Python 3.14" >&2
+            exit 1
+          fi
+          uv python install --managed-python 3.14
+          py_bin="$(uv python find --managed-python 3.14)"
+          echo "$(dirname "$py_bin")" >> "$GITHUB_PATH"
+
       - name: Install renderer dependencies
         working-directory: web-renderer
         run: npm ci
@@ -96,10 +106,22 @@ jobs:
           cache: npm
           cache-dependency-path: web-renderer/package-lock.json
 
-      - name: Install xcodegen and distinct PATH Python
+      - name: Setup uv Python 3.14
         run: |
-          brew install xcodegen python@3.14
-          echo "$(brew --prefix python@3.14)/libexec/bin" >> "$GITHUB_PATH"
+          if ! command -v uv >/dev/null 2>&1; then
+            echo "❌ uv is required to provision unified Python 3.14" >&2
+            exit 1
+          fi
+          uv python install --managed-python 3.14
+          py_bin="$(uv python find --managed-python 3.14)"
+          echo "$(dirname "$py_bin")" >> "$GITHUB_PATH"
+
+      - name: Install xcodegen and uv (Python 3.14)
+        run: |
+          brew install xcodegen uv
+          uv python install --managed-python 3.14
+          py_bin="$(uv python find --managed-python 3.14)"
+          echo "$(dirname "$py_bin")" >> "$GITHUB_PATH"
 
       - name: Build web renderer
         working-directory: web-renderer
@@ -129,42 +151,29 @@ jobs:
 
       - name: Run standalone macOS packaging, signing and integration tests
         run: |
-          /usr/bin/python3 scripts/verify-ed25519.py --help >/dev/null
           PATH="/usr/bin:/bin" /bin/bash scripts/check-links.sh CHANGELOG.md
-          path_py_bin="$(command -v python3)"
-          [ -n "$path_py_bin" ] && [ -x "$path_py_bin" ] || { echo "❌ Could not resolve PATH python3 executable" >&2; exit 1; }
-          path_py_real="$("$path_py_bin" -c 'import os, sys; print(os.path.realpath(sys.executable))')"
-          apple_py_real="$(/usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')"
-          path_py_ver="$("$path_py_bin" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-          apple_py_ver="$(/usr/bin/python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-          echo "CI Python matrix interpreters: path_python3=$path_py_bin ($path_py_real, Python $path_py_ver) apple_python3=/usr/bin/python3 ($apple_py_real, Python $apple_py_ver)"
-          if [ -z "$path_py_real" ] || [ -z "$apple_py_real" ] || [ "$path_py_real" = "$apple_py_real" ]; then
-            echo "❌ CI Python matrix requires two distinct Python executables (path_python3=$path_py_real, apple_python3=$apple_py_real)" >&2
+          py_bin="$(uv python find --managed-python 3.14)"
+          [ -n "$py_bin" ] && [ -x "$py_bin" ] || { echo "❌ Could not resolve uv-managed Python 3.14 executable" >&2; exit 1; }
+          py_real="$("$py_bin" -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+          py_ver="$("$py_bin" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          echo "CI unified Python interpreter (uv): $py_bin ($py_real, Python $py_ver)"
+          if [ -z "$py_real" ] || [ "$py_ver" != "3.14" ]; then
+            echo "❌ CI requires unified uv-managed Python 3.14; got $py_bin ($py_ver)" >&2
             exit 1
           fi
-          if [ "$path_py_ver" != "3.14" ] || [ "$apple_py_ver" != "3.9" ]; then
-            echo "❌ CI Python matrix requires Python 3.14 (Homebrew) and Python 3.9 (/usr/bin/python3); got path_python3=$path_py_ver apple_python3=$apple_py_ver" >&2
-            exit 1
-          fi
+          "$py_bin" scripts/verify-ed25519.py --help >/dev/null
           executed_suites=()
-          executed_matrix_records=()
+          executed_suite_records=()
           run_py_suite() {
             local suite="$1"
             shift
-            "$@" "$suite"
-            executed_suites+=("$suite")
-          }
-          run_matrix_py_suite() {
-            local interp_tag="$1"
-            local suite="$2"
-            shift 2
-            # R42 F-10 & R43 F-12: Require full suite invocation (no selected-method filter arguments)
-            # and record the ACTUAL resolved interpreter executable for every suite run.
+            # Require full suite invocation (no selected-method filter arguments) and record the
+            # ACTUAL resolved Python 3.14 executable for every suite run (no dual-Python matrix).
             local actual_exe
             actual_exe="$("$@" -c 'import os, sys; print(os.path.realpath(sys.executable))')"
             "$@" "$suite"
             executed_suites+=("$suite")
-            executed_matrix_records+=("${interp_tag}|full|${suite}|${actual_exe}")
+            executed_suite_records+=("python3.14|full|${suite}|${actual_exe}")
           }
           ALL_PY_SUITES=(
             scripts/tests/appcast-generation.test.py
@@ -233,78 +242,48 @@ jobs:
           )
           for suite in "${ALL_PY_SUITES[@]}"; do
             if [ "$suite" = "scripts/tests/release-publication.test.py" ]; then
-              # R43 F-12: Invoke the pre-captured absolute PATH python3 executable directly so
-              # prepending `/usr/bin:/bin` to PATH never silently selects Apple Python twice.
-              run_matrix_py_suite "path-python3" "$suite" env PATH="/usr/bin:/bin:$PATH" "$path_py_bin"
-              run_matrix_py_suite "apple-python3" "$suite" env PATH="/usr/bin:/bin:$PATH" /usr/bin/python3
+              # Invoke the pre-resolved uv Python 3.14 executable directly so prepending
+              # `/usr/bin:/bin` to PATH never silently falls back to system Python.
+              run_py_suite "$suite" env PATH="/usr/bin:/bin:$PATH" "$py_bin"
             else
-              run_matrix_py_suite "path-python3" "$suite" "$path_py_bin"
-              run_matrix_py_suite "apple-python3" "$suite" /usr/bin/python3
+              run_py_suite "$suite" "$py_bin"
             fi
           done
-          python3 - "${executed_suites[@]}" <<'PY'
-          from pathlib import Path
-          import sys
-          executed = sorted(set(sys.argv[1:]))
-          discovered = sorted(p.as_posix() for p in Path('scripts/tests').glob('*.test.py'))
-          missing = sorted(set(discovered) - set(executed))
-          extra = sorted(set(executed) - set(discovered))
-          if missing or extra:
-              sys.exit(f'CI Python test suite mismatch: missing={missing!r} extra={extra!r}')
-          PY
-          EXPECTED_PATH_PY_REAL="$path_py_real" EXPECTED_APPLE_PY_REAL="$apple_py_real" EXPECTED_PATH_PY_VER="$path_py_ver" EXPECTED_APPLE_PY_VER="$apple_py_ver" python3 - "${executed_matrix_records[@]}" <<'PY_MATRIX_GUARD'
+          EXPECTED_PY_REAL="$py_real" EXPECTED_PY_VER="$py_ver" "$py_bin" - "${executed_suite_records[@]}" <<'PY_SUITE_GUARD'
           from pathlib import Path
           import os, sys
-          required_interpreters = ('path-python3', 'apple-python3')
-          expected_exes = {
-              'path-python3': os.environ.get('EXPECTED_PATH_PY_REAL', '').strip(),
-              'apple-python3': os.environ.get('EXPECTED_APPLE_PY_REAL', '').strip(),
-          }
-          if not expected_exes['path-python3'] or not expected_exes['apple-python3']:
-              sys.exit('CI Python interpreter matrix requires non-empty EXPECTED_PATH_PY_REAL and EXPECTED_APPLE_PY_REAL')
-          expected_path_ver = os.environ.get('EXPECTED_PATH_PY_VER', '').strip()
-          expected_apple_ver = os.environ.get('EXPECTED_APPLE_PY_VER', '').strip()
-          if expected_path_ver and expected_path_ver != '3.14':
-              sys.exit(f'CI Python matrix path-python3 must be Python 3.14, got {expected_path_ver!r}')
-          if expected_apple_ver and expected_apple_ver != '3.9':
-              sys.exit(f'CI Python matrix apple-python3 must be Python 3.9, got {expected_apple_ver!r}')
-          resolved_expected = {k: os.path.realpath(v) for k, v in expected_exes.items()}
-          if resolved_expected['path-python3'] == resolved_expected['apple-python3']:
-              sys.exit(
-                  f'CI Python interpreter matrix expected identical executables: '
-                  f'path-python3={expected_exes["path-python3"]!r} ({resolved_expected["path-python3"]!r}), '
-                  f'apple-python3={expected_exes["apple-python3"]!r} ({resolved_expected["apple-python3"]!r})'
-              )
+          expected_exe = os.environ.get('EXPECTED_PY_REAL', '').strip()
+          expected_ver = os.environ.get('EXPECTED_PY_VER', '').strip()
+          if not expected_exe:
+              sys.exit('CI Python suite guard requires non-empty EXPECTED_PY_REAL')
+          if expected_ver != '3.14':
+              sys.exit(f'CI unified Python must be Python 3.14, got {expected_ver!r}')
+          resolved_expected = os.path.realpath(expected_exe)
           discovered = sorted(p.as_posix() for p in Path('scripts/tests').glob('*.test.py'))
-          seen = {interp: set() for interp in required_interpreters}
-          seen_exes = {interp: set() for interp in required_interpreters}
+          seen = set()
           unexpected = []
           for rec in sys.argv[1:]:
               parts = rec.split('|')
-              if len(parts) != 4 or parts[0] not in seen or parts[1] != 'full' or not parts[3].strip():
+              if len(parts) != 4 or parts[0] != 'python3.14' or parts[1] != 'full' or not parts[3].strip():
                   unexpected.append(rec)
                   continue
               actual_real = os.path.realpath(parts[3].strip())
-              if parts[3].strip() != expected_exes[parts[0]] or actual_real != resolved_expected[parts[0]]:
+              if parts[3].strip() != expected_exe or actual_real != resolved_expected:
                   unexpected.append(rec)
                   continue
-              seen[parts[0]].add(parts[2])
-              seen_exes[parts[0]].add(actual_real)
+              seen.add(parts[2])
           errors = []
           if unexpected:
-              errors.append(f'non-full, mismatched-interpreter, or malformed matrix entries={unexpected!r}')
-          if seen_exes['path-python3'] & seen_exes['apple-python3']:
-              errors.append(f'duplicate interpreter identity across columns: {seen_exes!r}')
-          for interp in required_interpreters:
-              missing = sorted(set(discovered) - seen[interp])
-              extra = sorted(seen[interp] - set(discovered))
-              if missing or extra:
-                  errors.append(f'{interp}: missing={missing!r} extra={extra!r}')
+              errors.append(f'non-full, mismatched-interpreter, or malformed suite entries={unexpected!r}')
+          missing = sorted(set(discovered) - seen)
+          extra = sorted(seen - set(discovered))
+          if missing or extra:
+              errors.append(f'missing={missing!r} extra={extra!r}')
           if errors:
-              sys.exit('CI Python interpreter matrix mismatch: ' + '; '.join(errors))
-          PY_MATRIX_GUARD
-          python3 scripts/research/issue64-math/test_process_identity.py
-          python3 Tests/scripts/test-vendor-installer.py
+              sys.exit('CI Python suite guard mismatch: ' + '; '.join(errors))
+          PY_SUITE_GUARD
+          "$py_bin" scripts/research/issue64-math/test_process_identity.py
+          "$py_bin" Tests/scripts/test-vendor-installer.py
           bash scripts/test-install-signing.sh
           bash scripts/test-feedback-follow-up.sh
           bash scripts/test-recent-document-history.sh

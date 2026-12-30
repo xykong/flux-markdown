@@ -217,3 +217,14 @@ log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
 - This testing-scope decision does not change the minimum deployment target or
   imply macOS 11 runtime verification. Preserve existing build configuration.
 - Signing, notarization and installed-app functional checks remain applicable.
+
+## Python engineering tooling policy (maintainer decision, 2026-12-30)
+
+- FluxMarkdown is a native macOS Swift application; Python is used strictly for
+  engineering, build, release, and test scripts.
+- Standardize on **one unified Python version (`3.14`, pinned in `.python-version`)**
+  provisioned and invoked via **`uv`** (`uv python install --managed-python 3.14`,
+  `uv run --python 3.14 --no-project python <script>`).
+- **Never run or reintroduce a dual Python interpreter matrix** (such as running
+  test suites twice under both Python 3.14 and Apple Python 3.9) in CI or local
+  verification.

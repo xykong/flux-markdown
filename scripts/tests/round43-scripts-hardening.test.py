@@ -1134,45 +1134,35 @@ class Round43ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual(r_fail.stdout.strip(), "")
 
     # ------------------------------------------------------------------
-    # F-12 (P2): CI matrix captures absolute PATH python3 before PATH=/usr/bin:/bin and verifies executables
+    # F-12 (P2): CI captures absolute uv Python 3.14 before PATH=/usr/bin:/bin and verifies executable
     # ------------------------------------------------------------------
     def test_f12_ci_matrix_runs_distinct_path_and_apple_python_for_release_publication(self) -> None:
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn('path_py_bin="$(command -v python3)"', ci_text)
-        self.assertIn('env PATH="/usr/bin:/bin:$PATH" "$path_py_bin"', ci_text)
+        self.assertIn('py_bin="$(uv python find --managed-python 3.14)"', ci_text)
+        self.assertIn('env PATH="/usr/bin:/bin:$PATH" "$py_bin"', ci_text)
         self.assertNotIn('env PATH="/usr/bin:/bin:$PATH" python3', ci_text)
+        self.assertNotIn("apple-python3", ci_text)
 
-        # Verify ci.yml explicitly installs and exposes Python 3.14, and derive expected path from it!
-        m_formula = re.search(r"brew install[^\n]*\bpython@(\d+\.\d+)\b", ci_text)
-        self.assertIsNotNone(m_formula, "F-12: CI workflow must install explicit Homebrew python@X.Y formula")
-        declared_ver = m_formula.group(1)
-        self.assertEqual(declared_ver, "3.14", "F-12: CI workflow must install python@3.14 for the advertised 3.14 matrix column")
-        self.assertIn(f'$(brew --prefix python@{declared_ver})/libexec/bin', ci_text)
-
-        # Verify PY_MATRIX_GUARD rejects a release-publication path-python3 entry that actually ran apple_py!
-        m_mat = re.search(r"PY_MATRIX_GUARD'\n(.*?)\n\s*PY_MATRIX_GUARD\b", ci_text, re.S)
+        # Verify PY_SUITE_GUARD rejects a release-publication entry that accidentally fell back to /usr/bin/python3!
+        m_mat = re.search(r"PY_SUITE_GUARD'\n(.*?)\n\s*PY_SUITE_GUARD\b", ci_text, re.S)
         self.assertIsNotNone(m_mat)
         mat_code = textwrap.dedent(m_mat.group(1))
         discovered = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "scripts" / "tests").glob("*.test.py"))
-        declared_path_py = f"/opt/homebrew/bin/python{declared_ver}"
-        good_recs = [f"path-python3|full|{s}|{declared_path_py}" for s in discovered] + [
-            f"apple-python3|full|{s}|/usr/bin/python3" for s in discovered
-        ]
+        declared_path_py = "/Users/runner/.local/share/uv/python/cpython-3.14/bin/python3.14"
+        good_recs = [f"python3.14|full|{s}|{declared_path_py}" for s in discovered]
         env_guard = _clean_git_env(
-            EXPECTED_PATH_PY_REAL=declared_path_py,
-            EXPECTED_APPLE_PY_REAL="/usr/bin/python3",
-            EXPECTED_PATH_PY_VER=declared_ver,
-            EXPECTED_APPLE_PY_VER="3.9",
+            EXPECTED_PY_REAL=declared_path_py,
+            EXPECTED_PY_VER="3.14",
         )
         r_ok = subprocess.run([sys.executable, "-c", mat_code, *good_recs], cwd=ROOT, env=env_guard, capture_output=True, text=True)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
 
         bad_recs = [
-            f"path-python3|full|{s}|{'/usr/bin/python3' if s.endswith('release-publication.test.py') else declared_path_py}"
+            f"python3.14|full|{s}|{'/usr/bin/python3' if s.endswith('release-publication.test.py') else declared_path_py}"
             for s in discovered
-        ] + [f"apple-python3|full|{s}|/usr/bin/python3" for s in discovered]
+        ]
         r_bad = subprocess.run([sys.executable, "-c", mat_code, *bad_recs], cwd=ROOT, env=env_guard, capture_output=True, text=True)
-        self.assertNotEqual(r_bad.returncode, 0, "F-12: Matrix guard must fail if path-python3 actually executed Apple Python")
+        self.assertNotEqual(r_bad.returncode, 0, "F-12: Suite guard must fail if release-publication actually executed system Python")
 
     # ------------------------------------------------------------------
     # F-13 (P2): label-merged-pr.yml excludes unquoted revert clauses & parenthesized revert titles
