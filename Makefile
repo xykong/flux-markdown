@@ -1,6 +1,7 @@
-.PHONY: all check_node build_renderer generate app app-debug test doctor install install-debug dmg release delete-release check_toolchain clean
+.PHONY: all check_node build_renderer generate app app-debug test test-web test-app test-scripts check-fast ci-linux doctor install install-debug dmg release delete-release check_toolchain clean
 
 HOST_ARCH := $(shell uname -m)
+DEBUG_DERIVED_DATA := $(CURDIR)/build/DerivedData-Debug
 
 all: app
 
@@ -13,9 +14,14 @@ web-renderer/node_modules/.dependencies-installed: web-renderer/package.json web
 	touch $@
 
 build_renderer: check_node web-renderer/node_modules/.dependencies-installed
-	cd web-renderer && npm run build
-	@if [ -f scripts/issue64/asset-closure.py ]; then \
-		bash scripts/lib/python.sh scripts/issue64/asset-closure.py >/dev/null || exit 1; \
+	@if bash scripts/lib/renderer-stamp.sh check; then \
+		echo "✅ web-renderer/dist up to date (set FORCE_RENDERER=1 to force rebuild)"; \
+	else \
+		(cd web-renderer && npm run build) && \
+		if [ -f scripts/issue64/asset-closure.py ]; then \
+			bash scripts/lib/python.sh scripts/issue64/asset-closure.py >/dev/null || exit 1; \
+		fi && \
+		bash scripts/lib/renderer-stamp.sh write; \
 	fi
 
 generate: build_renderer
@@ -35,8 +41,16 @@ generate: build_renderer
 	rest=$${full_v#*.}; \
 	minor=$${rest%%.*}; \
 	build=$${rest#*.}; \
-	echo "Generating Project with Version: $$full_v (Major: $$major, Minor: $$minor, Build: $$build)"; \
-	MARKETING_VERSION=$$full_v CURRENT_PROJECT_VERSION=$$build xcodegen generate --quiet
+	ver_stamp="build/xcodegen-version.stamp"; \
+	mkdir -p build; \
+	prev_v=$$(cat "$$ver_stamp" 2>/dev/null || true); \
+	if [ "$$prev_v" != "$$full_v" ] || [ ! -d FluxMarkdown.xcodeproj ]; then \
+		echo "Generating Project with Version: $$full_v (Major: $$major, Minor: $$minor, Build: $$build)"; \
+		MARKETING_VERSION=$$full_v CURRENT_PROJECT_VERSION=$$build xcodegen generate --quiet; \
+		printf '%s\n' "$$full_v" > "$$ver_stamp"; \
+	else \
+		MARKETING_VERSION=$$full_v CURRENT_PROJECT_VERSION=$$build xcodegen generate --use-cache --quiet; \
+	fi
 
 app: check_toolchain generate
 	@echo "🔨 Building application in $(or $(CONFIGURATION),Release) configuration ($(HOST_ARCH))..."
@@ -66,8 +80,40 @@ app: check_toolchain generate
 	fi
 	@echo "✅ Build completed: $(or $(CONFIGURATION),Release) configuration"
 
-app-debug:
-	@$(MAKE) app CONFIGURATION=Debug
+app-debug: check_toolchain generate
+	@echo "🔨 Building Debug application ($(HOST_ARCH)) with per-worktree DerivedData..."
+	@xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug -derivedDataPath "$(DEBUG_DERIVED_DATA)" -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) build -quiet
+	@app_bundle="$(DEBUG_DERIVED_DATA)/Build/Products/Debug/FluxMarkdown.app"; \
+	appex_bundle="$$app_bundle/Contents/PlugIns/MarkdownPreview.appex"; \
+	if [ -f scripts/issue64/asset-closure.py ]; then \
+		bash scripts/lib/python.sh scripts/issue64/asset-closure.py --extension-bundle "$$appex_bundle" >/dev/null || exit 1; \
+		bash scripts/lib/python.sh scripts/issue64/asset-closure.py "$$app_bundle" >/dev/null || exit 1; \
+	fi
+	@echo "✅ Debug build completed: $(DEBUG_DERIVED_DATA)/Build/Products/Debug/FluxMarkdown.app"
+
+check-fast: check_node web-renderer/node_modules/.dependencies-installed
+	@cd web-renderer && npm run typecheck
+	@bash scripts/lib/python.sh scripts/check-architecture-guardrails.py
+	@bash scripts/check-links.sh
+	@node go/check.cjs
+	@node --test scripts/tests/feishu-notify.test.cjs scripts/tests/feishu-upstream-watch.test.cjs scripts/tests/workflow-security.test.cjs
+
+test-web: check_node web-renderer/node_modules/.dependencies-installed
+	@if [ -n "$(FILE)" ]; then \
+		cd web-renderer && npx jest --runTestsByPath "$(FILE)"; \
+	else \
+		cd web-renderer && npm test; \
+	fi
+
+test-app: check_toolchain generate
+	@xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug -derivedDataPath "$(DEBUG_DERIVED_DATA)" -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) $(if $(ONLY),-only-testing:$(ONLY),-skip-testing:MarkdownTests/RenderBenchmarkTests)
+
+test-scripts:
+	@bash scripts/lib/python.sh scripts/run-py-tests.py $(if $(SUITE),--suite "$(SUITE)") $(if $(WORKERS),--workers "$(WORKERS)")
+
+ci-linux: check-fast
+	@$(MAKE) build_renderer
+	@cd web-renderer && npm test && npm run test:bundle
 
 doctor:
 	@echo "=== FluxMarkdown Toolchain Doctor ==="
@@ -79,7 +125,7 @@ doctor:
 	@echo "Python 3.14: $$(bash scripts/lib/python.sh 2>&1 || true)"
 
 test: check_toolchain generate
-	@cd web-renderer && npm run typecheck && npm test && npm run test:bundle
+	@cd web-renderer && npm run typecheck:test && npm test && npm run test:bundle
 	@xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) -skip-testing:MarkdownTests/RenderBenchmarkTests
 
 install:

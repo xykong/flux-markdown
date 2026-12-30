@@ -1,0 +1,8 @@
+# Exclude historical research/debug archives from default ripgrep / editor search noise
+# while keeping all files tracked in git and checked by scripts/check-links.sh.
+docs/research/
+docs/debug/
+build/
+web-renderer/dist/
+web-renderer/node_modules/
+FluxMarkdown.xcodeproj/
