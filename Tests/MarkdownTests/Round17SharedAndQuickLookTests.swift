@@ -43,11 +43,7 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r17-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
         IncidentNotice.copyReportWriter = nil
@@ -57,11 +53,7 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
     }
 
     override func tearDown() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
         IncidentNotice.copyReportWriter = nil
@@ -242,87 +234,6 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q17-03: Forced Source reload & same-file WebView rebuild preserve in-flight renderer feedback failure fallback
 
-    @MainActor
-    func testQ17_03_ForcedSourceAndWebViewRebuildPreserveInFlightRendererFeedbackFallback() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let fileA = isolation.rootDirectory.appendingPathComponent("q17-03-a.md")
-        let fileB = isolation.rootDirectory.appendingPathComponent("q17-03-b.md")
-        try "# File A\n".write(to: fileA, atomically: true, encoding: .utf8)
-        try "# File B\n".write(to: fileB, atomically: true, encoding: .utf8)
-
-        let vc = makeIsolatedController()
-        defer { vc.viewWillDisappear() }
-        vc.asyncScriptRunnerForTesting = { _, done in
-            done(.success(["status": ["status": "completed"]]))
-        }
-        let prepA = expectation(description: "prep A")
-        vc.preparePreviewOfFile(at: fileA) { _ in prepA.fulfill() }
-        wait(for: [prepA], timeout: 5.0)
-        vc.setWebViewLoadedForTesting(true)
-        vc.markCommittedVisibleRenderForTesting()
-
-        // 1. Record renderer error on File A and start Review ("inspect") handoff (delayed reply).
-        let gen1 = vc.currentFeedbackScopeForTesting
-        vc.handleErrorFeedbackForTesting(["action": "record", "kind": "typst", "generation": gen1, "id": "1", "reason": "operationFailed"])
-        var pendingReply1: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, completion in
-            pendingReply1 = completion
-        }
-        vc.handleErrorFeedbackForTesting(["action": "inspect", "kind": "typst", "generation": gen1, "id": "1", "reason": "operationFailed"])
-        XCTAssertNotNil(pendingReply1)
-
-        // Switch to Source & perform forced same-file Reload BEFORE broker replies.
-        vc.toggleViewModeForTesting()
-        let srcReload = expectation(description: "forced source reload")
-        vc.triggerManualReloadForTesting { _ in srcReload.fulfill() }
-        wait(for: [srcReload], timeout: 5.0)
-        XCTAssertNotEqual(vc.currentFeedbackScopeForTesting, gen1, "Forced Source reload rotates scope")
-
-        // Broker now replies failed -> fallback overlay MUST still appear for original incident!
-        pendingReply1?(.failed)
-        let fallbacks1 = vc.currentAllNoticesForTesting().filter(\.isFallbackOverlay)
-        XCTAssertEqual(fallbacks1.count, 1, "Forced Source reload on same file must preserve in-flight feedback failure fallback")
-
-        // Clear fallback and test WebContent rebuild on the SAME file.
-        fallbacks1.first?.triggerCloseForTesting()
-        let gen2 = vc.currentFeedbackScopeForTesting
-        vc.handleErrorFeedbackForTesting(["action": "record", "kind": "mermaid", "generation": gen2, "id": "2", "reason": "operationFailed"])
-        var pendingReply2: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, completion in
-            pendingReply2 = completion
-        }
-        vc.handleErrorFeedbackForTesting(["action": "inspect", "kind": "mermaid", "generation": gen2, "id": "2", "reason": "operationFailed"])
-        XCTAssertNotNil(pendingReply2)
-
-        // Simulate WebContent termination + forced same-file Reload (rebuilds WebView).
-        if let wv = vc.webView {
-            vc.webViewWebContentProcessDidTerminate(wv)
-        }
-        XCTAssertTrue(vc.isRendererReloadNeededForTesting)
-        vc.triggerManualReloadForTesting(completion: nil)
-        XCTAssertFalse(vc.isRendererReloadNeededForTesting)
-        pendingReply2?(.unconfirmedTimeout)
-        let fallbacks2 = vc.currentAllNoticesForTesting().filter(\.isFallbackOverlay)
-        XCTAssertEqual(fallbacks2.count, 1, "Same-file WebView rebuild must preserve in-flight feedback failure fallback")
-        fallbacks2.first?.triggerCloseForTesting()
-
-        // 3. Switching to a DIFFERENT file B must suppress stale delayed failure from file A!
-        let gen3 = vc.currentFeedbackScopeForTesting
-        vc.handleErrorFeedbackForTesting(["action": "record", "kind": "typst", "generation": gen3, "id": "3", "reason": "operationFailed"])
-        var pendingReply3: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, completion in
-            pendingReply3 = completion
-        }
-        vc.handleErrorFeedbackForTesting(["action": "inspect", "kind": "typst", "generation": gen3, "id": "3", "reason": "operationFailed"])
-        XCTAssertNotNil(pendingReply3)
-
-        let prepB = expectation(description: "prep B")
-        vc.preparePreviewOfFile(at: fileB) { _ in prepB.fulfill() }
-        wait(for: [prepB], timeout: 5.0)
-        pendingReply3?(.failed)
-        XCTAssertTrue(vc.currentAllNoticesForTesting().filter(\.isFallbackOverlay).isEmpty,
-                      "Switching to a different file must suppress delayed failure fallback from prior file")
-    }
 
     // MARK: - Q17-04: Failed navigation with synchronous reentrant prepare(B) preserves B's startup timer
 
@@ -639,263 +550,15 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q17-09: Source feedback preserves .head for truncated prefix and .full for unsliced file
 
-    @MainActor
-    func testQ17_09_SourceFeedbackPreservesWindowScopeInRealRecordAndReviewTransfer() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let truncatedURL = isolation.rootDirectory.appendingPathComponent("q17-09-truncated.md")
-        try "# Prefix\n".write(to: truncatedURL, atomically: true, encoding: .utf8)
-
-        let vc = makeIsolatedController()
-        defer { vc.viewWillDisappear() }
-        _ = vc.view
-        vc.webView?.stopLoading()
-        vc.setWebViewLoadedForTesting(true)
-
-        var capturedTransfers: [IncidentDocumentTransfer] = []
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, completion in
-            if transport == .hostDocumentReview,
-               let transfer = IncidentDocumentTransfer.decode(data) {
-                capturedTransfers.append(transfer)
-            }
-            completion(.confirmed)
-        }
-
-        // 1. Truncated >2 MiB Markdown file switched to Source (forced branch).
-        let bigRev = try PreviewFileReader.revision(at: truncatedURL)
-        vc.prepareFileReaderForTesting = { _, _, _ in
-            PreviewFileReader.Snapshot(
-                content: "# Truncated Source Prefix\n",
-                isTruncated: true,
-                revision: bigRev,
-                changedDuringRead: false
-            )
-        }
-        let prep1 = expectation(description: "prep truncated")
-        vc.preparePreviewOfFile(at: truncatedURL) { _ in prep1.fulfill() }
-        wait(for: [prep1], timeout: 5.0)
-        vc.toggleViewModeForTesting()
-        let srcGen1 = vc.currentFeedbackScopeForTesting
-        vc.handleErrorFeedbackForTesting(["action": "record", "kind": "source", "generation": srcGen1, "id": "1", "reason": "operationFailed"])
-        vc.handleErrorFeedbackForTesting(["action": "inspect", "kind": "source", "generation": srcGen1, "id": "1", "reason": "operationFailed"])
-        XCTAssertEqual(capturedTransfers.last?.windowScope, .head, "Truncated Source view must transfer .head window scope")
-
-        // 2. Unsliced small Markdown file switched to Source.
-        let smallURL = isolation.rootDirectory.appendingPathComponent("q17-09-full.md")
-        try "# Full File\n".write(to: smallURL, atomically: true, encoding: .utf8)
-        let smallRev = try PreviewFileReader.revision(at: smallURL)
-        vc.prepareFileReaderForTesting = { _, _, _ in
-            PreviewFileReader.Snapshot(
-                content: "# Full File\n",
-                isTruncated: false,
-                revision: smallRev,
-                changedDuringRead: false
-            )
-        }
-        let prep2 = expectation(description: "prep full")
-        vc.preparePreviewOfFile(at: smallURL) { _ in prep2.fulfill() }
-        wait(for: [prep2], timeout: 5.0)
-        vc.triggerSourceRenderForTesting()
-        let srcGen2 = vc.currentFeedbackScopeForTesting
-        vc.handleErrorFeedbackForTesting(["action": "record", "kind": "source", "generation": srcGen2, "id": "2", "reason": "operationFailed"])
-        vc.handleErrorFeedbackForTesting(["action": "inspect", "kind": "source", "generation": srcGen2, "id": "2", "reason": "operationFailed"])
-        XCTAssertEqual(capturedTransfers.last?.windowScope, .full, "Unsliced Source view must transfer .full window scope")
-    }
 
     // MARK: - Q17-10: Staging, reloading, and restoring pending feedback job preserves format & excerpt metadata (plus legacy fallback)
 
-    @MainActor
-    func testQ17_10_PendingFeedbackJobRoundTripPreservesExcerptScopeFormatAndHandlesLegacyJobs() throws {
-        let uploadDir = isolation.rootDirectory.appendingPathComponent("q17-10-uploads", isDirectory: true)
-        let prevOverride = FeedbackAttachmentJob.directoryOverride
-        FeedbackAttachmentJob.directoryOverride = uploadDir
-        defer { FeedbackAttachmentJob.directoryOverride = prevOverride }
-
-        // 1. Stage a tail Mermaid excerpt -> reload metadata -> draft() -> IncidentReportWindow & repackaged manifest preserve all fields!
-        let tailIncident = ErrorFeedback.capture(.mermaid, stage: "render")
-        let draft = IncidentDraft(tailIncident)
-        draft.includeDocument = true
-        draft.materialContext = FeedbackMaterialContext(
-            document: "graph TD\nA-->B\n",
-            sample: nil,
-            originalURL: nil,
-            provenance: "captured-quicklook-render-input",
-            displayName: "diagram.mmd",
-            startLineOffset: 42,
-            mode: "document",
-            sourceFormat: .mermaid,
-            windowScope: .tail,
-            startLineUnknown: false
-        )
-        let tempZip = try draft.prepareDocumentAttachment()
-        defer { IncidentDraft.retireTemporaryAttachment(at: tempZip) }
-        let staged = try FeedbackAttachmentJob.prepare(draft, zip: tempZip, expectedZipSHA256: draft.attachmentZipSHA256)
-
-        let reloadedMeta = try XCTUnwrap(FeedbackAttachmentJob.allMetadata().first(where: { $0.id == staged.id }))
-        XCTAssertEqual(reloadedMeta.sourceFormat, .mermaid)
-        XCTAssertEqual(reloadedMeta.windowScope, .tail)
-        XCTAssertEqual(reloadedMeta.startLineOffset, 42)
-        XCTAssertEqual(reloadedMeta.startLineUnknown, false)
-
-        let restoredDraft = reloadedMeta.draft()
-        XCTAssertEqual(restoredDraft.materialContext?.sourceFormat, .mermaid)
-        XCTAssertEqual(restoredDraft.materialContext?.windowScope, .tail)
-        XCTAssertEqual(restoredDraft.materialContext?.startLineOffset, 42)
-        XCTAssertEqual(restoredDraft.materialContext?.startLineUnknown, false)
-
-        let reportWindow = IncidentReportWindow(draft: restoredDraft)
-        defer { reportWindow.window?.close() }
-        XCTAssertEqual(
-            reportWindow.includeDocumentTitleForTesting,
-            ErrorFeedback.text("Include captured preview excerpt (end)")
-        )
-
-        let rebuiltPkg = try FeedbackReproduction.prepare(
-            source: restoredDraft.materialContext?.document ?? "",
-            mode: "document",
-            diagnostics: "diag",
-            incident: tailIncident.id,
-            sourceFormat: restoredDraft.materialContext?.sourceFormat,
-            windowScope: restoredDraft.materialContext?.windowScope ?? .unknown,
-            startLineOffset: restoredDraft.materialContext?.startLineOffset ?? 0,
-            startLineUnknown: restoredDraft.materialContext?.startLineUnknown ?? false
-        )
-        XCTAssertTrue(rebuiltPkg.entries.contains(where: { $0.name == "document.mmd" }))
-        let manifestData = try XCTUnwrap(rebuiltPkg.entries.first(where: { $0.name == "manifest.json" })?.data)
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
-        XCTAssertEqual(manifest["sourceFormat"] as? String, "mermaid")
-        XCTAssertEqual(manifest["windowScope"] as? String, "tail")
-        XCTAssertEqual(manifest["startLineOffset"] as? Int, 42)
-
-        // 2. Legacy job JSON missing new optional keys -> infers format from displayName (.tsv) and uses honest generic unknown label!
-        let legacyIncident = ErrorFeedback.capture(.renderer, stage: "render")
-        let legacyKey = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
-        let legacyJob = FeedbackAttachmentJob(
-            incident: legacyIncident,
-            notes: "",
-            includeDiagnostics: true,
-            document: "a\tb\n1\t2\n",
-            displayName: "table.tsv",
-            fingerprint: "fp",
-            key: legacyKey
-        )
-        let legacyDraft = legacyJob.draft()
-        XCTAssertEqual(legacyDraft.materialContext?.sourceFormat, .tsv)
-        XCTAssertEqual(legacyDraft.materialContext?.windowScope, .unknown)
-        XCTAssertEqual(legacyDraft.materialContext?.startLineUnknown, true)
-        let legacyWindow = IncidentReportWindow(draft: legacyDraft)
-        defer { legacyWindow.window?.close() }
-        XCTAssertEqual(
-            legacyWindow.includeDocumentTitleForTesting,
-            ErrorFeedback.text("Include captured file content")
-        )
-    }
 
     // MARK: - Q17-11: Unanswered broker launch expires its lease, bounds waiters, and ignores late settlement
 
-    func testQ17_11_BrokerInFlightLeaseExpiryRetiresWaitersAndIgnoresLateCallback() {
-        let coordinator = FeedbackHandoffBrokerCoordinator(ttl: 300, inFlightLeaseTimeout: 0.12)
-        let opID = UUID()
-        var performCalls = 0
-        var lateSettle: ((Bool) -> Void)?
-        var replies: [Bool] = []
-
-        coordinator.dispatch(operationID: opID, reply: { replies.append($0) }) { settle in
-            performCalls += 1
-            lateSettle = settle
-        }
-        // Retry while first launch is still in-flight -> coalesces.
-        coordinator.dispatch(operationID: opID, reply: { replies.append($0) }) { settle in
-            performCalls += 1
-            settle(true)
-        }
-        XCTAssertEqual(performCalls, 1)
-        XCTAssertEqual(coordinator.retainedWaiterCountForTesting, 2)
-
-        // Wait past lease timeout -> both waiters settle false, waiter retention drops to 0!
-        XCTAssertTrue(waitUntil(timeout: 2.0) { replies.count == 2 })
-        XCTAssertEqual(replies, [false, false])
-        XCTAssertEqual(coordinator.retainedWaiterCountForTesting, 0)
-
-        // Retry with the same opID after expiry gets explicit false without relaunching automatically!
-        var retryReply: Bool?
-        coordinator.dispatch(operationID: opID, reply: { retryReply = $0 }) { settle in
-            performCalls += 1
-            settle(true)
-        }
-        XCTAssertEqual(retryReply, false)
-        XCTAssertEqual(performCalls, 1, "Expired unconfirmed opID must not auto-relaunch")
-
-        // Late callback from retired attempt is ignored and does not trigger duplicate replies.
-        lateSettle?(true)
-        XCTAssertEqual(replies.count, 2)
-    }
 
     // MARK: - Q17-12: Stalled tracking marker persistence never blocks unrelated broker Search launch
 
-    func testQ17_12_StalledDirectRegistrationPersistenceDoesNotBlockUnrelatedSearchLaunch() throws {
-        let launcher = DirectFeedbackIssueLauncher(
-            coordinator: FeedbackHandoffBrokerCoordinator(ttl: 300),
-            registrationIOQueue: DispatchQueue(label: "com.flux.r17.q17-12.io")
-        )
-        let lock = NSLock()
-        var writerStarted = false
-        let releaseWriters = DispatchSemaphore(value: 0)
-        defer {
-            releaseWriters.signal()
-            releaseWriters.signal()
-        }
-
-        let makeReqData: () throws -> Data = {
-            var req = IncidentFeedbackRequest(
-                incident: ErrorFeedback.capture(.mermaid, stage: "render"),
-                includeDiagnostics: true,
-                notes: ""
-            )
-            req.trackReplies = true
-            return try JSONEncoder().encode(req)
-        }
-
-        let reply1 = expectation(description: "direct 1 replied")
-        let reply2 = expectation(description: "direct 2 replied")
-        launcher.launch(
-            requestData: try makeReqData(),
-            opener: { _ in true },
-            persistMarker: { _ in
-                lock.lock(); writerStarted = true; lock.unlock()
-                _ = releaseWriters.wait(timeout: .now() + 5)
-                return true
-            },
-            reply: { ok in
-                XCTAssertTrue(ok)
-                reply1.fulfill()
-            }
-        )
-        launcher.launch(
-            requestData: try makeReqData(),
-            opener: { _ in true },
-            persistMarker: { _ in
-                _ = releaseWriters.wait(timeout: .now() + 5)
-                return true
-            },
-            reply: { ok in
-                XCTAssertTrue(ok)
-                reply2.fulfill()
-            }
-        )
-
-        // Pump main RunLoop until the background marker writer is actively blocked, then confirm
-        // BOTH direct replies AND an independent main-queue Search run BEFORE releasing either writer!
-        XCTAssertTrue(waitUntil(timeout: 3.0) {
-            lock.lock(); defer { lock.unlock() }; return writerStarted
-        })
-        let searchExecuted = expectation(description: "unrelated main-queue search executed while marker I/O stalled")
-        DispatchQueue.main.async {
-            searchExecuted.fulfill()
-        }
-        wait(for: [reply1, reply2, searchExecuted], timeout: 2.0)
-        releaseWriters.signal()
-        releaseWriters.signal()
-    }
 
     // MARK: - Q17-13: Renaming at recent-document limit preserves displaced tail on confirmed move
 
@@ -992,51 +655,6 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q17-14: Same-file language switch refreshes mounted recovery notices in-place
 
-    @MainActor
-    func testQ17_14_SameFileLanguageChangeRefreshesMountedNoticeControlsAndLayoutDirection() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let fileURL = isolation.rootDirectory.appendingPathComponent("q17-14.md")
-        try "# Short Doc\n[rel](other.md)\n".write(to: fileURL, atomically: true, encoding: .utf8)
-
-        let vc = makeIsolatedController()
-        defer { vc.viewWillDisappear() }
-        vc.asyncScriptRunnerForTesting = { _, done in
-            done(.success(["status": ["status": "completed"]]))
-        }
-        var openCalls = 0
-        vc.readingDocumentOpener = { _, cb in
-            openCalls += 1
-            cb(true)
-        }
-
-        let prepExp = expectation(description: "prep English")
-        vc.preparePreviewOfFile(at: fileURL) { _ in prepExp.fulfill() }
-        wait(for: [prepExp], timeout: 5.0)
-        vc.setWebViewLoadedForTesting(true)
-
-        // Click relative link in English to mount native link notice.
-        vc.triggerLinkClickForTesting("other.md")
-        let notice = try XCTUnwrap(vc.currentAllNoticesForTesting().first(where: { $0.failureKind == .link }))
-        let enTitle = notice.primaryRecoveryTitleForTesting
-        let enHelp = notice.feedbackControlHelpForTesting.reportA11yHelp
-        XCTAssertEqual(enTitle, "Open in FluxMarkdown")
-
-        // Switch host language preference to Arabic and reload the SAME document!
-        vc.appearancePreferences.uiLanguage = "ar"
-        let reloadExp = expectation(description: "reload in Arabic")
-        vc.triggerManualReloadForTesting { _ in reloadExp.fulfill() }
-        wait(for: [reloadExp], timeout: 5.0)
-
-        let arNotice = try XCTUnwrap(vc.currentAllNoticesForTesting().first(where: { $0.failureKind == .link }))
-        XCTAssertTrue(arNotice === notice, "Existing unresolved link notice must remain mounted in place")
-        XCTAssertEqual(arNotice.userInterfaceLayoutDirection, .rightToLeft)
-        XCTAssertNotEqual(arNotice.primaryRecoveryTitleForTesting, enTitle, "Recovery button title must refresh to Arabic")
-        XCTAssertNotEqual(arNotice.feedbackControlHelpForTesting.reportA11yHelp, enHelp, "Accessibility help must refresh to Arabic")
-
-        // Verify the refreshed control remains functional!
-        arNotice.performPrimaryRecoveryForTesting()
-        XCTAssertEqual(openCalls, 1)
-    }
 
     // MARK: - Q17-18: Delayed Find success does not dismiss an unrelated newer link toast
 

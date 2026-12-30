@@ -58,7 +58,6 @@ final class Round11HostAppTests: XCTestCase {
     override func tearDown() {
         R11GitHubURLProtocol.reset()
         DestinationPublicationQueue.shared.canonicalPathResolverForTesting = nil
-        FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
         ErrorFeedback.alertPresenterForTesting = nil
         PromotionAttributionController.shared.failurePresenterForTesting = nil
         PromotionAttributionController.shared.availabilityLookupForTesting = nil
@@ -135,127 +134,9 @@ final class Round11HostAppTests: XCTestCase {
 
     // MARK: - H11-01: Reset Diagnostics propagates to Material Window even with explicit inclusion
 
-    @MainActor
-    func testH11_01_ResetDiagnosticsPropagatesToMaterialWindowWithExplicitInclusion() {
-        let store = GeneralFeedbackDraftStore()
-        _ = store.applyGeneratedDiagnostics("## Generated v1")
-        // Toggle diagnostics off and back on to establish explicit inclusion choice.
-        store.includeDiagnostics = false
-        store.includeDiagnostics = true
-        // Edit diagnostic text to include a distinctive removed line.
-        store.diagnostics = "## Generated v1\nSECRET_REMOVED_LINE"
-
-        let parentDraft = store.makeMaterialDraft()
-        XCTAssertTrue(parentDraft.explicitDiagnosticsChoice)
-        XCTAssertEqual(parentDraft.customDiagnostics, "## Generated v1\nSECRET_REMOVED_LINE")
-
-        let material = FeedbackMaterialWindow(parentDraft)
-        material.loadWindow()
-        XCTAssertTrue(material.draft.includeDiagnostics)
-        XCTAssertEqual(material.draft.customDiagnostics, "## Generated v1\nSECRET_REMOVED_LINE")
-
-        // Reset Diagnostics in parent -> apply fresh generated text without the secret line.
-        _ = store.applyGeneratedDiagnostics("## Generated v2 clean")
-        let refreshedParentDraft = store.makeMaterialDraft()
-        XCTAssertGreaterThan(refreshedParentDraft.diagnosticsContentRevision, parentDraft.diagnosticsContentRevision)
-        material.sync(from: refreshedParentDraft)
-
-        XCTAssertEqual(material.draft.customDiagnostics, "## Generated v2 clean")
-        XCTAssertFalse(material.draft.customDiagnostics?.contains("SECRET_REMOVED_LINE") ?? false)
-        XCTAssertTrue(material.draft.includeDiagnostics)
-
-        // Newer local opt-out in child must still be preserved when parent later updates diagnostic text.
-        material.setIncludeDiagnosticsForTesting(false)
-        _ = store.applyGeneratedDiagnostics("## Generated v3")
-        material.sync(from: store.makeMaterialDraft())
-        XCTAssertFalse(material.draft.includeDiagnostics, "Newer local opt-out in child must survive parent text regeneration")
-        XCTAssertEqual(material.draft.customDiagnostics, "## Generated v3")
-    }
 
     // MARK: - H11-02: Obsolete ZIP cannot overwrite newer selection + Show ZIP verifies digest
 
-    @MainActor
-    func testH11_02_ObsoleteZIPCannotOverwriteNewerSelectionAndShowZIPVerifiesDigest() async throws {
-        let dir = try makeTempDir(label: "h11-02")
-        let destURL = dir.appendingPathComponent("repro.zip")
-        let draft = IncidentDraft(ErrorFeedback.capture(.general, stage: "h11-02"))
-        draft.customDiagnostics = "DIAGNOSTIC_A"
-        let material = FeedbackMaterialWindow(draft)
-        material.loadWindow()
-        material.setSourceTextForTesting("# Sample")
-
-        let aEntered = DispatchSemaphore(value: 0)
-        let releaseA = DispatchSemaphore(value: 0)
-        defer { releaseA.signal() }
-        let writeCountLock = NSLock()
-        var writeOrder: [String] = []
-
-        material.zipWriterForTesting = { package, url, isCancelled, beginCommit in
-            let hasDiag = package.entries.contains(where: { $0.name == "diagnostics.txt" && !$0.data.isEmpty })
-            let label = hasDiag ? "A_WITH_DIAG" : "B_NO_DIAG"
-            guard !isCancelled() else { throw CancellationError() }
-            if hasDiag {
-                guard beginCommit() else { throw CancellationError() }
-                aEntered.signal()
-                _ = releaseA.wait(timeout: .now() + 5.0)
-            } else {
-                guard beginCommit() else { throw CancellationError() }
-            }
-            writeCountLock.lock()
-            writeOrder.append(label)
-            writeCountLock.unlock()
-            try Data(label.utf8).write(to: url, options: .atomic)
-        }
-
-        let pkgA = try FeedbackReproduction.prepare(
-            source: "# Sample",
-            mode: "sample",
-            diagnostics: "DIAGNOSTIC_A",
-            incident: draft.incident.id,
-            originalURL: nil,
-            resources: []
-        )
-        material.writePackageAsync(to: destURL, package: pkgA, expectedSelectionRevision: material.resourceSelectionRevisionForTesting)
-        XCTAssertEqual(aEntered.wait(timeout: .now() + 2.0), .success)
-
-        // Toggle diagnostics OFF while A is already committing -> A stays owned; B queues behind A on the destination!
-        material.setIncludeDiagnosticsForTesting(false)
-        let pkgB = try FeedbackReproduction.prepare(
-            source: "# Sample",
-            mode: "sample",
-            diagnostics: "",
-            incident: draft.incident.id,
-            originalURL: nil,
-            resources: []
-        )
-        material.writePackageAsync(to: destURL, package: pkgB, expectedSelectionRevision: material.resourceSelectionRevisionForTesting)
-        releaseA.signal()
-
-        let finished = await waitUntil(timeout: 3.0) {
-            (try? String(contentsOf: destURL, encoding: .utf8)) == "B_NO_DIAG"
-                && material.packageURLForTesting == destURL
-        }
-        XCTAssertTrue(finished, "Newer selection B must win on disk after A finishes")
-        XCTAssertEqual(try String(contentsOf: destURL, encoding: .utf8), "B_NO_DIAG")
-        XCTAssertEqual(writeOrder, ["A_WITH_DIAG", "B_NO_DIAG"])
-
-        // Verify Show ZIP reveals matching bytes, then rejects externally altered bytes.
-        var revealed: [URL] = []
-        material.fileRevealerForTesting = { revealed.append($0) }
-        material.clickShowZIPForTesting()
-        let didReveal = await waitUntil(timeout: 2.0) { revealed.count == 1 }
-        XCTAssertTrue(didReveal)
-
-        // Mutate the file externally -> Show ZIP MUST refuse to reveal stale/altered bytes.
-        try Data("TAMPERED_OLD_ZIP".utf8).write(to: destURL, options: .atomic)
-        material.clickShowZIPForTesting()
-        let rejected = await waitUntil(timeout: 2.0) {
-            material.packageURLForTesting == nil
-                && material.statusTextForTesting == ErrorFeedback.text("The saved ZIP file changed or is no longer available. Save a new ZIP before revealing it.")
-        }
-        XCTAssertTrue(rejected)
-        XCTAssertEqual(revealed.count, 1)
-    }
 
     // MARK: - H11-03: Earlier PDF export ticket cannot overwrite later confirmed export
 
@@ -359,66 +240,6 @@ final class Round11HostAppTests: XCTestCase {
 
     // MARK: - H11-07: Quit flushes replies already accepted during refresh without waiting on suspended second request
 
-    @MainActor
-    func testH11_07_QuitFlushesAcceptedRefreshRepliesWhileSecondRequestSuspended() async throws {
-        let dir = try makeTempDir(label: "h11-07")
-        let file = dir.appendingPathComponent("follow-up.json")
-        let id1 = UUID()
-        let id2 = UUID()
-        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
-        var initial = FeedbackFollowUpState()
-        initial.register(incident: id1, date: baseDate)
-        initial.register(incident: id2, date: baseDate)
-        try initial.associate(incident: id1, candidates: [FeedbackIssue(number: 10, title: "Issue 10", body: "", author: "user1", createdAt: baseDate)], manual: true)
-        try initial.associate(incident: id2, candidates: [FeedbackIssue(number: 20, title: "Issue 20", body: "", author: "user1", createdAt: baseDate)], manual: true)
-        try initial.save(to: file)
-
-        let flagLock = NSLock()
-        var secondEntered = false
-        let releaseSecond = DispatchSemaphore(value: 0)
-        defer { releaseSecond.signal() }
-
-        R11GitHubURLProtocol.handler = { req in
-            let path = req.url?.path ?? ""
-            if path.contains("/issues/10/comments") {
-                let json = """
-                [{"id": 1001, "user": {"login": "maintainer"}, "body": "First reply", "created_at": "2023-11-15T10:00:00Z"}]
-                """
-                return (200, [:], Data(json.utf8))
-            }
-            if path.contains("/issues/20/comments") {
-                flagLock.lock(); secondEntered = true; flagLock.unlock()
-                _ = releaseSecond.wait(timeout: .now() + 10.0)
-                return (200, [:], Data("[]".utf8))
-            }
-            return (200, [:], Data("[]".utf8))
-        }
-
-        let session = makeMockSession()
-        defer { session.invalidateAndCancel() }
-        let ctrl = FeedbackFollowUpController(file: file, session: session, defaults: makeIsolatedDefaults(label: "h11-07"), attachmentJobsProvider: { [] })
-        ctrl.refresh(force: true)
-
-        // Wait asynchronously (without blocking @MainActor!) until request #20 is suspended.
-        let enteredSecond = await waitUntil(timeout: 3.0) {
-            flagLock.lock(); let entered = secondEntered; flagLock.unlock()
-            return entered && ctrl.hasUnsavedSessionChanges && ctrl.hasPendingTerminationPersistence && ctrl.state.unread.count == 1
-        }
-        XCTAssertTrue(enteredSecond, "Accepted reply from issue #10 must immediately mark session dirty before issue #20 finishes")
-
-        // Flush for termination WITHOUT releasing suspended request #20!
-        var flushedOK: Bool?
-        ctrl.flushPendingPersistenceForTermination(timeout: 2.0) { ok in
-            flushedOK = ok
-        }
-        let settled = await waitUntil(timeout: 2.5) { flushedOK != nil }
-        XCTAssertTrue(settled)
-        XCTAssertEqual(flushedOK, true)
-
-        // Reload persisted file from disk -> reply #1001 MUST be durably persisted!
-        let reloaded = try FeedbackFollowUpState.load(from: file)
-        XCTAssertEqual(reloaded.unread.map(\.reply.id), [1001])
-    }
 
     // MARK: - H11-08: WebContent termination invalidates in-flight render and preserves pending position
 
@@ -691,315 +512,21 @@ final class Round11HostAppTests: XCTestCase {
 
     // MARK: - H11-16: Overlapping text report saves preserve latest confirmed notes
 
-    @MainActor
-    func testH11_16_OverlappingTextReportSavesPreserveLatestNotesAndFlagEarlierSnapshot() async throws {
-        let dir = try makeTempDir(label: "h11-16")
-        let reportURL = dir.appendingPathComponent("report.txt")
-        let store = GeneralFeedbackDraftStore()
-        store.notes = "NOTES_A"
-
-        let aStarted = DispatchSemaphore(value: 0)
-        let releaseA = DispatchSemaphore(value: 0)
-        defer { releaseA.signal() }
-
-        var aOutcome: (saved: Bool, savedCurrentRevision: Bool)?
-        store.saveReportAsyncDetailed(
-            to: reportURL,
-            writer: { text, url in
-                aStarted.signal()
-                _ = releaseA.wait(timeout: .now() + 5.0)
-                try text.write(to: url, atomically: true, encoding: .utf8)
-            },
-            completion: { saved, current in aOutcome = (saved, current) }
-        )
-        XCTAssertEqual(aStarted.wait(timeout: .now() + 2.0), .success)
-
-        // Edit to B and save again to the same destination!
-        store.notes = "NOTES_B_LATEST"
-        var bOutcome: (saved: Bool, savedCurrentRevision: Bool)?
-        store.saveReportAsyncDetailed(
-            to: reportURL,
-            writer: { text, url in try text.write(to: url, atomically: true, encoding: .utf8) },
-            completion: { saved, current in bOutcome = (saved, current) }
-        )
-        releaseA.signal()
-
-        let bothDone = await waitUntil(timeout: 3.0) { aOutcome != nil && bOutcome != nil }
-        XCTAssertTrue(bothDone)
-        XCTAssertEqual(bOutcome?.saved, true)
-        XCTAssertEqual(bOutcome?.savedCurrentRevision, true)
-        let finalText = try String(contentsOf: reportURL, encoding: .utf8)
-        XCTAssertTrue(finalText.contains("NOTES_B_LATEST"), "Latest confirmed notes B must be on disk")
-        XCTAssertFalse(finalText.contains("NOTES_A"))
-        XCTAssertEqual(store.status, ErrorFeedback.text("Report saved."))
-
-        // Verify saving A then editing to C (without re-saving) flags earlier-snapshot status.
-        let reportURL2 = dir.appendingPathComponent("report2.txt")
-        let cStarted = DispatchSemaphore(value: 0)
-        let releaseC = DispatchSemaphore(value: 0)
-        defer { releaseC.signal() }
-        var cOutcome: (saved: Bool, savedCurrentRevision: Bool)?
-        store.saveReportAsyncDetailed(
-            to: reportURL2,
-            writer: { text, url in
-                cStarted.signal()
-                _ = releaseC.wait(timeout: .now() + 5.0)
-                try text.write(to: url, atomically: true, encoding: .utf8)
-            },
-            completion: { saved, current in cOutcome = (saved, current) }
-        )
-        XCTAssertEqual(cStarted.wait(timeout: .now() + 2.0), .success)
-        store.notes = "NOTES_C_UNSAVED_EDIT"
-        releaseC.signal()
-        let cDone = await waitUntil(timeout: 2.0) { cOutcome != nil }
-        XCTAssertTrue(cDone)
-        XCTAssertEqual(cOutcome?.saved, true)
-        XCTAssertEqual(cOutcome?.savedCurrentRevision, false)
-        XCTAssertEqual(
-            store.status,
-            ErrorFeedback.text("Saved an earlier snapshot of your report. Save again to include your latest edits.")
-        )
-    }
 
     // MARK: - H11-18: Unreadable attachment folders and failed corrupt discards surface contextual failures
 
-    @MainActor
-    func testH11_18_PerFolderUnreadableAndDiscardFailuresExposeContextualReporting() async throws {
-        let dir = try makeTempDir(label: "h11-18")
-        let file = dir.appendingPathComponent("follow-up.json")
-        let unreadableID = UUID()
-        let corruptID = UUID()
-        var currentScan = FeedbackAttachmentMetadataScanResult(
-            jobs: [],
-            unreadableIncidentIDs: [unreadableID],
-            corruptIncidentIDs: [corruptID]
-        )
-
-        let ctrl = FeedbackFollowUpController(
-            file: file,
-            defaults: makeIsolatedDefaults(label: "h11-18"),
-            attachmentScanProvider: { currentScan }
-        )
-        XCTAssertNotNil(ctrl.scopedFailures[.attachmentUnreadable(unreadableID)], "Unreadable folder must have contextual failure banner")
-
-        // Force corrupt folder discard to fail via unreadable job.json.
-        let attachDir = dir.appendingPathComponent("attachments", isDirectory: true)
-        let corruptDir = attachDir.appendingPathComponent(corruptID.uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
-        let metaFile = corruptDir.appendingPathComponent("job.json")
-        try Data("{corrupt".utf8).write(to: metaFile)
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: metaFile.path)
-        FeedbackAttachmentJob.directoryOverride = attachDir
-        ctrl.confirmCorruptDiscardForTesting = { true }
-
-        ctrl.discardCorruptAttachmentFolder(corruptID)
-        let recordedDiscardFailure = await waitUntil(timeout: 2.0) {
-            ctrl.scopedFailures[.attachmentDiscard(corruptID)] != nil
-        }
-        XCTAssertTrue(recordedDiscardFailure, "Failed corrupt discard must record scoped contextual failure")
-
-        // Recovery scan clears both failures.
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: metaFile.path)
-        currentScan = FeedbackAttachmentMetadataScanResult(jobs: [], unreadableIncidentIDs: [], corruptIncidentIDs: [])
-        ctrl.reloadAttachmentJobs()
-        let cleared = await waitUntil(timeout: 2.0) {
-            ctrl.scopedFailures[.attachmentUnreadable(unreadableID)] == nil
-                && ctrl.scopedFailures[.attachmentDiscard(corruptID)] == nil
-        }
-        XCTAssertTrue(cleared)
-    }
 
     // MARK: - H11-19: Material failure report uses one-action route (review: false) with opt-out
 
-    @MainActor
-    func testH11_19_MaterialFailureReportUsesOneActionRouteWithOptOut() {
-        let draft = IncidentDraft(ErrorFeedback.capture(.general, stage: "h11-19"))
-        let material = FeedbackMaterialWindow(draft)
-        material.loadWindow()
-
-        var explicitReviewCalls = 0
-        var failureCalls: [(draft: IncidentDraft, review: Bool)] = []
-        material.reportHandler = { _ in explicitReviewCalls += 1 }
-        material.failureReportHandler = { d, review in failureCalls.append((d, review)) }
-
-        material.recordOperationFailureForTesting(ErrorFeedback.capture(.general, stage: "material-package"))
-        material.setFailureDiagnosticsIncludedForTesting(false)
-        material.clickReportFailureForTesting()
-
-        XCTAssertEqual(explicitReviewCalls, 0, "Failure report must not route through compulsory material reviewHandler")
-        XCTAssertEqual(failureCalls.count, 1)
-        XCTAssertEqual(failureCalls[0].review, false, "Failure report must use one-action route (review: false)")
-        XCTAssertFalse(failureCalls[0].draft.includeDiagnostics, "Failure diagnostic opt-out must apply to the frozen failure draft")
-        XCTAssertNil(failureCalls[0].draft.materialContext)
-
-        // Optional Review Feedback… button opens review mode (review: true).
-        material.clickReviewFailureForTesting()
-        XCTAssertEqual(failureCalls.count, 2)
-        XCTAssertEqual(failureCalls[1].review, true)
-    }
 
     // MARK: - H11-20: Burst of closed material windows releases controllers and bounds archive bytes
 
-    @MainActor
-    func testH11_20_ClosedMaterialControllersReleasedAndPreservedArchiveBounded() {
-        FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
-        var windows: [FeedbackMaterialWindow] = []
-        for _ in 0..<25 {
-            let draft = IncidentDraft(ErrorFeedback.capture(.general, stage: "h11-20"))
-            let win = FeedbackMaterialWindow(draft)
-            win.loadWindow()
-            win.setSourceTextForTesting(String(repeating: "x", count: 1_500_000))
-            FeedbackMaterialWindow.registerRetainedForTesting(win)
-            windows.append(win)
-        }
-        XCTAssertEqual(FeedbackMaterialWindow.retainedCountForTesting, 25)
-
-        for win in windows {
-            win.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: win.window))
-        }
-        XCTAssertEqual(FeedbackMaterialWindow.retainedCountForTesting, 0, "Closing windows must immediately release retained controllers")
-        XCTAssertLessThanOrEqual(FeedbackMaterialWindow.preservedStateCountForTesting, 64)
-        XCTAssertLessThanOrEqual(
-            FeedbackMaterialWindow.preservedTotalBytesForTesting,
-            24 * 1024 * 1024,
-            "Preserved archive must respect 24 MiB byte budget"
-        )
-    }
 
     // MARK: - H11-22: Restarted Issue discovery scan replaces obsolete higher disk cursor
 
-    @MainActor
-    func testH11_22_RestartedDiscoveryScanReplacesObsoleteDiskCursor() async throws {
-        let dir = try makeTempDir(label: "h11-22")
-        let file = dir.appendingPathComponent("follow-up.json")
-        let id = UUID()
-        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
-        let sinceISO = ISO8601DateFormatter().string(from: baseDate.addingTimeInterval(-300))
-
-        var seeded = FeedbackFollowUpState()
-        seeded.register(incident: id, date: baseDate)
-        seeded.updateDiscoveryProgress(
-            incident: id,
-            progress: FeedbackDiscoveryProgress(
-                sinceISO: sinceISO,
-                nextPage: 3,
-                matchedIssues: [],
-                ambiguous: false,
-                overLimit: false,
-                firstIssueNumber: 900,
-                firstIssueUpdatedAt: "2023-11-15T10:00:00Z",
-                scanGeneration: 1
-            )
-        )
-        try seeded.save(to: file)
-
-        R11GitHubURLProtocol.handler = { req in
-            let page = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "page" })?.value
-            if page == "1" {
-                let json = """
-                [{"number": 950, "title": "New head", "body": "unrelated", "user": {"login": "u"}, "created_at": "2023-11-15T11:00:00Z", "updated_at": "2023-11-15T11:05:00Z"}]
-                """
-                return (200, ["Link": "<https://api.github.com/repos/xykong/flux-markdown/issues?page=2>; rel=\"next\""], Data(json.utf8))
-            }
-            return (200, [:], Data("[]".utf8))
-        }
-
-        let session = makeMockSession()
-        defer { session.invalidateAndCancel() }
-        let ctrl = FeedbackFollowUpController(file: file, session: session, defaults: makeIsolatedDefaults(label: "h11-22"), attachmentJobsProvider: { [] })
-        ctrl.discoveryMaxPagesPerBatchForTesting = 1
-        ctrl.refresh(force: true)
-
-        let updated = await waitUntil(timeout: 3.0) {
-            ctrl.state.reports.first?.discoveryProgress?.firstIssueNumber == 950
-        }
-        XCTAssertTrue(updated)
-        await ctrl.waitForPersistenceForTesting()
-
-        let reloaded = try FeedbackFollowUpState.load(from: file)
-        let dp = try XCTUnwrap(reloaded.reports.first?.discoveryProgress)
-        XCTAssertEqual(dp.nextPage, 2, "Restarted scan at page 2 must replace obsolete disk page 3")
-        XCTAssertEqual(dp.firstIssueNumber, 950)
-        XCTAssertEqual(dp.effectiveScanGeneration, 2)
-    }
 
     // MARK: - H11-23: Deleting earlier comment triggers boundary rescan without skipping reply
 
-    @MainActor
-    func testH11_23_DeletingEarlierCommentRescansAndNeverSkipsShiftedReply() async throws {
-        let dir = try makeTempDir(label: "h11-23")
-        let file = dir.appendingPathComponent("follow-up.json")
-        let id = UUID()
-        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
-
-        var seeded = FeedbackFollowUpState()
-        seeded.register(incident: id, date: baseDate)
-        try seeded.associate(
-            incident: id,
-            candidates: [FeedbackIssue(number: 77, title: "Paged", body: "", author: "reporter", createdAt: baseDate)],
-            manual: true
-        )
-        try seeded.save(to: file)
-
-        let iso = ISO8601DateFormatter()
-        var deletedComment1 = false
-        let makeCommentJSON: (Int64) -> String = { cid in
-            let ts = iso.string(from: baseDate.addingTimeInterval(Double(cid) * 60))
-            return """
-            {"id": \(cid), "user": {"login": "dev"}, "body": "reply-\(cid)", "created_at": "\(ts)"}
-            """
-        }
-
-        R11GitHubURLProtocol.handler = { req in
-            let page = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "page" })?.value ?? "1"
-            let allIDs: [Int64] = deletedComment1 ? Array(2...102) : Array(1...102)
-            let slice = page == "1" ? Array(allIDs.prefix(100)) : Array(allIDs.dropFirst(100))
-            let body = "[" + slice.map(makeCommentJSON).joined(separator: ",") + "]"
-            let headers = (page == "1" && allIDs.count > 100)
-                ? ["Link": "<https://api.github.com/repos/xykong/flux-markdown/issues/77/comments?page=2>; rel=\"next\""]
-                : [:]
-            return (200, headers, Data(body.utf8))
-        }
-
-        let session = makeMockSession()
-        defer { session.invalidateAndCancel() }
-        let ctrl = FeedbackFollowUpController(file: file, session: session, defaults: makeIsolatedDefaults(label: "h11-23"), attachmentJobsProvider: { [] })
-        ctrl.commentMaxPagesPerBatchForTesting = 1
-
-        // Pass 1: reads comments 1..100, stores nextPage = 2 and boundary lastPageLastCommentID = 100.
-        ctrl.refresh(force: true)
-        let pass1Done = await waitUntil(timeout: 3.0) {
-            ctrl.state.reports.first?.commentCursor?.nextPage == 2 && !ctrl.isRefreshingForTesting
-        }
-        XCTAssertTrue(pass1Done)
-        await ctrl.waitForPersistenceForTesting()
-        XCTAssertEqual(ctrl.state.reports.first?.commentCursor?.lastPageLastCommentID, 100)
-
-        // Delete comment 1 so comment 101 shifts from page 2 onto page 1!
-        deletedComment1 = true
-
-        // Pass 2: probes page 1, sees last ID 101 != 100 -> rescans page 1, captures 101, updates boundary to 101!
-        ctrl.refresh(force: true)
-        let pass2Done = await waitUntil(timeout: 3.0) {
-            ctrl.state.reports.first?.commentCursor?.lastPageLastCommentID == 101 && !ctrl.isRefreshingForTesting
-        }
-        XCTAssertTrue(pass2Done)
-        await ctrl.waitForPersistenceForTesting()
-        XCTAssertTrue(ctrl.state.unread.contains(where: { $0.reply.id == 101 }), "Shifted reply 101 must be captured on boundary-mismatch rescan")
-
-        // Pass 3: probes page 1 (101 == 101), reads page 2 (102) -> clears cursor and keeps BOTH 101 & 102 unread!
-        ctrl.refresh(force: true)
-        let pass3Done = await waitUntil(timeout: 3.0) {
-            ctrl.state.reports.first?.commentCursor == nil && !ctrl.isRefreshingForTesting
-        }
-        XCTAssertTrue(pass3Done)
-        await ctrl.waitForPersistenceForTesting()
-        let unreadIDs = Set(ctrl.state.unread.map(\.reply.id))
-        XCTAssertTrue(unreadIDs.contains(101), "Reply 101 must never be skipped")
-        XCTAssertTrue(unreadIDs.contains(102), "Reply 102 must also be captured")
-    }
 
     // MARK: - H11-24: Single Issue with two distinct Incident markers never auto-associates
 
@@ -1045,88 +572,9 @@ final class Round11HostAppTests: XCTestCase {
 
     // MARK: - H11-25: Unknown author identity is language-independent and never suppresses replies
 
-    @MainActor
-    func testH11_25_UnknownAuthorIdentityIsLanguageIndependent() throws {
-        let id = UUID()
-        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
-
-        var state = FeedbackFollowUpState()
-        state.register(incident: id, date: baseDate)
-        try state.associate(
-            incident: id,
-            candidates: [FeedbackIssue(number: 88, title: "Ghost", body: "", author: "", createdAt: baseDate)],
-            manual: true
-        )
-        let ghostReply = FeedbackReply(id: 500, author: "", body: "Reply from ghost", createdAt: baseDate.addingTimeInterval(60))
-        state.merge(number: 88, replies: [ghostReply])
-        XCTAssertEqual(state.unread.count, 1, "Unknown-author reply on unknown-author Issue must not be suppressed as self-authored")
-
-        // Switch UI language EN -> AR: displayAuthor localizes while comparison identity remains unchanged!
-        isolation.preference.uiLanguage = "en"
-        LocalizationManager.apply(languageCode: "en")
-        let enLabel = ghostReply.displayAuthor
-        isolation.preference.uiLanguage = "ar"
-        LocalizationManager.apply(languageCode: "ar")
-        let arLabel = ghostReply.displayAuthor
-        XCTAssertNotEqual(enLabel, arLabel)
-        XCTAssertEqual(arLabel, ErrorFeedback.text("Unknown author"))
-
-        // Even a legacy persisted English "Unknown author" on disk must behave identically after switching to Arabic.
-        var legacyState = FeedbackFollowUpState()
-        legacyState.register(incident: id, date: baseDate)
-        try legacyState.associate(
-            incident: id,
-            candidates: [FeedbackIssue(number: 89, title: "Legacy Ghost", body: "", author: "Unknown author", createdAt: baseDate)],
-            manual: true
-        )
-        legacyState.merge(number: 89, replies: [FeedbackReply(id: 501, author: "", body: "New reply", createdAt: baseDate.addingTimeInterval(60))])
-        XCTAssertEqual(legacyState.unread.count, 1)
-    }
 
     // MARK: - H11-26: Notification submission error records scoped failure and clears on retry
 
-    @MainActor
-    func testH11_26_NotificationDeliveryFailureRecordsScopedFailureAndClearsOnRetry() async throws {
-        let dir = try makeTempDir(label: "h11-26")
-        let file = dir.appendingPathComponent("follow-up.json")
-        let id = UUID()
-        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
-
-        var seeded = FeedbackFollowUpState()
-        seeded.register(incident: id, date: baseDate)
-        try seeded.associate(incident: id, candidates: [FeedbackIssue(number: 91, title: "Notify", body: "", author: "me", createdAt: baseDate)], manual: true)
-        seeded.merge(number: 91, replies: [FeedbackReply(id: 9001, author: "dev", body: "Fixed!", createdAt: baseDate.addingTimeInterval(60))])
-        try seeded.save(to: file)
-
-        let defaults = makeIsolatedDefaults(label: "h11-26")
-        let ctrl = FeedbackFollowUpController(file: file, defaults: defaults, attachmentJobsProvider: { [] })
-
-        var shouldFail = true
-        ctrl.notificationAdder = { _, completion in
-            if shouldFail {
-                completion(NSError(domain: "UNErrorDomain", code: 1))
-            } else {
-                completion(nil)
-            }
-        }
-
-        ctrl.notifyNewReplies()
-        let sawFailure = await waitUntil(timeout: 2.0) {
-            ctrl.scopedFailures[.notificationDelivery] != nil
-        }
-        XCTAssertTrue(sawFailure, "Rejected notification submission must record scoped delivery failure")
-        XCTAssertEqual(ctrl.state.unread.count, 1)
-        XCTAssertTrue((defaults.stringArray(forKey: "feedback.notifiedReplies") ?? []).isEmpty)
-
-        // Retry succeeds -> clears failure and records dedup ID!
-        shouldFail = false
-        ctrl.notifyNewReplies()
-        let cleared = await waitUntil(timeout: 2.0) {
-            ctrl.scopedFailures[.notificationDelivery] == nil
-                && (defaults.stringArray(forKey: "feedback.notifiedReplies") ?? []).contains("91:9001")
-        }
-        XCTAssertTrue(cleared)
-    }
 
     // MARK: - H11-27, H11-28, H11-29: Quick Look repair split viewer preservation, election pre-read/ledger guard & rollback stage
 
@@ -1251,83 +699,6 @@ final class Round11HostAppTests: XCTestCase {
 
     // MARK: - H11-30: Last allowed comments page (10,000) stays readable and preserves other reports
 
-    @MainActor
-    func testH11_30_LastAllowedCommentsPageStaysReadableForBothLinkAndNoLinkResponses() async throws {
-        for useLinkHeader in [true, false] {
-            let dir = try makeTempDir(label: "h11-30-\(useLinkHeader)")
-            let file = dir.appendingPathComponent("follow-up.json")
-            let idA = UUID()
-            let idB = UUID()
-            let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
-            let iso = ISO8601DateFormatter()
-            let sinceISO = iso.string(from: baseDate.addingTimeInterval(-1))
-
-            var seeded = FeedbackFollowUpState()
-            seeded.register(incident: idA, date: baseDate)
-            seeded.register(incident: idB, date: baseDate)
-            try seeded.associate(incident: idA, candidates: [FeedbackIssue(number: 300, title: "Huge", body: "", author: "me", createdAt: baseDate)], manual: true)
-            try seeded.associate(incident: idB, candidates: [FeedbackIssue(number: 301, title: "Normal", body: "", author: "me", createdAt: baseDate)], manual: true)
-            seeded.updateCommentCursor(
-                incident: idA,
-                issueNumber: 300,
-                cursor: FeedbackCommentCursor(sinceISO: sinceISO, nextPage: 10_000, maxScannedDate: baseDate, maxScannedID: 1, lastPageLastCommentID: 1)
-            )
-            try seeded.save(to: file)
-
-            R11GitHubURLProtocol.handler = { req in
-                let path = req.url?.path ?? ""
-                let query = req.url?.query ?? ""
-                if path.contains("/issues/300/comments") {
-                    if query.contains("page=9999") {
-                        let ts = iso.string(from: baseDate)
-                        let boundary = #"[{"id":1,"user":{"login":"dev"},"body":"boundary","created_at":"\#(ts)"}]"#
-                        let headers = ["Link": "<https://api.github.com/repos/xykong/flux-markdown/issues/300/comments?page=10000>; rel=\"next\""]
-                        return (200, headers, Data(boundary.utf8))
-                    }
-                    let rows = (1...100).map { i -> String in
-                        let cid = 900_000 + i
-                        let ts = iso.string(from: baseDate.addingTimeInterval(Double(i)))
-                        return #"{"id":\#(cid),"user":{"login":"dev"},"body":"c\#(i)","created_at":"\#(ts)"}"#
-                    }.joined(separator: ",")
-                    let headers = useLinkHeader
-                        ? ["Link": "<https://api.github.com/repos/xykong/flux-markdown/issues/300/comments?page=10001>; rel=\"next\""]
-                        : [:]
-                    return (200, headers, Data("[\(rows)]".utf8))
-                }
-                return (200, [:], Data("[]".utf8))
-            }
-
-            let session = makeMockSession()
-            defer { session.invalidateAndCancel() }
-            let ctrl = FeedbackFollowUpController(file: file, session: session, defaults: makeIsolatedDefaults(label: "h11-30"), attachmentJobsProvider: { [] })
-            ctrl.refresh(force: true)
-
-            let finished = await waitUntil(timeout: 3.0) {
-                ctrl.state.reports.first(where: { $0.incident == idA })?.commentCursor?.isOverLimit == true
-                    && !ctrl.isRefreshingForTesting
-            }
-            XCTAssertTrue(finished)
-            await ctrl.waitForPersistenceForTesting()
-
-            // Reload ENTIRE file from disk -> MUST succeed without throwing invalidData!
-            let reloaded = try FeedbackFollowUpState.load(from: file)
-            XCTAssertEqual(reloaded.reports.count, 2, "Both reports must remain intact and readable")
-            let cursorA = try XCTUnwrap(reloaded.reports.first(where: { $0.incident == idA })?.commentCursor)
-            XCTAssertEqual(cursorA.nextPage, FeedbackFollowUpState.maxPersistedPaginationPage)
-            XCTAssertTrue(cursorA.isOverLimit)
-            XCTAssertNotNil(ctrl.scopedFailures[.commentSyncLimit(idA)], "Over-limit recovery must be surfaced")
-
-            // Direct updateAtomically guard refuses writing page 10,001 before replacing disk file.
-            XCTAssertThrowsError(try FeedbackFollowUpState.updateAtomically(at: file) { st in
-                st.updateCommentCursor(
-                    incident: idA,
-                    issueNumber: 300,
-                    cursor: FeedbackCommentCursor(sinceISO: sinceISO, nextPage: 10_001)
-                )
-            })
-            XCTAssertNoThrow(try FeedbackFollowUpState.load(from: file), "Failed atomic write must leave prior valid file readable")
-        }
-    }
 
     // MARK: - H11-31: Promotion availability retry preserves original claimID and 600s deadline
 
@@ -1379,22 +750,6 @@ final class Round11HostAppTests: XCTestCase {
 
     // MARK: - H11-33: Quit/history/telemetry failures use allowlisted stages and respect diagnostic opt-out
 
-    func testH11_33_FrozenErrorDraftOptOutRemovesDiagnosticsFromIssueURL() {
-        for stage in ["quit-save-preferences", "quit-save-history", "quit-save-followup", "quit-save-telemetry", "quit-save-multiple"] {
-            XCTAssertTrue(ErrorIncident.allowedStages.contains(stage))
-        }
-        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
-        let draft = IncidentDraft(incident)
-        draft.includeDiagnostics = false
-        let url = draft.incident.feedbackURL(
-            includeDiagnostics: draft.includeDiagnostics,
-            notes: draft.notes,
-            customDiagnostics: draft.customDiagnostics
-        )
-        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let body = components?.queryItems?.first(where: { $0.name == "body" })?.value ?? ""
-        XCTAssertFalse(body.contains("Diagnostics:"), "Opting out of diagnostics on frozen draft must omit Diagnostics from Issue URL")
-    }
 
     // MARK: - H11-34 & B12-50: WindowAccessor.stopMonitoring invalidates only its owned frame version across all delays
 
@@ -1526,77 +881,9 @@ final class Round11HostAppTests: XCTestCase {
 
     // MARK: - H11-37: Material window updates localization & layout direction in place while keeping edits
 
-    @MainActor
-    func testH11_37_MaterialWindowUpdatesLocalizationAndDirectionInPlace() {
-        isolation.preference.uiLanguage = "en"
-        LocalizationManager.apply(languageCode: "en")
-        let draft = IncidentDraft(ErrorFeedback.capture(.general, stage: "h11-37"))
-        let material = FeedbackMaterialWindow(draft)
-        material.loadWindow()
-        material.setSourceTextForTesting("MY_EDITED_SAMPLE")
-        XCTAssertEqual(material.window?.contentView?.userInterfaceLayoutDirection, .leftToRight)
-        let enTitle = material.window?.title
-
-        isolation.preference.uiLanguage = "ar"
-        LocalizationManager.apply(languageCode: "ar")
-        material.applyLocalization()
-        XCTAssertEqual(material.window?.contentView?.userInterfaceLayoutDirection, .rightToLeft)
-        XCTAssertNotEqual(material.window?.title, enTitle)
-        XCTAssertEqual(material.sampleTextForTesting, "MY_EDITED_SAMPLE")
-
-        isolation.preference.uiLanguage = "en"
-        LocalizationManager.apply(languageCode: "en")
-        material.applyLocalization()
-        XCTAssertEqual(material.window?.contentView?.userInterfaceLayoutDirection, .leftToRight)
-        XCTAssertEqual(material.sampleTextForTesting, "MY_EDITED_SAMPLE")
-    }
 
     // MARK: - H11-38: Notification permission retry clears prior error and cross-locale denial status
 
-    @MainActor
-    func testH11_38_NotificationPermissionRetryClearsErrorAndCrossLocaleDenial() async throws {
-        let dir = try makeTempDir(label: "h11-38")
-        let file = dir.appendingPathComponent("follow-up.json")
-        let ctrl = FeedbackFollowUpController(file: file, defaults: makeIsolatedDefaults(label: "h11-38"), attachmentJobsProvider: { [] })
-
-        // 1. Authorization error -> retry grants -> BOTH scoped failure and status clear!
-        ctrl.notificationAuthorizer = { cb in cb(false, NSError(domain: "AuthErr", code: 2)) }
-        ctrl.askNotifications()
-        let sawErr = await waitUntil(timeout: 2.0) {
-            ctrl.scopedFailures[.notificationAuthorization] != nil && !ctrl.status.isEmpty
-        }
-        XCTAssertTrue(sawErr)
-
-        ctrl.notificationAuthorizer = { cb in cb(true, nil) }
-        ctrl.askNotifications()
-        let clearedAfterErr = await waitUntil(timeout: 2.0) {
-            ctrl.scopedFailures[.notificationAuthorization] == nil && ctrl.status.isEmpty
-        }
-        XCTAssertTrue(clearedAfterErr, "Granting permission after auth error must clear status")
-
-        // 2. Denial in English -> switch UI language to Arabic -> grant -> status clears!
-        isolation.preference.uiLanguage = "en"
-        LocalizationManager.apply(languageCode: "en")
-        ctrl.notificationAuthorizer = { cb in cb(false, nil) }
-        ctrl.askNotifications()
-        let sawDenial = await waitUntil(timeout: 2.0) { ctrl.notificationsDenied && !ctrl.status.isEmpty }
-        XCTAssertTrue(sawDenial)
-
-        isolation.preference.uiLanguage = "ar"
-        LocalizationManager.apply(languageCode: "ar")
-        ctrl.applyLocalizationToWindow()
-        XCTAssertEqual(
-            ctrl.status,
-            ErrorFeedback.text("System notifications are disabled. Enable them in System Settings to receive reply alerts.")
-        )
-
-        ctrl.notificationAuthorizer = { cb in cb(true, nil) }
-        ctrl.askNotifications()
-        let clearedCrossLocale = await waitUntil(timeout: 2.0) {
-            !ctrl.notificationsDenied && ctrl.status.isEmpty
-        }
-        XCTAssertTrue(clearedCrossLocale, "Granting permission after language switch must still clear denial status")
-    }
 
     // MARK: - H11-39 & H17-40: Telemetry loading view shows loading indicator with zero toggles, then enabled Off toggle
 

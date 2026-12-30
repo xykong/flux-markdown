@@ -41,7 +41,6 @@ final class TestEnvironmentIsolationGuard {
     private let savedQLLedgerURL: URL?
     private let savedQLLedgerEnv: String?
     private let savedQLGlobalLockURL: URL?
-    private let savedMaterialSpillDir: URL?
     private let savedReadingJourneyStore: ReadingJourneyStore?
     private let savedRecentDocumentHistory: RecentDocumentHistory?
     let recentDocumentHistory: RecentDocumentHistory
@@ -128,7 +127,6 @@ final class TestEnvironmentIsolationGuard {
         self.savedQLLedgerURL = QuickLookRegistration.defaultLedgerURLForTesting
         self.savedQLLedgerEnv = getenv("FLUX_QL_CHANGE_LEDGER").map { String(cString: $0) }
         self.savedQLGlobalLockURL = QuickLookRegistration.globalRepairLockURLForTesting
-        self.savedMaterialSpillDir = FeedbackMaterialWindow.spillDirectoryForTesting
         self.savedReadingJourneyStore = ReadingJourneyStore.sharedOverrideForTesting
         self.savedRecentDocumentHistory = RecentDocumentHistory.sharedOverrideForTesting
 
@@ -145,7 +143,6 @@ final class TestEnvironmentIsolationGuard {
         unsetenv("FLUX_QL_CHANGE_LEDGER")
         QuickLookRegistration.defaultLedgerURLForTesting = root.appendingPathComponent("QuickLookRepairLedger.json")
         QuickLookRegistration.globalRepairLockURLForTesting = root.appendingPathComponent("QuickLookRepairGlobal.lock")
-        FeedbackMaterialWindow.spillDirectoryForTesting = root.appendingPathComponent("FeedbackMaterialSpill", isDirectory: true)
         ReadingJourneyStore.sharedOverrideForTesting = journeyStore
         RecentDocumentHistory.sharedOverrideForTesting = recentHistory
     }
@@ -166,7 +163,6 @@ final class TestEnvironmentIsolationGuard {
             unsetenv("FLUX_QL_CHANGE_LEDGER")
         }
         QuickLookRegistration.globalRepairLockURLForTesting = savedQLGlobalLockURL
-        FeedbackMaterialWindow.spillDirectoryForTesting = savedMaterialSpillDir
         ReadingJourneyStore.sharedOverrideForTesting = savedReadingJourneyStore
         RecentDocumentHistory.sharedOverrideForTesting = savedRecentDocumentHistory
         defaults.removePersistentDomain(forName: suiteName)

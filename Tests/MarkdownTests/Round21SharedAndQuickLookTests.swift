@@ -36,15 +36,8 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r21-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        PendingDirectFeedbackRegistration.readFileDataForTesting = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: PreviewViewController.self) }
         LocalizationManager.bootstrapInProcess(initialPreference: "en")
@@ -55,15 +48,8 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
             win.window?.close()
         }
         openedWindows.removeAll()
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        PendingDirectFeedbackRegistration.readFileDataForTesting = nil
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
             LocalizationManager.apply(languageCode: "en")
@@ -127,88 +113,6 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q21-01: Stale session save must not restore a removed Issue link
 
-    func testQ21_01_StaleSessionDoesNotRestoreUnlinkedIssueWhilePreservingUnrelatedEditsAndFreshLinks() throws {
-        let reportR = UUID()
-        let reportOther = UUID()
-        let now = Date()
-        let issue17 = FeedbackIssue(
-            number: 17,
-            title: "Original Issue #17",
-            body: "",
-            author: "reporter",
-            createdAt: now
-        )
-        let issue18 = FeedbackIssue(
-            number: 18,
-            title: "Fresh Issue #18",
-            body: "",
-            author: "reporter",
-            createdAt: now
-        )
-        let reply17 = FeedbackReply(
-            id: 101,
-            author: "maintainer",
-            body: "Old reply",
-            createdAt: now
-        )
-
-        var initial = FeedbackFollowUpState()
-        initial.register(incident: reportR, date: now)
-        try initial.associate(incident: reportR, candidates: [issue17], manual: true)
-        initial.merge(number: 17, replies: [reply17])
-        initial.updateCommentCursor(
-            incident: reportR,
-            issueNumber: 17,
-            cursor: FeedbackCommentCursor(sinceISO: "2026-12-01T00:00:00Z", nextPage: 2, overLimit: false)
-        )
-
-        // Session A unlinks #17 and persists to disk.
-        var diskAfterA = initial
-        XCTAssertTrue(diskAfterA.unlinkIssue(incident: reportR, expectedIssueNumber: 17))
-        XCTAssertNil(diskAfterA.reports.first(where: { $0.incident == reportR })?.issue)
-
-        // Session B started from `initial` (loaded R -> #17), makes an unrelated edit (registers reportOther),
-        // and merges into `diskAfterA`. R must stay unlinked with no stale replies or cursor!
-        var sessionB = initial
-        sessionB.register(incident: reportOther, date: now)
-        var merged = diskAfterA
-        try merged.mergeAtomicDelta(
-            from: sessionB,
-            loadedFromDisk: [reportR],
-            untracked: [],
-            loadedPrimariesFromDisk: [reportR: 17]
-        )
-
-        let mergedR = try XCTUnwrap(merged.reports.first(where: { $0.incident == reportR }))
-        XCTAssertNil(mergedR.issue, "Stale session B must not restore unlinked Issue #17")
-        XCTAssertTrue(mergedR.replies.isEmpty)
-        XCTAssertNil(mergedR.commentCursor)
-        XCTAssertNotNil(merged.reports.first(where: { $0.incident == reportOther }), "Unrelated edit from session B must survive")
-
-        // Positive control 1: linking a fresh Issue #18 from session C still succeeds.
-        var sessionC = initial
-        _ = sessionC.unlinkIssue(incident: reportR, expectedIssueNumber: 17)
-        try sessionC.associate(incident: reportR, candidates: [issue18], manual: true)
-        var mergedWith18 = diskAfterA
-        try mergedWith18.mergeAtomicDelta(
-            from: sessionC,
-            loadedFromDisk: [reportR],
-            untracked: [],
-            loadedPrimariesFromDisk: [reportR: 17]
-        )
-        XCTAssertEqual(mergedWith18.reports.first(where: { $0.incident == reportR })?.issue?.number, 18)
-
-        // Positive control 2: explicit intentional relink of #17 via `relinkedIssues` succeeds.
-        var mergedRelink = diskAfterA
-        try mergedRelink.mergeAtomicDelta(
-            from: initial,
-            loadedFromDisk: [reportR],
-            untracked: [],
-            relinkedIssues: [reportR: 17],
-            loadedPrimariesFromDisk: [reportR: 17]
-        )
-        XCTAssertEqual(mergedRelink.reports.first(where: { $0.incident == reportR })?.issue?.number, 17)
-    }
 
     // MARK: - Q21-02: Follow must detect in-place rewrite even when file size increases
 
@@ -525,198 +429,9 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q21-07: Quick Look fallback window surfaces its own direct GitHub failures & timeouts
 
-    func testQ21_07_QuickLookFallbackWindowSurfacesDirectReportFailuresTimeoutsAndLocalRejections() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook, stage: "display")
-
-        var nextOutcome: SearchLaunchOutcome = .failed
-        var capturedDirectOpIDs: [UUID?] = []
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, finish in
-            if transport == .directGitHub {
-                capturedDirectOpIDs.append(IncidentFeedbackRequest.decode(data)?.operationID)
-            }
-            finish(nextOutcome)
-        }
-
-        // 1. Open fallback window via failed My Feedback handoff.
-        ErrorFeedback.openFollowUp(incident)
-        let win = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-        openedWindows.append(win)
-        XCTAssertFalse(win.hostHandoffRetryButtonForTesting.isHidden)
-
-        // 2. Choose Continue Without Attachment with unconfirmed timeout -> updates status to unconfirmed,
-        // hides stale My Feedback retry button, preserves edited notes & operationID on retry!
-        win.setIncludeDocumentForTesting(false)
-        win.notesTextForTesting = "User edited notes"
-        nextOutcome = .unconfirmedTimeout
-        win.clickSubmitForTesting()
-        let d1 = Date().addingTimeInterval(2.0)
-        while capturedDirectOpIDs.count < 1 && Date() < d1 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        XCTAssertTrue(win.hostHandoffRetryButtonForTesting.isHidden, "Direct submission failure must replace stale My Feedback retry button")
-        XCTAssertEqual(
-            win.statusTextForTesting,
-            ErrorFeedback.text("Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again.")
-        )
-        XCTAssertFalse(win.isFailureActionsHiddenForTesting)
-        XCTAssertEqual(win.notesTextForTesting, "User edited notes")
-
-        // Retry while unconfirmed -> reuses exact operationID; on definite failure shows failed message.
-        nextOutcome = .failed
-        win.clickSubmitForTesting()
-        let d2 = Date().addingTimeInterval(2.0)
-        while capturedDirectOpIDs.count < 2 && Date() < d2 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        XCTAssertEqual(capturedDirectOpIDs.count, 2)
-        XCTAssertNotNil(capturedDirectOpIDs[0])
-        XCTAssertEqual(capturedDirectOpIDs[0], capturedDirectOpIDs[1], "Retry after unconfirmed timeout must reuse operationID")
-        XCTAssertEqual(
-            win.statusTextForTesting,
-            ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown.")
-        )
-
-        // 3. Local validation rejection (notes > 8,000 UTF-8 bytes) also surfaces specific guidance without launching (Q25-13).
-        let callsBeforeOversized = capturedDirectOpIDs.count
-        win.notesTextForTesting = String(repeating: "a", count: 8200)
-        win.clickSubmitForTesting()
-        XCTAssertEqual(capturedDirectOpIDs.count, callsBeforeOversized, "Oversized notes must reject locally without XPC launch")
-        XCTAssertEqual(
-            win.statusTextForTesting,
-            ErrorFeedback.text("The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.")
-        )
-        XCTAssertFalse(win.isFailureActionsHiddenForTesting)
-    }
 
     // MARK: - Q21-08: Delayed Save Report must not overwrite a newer attachment deletion failure
 
-    func testQ21_08_DelayedSaveReportDoesNotOverwriteAttachmentDeletionError() async throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("q21-08", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        let incident = ErrorIncident(kind: .renderer, source: .app, stage: "display")
-        let draft = IncidentDraft(incident)
-        draft.notes = String(repeating: "n", count: 700) // triggers URL truncation -> exposes Save Report
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Sample\n",
-            sample: nil,
-            originalURL: nil,
-            provenance: "test",
-            displayName: "sample.md"
-        )
-        draft.includeDocument = true
-        let zipURL = try draft.prepareDocumentAttachment()
-        let zipSHA = try XCTUnwrap(draft.attachmentZipSHA256)
-
-        // Stage and upload a persisted attachment job so Delete Uploaded Attachment is active,
-        // then make DELETE fail so deletion shows retry guidance while Save Report is in flight.
-        let job = try await FeedbackAttachmentCoordinator.shared.prepare(
-            draft,
-            zip: zipURL,
-            expectedZipSHA256: zipSHA,
-            expectedRevocationGeneration: FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incident.id),
-            timeout: 5.0
-        )
-        let zipSize = try Data(contentsOf: zipURL).count
-        let receiptID = String(repeating: "a", count: 64)
-        let deleteToken = String(repeating: "b", count: 64)
-        let receiptJSON = """
-        {"schema_version":2,"id":"\(receiptID)","url":null,"size":\(zipSize),"sha256":"\(zipSHA)","delete_token":"\(deleteToken)","expires_at":4102444800,"visibility":"private"}
-        """
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [R21AttachmentURLProtocol.self]
-        R21AttachmentURLProtocol.handler = { req in
-            let url = req.url!
-            if req.httpMethod == "DELETE" {
-                throw URLError(.cannotConnectToHost)
-            }
-            if req.httpMethod == "GET" {
-                let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
-                return (resp, Data())
-            }
-            if req.httpMethod == "POST" {
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
-                return (resp, Data(receiptJSON.utf8))
-            }
-            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            return (resp, Data())
-        }
-        defer { R21AttachmentURLProtocol.handler = nil }
-        let uploadedClient = FeedbackAttachmentClient(configuration: config)
-        _ = try await FeedbackAttachmentCoordinator.shared.upload(
-            incident: incident.id,
-            expectedKey: job.key,
-            expectedSHA256: job.zipSHA256 ?? zipSHA,
-            sharePublic: false,
-            client: uploadedClient
-        )
-        draft.includeDocument = false
-
-        let win = await MainActor.run { () -> IncidentReportWindow in
-            let w = IncidentReportWindow(draft: draft)
-            self.openedWindows.append(w)
-            w.attachmentClient = { uploadedClient }
-            return w
-        }
-        let waitAsync: (TimeInterval, @MainActor @escaping () -> Bool) async -> Bool = { timeout, condition in
-            let deadline = Date().addingTimeInterval(timeout)
-            while Date() < deadline {
-                if await MainActor.run(body: condition) { return true }
-                try? await Task.sleep(nanoseconds: 20_000_000)
-            }
-            return await MainActor.run(body: condition)
-        }
-
-        let deleteShown = await waitAsync(3.0) { !win.isDeleteAttachmentHiddenForTesting }
-        XCTAssertTrue(deleteShown)
-
-        let dest1 = dir.appendingPathComponent("report-1.md")
-        let saveStarted = DispatchSemaphore(value: 0)
-        let releaseSave = DispatchSemaphore(value: 0)
-        await MainActor.run {
-            win.saveReportDestinationProviderForTesting = { dest1 }
-            win.saveReportFileWriterForTesting = { text, url in
-                saveStarted.signal()
-                _ = releaseSave.wait(timeout: .now() + 5.0)
-                try PrivateFileWriter.writeAtomic(Data(text.utf8), to: url)
-            }
-            win.saveReportForTesting()
-        }
-        XCTAssertEqual(saveStarted.wait(timeout: .now() + 3.0), .success)
-
-        // Trigger Delete Uploaded Attachment while Save Report is in flight -> deletion fails!
-        let deleteFailureText = ErrorFeedback.text("Could not delete attachment. Keep this window and retry.")
-        await MainActor.run {
-            win.clickDeleteForTesting()
-        }
-        let sawDeleteFailure = await waitAsync(5.0) { win.statusTextForTesting == deleteFailureText }
-        XCTAssertTrue(sawDeleteFailure, "Attachment deletion failure must be visible while Save Report is in flight")
-
-        // Release Save Report -> file writes cleanly, but deletion failure guidance MUST remain!
-        releaseSave.signal()
-        let wroteDest1 = await waitAsync(5.0) { FileManager.default.fileExists(atPath: dest1.path) }
-        XCTAssertTrue(wroteDest1)
-        try? await Task.sleep(nanoseconds: 150_000_000)
-        let statusAfterSave = await MainActor.run { win.statusTextForTesting }
-        XCTAssertEqual(
-            statusAfterSave,
-            deleteFailureText,
-            "Delayed Save Report success must not erase newer attachment deletion error guidance"
-        )
-
-        // Control: ordinary Save Report without intervening error displays "Report saved."
-        let dest2 = dir.appendingPathComponent("report-2.md")
-        await MainActor.run {
-            win.saveReportDestinationProviderForTesting = { dest2 }
-            win.saveReportFileWriterForTesting = { text, url in
-                try PrivateFileWriter.writeAtomic(Data(text.utf8), to: url)
-            }
-            win.saveReportForTesting()
-        }
-        let sawSaved = await waitAsync(5.0) { win.statusTextForTesting == ErrorFeedback.text("Report saved.") }
-        XCTAssertTrue(sawSaved)
-    }
 
     // MARK: - Q21-09: Shrinking a screen-filling non-fullscreen window saves the new size
 
@@ -766,43 +481,6 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q21-10: Oversized registration record is cleaned up as corrupt, not retried forever
 
-    func testQ21_10_OversizedRegistrationRecordIsCleanedUpWhileTransientReadErrorRemainsRetained() throws {
-        let now = Date()
-        let dir = isolation.rootDirectory.appendingPathComponent("q21-10", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-
-        let oversizedID = UUID()
-        let oversizedPath = dir.appendingPathComponent(PendingDirectFeedbackRegistration.prefix + oversizedID.uuidString + ".json")
-        try PrivateFileWriter.writeAtomic(Data(repeating: 0x20, count: PendingDirectFeedbackRegistration.maxBytes + 1), to: oversizedPath)
-
-        let validID = UUID()
-        let validReg = PendingDirectFeedbackRegistration(incidentID: validID, date: now, createdAt: now)
-        try validReg.persist(in: dir, now: now)
-
-        let batch = PendingDirectFeedbackRegistration.peekAll(in: dir, now: now)
-        XCTAssertFalse(batch.hadTransientFailure, "Confirmed over-limit record must not trigger infinite transient retry")
-        XCTAssertEqual(batch.records.map(\.incidentID), [validID])
-        XCTAssertFalse(FileManager.default.fileExists(atPath: oversizedPath.path), "Oversized corrupt record must be cleaned up")
-
-        // Verify slot capacity is recovered (49 more valid registrations can persist up to 50 total).
-        for _ in 0..<49 {
-            let extra = PendingDirectFeedbackRegistration(incidentID: UUID(), date: now, createdAt: now)
-            try extra.persist(in: dir, now: now)
-        }
-
-        // Control: genuine transient I/O error MUST still set hadTransientFailure and retain file on disk.
-        let ioDir = isolation.rootDirectory.appendingPathComponent("q21-10-io", isDirectory: true)
-        try FileManager.default.createDirectory(at: ioDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let transientID = UUID()
-        try PendingDirectFeedbackRegistration(incidentID: transientID, date: now, createdAt: now).persist(in: ioDir, now: now)
-        let transientPath = ioDir.appendingPathComponent(PendingDirectFeedbackRegistration.prefix + transientID.uuidString + ".json")
-        PendingDirectFeedbackRegistration.readFileDataForTesting = { _, _ in
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
-        }
-        let ioBatch = PendingDirectFeedbackRegistration.peekAll(in: ioDir, now: now)
-        XCTAssertTrue(ioBatch.hadTransientFailure)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: transientPath.path), "Transient I/O error must preserve marker for retry")
-    }
 
     // MARK: - Q21-11: TSV reproduction packages must not invent Markdown image references
 

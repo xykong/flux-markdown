@@ -51,11 +51,6 @@ final class Round42SharedAndQuickLookTests: XCTestCase {
         PrivateFileWriter.savePreservedConflictHookForTesting = nil
         PreviewFileReader.headChunkReaderForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.replacementConfirmationProviderForTesting = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
-        IncidentNotice.detachedSaveFailurePresenterForTesting = nil
         IncidentNotice.preservedConflictObserverForTesting = nil
         IncidentNotice.revealPreservedFileHandlerForTesting = nil
         ErrorFeedback.alertPresenterForTesting = nil
@@ -89,11 +84,6 @@ final class Round42SharedAndQuickLookTests: XCTestCase {
         PrivateFileWriter.savePreservedConflictHookForTesting = nil
         PreviewFileReader.headChunkReaderForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.replacementConfirmationProviderForTesting = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
-        IncidentNotice.detachedSaveFailurePresenterForTesting = nil
         IncidentNotice.preservedConflictObserverForTesting = nil
         IncidentNotice.revealPreservedFileHandlerForTesting = nil
         ErrorFeedback.alertPresenterForTesting = nil
@@ -406,111 +396,6 @@ final class Round42SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-05: Report save conflicts preserve competing file across ReportWindow, IncidentNotice fallback, and detached saves
 
-    @MainActor
-    func testF05_ReportSavesSurfacePreservedConflictRecoveryAcrossWindowFallbackAndDetachedPaths() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("f05")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        // 1. Live IncidentReportWindow path (hidden conflict fallback when rollback & sibling preservation fail)
-        let dest1 = dir.appendingPathComponent("report-window.md")
-        try "original-1".write(to: dest1, atomically: true, encoding: .utf8)
-        let competing1 = "COMPETING-USER-EDITS-WINDOW"
-        let rescue1 = dir.appendingPathComponent("rescued-window.md")
-
-        let inc1 = ErrorIncident(kind: .renderer, source: .app, phase: .failed, scope: UUID(), environment: [:], settings: [:])
-        let draft1 = IncidentDraft(inc1)
-        let rwin = IncidentReportWindow(draft: draft1)
-        openedReportWindows.append(rwin)
-        rwin.saveReportDestinationProviderForTesting = { dest1 }
-        rwin.replacementConfirmationProviderForTesting = { _, _ in true }
-        PrivateFileWriter.beforeReplaceExchangeHookForTesting = { url in
-            guard url.standardizedFileURL == dest1.standardizedFileURL else { return }
-            try? competing1.write(to: url, atomically: true, encoding: .utf8)
-        }
-        PrivateFileWriter.rollbackSwapHookForTesting = { _, _ in EIO }
-        PrivateFileWriter.preserveDisplacedHookForTesting = { _, _ in false }
-
-        var windowCaptured: (url: URL, hidden: Bool, title: String, action: () -> Void)?
-        rwin.preservedConflictObserverForTesting = { url, hidden, title, action in
-            windowCaptured = (url, hidden, title, action)
-        }
-        rwin.saveReportForTesting()
-        XCTAssertTrue(waitUntil { windowCaptured != nil }, "Report window must surface preserved conflict recovery")
-        let capturedWin = try XCTUnwrap(windowCaptured)
-        XCTAssertEqual(capturedWin.hidden, true)
-        XCTAssertEqual(capturedWin.title, "Save Preserved Copy…")
-
-        let rescue1Recovery = IncidentNotice.makePreservedConflictRecovery(
-            preservedURL: capturedWin.url,
-            isHidden: true,
-            destinationProvider: { rescue1 }
-        )
-        rescue1Recovery.action()
-        XCTAssertTrue(waitUntil { FileManager.default.fileExists(atPath: rescue1.path) })
-        XCTAssertEqual(try String(contentsOf: rescue1, encoding: .utf8), competing1)
-
-        // 2. Fallback IncidentNotice path
-        let dest2 = dir.appendingPathComponent("report-fallback.md")
-        try "original-2".write(to: dest2, atomically: true, encoding: .utf8)
-        let competing2 = "COMPETING-USER-EDITS-FALLBACK"
-        let rescue2 = dir.appendingPathComponent("rescued-fallback.md")
-
-        let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
-        IncidentNotice.copyReportWriter = { _ in false }
-        var provideDest2First = true
-        IncidentNotice.saveReportDestinationProvider = {
-            if provideDest2First {
-                provideDest2First = false
-                return dest2
-            }
-            return rescue2
-        }
-        IncidentNotice.replacementConfirmationProviderForTesting = { _, _ in true }
-        PrivateFileWriter.beforeReplaceExchangeHookForTesting = { url in
-            guard url.standardizedFileURL == dest2.standardizedFileURL else { return }
-            try? competing2.write(to: url, atomically: true, encoding: .utf8)
-        }
-        var fallbackCaptured: (url: URL, hidden: Bool, title: String, action: () -> Void)?
-        IncidentNotice.preservedConflictObserverForTesting = { url, hidden, title, action in
-            fallbackCaptured = (url, hidden, title, action)
-        }
-        IncidentNotice.fallback(in: hostView, draft: IncidentDraft(inc1))
-        let notice = try XCTUnwrap(hostView.subviews.compactMap { $0 as? IncidentNotice }.first)
-        notice.performPrimaryRecoveryForTesting() // Copy fails -> exposes Save Report… button
-        let saveBtn = try XCTUnwrap(
-            notice.contentStackForTesting.arrangedSubviews
-                .compactMap { $0 as? NSStackView }
-                .flatMap { $0.arrangedSubviews }
-                .compactMap { $0 as? NSButton }
-                .first { $0.title == ErrorFeedback.text("Save Report…") }
-        )
-        saveBtn.performClick(nil)
-        XCTAssertTrue(waitUntil { fallbackCaptured != nil }, "Fallback notice must surface preserved conflict recovery")
-        XCTAssertEqual(notice.preservedConflictTitleKeyForTesting, "Save Preserved Copy…")
-        fallbackCaptured?.action()
-        XCTAssertTrue(waitUntil { FileManager.default.fileExists(atPath: rescue2.path) })
-        XCTAssertEqual(try String(contentsOf: rescue2, encoding: .utf8), competing2)
-
-        // 3. Detached report save failure path
-        let hiddenDetached = dir.appendingPathComponent(".flux-detached-hidden.tmp")
-        let competing3 = "COMPETING-USER-EDITS-DETACHED"
-        let rescue3 = dir.appendingPathComponent("rescued-detached.md")
-        try competing3.write(to: hiddenDetached, atomically: true, encoding: .utf8)
-        var detachedAction: (() -> Void)?
-        IncidentNotice.preservedConflictObserverForTesting = nil
-        IncidentNotice.presentDetachedSaveReportFailure(
-            draft: IncidentDraft(inc1),
-            reportText: "My Report",
-            destination: dir.appendingPathComponent("detached.md"),
-            error: DestinationPublicationError.destinationChangedPreservingFile(hiddenDetached, isHiddenStaging: true),
-            destinationProvider: { rescue3 },
-            detachedPresenterOverride: { _, _, _, _, action in detachedAction = action }
-        )
-        XCTAssertNotNil(detachedAction)
-        detachedAction?()
-        XCTAssertTrue(waitUntil { FileManager.default.fileExists(atPath: rescue3.path) })
-        XCTAssertEqual(try String(contentsOf: rescue3, encoding: .utf8), competing3)
-    }
 
     // MARK: - F-06: Preserved conflict rescue streams off-main without blocking AppKit and preserves source on failure
 
@@ -1211,82 +1096,9 @@ final class Round42SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-18: Third distinct issue association rejects with conflictChanged instead of silently dropping B
 
-    func testF18_ThirdDistinctIssueAssociationRejectsWithConflictChangedPreservingLockedPair() throws {
-        let incidentID = UUID()
-        let created = Date(timeIntervalSince1970: 1000)
-        let issueA = FeedbackIssue(number: 101, title: "A", body: "", author: "Alice", createdAt: created)
-        let issueB = FeedbackIssue(number: 202, title: "B", body: "", author: "Alice", createdAt: created)
-        let issueC = FeedbackIssue(number: 303, title: "C", body: "", author: "Alice", createdAt: created)
-
-        let unlinkedReport = FeedbackTrackedReport(incident: incidentID, date: created, issue: nil)
-        var diskState = FeedbackFollowUpState(reports: [unlinkedReport])
-
-        // Session 1 associates A (#101)
-        let sessionA = FeedbackFollowUpState(reports: [FeedbackTrackedReport(incident: incidentID, date: created, issue: issueA)])
-        try diskState.mergeAtomicDelta(from: sessionA, loadedFromDisk: [incidentID], untracked: [])
-        XCTAssertEqual(diskState.reports.first?.issue?.number, 101)
-
-        // Session 2 associates B (#202) -> creates unresolved conflict (primary 101, conflict 202)
-        let sessionB = FeedbackFollowUpState(reports: [FeedbackTrackedReport(incident: incidentID, date: created, issue: issueB)])
-        try diskState.mergeAtomicDelta(from: sessionB, loadedFromDisk: [incidentID], untracked: [])
-        XCTAssertEqual(diskState.reports.first?.issue?.number, 101)
-        XCTAssertEqual(diskState.reports.first?.conflictingIssue?.number, 202)
-
-        // Session 3 associates C (#303) from unlinked baseline -> MUST throw conflictChanged and keep (101, 202)!
-        let sessionC = FeedbackFollowUpState(reports: [FeedbackTrackedReport(incident: incidentID, date: created, issue: issueC)])
-        var threwConflictChanged = false
-        do {
-            try diskState.mergeAtomicDelta(from: sessionC, loadedFromDisk: [incidentID], untracked: [])
-        } catch FeedbackStateError.conflictChanged(let failedID, let latestDisk) {
-            threwConflictChanged = (failedID == incidentID
-                && latestDisk.reports.first?.issue?.number == 101
-                && latestDisk.reports.first?.conflictingIssue?.number == 202)
-        }
-        XCTAssertTrue(threwConflictChanged,
-                      "Third distinct candidate C must throw conflictChanged instead of overwriting unresolved conflict B")
-        XCTAssertEqual(diskState.reports.first?.issue?.number, 101)
-        XCTAssertEqual(diskState.reports.first?.conflictingIssue?.number, 202)
-        _ = sessionA
-    }
 
     // MARK: - F-19: Unread self-reply is purged when unknown author resolves to issue author; third-party author updates across reload
 
-    func testF19_ReconcilingUnknownReplyAuthorPurgesSelfReplyAndUpdatesThirdPartyAcrossReload() throws {
-        let incidentID = UUID()
-        let created = Date(timeIntervalSince1970: 1000)
-        let issue = FeedbackIssue(number: 55, title: "Issue 55", body: "", author: "Alice", createdAt: created)
-        var state = FeedbackFollowUpState(reports: [FeedbackTrackedReport(incident: incidentID, date: created, issue: issue)])
-
-        // Poll 1: comments 10 and 20 arrive with empty author login -> retained as unread.
-        let c10Unknown = FeedbackReply(id: 10, author: "", body: "Alice self comment", createdAt: Date(timeIntervalSince1970: 1100))
-        let c20Unknown = FeedbackReply(id: 20, author: "", body: "Bob maintainer comment", createdAt: Date(timeIntervalSince1970: 1200))
-        state.merge(number: 55, replies: [c10Unknown, c20Unknown])
-        XCTAssertEqual(state.reports[0].replies.map(\.id), [10, 20])
-        let staleDiskSnapshot = state
-
-        // Poll 2: GitHub returns corrected authors (10 -> "alice" self-reply, 20 -> "Bob" third-party)!
-        let c10Self = FeedbackReply(id: 10, author: "alice", body: "Alice self comment", createdAt: Date(timeIntervalSince1970: 1100))
-        let c20Bob = FeedbackReply(id: 20, author: "Bob", body: "Bob maintainer comment", createdAt: Date(timeIntervalSince1970: 1200))
-        state.merge(number: 55, replies: [c10Self, c20Bob])
-        XCTAssertEqual(state.reports[0].replies.map(\.id), [20],
-                       "Comment 10 identified as issue author Alice must be purged instead of staying unread")
-        XCTAssertEqual(state.reports[0].replies.first?.author, "Bob",
-                       "Third-party reply author must update from empty to Bob")
-
-        // Round-trip through JSON encoding and atomic merge against stale disk snapshot containing unknown c10!
-        var diskAfterMerge = staleDiskSnapshot
-        try diskAfterMerge.mergeAtomicDelta(
-            from: state,
-            loadedFromDisk: [incidentID],
-            untracked: [],
-            loadedPrimariesFromDisk: [incidentID: 55]
-        )
-        let encoded = try JSONEncoder().encode(diskAfterMerge)
-        let reloaded = try JSONDecoder().decode(FeedbackFollowUpState.self, from: encoded)
-        XCTAssertEqual(reloaded.reports[0].replies.map(\.id), [20],
-                       "Purged self-reply must stay purged after atomic disk merge and JSON reload")
-        XCTAssertEqual(reloaded.reports[0].replies.first?.author, "Bob")
-    }
 
     // MARK: - F-20: Unconfirmed timeouts announce unconfirmed titles, accessibility labels, and timeout phase in all 6 locales
 

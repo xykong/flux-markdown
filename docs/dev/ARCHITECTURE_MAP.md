@@ -7,7 +7,7 @@
 | --- | --- | --- | --- |
 | `Markdown` (`FluxMarkdown.app`) | Host App (SwiftUI + AppKit) | **Off** (local files, CLI PDF, Sparkle 2.9.3) | `Sources/Markdown/`, `Sources/Shared/`, `web-renderer/dist` |
 | `MarkdownPreview` (`.appex`) | Quick Look Extension (AppKit) | **On** (user-selected read-only + scoped exceptions) | `Sources/MarkdownPreview/`, `Sources/Shared/`, `web-renderer/dist` (host-only Typst WASM/fonts stripped in pure-shell post-build phase) |
-| `SearchLauncher` (`.xpc`) | XPC Broker | **On** (auditToken-authenticated QuickLook → Host handoffs) | `Sources/SearchLauncher/`, 9 files from `Sources/Shared/` |
+| `SearchLauncher` (`.xpc`) | XPC Broker | **On** (auditToken-authenticated QuickLook → Host handoffs) | `Sources/SearchLauncher/`, 10 files from `Sources/Shared/` |
 | `QuickLookShortcutProbe` | Standalone Helper | Ad-hoc | `Sources/ShortcutProbe/`, `Sources/Shared/QuickLookShortcutIdentity.swift` |
 | `MarkdownTests` | Hostless XCTest Bundle | N/A | `Tests/MarkdownTests/`, Host + Preview + Shared sources |
 | `web-renderer` | Vite 7 + Strict TS 5.9 Engine | Runs inside `WKWebView` | `web-renderer/src/` (built to `web-renderer/dist/`) |

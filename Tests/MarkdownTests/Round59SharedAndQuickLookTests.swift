@@ -116,7 +116,6 @@ final class Round59SharedAndQuickLookTests: XCTestCase {
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
         RecentDocumentHistory.moveProbeTimeoutForTesting = nil
         LocalizationManager.appleLanguagesReaderForTesting = nil
-        ErrorFeedback.resetCachedQuickLookProbeResultForTesting()
         FeedbackAttachmentJob.directoryOverride = nil
         Round59MockUploadProtocol.lock.lock()
         Round59MockUploadProtocol.handler = nil
@@ -512,70 +511,6 @@ final class Round59SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-F07 (P1): Failed attachment journal durability barrier aborts before POST starts
 
-    func testQ59_07_FailedAttachmentJournalDurabilityBarrierPreventsPOST() async throws {
-        let rootDir = try XCTUnwrap(isolation).rootDirectory
-        let uploadsDir = rootDir.appendingPathComponent("q07-uploads", isDirectory: true)
-        try FileManager.default.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = uploadsDir
-
-        let incident = ErrorFeedback.capture(.renderer, stage: "q07-durable")
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Durable Test\n",
-            sample: nil,
-            originalURL: nil,
-            provenance: "test",
-            displayName: "doc.md"
-        )
-        draft.includeDocument = true
-        let zipURL = try draft.prepareDocumentAttachment()
-        let zipBytes = try Data(contentsOf: zipURL)
-        let zipSHA = FeedbackAttachmentClient.digest(zipBytes)
-
-        let revGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incident.id)
-        let prepared = try await FeedbackAttachmentCoordinator.shared.prepare(
-            draft,
-            zip: zipURL,
-            expectedZipSHA256: zipSHA,
-            expectedRevocationGeneration: revGen
-        )
-
-        var postCount = 0
-        Round59MockUploadProtocol.lock.lock()
-        Round59MockUploadProtocol.handler = { req in
-            if req.httpMethod == "POST" {
-                postCount += 1
-            }
-            let resp = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
-            return (resp, Data())
-        }
-        Round59MockUploadProtocol.lock.unlock()
-
-        PrivateFileWriter.durableDirSyncHookForTesting = { _ in
-            errno = EIO
-            return -1
-        }
-        defer { PrivateFileWriter.durableDirSyncHookForTesting = nil }
-
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [Round59MockUploadProtocol.self]
-        let client = FeedbackAttachmentClient(configuration: cfg)
-
-        do {
-            _ = try await FeedbackAttachmentCoordinator.shared.upload(
-                incident: incident.id,
-                expectedKey: prepared.key,
-                expectedSHA256: zipSHA,
-                sharePublic: false,
-                client: client
-            )
-            XCTFail("Upload must fail when pre-POST journal durability sync fails")
-        } catch {
-            // Expected durability failure before POST.
-        }
-        XCTAssertEqual(postCount, 0, "POST must NEVER start when pre-POST journal durability barrier fails")
-        XCTAssertNoThrow(try FeedbackAttachmentJob.loadMetadata(incident.id))
-    }
 
     // MARK: - Q-F08 (P2): Automatic post-render save does not mark interaction or overwrite hydrated state
 
@@ -1289,33 +1224,6 @@ final class Round59SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-F19 (P2): Cached image-error capture never reads probe defaults synchronously on main
 
-    @MainActor
-    func testQ59_19_CachedImageCaptureNeverReadsProbeDefaultsSynchronouslyOnMain() {
-        let spy = Round59SpyDefaults()
-        spy.set("rendered", forKey: "quickLookLastProbeResult")
-        let prevProvider = ErrorFeedback.probeDefaultsProvider
-        ErrorFeedback.probeDefaultsProvider = { spy }
-        ErrorFeedback.resetCachedQuickLookProbeResultForTesting()
-        defer {
-            ErrorFeedback.probeDefaultsProvider = prevProvider
-            ErrorFeedback.resetCachedQuickLookProbeResultForTesting()
-        }
-
-        let beforeHydration = ErrorFeedback.capture(.images, stage: "q19-before", useCachedPreferences: true)
-        XCTAssertTrue(spy.mainThreadStringLookups.isEmpty,
-                      "Cached image-error capture must NEVER read probe defaults synchronously on main thread")
-        XCTAssertTrue(beforeHydration.isValid)
-        XCTAssertTrue(beforeHydration.previewTest == "unavailable" || beforeHydration.previewTest == "rendered")
-
-        for outcome in ["rendered", "unconfirmed", "evidence-unavailable", "setup-failed"] {
-            ErrorFeedback.updateCachedQuickLookProbeResult(outcome)
-            let captured = ErrorFeedback.capture(.images, stage: "q19-\(outcome)", useCachedPreferences: true)
-            XCTAssertEqual(captured.previewTest, outcome)
-            XCTAssertTrue(captured.isValid)
-        }
-        XCTAssertTrue(spy.mainThreadStringLookups.isEmpty,
-                      "Cached captures must never perform main-thread UserDefaults lookups")
-    }
 
     // MARK: - Q-F20 (P2): Failed post-commit staging unlink is tracked and cleaned up safely on retry
 

@@ -47,15 +47,8 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r20-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        PendingDirectFeedbackRegistration.readFileDataForTesting = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: PreviewViewController.self) }
         LocalizationManager.bootstrapInProcess(initialPreference: "en")
@@ -66,15 +59,8 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
             win.window?.close()
         }
         openedWindows.removeAll()
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        PendingDirectFeedbackRegistration.readFileDataForTesting = nil
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
             LocalizationManager.apply(languageCode: "en")
@@ -138,184 +124,9 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q20-01: Copy and Save must never reference a superseded upload after diagnostics/notes edits
 
-    func testQ20_01_SupersededUploadReceiptIsInvalidatedOnDiagnosticsOrNotesChangeWhileRemainingDeletable() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("q20-01", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let docURL = dir.appendingPathComponent("sample.md")
-        try "# Sample Document\n".write(to: docURL, atomically: true, encoding: .utf8)
-
-        for sharePublic in [false, true] {
-            let incident = ErrorIncident(kind: .renderer, source: .app, stage: "display")
-            let draft = IncidentDraft(incident)
-            draft.includeDiagnostics = true
-            draft.includeDocument = true
-            draft.shareAttachment = sharePublic
-            draft.notes = "Initial notes"
-            draft.materialContext = FeedbackMaterialContext(
-                document: "# Sample Document\n",
-                sample: nil,
-                originalURL: docURL,
-                provenance: "test",
-                displayName: "sample.md"
-            )
-
-            let win = IncidentReportWindow(draft: draft)
-            openedWindows.append(win)
-            XCTAssertTrue(waitUntil(timeout: 5.0) { !win.isPreparingForTesting && win.isRevealEnabledForTesting })
-
-            // Simulate confirmed upload of archive A followed by failed browser launch.
-            let uploadedFP = try XCTUnwrap(draft.attachmentFingerprint)
-            let uploadedURL = "https://t.xykong.cc/a/public-archive-A"
-            let uploadedRef = "FM-" + String(repeating: "a", count: 64)
-            draft.preparedAttachmentJobKey = "job-key-archive-A"
-            draft.uploadedAttachmentFingerprint = uploadedFP
-            draft.uploadedAttachmentVisibility = sharePublic ? "public" : "private"
-            if sharePublic {
-                draft.uploadedAttachment = URL(string: uploadedURL)
-                draft.uploadedAttachmentReference = nil
-            } else {
-                draft.uploadedAttachment = nil
-                draft.uploadedAttachmentReference = uploadedRef
-            }
-            win.updateStatus(failed: true)
-
-            let expectedToken = sharePublic ? uploadedURL : uploadedRef
-            XCTAssertTrue(draft.finalReportText.contains(expectedToken), "Matching confirmed package must emit its reference (sharePublic=\(sharePublic))")
-
-            // 1. Toggle diagnostics OFF -> generates local ZIP B without diagnostics.
-            win.setIncludeDiagnosticsForTesting(false)
-            XCTAssertTrue(waitUntil(timeout: 5.0) { !win.isPreparingForTesting && win.isRevealEnabledForTesting })
-
-            var copiedText: String?
-            win.copyToPasteboard = { text in
-                copiedText = text
-                return true
-            }
-            win.clickCopyReportForTesting()
-            let copiedAfterToggle = try XCTUnwrap(copiedText)
-            XCTAssertFalse(copiedAfterToggle.contains(expectedToken), "Copied report after unchecking diagnostics must not point to superseded upload A (sharePublic=\(sharePublic))")
-            XCTAssertFalse(copiedAfterToggle.contains("## Diagnostics"), "Copied report must exclude diagnostics")
-
-            let saveDest1 = dir.appendingPathComponent("saved-toggle-\(sharePublic).md")
-            win.saveReportDestinationProviderForTesting = { saveDest1 }
-            win.saveReportForTesting()
-            XCTAssertTrue(waitUntil(timeout: 5.0) { FileManager.default.fileExists(atPath: saveDest1.path) })
-            let savedAfterToggle = try String(contentsOf: saveDest1, encoding: .utf8)
-            XCTAssertFalse(savedAfterToggle.contains(expectedToken), "Saved report after unchecking diagnostics must not point to superseded upload A (sharePublic=\(sharePublic))")
-            XCTAssertEqual(draft.preparedAttachmentJobKey, "job-key-archive-A", "Previous uploaded job key must stay preserved for deletion")
-
-            // 2. Re-enable diagnostics, simulate confirmed upload of B, then edit included notes -> must invalidate B!
-            win.setIncludeDiagnosticsForTesting(true)
-            XCTAssertTrue(waitUntil(timeout: 5.0) { !win.isPreparingForTesting && win.isRevealEnabledForTesting })
-            let fpB = try XCTUnwrap(draft.attachmentFingerprint)
-            let tokenB = sharePublic ? "https://t.xykong.cc/a/public-archive-B" : ("FM-" + String(repeating: "b", count: 64))
-            draft.preparedAttachmentJobKey = "job-key-archive-B"
-            draft.uploadedAttachmentFingerprint = fpB
-            draft.uploadedAttachmentVisibility = sharePublic ? "public" : "private"
-            if sharePublic {
-                draft.uploadedAttachment = URL(string: tokenB)
-                draft.uploadedAttachmentReference = nil
-            } else {
-                draft.uploadedAttachment = nil
-                draft.uploadedAttachmentReference = tokenB
-            }
-            XCTAssertTrue(draft.finalReportText.contains(tokenB))
-
-            win.simulateNotesEditForTesting("Edited notes after upload B")
-            XCTAssertTrue(waitUntil(timeout: 5.0) { !win.isPreparingForTesting && win.isRevealEnabledForTesting })
-
-            copiedText = nil
-            win.clickCopyReportForTesting()
-            let copiedAfterNotes = try XCTUnwrap(copiedText)
-            XCTAssertFalse(copiedAfterNotes.contains(tokenB), "Copied report after editing included notes must not reference superseded upload B")
-            XCTAssertTrue(copiedAfterNotes.contains("Edited notes after upload B"))
-
-            let saveDest2 = dir.appendingPathComponent("saved-notes-\(sharePublic).md")
-            win.saveReportDestinationProviderForTesting = { saveDest2 }
-            win.saveReportForTesting()
-            XCTAssertTrue(waitUntil(timeout: 5.0) { FileManager.default.fileExists(atPath: saveDest2.path) })
-            let savedAfterNotes = try String(contentsOf: saveDest2, encoding: .utf8)
-            XCTAssertFalse(savedAfterNotes.contains(tokenB), "Saved report after editing included notes must not reference superseded upload B")
-            XCTAssertEqual(draft.preparedAttachmentJobKey, "job-key-archive-B", "Previous uploaded job key must stay preserved for deletion after notes edit")
-        }
-    }
 
     // MARK: - Q20-02: Compaction preserves exact acknowledgements across gaps without hiding unread replies
 
-    func testQ20_02_PhaseTwoCompactionNeverSynthesizesWatermarkOverUnreadGaps() throws {
-        let now = Date()
-        let issueNumber = 55
-        let incidentID = UUID()
-        let issue = FeedbackIssue(
-            number: issueNumber,
-            title: "Test issue",
-            body: "Incident: \(incidentID.uuidString)",
-            author: "reporter",
-            createdAt: now.addingTimeInterval(-120)
-        )
-
-        var stateA = FeedbackFollowUpState()
-        stateA.register(incident: incidentID, date: now.addingTimeInterval(-120))
-        try stateA.associate(incident: incidentID, candidates: [issue], compact: false)
-        stateA.merge(number: issueNumber, replies: [
-            FeedbackReply(
-                id: 101,
-                author: "maintainer",
-                body: String(repeating: "Acknowledged reply 101 payload. ", count: 16),
-                createdAt: now.addingTimeInterval(-60)
-            )
-        ], compact: false)
-        let item101 = try XCTUnwrap(stateA.unread.first(where: { $0.reply.id == 101 }))
-        XCTAssertTrue(stateA.activate(item101, open: { _ in true }, compact: false))
-
-        // Force Phase 2 compaction with a tight byte budget so reply 101's struct is dropped.
-        let encodedA = try stateA.compactForStorageAndEncode(maxBytes: 260)
-        let compactedA = try JSONDecoder().decode(FeedbackFollowUpState.self, from: encodedA)
-        let compactedRecA = try XCTUnwrap(compactedA.reports.first)
-        XCTAssertTrue(compactedRecA.replies.isEmpty, "Phase 2 compaction should drop acknowledged reply structs under tight budget")
-        XCTAssertTrue(compactedRecA.acknowledged.contains(101), "Exact acknowledged ID 101 must be retained")
-        XCTAssertNil(compactedRecA.acknowledgedThroughID, "Phase 2 must not synthesize an upper-bound watermark over unobserved lower IDs")
-
-        var stateB = FeedbackFollowUpState()
-        stateB.register(incident: incidentID, date: now.addingTimeInterval(-120))
-        try stateB.associate(incident: incidentID, candidates: [issue], compact: false)
-        stateB.merge(number: issueNumber, replies: [
-            FeedbackReply(
-                id: 100,
-                author: "maintainer",
-                body: "Unread reply 100",
-                createdAt: now.addingTimeInterval(-90)
-            ),
-            FeedbackReply(
-                id: 101,
-                author: "maintainer",
-                body: "Reply 101",
-                createdAt: now.addingTimeInterval(-60)
-            )
-        ], compact: false)
-
-        // Merge both directions, round-trip through JSON, and verify ONLY 100 is unread while 101 stays read!
-        var mergedAB = stateB
-        mergedAB.mergeRecoveredDiskHistory(compactedA, compact: false)
-        var mergedBA = compactedA
-        mergedBA.mergeRecoveredDiskHistory(stateB, compact: false)
-
-        for merged in [mergedAB, mergedBA] {
-            let encoded = try JSONEncoder().encode(merged)
-            let restored = try JSONDecoder().decode(FeedbackFollowUpState.self, from: encoded)
-            let rec = try XCTUnwrap(restored.reports.first)
-            XCTAssertEqual(restored.unread.map(\.reply.id), [100], "Unread reply 100 must survive compaction & merge in either direction")
-            XCTAssertTrue(rec.isAcknowledged(101), "Reply 101 must remain acknowledged")
-            XCTAssertFalse(rec.isAcknowledged(100), "Reply 100 must remain unacknowledged")
-
-            // Repeatedly merging 101 back must keep 101 read and 100 unread.
-            var remerged = restored
-            remerged.merge(number: issueNumber, replies: [
-                FeedbackReply(id: 101, author: "maintainer", body: "Reply 101", createdAt: now.addingTimeInterval(-60))
-            ], compact: false)
-            XCTAssertEqual(remerged.unread.map(\.reply.id), [100])
-        }
-    }
 
     // MARK: - Q20-03: Stopping Follow (and restarting before slot release) waits cleanly without false ETIMEDOUT
 
@@ -808,106 +619,6 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q20-08: Unconfirmed and failed Quick Look host handoffs present honest host actions & retain operationID
 
-    func testQ20_08_QuickLookHostHandoffsDistinguishConfirmedUnconfirmedAndFailedOutcomes() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        ErrorFeedback.confirmPrepareMaterialsForTesting = { true }
-
-        // 1. Host materials: .unconfirmedTimeout -> honest unconfirmed message, host retry button, same operationID, late .confirmed clears failure.
-        let matIncident = ErrorIncident(kind: .renderer, source: .quicklook, stage: "display")
-        let matDraft = IncidentDraft(matIncident)
-        matDraft.notes = "Material notes"
-        matDraft.materialContext = FeedbackMaterialContext(document: nil, sample: "# snippet", originalURL: nil, provenance: "test", mode: "sample")
-
-        var matOpIDs: [UUID?] = []
-        var matNextOutcome: SearchLaunchOutcome = .unconfirmedTimeout
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, finish in
-            XCTAssertEqual(transport, .hostMaterials)
-            let req = IncidentFeedbackRequest.decode(data)
-            matOpIDs.append(req?.operationID)
-            finish(matNextOutcome)
-        }
-
-        ErrorFeedback.prepareMaterials(matDraft)
-        let matWindow = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: matIncident.id))
-        openedWindows.append(matWindow)
-        XCTAssertFalse(matWindow.hostHandoffRetryButtonForTesting.isHidden)
-        XCTAssertEqual(matWindow.hostHandoffRetryButtonForTesting.title, ErrorFeedback.text("Continue in FluxMarkdown"))
-        XCTAssertEqual(
-            matWindow.statusTextForTesting,
-            ErrorFeedback.text("FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report.")
-        )
-        XCTAssertNotEqual(
-            matWindow.statusTextForTesting,
-            ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
-        )
-        XCTAssertEqual(matDraft.materialContext?.sample, "# snippet")
-
-        // Retry while unconfirmed -> MUST reuse exact same operationID and clear host failure when late host confirms!
-        matNextOutcome = .confirmed
-        matWindow.clickHostHandoffRetryForTesting()
-        XCTAssertEqual(matOpIDs.count, 2)
-        XCTAssertNotNil(matOpIDs[0])
-        XCTAssertEqual(matOpIDs[0], matOpIDs[1], "Retry after unconfirmed host materials handoff must reuse operationID")
-        XCTAssertTrue(matWindow.hostHandoffRetryButtonForTesting.isHidden, "Confirmed host handoff must clear host failure banner")
-
-        // Definitive .failed -> honest failed message and clears operationID so next attempt gets fresh ID.
-        matNextOutcome = .failed
-        ErrorFeedback.prepareMaterials(matDraft, skipConfirmation: true)
-        XCTAssertFalse(matWindow.hostHandoffRetryButtonForTesting.isHidden)
-        XCTAssertEqual(
-            matWindow.statusTextForTesting,
-            ErrorFeedback.text("FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again.")
-        )
-        matNextOutcome = .confirmed
-        matWindow.clickHostHandoffRetryForTesting()
-        XCTAssertEqual(matOpIDs.count, 4)
-        XCTAssertNotEqual(matOpIDs[2], matOpIDs[3], "Retry after definitive failure must mint a fresh operationID")
-
-        // 2. Host follow-up: .unconfirmedTimeout -> honest unconfirmed message, "Open My Feedback" retry button, same operationID!
-        let fuIncident = ErrorIncident(kind: .renderer, source: .quicklook, stage: "display")
-        var fuOpIDs: [UUID?] = []
-        var fuNextOutcome: SearchLaunchOutcome = .unconfirmedTimeout
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, finish in
-            XCTAssertEqual(transport, .hostFollowUp)
-            let req = IncidentFeedbackRequest.decode(data)
-            fuOpIDs.append(req?.operationID)
-            finish(fuNextOutcome)
-        }
-        ErrorFeedback.openFollowUp(fuIncident)
-        let fuWindow = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: fuIncident.id))
-        openedWindows.append(fuWindow)
-        XCTAssertFalse(fuWindow.hostHandoffRetryButtonForTesting.isHidden)
-        XCTAssertEqual(fuWindow.hostHandoffRetryButtonForTesting.title, ErrorFeedback.text("Open My Feedback"))
-        XCTAssertEqual(
-            fuWindow.statusTextForTesting,
-            ErrorFeedback.text("FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request.")
-        )
-
-        fuNextOutcome = .confirmed
-        fuWindow.clickHostHandoffRetryForTesting()
-        XCTAssertEqual(fuOpIDs.count, 2)
-        XCTAssertNotNil(fuOpIDs[0])
-        XCTAssertEqual(fuOpIDs[0], fuOpIDs[1], "Retry after unconfirmed follow-up handoff must reuse operationID")
-        XCTAssertTrue(fuWindow.hostHandoffRetryButtonForTesting.isHidden)
-
-        // 3. Verify localized strings exist in all 6 locales.
-        let keys = [
-            "FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report.",
-            "FluxMarkdown could not be opened to attach materials. Copy or save this report, or try opening FluxMarkdown again.",
-            "FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request.",
-            "FluxMarkdown could not be opened to show My Feedback. Try opening My Feedback again, or open FluxMarkdown directly.",
-        ]
-        for lang in ["en", "zh-Hans", "de", "es", "fr", "ar"] {
-            LocalizationManager.apply(languageCode: lang)
-            for key in keys {
-                let localized = ErrorFeedback.text(key)
-                XCTAssertFalse(localized.isEmpty, "Missing localization in \(lang) for \(key)")
-                if lang != "en" {
-                    XCTAssertNotEqual(localized, key, "Expected translated string in \(lang) for \(key)")
-                }
-            }
-        }
-    }
 
     // MARK: - Q20-09: Stopped and timed-out queued reads are evicted from pendingPhysicalReads immediately
 
@@ -1150,104 +861,9 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q20-13: Delayed Save Report success must not overwrite a more recent Copy failure
 
-    func testQ20_13_LateSaveReportSuccessPreservesMoreRecentCopyFailure() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("q20-13", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        let incident = ErrorIncident(kind: .renderer, source: .app, stage: "display")
-        let draft = IncidentDraft(incident)
-        draft.notes = "Report body for copy/save race"
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        win.updateStatus(failed: true)
-
-        let dest1 = dir.appendingPathComponent("saved-1.md")
-        let writeStarted = expectation(description: "save writer entered")
-        let releaseWrite = DispatchSemaphore(value: 0)
-        win.saveReportDestinationProviderForTesting = { dest1 }
-        win.saveReportFileWriterForTesting = { text, url in
-            writeStarted.fulfill()
-            _ = releaseWrite.wait(timeout: .now() + 5.0)
-            try PrivateFileWriter.writeAtomic(Data(text.utf8), to: url)
-        }
-        win.saveReportForTesting()
-        wait(for: [writeStarted], timeout: 5.0)
-
-        // While Save is in flight, Copy Report fails!
-        win.copyToPasteboard = { _ in false }
-        win.clickCopyReportForTesting()
-        let copyFailureMsg = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
-        XCTAssertEqual(win.statusTextForTesting, copyFailureMsg)
-
-        // Let Save finish successfully -> file is written, but Copy failure status MUST remain visible!
-        releaseWrite.signal()
-        XCTAssertTrue(waitUntil(timeout: 5.0) { FileManager.default.fileExists(atPath: dest1.path) })
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-        XCTAssertEqual(win.statusTextForTesting, copyFailureMsg,
-                       "Late Save Report success must not overwrite a more recent Copy Report failure")
-
-        // Control: Save Report without any intervening error displays "Report saved."
-        let dest2 = dir.appendingPathComponent("saved-2.md")
-        win.saveReportDestinationProviderForTesting = { dest2 }
-        win.saveReportFileWriterForTesting = { text, url in
-            try PrivateFileWriter.writeAtomic(Data(text.utf8), to: url)
-        }
-        win.saveReportForTesting()
-        XCTAssertTrue(waitUntil(timeout: 5.0) {
-            win.statusTextForTesting == ErrorFeedback.text("Report saved.")
-        }, "Uncontested Save Report must show saved confirmation")
-    }
 
     // MARK: - Q20-14: Corrupt registration cleanup must not delete an atomic valid replacement
 
-    func testQ20_14_CorruptRegistrationCleanupPreservesAtomicValidReplacement() throws {
-        let now = Date()
-        let incidentA = ErrorIncident(kind: .renderer, source: .quicklook, stage: "display")
-        let incidentC = ErrorIncident(kind: .renderer, source: .quicklook, stage: "display")
-        let dir = isolation.rootDirectory.appendingPathComponent("q20-14-pending", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-
-        let pathA = dir.appendingPathComponent(PendingDirectFeedbackRegistration.prefix + incidentA.id.uuidString + ".json")
-        let pathC = dir.appendingPathComponent(PendingDirectFeedbackRegistration.prefix + incidentC.id.uuidString + ".json")
-        try PrivateFileWriter.writeAtomic(Data("{corrupt-json-A".utf8), to: pathA)
-        try PrivateFileWriter.writeAtomic(Data("{corrupt-json-C".utf8), to: pathC)
-
-        // Intercept readFileDataForTesting on pathA AFTER peekAll has already opened pathA under lock,
-        // atomically replacing pathA with valid registration B while decoding A!
-        var replacedA = false
-        PendingDirectFeedbackRegistration.readFileDataForTesting = { fd, st in
-            var pathASt = stat()
-            if !replacedA, lstat(pathA.path, &pathASt) == 0,
-               st.st_dev == pathASt.st_dev, st.st_ino == pathASt.st_ino {
-                replacedA = true
-                let replacement = PendingDirectFeedbackRegistration(
-                    incidentID: incidentA.id,
-                    date: now,
-                    createdAt: now
-                )
-                try replacement.persist(in: dir, now: now)
-            }
-            return try BoundedFileReader.read(fromFileDescriptor: fd, stat: st, maxBytes: PendingDirectFeedbackRegistration.maxBytes)
-        }
-
-        let firstBatch = PendingDirectFeedbackRegistration.peekAll(in: dir, now: now)
-        XCTAssertTrue(replacedA)
-        XCTAssertTrue(firstBatch.records.isEmpty, "Initial scan opened corrupt A and corrupt C")
-
-        // Unchanged corrupt C MUST have been cleaned up, while atomic replacement B at pathA MUST survive!
-        XCTAssertFalse(FileManager.default.fileExists(atPath: pathC.path), "Unchanged corrupt marker C must be removed")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: pathA.path), "Valid atomic replacement B must NOT be deleted")
-
-        PendingDirectFeedbackRegistration.readFileDataForTesting = nil
-        let secondBatch = PendingDirectFeedbackRegistration.peekAll(in: dir, now: now)
-        XCTAssertEqual(secondBatch.records.count, 1)
-        XCTAssertEqual(secondBatch.records.first?.incidentID, incidentA.id)
-
-        // Remains durable until explicit acknowledgement.
-        XCTAssertEqual(PendingDirectFeedbackRegistration.peekAll(in: dir, now: now).records.count, 1)
-        PendingDirectFeedbackRegistration.acknowledge([incidentA.id], in: dir)
-        XCTAssertTrue(PendingDirectFeedbackRegistration.peekAll(in: dir, now: now).records.isEmpty)
-    }
 
     // MARK: - Q20-15: Infinite and NaN saved Quick Look dimensions are rejected and cleared
 

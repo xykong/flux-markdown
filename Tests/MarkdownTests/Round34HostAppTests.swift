@@ -57,9 +57,7 @@ final class Round34HostAppTests: XCTestCase {
         isolation = try TestEnvironmentIsolationGuard(label: "r34-host")
         Round34HostMockProtocol.setHandler(nil)
         CLIErrorGuidance.diagnosticEnvironmentProviderForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
         ErrorFeedback.supplementProvider = nil
-        ErrorFeedback.defaultOpenURLForTesting = nil
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
@@ -94,9 +92,7 @@ final class Round34HostAppTests: XCTestCase {
         }
         Round34HostMockProtocol.setHandler(nil)
         CLIErrorGuidance.diagnosticEnvironmentProviderForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
         ErrorFeedback.supplementProvider = nil
-        ErrorFeedback.defaultOpenURLForTesting = nil
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
@@ -120,30 +116,6 @@ final class Round34HostAppTests: XCTestCase {
 
     @MainActor
     private static func resetMainActorHooks() {
-        GeneralFeedbackDraftStore.failedSaveSpillDirectoryForTesting = nil
-        GeneralFeedbackDraftStore.failedSaveSpillWriterForTesting = nil
-        GeneralFeedbackDraftStore.failedSaveSpillReaderForTesting = nil
-        GeneralFeedbackDraftStore.failedSaveSpillRemoverForTesting = nil
-        GeneralFeedbackDraftStore.failedSaveSpillDirectoryEnumeratorForTesting = nil
-        GeneralFeedbackDraftStore.failedSaveIndexReaderForTesting = nil
-        GeneralFeedbackDraftStore.failedSaveIndexWriterForTesting = nil
-        GeneralFeedbackDraftStore.failedSavePendingMarkerWriterForTesting = nil
-        GeneralFeedbackDraftStore.maxFailedSaveIndexBytesForTesting = nil
-        GeneralFeedbackDraftStore.maxFailedSaveInMemoryBytesForTesting = nil
-        GeneralFeedbackDraftStore.discardOperationTimeoutForTesting = nil
-        GeneralFeedbackDraftStore.beforeFailedSaveIndexPublishHookForTesting = nil
-        GeneralFeedbackDraftStore.beforeReportWriteHookForTesting = nil
-        FeedbackMaterialWindow.spillDirectoryForTesting = nil
-        FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = nil
-        FeedbackMaterialWindow.maxSpillTotalBytesForTesting = nil
-        FeedbackMaterialWindow.maxSpillEntryBytesForTesting = nil
-        FeedbackMaterialWindow.spillFileReaderForTesting = nil
-        FeedbackMaterialWindow.spillFileWriterForTesting = nil
-        FeedbackMaterialWindow.spillFileRemoverForTesting = nil
-        FeedbackMaterialWindow.spillDirectoryEnumeratorForTesting = nil
-        FeedbackMaterialWindow.busyOperationTimeoutForTesting = nil
-        FeedbackMaterialWindow.maxConcurrentZIPPreparesForTesting = nil
-        FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
     }
 
     private func waitUntil(timeout: TimeInterval = 5.0, _ predicate: () -> Bool) -> Bool {
@@ -163,265 +135,12 @@ final class Round34HostAppTests: XCTestCase {
 
     // MARK: - H-01 (P1): Oldest-draft export suppresses auto-copied superseded parent notes after partial redaction or clearing
 
-    @MainActor
-    func testH34_01_oldestDraftExportSuppressesAutoCopiedSupersededParentNotesOnPartialRedactionAndClear() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("h34-01", isDirectory: true)
-        let spillDir = dir.appendingPathComponent("spills", isDirectory: true)
-        try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-
-        let doc1 = dir.appendingPathComponent("doc1.md")
-        let doc2 = dir.appendingPathComponent("doc2.md")
-        let doc3 = dir.appendingPathComponent("doc3.md")
-        try "# Document One\n".write(to: doc1, atomically: true, encoding: .utf8)
-        try "# Document Two\n".write(to: doc2, atomically: true, encoding: .utf8)
-        try "# Document Three\n".write(to: doc3, atomically: true, encoding: .utf8)
-
-        let store = GeneralFeedbackDraftStore(languagePreferenceProvider: { "en" })
-        store.includeDiagnostics = false
-        store.notes = "SECRET_TOKEN_XYZ original unredacted notes"
-        let oldestID = store.trackingIncident.id
-
-        let matWin = FeedbackMaterialWindow(store.makeMaterialDraft())
-        FeedbackMaterialWindow.registerRetainedForTesting(matWin)
-        openedMaterialWindows.append(matWin)
-        XCTAssertTrue(waitUntil { matWin.hasCompletedInitialSpillProbeForTesting })
-
-        // Selecting 3 distinct documents automatically archives doc1 into retainedAlternates
-        // with an automatic copy of the original unredacted parent notes.
-        matWin.applyChosenDocument(doc1)
-        matWin.applyChosenDocument(doc2)
-        matWin.applyChosenDocument(doc3)
-        XCTAssertEqual(matWin.allRetainedAlternatesForTesting.count, 1)
-        XCTAssertTrue(matWin.allRetainedAlternatesForTesting[0].notesCopiedFromParent)
-
-        // Replace parent notes with a nonempty redacted summary!
-        store.notes = "Public redacted summary"
-
-        // Case 1: Direct supplement check with partial redaction -> MUST suppress SECRET_TOKEN_XYZ.
-        var redactedSupplement: FeedbackMaterialWindow.MaterialExportSupplement?
-        FeedbackMaterialWindow.readMaterialExportSupplementAsync(
-            for: oldestID,
-            parentNotes: store.notes,
-            parentNotesEditRevision: store.notesEditRevision,
-            parentIncludeDiagnostics: false,
-            parentDiagnostics: nil
-        ) { result in
-            if case .success(let sup) = result { redactedSupplement = sup }
-        }
-        XCTAssertTrue(waitUntil { redactedSupplement != nil })
-        let redactedMD = redactedSupplement?.markdown ?? ""
-        XCTAssertFalse(redactedMD.contains("SECRET_TOKEN_XYZ"),
-                       "H34-01: Partial redaction must not reinsert auto-copied unredacted parent notes")
-        XCTAssertTrue(redactedMD.contains("# Document One"))
-        XCTAssertTrue(redactedMD.contains("# Document Three"))
-
-        // Case 2: Full Save Oldest Draft… export at 10-draft limit!
-        for i in 1...10 {
-            store.startNewReport(preserveCurrent: true, allowEvictingOldest: false)
-            store.notes = "Later draft \(i)"
-        }
-        XCTAssertEqual(store.previousDrafts.count, 10)
-        XCTAssertEqual(store.oldestEvictableDraftIfStartingNewReport?.id, oldestID)
-
-        let exportURL = dir.appendingPathComponent("oldest-redacted.md")
-        store.confirmOldestDraftEvictionForTesting = { _ in .saveAndDiscardOldest }
-        store.saveArchivedDraftDestinationProviderForTesting = { _ in exportURL }
-        var started = false
-        store.startNewReportWithEvictionCheck(preserveCurrent: true) { ok in started = ok }
-        XCTAssertTrue(waitUntil(timeout: 5.0) { started })
-
-        let exportedText = try String(contentsOf: exportURL, encoding: .utf8)
-        XCTAssertTrue(exportedText.contains("Public redacted summary"))
-        XCTAssertFalse(exportedText.contains("SECRET_TOKEN_XYZ"),
-                       "H34-01: Save Oldest Draft export must never restore removed private text from auto-copied alternates")
-
-        // Case 3: Deleting ALL parent notes also suppresses auto-copied notes.
-        let store2 = GeneralFeedbackDraftStore(languagePreferenceProvider: { "en" })
-        store2.includeDiagnostics = false
-        store2.notes = "CLEARED_SECRET_999"
-        let id2 = store2.trackingIncident.id
-        let matWin2 = FeedbackMaterialWindow(store2.makeMaterialDraft())
-        FeedbackMaterialWindow.registerRetainedForTesting(matWin2)
-        openedMaterialWindows.append(matWin2)
-        XCTAssertTrue(waitUntil { matWin2.hasCompletedInitialSpillProbeForTesting })
-        matWin2.applyChosenDocument(doc1)
-        matWin2.applyChosenDocument(doc2)
-        matWin2.applyChosenDocument(doc3)
-        store2.notes = ""
-
-        var clearedSupplement: FeedbackMaterialWindow.MaterialExportSupplement?
-        FeedbackMaterialWindow.readMaterialExportSupplementAsync(
-            for: id2,
-            parentNotes: store2.notes,
-            parentNotesEditRevision: store2.notesEditRevision,
-            parentIncludeDiagnostics: false,
-            parentDiagnostics: nil
-        ) { result in
-            if case .success(let sup) = result { clearedSupplement = sup }
-        }
-        XCTAssertTrue(waitUntil { clearedSupplement != nil })
-        XCTAssertFalse((clearedSupplement?.markdown ?? "").contains("CLEARED_SECRET_999"))
-    }
 
     // MARK: - H-02 (P1): Quit / Restart Now durably persists fresh general reports and short (<24 MiB) samples
 
-    @MainActor
-    func testH34_02_terminationPersistsFreshGeneralReportAndShortSampleAndRecoversAfterRelaunch() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("h34-02-spills", isDirectory: true)
-        try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-
-        // 1. Fresh general draft + short (<24 MiB) sample in an open FeedbackMaterialWindow.
-        let store = GeneralFeedbackDraftStore(languagePreferenceProvider: { "en" })
-        store.includeDiagnostics = false
-        store.notes = "Fresh problem description typed before Restart Now"
-        let freshID = store.trackingIncident.id
-
-        ErrorFeedback.liveMaterialDraftProvider = { id in
-            store.liveMaterialDraft(for: id)
-        }
-        let matWin = FeedbackMaterialWindow(store.makeMaterialDraft())
-        FeedbackMaterialWindow.registerRetainedForTesting(matWin)
-        openedMaterialWindows.append(matWin)
-        XCTAssertTrue(waitUntil { matWin.hasCompletedInitialSpillProbeForTesting })
-        matWin.setSourceTextForTesting("# Short sample under 24 MiB\n")
-
-        // Also create a second unsaved archived draft with NO open materials window!
-        store.startNewReport(preserveCurrent: true, allowEvictingOldest: false)
-        store.notes = "Active notes without open materials window"
-        let activeNoMatID = store.trackingIncident.id
-
-        // Trigger the exact termination persistence hooks invoked before Restart Now / Quit!
-        let openBatch = FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination()
-        let generalBatch = store.persistUnsavedDraftsOnTermination()
-        XCTAssertNotNil(openBatch, "H34-02: Fresh <24 MiB edited materials window must schedule durable termination persistence")
-        XCTAssertNotNil(generalBatch, "H34-02: Unsaved general report without open materials window must schedule durable termination persistence")
-
-        var openSaved = false
-        FeedbackMaterialWindow.waitForPendingSpillSavesAsync(forBatchID: openBatch, timeout: 4.0) { openSaved = $0 }
-        var genSaved = false
-        FeedbackMaterialWindow.waitForPendingSpillSavesAsync(forBatchID: generalBatch, timeout: 4.0) { genSaved = $0 }
-        XCTAssertTrue(waitUntil(timeout: 5.0) { openSaved && genSaved })
-
-        // Simulate fresh relaunch: clear in-memory windows/stores, scan unclaimed recovered drafts!
-        matWin.window?.isReleasedWhenClosed = false
-        matWin.close()
-        openedMaterialWindows.removeAll()
-        FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
-
-        let relaunchedStore = GeneralFeedbackDraftStore(languagePreferenceProvider: { "en" })
-        var scanDone = false
-        relaunchedStore.reconcileRecoveredUnsentMaterialDraftsOnLaunch(reconcileDiscardTransactions: false) { scanDone = true }
-        XCTAssertTrue(waitUntil(timeout: 4.0) { scanDone })
-
-        let recoveredIDs = Set(relaunchedStore.recoveredUnsentDrafts.map(\.incidentID))
-        XCTAssertTrue(recoveredIDs.contains(freshID), "H34-02: Short sample + notes must be recoverable after relaunch")
-        XCTAssertTrue(recoveredIDs.contains(activeNoMatID), "H34-02: General report notes must be recoverable after relaunch")
-
-        // Restore activeNoMatID and verify notes recover without even opening a GUI materials window!
-        XCTAssertTrue(relaunchedStore.restoreRecoveredUnsentDraft(activeNoMatID, openMaterialsWindow: false))
-        XCTAssertTrue(waitUntil(timeout: 3.0) { relaunchedStore.notes == "Active notes without open materials window" })
-
-        // Restore freshID and verify BOTH parent notes and short sample recover!
-        var recoveredFreshState: FeedbackMaterialWindow.PreservedMaterialState?
-        FeedbackMaterialWindow.readRecoveredDraftStateAsync(for: freshID) { recoveredFreshState = $0 }
-        XCTAssertTrue(waitUntil(timeout: 3.0) { recoveredFreshState != nil })
-        XCTAssertEqual(recoveredFreshState?.sampleSlot.text, "# Short sample under 24 MiB\n")
-        XCTAssertEqual(recoveredFreshState?.notes, "Fresh problem description typed before Restart Now")
-    }
 
     // MARK: - H-03 (P1): Earlier slow Save Elsewhere to A cannot remove row and silently cancel newer save to B
 
-    @MainActor
-    func testH34_03_earlierSlowSaveElsewhereToADoesNotRetireRowOrCancelNewerSaveToB() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("h34-03", isDirectory: true)
-        let spillDir = dir.appendingPathComponent("failed-spills", isDirectory: true)
-        try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true)
-        GeneralFeedbackDraftStore.failedSaveSpillDirectoryForTesting = spillDir
-        GeneralFeedbackDraftStore.maxFailedSaveInMemoryBytesForTesting = 1
-
-        let store = GeneralFeedbackDraftStore(languagePreferenceProvider: { "en" })
-        store.notes = "Critical report payload for H34-03"
-        let failedDest = dir.appendingPathComponent("initial-fail.md")
-        var initialSettled = false
-        store.saveReportAsync(to: failedDest, writer: { _, _ in
-            throw CocoaError(.fileWriteNoPermission)
-        }) { _ in initialSettled = true }
-        XCTAssertTrue(waitUntil(timeout: 4.0) { initialSettled && !store.failedReportSaves.isEmpty && !store.hasPendingRecoveryPersistence })
-        // Simulate relaunch so the recovered failed-save entry is strictly disk-backed (snapshot == nil).
-        let relaunched = GeneralFeedbackDraftStore(languagePreferenceProvider: { "en" })
-        relaunched.reconcilePersistedFailedSavesOnLaunch()
-        XCTAssertTrue(waitUntil(timeout: 4.0) { !relaunched.failedReportSaves.isEmpty })
-        let rowID = try XCTUnwrap(relaunched.failedReportSaves.first?.id)
-
-        let destA = dir.appendingPathComponent("dest-A.md")
-        let destB = dir.appendingPathComponent("dest-B.md")
-        let writeALock = NSLock()
-        var writeAEnteredFlag = false
-        let releaseWriteA = DispatchSemaphore(value: 0)
-        var readBEnteredFlag = false
-        let releaseReadB = DispatchSemaphore(value: 0)
-        defer {
-            releaseWriteA.signal()
-            releaseReadB.signal()
-        }
-
-        var readCallCount = 0
-        GeneralFeedbackDraftStore.failedSaveSpillReaderForTesting = { url in
-            writeALock.lock()
-            readCallCount += 1
-            let idx = readCallCount
-            writeALock.unlock()
-            if idx == 2 {
-                // Hold B's snapshot read until A finishes writing!
-                writeALock.lock(); readBEnteredFlag = true; writeALock.unlock()
-                _ = releaseReadB.wait(timeout: .now() + 5.0)
-            }
-            return try Data(contentsOf: url)
-        }
-
-        // Start retry A (slow write to destA).
-        var aResult: Bool?
-        relaunched.retrySaveFailedReportSnapshot(rowID, to: destA, writer: { text, url in
-            writeALock.lock(); writeAEnteredFlag = true; writeALock.unlock()
-            _ = releaseWriteA.wait(timeout: .now() + 5.0)
-            try text.write(to: url, atomically: true, encoding: .utf8)
-        }) { aResult = $0 }
-        XCTAssertTrue(waitUntil(timeout: 3.0) {
-            writeALock.lock(); defer { writeALock.unlock() }
-            return writeAEnteredFlag
-        })
-        XCTAssertTrue(relaunched.inFlightFailedSaveRetryIDs.contains(rowID))
-
-        // While A is writing, confirm newer retry B to destB; hold B's async snapshot read!
-        var bResult: Bool?
-        relaunched.retrySaveFailedReportSnapshot(rowID, to: destB, writer: { text, url in
-            try text.write(to: url, atomically: true, encoding: .utf8)
-        }) { bResult = $0 }
-        XCTAssertTrue(waitUntil(timeout: 3.0) {
-            writeALock.lock(); defer { writeALock.unlock() }
-            return readBEnteredFlag
-        })
-
-        // Let slow retry A finish FIRST while B's snapshot read is still pending.
-        releaseWriteA.signal()
-        XCTAssertTrue(waitUntil(timeout: 4.0) { aResult != nil })
-        XCTAssertEqual(aResult, true)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: destA.path))
-        // Row MUST still exist while B is pending!
-        XCTAssertTrue(relaunched.failedReportSaves.contains(where: { $0.id == rowID }),
-                      "H34-03: Older write A must NOT remove the recovery row while newer save B is in flight")
-
-        // Now release B's snapshot read -> B MUST complete and write to destB, THEN retire the row!
-        releaseReadB.signal()
-        XCTAssertTrue(waitUntil(timeout: 4.0) { bResult != nil })
-        XCTAssertEqual(bResult, true, "H34-03: Newer confirmed save B must succeed rather than being silently cancelled")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: destB.path),
-                      "H34-03: Destination B must receive the saved report")
-        XCTAssertFalse(relaunched.failedReportSaves.contains(where: { $0.id == rowID }))
-        XCTAssertFalse(relaunched.inFlightFailedSaveRetryIDs.contains(rowID))
-    }
 
     // MARK: - H-04 (P1): Missing-input CLI PDF failure stays bounded when diagnostic environment reader stalls forever
 
@@ -786,234 +505,15 @@ final class Round34HostAppTests: XCTestCase {
 
     // MARK: - H-10 (P2): Preparing reproduction ZIP enforces deadline, re-enables Save, and bounds physical reads
 
-    @MainActor
-    func testH34_10_prepareZIPTimeoutRecoversSaveAndBoundsPhysicalReads() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("h34-10-spills", isDirectory: true)
-        try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-        FeedbackMaterialWindow.maxConcurrentZIPPreparesForTesting = 1
-
-        let incident = ErrorFeedback.capture(.general, stage: "h34-10")
-        let win = FeedbackMaterialWindow(IncidentDraft(incident))
-        openedMaterialWindows.append(win)
-        XCTAssertTrue(waitUntil { win.hasCompletedInitialSpillProbeForTesting })
-        win.setSourceTextForTesting("# Repro with stalled resource\n")
-        win.prepareZIPTimeoutForTesting = 0.08
-
-        let releaseStalledPrepare = DispatchSemaphore(value: 0)
-        defer { releaseStalledPrepare.signal() }
-        var prepareCalls = 0
-        win.zipPreparerForTesting = { _, _, _, _, _, _, _, _, _, _, _, _ in
-            prepareCalls += 1
-            _ = releaseStalledPrepare.wait(timeout: .now() + 5.0)
-            throw CancellationError()
-        }
-
-        // First Save ZIP stalls -> deadline expires -> Save re-enables with actionable timeout error!
-        win.triggerSaveZIPForTesting()
-        XCTAssertFalse(win.isSaveEnabledForTesting)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win.isSaveEnabledForTesting && win.lastFailureIncidentForTesting != nil })
-        XCTAssertEqual(win.lastFailureIncidentForTesting?.stage, "material-package")
-        XCTAssertTrue(win.lastFailureIncidentForTesting?.codes.contains(IncidentCode(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))) == true)
-        XCTAssertEqual(FeedbackMaterialWindow.activePhysicalZIPPrepareCountForTesting, 1)
-
-        // Retry while stalled worker still occupies the sole physical slot -> bounded (no 2nd worker spawned)!
-        win.triggerSaveZIPForTesting()
-        XCTAssertEqual(prepareCalls, 1, "H34-10: Physical ZIP prepare concurrency cap must block stacking stalled workers")
-        XCTAssertTrue(win.isSaveEnabledForTesting)
-        XCTAssertTrue(win.lastFailureIncidentForTesting?.codes.contains(IncidentCode(domain: NSPOSIXErrorDomain, code: Int(EBUSY))) == true)
-
-        releaseStalledPrepare.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { FeedbackMaterialWindow.activePhysicalZIPPrepareCountForTesting == 0 })
-    }
 
     // MARK: - H-11 (P2): Switch Saved Draft cancels in-flight document read and resource validation watchdogs
 
-    @MainActor
-    func testH34_11_switchSavedDraftCancelsInFlightDocumentReadAndResourceValidation() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("h34-11", isDirectory: true)
-        let spillDir = dir.appendingPathComponent("spills", isDirectory: true)
-        try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-        FeedbackMaterialWindow.busyOperationTimeoutForTesting = 0.12
-
-        let d1 = dir.appendingPathComponent("d1.md")
-        let d2 = dir.appendingPathComponent("d2.md")
-        let d3 = dir.appendingPathComponent("d3.md")
-        let d4 = dir.appendingPathComponent("d4.md")
-        let img = dir.appendingPathComponent("img.png")
-        try "# Doc 1\n![i](img.png)\n".write(to: d1, atomically: true, encoding: .utf8)
-        try "# Doc 2\n".write(to: d2, atomically: true, encoding: .utf8)
-        try "# Doc 3\n![i](img.png)\n".write(to: d3, atomically: true, encoding: .utf8)
-        try "# Doc 4\n".write(to: d4, atomically: true, encoding: .utf8)
-        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: img)
-
-        let win = FeedbackMaterialWindow(IncidentDraft(ErrorFeedback.capture(.general, stage: "h34-11")))
-        openedMaterialWindows.append(win)
-        XCTAssertTrue(waitUntil { win.hasCompletedInitialSpillProbeForTesting })
-        win.applyChosenDocument(d1)
-        win.applyChosenDocument(d2)
-        win.applyChosenDocument(d3)
-        XCTAssertTrue(win.hasAlternateSnapshotForTesting)
-
-        // Part A: Start slow document choose d4, immediately Switch Saved Draft -> Save stays enabled & late timeout does NOT fire!
-        let releaseD4 = DispatchSemaphore(value: 0)
-        defer { releaseD4.signal() }
-        win.documentReaderForTesting = { _ in
-            _ = releaseD4.wait(timeout: .now() + 5.0)
-            return FeedbackReproduction.Snapshot(source: "# Doc 4\n")
-        }
-        win.beginChooseDocumentForTesting(d4)
-        XCTAssertFalse(win.isSaveEnabledForTesting)
-
-        win.switchToAlternateSnapshotForTesting()
-        XCTAssertTrue(win.isSaveEnabledForTesting, "H34-11: Switch Saved Draft must cancel old document read and re-enable Save immediately")
-
-        // Wait past the old watchdog timeout -> MUST NOT record any failure on the replacement draft!
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.22))
-        XCTAssertNil(win.lastFailureIncidentForTesting, "H34-11: Cancelled old document read watchdog must not fire onto switched draft")
-        releaseD4.signal()
-
-        // Part B: Start slow resource validation, immediately Switch Saved Draft -> validation cancelled & watchdog silent!
-        let releaseVal = DispatchSemaphore(value: 0)
-        defer { releaseVal.signal() }
-        var valDone = false
-        win.applyResourceSelectionAsync([img], validator: { _, _, _, _ in
-            _ = releaseVal.wait(timeout: .now() + 5.0)
-            return true
-        }) { _ in valDone = true }
-        XCTAssertTrue(win.isValidatingResources)
-        XCTAssertFalse(win.isSaveEnabledForTesting)
-
-        win.switchToAlternateSnapshotForTesting()
-        XCTAssertFalse(win.isValidatingResources, "H34-11: Switch Saved Draft must cancel active resource validation")
-        XCTAssertTrue(win.isSaveEnabledForTesting)
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.22))
-        XCTAssertNil(win.lastFailureIncidentForTesting, "H34-11: Cancelled old resource validation watchdog must not fire onto switched draft")
-        releaseVal.signal()
-        _ = waitUntil(timeout: 2.0) { valDone }
-    }
 
     // MARK: - H-12 (P2): Slow attachment review coalesces duplicates, isolates list scans, and enforces timeout + concurrency cap
 
-    @MainActor
-    func testH34_12_slowAttachmentReviewCoalescesIsolatesListScansAndEnforcesTimeout() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("h34-12", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let job = FeedbackAttachmentJob(
-            incident: ErrorFeedback.capture(.general, stage: "h34-12"),
-            notes: "",
-            includeDiagnostics: false,
-            document: "# Attachment Doc\n",
-            displayName: "doc.md",
-            fingerprint: "fp-1",
-            key: "job-key-1",
-            receipt: nil,
-            sharePublic: false
-        )
-
-        let defaults = makeIsolatedDefaults()
-        let ctrl = FeedbackFollowUpController(
-            file: dir.appendingPathComponent("history.json"),
-            openURL: { _ in true },
-            defaults: defaults,
-            attachmentScanProvider: {
-                FeedbackAttachmentMetadataScanResult(jobs: [job], unreadableIncidentIDs: [], corruptIncidentIDs: [])
-            }
-        )
-        ctrl.attachmentReviewTimeoutForTesting = 0.12
-        ctrl.maxConcurrentAttachmentReviewReadsForTesting = 1
-
-        let loadLock = NSLock()
-        var loadCalls = 0
-        let enteredLoad = DispatchSemaphore(value: 0)
-        let releaseLoad = DispatchSemaphore(value: 0)
-        defer { releaseLoad.signal() }
-        ctrl.attachmentMetadataLoaderForTesting = { _ in
-            loadLock.lock(); loadCalls += 1; loadLock.unlock()
-            enteredLoad.signal()
-            _ = releaseLoad.wait(timeout: .now() + 5.0)
-            return job
-        }
-
-        // Duplicate clicks on same job coalesce into ONE read!
-        var outcome1: AttachmentReviewOutcome?
-        var outcome2: AttachmentReviewOutcome?
-        ctrl.reviewAttachmentJobWithOutcome(job) { outcome1 = $0 }
-        XCTAssertEqual(enteredLoad.wait(timeout: .now() + 2.0), .success)
-        XCTAssertTrue(ctrl.isReviewingAttachment(job))
-        ctrl.reviewAttachmentJobWithOutcome(job) { outcome2 = $0 }
-
-        // Attachment list refresh runs on isolated attachmentIOQueue and finishes immediately despite blocked review!
-        var scanRefreshed = false
-        ctrl.reloadAttachmentJobs(explicitRefresh: true) { scanRefreshed = true }
-        XCTAssertTrue(waitUntil(timeout: 1.0) { scanRefreshed },
-                      "H34-12: Blocked attachment review must NOT block attachment list scans")
-
-        // Logical timeout settles BOTH coalesced callers with .readFailed + ETIMEDOUT + Retry Review!
-        XCTAssertTrue(waitUntil(timeout: 2.0) { outcome1 != nil && outcome2 != nil })
-        XCTAssertEqual(outcome1, .readFailed)
-        XCTAssertEqual(outcome2, .readFailed)
-        XCTAssertFalse(ctrl.isReviewingAttachment(job))
-        XCTAssertNotNil(ctrl.scopedFailures[.attachmentReview(job.incident.id, job.key)])
-        loadLock.lock()
-        let callsAfterCoalesce = loadCalls
-        loadLock.unlock()
-        XCTAssertEqual(callsAfterCoalesce, 1, "H34-12: Duplicate clicks on same job must coalesce into a single metadata read")
-
-        // Retrying while stalled worker still occupies physical slot fails fast with EBUSY (bounded)!
-        var retryOutcome: AttachmentReviewOutcome?
-        ctrl.reviewAttachmentJobWithOutcome(job) { retryOutcome = $0 }
-        XCTAssertEqual(retryOutcome, .readFailed)
-        loadLock.lock()
-        let callsAfterCappedRetry = loadCalls
-        loadLock.unlock()
-        XCTAssertEqual(callsAfterCappedRetry, 1)
-
-        releaseLoad.signal()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { ctrl.activePhysicalReviewReadCountForTesting == 0 })
-    }
 
     // MARK: - H-13 (P2): Unlink Issue updates Dock badge immediately even when history persistence fails
 
-    @MainActor
-    func testH34_13_unlinkIssueClearsDockBadgeImmediatelyWhenHistoryWriteFails() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("h34-13", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let historyURL = dir.appendingPathComponent("history.json")
-        let incidentID = UUID()
-        let issue = FeedbackIssue(number: 77, title: "Test", body: "Incident: \(incidentID.uuidString)", author: "reporter", createdAt: Date())
-        let reply = FeedbackReply(id: 501, author: "maintainer", body: "Thanks!", createdAt: Date())
-        var state = FeedbackFollowUpState()
-        state.register(incident: incidentID, date: Date())
-        try state.associate(incident: incidentID, candidates: [issue], manual: true, bodyAlreadyVerified: true)
-        state.merge(number: 77, replies: [reply])
-        try state.save(to: historyURL)
-
-        let defaults = makeIsolatedDefaults()
-        let ctrl = FeedbackFollowUpController(
-            file: historyURL,
-            openURL: { _ in true },
-            defaults: defaults,
-            attachmentScanProvider: { FeedbackAttachmentMetadataScanResult(jobs: [], unreadableIncidentIDs: [], corruptIncidentIDs: []) }
-        )
-        XCTAssertTrue(waitUntil { ctrl.unreadCount == 1 })
-
-        var badgeUpdates: [String?] = []
-        ctrl.onDockBadgeUpdatedForTesting = { badgeUpdates.append($0) }
-        // Make history storage unwritable!
-        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
-
-        ctrl.confirmUnlinkIssueForTesting = { id, num in id == incidentID && num == 77 }
-        var unlinkSaved: Bool?
-        ctrl.unlinkIssue(for: incidentID, expectedIssueNumber: 77) { unlinkSaved = $0 }
-        XCTAssertTrue(waitUntil(timeout: 3.0) { unlinkSaved != nil })
-        XCTAssertEqual(unlinkSaved, false, "History write should fail on read-only directory")
-        XCTAssertEqual(ctrl.unreadCount, 0)
-        XCTAssertFalse(badgeUpdates.isEmpty, "H34-13: Unlink Issue must emit immediate Dock badge update even when history write fails")
-        XCTAssertNil(badgeUpdates.last ?? "non-nil", "H34-13: Dock badge must clear to nil when last unread reply is unlinked")
-    }
 
     // MARK: - H-14 (P2): Incomplete legacy v1 repair journal with preEditors but missing editorsRestored stays unresolved
 
@@ -1054,37 +554,6 @@ final class Round34HostAppTests: XCTestCase {
 
     // MARK: - H-15 (P3): Stop Tracking on last report retires reply-sync failure and ignores obsolete pending sync
 
-    @MainActor
-    func testH34_15_stopTrackingLastReportRetiresReplySyncFailureAndIgnoresLateSyncResult() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("h34-15", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [Round34HostMockProtocol.self]
-        Round34HostMockProtocol.setHandler { _ in (0, [:], Data()) } // offline error (no rate limit)
-
-        let defaults = makeIsolatedDefaults()
-        defaults.set(true, forKey: "feedback.followReplies")
-        let ctrl = FeedbackFollowUpController(
-            file: dir.appendingPathComponent("history.json"),
-            session: URLSession(configuration: config),
-            openURL: { _ in true },
-            defaults: defaults,
-            attachmentScanProvider: { FeedbackAttachmentMetadataScanResult(jobs: [], unreadableIncidentIDs: [], corruptIncidentIDs: []) },
-            directRegistrationDirectory: dir.appendingPathComponent("direct-reg", isDirectory: true)
-        )
-        let inc = ErrorFeedback.capture(.general, stage: "h34-15")
-        ctrl.register(inc)
-        XCTAssertTrue(waitUntil(timeout: 4.0) { ctrl.scopedFailures[.replySync] != nil })
-        XCTAssertEqual(ctrl.scopedFailures[.replySync]?.recoveryTitle, "Check Now")
-
-        // Click Stop Tracking on the sole report -> reply-sync failure & status must retire immediately!
-        ctrl.untrack(inc.id)
-        XCTAssertTrue(ctrl.state.reports.isEmpty)
-        XCTAssertNil(ctrl.scopedFailures[.replySync],
-                     "H34-15: Stop Tracking on the last report must retire unrecoverable Check Now failure banner")
-        XCTAssertFalse(ctrl.orderedBannerFailures.contains(where: { $0.key == FollowUpOperationKey.replySync }))
-        XCTAssertFalse(ctrl.status.contains("Could not check replies"))
-    }
 
     // MARK: - H-16 (P3): Quick Look self-test and other CLI mode argument errors use distinct stages and accurate recovery
 

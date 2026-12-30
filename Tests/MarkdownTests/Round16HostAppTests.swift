@@ -57,10 +57,6 @@ final class Round16HostAppTests: XCTestCase {
         LocalizationManager.bootstrapInProcess(initialPreference: "en")
         R16GitHubURLProtocol.reset()
         resetHooks()
-        ErrorFeedback.defaultOpenURLForTesting = { url in
-            XCTFail("Unexpected browser handoff during silent XCTest: \(url)")
-            return false
-        }
     }
 
     override func tearDown() {
@@ -84,25 +80,9 @@ final class Round16HostAppTests: XCTestCase {
     }
 
     private func resetHooks() {
-        ErrorFeedback.defaultOpenURLForTesting = nil
         ErrorFeedback.alertPresenterForTesting = nil
         ErrorFeedback.supplementProvider = nil
         ErrorFeedback.isRestoredAttachmentStillValid = nil
-        FeedbackMaterialWindow.spillDirectoryForTesting = nil
-        FeedbackMaterialWindow.spillFileReaderForTesting = nil
-        FeedbackMaterialWindow.spillFileWriterForTesting = nil
-        FeedbackMaterialWindow.spillFileRemoverForTesting = nil
-        FeedbackMaterialWindow.spillDirectoryEnumeratorForTesting = nil
-        FeedbackMaterialWindow.resourceBudgetProbeForTesting = nil
-        FeedbackMaterialWindow.resourceBudgetProbeTimeoutForTesting = nil
-        FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = nil
-        FeedbackMaterialWindow.confirmSpillRestoreConflictForTesting = nil
-        FeedbackMaterialWindow.choosePlainTextSlotForTesting = nil
-        FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = nil
-        FeedbackMaterialWindow.maxSpillEntryBytesForTesting = nil
-        FeedbackMaterialWindow.maxSpillTotalBytesForTesting = nil
-        FeedbackMaterialWindow.zipInputLimitForTesting = nil
-        FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
         QuickLookRegistration.defaultLedgerURLForTesting = nil
         QuickLookRepairController.shared.repairRunnerForTesting = nil
         QuickLookRepairController.shared.startupReconcilerForTesting = nil
@@ -115,13 +95,11 @@ final class Round16HostAppTests: XCTestCase {
         AppDelegate.terminationNeedsPublicationFlushOverrideForTesting = nil
         AppDelegate.terminationNeedsQuickLookRepairFlushOverrideForTesting = nil
         AppDelegate.terminationNeedsErrorHistoryClearFlushOverrideForTesting = nil
-        AppDelegate.terminationNeedsMaterialSpillFlushOverrideForTesting = nil
         AppDelegate.terminationPrefFlusherForTesting = nil
         AppDelegate.terminationPrefDetailedFlusherForTesting = nil
         AppDelegate.terminationPublicationFlusherForTesting = nil
         AppDelegate.terminationQuickLookRepairFlusherForTesting = nil
         AppDelegate.terminationErrorHistoryClearFlusherForTesting = nil
-        AppDelegate.terminationMaterialSpillFlusherForTesting = nil
         AppDelegate.terminationFlushTimeoutForTesting = nil
         AppDelegate.terminationWarningAlertPresenterForTesting = nil
         MainActor.assumeIsolated {
@@ -171,264 +149,15 @@ final class Round16HostAppTests: XCTestCase {
 
     // MARK: - H16-01: Closing materials window during initial read preserves saved spill intact
 
-    @MainActor
-    func testH16_01_ClosingDuringInitialSpillReadPreservesSavedDraftIntact() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("spill-h16-01", isDirectory: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-        FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = 512
-        FeedbackMaterialWindow.maxSpillEntryBytesForTesting = 16_384
-        FeedbackMaterialWindow.maxSpillTotalBytesForTesting = 65_536
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let initialSmall = "small-initial"
-        let bigSaved = "H16_01_EDITED_DRAFT_" + String(repeating: "A", count: 2000)
-
-        let draft1 = IncidentDraft(incident)
-        draft1.materialContext = FeedbackMaterialContext(document: nil, sample: initialSmall, originalURL: nil, provenance: "sample", mode: "sample")
-        let win1 = FeedbackMaterialWindow(draft1)
-        FeedbackMaterialWindow.registerRetainedForTesting(win1)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win1.hasCompletedInitialSpillProbeForTesting })
-        win1.setSourceTextForTesting(bigSaved)
-        win1.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { win1.isClosedForTesting })
-
-        // Verify spill file exists on disk.
-        let spillURL = try XCTUnwrap(
-            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
-                .first(where: { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" })
-        )
-        XCTAssertTrue(FileManager.default.fileExists(atPath: spillURL.path))
-        let originalBytes = try Data(contentsOf: spillURL)
-
-        // Gate reader on reopen so close arrives BEFORE initial read returns!
-        let readEntered = DispatchSemaphore(value: 0)
-        let allowReadFinish = DispatchSemaphore(value: 0)
-        FeedbackMaterialWindow.spillFileReaderForTesting = { url in
-            readEntered.signal()
-            _ = allowReadFinish.wait(timeout: .now() + 5.0)
-            return try Data(contentsOf: url)
-        }
-
-        let draft2 = IncidentDraft(incident)
-        draft2.materialContext = FeedbackMaterialContext(document: nil, sample: initialSmall, originalURL: nil, provenance: "sample", mode: "sample")
-        let win2 = FeedbackMaterialWindow(draft2)
-        FeedbackMaterialWindow.registerRetainedForTesting(win2)
-        XCTAssertEqual(readEntered.wait(timeout: .now() + 2.0), .success)
-
-        // Attempt close while initial probe is in flight: MUST be deferred (not closed yet)!
-        let shouldCloseNow = win2.windowShouldClose(try XCTUnwrap(win2.window))
-        XCTAssertFalse(shouldCloseNow, "Close MUST be deferred until initial spill probe settles")
-        XCTAssertFalse(win2.isClosedForTesting)
-
-        // Release initial probe -> deferred close completes without deleting spill file!
-        allowReadFinish.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { win2.isClosedForTesting })
-        XCTAssertTrue(FileManager.default.fileExists(atPath: spillURL.path), "Spill file MUST remain intact after deferred close")
-        XCTAssertEqual(try Data(contentsOf: spillURL), originalBytes, "Spill file bytes MUST match untouched")
-
-        // Reopen normally and confirm exact edited text recovers!
-        FeedbackMaterialWindow.spillFileReaderForTesting = nil
-        let draft3 = IncidentDraft(incident)
-        draft3.materialContext = FeedbackMaterialContext(document: nil, sample: initialSmall, originalURL: nil, provenance: "sample", mode: "sample")
-        let win3 = FeedbackMaterialWindow(draft3)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win3.hasCompletedInitialSpillProbeForTesting })
-        XCTAssertEqual(win3.editorTextForTesting, bigSaved)
-    }
 
     // MARK: - H16-02: Oversized fallback never overwrites protected secondary draft
 
-    @MainActor
-    func testH16_02_OversizedFallbackAllocatesDistinctVersionWhenPrimaryAndSecondaryProtected() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("spill-h16-02", isDirectory: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-        FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = 512
-        FeedbackMaterialWindow.maxSpillEntryBytesForTesting = 16_384
-        FeedbackMaterialWindow.maxSpillTotalBytesForTesting = 65_536
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let textA = "DRAFT_A_" + String(repeating: "A", count: 1600)
-        let textB = "DRAFT_B_" + String(repeating: "B", count: 1600)
-        let textC = "DRAFT_C_" + String(repeating: "C", count: 1600)
-
-        // 1. Save draft A as primary spill file.
-        let win1 = FeedbackMaterialWindow(IncidentDraft(incident))
-        FeedbackMaterialWindow.registerRetainedForTesting(win1)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win1.hasCompletedInitialSpillProbeForTesting })
-        win1.setSourceTextForTesting(textA)
-        win1.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { win1.isClosedForTesting })
-        let primaryURL = try XCTUnwrap(
-            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
-                .first(where: { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" })
-        )
-        let bytesA = try Data(contentsOf: primaryURL)
-
-        // 2. Reopen while A is temporarily unreadable -> save fallback B to a distinct second file.
-        FeedbackMaterialWindow.spillFileReaderForTesting = { _ in throw CocoaError(.fileReadNoPermission) }
-        let win2 = FeedbackMaterialWindow(IncidentDraft(incident))
-        FeedbackMaterialWindow.registerRetainedForTesting(win2)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win2.hasCompletedInitialSpillProbeForTesting && win2.hasProtectedUnreadableSpillForTesting })
-        win2.setSourceTextForTesting(textB)
-        win2.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { win2.isClosedForTesting })
-        let secondaryURL = try XCTUnwrap(
-            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
-                .first(where: {
-                    $0.lastPathComponent.hasPrefix(incident.id.uuidString)
-                        && $0.pathExtension == "json"
-                        && $0.lastPathComponent != primaryURL.lastPathComponent
-                })
-        )
-        XCTAssertTrue(FileManager.default.fileExists(atPath: secondaryURL.path))
-        let bytesB = try Data(contentsOf: secondaryURL)
-        XCTAssertEqual(try Data(contentsOf: primaryURL), bytesA)
-
-        // 3. Reopen while BOTH A and B are unreadable -> save third fallback C.
-        let win3 = FeedbackMaterialWindow(IncidentDraft(incident))
-        FeedbackMaterialWindow.registerRetainedForTesting(win3)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win3.hasCompletedInitialSpillProbeForTesting && win3.hasProtectedUnreadableSpillForTesting })
-        win3.setSourceTextForTesting(textC)
-        win3.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { win3.isClosedForTesting })
-
-        // BOTH A and B MUST remain byte-for-byte intact, and a 3rd versioned file holds C!
-        XCTAssertEqual(try Data(contentsOf: primaryURL), bytesA, "Protected primary A MUST NOT be overwritten")
-        XCTAssertEqual(try Data(contentsOf: secondaryURL), bytesB, "Protected secondary B MUST NOT be overwritten")
-        let allFiles = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" }
-        XCTAssertEqual(allFiles.count, 3, "A distinct 3rd versioned spill file MUST be allocated for C")
-        let thirdURL = try XCTUnwrap(allFiles.first { $0.lastPathComponent != primaryURL.lastPathComponent && $0.lastPathComponent != secondaryURL.lastPathComponent })
-        XCTAssertTrue(try String(contentsOf: thirdURL, encoding: .utf8).contains("DRAFT_C_"))
-    }
 
     // MARK: - H16-03 & H16-24: Repeated Keep Both preserves all 3 versions and names Switch Saved Draft in all 6 locales
 
-    @MainActor
-    func testH16_03_and_H16_24_RepeatedKeepBothPreservesThreeDraftsAndNamesSwitchButton() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("spill-h16-03", isDirectory: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-        FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = 512
-        FeedbackMaterialWindow.maxSpillEntryBytesForTesting = 32_768
-        FeedbackMaterialWindow.maxSpillTotalBytesForTesting = 131_072
-        FeedbackMaterialWindow.confirmSpillRestoreConflictForTesting = { _ in .keepBoth }
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draftA = "VERSION_A_" + String(repeating: "A", count: 1500)
-        let draftB = "VERSION_B_short"
-        let draftC = "VERSION_C_short"
-
-        // 1. Save oversized draft A on disk.
-        let w1 = FeedbackMaterialWindow(IncidentDraft(incident))
-        FeedbackMaterialWindow.registerRetainedForTesting(w1)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { w1.hasCompletedInitialSpillProbeForTesting })
-        w1.setSourceTextForTesting(draftA)
-        w1.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { w1.isClosedForTesting })
-
-        // 2. Reopen while gating read -> type B before A loads -> Resolve Drafts (Keep Both) -> close.
-        let gate1Entered = DispatchSemaphore(value: 0)
-        let gate1Release = DispatchSemaphore(value: 0)
-        var gatedOnce1 = false
-        FeedbackMaterialWindow.spillFileReaderForTesting = { url in
-            if !gatedOnce1 {
-                gatedOnce1 = true
-                gate1Entered.signal()
-                _ = gate1Release.wait(timeout: .now() + 5.0)
-            }
-            return try Data(contentsOf: url)
-        }
-        let w2 = FeedbackMaterialWindow(IncidentDraft(incident))
-        FeedbackMaterialWindow.registerRetainedForTesting(w2)
-        XCTAssertEqual(gate1Entered.wait(timeout: .now() + 2.0), .success)
-        w2.setSourceTextForTesting(draftB)
-        gate1Release.signal()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { w2.hasCompletedInitialSpillProbeForTesting && w2.hasSpillConflictForTesting })
-
-        FeedbackMaterialWindow.spillFileReaderForTesting = nil
-        w2.clickRetrySpillRestoreForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !w2.hasSpillConflictForTesting && w2.hasAlternateSnapshotForTesting })
-        XCTAssertTrue(w2.statusTextForTesting.contains("Switch Saved Draft"), "H16-24: Keep Both confirmation MUST name Switch Saved Draft")
-        w2.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { w2.isClosedForTesting })
-
-        // 3. Reopen again while gating read -> type C before (B+A) loads -> Resolve Drafts (Keep Both) again!
-        let gate2Entered = DispatchSemaphore(value: 0)
-        let gate2Release = DispatchSemaphore(value: 0)
-        var gatedOnce2 = false
-        FeedbackMaterialWindow.spillFileReaderForTesting = { url in
-            if !gatedOnce2 {
-                gatedOnce2 = true
-                gate2Entered.signal()
-                _ = gate2Release.wait(timeout: .now() + 5.0)
-            }
-            return try Data(contentsOf: url)
-        }
-        let w3 = FeedbackMaterialWindow(IncidentDraft(incident))
-        FeedbackMaterialWindow.registerRetainedForTesting(w3)
-        XCTAssertEqual(gate2Entered.wait(timeout: .now() + 2.0), .success)
-        w3.setSourceTextForTesting(draftC)
-        gate2Release.signal()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { w3.hasCompletedInitialSpillProbeForTesting && w3.hasSpillConflictForTesting })
-
-        FeedbackMaterialWindow.spillFileReaderForTesting = nil
-        w3.clickRetrySpillRestoreForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !w3.hasSpillConflictForTesting && w3.hasAlternateSnapshotForTesting })
-
-        // Close & reopen one more time, then cycle Switch Saved Draft and assert ALL 3 versions (A, B, C) survive!
-        w3.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { w3.isClosedForTesting })
-
-        let w4 = FeedbackMaterialWindow(IncidentDraft(incident))
-        FeedbackMaterialWindow.registerRetainedForTesting(w4)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { w4.hasCompletedInitialSpillProbeForTesting })
-        var seen: Set<String> = [w4.editorTextForTesting]
-        for _ in 0..<3 {
-            w4.switchToAlternateSnapshotForTesting()
-            seen.insert(w4.editorTextForTesting)
-        }
-        XCTAssertEqual(seen, [draftA, draftB, draftC], "H16-03: All three versions A, B, C MUST survive two successive Keep Both operations")
-
-        // H16-24: Verify all 6 locales name their exact localized Switch Saved Draft button label!
-        let hostResourcesURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Sources/Markdown", isDirectory: true)
-        for loc in ["en", "zh-Hans", "de", "fr", "es", "ar"] {
-            let lproj = hostResourcesURL.appendingPathComponent("\(loc).lproj/Localizable.strings")
-            let dict = try XCTUnwrap(NSDictionary(contentsOf: lproj) as? [String: String])
-            let btn = try XCTUnwrap(dict["Switch Saved Draft"])
-            let msg = try XCTUnwrap(dict["Kept all saved versions. Use Switch Saved Draft to switch between retained drafts."])
-            XCTAssertTrue(msg.contains(btn), "Locale \(loc) Keep Both message MUST contain localized Switch Saved Draft button title '\(btn)'")
-        }
-    }
 
     // MARK: - H16-04: New Report preserves materials-only edits made with empty notes
 
-    @MainActor
-    func testH16_04_NewReportPreservesMaterialsOnlyEditsAndAllowsRestore() throws {
-        let store = GeneralFeedbackDraftStore(languagePreferenceProvider: { "en" })
-        XCTAssertFalse(store.hasUnsavedEditableContent)
-        let originalID = store.trackingIncident.id
-
-        let materialsDraft = IncidentDraft(store.trackingIncident)
-        let win = FeedbackMaterialWindow(materialsDraft)
-        FeedbackMaterialWindow.registerRetainedForTesting(win)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win.hasCompletedInitialSpillProbeForTesting })
-        win.setSourceTextForTesting("REPRO_FRAGMENT_ONLY_NO_NOTES")
-        win.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win.isClosedForTesting })
-
-        // Even with empty notes & unedited diagnostics, parent store MUST report unsaved content!
-        XCTAssertTrue(store.hasUnsavedEditableContent, "H16-04: Parent store MUST detect archived materials-only edits")
-        store.startNewReport(preserveCurrent: true)
-        XCTAssertNotEqual(store.trackingIncident.id, originalID)
-        XCTAssertEqual(store.previousDrafts.first?.id, originalID, "Original incident UUID MUST be archived in previousDrafts")
-
-        XCTAssertTrue(store.restorePreviousDraft(originalID))
-        XCTAssertEqual(store.trackingIncident.id, originalID)
-        let reopened = FeedbackMaterialWindow(IncidentDraft(store.trackingIncident))
-        XCTAssertTrue(waitUntil(timeout: 2.0) { reopened.hasCompletedInitialSpillProbeForTesting })
-        XCTAssertEqual(reopened.editorTextForTesting, "REPRO_FRAGMENT_ONLY_NO_NOTES")
-    }
 
     // MARK: - H16-05: Quick Look repair reconciles prior ledger BEFORE sampling live editor baseline
 
@@ -899,421 +628,30 @@ final class Round16HostAppTests: XCTestCase {
 
     // MARK: - H16-14: Save ZIP disabled while initial spill probe in flight; adoption advances revision
 
-    @MainActor
-    func testH16_14_SaveZIPDisabledDuringInitialProbeAndAdoptionAdvancesRevision() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("spill-h16-14", isDirectory: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-        FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = 512
-        FeedbackMaterialWindow.maxSpillEntryBytesForTesting = 16_384
-        FeedbackMaterialWindow.maxSpillTotalBytesForTesting = 65_536
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let savedBig = "H16_14_RESTORED_" + String(repeating: "R", count: 1600)
-
-        let w1 = FeedbackMaterialWindow(IncidentDraft(incident))
-        FeedbackMaterialWindow.registerRetainedForTesting(w1)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { w1.hasCompletedInitialSpillProbeForTesting })
-        w1.setSourceTextForTesting(savedBig)
-        w1.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { w1.isClosedForTesting })
-
-        let entered = DispatchSemaphore(value: 0)
-        let release = DispatchSemaphore(value: 0)
-        FeedbackMaterialWindow.spillFileReaderForTesting = { url in
-            entered.signal()
-            _ = release.wait(timeout: .now() + 5.0)
-            return try Data(contentsOf: url)
-        }
-
-        let draft2 = IncidentDraft(incident)
-        draft2.materialContext = FeedbackMaterialContext(document: nil, sample: "tiny-initial", originalURL: nil, provenance: "sample", mode: "sample")
-        let w2 = FeedbackMaterialWindow(draft2)
-        XCTAssertEqual(entered.wait(timeout: .now() + 2.0), .success)
-        let revBefore = w2.resourceSelectionRevisionForTesting
-
-        XCTAssertFalse(w2.isSaveEnabledForTesting, "H16-14: Save ZIP MUST be disabled while initial spill probe is in flight")
-        XCTAssertFalse(w2.isOpenPageEnabledForTesting, "H16-14: Open Feedback Page MUST be disabled while initial spill probe is in flight")
-
-        release.signal()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { w2.hasCompletedInitialSpillProbeForTesting })
-        XCTAssertEqual(w2.editorTextForTesting, savedBig)
-        XCTAssertGreaterThan(w2.resourceSelectionRevisionForTesting, revBefore, "H16-14: Adoption MUST advance resourceSelectionRevision")
-        XCTAssertTrue(w2.isSaveEnabledForTesting)
-    }
 
     // MARK: - H16-15: Toggling Include diagnostics during delayed oversized spill close keeps window open
 
-    @MainActor
-    func testH16_15_TogglingIncludeDiagnosticsDuringDelayedSpillKeepsWindowOpen() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("spill-h16-15", isDirectory: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-        FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = 512
-        FeedbackMaterialWindow.maxSpillEntryBytesForTesting = 16_384
-        FeedbackMaterialWindow.maxSpillTotalBytesForTesting = 65_536
-
-        let draft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
-        draft.includeDiagnostics = true
-        let win = FeedbackMaterialWindow(draft)
-        FeedbackMaterialWindow.registerRetainedForTesting(win)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win.hasCompletedInitialSpillProbeForTesting })
-        win.setSourceTextForTesting("H16_15_OVERSIZED_" + String(repeating: "D", count: 1600))
-
-        let writeEntered = DispatchSemaphore(value: 0)
-        let allowWriteFinish = DispatchSemaphore(value: 0)
-        FeedbackMaterialWindow.spillFileWriterForTesting = { data, url in
-            writeEntered.signal()
-            _ = allowWriteFinish.wait(timeout: .now() + 5.0)
-            try data.write(to: url, options: .atomic)
-        }
-
-        win.window?.performClose(nil)
-        XCTAssertEqual(writeEntered.wait(timeout: .now() + 2.0), .success)
-        XCTAssertTrue(win.isSpillSaveInFlightForTesting)
-
-        // Toggle ONLY `Include diagnostics` from parent while spill is in flight (synced via
-        // `syncLiveParentDraftIfOpen` since H31-01 isolates the materials window's working draft)!
-        draft.includeDiagnostics = false
-        draft.diagnosticsEditRevision &+= 1
-        FeedbackMaterialWindow.syncLiveParentDraftIfOpen(draft)
-        allowWriteFinish.signal()
-
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !win.isSpillSaveInFlightForTesting })
-        XCTAssertFalse(win.isClosedForTesting, "H16-15: Window MUST stay open when Include diagnostics changed during delayed spill")
-    }
 
     // MARK: - H16-16: App quit waits for active oversized material spill saves
 
-    @MainActor
-    func testH16_16_QuitWaitsForActiveMaterialSpillSaveSuccessAndFailure() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("spill-h16-16", isDirectory: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-        FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = 512
-        FeedbackMaterialWindow.maxSpillEntryBytesForTesting = 16_384
-        FeedbackMaterialWindow.maxSpillTotalBytesForTesting = 65_536
-
-        let win = FeedbackMaterialWindow(IncidentDraft(ErrorIncident(kind: .renderer, source: .app)))
-        FeedbackMaterialWindow.registerRetainedForTesting(win)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win.hasCompletedInitialSpillProbeForTesting })
-        win.setSourceTextForTesting("H16_16_SPILL_" + String(repeating: "S", count: 1600))
-
-        let writeEntered = DispatchSemaphore(value: 0)
-        let allowWrite = DispatchSemaphore(value: 0)
-        FeedbackMaterialWindow.spillFileWriterForTesting = { data, url in
-            writeEntered.signal()
-            _ = allowWrite.wait(timeout: .now() + 5.0)
-            try data.write(to: url, options: .atomic)
-        }
-
-        win.window?.performClose(nil)
-        XCTAssertEqual(writeEntered.wait(timeout: .now() + 2.0), .success)
-        XCTAssertTrue(FeedbackMaterialWindow.hasPendingSpillSaves, "H16-16: Active spill save MUST be visible to termination coordinator")
-
-        var waitOutcome: Bool?
-        FeedbackMaterialWindow.waitForPendingSpillSavesAsync(timeout: 3.0) { ok in
-            waitOutcome = ok
-        }
-        allowWrite.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { waitOutcome != nil })
-        XCTAssertEqual(waitOutcome, true, "Successful spill save MUST resolve termination waiter with true")
-
-        // Verify failure path reports false to termination waiter!
-        let win2 = FeedbackMaterialWindow(IncidentDraft(ErrorIncident(kind: .renderer, source: .app)))
-        FeedbackMaterialWindow.registerRetainedForTesting(win2)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win2.hasCompletedInitialSpillProbeForTesting })
-        win2.setSourceTextForTesting("H16_16_FAIL_" + String(repeating: "F", count: 1600))
-        FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = { _ in .keepOpen }
-        let failEntered = DispatchSemaphore(value: 0)
-        let allowFail = DispatchSemaphore(value: 0)
-        FeedbackMaterialWindow.spillFileWriterForTesting = { _, _ in
-            failEntered.signal()
-            _ = allowFail.wait(timeout: .now() + 5.0)
-            throw CocoaError(.fileWriteNoPermission)
-        }
-        win2.window?.performClose(nil)
-        XCTAssertEqual(failEntered.wait(timeout: .now() + 2.0), .success)
-        var failWaitOutcome: Bool?
-        FeedbackMaterialWindow.waitForPendingSpillSavesAsync(timeout: 3.0) { ok in
-            failWaitOutcome = ok
-        }
-        allowFail.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { failWaitOutcome != nil })
-        XCTAssertEqual(failWaitOutcome, false, "Failed spill save MUST resolve termination waiter with false")
-    }
 
     // MARK: - H16-17: Spill write I/O failure or budget timeout never misdiagnoses 20 MB limit and captures incident
 
-    @MainActor
-    func testH16_17_SpillIOErrorAndProbeTimeoutNeverClaim20MBLimit() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("spill-h16-17", isDirectory: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-        FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = 512
-        FeedbackMaterialWindow.maxSpillEntryBytesForTesting = 16_384
-        FeedbackMaterialWindow.maxSpillTotalBytesForTesting = 65_536
-        FeedbackMaterialWindow.spillFileWriterForTesting = { _, _ in throw CocoaError(.fileWriteNoPermission) }
-        FeedbackMaterialWindow.resourceBudgetProbeTimeoutForTesting = 0.05
-
-        let draft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
-        let win = FeedbackMaterialWindow(draft)
-        FeedbackMaterialWindow.registerRetainedForTesting(win)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win.hasCompletedInitialSpillProbeForTesting })
-        win.setSourceTextForTesting("H16_17_SMALL_ACTIVE_" + String(repeating: "X", count: 1500))
-
-        var alertShown = false
-        FeedbackMaterialWindow.confirmOversizedCloseAlertForTesting = { _ in
-            alertShown = true
-            return .keepOpen
-        }
-
-        win.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { alertShown })
-        XCTAssertFalse(FeedbackMaterialWindow.lastOversizedCloseDiagnosedSizeLimitForTesting, "H16-17: I/O error MUST NOT diagnose 20 MB size limit")
-        XCTAssertEqual(FeedbackMaterialWindow.lastOversizedCloseIncidentForTesting?.stage, "material-spill-save")
-    }
 
     // MARK: - H16-18: Discard Draft removes archived local spill files and frees quota
 
-    @MainActor
-    func testH16_18_DiscardDraftRemovesArchivedSpillFilesAndSurfacesDeletionFailure() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("spill-h16-18", isDirectory: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-        FeedbackMaterialWindow.maxPreservedByteBudgetForTesting = 512
-        FeedbackMaterialWindow.maxSpillEntryBytesForTesting = 16_384
-        FeedbackMaterialWindow.maxSpillTotalBytesForTesting = 65_536
-
-        let store = GeneralFeedbackDraftStore(languagePreferenceProvider: { "en" })
-        let followUp = FeedbackFollowUpController(file: isolation.rootDirectory.appendingPathComponent("fu-h16-18.json"), session: makeMockSession(), openURL: { _ in true }, defaults: makeIsolatedDefaults(label: "h16-18"))
-        let origID = store.trackingIncident.id
-
-        let w1 = FeedbackMaterialWindow(IncidentDraft(store.trackingIncident))
-        FeedbackMaterialWindow.registerRetainedForTesting(w1)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { w1.hasCompletedInitialSpillProbeForTesting })
-        w1.setSourceTextForTesting("H16_18_ABANDONED_" + String(repeating: "Q", count: 1600))
-        w1.window?.performClose(nil)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { w1.isClosedForTesting })
-        let spillURL = try XCTUnwrap(
-            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
-                .first(where: { $0.lastPathComponent.hasPrefix(origID.uuidString) && $0.pathExtension == "json" })
-        )
-        XCTAssertTrue(FileManager.default.fileExists(atPath: spillURL.path))
-
-        // First test deletion failure: MUST preserve trackingIncident.id and surface error!
-        FeedbackMaterialWindow.spillFileRemoverForTesting = { _ in throw CocoaError(.fileWriteNoPermission) }
-        var failDone = false
-        var failDiscarded: Bool?
-        var failedErr: Error?
-        store.onDiscardMaterialsFailedForTesting = { failedErr = $0 }
-        store.discardCurrentDraft(followUp: followUp) { discarded in
-            failDiscarded = discarded
-            failDone = true
-        }
-        XCTAssertTrue(waitUntil(timeout: 3.0) { failDone })
-        XCTAssertEqual(failDiscarded, false)
-        XCTAssertNotNil(failedErr)
-        XCTAssertEqual(store.trackingIncident.id, origID, "Failed discard MUST keep original incident ID so user can retry")
-
-        // Now allow removal -> file deleted, quota freed, incident reset!
-        FeedbackMaterialWindow.spillFileRemoverForTesting = nil
-        var okDone = false
-        var okDiscarded: Bool?
-        store.discardCurrentDraft(followUp: followUp) { discarded in
-            okDiscarded = discarded
-            okDone = true
-        }
-        XCTAssertTrue(waitUntil(timeout: 3.0) { okDone })
-        XCTAssertEqual(okDiscarded, true)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: spillURL.path), "H16-18: Archived spill file MUST be deleted on Discard Draft")
-        XCTAssertNotEqual(store.trackingIncident.id, origID)
-    }
 
     // MARK: - H16-19: Damaged attachment journal gets deduplicated contextual failure at scan time
 
-    @MainActor
-    func testH16_19_DamagedAttachmentJournalRecordsContextualFailureAtScanTimeAndClearsOnRecovery() async throws {
-        let incidentID = UUID()
-        let file = self.isolation.rootDirectory.appendingPathComponent("fu-h16-19.json")
-        var damagedNow = true
-        let ctrl = FeedbackFollowUpController(
-            file: file,
-            session: makeMockSession(),
-            openURL: { _ in true },
-            defaults: makeIsolatedDefaults(label: "h16-19"),
-            attachmentScanProvider: {
-                if damagedNow {
-                    return FeedbackAttachmentMetadataScanResult(jobs: [], unreadableIncidentIDs: [], corruptIncidentIDs: [incidentID])
-                }
-                return FeedbackAttachmentMetadataScanResult(jobs: [], unreadableIncidentIDs: [], corruptIncidentIDs: [])
-            }
-        )
-        ctrl.reloadAttachmentJobs()
-        let sawFailure = await waitUntilAsync(timeout: 2.0) {
-            ctrl.scopedFailures[.attachmentDamaged(incidentID)] != nil
-        }
-        XCTAssertTrue(sawFailure, "H16-19: Damaged attachment scan MUST capture contextual failure immediately")
-        let capturedID = ctrl.scopedFailures[.attachmentDamaged(incidentID)]?.incident.id
-
-        // Re-scanning the same damaged folder MUST deduplicate (preserve same incident identity)!
-        ctrl.reloadAttachmentJobs()
-        try? await Task.sleep(nanoseconds: 80_000_000)
-        XCTAssertEqual(ctrl.scopedFailures[.attachmentDamaged(incidentID)]?.incident.id, capturedID)
-
-        // Fresh scan verifying recovery clears the damaged failure!
-        damagedNow = false
-        ctrl.reloadAttachmentJobs()
-        let cleared = await waitUntilAsync(timeout: 2.0) {
-            ctrl.scopedFailures[.attachmentDamaged(incidentID)] == nil
-        }
-        XCTAssertTrue(cleared, "Damaged attachment failure MUST clear once a fresh scan recovers")
-        await ctrl.waitForPersistenceForTesting()
-    }
 
     // MARK: - H16-20: Confirming corrupt discard distinguishes .recoveredValid, .localDiscarded, and .notFound
 
-    func testH16_20_DiscardCorruptLocalJobDistinguishesRecoveredValidDiscardedAndNotFound() async throws {
-        let storeDir = self.isolation.rootDirectory.appendingPathComponent("att-h16-20", isDirectory: true)
-        FeedbackAttachmentJob.directoryOverride = storeDir
-        let coord = FeedbackAttachmentCoordinator()
-
-        // 1. Missing folder -> .notFound
-        let missingID = UUID()
-        let notFoundOutcome = try await coord.discardCorruptLocalJob(incident: missingID)
-        XCTAssertEqual(notFoundOutcome, .notFound)
-
-        // 2. Truly corrupt folder -> .localDiscarded
-        let corruptID = UUID()
-        let corruptFolder = storeDir.appendingPathComponent(corruptID.uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: corruptFolder, withIntermediateDirectories: true)
-        try Data("{not-valid-json".utf8).write(to: corruptFolder.appendingPathComponent("job.json"))
-        let discardedOutcome = try await coord.discardCorruptLocalJob(incident: corruptID)
-        XCTAssertEqual(discardedOutcome, .localDiscarded)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: corruptFolder.path))
-
-        // 3. Valid readable record recovered before confirmation -> .recoveredValid (and folder preserved!)
-        let validZip = self.isolation.rootDirectory.appendingPathComponent("h16-20-valid.zip")
-        try Data("PK\u{03}\u{04}valid".utf8).write(to: validZip)
-        let validIncident = ErrorIncident(kind: .renderer, source: .app)
-        let validDraft = IncidentDraft(validIncident)
-        validDraft.notes = "repro"
-        validDraft.includeDocument = true
-        validDraft.materialContext = FeedbackMaterialContext(document: "# Repro\n", sample: nil, originalURL: nil, provenance: "document", mode: "document")
-        _ = try FeedbackAttachmentJob.prepare(validDraft, zip: validZip)
-        let validFolder = storeDir.appendingPathComponent(validIncident.id.uuidString, isDirectory: true)
-        let recoveredOutcome = try await coord.discardCorruptLocalJob(incident: validIncident.id)
-        XCTAssertEqual(recoveredOutcome, .recoveredValid, "H16-20: Recovered valid job MUST return .recoveredValid, NOT .notFound or .localDiscarded")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: validFolder.path), "Recovered valid job MUST remain intact on disk")
-    }
 
     // MARK: - H16-21: Rate limit exposes cooldown deadline and Open on GitHub recovery
 
-    @MainActor
-    func testH16_21_RateLimitExposesRetryTimeAndOpenOnGitHubRecovery() async throws {
-        let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
-        var currentNow = baseDate
-        let file = self.isolation.rootDirectory.appendingPathComponent("fu-h16-21.json")
-        let ctrl = FeedbackFollowUpController(
-            file: file,
-            session: makeMockSession(),
-            openURL: { _ in true },
-            now: { currentNow },
-            defaults: makeIsolatedDefaults(label: "h16-21")
-        )
-        let inc = ErrorIncident(kind: .renderer, source: .app)
-        ctrl.register(inc)
-
-        // First link Issue #42 cleanly before simulating 429 on comments fetch.
-        let iso = ISO8601DateFormatter()
-        R16GitHubURLProtocol.handler = { req in
-            if req.url?.path.hasSuffix("/issues/42") == true {
-                let row: [String: Any] = [
-                    "id": 4200,
-                    "number": 42,
-                    "title": "Linked Issue",
-                    "body": "Incident: \(inc.id.uuidString)",
-                    "created_at": iso.string(from: baseDate),
-                    "updated_at": iso.string(from: baseDate),
-                    "user": ["login": "reporter"],
-                ]
-                let data = (try? JSONSerialization.data(withJSONObject: row)) ?? Data("{}".utf8)
-                return (200, ["Content-Type": "application/json"], data)
-            }
-            return (429, ["Retry-After": "600"], Data())
-        }
-        ctrl.link("https://github.com/xykong/flux-markdown/issues/42", incident: inc.id)
-        let linkedOK = await waitUntilAsync(timeout: 3.0) {
-            ctrl.state.reports.first?.issue?.number == 42
-        }
-        XCTAssertTrue(linkedOK)
-
-        R16GitHubURLProtocol.handler = { _ in
-            (429, ["Retry-After": "600"], Data())
-        }
-        ctrl.refresh(force: true)
-        let sawCooldown = await waitUntilAsync(timeout: 3.0) {
-            ctrl.rateLimitedUntil != nil && ctrl.scopedFailures[.replySync] != nil
-        }
-        XCTAssertTrue(sawCooldown, "H16-21: 429 MUST expose rateLimitedUntil and failure banner")
-        XCTAssertEqual(ctrl.scopedFailures[.replySync]?.recoveryTitle, "Open on GitHub", "Linked issue MUST offer Open on GitHub during rate-limit cooldown")
-
-        // Clicking Check Now again during cooldown MUST update status with retry time instead of silently doing nothing!
-        var reqCountDuringCooldown = 0
-        R16GitHubURLProtocol.handler = { _ in
-            reqCountDuringCooldown += 1
-            return (200, [:], Data("[]".utf8))
-        }
-        ctrl.refresh(force: true)
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertEqual(reqCountDuringCooldown, 0, "Blocked cooldown refresh MUST NOT hit network")
-        XCTAssertTrue(ctrl.status.contains("GitHub rate limit reached"), "Forced refresh during cooldown MUST display next eligible time")
-
-        // Advance clock past cooldown -> Check Now succeeds and clears cooldown!
-        currentNow = baseDate.addingTimeInterval(605)
-        ctrl.refresh(force: true)
-        let recovered = await waitUntilAsync(timeout: 3.0) {
-            ctrl.rateLimitedUntil == nil && reqCountDuringCooldown > 0
-        }
-        XCTAssertTrue(recovered, "After cooldown expires, forced Check Now MUST resume network requests")
-        await ctrl.waitForPersistenceForTesting()
-    }
 
     // MARK: - H16-22: Successful normal history save clears stale failure status
 
-    @MainActor
-    func testH16_22_SuccessfulRecoveryClearsOperationSpecificFailureStatus() async throws {
-        R16GitHubURLProtocol.handler = { _ in (200, ["Content-Type": "application/json"], Data("[]".utf8)) }
-        let dir = self.isolation.rootDirectory.appendingPathComponent("fu-h16-22-dir", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = dir.appendingPathComponent("history.json")
-
-        let defaults = makeIsolatedDefaults(label: "h16-22")
-        defaults.set(false, forKey: "feedback.followReplies")
-        let ctrl = FeedbackFollowUpController(
-            file: file,
-            session: makeMockSession(),
-            openURL: { _ in true },
-            defaults: defaults
-        )
-        // Wait for clean initial load so `historyUnavailable == false` and saves are enabled.
-        let loaded = await waitUntilAsync(timeout: 2.0) { !ctrl.isLoadingInitialHistory }
-        XCTAssertTrue(loaded)
-        await ctrl.waitForPersistenceForTesting()
-
-        // Make parent directory read-only so `persistAsync()` fails and records `.historySave` + status!
-        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
-        ctrl.untrack(UUID())
-        let sawSaveFailure = await waitUntilAsync(timeout: 2.0) {
-            ctrl.scopedFailures[.historySave] != nil && !ctrl.status.isEmpty
-        }
-        XCTAssertTrue(sawSaveFailure, "Expected .historySave failure when history directory is read-only")
-
-        // Restore write permissions so subsequent normal history save succeeds -> MUST clear BOTH failure AND stale status!
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-        ctrl.untrack(UUID())
-        let cleared = await waitUntilAsync(timeout: 2.0) {
-            ctrl.scopedFailures[.historySave] == nil && ctrl.status.isEmpty
-        }
-        XCTAssertTrue(cleared, "H16-22: Normal successful history save MUST clear prior .historySave failure status text; status=\(ctrl.status)")
-        await ctrl.waitForPersistenceForTesting()
-    }
 
     // MARK: - H16-23: Expanded usage disclosure describes random daily counter ID & update sequence matching schema
 

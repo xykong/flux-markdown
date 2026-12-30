@@ -181,8 +181,6 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
 
     override func tearDown() {
         ErrorFeedback.clearHistory()
-        ErrorFeedback.beforeHandoffConsumeForTesting = nil
-        IncidentReportWindow.onPersistedJobReadForTesting = nil
         ErrorFeedback.alertPresenterForTesting = savedAlertPresenter
         IncidentNotice.copyReportWriter = savedCopyWriter
         PreviewViewController.defaultAppearancePreferencesProvider = savedQLPrefProvider
@@ -217,325 +215,19 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
         )
     }
 
-    private func makeReply(id: Int64, body: String, createdAt: Date = Date(timeIntervalSince1970: 1_700_000_100)) -> FeedbackReply {
-        FeedbackReply(id: id, author: "maintainer", body: body, createdAt: createdAt, updatedAt: nil)
-    }
 
-    private func preparePersistedJob(for draft: IncidentDraft) throws -> FeedbackAttachmentJob {
-        let zipURL = try draft.prepareDocumentAttachment()
-        let sha = try XCTUnwrap(draft.attachmentZipSHA256)
-        return try FeedbackAttachmentJob.prepare(draft, zip: zipURL, expectedZipSHA256: sha)
-    }
 
     // MARK: - Q9-01 (P1): Resolving stale feedback conflict against untouched disk state
 
-    func testQ9_01_StaleOppositeConflictResolutionIsRejectedAndPreservesDiskUnreadReplies() throws {
-        let incidentID = UUID()
-        let issue10 = makeIssue(10)
-        let issue20 = makeIssue(20)
-        let issue30 = makeIssue(30)
-        let unreadReply = makeReply(id: 1001, body: "Important unread reply on #10")
-
-        // Disk state after instance A already kept #10 (clearing conflict #20) and received an unread reply on #10.
-        var diskAfterA = FeedbackFollowUpState()
-        diskAfterA.register(incident: incidentID, date: Date())
-        try diskAfterA.associate(incident: incidentID, candidates: [issue10], manual: true)
-        diskAfterA.merge(number: 10, replies: [unreadReply])
-
-        let expectChoose20 = FeedbackConflictResolution(
-            expectedPrimaryIssueNumber: 10,
-            expectedConflictingIssueNumber: 20,
-            chosenIssueNumber: 20
-        )
-
-        // Instance B had stale view (#10 vs #20) and locally chose #20.
-        var staleB = FeedbackFollowUpState()
-        staleB.register(incident: incidentID, date: Date())
-        try staleB.associate(incident: incidentID, candidates: [issue20], manual: true)
-
-        do {
-            var working = diskAfterA
-            try working.mergeAtomicDelta(
-                from: staleB,
-                loadedFromDisk: [incidentID],
-                untracked: [],
-                conflictResolutions: [incidentID: expectChoose20],
-                clearedUnlinkedConflicts: [:]
-            )
-            XCTFail("Stale opposite choice (#20 after disk already kept #10) must throw conflictChanged")
-        } catch let FeedbackStateError.conflictChanged(conflictID, latestDisk) {
-            XCTAssertEqual(conflictID, incidentID)
-            let diskReport = try XCTUnwrap(latestDisk.reports.first(where: { $0.incident == incidentID }))
-            XCTAssertEqual(diskReport.issue?.number, 10)
-            XCTAssertNil(diskReport.conflictingIssue)
-            XCTAssertEqual(diskReport.replies.map(\.id), [1001], "Unread reply on #10 must survive intact")
-        }
-
-        // Reverse save order: disk already resolved to #20 while instance A tries to keep #10.
-        var diskAfterB = FeedbackFollowUpState()
-        diskAfterB.register(incident: incidentID, date: Date())
-        try diskAfterB.associate(incident: incidentID, candidates: [issue20], manual: true)
-        diskAfterB.merge(number: 20, replies: [makeReply(id: 2002, body: "Reply on #20")])
-
-        var staleA = FeedbackFollowUpState()
-        staleA.register(incident: incidentID, date: Date())
-        try staleA.associate(incident: incidentID, candidates: [issue10], manual: true)
-        let expectKeep10 = FeedbackConflictResolution(
-            expectedPrimaryIssueNumber: 10,
-            expectedConflictingIssueNumber: 20,
-            chosenIssueNumber: 10
-        )
-        do {
-            var working = diskAfterB
-            try working.mergeAtomicDelta(
-                from: staleA,
-                loadedFromDisk: [incidentID],
-                untracked: [],
-                conflictResolutions: [incidentID: expectKeep10],
-                clearedUnlinkedConflicts: [:]
-            )
-            XCTFail("Stale keep-#10 after disk chose #20 must throw conflictChanged")
-        } catch let FeedbackStateError.conflictChanged(conflictID, latestDisk) {
-            XCTAssertEqual(conflictID, incidentID)
-            XCTAssertEqual(latestDisk.reports.first?.issue?.number, 20)
-            XCTAssertEqual(latestDisk.reports.first?.replies.map(\.id), [2002])
-        }
-
-        // Disk having a NEW conflict (#10 vs #30) when B tries to resolve old (#10 vs #20).
-        var session30 = FeedbackFollowUpState()
-        session30.register(incident: incidentID, date: Date())
-        try session30.associate(incident: incidentID, candidates: [issue30], manual: true)
-        var diskWith30 = session30
-        diskWith30.mergeRecoveredDiskHistory(diskAfterA)
-        XCTAssertEqual(diskWith30.reports.first?.issue?.number, 10)
-        XCTAssertEqual(diskWith30.reports.first?.conflictingIssue?.number, 30)
-        do {
-            var working = diskWith30
-            try working.mergeAtomicDelta(
-                from: staleB,
-                loadedFromDisk: [incidentID],
-                untracked: [],
-                conflictResolutions: [incidentID: expectChoose20],
-                clearedUnlinkedConflicts: [:]
-            )
-            XCTFail("Stale (#10 vs #20) must not overwrite newer (#10 vs #30) conflict")
-        } catch let FeedbackStateError.conflictChanged(conflictID, latestDisk) {
-            XCTAssertEqual(conflictID, incidentID)
-            XCTAssertEqual(latestDisk.reports.first?.conflictingIssue?.number, 30)
-        }
-    }
 
     // MARK: - Q9-02 & Q9-17: Notes edit invalidates restored ZIP check + persisted job reads stay off main
 
-    @MainActor
-    func testQ9_02_and_Q9_17_NotesEditInvalidatesRestoredZipAndPersistedReadsRunOffMain() throws {
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let docURL = iso.rootDirectory.appendingPathComponent("note-test.md")
-        try "# Note Test\n".write(to: docURL, atomically: true, encoding: .utf8)
-
-        let draft = IncidentDraft(incident)
-        draft.includeDiagnostics = true
-        draft.notes = "Notes A"
-        draft.materialContext = FeedbackMaterialContext.captured(document: "# Note Test\n", url: docURL, first: nil, last: nil)
-        draft.includeDocument = true
-
-        // Prepare and persist an initial job with Notes A.
-        let initialJob = try preparePersistedJob(for: draft)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: initialJob.zip.path))
-
-        // Reopen with Notes A and monitor whether persisted reads run off main (Q9-17).
-        let reopenDraft = initialJob.draft()
-        let readLock = NSLock()
-        var persistedReadMainFlags: [Bool] = []
-        IncidentReportWindow.onPersistedJobReadForTesting = { onMain in
-            readLock.lock()
-            persistedReadMainFlags.append(onMain)
-            readLock.unlock()
-        }
-
-        let panel = IncidentReportWindow(draft: reopenDraft)
-        panel.attachmentClient = { self.makeMockAttachmentClient() }
-        panel.window?.isReleasedWhenClosed = false
-        defer { panel.close() }
-
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !panel.isPreparingForTesting })
-        panel.simulateNotesEditForTesting("Notes B")
-        // Trigger rebuild preparation via Continue -> must read persisted candidate off main and rebuild with Notes B!
-        panel.triggerContinueForTesting()
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !panel.isPreparingForTesting })
-
-        readLock.lock()
-        let flags = persistedReadMainFlags
-        readLock.unlock()
-        XCTAssertFalse(flags.isEmpty, "Expected persisted job verification to run")
-        XCTAssertTrue(flags.allSatisfy { !$0 }, "Persisted job load/ZIP verification must never run on main thread (Q9-17)")
-
-        // Verify the rebuilt temporary ZIP contains Notes B, and FeedbackAttachmentJob.prepare refuses
-        // to silently reuse the Notes A persisted ZIP when notes changed to Notes B (Q9-02).
-        let builtZip = try XCTUnwrap(reopenDraft.attachmentURL)
-        XCTAssertNotEqual(reopenDraft.attachmentZipSHA256, initialJob.zipSHA256)
-        let unzipDir = iso.rootDirectory.appendingPathComponent("unzip-q9-02")
-        try FileManager.default.createDirectory(at: unzipDir, withIntermediateDirectories: true)
-        let dittoRes = try runBoundedSubprocess(
-            executable: "/usr/bin/ditto",
-            arguments: ["-x", "-k", builtZip.path, unzipDir.path],
-            timeout: 15.0
-        )
-        XCTAssertFalse(dittoRes.timedOut)
-        XCTAssertFalse(dittoRes.killedSurvivingDescendants)
-        XCTAssertFalse(dittoRes.unresolvedOwnership)
-        XCTAssertEqual(dittoRes.terminationStatus, 0, dittoRes.stderrString)
-        let diagText = try String(contentsOf: unzipDir.appendingPathComponent("diagnostics.txt"), encoding: .utf8)
-        XCTAssertTrue(diagText.contains("Notes B"), "Archived diagnostics.txt must match edited Notes B")
-
-        XCTAssertThrowsError(try FeedbackAttachmentJob.prepare(reopenDraft, zip: builtZip, expectedZipSHA256: reopenDraft.attachmentZipSHA256)) { error in
-            XCTAssertEqual(error as? FeedbackAttachmentError, .existingJobConflict, "Journal reuse must reject mismatched notes when diagnostics are included")
-        }
-    }
 
     // MARK: - Q9-03: Delayed file picker result cannot overwrite newer materials handoff
 
-    @MainActor
-    func testQ9_03_DelayedChooserResultCannotOverwriteNewerMaterialsHandoff() throws {
-        let docA = iso.rootDirectory.appendingPathComponent("docA.md")
-        let docB = iso.rootDirectory.appendingPathComponent("docB.md")
-        try "# Document A\n".write(to: docA, atomically: true, encoding: .utf8)
-        try "# Document B\n".write(to: docB, atomically: true, encoding: .utf8)
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext.captured(document: "# Initial\n", url: nil, first: nil, last: nil)
-        draft.includeDocument = true
-
-        let panel = IncidentReportWindow(draft: draft)
-        panel.attachmentClient = { self.makeMockAttachmentClient() }
-        panel.window?.isReleasedWhenClosed = false
-        defer { panel.close() }
-
-        let entered = DispatchSemaphore(value: 0)
-        let release = DispatchSemaphore(value: 0)
-        panel.documentReaderForTesting = { _ in
-            entered.signal()
-            _ = release.wait(timeout: .now() + 5)
-            return FeedbackReproduction.Snapshot(source: "# Document A\n")
-        }
-
-        // Start delayed chooser for A.
-        panel.applyChosenDocumentAsyncForTesting(docA)
-        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
-        XCTAssertTrue(panel.isReplacingDocumentForTesting)
-
-        // While A is in flight, materials window sends newer sample B and refreshes the panel.
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Document B\n",
-            sample: "# Document B\n",
-            originalURL: docB,
-            provenance: "user-sample",
-            displayName: "docB.md",
-            startLineOffset: 0,
-            mode: "sample"
-        )
-        draft.materialRevision &+= 1
-        panel.refreshFromDraft(invalidateConsent: true, failed: false)
-        XCTAssertFalse(panel.isReplacingDocumentForTesting, "Newer material revision must retire stale chooser token")
-
-        // Release delayed A -> must NOT overwrite B!
-        release.signal()
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !panel.isPreparingForTesting })
-        XCTAssertEqual(draft.materialContext?.document, "# Document B\n")
-        XCTAssertEqual(draft.materialContext?.displayName, "docB.md")
-
-        // Also test delayed failure of A cannot clear B.
-        let enteredFail = DispatchSemaphore(value: 0)
-        let releaseFail = DispatchSemaphore(value: 0)
-        panel.documentReaderForTesting = { _ in
-            enteredFail.signal()
-            _ = releaseFail.wait(timeout: .now() + 5)
-            throw CocoaError(.fileReadNoSuchFile)
-        }
-        panel.applyChosenDocumentAsyncForTesting(docA)
-        XCTAssertEqual(enteredFail.wait(timeout: .now() + 5), .success)
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Document B2\n",
-            sample: "# Document B2\n",
-            originalURL: docB,
-            provenance: "user-sample",
-            displayName: "docB2.md",
-            startLineOffset: 0,
-            mode: "sample"
-        )
-        draft.materialRevision &+= 1
-        panel.refreshFromDraft(invalidateConsent: true, failed: false)
-        releaseFail.signal()
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !panel.isPreparingForTesting })
-        XCTAssertEqual(draft.materialContext?.document, "# Document B2\n")
-    }
 
     // MARK: - Q9-04: Late upload receipt preserves concurrent pending deletion
 
-    func testQ9_04_LateUploadReceiptPreservesPendingDeletionAndAllowsFollowUpRevoke() async throws {
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let docURL = iso.rootDirectory.appendingPathComponent("upload-del.md")
-        try "# Upload Del\n".write(to: docURL, atomically: true, encoding: .utf8)
-
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext.captured(document: "# Upload Del\n", url: docURL, first: nil, last: nil)
-        draft.includeDocument = true
-        let job = try preparePersistedJob(for: draft)
-
-        let uploadEntered = DispatchSemaphore(value: 0)
-        let uploadRelease = DispatchSemaphore(value: 0)
-        R9AttachmentURLProtocol.onUploadStart = { uploadEntered.signal() }
-        R9AttachmentURLProtocol.uploadGate = uploadRelease
-        R9AttachmentURLProtocol.lookupStatus = 404
-        R9AttachmentURLProtocol.uploadStatus = 200
-        R9AttachmentURLProtocol.deleteStatus = 204
-
-        // Two distinct coordinator instances simulate two independent app processes sharing one journal.
-        let coordA = FeedbackAttachmentCoordinator()
-        let coordB = FeedbackAttachmentCoordinator()
-        let clientA = makeMockAttachmentClient()
-        let clientB = makeMockAttachmentClient()
-
-        let uploadTask = Task { () -> Result<FeedbackAttachmentReceipt, Error> in
-            do {
-                let r = try await coordA.upload(
-                    incident: incident.id,
-                    expectedKey: job.key,
-                    expectedSHA256: job.zipSHA256 ?? "",
-                    sharePublic: false,
-                    client: clientA
-                )
-                return .success(r)
-            } catch {
-                return .failure(error)
-            }
-        }
-        XCTAssertEqual(uploadEntered.wait(timeout: .now() + 5), .success)
-
-        // Concurrently, process B requests deletion while server lookup still returns 404 -> pendingConfirmation!
-        let delOutcome = try await coordB.revoke(incident: incident.id, expectedKey: job.key, client: clientB)
-        XCTAssertEqual(delOutcome, .pendingConfirmation)
-
-        // Release A's late upload receipt!
-        uploadRelease.signal()
-        let uploadResult = await uploadTask.value
-        if case .failure(let error) = uploadResult {
-            XCTAssertEqual(error as? FeedbackAttachmentError, .busy, "Late upload colliding with concurrent deletion must throw busy")
-        } else {
-            XCTFail("Late upload receipt must not silently report clean .uploaded over a concurrent deletion request")
-        }
-
-        // Verify persisted journal preserved BOTH pending deletion AND the saved receipt!
-        let afterLateReceipt = try XCTUnwrap(FeedbackAttachmentJob.loadMetadataIfPresent(incident.id))
-        XCTAssertNotNil(afterLateReceipt.uncertainDeletionRequestedAt)
-        XCTAssertEqual(afterLateReceipt.effectiveUploadState, .uncertain)
-        XCTAssertEqual(afterLateReceipt.receipt?.id, String(repeating: "1", count: 64))
-
-        // Follow-up revoke now deletes cleanly on server using the retained receipt!
-        let finalRevoke = try await coordB.revoke(incident: incident.id, expectedKey: job.key, client: clientB)
-        XCTAssertEqual(finalRevoke, .serverRevoked)
-    }
 
     // MARK: - Q9-05: Queued diagram save cancelled on scope rotation does not overwrite file
 
@@ -996,43 +688,6 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q9-16: Quick Look handoff receive runs I/O off main queue without blocking caller
 
-    func testQ9_16_QuickLookHandoffReceiveRunsOffMainQueue() throws {
-        let dir = iso.rootDirectory.appendingPathComponent("handoff-q9-16")
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook)
-        var req = IncidentFeedbackRequest(incident: incident, includeDiagnostics: true, notes: "async note")
-        req.review = true
-        let transfer = IncidentDocumentTransfer(request: req, document: "# Async Transfer\n", sample: nil, displayName: "async.md")
-        req.transferToken = try transfer.persist(in: dir)
-        let token = try IncidentFeedbackHandoff(request: req, createdAt: Date()).persist(in: dir)
-        let url = IncidentFeedbackHandoff.hostURL(for: token)
-
-        let consumeEntered = DispatchSemaphore(value: 0)
-        let consumeRelease = DispatchSemaphore(value: 0)
-        var consumeWasOnMain = true
-        ErrorFeedback.beforeHandoffConsumeForTesting = {
-            consumeWasOnMain = Thread.isMainThread
-            consumeEntered.signal()
-            _ = consumeRelease.wait(timeout: .now() + 5)
-        }
-
-        let delivered = expectation(description: "handoff delivered on main")
-        var deliveredOnMain = false
-        var receivedDoc: String?
-        let handled = ErrorFeedback.receive(url, handoffDirectory: dir) { draft, review in
-            deliveredOnMain = Thread.isMainThread
-            receivedDoc = draft.materialContext?.document
-            XCTAssertTrue(review)
-            delivered.fulfill()
-        }
-        XCTAssertTrue(handled)
-        XCTAssertEqual(consumeEntered.wait(timeout: .now() + 5), .success)
-        XCTAssertFalse(consumeWasOnMain, "Handoff & document transfer consume must run off the main thread")
-        consumeRelease.signal()
-
-        wait(for: [delivered], timeout: 5.0)
-        XCTAssertTrue(deliveredOnMain)
-        XCTAssertEqual(receivedDoc, "# Async Transfer\n")
-    }
 
     // MARK: - Q9-18: Immediate local-image failures respect synchronous stop inside observer
 
@@ -1148,39 +803,6 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q9-21: Reproduction resource names accept percent-encoded `#`/`?` and stray `%` like preview
 
-    func testQ9_21_ReproductionAllowsPercentEncodedHashAndStrayPercentNames() throws {
-        let docDir = iso.rootDirectory.appendingPathComponent("repro-q9-21")
-        try FileManager.default.createDirectory(at: docDir, withIntermediateDirectories: true)
-        let md = docDir.appendingPathComponent("doc.md")
-        let hashImg = docDir.appendingPathComponent("plot#1.png")
-        let pctImg = docDir.appendingPathComponent("100%.png")
-        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: hashImg)
-        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: pctImg)
-
-        let content = "![plot](plot%231.png)\n![pct](100%.png)\n"
-        try content.write(to: md, atomically: true, encoding: .utf8)
-
-        let incident = ErrorIncident(kind: .images, source: .quicklook)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext.captured(document: content, url: md, first: nil, last: nil)
-        draft.includeDocument = true
-        draft.attachmentResources = [hashImg, pctImg]
-
-        let job = try preparePersistedJob(for: draft)
-        let unzipDir = iso.rootDirectory.appendingPathComponent("unzip-q9-21")
-        try FileManager.default.createDirectory(at: unzipDir, withIntermediateDirectories: true)
-        let dittoRes = try runBoundedSubprocess(
-            executable: "/usr/bin/ditto",
-            arguments: ["-x", "-k", job.zip.path, unzipDir.path],
-            timeout: 15.0
-        )
-        XCTAssertFalse(dittoRes.timedOut)
-        XCTAssertFalse(dittoRes.killedSurvivingDescendants)
-        XCTAssertFalse(dittoRes.unresolvedOwnership)
-        XCTAssertEqual(dittoRes.terminationStatus, 0, dittoRes.stderrString)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: unzipDir.appendingPathComponent("plot#1.png").path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: unzipDir.appendingPathComponent("100%.png").path))
-    }
 
     // MARK: - Q9-22: HTML export budget is independent of srcset slot order
 
@@ -1223,50 +845,6 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q9-23: Superseded resource check retires newly built temporary archive
 
-    @MainActor
-    func testQ9_23_SupersededResourceVerificationRetiresTemporaryArchive() throws {
-        let docDir = iso.rootDirectory.appendingPathComponent("repro-q9-23")
-        try FileManager.default.createDirectory(at: docDir, withIntermediateDirectories: true)
-        let md = docDir.appendingPathComponent("doc.md")
-        let img = docDir.appendingPathComponent("pic.png")
-        try Data([0x89, 0x50, 0x4E, 0x47, 0x01]).write(to: img)
-        try "![pic](pic.png)\n".write(to: md, atomically: true, encoding: .utf8)
-
-        let incident = ErrorIncident(kind: .images, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext.captured(document: "![pic](pic.png)\n", url: md, first: nil, last: nil)
-        draft.includeDocument = true
-        draft.attachmentResources = [img]
-
-        let panel = IncidentReportWindow(draft: draft)
-        panel.attachmentClient = { self.makeMockAttachmentClient() }
-        panel.window?.isReleasedWhenClosed = false
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !panel.isPreparingForTesting })
-
-        // `init` prepared and bound `reviewedPackage` with original img bytes.
-        // Mutate img on disk so Continue enters resource verification and builds a replacement temporary ZIP.
-        try Data([0x89, 0x50, 0x4E, 0x47, 0x02, 0x03]).write(to: img)
-
-        let beforeDirs = Set((try? FileManager.default.contentsOfDirectory(atPath: IncidentDraft.attachmentDirectory.path)) ?? [])
-        let verifyEntered = DispatchSemaphore(value: 0)
-        let verifyRelease = DispatchSemaphore(value: 0)
-        panel.beforeVerifyCompleteForTesting = {
-            verifyEntered.signal()
-            _ = verifyRelease.wait(timeout: .now() + 5)
-        }
-
-        panel.triggerContinueForTesting()
-        XCTAssertEqual(verifyEntered.wait(timeout: .now() + 5), .success)
-
-        // Close window while rebuilt temporary ZIP is in flight -> newly created dir MUST be cleaned up!
-        panel.close()
-        verifyRelease.signal()
-
-        XCTAssertTrue(waitUntil(timeout: 5.0) {
-            let afterDirs = Set((try? FileManager.default.contentsOfDirectory(atPath: IncidentDraft.attachmentDirectory.path)) ?? [])
-            return afterDirs.subtracting(beforeDirs).isEmpty
-        }, "Superseded/closed resource verification must retire its newly built temporary ZIP directory")
-    }
 
     // MARK: - Q9-24: Stopping HostFileMonitor from onInitialRevision closes FD once without installing handles
 

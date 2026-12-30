@@ -10,14 +10,9 @@ final class Round46SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r46-shared")
-        IncidentDraft.beforeRetireTemporaryAttachmentForTesting = nil
-        IncidentDraft.afterRetireLeafBeforeParentCleanupForTesting = nil
     }
 
     override func tearDown() {
-        IncidentDraft.beforeRetireTemporaryAttachmentForTesting = nil
-        IncidentDraft.afterRetireLeafBeforeParentCleanupForTesting = nil
-        IncidentDraft.waitForTemporaryAttachmentCleanupForTesting()
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
         }
@@ -819,86 +814,9 @@ final class Round46SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-13 (P2): Expired feedback handoffs capture cached preferences without blocking main thread
 
-    @MainActor
-    func testF13_ExpiredFeedbackHandoffDoesNotBlockMainThreadOnStalledPreferenceReader() throws {
-        let plistURL = isolation.rootDirectory.appendingPathComponent("f13-prefs.plist")
-        try (["uiLanguage": "en"] as NSDictionary).write(to: plistURL)
-        let store = SharedPreferenceStore(fileURL: plistURL, alwaysReload: true, deferInitialDiskLoad: true)
-        let blockReader = DispatchSemaphore(value: 0)
-        defer { blockReader.signal() }
-        store.diskDataReaderForTesting = { url in
-            _ = blockReader.wait(timeout: .now() + 5.0)
-            return try Data(contentsOf: url)
-        }
-        let pref = AppearancePreference(
-            sharedStore: store,
-            localStore: isolation.defaults,
-            migrateFromAppGroup: false,
-            history: nil,
-            reportSaveFailures: false,
-            useCachedInitialRead: true,
-            deferHostBootstrap: false
-        )
-        let savedProvider = ErrorFeedback.preferenceProvider
-        ErrorFeedback.preferenceProvider = { pref }
-        defer { ErrorFeedback.preferenceProvider = savedProvider }
-
-        let expiredURL = URL(string: "markdownpreview://report-error?handoff=\(UUID().uuidString)")!
-        var presentedDraft: IncidentDraft?
-        let start = ProcessInfo.processInfo.systemUptime
-        let handoffDir = self.isolation.rootDirectory
-        let handled = ErrorFeedback.receive(
-            expiredURL,
-            handoffDirectory: handoffDir,
-            handoffFailureHandler: { presentedDraft = $0 }
-        )
-        XCTAssertTrue(handled)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { presentedDraft != nil }, "F-13: Expired handoff fallback must present promptly while preference reader is blocked")
-        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 1.5)
-        XCTAssertEqual(presentedDraft?.incident.stage, "handoff-expired")
-    }
 
     // MARK: - F-14 (P2): Retiring temporary attachment runs off-main while keeping active-directory accounting until claimed
 
-    func testF14_TemporaryAttachmentRetirementRunsOffMainAndPreservesActiveAccountingUntilClaimed() throws {
-        let tempRoot = isolation.rootDirectory.appendingPathComponent("f14-temp", isDirectory: true)
-        let incidentDir = tempRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let prepDir = incidentDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: prepDir, withIntermediateDirectories: true)
-        let zipURL = prepDir.appendingPathComponent("FluxMarkdown-reproduction.zip")
-        try Data("zip-payload".utf8).write(to: zipURL)
-
-        IncidentDraft.retainActiveTemporaryAttachmentDirectory(for: zipURL)
-        XCTAssertTrue(IncidentDraft.activeTemporaryAttachmentDirectoryPaths().contains(prepDir.standardizedFileURL.path))
-
-        let removalEntered = DispatchSemaphore(value: 0)
-        let releaseRemoval = DispatchSemaphore(value: 0)
-        var removalRanOnMain = true
-        defer { releaseRemoval.signal() }
-
-        IncidentDraft.beforeRetireTemporaryAttachmentForTesting = { _ in
-            removalRanOnMain = Thread.isMainThread
-            removalEntered.signal()
-            _ = releaseRemoval.wait(timeout: .now() + 5.0)
-        }
-
-        let start = ProcessInfo.processInfo.systemUptime
-        var cleanupDone = false
-        IncidentDraft.retireTemporaryAttachmentAsync(at: zipURL, in: tempRoot, releaseActiveDirectoryOnClaim: true) {
-            cleanupDone = true
-        }
-        // Async retirement returns immediately on the calling (UI) thread.
-        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 0.25)
-        XCTAssertEqual(removalEntered.wait(timeout: .now() + 3.0), .success)
-        XCTAssertFalse(removalRanOnMain, "F-14: Temporary attachment removal must execute off the main thread")
-        // While cleanup holds the directory, active-directory accounting stays intact!
-        XCTAssertTrue(IncidentDraft.activeTemporaryAttachmentDirectoryPaths().contains(prepDir.standardizedFileURL.path))
-
-        releaseRemoval.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { cleanupDone })
-        XCTAssertFalse(FileManager.default.fileExists(atPath: prepDir.path))
-        XCTAssertFalse(IncidentDraft.activeTemporaryAttachmentDirectoryPaths().contains(prepDir.standardizedFileURL.path))
-    }
 
     // MARK: - F-15 (P2): Flushing old buffered activity does not shorten a newer session's nextAttempt or v4RetryAfter
 
@@ -933,34 +851,4 @@ final class Round46SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-16 (P3): Attachment association leases clean up lock files and sweep cleans orphaned locks
 
-    func testF16_AttachmentLeaseFilesDoNotAccumulateAcrossRepeatedCyclesAndSweepCleansOrphans() throws {
-        let journalRoot = isolation.rootDirectory.appendingPathComponent("f16-journal", isDirectory: true)
-        try FileManager.default.createDirectory(at: journalRoot, withIntermediateDirectories: true)
-
-        // Repeatedly acquire & release 20 distinct association leases -> zero lock files should remain!
-        for idx in 0..<20 {
-            let lease = try XCTUnwrap(FeedbackAttachmentJob.AssociationLease.acquire(root: journalRoot, receiptID: "rcpt_\(idx)"))
-            lease.release()
-        }
-
-        let afterCycle = try FileManager.default.contentsOfDirectory(atPath: journalRoot.path)
-            .filter { $0.hasPrefix(".assoc-lease-") || $0.hasPrefix(".send-lease-") }
-        XCTAssertEqual(afterCycle, [], "F-16: Released lease lock files must not accumulate")
-
-        // Create an orphaned crash-leftover lock file AND an actively held lock file; sweep must remove ONLY the orphan!
-        let orphanSendLock = journalRoot.appendingPathComponent(".send-lease-\(UUID().uuidString).lock")
-        try Data().write(to: orphanSendLock)
-        let activeLease = try XCTUnwrap(FeedbackAttachmentJob.AssociationLease.acquire(root: journalRoot, receiptID: "active_live_rcpt"))
-        defer { activeLease.release() }
-
-        let savedOverride = FeedbackAttachmentJob.directoryOverride
-        FeedbackAttachmentJob.directoryOverride = journalRoot
-        defer { FeedbackAttachmentJob.directoryOverride = savedOverride }
-        try FeedbackAttachmentJob.pruneExpired()
-
-        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanSendLock.path), "F-16: Orphaned lock file must be swept")
-        let remainingLocks = try FileManager.default.contentsOfDirectory(atPath: journalRoot.path)
-            .filter { $0.hasPrefix(".assoc-lease-") || $0.hasPrefix(".send-lease-") }
-        XCTAssertEqual(remainingLocks, [".assoc-lease-active_live_rcpt.lock"], "F-16: Actively held lock file must never be unlinked")
-    }
 }

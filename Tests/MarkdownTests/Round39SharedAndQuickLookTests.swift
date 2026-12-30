@@ -65,17 +65,9 @@ final class Round39SharedAndQuickLookTests: XCTestCase {
         PrivateFileWriter.lastPreservedConflictURLForTesting = nil
         PrivateFileWriter.lstatRevisionProviderForTesting = nil
         PDFPrintOperationRunner.removeStagingItemForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
         ErrorFeedback.supplementProvider = nil
-        ErrorFeedback.defaultOpenURLForTesting = nil
         ErrorFeedback.isRestoredAttachmentStillValid = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
-        ErrorFeedback.resetHostHandoffAttemptsForTesting()
         FeedbackAttachmentJob.directoryOverride = nil
         IncidentDraft.attachmentDirectoryOverride = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
@@ -98,17 +90,9 @@ final class Round39SharedAndQuickLookTests: XCTestCase {
         PrivateFileWriter.lastPreservedConflictURLForTesting = nil
         PrivateFileWriter.lstatRevisionProviderForTesting = nil
         PDFPrintOperationRunner.removeStagingItemForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
         ErrorFeedback.supplementProvider = nil
-        ErrorFeedback.defaultOpenURLForTesting = nil
         ErrorFeedback.isRestoredAttachmentStillValid = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
-        ErrorFeedback.resetHostHandoffAttemptsForTesting()
         FeedbackAttachmentJob.directoryOverride = nil
         IncidentDraft.attachmentDirectoryOverride = nil
         if let defaults = isolation?.defaults {
@@ -210,83 +194,6 @@ final class Round39SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-02 (P1): Durable pending association protects live deletion credential from expiry pruning
 
-    func testF02_PendingAssociationProtectsDeletionCredentialAcrossDisconnectAndExpiryPruning() async throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("f02-uploads", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = dir
-        IncidentDraft.attachmentDirectoryOverride = isolation.rootDirectory.appendingPathComponent("f02-tmp", isDirectory: true)
-
-        let inc = ErrorIncident(kind: .renderer, source: .app, stage: "load-renderer")
-        let draft = IncidentDraft(inc)
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Sample\n",
-            sample: "# Sample\n",
-            originalURL: nil,
-            provenance: "test",
-            displayName: "sample.md"
-        )
-        let zipURL = try draft.prepareDocumentAttachment(in: IncidentDraft.attachmentDirectory)
-        let staged = try FeedbackAttachmentJob.prepare(draft, zip: zipURL, expectedZipSHA256: draft.attachmentZipSHA256)
-        let receiptID = String(repeating: "a", count: 64)
-        let receipt = FeedbackAttachmentReceipt(
-            id: receiptID,
-            url: URL(string: "https://t.xykong.cc/feedback/files/\(receiptID).zip"),
-            size: staged.zipSize ?? 128,
-            sha256: staged.zipSHA256 ?? String(repeating: "b", count: 64),
-            delete_token: String(repeating: "c", count: 64),
-            expires_at: Int(Date().addingTimeInterval(7 * 86400).timeIntervalSince1970),
-            visibility: "public",
-            schema_version: 2
-        )
-        _ = try FeedbackAttachmentJob.updateMetadataCAS(incident: staged.incident.id, expectedKey: staged.key) { job in
-            job.uploadState = .uploaded
-            job.receipt = receipt
-            job.sharePublic = true
-            return true
-        }
-
-        // Server accepts POST /objects/<id>/issue, then connection drops before client receives response!
-        var associateCalls = 0
-        var revokeCalls = 0
-        QS39AttachmentURLProtocol.setHandler { req in
-            if req.httpMethod == "POST", req.url?.path.hasSuffix("/issue") == true {
-                associateCalls += 1
-                return .failure(URLError(.networkConnectionLost))
-            }
-            if req.httpMethod == "DELETE" {
-                revokeCalls += 1
-                return .success((204, Data()))
-            }
-            return .success((404, Data()))
-        }
-
-        let client = makeMockClient()
-        await FeedbackAttachmentCoordinator.shared.associate(incident: staged.incident.id, issue: 42, client: client)
-        XCTAssertEqual(associateCalls, 1)
-
-        // Verify pending association intent was durably persisted before POST!
-        let afterDrop = try XCTUnwrap(try FeedbackAttachmentJob.loadMetadataIfPresent(staged.incident.id))
-        XCTAssertFalse(afterDrop.linked)
-        XCTAssertEqual(afterDrop.associationPendingIssueNumber, 42)
-        XCTAssertEqual(afterDrop.associationPendingReceiptID, receiptID)
-
-        // Advance clock to Day 9 (past original 7-day expiry + 1h buffer) and run offline expiry prune!
-        let day9 = Date().addingTimeInterval(9 * 86400)
-        FeedbackAttachmentJob.pruneExpired(now: day9)
-
-        // Deletion credential MUST still exist and be revocable!
-        let surviving = try FeedbackAttachmentJob.loadMetadataIfPresent(staged.incident.id)
-        XCTAssertNotNil(surviving, "F-02: Expiry pruning must NOT discard pending-association deletion credential")
-        XCTAssertEqual(surviving?.receipt?.delete_token, receipt.delete_token)
-
-        let revokeResult = try await FeedbackAttachmentCoordinator.shared.revoke(
-            incident: staged.incident.id,
-            expectedKey: staged.key,
-            client: client
-        )
-        XCTAssertEqual(revokeResult, .serverRevoked)
-        XCTAssertEqual(revokeCalls, 1)
-    }
 
     // MARK: - F-03 (P2): Timed-out PDF export cancels open Replace prompt and releases destination queue
 
@@ -582,187 +489,12 @@ final class Round39SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-07 (P2): Turning off diagnostics after staged restore or cross-locale handoff removes auto-inserted app version
 
-    func testF07_DiagnosticsOptOutStripsAutoInsertedVersionAcrossStagedRestoreAndLocaleSwitch() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("f07-uploads", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = dir
-        IncidentDraft.attachmentDirectoryOverride = isolation.rootDirectory.appendingPathComponent("f07-tmp", isDirectory: true)
-
-        // 1. Staged job round-trip preserves auto-generated notes marker!
-        let inc = ErrorIncident(
-            kind: .renderer,
-            source: .app,
-            environment: ["appVersion": "1.66.973"],
-            stage: "load-renderer"
-        )
-        let draft = IncidentDraft(inc)
-        draft.includeDiagnostics = true
-        draft.prepareDefaultContent()
-        XCTAssertTrue(draft.notes.contains("1.66.973"))
-        XCTAssertTrue(draft.isUsingAutoGeneratedDefaultNotes)
-
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Test\n",
-            sample: "# Test\n",
-            originalURL: nil,
-            provenance: "test",
-            displayName: "test.md"
-        )
-        let zipURL = try draft.prepareDocumentAttachment(in: IncidentDraft.attachmentDirectory)
-        let staged = try FeedbackAttachmentJob.prepare(draft, zip: zipURL, expectedZipSHA256: draft.attachmentZipSHA256)
-
-        // Restore staged job -> toggle diagnostics OFF -> version line MUST disappear!
-        let restored = try FeedbackAttachmentJob.load(staged.incident.id).draft()
-        XCTAssertTrue(restored.isUsingAutoGeneratedDefaultNotes)
-        restored.includeDiagnostics = false
-        XCTAssertFalse(restored.notes.contains("1.66.973"), "F-07: Opting out after staged restore must remove auto-inserted app version")
-        XCTAssertFalse(restored.finalReportText.contains("1.66.973"))
-
-        // 2. Cross-locale Quick Look handoff (English summary received by German host)!
-        let enNotes = draft.notes
-        LocalizationManager.bootstrapInProcess(initialPreference: "de")
-        let hostDraft = IncidentDraft(inc)
-        hostDraft.includeDiagnostics = true
-        hostDraft.adoptTransferredNotes(enNotes, isAutoGeneratedDefault: true)
-        XCTAssertTrue(hostDraft.isUsingAutoGeneratedDefaultNotes, "F-07: Cross-locale English->German handoff must retain auto-generated marker")
-        hostDraft.includeDiagnostics = false
-        XCTAssertFalse(hostDraft.notes.contains("1.66.973"), "F-07: Opting out on German host must strip version from English handoff summary")
-
-        // Positive control: genuinely user-authored version text survives opt-out!
-        let customDraft = IncidentDraft(inc)
-        customDraft.includeDiagnostics = true
-        customDraft.adoptTransferredNotes("My custom report about 1.66.973", isAutoGeneratedDefault: true)
-        XCTAssertFalse(customDraft.isUsingAutoGeneratedDefaultNotes)
-        customDraft.includeDiagnostics = false
-        XCTAssertTrue(customDraft.notes.contains("1.66.973"))
-    }
 
     // MARK: - F-08 (P2): Delayed GitHub prefill omits attachment revoked during async supplement collection
 
-    func testF08_DelayedGitHubPrefillOmitsAttachmentDeletedDuringSupplementCollection() async throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("f08-uploads", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = dir
-        IncidentDraft.attachmentDirectoryOverride = isolation.rootDirectory.appendingPathComponent("f08-tmp", isDirectory: true)
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-
-        let inc = ErrorIncident(kind: .quickLook, source: .quicklook, stage: "load-renderer")
-        let draft = IncidentDraft(inc)
-        draft.includeDiagnostics = true
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Doc\n",
-            sample: "# Doc\n",
-            originalURL: nil,
-            provenance: "test",
-            displayName: "doc.md"
-        )
-        let zipURL = try draft.prepareDocumentAttachment(in: IncidentDraft.attachmentDirectory)
-        let staged = try FeedbackAttachmentJob.prepare(draft, zip: zipURL, expectedZipSHA256: draft.attachmentZipSHA256)
-        let receiptID = String(repeating: "d", count: 64)
-        let pubURL = URL(string: "https://t.xykong.cc/feedback/files/\(receiptID).zip")!
-        let receipt = FeedbackAttachmentReceipt(
-            id: receiptID,
-            url: pubURL,
-            size: staged.zipSize ?? 128,
-            sha256: staged.zipSHA256 ?? String(repeating: "e", count: 64),
-            delete_token: String(repeating: "f", count: 64),
-            expires_at: Int(Date().addingTimeInterval(7 * 86400).timeIntervalSince1970),
-            visibility: "public",
-            schema_version: 2
-        )
-        _ = try FeedbackAttachmentJob.updateMetadataCAS(incident: staged.incident.id, expectedKey: staged.key) { job in
-            job.uploadState = .uploaded
-            job.receipt = receipt
-            job.sharePublic = true
-            return true
-        }
-
-        draft.includeDocument = true
-        draft.shareAttachment = true
-        draft.preparedAttachmentJobKey = staged.key
-        draft.uploadedAttachment = pubURL
-        draft.uploadedAttachmentRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: inc.id)
-
-        // Hold Quick Look supplement provider while user revokes the uploaded attachment!
-        var releaseSupplement: ((ErrorIncident) -> Void)?
-        ErrorFeedback.supplementProvider = { incoming, done in
-            releaseSupplement = done
-        }
-
-        var openedURL: URL?
-        ErrorFeedback.report(
-            draft,
-            review: false,
-            openURL: { url in openedURL = url; return true },
-            collectSupplement: true,
-            bringForward: false
-        )
-        XCTAssertTrue(waitUntil(timeout: 2.0) { releaseSupplement != nil })
-
-        // Revoke attachment cleanly while supplement is still in flight!
-        QS39AttachmentURLProtocol.setHandler { _ in .success((204, Data())) }
-        let revokeOutcome = try await FeedbackAttachmentCoordinator.shared.revoke(
-            incident: inc.id,
-            expectedKey: staged.key,
-            client: makeMockClient()
-        )
-        XCTAssertEqual(revokeOutcome, .serverRevoked)
-
-        // Now complete supplement -> opened GitHub URL MUST NOT contain the revoked attachment link!
-        var enriched = inc
-        enriched.quickLookCheck = IncidentQuickLookCheck(date: Date(), fields: ["registeredCopies": "1"])
-        releaseSupplement?(enriched)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { openedURL != nil })
-        let decodedURL = openedURL?.absoluteString.removingPercentEncoding ?? ""
-        XCTAssertFalse(decodedURL.contains(receiptID), "F-08: Delayed GitHub prefill must omit revoked attachment URL: \(decodedURL)")
-    }
 
     // MARK: - F-09 (P2): Concurrent same-page issue scans reconcile distinct matches symmetrically and mark ambiguous
 
-    func testF09_ConcurrentSamePageIssueScansReconcileDistinctMatchesAndMarkAmbiguous() throws {
-        let incID = UUID()
-        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
-        let issue41 = FeedbackIssue(number: 41, title: "Match 41", body: "m1", author: "u", createdAt: baseDate)
-        let issue42 = FeedbackIssue(number: 42, title: "Match 42", body: "m2", author: "u", createdAt: baseDate)
-
-        let makeProgress: (FeedbackIssue) -> FeedbackDiscoveryProgress = { match in
-            FeedbackDiscoveryProgress(
-                sinceISO: "2026-12-01T00:00:00Z",
-                nextPage: 2,
-                matchedIssues: [match],
-                ambiguous: false,
-                overLimit: false,
-                firstIssueNumber: 50,
-                firstIssueUpdatedAt: "2026-12-20T00:00:00Z",
-                lastPageLastIssueNumber: 10,
-                lastPageLastIssueUpdatedAt: "2026-12-10T00:00:00Z",
-                scanGeneration: 1,
-                perPage: 100
-            )
-        }
-
-        var baseline = FeedbackFollowUpState()
-        baseline.register(incident: incID, date: baseDate)
-
-        var stateA = baseline
-        stateA.updateDiscoveryProgress(incident: incID, progress: makeProgress(issue41))
-        var stateB = baseline
-        stateB.updateDiscoveryProgress(incident: incID, progress: makeProgress(issue42))
-
-        // Test BOTH merge orders (A on disk + B local, AND B on disk + A local) -> must be identical & ambiguous!
-        var mergedAB = stateA
-        try mergedAB.mergeAtomicDelta(from: stateB, loadedFromDisk: [incID], untracked: [])
-        var mergedBA = stateB
-        try mergedBA.mergeAtomicDelta(from: stateA, loadedFromDisk: [incID], untracked: [])
-
-        let progAB = try XCTUnwrap(mergedAB.reports.first(where: { $0.incident == incID })?.discoveryProgress)
-        let progBA = try XCTUnwrap(mergedBA.reports.first(where: { $0.incident == incID })?.discoveryProgress)
-
-        XCTAssertTrue(progAB.ambiguous, "F-09 (A+B): Distinct same-page matches must set ambiguous=true")
-        XCTAssertTrue(progBA.ambiguous, "F-09 (B+A): Distinct same-page matches must set ambiguous=true")
-        XCTAssertEqual(progAB.matchedIssues.map(\.number), [41, 42])
-        XCTAssertEqual(progBA.matchedIssues.map(\.number), [41, 42])
-    }
 
     // MARK: - F-10 (P3): Protocol-relative remote image URLs do not classify as local image candidates
 

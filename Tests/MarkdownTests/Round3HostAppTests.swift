@@ -68,164 +68,15 @@ final class Round3HostAppTests: XCTestCase {
 
     // MARK: - H04 / H26: Second material handoff preserves newer review-panel notes & refreshes material cleanly
 
-    func testSecondMaterialHandoffPreservesNewerReviewNotesAndUpdatesMaterial() throws {
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let initial = IncidentDraft(incident)
-        initial.restoreNotes("parent text")
-        initial.materialContext = FeedbackMaterialContext(document: "# First", sample: "# First", originalURL: nil, provenance: "test", displayName: "first.md")
-        initial.materialRevision = 1
-
-        ErrorFeedback.showDraft(initial, bringForward: false)
-        // Drive the actual registered panel without activation and close it in cleanup (H26).
-        let openPanel = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-        defer { openPanel.window?.close() }
-        openPanel.notesTextForTesting = "newer user edited notes"
-        XCTAssertGreaterThan(initial.textEditRevision, 0)
-
-        // Material window now sends a second handoff carrying older parent textEditRevision=0 but newer materialRevision=2.
-        let secondHandoff = IncidentDraft(incident)
-        secondHandoff.restoreNotes("parent text")
-        secondHandoff.textEditRevision = 0
-        secondHandoff.materialRevision = 2
-        secondHandoff.explicitMaterialSelection = true
-        secondHandoff.materialContext = FeedbackMaterialContext(document: "# Second", sample: "# Second", originalURL: nil, provenance: "test", displayName: "second.md")
-
-        // Real ErrorFeedback.report(review: true, bringForward: false) route!
-        ErrorFeedback.report(secondHandoff, review: true, collectSupplement: false, bringForward: false)
-
-        XCTAssertEqual(initial.notes, "newer user edited notes", "Newer review notes must survive a second material handoff")
-        XCTAssertEqual(initial.materialContext?.document, "# Second", "Material content must update to the newly chosen selection")
-        XCTAssertEqual(initial.documentName, "second.md")
-        XCTAssertNil(initial.attachmentURL, "Old ZIP URL must be invalidated on material change")
-    }
 
     // MARK: - H06 / H26: Replacing document during ZIP preparation does not leave IncidentReportWindow stuck busy
 
-    func testIncidentReportWindowReplacementDuringPreparationDoesNotStallBusy() throws {
-        let dir = try makeTempDir("replace-prep")
-        let docA = dir.appendingPathComponent("a.md")
-        let docB = dir.appendingPathComponent("b.md")
-        try String(repeating: "# Doc A line\n", count: 5000).write(to: docA, atomically: true, encoding: .utf8)
-        try "# Doc B clean\n".write(to: docB, atomically: true, encoding: .utf8)
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = .captured(document: try String(contentsOf: docA), url: docA, first: nil, last: nil)
-        let windowController = IncidentReportWindow(draft: draft)
-        defer { windowController.window?.close() }
-        // Immediately replace A with B while A's background ZIP preparation is in flight!
-        windowController.applyChosenDocument(docB)
-
-        // Bounded deadline polling stops rescheduling on success, failure, or timeout (H26).
-        let settled = expectation(description: "B finishes preparing without stalling")
-        let deadline = Date().addingTimeInterval(4.5)
-        var done = false
-        func poll() {
-            guard !done else { return }
-            if !windowController.isPreparingForTesting && windowController.isRevealEnabledForTesting {
-                done = true
-                settled.fulfill()
-            } else if Date() < deadline {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: poll)
-            } else {
-                done = true
-            }
-        }
-        poll()
-        wait(for: [settled], timeout: 5)
-
-        XCTAssertFalse(windowController.isPreparingForTesting)
-        XCTAssertEqual(draft.documentName, "b.md")
-        XCTAssertNotNil(draft.attachmentURL)
-    }
 
     // MARK: - H07 & H27: FeedbackMaterialWindow clears active doc on failed replace (with explicit restore) and clears stale ZIP status
 
-    func testFeedbackMaterialWindowFailedReplaceClearsActiveSelectionAndAllowsRestore() throws {
-        let dir = try makeTempDir("mat-replace")
-        let validURL = dir.appendingPathComponent("valid.md")
-        try "# Valid Doc".write(to: validURL, atomically: true, encoding: .utf8)
-        let missingURL = dir.appendingPathComponent("does-not-exist.md")
-
-        let draft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
-        let material = FeedbackMaterialWindow(draft)
-        let probeDeadline = Date().addingTimeInterval(2.0)
-        while !material.hasCompletedInitialSpillProbeForTesting && Date() < probeDeadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        var handoffs: [IncidentDraft] = []
-        material.reportHandler = { handoffs.append($0) }
-
-        material.applyChosenDocument(validURL)
-        XCTAssertTrue(material.isSaveEnabledForTesting)
-        XCTAssertTrue(material.isOpenPageEnabledForTesting)
-        XCTAssertFalse(material.canRestorePreviousDocumentForTesting)
-
-        // Failed replacement must clear active selection and disable Save/Open while preserving explicit restore!
-        material.applyChosenDocument(missingURL)
-        XCTAssertFalse(material.isSaveEnabledForTesting)
-        XCTAssertFalse(material.isOpenPageEnabledForTesting)
-        XCTAssertTrue(material.canRestorePreviousDocumentForTesting)
-
-        material.openPage()
-        XCTAssertTrue(handoffs.isEmpty, "openPage must not hand off stale document A after failed replacement")
-
-        // Explicit restore brings back A cleanly.
-        material.restorePreviousDocument()
-        XCTAssertTrue(material.isSaveEnabledForTesting)
-        XCTAssertTrue(material.isOpenPageEnabledForTesting)
-        XCTAssertFalse(material.canRestorePreviousDocumentForTesting)
-        material.openPage()
-        XCTAssertEqual(handoffs.count, 1)
-        XCTAssertEqual(handoffs.first?.materialContext?.document, "# Valid Doc")
-
-        // H27: invalidating a prepared ZIP updates stale status text cleanly.
-        let zipDest = dir.appendingPathComponent("out.zip")
-        let pkg = try FeedbackReproduction.prepare(source: "# Valid Doc", mode: "document", diagnostics: "", incident: draft.incident.id)
-        let zipDone = expectation(description: "ZIP prepared")
-        material.writePackageAsync(to: zipDest, package: pkg) { _ in zipDone.fulfill() }
-        wait(for: [zipDone], timeout: 5)
-        XCTAssertNotNil(material.packageURL)
-
-        material.setEditorTextForTesting("# Edited Doc")
-        XCTAssertNil(material.packageURL)
-        XCTAssertTrue(material.statusTextForTesting.contains("Selection changed"), "Status must reflect invalidated ZIP: \(material.statusTextForTesting)")
-        material.window?.close()
-    }
 
     // MARK: - H08: IncidentReportWindow accurately reports pending-deletion and uncertain upload states
 
-    func testIncidentReportWindowDistinguishesPendingDeletionFromUnsentStagedJob() throws {
-        let dir = try makeTempDir("restored-status")
-        FeedbackAttachmentJob.directoryOverride = dir
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext(document: "# Pending delete", sample: nil, originalURL: nil, provenance: "test", displayName: "del.md")
-        let zipURL = try draft.prepareDocumentAttachment(in: dir.appendingPathComponent("zips"))
-        let staged = try FeedbackAttachmentJob.prepare(draft, zip: zipURL, expectedZipSHA256: draft.attachmentZipSHA256)
-
-        // Transition to uncertain with pending deletion confirmation.
-        let updated = try FeedbackAttachmentJob.updateMetadataCAS(incident: staged.incident.id, expectedKey: staged.key) { current in
-            current.uploadState = .uncertain
-            current.uncertainDeletionRequestedAt = Date()
-            return true
-        }
-        XCTAssertNotNil(updated)
-
-        let restoredDraft = try FeedbackAttachmentJob.load(staged.incident.id).draft()
-        let windowController = IncidentReportWindow(draft: restoredDraft)
-        defer { windowController.window?.close() }
-        // Upload submit must be disabled IMMEDIATELY even while the restored ZIP verifies off the main thread.
-        XCTAssertFalse(windowController.isSubmitEnabledForTesting, "Upload submit must be disabled immediately while deletion confirmation is pending")
-        let deadline = Date().addingTimeInterval(5)
-        while Date() < deadline && !windowController.attachmentInfoTextForTesting.contains("Deletion pending confirmation") {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
-        }
-        XCTAssertFalse(windowController.attachmentInfoTextForTesting.contains("not uploaded"), "Pending deletion must NOT be described as unsent")
-        XCTAssertTrue(windowController.attachmentInfoTextForTesting.contains("Deletion pending confirmation"))
-        XCTAssertFalse(windowController.isSubmitEnabledForTesting, "Upload submit must remain disabled while deletion confirmation is pending")
-    }
 
     // MARK: - H11: BoundedFileReader.readWithRevision preserves descriptor revision on oversized error
 
@@ -274,31 +125,6 @@ final class Round3HostAppTests: XCTestCase {
 
     // MARK: - H20: FeedbackFollowUpController keeps failed copy URL next to reply across refreshes
 
-    @MainActor
-    func testFeedbackFollowUpControllerRetainsFailedCopyLinkAcrossStatusRefreshes() throws {
-        let dir = try makeTempDir("followup-link")
-        let suite = "Round3HostAppTests.fu.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let controller = FeedbackFollowUpController(
-            file: dir.appendingPathComponent("fu.json"),
-            defaults: defaults,
-            attachmentJobsProvider: { [] }
-        )
-        let replyURL = URL(string: "https://github.com/xykong/flux-markdown/issues/42#issuecomment-99")!
-
-        XCTAssertFalse(controller.copyReplyLink(replyURL, forItemID: "reply-99", writer: { _ in false }))
-        XCTAssertEqual(controller.failedCopyLinks["reply-99"], replyURL)
-
-        // Triggering an actual follow-up refresh must NOT wipe the per-reply failed copy URL!
-        controller.refresh(force: true)
-        controller.reloadAttachmentJobs()
-        XCTAssertEqual(controller.failedCopyLinks["reply-99"], replyURL)
-
-        // Succeeding later clears it.
-        XCTAssertTrue(controller.copyReplyLink(replyURL, forItemID: "reply-99", writer: { _ in true }))
-        XCTAssertNil(controller.failedCopyLinks["reply-99"])
-    }
 
     // MARK: - H21: Two consecutive clipboard failures keep selectable URL visible with feedback
 

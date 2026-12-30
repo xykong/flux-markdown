@@ -49,21 +49,11 @@ final class Round36SharedAndQuickLookTests: XCTestCase {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r36-shared")
         R36AttachmentMockProtocol.handler = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
-        ErrorFeedback.resetHostHandoffAttemptsForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
         ErrorFeedback.alertPresenterForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         IncidentDraft.attachmentDirectoryOverride = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
@@ -78,21 +68,11 @@ final class Round36SharedAndQuickLookTests: XCTestCase {
         }
         openedWindows.removeAll()
         R36AttachmentMockProtocol.handler = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
-        ErrorFeedback.resetHostHandoffAttemptsForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
         ErrorFeedback.alertPresenterForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         IncidentDraft.attachmentDirectoryOverride = nil
         if let defaults = isolation?.defaults {
@@ -179,373 +159,24 @@ final class Round36SharedAndQuickLookTests: XCTestCase {
         return (receipt, data)
     }
 
-    private func stageJob(id: UUID, doc: String = "# R36 Test\n") throws -> (IncidentDraft, FeedbackAttachmentJob, Data) {
-        let jobsDir = isolation.rootDirectory.appendingPathComponent("jobs-\(id.uuidString)", isDirectory: true)
-        let stageDir = isolation.rootDirectory.appendingPathComponent("stage-\(id.uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = jobsDir
-        IncidentDraft.attachmentDirectoryOverride = stageDir
-
-        let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        let draft = IncidentDraft(incident)
-        draft.notes = "Initial notes"
-        draft.includeDocument = true
-        draft.includeDiagnostics = true
-        draft.shareAttachment = false
-        draft.materialContext = FeedbackMaterialContext(
-            document: doc,
-            sample: nil,
-            originalURL: nil,
-            provenance: "test",
-            displayName: "r36.md"
-        )
-        let zipURL = try draft.prepareDocumentAttachment()
-        let zipSHA = try XCTUnwrap(draft.attachmentZipSHA256)
-        let job = try FeedbackAttachmentJob.prepare(draft, zip: zipURL, expectedZipSHA256: zipSHA)
-        let zipBytes = try Data(contentsOf: job.zip)
-        return (draft, job, zipBytes)
-    }
 
     // MARK: - QS-01 (P1): Completed DELETE(R1) must NOT discard replacement receipt R2
 
-    func testQS01_CompletedDeleteOfStaleReceiptRetainsReplacementUploadRecord() async throws {
-        let (_, job, zipBytes) = try stageJob(id: UUID())
-        let (r1, _) = try makeReceiptJSON(id: hexID("1"), zipBytes: zipBytes)
-        let (r2, _) = try makeReceiptJSON(id: hexID("2"), zipBytes: zipBytes)
-
-        // Seed persisted job with R1.
-        _ = try FeedbackAttachmentJob.updateMetadataCAS(incident: job.incident.id, expectedKey: job.key) { cur in
-            cur.receipt = r1
-            cur.uploadState = .uploaded
-            return true
-        }
-
-        let deleteEntered = DispatchSemaphore(value: 0)
-        let allowDeleteReply = DispatchSemaphore(value: 0)
-        R36AttachmentMockProtocol.handler = { req in
-            if req.httpMethod == "DELETE" {
-                deleteEntered.signal()
-                _ = allowDeleteReply.wait(timeout: .now() + 5)
-                return (404, Data())
-            }
-            return (404, Data())
-        }
-
-        let coordinatorA = FeedbackAttachmentCoordinator()
-        let clientA = makeMockClient()
-        let revokeTask = Task {
-            try await coordinatorA.revoke(incident: job.incident.id, expectedKey: job.key, client: clientA)
-        }
-
-        let entered = await waitSemaphoreAsync(deleteEntered, timeout: 5)
-        XCTAssertEqual(entered, .success)
-
-        // Simulate Process B replacing R1 with R2 under the same upload key while A awaits DELETE(R1).
-        let updatedToR2 = try FeedbackAttachmentJob.updateMetadataCAS(incident: job.incident.id, expectedKey: job.key) { cur in
-            cur.receipt = r2
-            cur.uploadState = .uploaded
-            return true
-        }
-        XCTAssertNotNil(updatedToR2)
-        allowDeleteReply.signal()
-
-        let outcome = try await revokeTask.value
-        XCTAssertEqual(outcome, .keyMismatch, "QS-01: DELETE(R1) seeing newer R2 must report keyMismatch instead of discarding R2")
-
-        let surviving = try FeedbackAttachmentJob.loadMetadata(job.incident.id)
-        XCTAssertEqual(surviving.receipt?.id, r2.id, "QS-01: Replacement receipt R2 must remain intact and manageable")
-        XCTAssertEqual(surviving.effectiveUploadState, .uploaded)
-    }
 
     // MARK: - QS-02 (P1): Suspended sender cannot POST after delete, and active send lease prevents premature discard
 
-    func testQS02_CrossProcessSendLeaseAndPrePostRevalidationPreventOrphanedUpload() async throws {
-        // Part 1: Sender pauses AFTER 404 lookup and BEFORE lease/POST; Process B marks deletion pending;
-        // sender resumes -> MUST abort BEFORE sending HTTP POST.
-        let (_, job1, _) = try stageJob(id: UUID())
-        let zipSHA1 = try XCTUnwrap(job1.zipSHA256)
-        final class CounterBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var value = 0
-            func increment() { lock.withLock { value += 1 } }
-            func get() -> Int { lock.withLock { value } }
-        }
-        let postCounter = CounterBox()
-        R36AttachmentMockProtocol.handler = { req in
-            if req.httpMethod == "POST" {
-                postCounter.increment()
-                return (500, Data())
-            }
-            return (404, Data())
-        }
-
-        let pausedAfterLookup = DispatchSemaphore(value: 0)
-        let resumeSender = DispatchSemaphore(value: 0)
-        let coordA = FeedbackAttachmentCoordinator()
-        await coordA.setAfterLookupBeforeSendLeaseHookForTesting {
-            pausedAfterLookup.signal()
-            _ = resumeSender.wait(timeout: .now() + 5)
-        }
-        let clientA = makeMockClient()
-        let uploadTask1 = Task {
-            try await coordA.upload(
-                incident: job1.incident.id,
-                expectedKey: job1.key,
-                expectedSHA256: zipSHA1,
-                sharePublic: false,
-                client: clientA
-            )
-        }
-        let paused1 = await waitSemaphoreAsync(pausedAfterLookup, timeout: 5)
-        XCTAssertEqual(paused1, .success)
-
-        // Process B marks deletion pending while A is suspended before POST.
-        let coordB = FeedbackAttachmentCoordinator()
-        let revoke1 = try await coordB.revoke(incident: job1.incident.id, expectedKey: job1.key, client: makeMockClient())
-        XCTAssertEqual(revoke1, .pendingConfirmation)
-
-        resumeSender.signal()
-        do {
-            _ = try await uploadTask1.value
-            XCTFail("Suspended sender must abort when deletion is requested before POST")
-        } catch {
-            // Expected FeedbackAttachmentError.busy
-        }
-        XCTAssertEqual(postCounter.get(), 0, "QS-02: Revalidation before POST must prevent sending POST after deletion request")
-
-        // Part 2: Sender acquires send lease and pauses right before POST; even if clock advances > 300s,
-        // Process B's revoke observes the active send lease and returns .pendingConfirmation rather than discarding!
-        let (_, job2, zipBytes2) = try stageJob(id: UUID())
-        let zipSHA2 = try XCTUnwrap(job2.zipSHA256)
-        let receipt2ID = hexID("3")
-        let (_, r2Data) = try makeReceiptJSON(id: receipt2ID, zipBytes: zipBytes2)
-        R36AttachmentMockProtocol.handler = { req in
-            if req.httpMethod == "POST" {
-                return (200, r2Data)
-            }
-            return (404, Data())
-        }
-        let leaseAcquired = DispatchSemaphore(value: 0)
-        let releasePost = DispatchSemaphore(value: 0)
-        let coordA2 = FeedbackAttachmentCoordinator()
-        await coordA2.setAfterSendLeaseBeforePostHookForTesting {
-            leaseAcquired.signal()
-            _ = releasePost.wait(timeout: .now() + 5)
-        }
-        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        let uploadTask2 = Task {
-            try await coordA2.upload(
-                incident: job2.incident.id,
-                expectedKey: job2.key,
-                expectedSHA256: zipSHA2,
-                sharePublic: false,
-                client: makeMockClient(),
-                now: { t0 }
-            )
-        }
-        let acquired2 = await waitSemaphoreAsync(leaseAcquired, timeout: 5)
-        XCTAssertEqual(acquired2, .success)
-
-        // First revoke records uncertainDeletionRequestedAt at t0 + 10.
-        let coordB2 = FeedbackAttachmentCoordinator()
-        let firstRevoke = try await coordB2.revoke(
-            incident: job2.incident.id,
-            expectedKey: job2.key,
-            client: makeMockClient(),
-            now: { t0.addingTimeInterval(10) }
-        )
-        XCTAssertEqual(firstRevoke, .pendingConfirmation)
-
-        // Second revoke at t0 + 1000 (> 300s grace window!) while A2 STILL holds send lease -> MUST NOT discard!
-        let secondRevoke = try await coordB2.revoke(
-            incident: job2.incident.id,
-            expectedKey: job2.key,
-            client: makeMockClient(),
-            now: { t0.addingTimeInterval(1000) }
-        )
-        XCTAssertEqual(secondRevoke, .pendingConfirmation, "QS-02: Active cross-process send lease must prevent discarding job past 300s")
-        XCTAssertNotNil(try? FeedbackAttachmentJob.loadMetadata(job2.incident.id))
-
-        releasePost.signal()
-        do {
-            _ = try await uploadTask2.value
-        } catch {
-            // Expected .busy because uncertainDeletionRequestedAt was preserved while persisting receipt
-        }
-        let savedAfterPost = try FeedbackAttachmentJob.loadMetadata(job2.incident.id)
-        XCTAssertEqual(savedAfterPost.receipt?.id, receipt2ID,
-                       "QS-02: Uploaded receipt must be durably persisted so Delete can revoke it on server")
-    }
 
     // MARK: - QS-03 (P1): Closing busy report must NOT overwrite newer merged notes
 
-    @MainActor
-    func testQS03_ClosingBusyReportPreservesNewerMergedMaterialHandoffNotes() throws {
-        let (draft, _, zipBytes) = try stageJob(id: UUID())
-        let (_, rData) = try makeReceiptJSON(id: hexID("4"), zipBytes: zipBytes)
-        final class FlagBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var value = false
-            func set() { lock.withLock { value = true } }
-            func get() -> Bool { lock.withLock { value } }
-        }
-        let uploadStarted = FlagBox()
-        let releaseUpload = DispatchSemaphore(value: 0)
-        R36AttachmentMockProtocol.handler = { req in
-            if req.httpMethod == "POST" {
-                uploadStarted.set()
-                _ = releaseUpload.wait(timeout: .now() + 5)
-                return (200, rData)
-            }
-            return (404, Data())
-        }
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [R36AttachmentMockProtocol.self]
-
-        let (win, _) = ErrorFeedback.rememberForTesting(draft)
-        let controller = IncidentReportWindow(draft: win)
-        openedWindows.append(controller)
-        controller.attachmentClient = { FeedbackAttachmentClient(configuration: cfg) }
-        XCTAssertTrue(waitUntil(timeout: 4.0) { !controller.isPreparingForTesting && controller.isSubmitEnabledForTesting })
-
-        // Start upload and hold POST open without blocking the Main Thread RunLoop.
-        controller.clickSubmitForTesting()
-        XCTAssertTrue(waitUntil(timeout: 5.0) { uploadStarted.get() && controller.isUploadingOrDeletingForTesting })
-
-        // While upload is busy, hand off a newer revision with edited notes into ErrorFeedback.
-        let newer = IncidentDraft(draft.incident)
-        newer.notes = "NEWER_HANDOFF_NOTES_QS03"
-        newer.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
-        newer.materialRevision = win.materialRevision + 1
-        newer.explicitMaterialSelection = true
-        newer.materialContext = draft.materialContext
-        let (merged, _) = ErrorFeedback.rememberForTesting(newer)
-        XCTAssertEqual(merged.notes, "NEWER_HANDOFF_NOTES_QS03")
-        controller.refreshFromDraft(invalidateConsent: true, failed: nil)
-
-        // Close busy window before upload finishes (simulating Escape).
-        controller.window?.isReleasedWhenClosed = false
-        controller.close()
-        releaseUpload.signal()
-
-        XCTAssertEqual(win.notes, "NEWER_HANDOFF_NOTES_QS03",
-                       "QS-03: Closing a busy report must NOT overwrite newer merged notes with stale editor text")
-        XCTAssertEqual(win.textEditRevision, newer.textEditRevision)
-    }
 
     // MARK: - QS-04 (P2): Cached draft invalidates receipt after deletion through My Feedback
 
-    @MainActor
-    func testQS04_DirectNoticeReportAfterClosedWindowDeletionDoesNotReuseDeletedReceipt() async throws {
-        let (draft, job, zipBytes) = try stageJob(id: UUID())
-        let (receipt, _) = try makeReceiptJSON(id: hexID("5"), zipBytes: zipBytes)
-        _ = try FeedbackAttachmentJob.updateMetadataCAS(incident: job.incident.id, expectedKey: job.key) { cur in
-            cur.receipt = receipt
-            cur.uploadState = .uploaded
-            return true
-        }
-        draft.preparedAttachmentJobKey = job.key
-        draft.uploadedAttachmentReference = receipt.reference
-        draft.uploadedAttachmentFingerprint = job.fingerprint
-        draft.uploadedAttachmentVisibility = "private"
-        draft.uploadedAttachmentRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id)
-        let (cached, _) = ErrorFeedback.rememberForTesting(draft)
-
-        // Delete job via coordinator while no IncidentReportWindow is open.
-        R36AttachmentMockProtocol.handler = { req in
-            req.httpMethod == "DELETE" ? (204, Data()) : (404, Data())
-        }
-        let outcome = try await FeedbackAttachmentCoordinator.shared.revoke(
-            incident: job.incident.id,
-            expectedKey: job.key,
-            client: makeMockClient()
-        )
-        XCTAssertEqual(outcome, .serverRevoked)
-
-        // Direct report on the original notice must NOT include the deleted attachment reference.
-        var capturedURL: URL?
-        ErrorFeedback.report(cached, openURL: { url in capturedURL = url; return true })
-        let opened = await waitUntilAsync(timeout: 3.0) { capturedURL != nil }
-        XCTAssertTrue(opened)
-        let body = URLComponents(url: try XCTUnwrap(capturedURL), resolvingAgainstBaseURL: false)?
-            .queryItems?.first(where: { $0.name == "body" })?.value ?? ""
-        XCTAssertFalse(body.contains(receipt.reference),
-                       "QS-04: Direct report must not export a deleted attachment reference from cached draft")
-    }
 
     // MARK: - QS-05 (P2): Post-upload inspection rejects conflicted/staged same-key metadata
 
-    @MainActor
-    func testQS05_PostUploadInspectionRejectsConflictedSameKeyMetadata() throws {
-        let (draft, _, zipBytes) = try stageJob(id: UUID())
-        let (r1, r1Data) = try makeReceiptJSON(id: hexID("6"), zipBytes: zipBytes)
-        let (r2, _) = try makeReceiptJSON(id: hexID("7"), zipBytes: zipBytes)
-        R36AttachmentMockProtocol.handler = { req in
-            if req.httpMethod == "POST" { return (200, r1Data) }
-            return (404, Data())
-        }
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [R36AttachmentMockProtocol.self]
-
-        var inspectCount = 0
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { id in
-            inspectCount += 1
-            // After upload completes (post-upload inspection), simulate Process B recording a conflict under the same key!
-            if inspectCount >= 2, var meta = try? FeedbackAttachmentJob.loadMetadata(id) {
-                meta.receipt = r2
-                meta.uploadState = .uncertain
-                meta.receiptIDConflictDetected = true
-                return .loaded(meta)
-            }
-            return FeedbackAttachmentJob.inspectMetadata(id)
-        }
-
-        let controller = IncidentReportWindow(draft: draft)
-        openedWindows.append(controller)
-        controller.attachmentClient = { FeedbackAttachmentClient(configuration: cfg) }
-        var browserOpened = 0
-        controller.openFeedback = { _ in browserOpened += 1 }
-        XCTAssertTrue(waitUntil(timeout: 4.0) { !controller.isPreparingForTesting && controller.isSubmitEnabledForTesting })
-
-        controller.clickSubmitForTesting()
-        XCTAssertTrue(waitUntil(timeout: 4.0) { inspectCount >= 2 && !controller.isUploadingOrDeletingForTesting })
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
-        XCTAssertEqual(browserOpened, 0, "QS-05: Browser must NOT open when post-upload inspection sees a conflicted receipt under the same key")
-        XCTAssertNil(draft.uploadedAttachmentReference)
-        _ = r1
-    }
 
     // MARK: - QS-06 (P2): Reopening verified ZIP via cached keyless draft preserves restoredSourceDocumentMissing
 
-    func testQS06_RememberDifferentKeyPreservesRestoredSourceDocumentMissing() throws {
-        let (_, job, _) = try stageJob(id: UUID())
-        // Corrupt document.txt while keeping metadata + reproduction.zip intact.
-        try Data([0xFF, 0xFE, 0x80]).write(to: job.documentFile)
-
-        // Pre-populate ErrorFeedback cache with a keyless draft for the same incident.
-        let keyless = IncidentDraft(job.incident)
-        keyless.notes = "Keyless note"
-        let (cached, _) = ErrorFeedback.rememberForTesting(keyless)
-        XCTAssertNil(cached.preparedAttachmentJobKey)
-        XCTAssertFalse(cached.restoredSourceDocumentMissing)
-
-        // Load restored metadata draft (My Feedback route) and merge via ErrorFeedback.remember.
-        let restored = try FeedbackAttachmentJob.loadMetadata(job.incident.id).draft()
-        XCTAssertTrue(restored.restoredSourceDocumentMissing)
-        let (merged, changed) = ErrorFeedback.rememberForTesting(restored)
-        XCTAssertTrue(changed)
-        XCTAssertTrue(merged.restoredSourceDocumentMissing,
-                      "QS-06: Different-key remember branch must preserve restoredSourceDocumentMissing")
-
-        // Preparing using the merged draft must succeed without decoding damaged document.txt.
-        let prepared = try FeedbackAttachmentJob.prepare(
-            merged,
-            zip: job.zip,
-            expectedZipSHA256: try XCTUnwrap(job.zipSHA256)
-        )
-        XCTAssertEqual(prepared.key, job.key)
-    }
 
     // MARK: - QS-07 (P2): Second Find does NOT reuse stale search probe across size epoch drift
 
@@ -881,64 +512,6 @@ final class Round36SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - QS-14 & QS-15 (P2): Host handoff failure preserves replyTrackingPending, and stale host failure ignores superseded attempts
 
-    @MainActor
-    func testQS14_And_QS15_HostHandoffPreservesTrackingPendingAndRejectsStaleFailures() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook, phase: .failed)
-        let draft = IncidentDraft(incident)
-
-        var followUpHandlers: [(SearchLaunchOutcome) -> Void] = []
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, transport, done in
-            if transport == .hostFollowUp {
-                followUpHandlers.append(done)
-            } else {
-                done(.confirmed)
-            }
-        }
-
-        // Open Quick Look fallback window with Retry Reply Tracking visible.
-        ErrorFeedback.showDraft(draft, failed: false, bringForward: false, trackingPending: true)
-        let win = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-        openedWindows.append(win)
-        XCTAssertFalse(win.hostHandoffRetryButtonForTesting.isHidden)
-        XCTAssertEqual(win.hostHandoffRetryButtonForTesting.title, ErrorFeedback.text("Retry Reply Tracking"))
-
-        // QS-14: Trigger My Feedback (A), let it fail -> shows Open My Feedback while retaining replyTrackingPending.
-        ErrorFeedback.openFollowUp(incident)
-        XCTAssertEqual(followUpHandlers.count, 1)
-        followUpHandlers[0](.failed)
-        XCTAssertEqual(win.hostHandoffRetryButtonForTesting.title, ErrorFeedback.text("Open My Feedback"))
-
-        // Retry My Feedback (B) and confirm -> clears host failure and REVEALS Retry Reply Tracking again!
-        ErrorFeedback.openFollowUp(incident)
-        XCTAssertEqual(followUpHandlers.count, 2)
-        followUpHandlers[1](.confirmed)
-        XCTAssertFalse(win.hostHandoffRetryButtonForTesting.isHidden)
-        XCTAssertEqual(win.hostHandoffRetryButtonForTesting.title, ErrorFeedback.text("Retry Reply Tracking"),
-                       "QS-14: Clearing My Feedback host failure must restore unresolved Retry Reply Tracking")
-
-        // QS-15: Reversed completion order without an open window: dispatch A, dispatch B, confirm B, then timeout A.
-        let incident2 = ErrorIncident(kind: .mermaid, source: .quicklook, phase: .failed)
-        let draft2 = IncidentDraft(incident2)
-        var materialsHandlers: [(SearchLaunchOutcome) -> Void] = []
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, transport, done in
-            if transport == .hostMaterials {
-                materialsHandlers.append(done)
-            } else {
-                done(.confirmed)
-            }
-        }
-        ErrorFeedback.prepareMaterials(draft2, skipConfirmation: true)
-        draft2.notes = "Edited notes for attempt B"
-        ErrorFeedback.prepareMaterials(draft2, skipConfirmation: true)
-        XCTAssertEqual(materialsHandlers.count, 2)
-
-        // Confirm B first, then deliver late timeout for A -> must NOT open a fallback window!
-        materialsHandlers[1](.confirmed)
-        materialsHandlers[0](.unconfirmedTimeout)
-        XCTAssertNil(ErrorFeedback.windowForTesting(incidentID: incident2.id),
-                     "QS-15: Stale older host failure after newer confirmation must NOT open a fallback window")
-    }
 
     // MARK: - QS-16 (P2): Appearance change performs ZERO synchronous disk reads
 
@@ -976,20 +549,6 @@ final class Round36SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - QS-17 (P3): Concurrent feedbackURLWithMetadata builds synchronize urlBuildCountForTesting
 
-    func testQS17_ConcurrentFeedbackURLBuildsSynchronizeCounter() {
-        ErrorIncident.urlBuildCountForTesting = 0
-        let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        let group = DispatchGroup()
-        for _ in 0..<24 {
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = incident.feedbackURLWithMetadata(includeDiagnostics: true, notes: "Concurrent note")
-                group.leave()
-            }
-        }
-        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
-        XCTAssertGreaterThanOrEqual(ErrorIncident.urlBuildCountForTesting, 24)
-    }
 
     // MARK: - QS-18 (P3): ShortcutProbe flags malformed AX values on .success as inconclusive (exit 5)
 

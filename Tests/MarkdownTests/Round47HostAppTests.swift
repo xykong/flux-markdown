@@ -36,15 +36,6 @@ final class Round47HostAppTests: XCTestCase {
 
     private func resetAllHostHooks() {
         MainActor.assumeIsolated {
-            GeneralFeedbackDraftStore.shared.reset()
-            GeneralFeedbackDraftStore.shared.resetRecoveryPersistenceForTesting()
-            GeneralFeedbackDraftStore.shared.openMaterialsWindowHandlerForTesting = nil
-            GeneralFeedbackDraftStore.failedSaveSpillDirectoryForTesting = nil
-            GeneralFeedbackDraftStore.recoveredDraftReadTimeoutForTesting = nil
-            FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
-            FeedbackMaterialWindow.spillDirectoryForTesting = nil
-            FeedbackMaterialWindow.spillFileReaderForTesting = nil
-            FeedbackMaterialWindow.spillDirectoryEnumeratorForTesting = nil
         }
     }
 
@@ -57,45 +48,6 @@ final class Round47HostAppTests: XCTestCase {
         return condition()
     }
 
-    private func makeSpillState(
-        sampleText: String,
-        notes: String,
-        includeDiagnostics: Bool = true,
-        diagnosticsEditRevision: UInt64 = 1,
-        diagnosticsContentRevision: UInt64 = 1,
-        explicitDiagnosticsChoice: Bool = false,
-        userEditedDiagnostics: Bool = false,
-        customDiagnostics: String? = nil,
-        textEditRevision: UInt64 = 1,
-        notesCopiedFromParent: Bool = false,
-        stateVersion: UUID = UUID()
-    ) -> FeedbackMaterialWindow.PreservedMaterialState {
-        let snapID = UUID()
-        return FeedbackMaterialWindow.PreservedMaterialState(
-            stateVersion: stateVersion,
-            activeSnapshotID: snapID,
-            liveParentOwnerSnapshotID: snapID,
-            sampleSlot: .init(
-                text: sampleText,
-                originalURL: nil,
-                provenance: "user-edited-sample",
-                displayName: "sample.md",
-                resources: []
-            ),
-            documentSlot: nil,
-            previousDocumentSlot: nil,
-            activeModeIndex: 0,
-            includeDiagnostics: includeDiagnostics,
-            diagnosticsEditRevision: diagnosticsEditRevision,
-            diagnosticsContentRevision: diagnosticsContentRevision,
-            explicitDiagnosticsChoice: explicitDiagnosticsChoice,
-            userEditedDiagnostics: userEditedDiagnostics,
-            customDiagnostics: customDiagnostics,
-            notes: notes,
-            textEditRevision: textEditRevision,
-            notesCopiedFromParent: notesCopiedFromParent
-        )
-    }
 
     // MARK: - F-01 (P1): Sparkle abort preserves post-handoff restoration marker while clearing pre-handoff/cancelled outcomes
 
@@ -143,62 +95,6 @@ final class Round47HostAppTests: XCTestCase {
 
     // MARK: - F-02 (P2): One readable recovery file plus a damaged sibling surfaces explicit partial-recovery warning
 
-    @MainActor
-    func testF02_SingleReadableRecoveryPlusDamagedSiblingSurfacesPartialRecoveryWarning() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("f02-spills", isDirectory: true)
-        try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-
-        let incidentID = UUID()
-        let readableState = makeSpillState(
-            sampleText: "# Readable sample",
-            notes: "Recovered readable notes",
-            textEditRevision: 4
-        )
-        let goodURL = spillDir.appendingPathComponent("\(incidentID.uuidString).json")
-        let badURL = spillDir.appendingPathComponent("\(incidentID.uuidString).new-draft.json")
-        try JSONEncoder().encode(readableState).write(to: goodURL)
-        try Data("{corrupted json".utf8).write(to: badURL)
-
-        // 1) Low-level read result must preserve `hasDamagedSibling: true` on `.loaded`.
-        var rawResult: FeedbackMaterialWindow.RecoveredDraftReadResult?
-        FeedbackMaterialWindow.readRecoveredDraftStateResultAsync(for: incidentID) { rawResult = $0 }
-        XCTAssertTrue(waitUntil(timeout: 3.0) { rawResult != nil })
-        if case .loaded(let state, let hasDamagedSibling) = rawResult {
-            XCTAssertEqual(state.notes, "Recovered readable notes")
-            XCTAssertTrue(hasDamagedSibling, "F-02: Single readable spill beside damaged sibling must carry hasDamagedSibling == true")
-        } else {
-            XCTFail("F-02: Expected .loaded(..., hasDamagedSibling: true), got \(String(describing: rawResult))")
-        }
-
-        // 2) Closed-editor restoration via GeneralFeedbackDraftStore must hydrate readable notes
-        //    WITHOUT claiming "Previous draft restored." and must retain explicit partial-recovery state.
-        let store = GeneralFeedbackDraftStore(languagePreferenceProvider: { "en" })
-        var scanDone = false
-        store.reconcileRecoveredUnsentMaterialDraftsOnLaunch { scanDone = true }
-        XCTAssertTrue(waitUntil(timeout: 3.0) { scanDone && store.recoveredUnsentDrafts.contains(where: { $0.incidentID == incidentID }) })
-
-        let restored = store.restoreRecoveredUnsentDraft(incidentID, openMaterialsWindow: false)
-        XCTAssertTrue(restored)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !store.isLoadingActiveRecoveredDraft })
-
-        XCTAssertEqual(store.notes, "Recovered readable notes", "F-02: Readable notes should still hydrate")
-        XCTAssertNotEqual(store.statusKey, "Previous draft restored.", "F-02: Must never report a clean restore while a damaged sibling exists")
-        let conflict = try XCTUnwrap(store.activeRecoveredDraftConflict, "F-02: Partial-recovery conflict state must stay active")
-        XCTAssertEqual(conflict.versionCount, 1)
-        XCTAssertTrue(conflict.hasDamagedSibling)
-        XCTAssertTrue(store.isActiveReportIncompleteFromRecovery)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: badURL.path), "F-02: Damaged sibling must remain untouched on disk")
-
-        // 3) Once damaged sibling is removed and user retries, clean restore succeeds!
-        try FileManager.default.removeItem(at: badURL)
-        var retrySucceeded: Bool?
-        store.retryLoadingRecoveredDraft(for: incidentID) { retrySucceeded = $0 }
-        XCTAssertTrue(waitUntil(timeout: 3.0) { retrySucceeded != nil })
-        XCTAssertEqual(retrySucceeded, true)
-        XCTAssertNil(store.activeRecoveredDraftConflict)
-        XCTAssertFalse(store.isActiveReportIncompleteFromRecovery)
-    }
 
     // MARK: - F-03 (P2): Saturated canonical lookup pool queues bounded retry and late-binds current render once a worker frees
 
@@ -281,79 +177,4 @@ final class Round47HostAppTests: XCTestCase {
 
     // MARK: - F-04 (P2): Recovery deduplication preserves distinct provenance and revision states with identical visible bytes
 
-    @MainActor
-    func testF04_RecoveryDeduplicationPreservesDistinctProvenanceAndRevisionStatesWithIdenticalBytes() throws {
-        let spillDir = isolation.rootDirectory.appendingPathComponent("f04-spills", isDirectory: true)
-        try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true)
-        FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-
-        let incidentID = UUID()
-        // Same visible bytes (`sampleText`, `notes`, `includeDiagnostics: true`, `customDiagnostics: nil`),
-        // but State A is auto-copied notes with implicit diagnostics rev 1 while State B is independent notes
-        // with explicit diagnostics choice rev 5!
-        let stateA = makeSpillState(
-            sampleText: "# Same body",
-            notes: "Identical notes text",
-            includeDiagnostics: true,
-            diagnosticsEditRevision: 1,
-            diagnosticsContentRevision: 1,
-            explicitDiagnosticsChoice: false,
-            userEditedDiagnostics: false,
-            customDiagnostics: nil,
-            textEditRevision: 1,
-            notesCopiedFromParent: true
-        )
-        let stateB = makeSpillState(
-            sampleText: "# Same body",
-            notes: "Identical notes text",
-            includeDiagnostics: true,
-            diagnosticsEditRevision: 5,
-            diagnosticsContentRevision: 1,
-            explicitDiagnosticsChoice: true,
-            userEditedDiagnostics: false,
-            customDiagnostics: nil,
-            textEditRevision: 4,
-            notesCopiedFromParent: false
-        )
-
-        XCTAssertFalse(
-            stateA.asConflictSnapshot().matchesRecoveryIdentity(of: stateB.asConflictSnapshot()),
-            "F-04: Snapshots differing in provenance or revisions must not match"
-        )
-        XCTAssertFalse(
-            stateA.matchesRecoveryIdentityAndParentOwner(of: stateB),
-            "F-04: PreservedMaterialState with differing provenance or revisions must not collapse"
-        )
-
-        // Exact behavioral clone (different UUIDs only) STILL matches as a true duplicate!
-        let stateBClone = makeSpillState(
-            sampleText: "# Same body",
-            notes: "Identical notes text",
-            includeDiagnostics: true,
-            diagnosticsEditRevision: 5,
-            diagnosticsContentRevision: 1,
-            explicitDiagnosticsChoice: true,
-            userEditedDiagnostics: false,
-            customDiagnostics: nil,
-            textEditRevision: 4,
-            notesCopiedFromParent: false
-        )
-        XCTAssertTrue(stateB.matchesRecoveryIdentityAndParentOwner(of: stateBClone))
-
-        // On-disk reader must treat State A and State B as 2 distinct candidates (NOT collapse them into 1!).
-        let urlA = spillDir.appendingPathComponent("\(incidentID.uuidString).json")
-        let urlB = spillDir.appendingPathComponent("\(incidentID.uuidString).new-draft.json")
-        try JSONEncoder().encode(stateA).write(to: urlA)
-        try JSONEncoder().encode(stateB).write(to: urlB)
-
-        var readRes: FeedbackMaterialWindow.RecoveredDraftReadResult?
-        FeedbackMaterialWindow.readRecoveredDraftStateResultAsync(for: incidentID) { readRes = $0 }
-        XCTAssertTrue(waitUntil(timeout: 3.0) { readRes != nil })
-        if case .multipleCandidates(let count, let hasDamagedSibling) = readRes {
-            XCTAssertEqual(count, 2, "F-04: Both provenance-distinct states must remain distinct recovery candidates")
-            XCTAssertFalse(hasDamagedSibling)
-        } else {
-            XCTFail("F-04: Expected .multipleCandidates(count: 2, hasDamagedSibling: false), got \(String(describing: readRes))")
-        }
-    }
 }

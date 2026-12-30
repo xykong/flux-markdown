@@ -30,36 +30,16 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r14-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
-        IncidentNotice.detachedSaveFailurePresenterForTesting = nil
         SafePasteboard.writerOverride = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         R14BlockedTelemetryProtocol.reset()
     }
 
     override func tearDown() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
-        IncidentNotice.detachedSaveFailurePresenterForTesting = nil
         SafePasteboard.writerOverride = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         R14BlockedTelemetryProtocol.reset()
         for suite in isolatedDefaultSuites {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
@@ -465,140 +445,9 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q14-06: Delayed XPC launch + retry coalesces by operationID and preserves single editor
 
-    @MainActor
-    func testQ14_06_BrokerCoalescesDelayedRetryAndHostDeduplicatesOperationID() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("q14-06-handoffs", isDirectory: true)
-        let coordinator = FeedbackHandoffBrokerCoordinator(ttl: 300)
-        let opID = UUID()
-
-        var performCalls = 0
-        var delayedFinish: ((Bool) -> Void)?
-        var replies: [Bool] = []
-
-        coordinator.dispatch(operationID: opID, reply: { replies.append($0) }) { settle in
-            performCalls += 1
-            delayedFinish = settle
-        }
-        // Retry with the exact same operationID while first launch is still delayed!
-        coordinator.dispatch(operationID: opID, reply: { replies.append($0) }) { settle in
-            performCalls += 1
-            settle(true)
-        }
-        XCTAssertEqual(performCalls, 1, "Broker must coalesce retry into in-flight launch for matching operationID")
-        XCTAssertTrue(replies.isEmpty)
-
-        delayedFinish?(true)
-        XCTAssertEqual(replies, [true, true], "Both callers must receive one terminal result when delayed launch settles")
-
-        // A third retry after confirmation returns true immediately without relaunching.
-        coordinator.dispatch(operationID: opID, reply: { replies.append($0) }) { settle in
-            performCalls += 1
-            settle(true)
-        }
-        XCTAssertEqual(performCalls, 1)
-        XCTAssertEqual(replies, [true, true, true])
-
-        // Verify Quick Look timeout marks unconfirmed and preserves operationID across retry!
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        var sentOpIDs: [UUID] = []
-        var unconfirmedFlags: [Bool] = []
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, finish in
-            XCTAssertEqual(transport, .hostReview)
-            if let req = IncidentFeedbackRequest.decode(data), let id = req.operationID {
-                sentOpIDs.append(id)
-            }
-            finish(.unconfirmedTimeout)
-        }
-        let qlDraft = IncidentDraft(ErrorIncident(kind: .renderer, source: .quicklook))
-        ErrorFeedback.report(qlDraft, review: true, onDeliveryFailure: { _, unconfirmed in
-            unconfirmedFlags.append(unconfirmed)
-        })
-        ErrorFeedback.report(qlDraft, review: true, onDeliveryFailure: { _, unconfirmed in
-            unconfirmedFlags.append(unconfirmed)
-        })
-        XCTAssertEqual(unconfirmedFlags, [true, true])
-        XCTAssertEqual(sentOpIDs.count, 2)
-        XCTAssertEqual(sentOpIDs[0], sentOpIDs[1], "Retrying after unconfirmed timeout must reuse the same operationID")
-
-        // Host-side deduplication: if two broker handoffs carry the same operationID, only one draft identity is opened.
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        let baseIncident = ErrorIncident(kind: .renderer, source: .quicklook)
-        var req1 = IncidentFeedbackRequest(incident: baseIncident, includeDiagnostics: true, notes: "note")
-        req1.review = true
-        req1.operationID = opID
-        let t1 = try IncidentFeedbackHandoff(request: req1, createdAt: Date()).persist(in: dir)
-        let t2 = try IncidentFeedbackHandoff(request: req1, createdAt: Date()).persist(in: dir)
-
-        var presentedIDs: [UUID] = []
-        let e1 = expectation(description: "first handoff")
-        XCTAssertTrue(ErrorFeedback.receive(IncidentFeedbackHandoff.hostURL(for: t1), handoffDirectory: dir) { draft, _ in
-            ErrorFeedback.showDraft(draft, bringForward: false)
-            presentedIDs.append(draft.incident.id)
-            e1.fulfill()
-        })
-        wait(for: [e1], timeout: 5.0)
-        let e2 = expectation(description: "duplicate operationID handoff")
-        XCTAssertTrue(ErrorFeedback.receive(IncidentFeedbackHandoff.hostURL(for: t2), handoffDirectory: dir) { draft, _ in
-            ErrorFeedback.showDraft(draft, bringForward: false)
-            presentedIDs.append(draft.incident.id)
-            e2.fulfill()
-        })
-        wait(for: [e2], timeout: 5.0)
-        XCTAssertEqual(presentedIDs.count, 2)
-        XCTAssertEqual(presentedIDs[0], presentedIDs[1], "Host must reuse the single existing draft/editor for duplicate operationID")
-        ErrorFeedback.windowForTesting(incidentID: presentedIDs[0])?.close()
-    }
 
     // MARK: - Q14-07: Replacing a notice in place must not swallow a delayed Report failure
 
-    @MainActor
-    func testQ14_07_ReplacingLimitNoticeDoesNotSwallowDelayedReportFailure() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        var pendingReply: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, finish in
-            pendingReply = finish
-        }
-
-        let host = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 480))
-        let docToken = UUID()
-        IncidentNotice.setDocumentToken(docToken, for: host)
-
-        let originalIncident = ErrorIncident(kind: .previewLimit, source: .quicklook)
-        let firstNotice = IncidentNotice.attach(to: host, incident: originalIncident, recoveryTitle: "Open in FluxMarkdown", recovery: {})
-        firstNotice.triggerReportForTesting()
-        let deadline1 = Date().addingTimeInterval(2.0)
-        while pendingReply == nil && Date() < deadline1 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        XCTAssertNotNil(pendingReply)
-
-        // Replace the notice for the SAME document before the broker failure arrives.
-        let replacementIncident = ErrorIncident(kind: .previewLimit, source: .quicklook)
-        _ = IncidentNotice.attach(to: host, incident: replacementIncident, recoveryTitle: "Follow Changes", recovery: {})
-        XCTAssertNil(firstNotice.superview, "Original notice was replaced")
-
-        // Now deliver delayed failure -> fallback MUST still mount once in host!
-        pendingReply?(.failed)
-        let fallbacks = host.subviews.compactMap { $0 as? IncidentNotice }.filter { $0.isFallbackOverlay }
-        XCTAssertEqual(fallbacks.count, 1, "Replacing a notice for the same document must not swallow delayed Report failure")
-
-        // Genuine document switch drops stale delayed failure.
-        var staleReply: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, finish in staleReply = finish }
-        let notice2 = IncidentNotice.attach(to: host, incident: ErrorIncident(kind: .renderer, source: .quicklook), recoveryTitle: "Reload", recovery: {})
-        notice2.triggerReportForTesting()
-        let deadline2 = Date().addingTimeInterval(2.0)
-        while staleReply == nil && Date() < deadline2 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        IncidentNotice.setDocumentToken(UUID(), for: host)
-        for existing in host.subviews.compactMap({ $0 as? IncidentNotice }) where existing.isFallbackOverlay {
-            existing.removeFromSuperview()
-        }
-        staleReply?(.failed)
-        XCTAssertEqual(host.subviews.compactMap { $0 as? IncidentNotice }.filter { $0.isFallbackOverlay }.count, 0,
-                       "Genuine document change must drop stale delayed Report failure")
-    }
 
     // MARK: - Q14-08: Quick Look diagram Copy PNG recovery stacks above size warning in shared host (incl. Arabic RTL)
 
@@ -663,205 +512,12 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q14-09: Clear History enforces absolute deadline behind a blocked save and never clears after expiry
 
-    func testQ14_09_ClearHistoryExpiresTimelyBehindBlockedSaveAndPreservesHistory() throws {
-        let historyFile = isolation.rootDirectory.appendingPathComponent("q14-09-incidents.json")
-        let initial = ErrorIncident(kind: .renderer, source: .app)
-        let store = ErrorIncidentStore(fileURL: historyFile, asyncPersistence: true)
-        store.ordinaryWriteLockTimeoutForTesting = 0.8
-        store.record(initial)
-        store.flush()
-        XCTAssertEqual(store.incidents.count, 1)
-
-        // Hold cross-process flock on `.q14-09-incidents.json.lock`.
-        let lockURL = historyFile.deletingLastPathComponent().appendingPathComponent(".\(historyFile.lastPathComponent).lock")
-        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        XCTAssertGreaterThanOrEqual(fd, 0)
-        XCTAssertEqual(flock(fd, LOCK_EX), 0)
-        defer {
-            _ = flock(fd, LOCK_UN)
-            Darwin.close(fd)
-        }
-
-        // Enqueue an ordinary record (blocks on flock), then request clearAsync(timeout: 0.2).
-        let second = ErrorIncident(kind: .images, source: .app)
-        store.record(second)
-        let start = Date()
-        var clearResult: Bool?
-        var clearCallbackCount = 0
-        store.clearAsync(timeout: 0.2) { ok in
-            clearResult = ok
-            clearCallbackCount += 1
-        }
-        XCTAssertTrue(waitUntil(timeout: 1.5) { clearResult != nil })
-        let elapsed = Date().timeIntervalSince(start)
-        XCTAssertEqual(clearResult, false, "Queued clear must fail once its absolute request deadline expires")
-        XCTAssertLessThan(elapsed, 0.7, "Clear timeout must fire promptly instead of waiting behind an earlier blocked save")
-
-        // Release external lock and drain queue -> expired clear MUST NOT erase history later!
-        _ = flock(fd, LOCK_UN)
-        store.flush()
-        _ = waitUntil(timeout: 0.2) { false }
-        XCTAssertEqual(clearCallbackCount, 1, "Expired clear must settle exactly once")
-        let reloaded = ErrorIncidentStore(fileURL: historyFile, asyncPersistence: false)
-        XCTAssertFalse(reloaded.incidents.isEmpty, "Expired clear must never wipe persisted history after lock release")
-    }
 
     // MARK: - Q14-10: Stalled attachment preparation times out without blocking unrelated report windows
 
-    @MainActor
-    func testQ14_10_StalledAttachmentPrepareDoesNotBlockSecondWindowAndRecoversWithoutUpload() throws {
-        let goodFile = isolation.rootDirectory.appendingPathComponent("q14-10-good.md")
-        try "# Good Doc\n".write(to: goodFile, atomically: true, encoding: .utf8)
-
-        let blockDir = isolation.rootDirectory.appendingPathComponent("q14-10-res", isDirectory: true)
-        try FileManager.default.createDirectory(at: blockDir, withIntermediateDirectories: true)
-        let resA = blockDir.appendingPathComponent("stalled.png")
-        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: resA)
-
-        // Create a FIFO so reading the resource blocks synchronously like a hung volume!
-        let fifoPath = blockDir.appendingPathComponent("hung.png").path
-        XCTAssertEqual(mkfifo(fifoPath, 0o600), 0)
-        // Hold write-side? No, opening a regular FIFO with O_RDONLY without O_NONBLOCK blocks,
-        // whereas BoundedFileReader uses O_NONBLOCK. Instead use metadataInspectorForTesting to block window A cleanly!
-        let blockedEntered = DispatchSemaphore(value: 0)
-        let releaseBlocked = DispatchSemaphore(value: 0)
-        defer { releaseBlocked.signal() }
-
-        let draftA = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
-        draftA.materialContext = FeedbackMaterialContext(document: "# A", sample: nil, originalURL: goodFile, provenance: "test", displayName: "a.md")
-        draftA.includeDocument = false
-        let winA = IncidentReportWindow(draft: draftA)
-        defer { winA.close() }
-        winA.attachmentPrepareTimeoutForTesting = 0.15
-        let workerFinished = DispatchSemaphore(value: 0)
-        var uploadStartCount = 0
-        winA.onUploadStartForTesting = { uploadStartCount += 1 }
-        winA.onPrepareWorkerCompletedForTesting = { workerFinished.signal() }
-        var blockFirst = true
-        winA.metadataInspectorForTesting = { _ in
-            if blockFirst {
-                blockFirst = false
-                blockedEntered.signal()
-                _ = releaseBlocked.wait(timeout: .now() + 5)
-            }
-            return .absent
-        }
-
-        // Enable attachment and trigger Continue on window A -> blocks inside prepareAttachment!
-        winA.setIncludeDocumentForTesting(true)
-        winA.clickSubmitForTesting()
-        XCTAssertEqual(blockedEntered.wait(timeout: .now() + 3), .success)
-
-        // Window B for an unrelated incident must prepare its local ZIP immediately while A is blocked!
-        let draftB = IncidentDraft(ErrorIncident(kind: .images, source: .app))
-        draftB.materialContext = FeedbackMaterialContext(document: "# B", sample: nil, originalURL: goodFile, provenance: "test", displayName: "b.md")
-        draftB.includeDocument = true
-        let winB = IncidentReportWindow(draft: draftB)
-        defer { winB.close() }
-        winB.metadataInspectorForTesting = { _ in .absent }
-        winB.setIncludeDocumentForTesting(true)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { winB.isRevealEnabledForTesting && draftB.attachmentURL != nil },
-                      "Unrelated report window B must prepare local ZIP without waiting on stalled window A")
-
-        // Window A hits its prepare timeout -> restores controls, displays exact localized timeout message, and discards pendingConsent (B17-28).
-        let expectedTimeoutMessage = ErrorFeedback.text(
-            "Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment."
-        )
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !winA.isPreparingForTesting && winA.isSubmitEnabledForTesting })
-        XCTAssertEqual(winA.statusTextForTesting, expectedTimeoutMessage)
-
-        // Release A's stalled worker, wait deterministically for the worker + main queue to drain,
-        // and require ZERO upload starts before explicit retry (B17-28).
-        releaseBlocked.signal()
-        XCTAssertEqual(workerFinished.wait(timeout: .now() + 3), .success)
-        let drainedMain = expectation(description: "drain main after late prepare")
-        DispatchQueue.main.async { drainedMain.fulfill() }
-        wait(for: [drainedMain], timeout: 3.0)
-        XCTAssertEqual(uploadStartCount, 0, "Late timed-out prepare must NEVER start an automatic upload")
-        XCTAssertFalse(winA.isUploadingOrDeletingForTesting)
-
-        // Window A can now recover cleanly on retry!
-        winA.attachmentPrepareTimeoutForTesting = nil
-        winA.setIncludeDocumentForTesting(true)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { winA.isRevealEnabledForTesting && draftA.attachmentURL != nil })
-        XCTAssertEqual(uploadStartCount, 0, "Local re-prepare without explicit Continue must not start upload")
-    }
 
     // MARK: - Q14-11: Confirmed report save failures survive window closure and concurrent save to destination B
 
-    @MainActor
-    func testQ14_11_DetachedReportSaveFailureSurfacesAfterCloseAndAfterSecondSaveToDifferentDest() throws {
-        let queue = DestinationPublicationQueue()
-        let destA = isolation.rootDirectory.appendingPathComponent("report-A.md")
-        let destB = isolation.rootDirectory.appendingPathComponent("report-B.md")
-        let destRetry = isolation.rootDirectory.appendingPathComponent("report-retry.md")
-
-        let aStarted = DispatchSemaphore(value: 0)
-        let releaseA = DispatchSemaphore(value: 0)
-
-        let draft = IncidentDraft(ErrorIncident(kind: .exportPDF, source: .app))
-        draft.notes = "Exact snapshot notes"
-        let win = IncidentReportWindow(draft: draft)
-        win.reportPublicationQueue = queue
-        var nextDest = destA
-        win.saveReportDestinationProviderForTesting = { nextDest }
-        win.saveReportFileWriterForTesting = { text, url in
-            if url == destA {
-                aStarted.signal()
-                _ = releaseA.wait(timeout: .now() + 5)
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
-            }
-            try text.write(to: url, atomically: true, encoding: .utf8)
-        }
-        var detachedFailures: [(String, URL, () -> Void)] = []
-        win.detachedSaveFailurePresenterForTesting = { _, reportText, url, _, retry in
-            detachedFailures.append((reportText, url, retry))
-        }
-
-        // Start failing Save A, then immediately save to different destination B (succeeds).
-        win.saveReportForTesting()
-        XCTAssertEqual(aStarted.wait(timeout: .now() + 3), .success)
-        nextDest = destB
-        win.saveReportForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { FileManager.default.fileExists(atPath: destB.path) })
-
-        // Flush waiter must report failedCount == 1 when A fails!
-        var summary: DestinationPublicationQueue.FlushSummary?
-        queue.flushPendingWritesWithSummaryAsync(timeout: 5.0) { summary = $0 }
-        releaseA.signal()
-
-        XCTAssertTrue(waitUntil(timeout: 3.0) { detachedFailures.count == 1 && summary != nil })
-        XCTAssertEqual(summary?.drained, true)
-        XCTAssertEqual(summary?.failedCount, 1, "PublicationQueue must report failed outcome to drain waiters")
-        XCTAssertEqual(summary?.allSucceeded, false)
-        XCTAssertEqual(detachedFailures[0].1, destA)
-        XCTAssertTrue(detachedFailures[0].0.contains("Exact snapshot notes"))
-
-        // Triggering retry from detached failure writes the exact snapshot to destRetry!
-        nextDest = destRetry
-        detachedFailures[0].2()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { FileManager.default.fileExists(atPath: destRetry.path) })
-        XCTAssertTrue((try String(contentsOf: destRetry, encoding: .utf8)).contains("Exact snapshot notes"))
-
-        // Repeat with window closure while Save A is in flight!
-        let a2Started = DispatchSemaphore(value: 0)
-        let releaseA2 = DispatchSemaphore(value: 0)
-        let destA2 = isolation.rootDirectory.appendingPathComponent("report-A2.md")
-        win.saveReportFileWriterForTesting = { _, url in
-            if url == destA2 {
-                a2Started.signal()
-                _ = releaseA2.wait(timeout: .now() + 5)
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
-            }
-        }
-        nextDest = destA2
-        win.saveReportForTesting()
-        XCTAssertEqual(a2Started.wait(timeout: .now() + 3), .success)
-        win.close()
-        releaseA2.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { detachedFailures.count == 2 })
-        XCTAssertEqual(detachedFailures[1].1, destA2)
-    }
 
     // MARK: - Q14-12: Persistent incident delays first usage sample until disclosure is visibly shown
 
@@ -929,44 +585,6 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q14-14: 100-job attachment limit surfaces capacityReached + Open My Feedback directly
 
-    @MainActor
-    func testQ14_14_FullAttachmentJournalReturnsCapacityReachedAndExposesMyFeedbackAction() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("q14-14-jobs", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = dir
-        defer { FeedbackAttachmentJob.directoryOverride = nil }
-
-        // Populate 100 UUID directories to hit the global 100-job capacity cap.
-        for _ in 0..<100 {
-            let folder = dir.appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        }
-
-        let freshIncident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(freshIncident)
-        draft.materialContext = FeedbackMaterialContext(document: "# Fresh doc", sample: nil, originalURL: nil, provenance: "test", displayName: "fresh.md")
-        draft.includeDocument = true
-        let zip = try draft.prepareDocumentAttachment()
-        let sha = try XCTUnwrap(draft.attachmentZipSHA256)
-
-        // Direct API must throw distinct `.capacityReached` (NOT `.busy`).
-        XCTAssertThrowsError(try FeedbackAttachmentJob.prepare(draft, zip: zip, expectedZipSHA256: sha)) { err in
-            XCTAssertEqual(err as? FeedbackAttachmentError, .capacityReached)
-        }
-
-        // Report window for fresh incident (no local job -> Delete hidden) shows Open My Feedback action!
-        var followUpOpened = false
-        ErrorFeedback.showFollowUp = { followUpOpened = true }
-        let win = IncidentReportWindow(draft: draft)
-        defer { win.close() }
-        XCTAssertTrue(waitUntil(timeout: 3.0) { win.isRevealEnabledForTesting })
-        win.clickSubmitForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !win.isManageAttachmentsHiddenForTesting })
-        XCTAssertTrue(win.isDeleteAttachmentHiddenForTesting, "Fresh incident has no local job so Delete stays hidden")
-        XCTAssertTrue(win.statusTextForTesting.contains("100"))
-        win.clickManageAttachmentsForTesting()
-        XCTAssertTrue(followUpOpened, "Open My Feedback button must open attachment manager directly")
-    }
 
     // MARK: - Q14-15: Closing unrendered preview preserves legacy scroll offset; genuine scroll to 0 still saves 0
 
@@ -1072,56 +690,6 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q14-17: Report uses direct diagnostics-only GitHub path while Review opens FluxMarkdown editor in all 6 locales
 
-    @MainActor
-    func testQ14_17_QuickLookReportVsReviewRoutesDistinctlyAcrossAllSixLocales() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        var observed: [(transport: ErrorFeedback.QuickLookFeedbackTransport, review: Bool, includeDocument: Bool?)] = []
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, finish in
-            let req = IncidentFeedbackRequest.decode(data)
-            observed.append((transport, req?.review ?? false, req?.includeDocument))
-            finish(.confirmed)
-        }
-
-        let host = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 480))
-        let notice = IncidentNotice.attach(to: host, incident: ErrorIncident(kind: .renderer, source: .quicklook), recoveryTitle: "Reload", recovery: {})
-        notice.triggerReportForTesting()
-        let deadlineReport = Date().addingTimeInterval(2.0)
-        while observed.count < 1 && Date() < deadlineReport {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        notice.triggerReviewForTesting()
-        let deadlineReview = Date().addingTimeInterval(2.0)
-        while observed.count < 2 && Date() < deadlineReview {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-
-        XCTAssertEqual(observed.count, 2)
-        XCTAssertEqual(observed[0].transport, .directGitHub, "Primary Report This Problem in Quick Look must use direct diagnostics-only GitHub path")
-        XCTAssertEqual(observed[0].review, false)
-        XCTAssertNil(observed[0].includeDocument)
-        XCTAssertEqual(observed[1].transport, .hostReview, "Explicit Review Feedback must open FluxMarkdown's local review editor")
-        XCTAssertEqual(observed[1].review, true)
-
-        // Verify distinct localized help strings in all 6 locales for both targets!
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let locales = ["en", "zh-Hans", "de", "fr", "es", "ar"]
-        for target in ["Sources/Markdown", "Sources/MarkdownPreview"] {
-            for locale in locales {
-                let path = root.appendingPathComponent("\(target)/\(locale).lproj/Localizable.strings")
-                let dict = try XCTUnwrap(NSDictionary(contentsOf: path) as? [String: String])
-                let reportHelp = try XCTUnwrap(dict["Opens GitHub with this error and system information. You confirm publication there."])
-                let reviewHelp = try XCTUnwrap(dict["Opens FluxMarkdown to review this error and system information before you confirm on GitHub."])
-                XCTAssertFalse(reportHelp.isEmpty)
-                XCTAssertFalse(reviewHelp.isEmpty)
-                XCTAssertNotEqual(reportHelp, reviewHelp, "Report and Review guidance must be distinct in \(target)/\(locale)")
-                XCTAssertNotNil(dict["FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."])
-                XCTAssertNotNil(dict["Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment."])
-                XCTAssertNotNil(dict["The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue."])
-                XCTAssertNotNil(dict["Open My Feedback"])
-                XCTAssertNotNil(dict["Choose another folder to save this report, or copy it to the clipboard instead."])
-            }
-        }
-    }
 
     // MARK: - W14-05 (Swift Contract): <picture> group succeeds when selected/fallback survives, fails only when none survive
 

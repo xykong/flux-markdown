@@ -11,26 +11,16 @@ final class Round19SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r19-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: PreviewViewController.self) }
         LocalizationManager.bootstrapInProcess(initialPreference: "en")
     }
 
     override func tearDown() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
             LocalizationManager.apply(languageCode: "en")
@@ -325,89 +315,6 @@ final class Round19SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q19-04: Direct GitHub feedback preserves .unconfirmed across broker lease expiry and retries
 
-    func testQ19_04_DirectGitHubFeedbackPreservesUnconfirmedStatusAndOperationID() throws {
-        let coord = FeedbackHandoffBrokerCoordinator(ttl: 300, inFlightLeaseTimeout: 0.12)
-        let brokerMainQueue = DispatchQueue(label: "com.flux.r19.q19-04.broker-main")
-        let launcher = DirectFeedbackIssueLauncher(coordinator: coord, openerQueue: brokerMainQueue)
-
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook, stage: "display")
-        let draft = IncidentDraft(incident)
-        draft.notes = "Direct feedback test"
-
-        let openerStarted = expectation(description: "opener started")
-        let releaseOpener = DispatchSemaphore(value: 0)
-        var openCount = 0
-        let openLock = NSLock()
-
-        var observedOperationIDs: [UUID?] = []
-        var fallbackStates: [Bool] = []
-
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        ErrorFeedback.followRepliesEnabled = { false }
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, completion in
-            XCTAssertEqual(transport, .directGitHub)
-            let req = IncidentFeedbackRequest.decode(data)
-            observedOperationIDs.append(req?.operationID)
-            launcher.launchWithStatus(
-                requestData: data,
-                opener: { _ in
-                    openLock.lock()
-                    openCount += 1
-                    let first = (openCount == 1)
-                    openLock.unlock()
-                    if first {
-                        openerStarted.fulfill()
-                        _ = releaseOpener.wait(timeout: .now() + 2.0)
-                    }
-                    return true
-                }
-            ) { status in
-                let mapped: SearchLaunchOutcome
-                switch status {
-                case .confirmed: mapped = .confirmed
-                case .confirmedTrackingPending: mapped = .confirmedTrackingPending
-                case .unconfirmed: mapped = .unconfirmedTimeout
-                case .failed: mapped = .failed
-                }
-                DispatchQueue.main.async { completion(mapped) }
-            }
-        }
-
-        // First attempt: broker opener blocks past the 0.12s lease -> replies .unconfirmed -> .unconfirmedTimeout.
-        let fail1 = expectation(description: "first unconfirmed")
-        ErrorFeedback.report(draft, review: false, onDeliveryFailure: { _, unconfirmed in
-            fallbackStates.append(unconfirmed)
-            fail1.fulfill()
-        }, openURL: { _ in false })
-        wait(for: [openerStarted], timeout: 3.0)
-        wait(for: [fail1], timeout: 3.0)
-
-        // Second attempt (retry while expired lease is deduplicated): MUST keep SAME operationID and report unconfirmed!
-        let fail2 = expectation(description: "second unconfirmed")
-        ErrorFeedback.report(draft, review: false, onDeliveryFailure: { _, unconfirmed in
-            fallbackStates.append(unconfirmed)
-            fail2.fulfill()
-        }, openURL: { _ in false })
-        wait(for: [fail2], timeout: 3.0)
-
-        // Third attempt: STILL keeps SAME operationID and NEVER launches a second browser form!
-        let fail3 = expectation(description: "third unconfirmed")
-        ErrorFeedback.report(draft, review: false, onDeliveryFailure: { _, unconfirmed in
-            fallbackStates.append(unconfirmed)
-            fail3.fulfill()
-        }, openURL: { _ in false })
-        wait(for: [fail3], timeout: 3.0)
-
-        releaseOpener.signal()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-
-        XCTAssertEqual(observedOperationIDs.count, 3)
-        XCTAssertNotNil(observedOperationIDs[0])
-        XCTAssertEqual(observedOperationIDs[0], observedOperationIDs[1], "First retry must retain operationID")
-        XCTAssertEqual(observedOperationIDs[0], observedOperationIDs[2], "Second retry must retain operationID")
-        XCTAssertEqual(fallbackStates, [true, true, true], "All unconfirmed attempts must present unconfirmed fallback")
-        XCTAssertEqual(openCount, 1, "Delayed original open plus retries must open at most ONE GitHub form")
-    }
 
     // MARK: - Q19-05: Unclosed fence inside YAML front matter does not hide real body images
 
@@ -592,78 +499,6 @@ final class Round19SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q19-09: Deferred ZIP rebuild wakes up when another window frees a global prepare slot
 
-    func testQ19_09_DeferredZipRebuildWakesWhenSiblingWindowReleasesSlot() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("q19-09", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        func makeDraft(name: String, body: String) throws -> IncidentDraft {
-            let url = dir.appendingPathComponent(name)
-            try body.write(to: url, atomically: true, encoding: .utf8)
-            let incident = ErrorIncident(kind: .renderer, source: .app, stage: "display")
-            let draft = IncidentDraft(incident)
-            draft.includeDiagnostics = true
-            draft.includeDocument = true
-            draft.materialContext = FeedbackMaterialContext(
-                document: body,
-                sample: nil,
-                originalURL: url,
-                provenance: "test",
-                displayName: name
-            )
-            return draft
-        }
-
-        // Window 5 prepares cleanly first and sits idle.
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in .absent }
-        let idleDraft = try makeDraft(name: "idle.md", body: "# Idle Doc\n")
-        let idleWindow = IncidentReportWindow(draft: idleDraft)
-        defer { idleWindow.window?.close() }
-        XCTAssertTrue(waitUntil(timeout: 5.0) {
-            !idleWindow.isPreparingForTesting && idleWindow.isRevealEnabledForTesting
-        })
-
-        // Occupy all 4 global prepare slots using 4 sibling windows blocked inside their metadata inspector.
-        let slotGate = DispatchSemaphore(value: 0)
-        let enteredLock = NSLock()
-        var enteredSlots = 0
-        var siblingWindows: [IncidentReportWindow] = []
-        defer {
-            for _ in 0..<4 { slotGate.signal() }
-            for win in siblingWindows { win.window?.close() }
-        }
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in
-            let queueLabel = String(cString: __dispatch_queue_get_label(nil))
-            guard queueLabel.contains("FeedbackAttachmentPrepare") else {
-                return .absent
-            }
-            enteredLock.lock()
-            enteredSlots += 1
-            enteredLock.unlock()
-            _ = slotGate.wait(timeout: .now() + 8.0)
-            return .absent
-        }
-        for i in 1...4 {
-            let d = try makeDraft(name: "busy-\(i).md", body: "# Busy \(i)\n")
-            let win = IncidentReportWindow(draft: d)
-            siblingWindows.append(win)
-        }
-        XCTAssertTrue(waitUntil(timeout: 5.0) {
-            enteredLock.lock(); defer { enteredLock.unlock() }
-            return enteredSlots == 4
-        }, "All 4 global ZIP prepare slots must be occupied")
-
-        // Edit notes in the idle 5th report while all 4 global slots are busy -> defers ZIP rebuild.
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in .absent }
-        idleWindow.simulateNotesEditForTesting("Updated notes while slots busy")
-        XCTAssertFalse(idleWindow.isRevealEnabledForTesting)
-
-        // Release ONE sibling slot -> the idle 5th window MUST wake automatically and make ZIP reviewable!
-        slotGate.signal()
-        XCTAssertTrue(waitUntil(timeout: 5.0) {
-            !idleWindow.isPreparingForTesting && idleWindow.isRevealEnabledForTesting
-        }, "Deferred ZIP rebuild must wake automatically when a sibling window releases a slot")
-        for _ in 0..<3 { slotGate.signal() }
-    }
 
     // MARK: - Q19-10: Valid long report filenames (213, 214, 255 bytes) succeed atomically with no temp leftovers
 

@@ -68,20 +68,9 @@ final class Round23SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r23-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
         IncidentNotice.revealInspectorForTesting = nil
         IncidentNotice.revealActivateViewerForTesting = nil
         IncidentNotice.revealOpenFolderForTesting = nil
@@ -98,20 +87,9 @@ final class Round23SharedAndQuickLookTests: XCTestCase {
             win.close()
         }
         openedWindows.removeAll()
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
         IncidentNotice.revealInspectorForTesting = nil
         IncidentNotice.revealActivateViewerForTesting = nil
         IncidentNotice.revealOpenFolderForTesting = nil
@@ -165,81 +143,6 @@ final class Round23SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q23-01: Retry Reading Attachment never deletes a restored staged or uploaded job
 
-    func testQ23_01_RetryReadingAttachmentNeverDeletesRestoredJob() throws {
-        var deleteRequests = 0
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [R23MockURLProtocol.self]
-        let mockClient = FeedbackAttachmentClient(configuration: cfg)
-        R23MockURLProtocol.handler = { req in
-            if req.httpMethod == "DELETE" {
-                deleteRequests += 1
-            }
-            return (HTTPURLResponse(url: req.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
-        }
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let key = String(repeating: "a", count: 64)
-        let zipBytes = Data("PK\u{03}\u{04}r23-01-zip".utf8)
-        let sha = FeedbackAttachmentClient.digest(zipBytes)
-        var job = FeedbackAttachmentJob(
-            incident: incident,
-            notes: "restored",
-            includeDiagnostics: true,
-            document: "",
-            displayName: "doc.md",
-            fingerprint: String(repeating: "b", count: 64),
-            key: key,
-            sharePublic: false,
-            uploadState: .uploaded
-        )
-        job.receipt = FeedbackAttachmentReceipt(
-            id: String(repeating: "1", count: 64),
-            url: nil,
-            size: zipBytes.count,
-            sha256: sha,
-            delete_token: String(repeating: "c", count: 64),
-            expires_at: Int(Date().addingTimeInterval(86400).timeIntervalSince1970),
-            visibility: "private"
-        )
-        job.zipSHA256 = sha
-        job.zipSize = zipBytes.count
-        try FileManager.default.createDirectory(at: job.folder, withIntermediateDirectories: true)
-        try PrivateFileWriter.writeAtomic(zipBytes, to: job.zip)
-        try PrivateFileWriter.writeAtomic(try JSONEncoder().encode(job), to: job.metadataFile)
-        defer { try? FileManager.default.removeItem(at: job.folder) }
-
-        let draft = IncidentDraft(incident)
-        draft.preparedAttachmentJobKey = key
-        draft.restoredUpload = true
-        draft.includeDocument = true
-
-        // First metadata inspection fails transiently (e.g., timeout) -> button displays "Retry Reading Attachment"
-        var failReads = true
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { id in
-            if failReads {
-                return .transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
-            }
-            return FeedbackAttachmentJob.inspectMetadata(id)
-        }
-
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        win.attachmentClient = { mockClient }
-        XCTAssertTrue(waitUntil { win.deleteAttachmentTitleForTesting == ErrorFeedback.text("Retry Reading Attachment") })
-
-        // Restore reads BEFORE clicking "Retry Reading Attachment"
-        failReads = false
-        win.clickDeleteForTesting()
-
-        XCTAssertTrue(waitUntil { win.deleteAttachmentTitleForTesting == ErrorFeedback.text("Delete Uploaded Attachment") })
-        XCTAssertEqual(deleteRequests, 0, "Clicking Retry Reading Attachment must NEVER issue remote DELETE")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: job.folder.path), "Clicking Retry Reading Attachment must preserve staged/uploaded job folder")
-
-        // Explicit second click on "Delete Uploaded Attachment" now deletes as requested.
-        win.clickDeleteForTesting()
-        XCTAssertTrue(waitUntil { !win.isUploadingOrDeletingForTesting && deleteRequests == 1 })
-        XCTAssertFalse(FileManager.default.fileExists(atPath: job.folder.path))
-    }
 
     // MARK: - Q23-02: Switching to source after failed candidate + undo shows disk revision A
 
@@ -1074,112 +977,9 @@ final class Round23SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q23-16: Quick Look fallback window hides Save Report while host mode permits it
 
-    func testQ23_16_QuickLookFallbackWindowHidesSaveReportAndHostModeAllowsIt() throws {
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in .absent }
-
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let qlDraft = IncidentDraft(ErrorIncident(kind: .renderer, source: .quicklook))
-        let qlWin = IncidentReportWindow(draft: qlDraft)
-        openedWindows.append(qlWin)
-        qlWin.updateStatus(failed: nil, hostHandoffFailure: .init(action: .hostMaterials, outcome: .failed))
-        XCTAssertFalse(qlWin.isFailureActionsHiddenForTesting)
-        XCTAssertTrue(qlWin.isSaveReportHiddenForTesting, "Quick Look fallback must NOT offer Save Report")
-
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        let hostDraft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
-        let hostWin = IncidentReportWindow(draft: hostDraft)
-        openedWindows.append(hostWin)
-        hostWin.updateStatus(failed: true)
-        XCTAssertFalse(hostWin.isFailureActionsHiddenForTesting)
-        XCTAssertFalse(hostWin.isSaveReportHiddenForTesting, "Host mode must still offer Save Report")
-    }
 
     // MARK: - Q23-17: Tracking persistence failure surfaces inline warning and retries without second tab
 
-    func testQ23_17_DirectFeedbackTrackingFailureSurfacesInlineWarningAndRetriesWithoutSecondTab() throws {
-        // 1. Launcher level: prompt failure returns `.confirmedTrackingPending` and coalesced retry persists without opening a 2nd tab
-        let launcher = DirectFeedbackIssueLauncher(coordinator: FeedbackHandoffBrokerCoordinator(), maxPendingRegistrations: 4)
-        launcher.markerWaitTimeoutForTesting = 0.2
-        launcher.maxAutoRetryAttempts = 2
-        launcher.autoRetryDelayForTesting = 5.0 // keep manual coalesced retry deterministic first
-        let inc = ErrorIncident(kind: .renderer, source: .quicklook)
-        let opID = UUID()
-        let req = IncidentFeedbackRequest(incident: inc, includeDiagnostics: true, notes: "track", review: false, operationID: opID, trackReplies: true)
-        let reqData = try JSONEncoder().encode(req)
-
-        var browserOpens = 0
-        var allowPersist = false
-        let firstExp = expectation(description: "first launch reports tracking pending")
-        var firstStatus: BrokerLaunchStatus?
-        launcher.launchWithStatus(
-            requestData: reqData,
-            opener: { _ in browserOpens += 1; return true },
-            persistMarker: { _ in allowPersist },
-            reply: { status in
-                firstStatus = status
-                firstExp.fulfill()
-            }
-        )
-        wait(for: [firstExp], timeout: 3.0)
-        XCTAssertEqual(browserOpens, 1)
-        XCTAssertEqual(firstStatus, .confirmedTrackingPending)
-
-        // Coalesced retry with same opID while persistence now succeeds -> returns `.confirmed` with ZERO second browser open!
-        allowPersist = true
-        let secondExp = expectation(description: "coalesced retry resolves tracking")
-        var secondStatus: BrokerLaunchStatus?
-        launcher.launchWithStatus(
-            requestData: reqData,
-            opener: { _ in browserOpens += 1; return true },
-            persistMarker: { _ in allowPersist },
-            reply: { status in
-                secondStatus = status
-                secondExp.fulfill()
-            }
-        )
-        wait(for: [secondExp], timeout: 3.0)
-        XCTAssertEqual(secondStatus, .confirmed)
-        XCTAssertEqual(browserOpens, 1, "Retry must NOT open a second GitHub tab")
-
-        // 2. Inline IncidentNotice level: `.confirmedTrackingPending` surfaces inline warning without a report window
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let host = NSView(frame: NSRect(x: 0, y: 0, width: 720, height: 320))
-        IncidentNotice.setDocumentToken(UUID(), for: host)
-        let inlineInc = ErrorIncident(kind: .renderer, source: .quicklook)
-        var sentOpIDs: [UUID?] = []
-        var nextOutcome: SearchLaunchOutcome = .confirmedTrackingPending
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, _, finish in
-            sentOpIDs.append(IncidentFeedbackRequest.decode(data)?.operationID)
-            finish(nextOutcome)
-        }
-        let origNotice = IncidentNotice.attach(to: host, incident: inlineInc)
-        origNotice.triggerReportForTesting()
-        let dTrack = Date().addingTimeInterval(2.0)
-        while sentOpIDs.isEmpty && Date() < dTrack {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-
-        let warningNotice = try XCTUnwrap(host.subviews.compactMap { $0 as? IncidentNotice }.last)
-        XCTAssertTrue(warningNotice.isFallbackOverlay)
-        XCTAssertTrue(
-            warningNotice.allTextFieldStringsForTesting.contains { $0.contains("automatic reply tracking") },
-            "Inline notice must display reply-tracking warning when no report window exists"
-        )
-        XCTAssertNil(ErrorFeedback.windowForTesting(incidentID: inlineInc.id))
-
-        // Clicking Try Again routes through marker-only reply-tracking registration (Q24-12),
-        // never re-invoking openPrefilledFeedbackIssue, and dismisses the warning on `.confirmed`.
-        var retriedIncidentIDs: [UUID?] = []
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = { data, finish in
-            retriedIncidentIDs.append(PendingDirectFeedbackRegistration.decode(data)?.incidentID)
-            finish(.confirmed)
-        }
-        defer { ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil }
-        warningNotice.performPrimaryRecoveryForTesting()
-        XCTAssertEqual(sentOpIDs.count, 1, "Tracking retry must NOT re-invoke browser open")
-        XCTAssertEqual(retriedIncidentIDs, [inlineInc.id], "Tracking retry must use marker-only registration for this incident")
-        XCTAssertNil(warningNotice.superview)
-    }
 
     // MARK: - Q23-18: Export resolver handles file://localhost/ identically to file:///
 
@@ -1418,53 +1218,6 @@ final class Round23SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q23-23: Dynamically added fallback action updates title and direction after locale switch
 
-    func testQ23_23_FallbackActionLocalizesAndUpdatesDirectionAfterLocaleSwitch() throws {
-        IncidentNotice.copyReportWriter = { _ in false }
-
-        // 1. Quick Look variant ("Review Feedback…")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        IncidentNotice.saveReportDestinationProvider = nil
-        let qlHost = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 320))
-        IncidentNotice.fallback(in: qlHost, draft: IncidentDraft(ErrorIncident(kind: .renderer, source: .quicklook)))
-        let qlNotice = try XCTUnwrap(qlHost.subviews.compactMap { $0 as? IncidentNotice }.last)
-        qlNotice.performPrimaryRecoveryForTesting() // fails Copy Report -> creates Review Feedback… button
-
-        func allButtons(in view: NSView) -> [NSButton] {
-            var res: [NSButton] = []
-            if let b = view as? NSButton { res.append(b) }
-            for sub in view.subviews { res.append(contentsOf: allButtons(in: sub)) }
-            return res
-        }
-
-        LocalizationManager.apply(languageCode: "ar")
-        qlNotice.refreshLocalization(applyLayoutDirection: true)
-        let arReviewTitle = ErrorFeedback.text("Review Feedback…")
-        let qlActionAr = try XCTUnwrap(allButtons(in: qlNotice).first { $0.title == arReviewTitle })
-        XCTAssertEqual(qlActionAr.userInterfaceLayoutDirection, .rightToLeft)
-
-        LocalizationManager.apply(languageCode: "en")
-        qlNotice.refreshLocalization(applyLayoutDirection: true)
-        XCTAssertEqual(qlActionAr.title, "Review Feedback…")
-        XCTAssertEqual(qlActionAr.userInterfaceLayoutDirection, .leftToRight)
-
-        // 2. Host save-capable variant ("Save Report…")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        let hostHost = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 320))
-        IncidentNotice.fallback(in: hostHost, draft: IncidentDraft(ErrorIncident(kind: .renderer, source: .app)))
-        let hostNotice = try XCTUnwrap(hostHost.subviews.compactMap { $0 as? IncidentNotice }.last)
-        hostNotice.performPrimaryRecoveryForTesting() // fails Copy Report -> creates Save Report… button
-
-        LocalizationManager.apply(languageCode: "ar")
-        hostNotice.refreshLocalization(applyLayoutDirection: true)
-        let arSaveTitle = ErrorFeedback.text("Save Report…")
-        let hostActionAr = try XCTUnwrap(allButtons(in: hostNotice).first { $0.title == arSaveTitle })
-        XCTAssertEqual(hostActionAr.userInterfaceLayoutDirection, .rightToLeft)
-
-        LocalizationManager.apply(languageCode: "en")
-        hostNotice.refreshLocalization(applyLayoutDirection: true)
-        XCTAssertEqual(hostActionAr.title, "Save Report…")
-        XCTAssertEqual(hostActionAr.userInterfaceLayoutDirection, .leftToRight)
-    }
 
     // MARK: - Q23-24: Feedback preserves reveal-finder, selection-deferred, and preflight-size stages
 

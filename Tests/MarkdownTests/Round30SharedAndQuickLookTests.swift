@@ -79,18 +79,9 @@ final class Round30SharedAndQuickLookTests: XCTestCase {
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
         DestinationPublicationQueue.shared.destinationExpectationProviderForTesting = nil
         DestinationPublicationQueue.shared.expectationCaptureTimeoutForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         UsageTelemetry.preferenceFailurePresenterForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
@@ -113,18 +104,9 @@ final class Round30SharedAndQuickLookTests: XCTestCase {
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
         DestinationPublicationQueue.shared.destinationExpectationProviderForTesting = nil
         DestinationPublicationQueue.shared.expectationCaptureTimeoutForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         UsageTelemetry.preferenceFailurePresenterForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         if let defaults = isolation?.defaults {
@@ -183,92 +165,6 @@ final class Round30SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-01 (P1): Retrying an expired attachment preserves its own reviewed ZIP across 7-day sweep
 
-    func testQ30_01_RetryingExpiredAttachmentPreservesPersistedZipAcrossSevenDaySweep() async throws {
-        let jobsDir = isolation.rootDirectory.appendingPathComponent("q01-jobs-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = jobsDir
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.notes = "Expired job retry test"
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Original Captured Content\n",
-            sample: nil,
-            originalURL: nil,
-            provenance: "captured",
-            displayName: "orig.md"
-        )
-        draft.includeDocument = true
-        let initialZip = try draft.prepareDocumentAttachment()
-        let zipSHA = try XCTUnwrap(draft.attachmentZipSHA256)
-
-        // Stage and seed an uploaded job whose server expiry passed 10 minutes ago (within the 1-hour grace window).
-        let now = Date()
-        let pastCreated = now.addingTimeInterval(-(7 * 86_400 + 600))
-        let prepared = try FeedbackAttachmentJob.prepare(draft, zip: initialZip, expectedZipSHA256: zipSHA)
-        let zipSize = try Data(contentsOf: prepared.zip).count
-        var aged = prepared
-        aged.created = pastCreated
-        aged.uploadState = .uploaded
-        aged.receipt = FeedbackAttachmentReceipt(
-            id: String(repeating: "a", count: 64),
-            url: nil,
-            size: zipSize,
-            sha256: zipSHA,
-            delete_token: String(repeating: "d", count: 64),
-            expires_at: Int(now.addingTimeInterval(-600).timeIntervalSince1970),
-            visibility: "private"
-        )
-        try aged.save()
-        let originalZipBytes = try Data(contentsOf: aged.zip)
-
-        // Step 1: Server returns 404 for the old receipt -> marks job `.staged` with fresh `stagedRetryAt`.
-        let client = makeMockClient()
-        Round30MockUploadProtocol.lock.lock()
-        Round30MockUploadProtocol.handler = { req in
-            if req.httpMethod == "GET" {
-                return (404, ["Content-Type": "application/json"], Data("{\"error\":\"not_found\"}".utf8))
-            }
-            return (500, [:], Data())
-        }
-        Round30MockUploadProtocol.lock.unlock()
-
-        do {
-            _ = try await FeedbackAttachmentCoordinator.shared.upload(
-                incident: incident.id,
-                expectedKey: aged.key,
-                expectedSHA256: zipSHA,
-                sharePublic: false,
-                client: client,
-                allowReplacementUpload: false
-            )
-            XCTFail("Expected existingReceiptMissing after 404")
-        } catch FeedbackAttachmentError.existingReceiptMissing {
-            // Expected
-        }
-
-        let after404 = try XCTUnwrap(try FeedbackAttachmentJob.load(incident.id))
-        XCTAssertEqual(after404.uploadState, .staged)
-        XCTAssertNotNil(after404.stagedRetryAt, "Q-01: 404 expiry must record a fresh local retry timestamp")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: after404.zip.path))
-
-        // Step 2: Retry passes the journal ZIP itself back into `prepare(...)`, which runs `pruneExpiredThrowing`.
-        // The active job's ZIP MUST survive pruning and match the exact original reviewed bytes!
-        let retried = try await FeedbackAttachmentCoordinator.shared.prepare(
-            draft,
-            zip: after404.zip,
-            expectedZipSHA256: zipSHA,
-            expectedRevocationGeneration: FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incident.id)
-        )
-        XCTAssertTrue(FileManager.default.fileExists(atPath: retried.zip.path),
-                      "Q-01: Active retried job ZIP must NOT be deleted by 7-day staged prune")
-        XCTAssertEqual(try Data(contentsOf: retried.zip), originalZipBytes)
-        XCTAssertEqual(retried.zipSHA256, zipSHA)
-
-        // And a fresh prune sweep must ALSO preserve the retried job because `stagedRetryAt` is fresh.
-        FeedbackAttachmentJob.pruneExpired(now: now.addingTimeInterval(60))
-        XCTAssertNotNil(try FeedbackAttachmentJob.load(incident.id))
-    }
 
     // MARK: - Q-02 (P1): Failed refresh invalidates obsolete stable file size and preserves >32 MiB routing for Find
 
@@ -325,160 +221,9 @@ final class Round30SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-03 (P1): Post-upload metadata timeout clears busy text and offers Retry Reading Attachment
 
-    func testQ30_03_PostUploadMetadataTimeoutClearsBusyTextAndOffersRetryReading() throws {
-        let jobsDir = isolation.rootDirectory.appendingPathComponent("q03-jobs-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = jobsDir
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.notes = "Post-upload timeout test"
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Test Content\n",
-            sample: nil,
-            originalURL: nil,
-            provenance: "captured",
-            displayName: "q03.md"
-        )
-        draft.includeDocument = true
-
-        let client = makeMockClient()
-        Round30MockUploadProtocol.lock.lock()
-        Round30MockUploadProtocol.handler = { req in
-            if req.httpMethod == "GET" {
-                return (404, ["Content-Type": "application/json"], Data("{\"error\":\"not_found\"}".utf8))
-            }
-            let body: Data
-            if let stream = req.httpBodyStream {
-                stream.open()
-                defer { stream.close() }
-                var buf = Data()
-                var chunk = [UInt8](repeating: 0, count: 4096)
-                while stream.hasBytesAvailable {
-                    let n = stream.read(&chunk, maxLength: chunk.count)
-                    if n <= 0 { break }
-                    buf.append(chunk, count: n)
-                }
-                body = buf
-            } else {
-                body = req.httpBody ?? Data()
-            }
-            let sha = FeedbackAttachmentClient.digest(body)
-            let exp = Int(Date().addingTimeInterval(3600).timeIntervalSince1970)
-            let receiptID = String(repeating: "3", count: 64)
-            let deleteToken = String(repeating: "c", count: 64)
-            let resp = """
-            {"id":"\(receiptID)","size":\(body.count),"sha256":"\(sha)","delete_token":"\(deleteToken)","expires_at":\(exp),"visibility":"private","schema_version":2}
-            """
-            return (200, ["Content-Type": "application/json"], Data(resp.utf8))
-        }
-        Round30MockUploadProtocol.lock.unlock()
-
-        var inspectCalls = 0
-        var openedIssueForm = false
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        win.attachmentClient = { client }
-        win.openFeedback = { _ in openedIssueForm = true }
-        win.metadataInspectorForTesting = { id in
-            inspectCalls += 1
-            // Post-upload inspection times out transiently after upload returns!
-            if inspectCalls >= 3 {
-                return .transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
-            }
-            return FeedbackAttachmentJob.inspectMetadata(id)
-        }
-
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !win.isPreparingForTesting && win.isSubmitEnabledForTesting })
-        win.clickSubmitForTesting()
-
-        XCTAssertTrue(waitUntil(timeout: 5.0) {
-            !win.isUploadingOrDeletingForTesting && win.deleteAttachmentTitleForTesting == ErrorFeedback.text("Retry Reading Attachment")
-        }, "Q-03: Post-upload transient metadata timeout must switch Delete button to Retry Reading Attachment")
-        XCTAssertFalse(openedIssueForm, "Q-03: Issue form must not open when post-upload verification timed out")
-        XCTAssertFalse(win.attachmentInfoTextForTesting.contains(ErrorFeedback.text("Uploading and verifying attachment…")),
-                       "Q-03: Busy upload text must be replaced: \(win.attachmentInfoTextForTesting)")
-        XCTAssertTrue(win.statusTextForTesting.contains(ErrorFeedback.text("Retry Reading Attachment")),
-                      "Q-03: Status banner must explain upload acceptance and Retry Reading Attachment: \(win.statusTextForTesting)")
-    }
 
     // MARK: - Q-04 (P1) & Q-16 (P2): Modal timeout preserves unconfirmed flag + operationID; modal forwards trackingPending
 
-    func testQ30_04_And_Q30_16_ModalTimeoutPreservesUnconfirmedFlagAndOperationIDAndTrackingPending() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in .absent }
-
-        // Part A (Q-04): Delayed modal report preserves `unconfirmed` status and same operationID on untouched retry.
-        var sentRequests: [IncidentFeedbackRequest] = []
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, _, finish in
-            if let req = IncidentFeedbackRequest.decode(data) {
-                sentRequests.append(req)
-            }
-            finish(.unconfirmedTimeout)
-        }
-
-        // Mirror `ErrorFeedback.present(...)` modal report callback (which freezes default notes and wires both
-        // `onDeliveryFailure(..., unconfirmed:)` and `onTrackingPending`).
-        let inc4 = ErrorIncident(kind: .usageSettings, source: .quicklook, stage: "usage-disable")
-        let modalDraft = IncidentDraft(inc4)
-        modalDraft.prepareDefaultContent()
-        ErrorFeedback.report(
-            modalDraft,
-            onDeliveryFailure: { failedDraft, unconfirmed in
-                ErrorFeedback.showDraft(failedDraft, failed: true, unconfirmed: unconfirmed)
-            },
-            onTrackingPending: { pendingDraft in
-                ErrorFeedback.showDraft(pendingDraft, failed: false, trackingPending: true)
-            }
-        )
-        XCTAssertTrue(waitUntil(timeout: 3.0) { sentRequests.count == 1 })
-        let fallbackWin = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: inc4.id))
-        openedWindows.append(fallbackWin)
-        XCTAssertTrue(
-            fallbackWin.statusTextForTesting.contains(ErrorFeedback.text("Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again.")),
-            "Q-04: Fallback window must show unconfirmed timeout guidance instead of hard failure: \(fallbackWin.statusTextForTesting)"
-        )
-        // Untouched retry MUST reuse the exact same operationID because notes were frozen before first dispatch!
-        fallbackWin.clickSubmitForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { sentRequests.count == 2 })
-        XCTAssertEqual(sentRequests[0].operationID, sentRequests[1].operationID,
-                       "Q-04: Untouched retry after unconfirmed modal timeout must keep the identical operationID")
-        XCTAssertEqual(sentRequests[0].notes, sentRequests[1].notes)
-
-        // Real user edit MUST mint a new operationID!
-        fallbackWin.simulateNotesEditForTesting(sentRequests[0].notes + "\nAdded detail")
-        fallbackWin.clickSubmitForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { sentRequests.count == 3 })
-        XCTAssertNotEqual(sentRequests[0].operationID, sentRequests[2].operationID,
-                          "Q-04: Retry after a real user edit must mint a new operationID")
-
-        // Part B (Q-16): Modal `.confirmedTrackingPending` opens report window in pending reply-tracking state with Retry Reply Tracking.
-        ErrorFeedback.followRepliesEnabled = { true }
-        let inc16 = ErrorIncident(kind: .usageSettings, source: .quicklook, stage: "usage-disable")
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, finish in
-            finish(.confirmedTrackingPending)
-        }
-        let draft16 = IncidentDraft(inc16)
-        draft16.prepareDefaultContent()
-        ErrorFeedback.report(
-            draft16,
-            onDeliveryFailure: { failedDraft, unconfirmed in
-                ErrorFeedback.showDraft(failedDraft, failed: true, unconfirmed: unconfirmed)
-            },
-            onTrackingPending: { pendingDraft in
-                ErrorFeedback.showDraft(pendingDraft, failed: false, trackingPending: true)
-            }
-        )
-        XCTAssertTrue(waitUntil(timeout: 3.0) { ErrorFeedback.windowForTesting(incidentID: inc16.id) != nil })
-        let pendingWin = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: inc16.id))
-        openedWindows.append(pendingWin)
-        XCTAssertTrue(
-            pendingWin.statusTextForTesting.contains("reply tracking"),
-            "Q-16: Modal confirmedTrackingPending must surface pending reply-tracking warning: \(pendingWin.statusTextForTesting)"
-        )
-        XCTAssertFalse(pendingWin.hostHandoffRetryButtonForTesting.isHidden)
-        XCTAssertEqual(pendingWin.hostHandoffRetryButtonForTesting.title, ErrorFeedback.text("Retry Reply Tracking"))
-    }
 
     // MARK: - Q-05 (P2): Follow suspension after 3 failed status probes pauses automatic refresh for small zero-offset files too
 
@@ -911,243 +656,15 @@ final class Round30SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-14 (P2): Receipt ID conflict durably blocks Continue across consecutive 200 responses until Delete
 
-    func testQ30_14_ReceiptIDConflictDurablyBlocksContinueAcrossRepeated200ResponsesUntilDelete() async throws {
-        let jobsDir = isolation.rootDirectory.appendingPathComponent("q14-jobs-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = jobsDir
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.notes = "Conflict test"
-        draft.materialContext = FeedbackMaterialContext(document: "# Conflict\n", sample: nil, originalURL: nil, provenance: "captured", displayName: "c.md")
-        draft.includeDocument = true
-        let zip = try draft.prepareDocumentAttachment()
-        let zipSHA = try XCTUnwrap(draft.attachmentZipSHA256)
-        let zipBytes = try Data(contentsOf: zip)
-
-        var job = try FeedbackAttachmentJob.prepare(draft, zip: zip, expectedZipSHA256: zipSHA)
-        job.uploadState = .uploaded
-        let idA = String(repeating: "a", count: 64)
-        let tokA = String(repeating: "1", count: 64)
-        let idB = String(repeating: "b", count: 64)
-        let tokB = String(repeating: "2", count: 64)
-        job.receipt = FeedbackAttachmentReceipt(
-            id: idA,
-            url: nil,
-            size: zipBytes.count,
-            sha256: zipSHA,
-            delete_token: tokA,
-            expires_at: Int(Date().addingTimeInterval(3600).timeIntervalSince1970),
-            visibility: "private"
-        )
-        try job.save()
-
-        // Server returns valid HTTP 200 for a DIFFERENT receipt ID `idB` on BOTH first and second calls.
-        let client = makeMockClient()
-        let expTs = Int(Date().addingTimeInterval(3600).timeIntervalSince1970)
-        Round30MockUploadProtocol.lock.lock()
-        Round30MockUploadProtocol.handler = { _ in
-            let resp = """
-            {"id":"\(idB)","size":\(zipBytes.count),"sha256":"\(zipSHA)","delete_token":"\(tokB)","expires_at":\(expTs),"visibility":"private","schema_version":2}
-            """
-            return (200, ["Content-Type": "application/json"], Data(resp.utf8))
-        }
-        Round30MockUploadProtocol.lock.unlock()
-
-        // First upload call detects mismatch and sets durable `receiptIDConflictDetected = true`.
-        do {
-            _ = try await FeedbackAttachmentCoordinator.shared.upload(
-                incident: incident.id,
-                expectedKey: job.key,
-                expectedSHA256: zipSHA,
-                sharePublic: false,
-                client: client
-            )
-            XCTFail("Expected existingReceiptMismatch on first 200 with att_B")
-        } catch FeedbackAttachmentError.existingReceiptMismatch {
-            // Expected
-        }
-        let persisted = try XCTUnwrap(try FeedbackAttachmentJob.load(incident.id))
-        XCTAssertEqual(persisted.receiptIDConflictDetected, true)
-
-        // Second consecutive upload call MUST STILL reject with existingReceiptMismatch (NOT return B as .matched!).
-        do {
-            _ = try await FeedbackAttachmentCoordinator.shared.upload(
-                incident: incident.id,
-                expectedKey: job.key,
-                expectedSHA256: zipSHA,
-                sharePublic: false,
-                client: client
-            )
-            XCTFail("Q-14: Second consecutive retry after receipt ID conflict must remain durably blocked until Delete")
-        } catch FeedbackAttachmentError.existingReceiptMismatch {
-            // Expected
-        }
-
-        // Verify IncidentReportWindow also disables Continue for this persisted conflict job.
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !win.isPreparingForTesting && !win.isSubmitEnabledForTesting },
-                      "Q-14: IncidentReportWindow must block Continue while receiptIDConflictDetected is true")
-    }
 
     // MARK: - Q-15 (P2): Missing linked resource clears busy status and preserves source document
 
-    func testQ30_15_MissingLinkedResourceClearsBusyStatusAndPreservesSourceDocument() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("q15-res-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let mdFile = dir.appendingPathComponent("doc.md")
-        let imgFile = dir.appendingPathComponent("diagram.png")
-        try "![Diagram](diagram.png)\n".write(to: mdFile, atomically: true, encoding: .utf8)
-        try Data([0x89, 0x50, 0x4E, 0x47, 1, 2, 3]).write(to: imgFile)
-
-        let incident = ErrorIncident(kind: .images, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext(
-            document: "![Diagram](diagram.png)\n",
-            sample: nil,
-            originalURL: mdFile,
-            provenance: "captured",
-            displayName: "doc.md"
-        )
-        draft.attachmentResources = [imgFile]
-        draft.includeDocument = true
-
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        win.metadataInspectorForTesting = { _ in .absent }
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !win.isPreparingForTesting && win.isRevealEnabledForTesting })
-
-        // Move the linked image away BEFORE clicking Continue.
-        try FileManager.default.removeItem(at: imgFile)
-        win.clickSubmitForTesting()
-
-        let expectedMsg = ErrorFeedback.text("A selected linked resource file could not be read. Reselect or remove unavailable resources, or uncheck the attachment to continue.")
-        XCTAssertTrue(waitUntil(timeout: 5.0) {
-            win.statusTextForTesting == expectedMsg
-        }, "Q-15: Missing linked resource must clear busy status with resource-specific guidance; got: \(win.statusTextForTesting)")
-        XCTAssertFalse(win.statusTextForTesting.contains(ErrorFeedback.text("Preparing current document…")))
-        XCTAssertFalse(win.attachmentInfoTextForTesting.contains(ErrorFeedback.text("Current document unavailable")),
-                       "Q-15: Must NOT claim the intact source document is unavailable: \(win.attachmentInfoTextForTesting)")
-        XCTAssertNotNil(draft.materialContext?.document, "Q-15: Source document must remain intact")
-    }
 
     // MARK: - Q-17 (P2): Opening Quick Look fallback does not mutate cached draft's includeDocument for later host review
 
-    func testQ30_17_QuickLookFallbackDoesNotMutateCachedDraftIncludeDocumentForLaterHostReview() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in .absent }
-
-        let incident = ErrorIncident(kind: .mermaid, source: .quicklook)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext(
-            document: "```mermaid\ngraph TD\nA-->B\n```\n",
-            sample: "graph TD\nA-->B\n",
-            originalURL: nil,
-            provenance: "captured",
-            displayName: "chart.md"
-        )
-        XCTAssertTrue(draft.includeDocument, "Precondition: captured document starts included")
-
-        // Open Quick Look fallback window (simulating host materials handoff failure) and close it unchanged.
-        ErrorFeedback.showDraft(
-            draft,
-            failed: false,
-            hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed)
-        )
-        let fallbackWin = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-        openedWindows.append(fallbackWin)
-        XCTAssertTrue(fallbackWin.isQuickLookFallback)
-        XCTAssertFalse(fallbackWin.includeDocumentStateForTesting, "Fallback UI hides/disables attachment checkbox locally")
-        XCTAssertTrue(draft.includeDocument, "Q-17: Creating Quick Look fallback must NOT mutate draft.includeDocument")
-        XCTAssertFalse(draft.hasExplicitIncludeDocumentChoice,
-                       "Q-17: Creating Quick Look fallback must NOT mark an explicit user exclusion")
-        fallbackWin.close()
-
-        // Now inspect the same error -> host review MUST still send document transfer (.hostDocumentReview)!
-        var observedTransport: ErrorFeedback.QuickLookFeedbackTransport?
-        var observedIncludeDoc: Bool?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, finish in
-            observedTransport = transport
-            if let req = IncidentFeedbackRequest.decode(data) {
-                observedIncludeDoc = req.includeDocument
-            } else if let transfer = try? JSONDecoder().decode(IncidentDocumentTransfer.self, from: data) {
-                observedIncludeDoc = transfer.request.includeDocument
-            }
-            finish(.confirmed)
-        }
-        let inspectDraft = IncidentDraft(incident)
-        inspectDraft.materialContext = draft.materialContext
-        ErrorFeedback.report(inspectDraft, review: true)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { observedTransport != nil })
-        XCTAssertEqual(observedTransport, .hostDocumentReview,
-                       "Q-17: Subsequent explicit inspection must still transfer captured document instead of dropping to metadata-only .hostReview")
-        XCTAssertEqual(observedIncludeDoc, true)
-    }
 
     // MARK: - Q-18 (P2): Evicted renderer excerpt carries `excerptExpired` reason to host window
 
-    func testQ30_18_EvictedRendererExcerptCarriesExcerptExpiredReasonToHostWindow() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let registry = RendererErrorRegistry()
-        _ = registry.beginDocument()
-        registry.sourceContext = { ("# Doc\nline 2\n", nil) }
-        let scope = registry.scope.uuidString
-
-        // Record 101 distinct renderer errors so error "1" is evicted with contextExpired = true.
-        for i in 1...101 {
-            registry.handle([
-                "action": "record",
-                "kind": "mermaid",
-                "generation": scope,
-                "id": "\(i)",
-                "lineStart": 1,
-                "lineEnd": 2
-            ])
-        }
-
-        // Inspect evicted error "1" from Quick Look -> verify request carries `materialUnavailableReason == "excerptExpired"`.
-        var sentPayload: Data?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, finish in
-            XCTAssertEqual(transport, .hostReview)
-            sentPayload = data
-            finish(.confirmed)
-        }
-        registry.handle([
-            "action": "inspect",
-            "kind": "mermaid",
-            "generation": scope,
-            "id": "1"
-        ])
-        let payload = try XCTUnwrap(sentPayload, "Q-18: Inspecting evicted error must dispatch a review request")
-        let decoded = try XCTUnwrap(IncidentFeedbackRequest.decode(payload))
-        XCTAssertEqual(decoded.materialUnavailableReason, "excerptExpired",
-                       "Q-18: Evicted excerpt must carry bounded materialUnavailableReason = 'excerptExpired'")
-
-        // Deliver that handoff request to the host side and verify the host window receives the localized notice!
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        let handoffDir = isolation.rootDirectory.appendingPathComponent("q18-handoff-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: handoffDir, withIntermediateDirectories: true)
-        let handoff = IncidentFeedbackHandoff(request: decoded, createdAt: Date())
-        let token = try handoff.persist(in: handoffDir)
-        let url = URL(string: "markdownpreview://report-error?handoff=\(token.uuidString)")!
-
-        var receivedDraft: IncidentDraft?
-        let handled = ErrorFeedback.receive(
-            url,
-            handoffDirectory: handoffDir,
-            reportHandler: { d, _ in receivedDraft = d }
-        )
-        XCTAssertTrue(handled)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { receivedDraft != nil })
-        let hostDraft = try XCTUnwrap(receivedDraft)
-        XCTAssertEqual(hostDraft.handoffMaterialUnavailableReason, "excerptExpired")
-        XCTAssertEqual(
-            hostDraft.handoffMaterialUnavailableNotice,
-            ErrorFeedback.text("The original document excerpt is no longer retained after many errors. The original error details were preserved."),
-            "Q-18: Host must surface the localized excerpt-expired notice"
-        )
-    }
 
     // MARK: - Q-19 (P2): Repository link clipboard failure captures copy-link incident and offers Report This Problem
 
@@ -1344,54 +861,6 @@ final class Round30SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-24 (P3): Unlinking a lower-numbered Issue at 64-cap preserves it and disables auto-discovery on overflow
 
-    func testQ30_24_UnlinkingLowerNumberedIssueAtCapPreservesNewExclusionAndSetsOverflowGuard() throws {
-        let incidentID = UUID()
-        var state = FeedbackFollowUpState()
-        state.register(incident: incidentID, date: Date())
-        let issue1 = FeedbackIssue(
-            number: 1,
-            title: "Test report",
-            body: "",
-            author: "user",
-            createdAt: Date()
-        )
-        // Seed 64 prior exclusions (2..65) by linking and unlinking 2..65, then manually linking Issue #1.
-        for n in 2...65 {
-            let issueN = FeedbackIssue(
-                number: n,
-                title: "Issue \(n)",
-                body: "",
-                author: "user",
-                createdAt: Date()
-            )
-            try state.associate(incident: incidentID, candidates: [issueN], manual: true)
-            XCTAssertTrue(state.unlinkIssue(incident: incidentID, expectedIssueNumber: n))
-        }
-        try state.associate(incident: incidentID, candidates: [issue1], manual: true)
-
-        // Now unlink Issue #1 (lower than 2..65)!
-        XCTAssertTrue(state.unlinkIssue(incident: incidentID, expectedIssueNumber: 1))
-        let updated = try XCTUnwrap(state.reports.first { $0.incident == incidentID })
-        XCTAssertNil(updated.issue)
-        XCTAssertTrue(updated.effectiveExcludedIssueNumbers.contains(1),
-                      "Q-24: Newly unlinked lower-numbered Issue #1 MUST be preserved when capping exclusions at 64")
-        XCTAssertEqual(updated.effectiveExcludedIssueNumbers.count, 64)
-        XCTAssertTrue(updated.isAutomaticDiscoveryDisabledByExclusionOverflow,
-                      "Q-24: Overflowing the 64-exclusion cap must record excludedIssueOverflow = true")
-
-        // Automatic association MUST reject Issue #1 (and any auto candidate) while overflow guard is set!
-        let issueWithMarker = FeedbackIssue(
-            number: 1,
-            title: "Test report",
-            body: "Incident: \(incidentID.uuidString)",
-            author: "user",
-            createdAt: Date()
-        )
-        XCTAssertThrowsError(try state.associate(incident: incidentID, candidates: [issueWithMarker], manual: false))
-        let afterAuto = try XCTUnwrap(state.reports.first { $0.incident == incidentID })
-        XCTAssertNil(afterAuto.issue,
-                     "Q-24: Automatic discovery must stay disabled after exclusion-set overflow until manual relink")
-    }
 
     // MARK: - Helpers
 

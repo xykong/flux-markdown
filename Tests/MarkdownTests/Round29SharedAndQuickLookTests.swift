@@ -53,14 +53,7 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
         DestinationPublicationQueue.shared.destinationExpectationProviderForTesting = nil
         DestinationPublicationQueue.shared.expectationCaptureTimeoutForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         FeedbackAttachmentJob.directoryOverride = nil
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
@@ -87,14 +80,7 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
         DestinationPublicationQueue.shared.destinationExpectationProviderForTesting = nil
         DestinationPublicationQueue.shared.expectationCaptureTimeoutForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         FeedbackAttachmentJob.directoryOverride = nil
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
@@ -208,154 +194,9 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q29-02 (P1): Positive 200 receipt with mismatched object ID stays `.uncertain` and reconciles server copy on Delete
 
-    func testQ29_02_PositiveUploadLookupWithChangedReceiptIDRemainsReconcilableAndRevokesServerCopy() async throws {
-        let uploadsDir = isolation.rootDirectory.appendingPathComponent("q29-02-uploads", isDirectory: true)
-        try FileManager.default.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = uploadsDir
-
-        let incident = ErrorFeedback.capture(.renderer, stage: "q29-02")
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext(document: "# Test\n", sample: nil, originalURL: nil, provenance: "test", displayName: "doc.md")
-        draft.includeDocument = true
-        let zipURL = try draft.prepareDocumentAttachment()
-        let zipBytes = try Data(contentsOf: zipURL)
-        let zipSHA = FeedbackAttachmentClient.digest(zipBytes)
-        let receiptA = FeedbackAttachmentReceipt(
-            id: String(repeating: "1", count: 64),
-            url: nil,
-            size: zipBytes.count,
-            sha256: zipSHA,
-            delete_token: String(repeating: "2", count: 64),
-            expires_at: Int(Date().timeIntervalSince1970) + 3600,
-            visibility: "private",
-            schema_version: 2
-        )
-        let receiptB = FeedbackAttachmentReceipt(
-            id: String(repeating: "3", count: 64),
-            url: nil,
-            size: zipBytes.count,
-            sha256: zipSHA,
-            delete_token: String(repeating: "4", count: 64),
-            expires_at: Int(Date().timeIntervalSince1970) + 3600,
-            visibility: "private",
-            schema_version: 2
-        )
-
-        let revGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incident.id)
-        let prepared = try await FeedbackAttachmentCoordinator.shared.prepare(
-            draft,
-            zip: zipURL,
-            expectedZipSHA256: zipSHA,
-            expectedRevocationGeneration: revGen
-        )
-        _ = try FeedbackAttachmentJob.updateMetadataCAS(incident: incident.id, expectedKey: prepared.key) { job in
-            job.receipt = receiptA
-            job.uploadState = .uploaded
-            return true
-        }
-
-        var deleteCalledPaths: [String] = []
-        Round29MockUploadProtocol.lock.lock()
-        Round29MockUploadProtocol.handler = { req in
-            if req.httpMethod == "GET" {
-                let data = try! JSONEncoder().encode(receiptB)
-                return (200, ["Content-Type": "application/json"], data)
-            }
-            if req.httpMethod == "DELETE" {
-                deleteCalledPaths.append(req.url?.path ?? "")
-                return (204, [:], Data())
-            }
-            return (500, [:], Data())
-        }
-        Round29MockUploadProtocol.lock.unlock()
-
-        let client = makeMockClient()
-        do {
-            _ = try await FeedbackAttachmentCoordinator.shared.upload(
-                incident: incident.id,
-                expectedKey: prepared.key,
-                expectedSHA256: zipSHA,
-                sharePublic: false,
-                client: client
-            )
-            XCTFail("Expected existingReceiptMismatch error on positive 200 with different ID")
-        } catch let err as FeedbackAttachmentError {
-            XCTAssertEqual(err, .existingReceiptMismatch, "Q29-02: Mismatched 200 receipt must be distinguished from 404 missing")
-        }
-
-        let afterMismatch = try XCTUnwrap(try FeedbackAttachmentJob.loadMetadataIfPresent(incident.id))
-        XCTAssertEqual(afterMismatch.effectiveUploadState, .uncertain, "Q29-02: Mismatched live server receipt must NOT be downgraded to local-only .staged")
-        XCTAssertEqual(afterMismatch.receipt?.id, receiptB.id)
-
-        let outcome = try await FeedbackAttachmentCoordinator.shared.revoke(
-            incident: incident.id,
-            expectedKey: prepared.key,
-            client: client
-        )
-        XCTAssertEqual(outcome, .serverRevoked)
-        XCTAssertFalse(deleteCalledPaths.isEmpty, "Q29-02: Revoke must reconcile and delete the observed server copy B")
-        XCTAssertTrue(deleteCalledPaths.contains(where: { $0.contains(receiptB.id) }))
-    }
 
     // MARK: - Q29-03 (P1): Quick Look diagram failure capture & fallback report window never block on stalled preference disk reader
 
-    func testQ29_03_QuickLookDiagramFailureAndFallbackWindowNeverBlockOnStalledPreferences() throws {
-        let prefsURL = isolation.rootDirectory.appendingPathComponent("q29-03-prefs.plist")
-        try (["uiLanguage": "en"] as NSDictionary).write(to: prefsURL, atomically: true)
-        let store = SharedPreferenceStore(fileURL: prefsURL, alwaysReload: false, deferInitialDiskLoad: false)
-        Thread.sleep(forTimeInterval: 0.02)
-        try (["uiLanguage": "fr"] as NSDictionary).write(to: prefsURL, atomically: true)
-
-        let stallGate = DispatchSemaphore(value: 0)
-        defer { stallGate.signal() }
-        var diskReadCalled = false
-        store.diskDataReaderForTesting = { url in
-            diskReadCalled = true
-            _ = stallGate.wait(timeout: .now() + 5.0)
-            return try Data(contentsOf: url)
-        }
-        // Match Quick Look extension startup (`useCachedInitialRead: true`) so initialization uses
-        // the validated in-memory snapshot and any subsequent disk read strictly reveals a blocking bug.
-        let pref = AppearancePreference(
-            sharedStore: store,
-            localStore: try makeIsolatedDefaults(),
-            migrateFromAppGroup: false,
-            useCachedInitialRead: true
-        )
-        let prevProvider = ErrorFeedback.preferenceProvider
-        ErrorFeedback.preferenceProvider = { pref }
-        defer { ErrorFeedback.preferenceProvider = prevProvider }
-
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let incident = ErrorFeedback.capture(.previewLimitBeyondApp, stage: "export-diagram", useCachedPreferences: true)
-        XCTAssertFalse(diskReadCalled, "Q29-03: Cached Quick Look incident capture must not call disk reader")
-
-        // Verify DiagramExportBridge Quick Look failure path also never blocks on stalled disk reads!
-        let docURL = isolation.rootDirectory.appendingPathComponent("q29-03.md")
-        try "# Diagram\n".write(to: docURL, atomically: true, encoding: .utf8)
-        let bridge = DiagramExportBridge()
-        let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
-        let wv = WKWebView(frame: hostView.bounds)
-        let gen = UUID().uuidString
-        let req = DiagramExportRequest(id: "1", generation: gen, action: "export", svg: "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
-        bridge.handleRequest(
-            req,
-            webView: wv,
-            generation: gen,
-            fileURL: docURL,
-            quickLook: true,
-            canOpenInHostApp: false,
-            noticeHostView: hostView,
-            isCurrent: { true },
-            reload: {}
-        )
-        XCTAssertFalse(diskReadCalled, "Q29-03: Quick Look DiagramExportBridge failure must use cached preferences without disk read")
-        XCTAssertFalse(hostView.subviews.compactMap { $0 as? IncidentNotice }.isEmpty)
-
-        let win = IncidentReportWindow(draft: IncidentDraft(incident))
-        openedWindows.append(win)
-        XCTAssertFalse(diskReadCalled, "Q29-03: Fallback IncidentReportWindow layout must use cachedUILanguage without disk read")
-    }
 
     // MARK: - Q29-04, Q29-05, Q29-10, Q29-11, Q29-12, Q29-26 (P2/P3): PreviewViewController commit versioning, staged image failures, search coalescing, Finder notice survival, font update, and oversized image guidance
 
@@ -884,196 +725,18 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q29-19 (P2): Replaying confirmed browser open with trackReplies=true runs tracking-only registration without second tab
 
-    func testQ29_19_ReplayWithTrackingTrueRegistersMarkerWithoutReopeningBrowser() throws {
-        let launcher = DirectFeedbackIssueLauncher()
-        let inc = ErrorFeedback.capture(.renderer, stage: "q29-19")
-        let opID = UUID()
-
-        var reqFalse = IncidentFeedbackRequest(incident: inc, includeDiagnostics: true, notes: "note")
-        reqFalse.operationID = opID
-        reqFalse.trackReplies = false
-        let dataFalse = try JSONEncoder().encode(reqFalse)
-
-        var reqTrue = reqFalse
-        reqTrue.trackReplies = true
-        let dataTrue = try JSONEncoder().encode(reqTrue)
-
-        var openCount = 0
-        var persistedIDs: [UUID] = []
-        var status1: BrokerLaunchStatus?
-        launcher.launchWithStatus(
-            requestData: dataFalse,
-            opener: { _ in openCount += 1; return true },
-            persistMarker: { reg in persistedIDs.append(reg.incidentID); return true },
-            reply: { status1 = $0 }
-        )
-        XCTAssertTrue(waitUntil { status1 != nil })
-        XCTAssertEqual(status1, .confirmed)
-        XCTAssertEqual(openCount, 1)
-        XCTAssertTrue(persistedIDs.isEmpty)
-
-        var status2: BrokerLaunchStatus?
-        launcher.launchWithStatus(
-            requestData: dataTrue,
-            opener: { _ in openCount += 1; return true },
-            persistMarker: { reg in persistedIDs.append(reg.incidentID); return true },
-            reply: { status2 = $0 }
-        )
-        XCTAssertTrue(waitUntil { status2 != nil })
-        XCTAssertEqual(status2, .confirmed)
-        XCTAssertEqual(openCount, 1, "Q29-19: Replay must keep a single browser open")
-        XCTAssertEqual(persistedIDs, [inc.id], "Q29-19: Replay requesting tracking must persist the reply-tracking marker")
-    }
 
     // MARK: - Q29-20 (P2): Editing notes or toggling diagnostics preserves unresolved reply-tracking warning
 
-    func testQ29_20_EditsPreserveUnresolvedReplyTrackingWarningAndRetryAction() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let inc = ErrorFeedback.capture(.renderer, stage: "q29-20")
-        let draft = IncidentDraft(inc)
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-
-        win.updateStatus(failed: false, trackingPending: true)
-        let pendingBanner = win.statusTextForTesting
-        XCTAssertTrue(pendingBanner.contains("automatic reply tracking") || pendingBanner.contains("reply tracking"),
-                      "Expected tracking pending warning, got: \(pendingBanner)")
-        XCTAssertFalse(win.hostHandoffRetryButtonForTesting.isHidden)
-
-        win.simulateNotesEditForTesting("Added extra detail")
-        XCTAssertEqual(win.statusTextForTesting, pendingBanner,
-                       "Q29-20: Editing notes must NOT dismiss unresolved reply-tracking warning")
-        XCTAssertFalse(win.hostHandoffRetryButtonForTesting.isHidden)
-
-        win.updateStatus(failed: false, trackingPending: false)
-        XCTAssertNotEqual(win.statusTextForTesting, pendingBanner)
-        XCTAssertTrue(win.hostHandoffRetryButtonForTesting.isHidden)
-    }
 
     // MARK: - Q29-21 & Q29-27 (P2/P3): Document transfer accounts for broker `transferToken`; combined payload overflow distinguishes from notes limit
 
-    func testQ29_21_And_Q29_27_TransferTokenBudgetAndCombinedPayloadOverflow() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let inc = ErrorFeedback.capture(.renderer, stage: "q29-21")
-
-        let draft = IncidentDraft(inc)
-        draft.materialContext = FeedbackMaterialContext(document: "# Doc\n", sample: nil, originalURL: nil, provenance: "test", displayName: "doc.md")
-        draft.includeDocument = true
-        var baseReq = IncidentFeedbackRequest(incident: inc, includeDiagnostics: true, notes: "")
-        baseReq.review = true
-        baseReq.includeDocument = true
-        baseReq.operationID = UUID()
-        let baseLen = try JSONEncoder().encode(baseReq).count
-        let neededEscaped = 16380 - baseLen
-        let quoteCount = max(0, neededEscaped - 7990)
-        let asciiCount = max(0, neededEscaped - quoteCount * 2)
-        let boundaryNotes = String(repeating: "\"", count: quoteCount) + String(repeating: "a", count: asciiCount)
-        XCTAssertLessThanOrEqual(boundaryNotes.utf8.count, 8000)
-
-        var reqNoToken = IncidentFeedbackRequest(incident: inc, includeDiagnostics: true, notes: boundaryNotes)
-        reqNoToken.review = true
-        reqNoToken.includeDocument = true
-        reqNoToken.operationID = UUID()
-        let lenNoToken = try JSONEncoder().encode(reqNoToken).count
-        var reqWithToken = reqNoToken
-        reqWithToken.transferToken = UUID()
-        let lenWithToken = try JSONEncoder().encode(reqWithToken).count
-        XCTAssertLessThanOrEqual(lenNoToken, 16384)
-        XCTAssertGreaterThan(lenWithToken, 16384)
-
-        draft.notes = boundaryNotes
-        XCTAssertEqual(
-            ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: true, materialReview: false),
-            .encodedPayloadExceeded,
-            "Q29-21, Q31-09 & R62 Q-F12: Document review validation must include placeholder transferToken UUID and classify notes<=8KB encoded-envelope overflow as .encodedPayloadExceeded"
-        )
-
-        let matDraft = IncidentDraft(ErrorFeedback.capture(.renderer, stage: "q29-27"))
-        matDraft.notes = String(repeating: "x", count: 6500)
-        matDraft.materialContext = FeedbackMaterialContext(
-            document: nil,
-            sample: String(repeating: "\"", count: 5000),
-            originalURL: nil,
-            provenance: "test",
-            displayName: "sample.md"
-        )
-        XCTAssertEqual(
-            ErrorFeedback.quickLookFeedbackRequestLimitViolation(matDraft, review: false, materialReview: true),
-            .combinedPayloadExceeded,
-            "Q29-27: Combined sample + notes overflow must be classified as .combinedPayloadExceeded, not .notesExceeded"
-        )
-        var dispatchedToXPC = false
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, _ in dispatchedToXPC = true }
-        ErrorFeedback.prepareMaterials(matDraft, skipConfirmation: true)
-        XCTAssertFalse(dispatchedToXPC, "Q29-27: Overflowing materials handoff must not dispatch over XPC")
-        let matWin = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: matDraft.incident.id))
-        openedWindows.append(matWin)
-        XCTAssertTrue(matWin.statusTextForTesting.contains("16 KB"),
-                      "Q29-27: First attempt must report combined 16 KB limit instead of blaming 8,000-byte notes or host open failure: \(matWin.statusTextForTesting)")
-        XCTAssertFalse(matWin.hostHandoffRetryButtonForTesting.isHidden,
-                       "Q29-27: Window must offer Continue Without Fragment recovery")
-    }
 
     // MARK: - Q29-22 (P2): Restoration with missing `document.txt` and missing `reproduction.zip` never fabricates an empty ZIP
 
-    func testQ29_22_RestoredJobWithMissingDocumentAndZipDoesNotRebuildEmptyReadyArchive() async throws {
-        let uploadsDir = isolation.rootDirectory.appendingPathComponent("q29-22-uploads", isDirectory: true)
-        try FileManager.default.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = uploadsDir
-
-        let incident = ErrorFeedback.capture(.renderer, stage: "q29-22")
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext(document: "# Original Nonempty\n", sample: nil, originalURL: nil, provenance: "quicklook", displayName: "note.md")
-        draft.includeDocument = true
-        let zipURL = try draft.prepareDocumentAttachment()
-        let zipSHA = FeedbackAttachmentClient.digest(try Data(contentsOf: zipURL))
-
-        let revGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incident.id)
-        _ = try await FeedbackAttachmentCoordinator.shared.prepare(
-            draft,
-            zip: zipURL,
-            expectedZipSHA256: zipSHA,
-            expectedRevocationGeneration: revGen
-        )
-
-        let jobDir = uploadsDir.appendingPathComponent(incident.id.uuidString, isDirectory: true)
-        try FileManager.default.removeItem(at: jobDir.appendingPathComponent("document.txt"))
-        try FileManager.default.removeItem(at: jobDir.appendingPathComponent("reproduction.zip"))
-
-        let meta = try XCTUnwrap(try FeedbackAttachmentJob.loadMetadataIfPresent(incident.id))
-        let restoredDraft = meta.draft()
-        XCTAssertNil(restoredDraft.materialContext?.document, "Q29-22: Missing document.txt must NOT substitute an empty string")
-        XCTAssertTrue(restoredDraft.restoredSourceDocumentMissing)
-        XCTAssertFalse(restoredDraft.includeDocument, "Q29-22: When both document.txt and reproduction.zip are missing, includeDocument must default false")
-        XCTAssertNil(restoredDraft.attachmentURL)
-    }
 
     // MARK: - Q29-23 (P2): Failed or timed-out replacement preserves original captured Quick Look excerpt
 
-    func testQ29_23_FailedReplacementDocumentPreservesOriginalCapturedExcerpt() throws {
-        let inc = ErrorFeedback.capture(.renderer, stage: "q29-23")
-        let draft = IncidentDraft(inc)
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Preserved Excerpt\nUnique content\n",
-            sample: nil,
-            originalURL: nil,
-            provenance: "quicklook-excerpt",
-            displayName: "excerpt.md",
-            windowScope: .head
-        )
-        draft.includeDocument = true
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        win.documentReaderForTesting = { _ in
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
-        }
-        let badURL = isolation.rootDirectory.appendingPathComponent("unreadable.md")
-        win.applyChosenDocument(badURL)
-        XCTAssertTrue(waitUntil { win.statusTextForTesting.contains("previous captured content was kept") })
-        XCTAssertEqual(draft.materialContext?.document, "# Preserved Excerpt\nUnique content\n",
-                       "Q29-23: Unreadable replacement MUST keep previously captured excerpt intact")
-        XCTAssertTrue(draft.includeDocument)
-    }
 
     // MARK: - Q29-24 & Q29-25 (P2): Timed-out PDF cannot publish or drain early; late runner failure skipped if external interrupt won
 

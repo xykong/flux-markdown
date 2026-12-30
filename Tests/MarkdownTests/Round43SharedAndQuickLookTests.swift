@@ -49,10 +49,6 @@ final class Round43SharedAndQuickLookTests: XCTestCase {
         PDFPrintOperationRunner.stagingCleanupWaitTimeoutForTesting = nil
         PDFPrintOperationRunner.beforeMainDeliveryAfterFinishCommitHookForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: PreviewViewController.self) }
         LocalizationManager.bootstrapInProcess(initialPreference: "en")
@@ -68,10 +64,6 @@ final class Round43SharedAndQuickLookTests: XCTestCase {
         PDFPrintOperationRunner.stagingCleanupWaitTimeoutForTesting = nil
         PDFPrintOperationRunner.beforeMainDeliveryAfterFinishCommitHookForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
         }
@@ -186,89 +178,6 @@ final class Round43SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-02: Stale writer cannot replace unresolved unlinked conflict candidate
 
-    func testF02_StaleWriterCannotOverwriteUnresolvedUnlinkedConflictCandidate() throws {
-        let storeURL = isolation.rootDirectory.appendingPathComponent("f02-follow-up.json")
-        let idX = UUID()
-        let idY = UUID()
-        let idZ = UUID()
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
-
-        var initial = FeedbackFollowUpState()
-        initial.register(incident: idX, date: now)
-        initial.register(incident: idY, date: now)
-        initial.register(incident: idZ, date: now)
-        try FeedbackFollowUpState.updateAtomically(at: storeURL) { disk in
-            disk = initial
-        }
-        let loadedIDs: Set<UUID> = [idX, idY, idZ]
-
-        let issue1 = FeedbackIssue(number: 1, title: "Issue 1", body: "", author: "alice", createdAt: now)
-        let issue2 = FeedbackIssue(number: 2, title: "Issue 2", body: "", author: "bob", createdAt: now)
-
-        // Instance 1 saves Y -> #1 and Z -> #2.
-        var inst1 = initial
-        try inst1.associate(incident: idY, candidates: [issue1], manual: true)
-        try inst1.associate(incident: idZ, candidates: [issue2], manual: true)
-        try FeedbackFollowUpState.updateAtomically(at: storeURL) { disk in
-            try disk.mergeAtomicDelta(from: inst1, loadedFromDisk: loadedIDs, untracked: [])
-        }
-
-        // Instance 2 (stale snapshot) manually links X -> #1; since Y owns #1, X stays unlinked with conflictingIssue = #1.
-        var inst2 = initial
-        try inst2.associate(incident: idX, candidates: [issue1], manual: true)
-        try FeedbackFollowUpState.updateAtomically(at: storeURL) { disk in
-            try disk.mergeAtomicDelta(from: inst2, loadedFromDisk: loadedIDs, untracked: [])
-        }
-
-        let afterInst2 = try FeedbackFollowUpState.load(from: storeURL)
-        XCTAssertNil(afterInst2.reports.first(where: { $0.incident == idX })?.issue)
-        XCTAssertEqual(afterInst2.reports.first(where: { $0.incident == idX })?.conflictingIssue?.number, 1)
-
-        // Instance 3 (stale, never saw or cleared X's conflict #1) tries to link X -> #2 (owned by Z).
-        var inst3 = initial
-        try inst3.associate(incident: idX, candidates: [issue2], manual: true)
-        var threwConflict = false
-        do {
-            try FeedbackFollowUpState.updateAtomically(at: storeURL) { disk in
-                try disk.mergeAtomicDelta(from: inst3, loadedFromDisk: loadedIDs, untracked: [])
-            }
-        } catch FeedbackStateError.conflictChanged(let incidentID, let latestDisk) {
-            threwConflict = true
-            XCTAssertEqual(incidentID, idX)
-            XCTAssertEqual(latestDisk.reports.first(where: { $0.incident == idX })?.conflictingIssue?.number, 1)
-        }
-        XCTAssertTrue(threwConflict, "Stale writer must get conflictChanged instead of overwriting #1 with #2")
-
-        let afterRejected = try FeedbackFollowUpState.load(from: storeURL)
-        XCTAssertNil(afterRejected.reports.first(where: { $0.incident == idX })?.issue)
-        XCTAssertEqual(afterRejected.reports.first(where: { $0.incident == idX })?.conflictingIssue?.number, 1)
-        XCTAssertEqual(afterRejected.reports.first(where: { $0.incident == idY })?.issue?.number, 1)
-        XCTAssertEqual(afterRejected.reports.first(where: { $0.incident == idZ })?.issue?.number, 2)
-
-        // Same-number retry (X -> #1) remains idempotent without throwing conflictChanged.
-        try FeedbackFollowUpState.updateAtomically(at: storeURL) { disk in
-            try disk.mergeAtomicDelta(from: inst2, loadedFromDisk: loadedIDs, untracked: [])
-        }
-        XCTAssertEqual(try FeedbackFollowUpState.load(from: storeURL).reports.first(where: { $0.incident == idX })?.conflictingIssue?.number, 1)
-
-        // Direct mergeRecoveredDiskHistory defense-in-depth also preserves #1 without explicit clear marker.
-        var direct = inst3
-        direct.mergeRecoveredDiskHistory(afterRejected, compact: true)
-        XCTAssertEqual(direct.reports.first(where: { $0.incident == idX })?.conflictingIssue?.number, 1)
-
-        // Explicit clear marker for exact disk conflict #1 authorizes recording #2.
-        try FeedbackFollowUpState.updateAtomically(at: storeURL) { disk in
-            try disk.mergeAtomicDelta(
-                from: inst3,
-                loadedFromDisk: loadedIDs,
-                untracked: [],
-                clearedUnlinkedConflicts: [idX: 1]
-            )
-        }
-        let afterExplicitClear = try FeedbackFollowUpState.load(from: storeURL)
-        XCTAssertNil(afterExplicitClear.reports.first(where: { $0.incident == idX })?.issue)
-        XCTAssertEqual(afterExplicitClear.reports.first(where: { $0.incident == idX })?.conflictingIssue?.number, 2)
-    }
 
     // MARK: - F-03: Late rendererReady and navigation failures cannot revive an expired Quick Look load
 
@@ -860,157 +769,7 @@ final class Round43SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-09: Review Feedback retry confirmation retires/updates failed review fallback and keeps tracking warning
 
-    @MainActor
-    func testF09_ReviewFeedbackRetryConfirmationClearsStaleReviewFallbackAndPreservesTrackingWarning() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 760, height: 480))
-        IncidentNotice.setDocumentToken(UUID(), for: hostView)
-
-        let incident = ErrorFeedback.capture(.renderer, stage: "f09-test", useCachedPreferences: true)
-        let draft = IncidentDraft(incident)
-
-        IncidentNotice.trackingPendingWarning(in: hostView, draft: draft)
-        XCTAssertEqual(hostView.subviews.compactMap { $0 as? IncidentNotice }.filter(\.isTrackingPendingOverlay).count, 1)
-
-        var failNextReview = true
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, transport, completion in
-            if transport == .hostReview || transport == .hostDocumentReview {
-                completion(failNextReview ? .failed : .confirmed)
-            } else {
-                completion(.confirmed)
-            }
-        }
-        let trackingWarning = try XCTUnwrap(hostView.subviews.compactMap { $0 as? IncidentNotice }.first(where: \.isTrackingPendingOverlay))
-        trackingWarning.triggerReviewForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) {
-            hostView.subviews.compactMap { $0 as? IncidentNotice }.contains { $0.isFallbackOverlay && !$0.isTrackingPendingOverlay }
-        })
-        let reviewFallback = try XCTUnwrap(hostView.subviews.compactMap { $0 as? IncidentNotice }.first {
-            $0.isFallbackOverlay && !$0.isTrackingPendingOverlay
-        })
-        XCTAssertTrue(reviewFallback.allTextFieldStringsForTesting.contains { $0.contains("Could not open FluxMarkdown to review this report.") })
-
-        failNextReview = false
-        reviewFallback.triggerReviewForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) {
-            !hostView.subviews.compactMap { $0 as? IncidentNotice }.contains { $0.isFallbackOverlay && !$0.isTrackingPendingOverlay }
-        })
-
-        let remainingAfterConfirm = hostView.subviews.compactMap { $0 as? IncidentNotice }
-        let survivingWarning = try XCTUnwrap(remainingAfterConfirm.first(where: \.isTrackingPendingOverlay))
-        XCTAssertFalse(survivingWarning.isHidden, "Underlying pending tracking warning must be revealed untouched")
-
-        // Case B: When selectable copy-failure box is open on the review fallback, confirmed retry updates status key and survives relocalization.
-        IncidentNotice.copyReportWriter = { _ in false }
-        failNextReview = true
-        survivingWarning.triggerReviewForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) {
-            hostView.subviews.compactMap { $0 as? IncidentNotice }.contains { $0.isFallbackOverlay && !$0.isTrackingPendingOverlay }
-        })
-        let fallbackWithBox = try XCTUnwrap(hostView.subviews.compactMap { $0 as? IncidentNotice }.first {
-            $0.isFallbackOverlay && !$0.isTrackingPendingOverlay
-        })
-        fallbackWithBox.triggerRecoveryForTesting()
-        failNextReview = false
-        fallbackWithBox.triggerReviewForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) {
-            fallbackWithBox.allTextFieldStringsForTesting.contains { $0.contains("Opened FluxMarkdown to review this report.") }
-        })
-        fallbackWithBox.refreshLocalization()
-        XCTAssertTrue(fallbackWithBox.allTextFieldStringsForTesting.contains {
-            $0.contains("Opened FluxMarkdown to review this report.")
-        })
-        XCTAssertFalse(fallbackWithBox.allTextFieldStringsForTesting.contains {
-            $0.contains("Could not open FluxMarkdown to review this report.")
-        })
-
-        // Case C: Negative control — a direct GitHub failure fallback must NOT dismiss on Review Feedback confirmation.
-        IncidentNotice.fallback(in: hostView, draft: draft, unconfirmed: false, transport: .directGitHub)
-        let githubFallback = try XCTUnwrap(hostView.subviews.compactMap { $0 as? IncidentNotice }.first {
-            $0.isFallbackOverlay && !$0.isTrackingPendingOverlay
-        })
-        githubFallback.triggerReviewForTesting()
-        _ = waitUntil(timeout: 0.15) { false }
-        XCTAssertNotNil(githubFallback.superview, "Review Feedback confirmation must not dismiss an unrelated GitHub-launch fallback")
-    }
 
     // MARK: - F-10: DirectFeedbackIssueLauncher evicts retry counters alongside evicted failed registrations
 
-    func testF10_DirectFeedbackLauncherBoundsRetryCountersAndRestoresBudgetAfterEviction() throws {
-        let launcher = DirectFeedbackIssueLauncher(
-            coordinator: FeedbackHandoffBrokerCoordinator(),
-            registrationIOQueue: DispatchQueue(label: "r43.f10.io"),
-            openerQueue: .main,
-            maxPendingRegistrations: 128
-        )
-        launcher.maxAutoRetryAttempts = 2
-        launcher.autoRetryDelayForTesting = 0.01
-        launcher.markerWaitTimeoutForTesting = 0.05
-
-        let lock = NSLock()
-        var attemptsByID: [UUID: Int] = [:]
-        let persistAlwaysFail: (PendingDirectFeedbackRegistration) -> Bool = { reg in
-            lock.withLock { attemptsByID[reg.incidentID, default: 0] += 1 }
-            return false
-        }
-
-        func makeRequestData(for incident: ErrorIncident) throws -> Data {
-            try JSONEncoder().encode(IncidentFeedbackRequest(
-                incident: incident,
-                includeDiagnostics: false,
-                notes: "",
-                review: false,
-                trackReplies: true
-            ))
-        }
-
-        let firstIncident = ErrorFeedback.capture(.renderer, stage: "f10-first", useCachedPreferences: true)
-        let firstID = firstIncident.id
-        let firstData = try makeRequestData(for: firstIncident)
-
-        let firstDone = expectation(description: "first launch")
-        launcher.launchWithStatus(
-            requestData: firstData,
-            opener: { _ in true },
-            persistMarker: persistAlwaysFail
-        ) { _ in
-            firstDone.fulfill()
-        }
-        wait(for: [firstDone], timeout: 3.0)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { lock.withLock { attemptsByID[firstID, default: 0] >= 3 } })
-        let attemptsBeforeEviction = lock.withLock { attemptsByID[firstID, default: 0] }
-        XCTAssertEqual(attemptsBeforeEviction, 3)
-
-        // Force eviction of firstID by recording 65 distinct failing incidents (> 64 cap).
-        for i in 0..<65 {
-            let inc = ErrorFeedback.capture(.renderer, stage: "f10-evict-\(i)", useCachedPreferences: true)
-            let data = try makeRequestData(for: inc)
-            let done = expectation(description: "evict-\(i)")
-            launcher.launchWithStatus(
-                requestData: data,
-                opener: { _ in true },
-                persistMarker: persistAlwaysFail
-            ) { _ in
-                done.fulfill()
-            }
-            wait(for: [done], timeout: 3.0)
-        }
-
-        XCTAssertLessThanOrEqual(launcher.pendingFailedRegistrationCount, 64)
-        XCTAssertLessThanOrEqual(launcher.autoRetryAttemptCountForTesting, 64)
-
-        // Reintroducing evicted firstID must receive its full fresh auto-retry budget (1 initial + 2 auto retries).
-        let reintroducedDone = expectation(description: "reintroduce firstID")
-        launcher.launchWithStatus(
-            requestData: firstData,
-            opener: { _ in true },
-            persistMarker: persistAlwaysFail
-        ) { _ in
-            reintroducedDone.fulfill()
-        }
-        wait(for: [reintroducedDone], timeout: 3.0)
-        XCTAssertTrue(waitUntil(timeout: 3.0) {
-            lock.withLock { attemptsByID[firstID, default: 0] >= attemptsBeforeEviction + 3 }
-        }, "Reintroduced previously evicted incident must receive a fresh automatic retry budget")
-    }
 }

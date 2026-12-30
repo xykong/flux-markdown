@@ -13,8 +13,6 @@ final class Round61SharedAndQuickLookTests: XCTestCase {
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
         RecentDocumentHistory.moveProbeTimeoutForTesting = nil
         IncidentNotice.preservedConflictObserverForTesting = nil
-        IncidentNotice.detachedConflictCopyActionObserverForTesting = nil
-        IncidentNotice.detachedManualCopyFallbackPresenterForTesting = nil
         IncidentNotice.revealPreservedFileHandlerForTesting = nil
     }
 
@@ -23,8 +21,6 @@ final class Round61SharedAndQuickLookTests: XCTestCase {
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
         RecentDocumentHistory.moveProbeTimeoutForTesting = nil
         IncidentNotice.preservedConflictObserverForTesting = nil
-        IncidentNotice.detachedConflictCopyActionObserverForTesting = nil
-        IncidentNotice.detachedManualCopyFallbackPresenterForTesting = nil
         IncidentNotice.revealPreservedFileHandlerForTesting = nil
         LocalizationManager.apply(languageCode: "en")
         for suite in isolatedDefaultSuites {
@@ -574,67 +570,6 @@ final class Round61SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-F07 (P2): Shortening notes keeps Save Preserved Copy… visible and functional
 
-    @MainActor
-    func testQ61_07_ShorteningReportNotesKeepsPreservedConflictRecoveryButtonVisibleAndWorking() throws {
-        let rootDir = try XCTUnwrap(isolation).rootDirectory
-        let targetURL = rootDir.appendingPathComponent("report-conflict.md")
-        let hiddenPreserved = rootDir.appendingPathComponent(".flux-preserved-\(UUID().uuidString).tmp")
-        let rescuedURL = rootDir.appendingPathComponent("rescued-copy.md")
-        try "competing writer bytes".write(to: hiddenPreserved, atomically: true, encoding: .utf8)
-
-        let incident = ErrorIncident(
-            kind: .renderer,
-            source: .app,
-            phase: .failed,
-            scope: UUID(),
-            environment: [:],
-            settings: [:],
-            stage: "q61-07"
-        )
-        let draft = IncidentDraft(incident)
-        draft.includeDiagnostics = false
-        draft.includeDocument = false
-
-        let win = IncidentReportWindow(draft: draft)
-        win.openFeedback = { _ in }
-        win.onClose = {}
-        win.window?.isReleasedWhenClosed = false
-        defer { win.close() }
-
-        // 1. Type 601 chars so prefill truncates and Save Report is exposed, then trigger hidden conflict.
-        win.setNotesForTesting(String(repeating: "a", count: 601))
-        var destinationIndex = 0
-        win.saveReportDestinationProviderForTesting = {
-            destinationIndex += 1
-            return destinationIndex == 1 ? targetURL : rescuedURL
-        }
-        win.saveReportFileWriterForTesting = { _, _ in
-            throw DestinationPublicationError.destinationChangedPreservingFile(
-                hiddenPreserved,
-                isHiddenStaging: true
-            )
-        }
-        win.saveReportForTesting()
-        XCTAssertTrue(waitUntil(timeout: 2.0) {
-            win.isPreservedConflictSectionVisibleForTesting && win.preservedConflictRecoveryButtonsForTesting.count == 1
-        }, "Hidden preserved conflict must display persistent recovery button")
-
-        // 2. Shorten notes to a few words (prefill now fits; `failureActions` hides).
-        win.simulateNotesEditForTesting("short note")
-        XCTAssertTrue(win.isFailureActionsHiddenForTesting, "Prefill truncation row hides once notes fit")
-        XCTAssertTrue(win.isPreservedConflictSectionVisibleForTesting,
-                      "Unresolved conflict recovery section MUST remain visible after shortening notes")
-        let recoverBtn = try XCTUnwrap(win.preservedConflictRecoveryButtonsForTesting.first)
-        XCTAssertFalse(recoverBtn.isHidden)
-
-        // 3. Click the still-visible recovery button -> rescues the displaced bytes and removes the row.
-        recoverBtn.performClick(nil)
-        XCTAssertTrue(waitUntil(timeout: 2.0) {
-            !win.isPreservedConflictSectionVisibleForTesting
-                && FileManager.default.fileExists(atPath: rescuedURL.path)
-        }, "Clicking Save Preserved Copy… after shortening notes must rescue the displaced bytes")
-        XCTAssertEqual(try String(contentsOf: rescuedURL, encoding: .utf8), "competing writer bytes")
-    }
 
     // MARK: - Q-F08 (P3): Rename during recent-history hydration preserves entry #limit (overflow backfill)
 
@@ -742,101 +677,9 @@ final class Round61SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-F09 (P3): First Continue click after Restore Previous Draft Notes proceeds immediately
 
-    @MainActor
-    func testQ61_09_FirstContinueClickAfterRestoreArchivedNotesOpensImmediately() {
-        let incident = ErrorIncident(
-            kind: .renderer,
-            source: .app,
-            phase: .failed,
-            scope: UUID(),
-            environment: [:],
-            settings: [:],
-            stage: "q61-09"
-        )
-        let draft = IncidentDraft(incident)
-        draft.includeDocument = false
-        draft.notes = "new job notes"
-        draft.archivedUnrelatedJobNotes["older-job"] = "restored older draft notes"
-
-        var openedNotes: [String] = []
-        let win = IncidentReportWindow(draft: draft)
-        win.openFeedback = { openedDraft in openedNotes.append(openedDraft.notes) }
-        win.onClose = {}
-        win.window?.isReleasedWhenClosed = false
-        defer { win.close() }
-
-        XCTAssertTrue(win.hasArchivedNotesRecoveryForTesting)
-        win.clickRestoreArchivedNotesForTesting()
-        win.triggerContinueForTesting()
-
-        XCTAssertEqual(openedNotes, ["restored older draft notes"],
-                       "First Continue click after restoring archived notes must proceed immediately with the restored text")
-    }
 
     // MARK: - Q-F10 (P3): Copy failure in detached preserved-conflict dialog opens selectable manual-copy + save fallback
 
-    @MainActor
-    func testQ61_10_DetachedPreservedConflictCopyFailureFallsBackToSelectableTextAndSave() throws {
-        let rootDir = try XCTUnwrap(isolation).rootDirectory
-        let destURL = rootDir.appendingPathComponent("detached-target.md")
-        let rescuedSaveURL = rootDir.appendingPathComponent("detached-resaved.md")
-        let hiddenPreserved = rootDir.appendingPathComponent(".flux-detached-preserved.tmp")
-        try "other writer bytes".write(to: hiddenPreserved, atomically: true, encoding: .utf8)
-
-        let incident = ErrorIncident(
-            kind: .renderer,
-            source: .app,
-            phase: .failed,
-            scope: UUID(),
-            environment: [:],
-            settings: [:],
-            stage: "q61-10"
-        )
-        let draft = IncidentDraft(incident)
-        let frozenReport = "# Frozen User Report\nExact notes to preserve.\n"
-
-        var capturedCopyAction: (() -> Void)?
-        var fallbackPresentedText: String?
-        var fallbackRetrySave: (() -> Void)?
-        var savedFiles: [(String, URL)] = []
-
-        IncidentNotice.detachedConflictCopyActionObserverForTesting = { copyAction in
-            capturedCopyAction = copyAction
-        }
-        IncidentNotice.detachedManualCopyFallbackPresenterForTesting = { text, retrySave in
-            fallbackPresentedText = text
-            fallbackRetrySave = retrySave
-        }
-
-        let err = DestinationPublicationError.destinationChangedPreservingFile(
-            hiddenPreserved,
-            isHiddenStaging: true
-        )
-        IncidentNotice.presentDetachedSaveReportFailure(
-            draft: draft,
-            reportText: frozenReport,
-            destination: destURL,
-            error: err,
-            copyWriter: { _ in false },
-            destinationProvider: { rescuedSaveURL },
-            fileWriter: { text, url in
-                savedFiles.append((text, url))
-                try text.write(to: url, atomically: true, encoding: .utf8)
-            },
-            detachedPresenterOverride: { _, _, _, _, _ in }
-        )
-
-        let invokeCopy = try XCTUnwrap(capturedCopyAction)
-        invokeCopy()
-
-        XCTAssertEqual(fallbackPresentedText, frozenReport,
-                       "Failing pasteboard copy in detached conflict dialog must expose exact frozen report text")
-        let retrySave = try XCTUnwrap(fallbackRetrySave)
-        retrySave()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { savedFiles.count == 1 })
-        XCTAssertEqual(savedFiles.first?.0, frozenReport)
-        XCTAssertEqual(savedFiles.first?.1, rescuedSaveURL)
-    }
 
     // MARK: - Q-F11 (P3): All 6 Quick Look locales quote the exact rendered Review Feedback button label
 

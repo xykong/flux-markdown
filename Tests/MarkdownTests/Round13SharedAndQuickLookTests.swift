@@ -28,26 +28,12 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r13-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         PDFPrintOperationRunner.removeStagingItemForTesting = nil
     }
 
     override func tearDown() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         PDFPrintOperationRunner.removeStagingItemForTesting = nil
         for suite in isolatedDefaultSuites {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
@@ -92,100 +78,9 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q13-01: Earlier record worker B cannot sweep post-Clear record C out of uncommittedAdditions
 
-    func testQ13_01_InterveningWriterBeforeClearPreservesPostClearIncident() throws {
-        let historyFile = isolation.rootDirectory.appendingPathComponent("q13-01-incidents.json")
-        let store = ErrorIncidentStore(fileURL: historyFile, asyncPersistence: true)
-
-        let a = ErrorIncident(kind: .renderer, source: .app)
-        let b = ErrorIncident(kind: .images, source: .app)
-        let c = ErrorIncident(kind: .exportPDF, source: .app)
-
-        let aEntered = DispatchSemaphore(value: 0)
-        let releaseA = DispatchSemaphore(value: 0)
-        let hookLock = NSLock()
-        var hookCalls = 0
-        store.beforeWriteForTesting = {
-            hookLock.lock()
-            hookCalls += 1
-            let callIndex = hookCalls
-            hookLock.unlock()
-            if callIndex == 1 {
-                aEntered.signal()
-                _ = releaseA.wait(timeout: .now() + 5)
-            }
-        }
-
-        // Hold writer A, enqueue B, enqueue Clear, enqueue post-Clear C, then release A.
-        store.record(a)
-        XCTAssertEqual(aEntered.wait(timeout: .now() + 3), .success)
-
-        store.record(b)
-        var clearOK: Bool?
-        store.clearAsync { ok in clearOK = ok }
-        store.record(c)
-
-        releaseA.signal()
-        XCTAssertTrue(waitUntil(timeout: 5.0) { clearOK != nil })
-        XCTAssertEqual(clearOK, true)
-        store.flush()
-
-        // C MUST survive in both live memory AND reopened on-disk history; A and B must be cleared!
-        XCTAssertEqual(store.incidents.map(\.id), [c.id])
-        let reopened = ErrorIncidentStore(fileURL: historyFile, asyncPersistence: false)
-        XCTAssertEqual(reopened.incidents.map(\.id), [c.id])
-    }
 
     // MARK: - Q13-02: Clear Error History preserves newer closed draft edits whose incident survived
 
-    @MainActor
-    func testQ13_02_ClearHistoryPreservesPostClearEditedClosedDraft() throws {
-        let beforeIncident = ErrorFeedback.capture(.renderer)
-        let beforeDraft = IncidentDraft(beforeIncident)
-        beforeDraft.notes = "Pre-clear untouched draft"
-        ErrorFeedback.rememberEditedDraft(beforeDraft)
-
-        let clearEntered = DispatchSemaphore(value: 0)
-        let releaseClear = DispatchSemaphore(value: 0)
-        let hookLock = NSLock()
-        var intercepted = false
-        ErrorFeedback.store.beforeWriteForTesting = {
-            hookLock.lock()
-            let shouldHold = !intercepted
-            intercepted = true
-            hookLock.unlock()
-            if shouldHold {
-                clearEntered.signal()
-                _ = releaseClear.wait(timeout: .now() + 5)
-            }
-        }
-        defer { ErrorFeedback.store.beforeWriteForTesting = nil }
-
-        var clearResult: Bool?
-        ErrorFeedback.clearHistoryAsync { ok in clearResult = ok }
-
-        // If store is in-memory in unit test bundle (fileURL == nil), also test the synchronous
-        // surviving-incident + post-clear edit path directly via clearHistoryAsync completion.
-        let postClearIncident = ErrorFeedback.capture(.exportHTML)
-        let postClearDraft = IncidentDraft(postClearIncident)
-        postClearDraft.notes = "Edited after clear requested"
-        ErrorFeedback.rememberEditedDraft(postClearDraft)
-        ErrorFeedback.showDraft(postClearDraft, bringForward: false)
-        let windowController = ErrorFeedback.windowForTesting(incidentID: postClearIncident.id)
-        XCTAssertNotNil(windowController)
-        windowController?.window?.close()
-        XCTAssertNil(ErrorFeedback.windowForTesting(incidentID: postClearIncident.id))
-
-        releaseClear.signal()
-        XCTAssertTrue(waitUntil(timeout: 5.0) { clearResult != nil })
-        XCTAssertEqual(clearResult, true)
-
-        // The surviving post-Clear draft MUST remain cached with its edited text intact!
-        let cached = ErrorFeedback.cachedDraft(for: postClearIncident.id)
-        XCTAssertNotNil(cached)
-        XCTAssertEqual(cached?.notes, "Edited after clear requested")
-        // The pre-Clear closed untouched draft must be evicted cleanly.
-        XCTAssertNil(ErrorFeedback.cachedDraft(for: beforeIncident.id))
-    }
 
     // MARK: - Q13-03: Pending slider edits on opposite sides of Clear split cleanly
 
@@ -261,72 +156,9 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q13-04: Cycling across 3+ archived note drafts preserves every unsent draft
 
-    @MainActor
-    func testQ13_04_CyclingThreeArchivedDraftsPreservesAllUnsentEdits() throws {
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draftA = IncidentDraft(incident)
-        draftA.preparedAttachmentJobKey = "job-A"
-        draftA.notes = "Draft A notes"
-        ErrorFeedback.showDraft(draftA, bringForward: false)
-
-        let draftB = IncidentDraft(incident)
-        draftB.preparedAttachmentJobKey = "job-B"
-        draftB.notes = "Draft B notes"
-        ErrorFeedback.showDraft(draftB, bringForward: false)
-
-        let draftC = IncidentDraft(incident)
-        draftC.preparedAttachmentJobKey = "job-C"
-        draftC.notes = "Draft C initial"
-        ErrorFeedback.showDraft(draftC, bringForward: false)
-
-        let window = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-        defer { window.window?.close() }
-        window.simulateNotesEditForTesting("Draft C unsent edit")
-
-        // Cycle 6 times (2 full 3-draft rotations) — all 3 distinct texts MUST stay reachable every cycle!
-        var seen: [String] = []
-        for _ in 0..<6 {
-            window.clickRestoreArchivedNotesForTesting()
-            seen.append(window.notesTextForTesting)
-        }
-        let expectedCycle = Set(["Draft A notes", "Draft B notes", "Draft C unsent edit"])
-        XCTAssertEqual(Set(seen.prefix(3)), expectedCycle, "First full cycle must visit A, B, and edited C")
-        XCTAssertEqual(Set(seen.suffix(3)), expectedCycle, "Second full cycle must still preserve A, B, and edited C")
-    }
 
     // MARK: - Q13-05: Quick Look feedback handoff preserves >600-char notes within 8000-byte limit and falls back cleanly when oversized
 
-    @MainActor
-    func testQ13_05_QuickLookHandoffPreserves700CharNotesAndFallsBackOnOversizedMultibyte() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        var sentPayloads: [Data] = []
-        ErrorFeedback.quickLookReportSenderForTesting = { data, _, finish in
-            sentPayloads.append(data)
-            finish(true)
-        }
-
-        let notes700 = String(repeating: "x", count: 700)
-        let draft700 = IncidentDraft(ErrorIncident(kind: .quickLook, source: .quicklook))
-        draft700.includeDiagnostics = false
-        draft700.notes = notes700
-        var failed700 = false
-        ErrorFeedback.report(draft700, review: true, failure: { _ in failed700 = true })
-
-        XCTAssertFalse(failed700)
-        XCTAssertEqual(sentPayloads.count, 1)
-        let decoded = try XCTUnwrap(IncidentFeedbackRequest.decode(sentPayloads[0]))
-        XCTAssertEqual(decoded.notes, notes700, "700-char notes must survive Quick Look handoff without silent 600-char truncation")
-
-        // Oversized multibyte notes (>8,000 UTF-8 bytes) must invoke recoverable failure preserving complete notes.
-        let hugeMultibyte = String(repeating: "汉", count: 3000) // 9,000 UTF-8 bytes
-        let draftHuge = IncidentDraft(ErrorIncident(kind: .quickLook, source: .quicklook))
-        draftHuge.includeDiagnostics = false
-        draftHuge.notes = hugeMultibyte
-        var failedDraft: IncidentDraft?
-        ErrorFeedback.report(draftHuge, review: true, failure: { failedDraft = $0 })
-        XCTAssertEqual(sentPayloads.count, 1, "Oversized request must not be sent truncated")
-        XCTAssertEqual(failedDraft?.notes, hugeMultibyte, "Recoverable fallback must keep full unedited multibyte notes")
-    }
 
     // MARK: - Q13-06: Long-lived Source View selection defers timeout via selection probe and commits once cleared
 
@@ -586,49 +418,6 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q13-11: Stalled replacement document times out cleanly and never blocks another window's metadata
 
-    @MainActor
-    func testQ13_11_StalledDocumentReplacementTimesOutAndDoesNotBlockMetadata() throws {
-        let doc1 = isolation.rootDirectory.appendingPathComponent("stalled-doc.md")
-        try "# Stalled\n".write(to: doc1, atomically: true, encoding: .utf8)
-
-        let draft1 = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
-        let win1 = IncidentReportWindow(draft: draft1)
-        win1.documentReplaceTimeoutForTesting = 0.08
-
-        let readEntered = DispatchSemaphore(value: 0)
-        let releaseRead = DispatchSemaphore(value: 0)
-        defer { releaseRead.signal() }
-        win1.documentReaderForTesting = { url in
-            readEntered.signal()
-            _ = releaseRead.wait(timeout: .now() + 5)
-            return try FeedbackReproduction.document(url)
-        }
-
-        win1.applyChosenDocumentAsyncForTesting(doc1)
-        XCTAssertEqual(readEntered.wait(timeout: .now() + 3), .success)
-
-        // While win1's replacement read is blocked, another window MUST complete metadata inspection immediately!
-        let draft2 = IncidentDraft(ErrorIncident(kind: .exportPDF, source: .app))
-        var inspected2 = false
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { id in
-            if id == draft2.incident.id { inspected2 = true }
-            return .absent
-        }
-        let win2 = IncidentReportWindow(draft: draft2)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { inspected2 }, "Metadata inspection must run independently of document replacement reads")
-        win2.window?.close()
-
-        // win1's replacement deadline expires, restoring controls so user can Continue Without Attachment.
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win1.isSubmitEnabledForTesting })
-        XCTAssertFalse(draft1.includeDocument)
-
-        // Releasing the late physical read must be ignored by token and must NOT re-attach the timed-out file.
-        releaseRead.signal()
-        _ = waitUntil(timeout: 0.15) { false }
-        XCTAssertFalse(draft1.includeDocument)
-        XCTAssertTrue(win1.isSubmitEnabledForTesting)
-        win1.window?.close()
-    }
 
     // MARK: - Q13-12 / H13-09: Cancelling PDF print dispatches staging cleanup off main thread
 
@@ -695,107 +484,6 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q13-13: Fallback notice fits 320x240 with 52pt inset in English & Arabic with scrollable reachability
 
-    @MainActor
-    func testQ13_13_FallbackNoticeFitsMinimum320x240With52ptInsetInLTRAndArabic() throws {
-        IncidentNotice.copyReportWriter = { _ in false }
-        let extBundle = Bundle(for: PreviewViewController.self)
-        let enPath = try XCTUnwrap(extBundle.path(forResource: "en", ofType: "lproj"))
-        let arPath = try XCTUnwrap(extBundle.path(forResource: "ar", ofType: "lproj"))
-        let enBundle = try XCTUnwrap(Bundle(path: enPath))
-        let arBundle = try XCTUnwrap(Bundle(path: arPath))
-        XCTAssertNotEqual(
-            enBundle.localizedString(forKey: "Copy Report", value: nil, table: nil),
-            arBundle.localizedString(forKey: "Copy Report", value: nil, table: nil),
-            "Extension en.lproj and ar.lproj must supply distinct Copy Report strings"
-        )
-        XCTAssertNotEqual(
-            enBundle.localizedString(forKey: "Close", value: nil, table: nil),
-            arBundle.localizedString(forKey: "Close", value: nil, table: nil),
-            "Extension en.lproj and ar.lproj must supply distinct Close strings"
-        )
-
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.resourceBundleProvider = { extBundle }
-        LocalizationManager.bootstrapInProcess(initialPreference: "en")
-        defer {
-            LocalizationManager.resetForTesting(defaults: isolation.defaults)
-            LocalizationManager.apply(languageCode: "en")
-        }
-
-        let cases: [(locale: String, direction: NSUserInterfaceLayoutDirection, bundle: Bundle)] = [
-            ("en", .leftToRight, enBundle),
-            ("ar", .rightToLeft, arBundle),
-        ]
-        for testCase in cases {
-            LocalizationManager.apply(languageCode: testCase.locale)
-            XCTAssertEqual(LocalizationManager.activeLanguage, testCase.locale)
-            let expectedCopy = testCase.bundle.localizedString(forKey: "Copy Report", value: nil, table: nil)
-            let expectedSave = testCase.bundle.localizedString(forKey: "Save Report…", value: nil, table: nil)
-            let expectedClose = testCase.bundle.localizedString(forKey: "Close", value: nil, table: nil)
-
-            let window = NSWindow(
-                contentRect: NSRect(x: -10000, y: -10000, width: 320, height: 240),
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
-            )
-            window.alphaValue = 0
-            let parent = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
-            parent.userInterfaceLayoutDirection = testCase.direction
-            window.contentView = parent
-            IncidentNotice.setBottomInset(52, for: parent)
-
-            let draft = IncidentDraft(ErrorIncident(kind: .renderer, source: .quicklook))
-            draft.notes = String(repeating: "Detailed error note. ", count: 8)
-            IncidentNotice.fallback(in: parent, draft: draft)
-            parent.layoutSubtreeIfNeeded()
-
-            let notice = try XCTUnwrap(parent.subviews.compactMap { $0 as? IncidentNotice }.first)
-            // Trigger failed Copy Report so selectable report text + Save Report appear.
-            notice.performPrimaryRecoveryForTesting()
-            parent.layoutSubtreeIfNeeded()
-            notice.layoutSubtreeIfNeeded()
-
-            // Bounded strictly inside the 320x240 view above the 52pt truncation inset!
-            XCTAssertLessThanOrEqual(notice.frame.maxX, parent.bounds.maxX - 11.5)
-            XCTAssertGreaterThanOrEqual(notice.frame.minX, 11.5)
-            XCTAssertGreaterThanOrEqual(notice.frame.minY, 63.5, "Must stay above 52pt truncation bar + 12pt margin")
-            XCTAssertLessThanOrEqual(notice.frame.maxY, parent.bounds.maxY - 11.5, "Must never overflow top of 320x240 preview")
-            XCTAssertLessThanOrEqual(notice.frame.height, 165.0)
-
-            // Outer scroll view's document view contains guidance, selectable report, Copy, Save, and Close.
-            let scroll = notice.outerScrollViewForTesting
-            let docView = try XCTUnwrap(scroll.documentView)
-            XCTAssertGreaterThan(docView.frame.height, scroll.bounds.height, "Overflowing fallback must scroll inside outer scroll view")
-
-            func collectViews<T: NSView>(_ root: NSView, as type: T.Type) -> [T] {
-                var out: [T] = []
-                if let match = root as? T { out.append(match) }
-                for child in root.subviews { out.append(contentsOf: collectViews(child, as: type)) }
-                return out
-            }
-            let buttons = collectViews(docView, as: NSButton.self)
-            let titles = buttons.map(\.title)
-            XCTAssertTrue(titles.contains(expectedCopy), "Missing \(testCase.locale) Copy Report title: \(titles)")
-            XCTAssertTrue(titles.contains(expectedSave), "Missing \(testCase.locale) Save Report title: \(titles)")
-            XCTAssertTrue(titles.contains(expectedClose), "Missing \(testCase.locale) Close title: \(titles)")
-            XCTAssertFalse(collectViews(docView, as: NSTextView.self).isEmpty)
-
-            // Scroll Copy, Save, and Close into view and verify their full hit areas fit inside clipView's visibleRect (Q17-17).
-            for title in [expectedCopy, expectedSave, expectedClose] {
-                let button = try XCTUnwrap(buttons.first { $0.title == title })
-                let rectInDoc = button.convert(button.bounds, to: docView)
-                XCTAssertGreaterThan(rectInDoc.width, 0)
-                XCTAssertGreaterThan(rectInDoc.height, 0)
-                docView.scrollToVisible(rectInDoc)
-                let visible = docView.visibleRect
-                XCTAssertTrue(
-                    visible.insetBy(dx: -1.0, dy: -1.0).contains(rectInDoc),
-                    "\(title) (\(testCase.locale)) full hit rect \(rectInDoc) must fit inside visibleRect \(visible)"
-                )
-            }
-        }
-    }
 
     // MARK: - Q13-14: Late reload read never fires completion a second time and cancelActiveRead settles once
 
@@ -1068,186 +756,10 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q13-20: Stale generation-1 clear marker cannot delete generation-2 discovery or comment cursor
 
-    func testQ13_20_StaleGenerationClearMarkerPreservesNewerRestartCheckpoints() throws {
-        let incidentA = UUID()
-        let incidentB = UUID()
-        let sinceISO = "2026-12-01T00:00:00Z"
-        let issue = FeedbackIssue(number: 77, title: "Tracked", body: "", author: "reporter", createdAt: Date())
-
-        // Disk state written by Session A after restarting BOTH scans to generation 2 with the SAME sinceISO.
-        var disk = FeedbackFollowUpState()
-        disk.register(incident: incidentA, date: Date())
-        disk.updateDiscoveryProgress(
-            incident: incidentA,
-            progress: FeedbackDiscoveryProgress(sinceISO: sinceISO, nextPage: 3, scanGeneration: 2, perPage: 50)
-        )
-        disk.register(incident: incidentB, date: Date())
-        try disk.associate(incident: incidentB, candidates: [issue], manual: true)
-        disk.updateCommentCursor(
-            incident: incidentB,
-            issueNumber: 77,
-            cursor: FeedbackCommentCursor(sinceISO: sinceISO, nextPage: 4, scanGeneration: 2, perPage: 50)
-        )
-
-        // Session B finished stale generation 1 scans and attempts to clear with observedScanGeneration = 1.
-        var sessionB = FeedbackFollowUpState()
-        sessionB.register(incident: incidentA, date: Date())
-        sessionB.register(incident: incidentB, date: Date())
-        try sessionB.associate(incident: incidentB, candidates: [issue], manual: true)
-
-        var mergedStale = disk
-        try mergedStale.mergeAtomicDelta(
-            from: sessionB,
-            loadedFromDisk: [incidentA, incidentB],
-            untracked: [],
-            clearedCommentCursors: [incidentB: FeedbackClearedCursorMarker(sinceISO: sinceISO, observedScanGeneration: 1)],
-            clearedDiscoveryProgress: [incidentA: FeedbackClearedCursorMarker(sinceISO: sinceISO, observedScanGeneration: 1)]
-        )
-        XCTAssertEqual(mergedStale.reports.first(where: { $0.incident == incidentA })?.discoveryProgress?.effectiveScanGeneration, 2)
-        XCTAssertEqual(mergedStale.reports.first(where: { $0.incident == incidentA })?.discoveryProgress?.nextPage, 3)
-        XCTAssertEqual(mergedStale.reports.first(where: { $0.incident == incidentB })?.commentCursor?.effectiveScanGeneration, 2)
-        XCTAssertEqual(mergedStale.reports.first(where: { $0.incident == incidentB })?.commentCursor?.nextPage, 4)
-
-        // Current generation-2 clear marker MUST clear both cursors cleanly!
-        var mergedCurrent = disk
-        try mergedCurrent.mergeAtomicDelta(
-            from: sessionB,
-            loadedFromDisk: [incidentA, incidentB],
-            untracked: [],
-            clearedCommentCursors: [incidentB: FeedbackClearedCursorMarker(sinceISO: sinceISO, observedScanGeneration: 2)],
-            clearedDiscoveryProgress: [incidentA: FeedbackClearedCursorMarker(sinceISO: sinceISO, observedScanGeneration: 2)]
-        )
-        XCTAssertNil(mergedCurrent.reports.first(where: { $0.incident == incidentA })?.discoveryProgress)
-        XCTAssertNil(mergedCurrent.reports.first(where: { $0.incident == incidentB })?.commentCursor)
-    }
 
     // MARK: - Q13-21: Older Save Report success to A never hides a newer Save Report failure to B
 
-    @MainActor
-    func testQ13_21_OlderSaveReportSuccessDoesNotMaskNewerSaveFailure() throws {
-        let destA = isolation.rootDirectory.appendingPathComponent("report-a.md")
-        let destB = isolation.rootDirectory.appendingPathComponent("report-b.md")
-        let pubQueue = DestinationPublicationQueue()
-
-        // 1. IncidentReportWindow path
-        let draft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
-        let win = IncidentReportWindow(draft: draft)
-        win.reportPublicationQueue = pubQueue
-        win.updateStatus(failed: true)
-
-        let aEntered = DispatchSemaphore(value: 0)
-        let releaseA = DispatchSemaphore(value: 0)
-        defer { releaseA.signal() }
-        var nextDest = destA
-        win.saveReportDestinationProviderForTesting = { nextDest }
-        win.saveReportFileWriterForTesting = { text, url in
-            if url == destA {
-                aEntered.signal()
-                _ = releaseA.wait(timeout: .now() + 5)
-                try Data(text.utf8).write(to: url)
-            } else {
-                throw CocoaError(.fileWriteNoPermission)
-            }
-        }
-
-        win.saveReportForTesting()
-        XCTAssertEqual(aEntered.wait(timeout: .now() + 3), .success)
-
-        // Newer Save to B fails promptly.
-        win.simulateNotesEditForTesting("Updated text for B")
-        nextDest = destB
-        win.saveReportForTesting()
-        let failText = ErrorFeedback.text("Could not save the report. You can copy it instead.")
-        XCTAssertTrue(waitUntil(timeout: 2.0) { win.statusTextForTesting == failText })
-
-        // Now let older Save A succeed -> status MUST keep B's failure!
-        releaseA.signal()
-        _ = waitUntil(timeout: 0.25) { FileManager.default.fileExists(atPath: destA.path) }
-        _ = waitUntil(timeout: 0.15) { false }
-        XCTAssertEqual(win.statusTextForTesting, failText, "Older Save A success must never overwrite newer Save B failure")
-        win.window?.close()
-
-        // 2. IncidentNotice.fallback path
-        let parent = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 320))
-        IncidentNotice.copyReportWriter = { _ in false }
-        IncidentNotice.saveReportPublicationQueue = pubQueue
-        let a2Entered = DispatchSemaphore(value: 0)
-        let releaseA2 = DispatchSemaphore(value: 0)
-        defer { releaseA2.signal() }
-        let destA2 = isolation.rootDirectory.appendingPathComponent("notice-a.txt")
-        let destB2 = isolation.rootDirectory.appendingPathComponent("notice-b.txt")
-        var noticeDest = destA2
-        IncidentNotice.saveReportDestinationProvider = { noticeDest }
-        IncidentNotice.saveReportFileWriterForTesting = { text, url in
-            if url == destA2 {
-                a2Entered.signal()
-                _ = releaseA2.wait(timeout: .now() + 5)
-                try Data(text.utf8).write(to: url)
-            } else {
-                throw CocoaError(.fileWriteNoPermission)
-            }
-        }
-
-        let fallbackDraft = IncidentDraft(ErrorIncident(kind: .renderer, source: .quicklook))
-        IncidentNotice.fallback(in: parent, draft: fallbackDraft)
-        let notice = try XCTUnwrap(parent.subviews.compactMap { $0 as? IncidentNotice }.first)
-        notice.performPrimaryRecoveryForTesting()
-        let saveBtn = try XCTUnwrap(
-            notice.contentStackForTesting.arrangedSubviews
-                .compactMap { $0 as? NSStackView }
-                .flatMap { $0.arrangedSubviews.compactMap { $0 as? NSButton } }
-                .first { $0.title == ErrorFeedback.text("Save Report…") }
-        )
-
-        saveBtn.performClick(nil)
-        XCTAssertEqual(a2Entered.wait(timeout: .now() + 3), .success)
-
-        noticeDest = destB2
-        saveBtn.performClick(nil)
-        let noticeFail = ErrorFeedback.text("Could not save the report.")
-        XCTAssertTrue(waitUntil(timeout: 2.0) { notice.allTextFieldStringsForTesting.contains(noticeFail) })
-
-        releaseA2.signal()
-        _ = waitUntil(timeout: 0.25) { FileManager.default.fileExists(atPath: destA2.path) }
-        _ = waitUntil(timeout: 0.15) { false }
-        XCTAssertTrue(notice.allTextFieldStringsForTesting.contains(noticeFail), "Older fallback Save A must not mask newer Save B failure")
-    }
 
     // MARK: - Q13-22: Programmatic note replacement & archive restore keep truncation warning/actions in sync
 
-    @MainActor
-    func testQ13_22_ProgrammaticNoteReplacementAndArchiveRestoreSyncTruncationWarning() throws {
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let shortDraft = IncidentDraft(incident)
-        shortDraft.includeDiagnostics = false
-        shortDraft.preparedAttachmentJobKey = "job-short"
-        shortDraft.notes = String(repeating: "s", count: 10)
-        ErrorFeedback.showDraft(shortDraft, bringForward: false)
-
-        let window = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-        defer { window.window?.close() }
-        XCTAssertTrue(window.isFailureActionsHiddenForTesting, "10-char note without diagnostics should not truncate")
-
-        // Programmatic refresh 10 -> 700 chars MUST immediately show truncation warning and Copy/Save!
-        let longDraft = IncidentDraft(incident)
-        longDraft.includeDiagnostics = false
-        longDraft.preparedAttachmentJobKey = "job-long"
-        longDraft.notes = String(repeating: "L", count: 700)
-        ErrorFeedback.showDraft(longDraft, bringForward: false)
-        XCTAssertFalse(window.isFailureActionsHiddenForTesting, "700-char refresh must expose Copy/Save immediately")
-        XCTAssertTrue(window.statusTextForTesting.contains(ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")))
-
-        // Restore Previous Draft Notes (700 -> 10 chars) MUST hide stale truncation warning & Copy/Save while confirming restoration!
-        window.clickRestoreArchivedNotesForTesting()
-        XCTAssertEqual(window.notesTextForTesting.count, 10)
-        XCTAssertTrue(window.isFailureActionsHiddenForTesting, "Restoring 10-char archived notes must clear stale truncation actions")
-        XCTAssertEqual(window.statusTextForTesting, ErrorFeedback.text("Restored previous draft notes."))
-
-        // Restore again (10 -> 700 chars) MUST re-expose Copy/Save AND preserve restoration confirmation alongside omission warning!
-        window.clickRestoreArchivedNotesForTesting()
-        XCTAssertEqual(window.notesTextForTesting.count, 700)
-        XCTAssertFalse(window.isFailureActionsHiddenForTesting, "Restoring 700-char archived notes must expose Copy/Save")
-        XCTAssertTrue(window.statusTextForTesting.contains(ErrorFeedback.text("Restored previous draft notes.")))
-        XCTAssertTrue(window.statusTextForTesting.contains(ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")))
-    }
 }

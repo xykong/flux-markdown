@@ -16,19 +16,10 @@ final class Round34SharedAndQuickLookTests: XCTestCase {
         isolation = try TestEnvironmentIsolationGuard(label: "r34-shared")
         PreviewViewController.maxPhysicalImageAnalysesGlobalForTesting = nil
         PreviewViewController.maxPhysicalImageAnalysesPerPathForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackReproduction.onBudgetCheckThreadForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         DocumentFinderReveal.defaultTimeoutForTesting = nil
@@ -49,19 +40,10 @@ final class Round34SharedAndQuickLookTests: XCTestCase {
         openedWindows.removeAll()
         PreviewViewController.maxPhysicalImageAnalysesGlobalForTesting = nil
         PreviewViewController.maxPhysicalImageAnalysesPerPathForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackReproduction.onBudgetCheckThreadForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         DocumentFinderReveal.defaultTimeoutForTesting = nil
@@ -129,34 +111,6 @@ final class Round34SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-01: Replacing an attachment does not retain IncidentReportWindow
 
-    func testQ34_01_documentReplacementDoesNotRetainReportWindowAfterClose() throws {
-        let fileA = try makeTempMarkdown("# Prior Document A\n", name: "a.md")
-        let fileB = try makeTempMarkdown("# Replacement Document B\n", name: "b.md")
-        weak var weakController: IncidentReportWindow?
-
-        autoreleasepool {
-            let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-            let draft = IncidentDraft(incident)
-            draft.materialContext = .selectedAtReportTime(document: "# Prior Document A\n", url: fileA)
-            let controller = IncidentReportWindow(draft: draft)
-            controller.documentReaderForTesting = { _ in
-                FeedbackReproduction.Snapshot(source: "# Replacement Document B\n")
-            }
-            weakController = controller
-
-            controller.beginChooseDocumentForTesting(fileB)
-            XCTAssertTrue(waitUntil(timeout: 3.0) { !controller.isReplacingDocumentForTesting })
-            XCTAssertEqual(draft.materialContext?.document, "# Replacement Document B\n")
-
-            controller.window?.isReleasedWhenClosed = false
-            controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: controller.window))
-            controller.close()
-        }
-
-        // Drain main run loop so any queued async dispatch blocks release cleanly.
-        XCTAssertTrue(waitUntil(timeout: 2.0) { weakController == nil },
-                      "IncidentReportWindow leaked due to a retain cycle in applyChosenDocumentAsync")
-    }
 
     // MARK: - Q-02: Find settles cleanly when unchanged metadata poll returns nil on suppressed >32 MiB revision
 
@@ -427,67 +381,9 @@ final class Round34SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-07: Confirmed direct retry from Quick Look fallback overlay retires the fallback overlay
 
-    func testQ34_07_confirmedRetryFromFallbackOverlayRetiresOverlay() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        ErrorFeedback.followRepliesEnabled = { false }
-        let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
-        IncidentNotice.setDocumentToken(UUID(), for: hostView)
-
-        let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        let draft = IncidentDraft(incident)
-        IncidentNotice.fallback(in: hostView, draft: draft, unconfirmed: false)
-
-        let overlay = hostView.subviews.compactMap { $0 as? IncidentNotice }.first(where: { $0.isFallbackOverlay })
-        XCTAssertNotNil(overlay)
-
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, finish in
-            finish(.confirmed)
-        }
-        overlay?.triggerReportForTesting()
-
-        XCTAssertTrue(waitUntil(timeout: 2.0) {
-            !hostView.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { $0.isFallbackOverlay })
-        }, "Confirmed direct retry must retire the stale fallback overlay")
-    }
 
     // MARK: - Q-08: Late report launch confirmation does not clear newer My Feedback failure
 
-    func testQ34_08_lateReportConfirmationPreservesNewerMyFeedbackFailure() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        ErrorFeedback.followRepliesEnabled = { false }
-
-        let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        let draft = IncidentDraft(incident)
-
-        var finishDirectReport: ((SearchLaunchOutcome) -> Void)?
-        var finishFollowUp: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, transport, finish in
-            if transport == .directGitHub {
-                finishDirectReport = finish
-            } else if transport == .hostFollowUp {
-                finishFollowUp = finish
-            }
-        }
-
-        // Start Report This Problem, then My Feedback while Report is still in flight.
-        ErrorFeedback.report(draft)
-        ErrorFeedback.openFollowUp(incident)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { finishDirectReport != nil && finishFollowUp != nil })
-
-        // My Feedback fails first -> installs hostHandoffFailure on report window.
-        finishFollowUp?(.failed)
-        let window = ErrorFeedback.windowForTesting(incidentID: incident.id)
-        if let window { openedWindows.append(window) }
-        XCTAssertNotNil(window)
-        XCTAssertEqual(window?.hostHandoffFailureForTesting?.action, .hostFollowUp)
-        XCTAssertEqual(window?.isHostHandoffRetryButtonHiddenForTesting, false)
-
-        // Earlier Report This Problem launch now confirms -> MUST NOT erase My Feedback failure!
-        finishDirectReport?(.confirmed)
-        XCTAssertEqual(window?.hostHandoffFailureForTesting?.action, .hostFollowUp)
-        XCTAssertEqual(window?.isHostHandoffRetryButtonHiddenForTesting, false)
-        XCTAssertEqual(window?.isFailureActionsHiddenForTesting, false)
-    }
 
     // MARK: - Q-09: Plain-text Preview renders skip MarkdownImageDataCollector and stay bounded
 
@@ -665,188 +561,15 @@ final class Round34SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-13: Shortening report notes during file selection rechecks over-limit decision and accepts valid package
 
-    func testQ34_13_shorteningNotesDuringDocumentSelectionAcceptsPreviouslyOverLimitPackage() throws {
-        let docFile = try makeTempMarkdown("a\tb\n", name: "exact.tsv")
-        let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        let draft = IncidentDraft(incident)
-        draft.includeDiagnostics = true
-        let initialLongNotes = String(repeating: "N", count: 3_000)
-        draft.notes = initialLongNotes
-
-        let controller = IncidentReportWindow(draft: draft)
-        openedWindows.append(controller)
-
-        // Compute exact manifest.json overhead in O(1) using a tiny sample, adding 7 bytes for
-        // 8-digit `"bytes": 2096xxxx` vs 1-digit `"bytes": 1`.
-        let initialReport = draft.report
-        let samplePkg = try FeedbackReproduction.prepare(
-            source: "a",
-            mode: "document",
-            diagnostics: initialReport,
-            incident: incident.id,
-            originalURL: docFile,
-            resources: [],
-            provenance: "selected-at-report-time",
-            sourceFormat: .tsv
-        )
-        let manifestBytes = (samplePkg.entries.first(where: { $0.name == "manifest.json" })?.data.count ?? 400) + 7
-        let bigDocBytes = FeedbackReproduction.inputLimit - initialReport.utf8.count - manifestBytes + 400
-        let bigDoc = String(repeating: "a", count: max(1, bigDocBytes))
-
-        // Confirm initial combination actually exceeds budget, and shortened combination fits!
-        XCTAssertEqual(
-            FeedbackReproduction.fitsWithinPackageBudgetDetailed(
-                source: bigDoc, mode: "document", diagnostics: initialReport,
-                incident: incident.id, originalURL: docFile, resources: [],
-                provenance: "selected-at-report-time", sourceFormat: .tsv
-            ),
-            .exceedsLimit
-        )
-
-        let workerStarted = DispatchSemaphore(value: 0)
-        let releaseWorker = DispatchSemaphore(value: 0)
-        controller.documentReaderForTesting = { _ in
-            workerStarted.signal()
-            releaseWorker.wait()
-            return FeedbackReproduction.Snapshot(source: bigDoc)
-        }
-
-        controller.beginChooseDocumentForTesting(docFile)
-        XCTAssertEqual(workerStarted.wait(timeout: .now() + 2.0), .success)
-
-        // Shorten notes by ~2,990 ASCII bytes while the replacement worker is running!
-        controller.simulateNotesEditForTesting("Short note")
-        releaseWorker.signal()
-
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !controller.isReplacingDocumentForTesting })
-        XCTAssertEqual(draft.materialContext?.document, bigDoc,
-                       "Shortening notes while document read ran should trigger budget recheck and accept the now-fitting document")
-        XCTAssertTrue(draft.includeDocument)
-    }
 
     // MARK: - Q-14: Equivalent Unicode NFC->NFD edit expands UTF-8 bytes and triggers recheck preserving prior selection
 
-    func testQ34_14_unicodeNFCtoNFDEditTriggersBudgetRecheckAndPreservesPriorSelection() throws {
-        let priorFile = try makeTempMarkdown("# Prior Safe Doc\n", name: "prior.md")
-        let newFile = try makeTempMarkdown("x\ty\n", name: "tight.tsv")
-
-        let nfcNotes = String(repeating: "\u{00E9}", count: 150) // 150 * 2 = 300 UTF-8 bytes
-        let nfdNotes = String(repeating: "e\u{0301}", count: 150) // 150 * 3 = 450 UTF-8 bytes (+150 bytes!)
-        XCTAssertEqual(nfcNotes, nfdNotes, "Sanity: Swift String equality treats NFC and NFD as equal")
-        XCTAssertEqual(nfdNotes.utf8.count - nfcNotes.utf8.count, 150)
-
-        let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        let draft = IncidentDraft(incident)
-        draft.includeDiagnostics = true
-        draft.notes = nfcNotes
-        draft.materialContext = .selectedAtReportTime(document: "# Prior Safe Doc\n", url: priorFile)
-
-        let controller = IncidentReportWindow(draft: draft)
-        openedWindows.append(controller)
-
-        // Compute exact doc size in O(1) so NFC notes fit (+40 bytes spare) and NFD notes (+150 bytes) exceed!
-        let nfcReport = draft.report
-        let samplePkg = try FeedbackReproduction.prepare(
-            source: "x",
-            mode: "document",
-            diagnostics: nfcReport,
-            incident: incident.id,
-            originalURL: newFile,
-            resources: [],
-            provenance: "selected-at-report-time",
-            sourceFormat: .tsv
-        )
-        let manifestBytes = (samplePkg.entries.first(where: { $0.name == "manifest.json" })?.data.count ?? 400) + 7
-        let tightDocBytes = FeedbackReproduction.inputLimit - nfcReport.utf8.count - manifestBytes - 40
-        let tightDoc = String(repeating: "x", count: max(1, tightDocBytes))
-        XCTAssertEqual(
-            FeedbackReproduction.fitsWithinPackageBudgetDetailed(
-                source: tightDoc, mode: "document", diagnostics: nfcReport,
-                incident: incident.id, originalURL: newFile, resources: [],
-                provenance: "selected-at-report-time", sourceFormat: .tsv
-            ),
-            .fits
-        )
-
-        let workerStarted = DispatchSemaphore(value: 0)
-        let releaseWorker = DispatchSemaphore(value: 0)
-        controller.documentReaderForTesting = { _ in
-            workerStarted.signal()
-            releaseWorker.wait()
-            return FeedbackReproduction.Snapshot(source: tightDoc)
-        }
-
-        controller.beginChooseDocumentForTesting(newFile)
-        XCTAssertEqual(workerStarted.wait(timeout: .now() + 2.0), .success)
-
-        // Replace NFC notes with canonically equivalent NFD notes (+150 UTF-8 bytes!) while worker runs.
-        controller.simulateNotesEditForTesting(nfdNotes)
-        releaseWorker.signal()
-
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !controller.isReplacingDocumentForTesting })
-        // MUST reject the now-oversized document and PRESERVE the prior safe selection!
-        XCTAssertEqual(draft.materialContext?.document, "# Prior Safe Doc\n",
-                       "NFC->NFD UTF-8 expansion must trigger recheck and preserve prior selection")
-    }
 
     // MARK: - Q-15: Empty-prior attachment read errors show encoding/timeout guidance instead of 20 MB limit
 
-    func testQ34_15_emptyPriorDocumentReadErrorsShowSpecificGuidanceNotSizeLimit() throws {
-        let badFile = try makeTempBytes([0xEF, 0xBB, 0xBF, 0x00], name: "bad-enc.md")
-        let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        let draft = IncidentDraft(incident)
-        XCTAssertNil(draft.materialContext)
-
-        let controller = IncidentReportWindow(draft: draft)
-        openedWindows.append(controller)
-
-        // 1. Encoding failure shows encoding guidance, NOT 20 MB limit guidance.
-        controller.documentReaderForTesting = { _ in throw CocoaError(.fileReadInapplicableStringEncoding) }
-        controller.beginChooseDocumentForTesting(badFile)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !controller.isReplacingDocumentForTesting })
-        XCTAssertEqual(
-            controller.attachmentInfoTextForTesting,
-            ErrorFeedback.text("Could not read this document because its text encoding is not supported. Convert it to UTF-8 or choose another file.")
-        )
-        XCTAssertFalse(controller.attachmentInfoTextForTesting.contains("20 MB"))
-
-        // 2. Timeout failure shows timeout guidance, NOT 20 MB limit guidance.
-        controller.documentReaderForTesting = { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)) }
-        controller.beginChooseDocumentForTesting(badFile)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !controller.isReplacingDocumentForTesting })
-        XCTAssertEqual(
-            controller.attachmentInfoTextForTesting,
-            ErrorFeedback.text("Could not read the selected document in time. Try again or choose another file.")
-        )
-    }
 
     // MARK: - Q-16: Ordinary diagnostics opt-out displays .info banner across all 6 locales
 
-    func testQ34_16_diagnosticsOptOutDisplaysInfoBannerToneAcrossAllSixLocales() {
-        let locales = ["ar", "de", "en", "es", "fr", "zh-Hans"]
-        for locale in locales {
-            LocalizationManager.apply(languageCode: locale)
-            let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-            let draft = IncidentDraft(incident)
-            draft.notes = "Short description"
-            let controller = IncidentReportWindow(draft: draft)
-            openedWindows.append(controller)
-
-            XCTAssertEqual(controller.statusBannerToneForTesting, .info, "Expected .info with diagnostics included for \(locale)")
-
-            controller.setIncludeDiagnosticsForTesting(false)
-            XCTAssertEqual(
-                controller.statusTextForTesting,
-                ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: false),
-                "Expected excluded disclosure text for \(locale)"
-            )
-            XCTAssertEqual(
-                controller.statusBannerToneForTesting,
-                .info,
-                "Diagnostics opt-out must render with .info banner tone (not .warning) in \(locale)"
-            )
-        }
-    }
 
     // MARK: - Q-17: ShortcutProbe preserves depth/node truncation flags when deadline expires after child count
 

@@ -93,17 +93,8 @@ final class Round27SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r27-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         SafePasteboard.writerOverride = nil
         R27GitHubProtocol.handler = nil
         R27AttachmentProtocol.reset()
@@ -117,17 +108,8 @@ final class Round27SharedAndQuickLookTests: XCTestCase {
             win.close()
         }
         openedWindows.removeAll()
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         SafePasteboard.writerOverride = nil
         R27GitHubProtocol.handler = nil
         R27AttachmentProtocol.reset()
@@ -656,191 +638,9 @@ final class Round27SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q27-07 (P2): Stale automatic discovery cannot undo an explicit unlink; explicit relink works
 
-    @MainActor
-    func testQ27_07_StaleAutomaticDiscoveryDoesNotUndoExplicitUnlink() async throws {
-        let stateFile = isolation.rootDirectory.appendingPathComponent("q27-07-followup.json")
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-
-        // Persist initial unlinked report on disk.
-        var initial = FeedbackFollowUpState()
-        initial.register(incident: incident.id, date: incident.date)
-        try initial.save(to: stateFile)
-
-        let defaultsA = makeIsolatedDefaults()
-        defaultsA.set(true, forKey: "feedback.followReplies")
-        let defaultsB = makeIsolatedDefaults()
-        defaultsB.set(true, forKey: "feedback.followReplies")
-
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [R27GitHubProtocol.self]
-
-        let issueJSON: [[String: Any]] = [[
-            "number": 42,
-            "title": "Bug report",
-            "html_url": "https://github.com/xykong/flux-markdown/issues/42",
-            "body": "Incident: \(incident.id.uuidString)",
-            "created_at": "2026-12-20T00:00:00Z",
-            "updated_at": "2026-12-20T00:00:00Z"
-        ]]
-        let issueSingleJSON = issueJSON[0]
-        R27GitHubProtocol.handler = { req in
-            let path = req.url?.path ?? ""
-            if path.hasSuffix("/issues/42") {
-                return (200, try! JSONSerialization.data(withJSONObject: issueSingleJSON))
-            }
-            if path.contains("/comments") {
-                return (200, Data("[]".utf8))
-            }
-            return (200, try! JSONSerialization.data(withJSONObject: issueJSON))
-        }
-
-        // Load BOTH sessions from the same unlinked baseline.
-        let sessionA = FeedbackFollowUpController(
-            file: stateFile,
-            session: URLSession(configuration: config),
-            defaults: defaultsA,
-            attachmentJobsProvider: { [] }
-        )
-        let sessionB = FeedbackFollowUpController(
-            file: stateFile,
-            session: URLSession(configuration: config),
-            defaults: defaultsB,
-            attachmentJobsProvider: { [] }
-        )
-
-        // Session A manually links issue #42, then explicitly unlinks it (persisting exclusion 42).
-        sessionA.link("https://github.com/xykong/flux-markdown/issues/42", incident: incident.id)
-        let linkedA = await waitUntilAsync { sessionA.state.reports.first(where: { $0.incident == incident.id })?.issue?.number == 42 }
-        XCTAssertTrue(linkedA)
-        await sessionA.waitForPersistenceForTesting()
-
-        sessionA.confirmUnlinkIssueForTesting = { _, _ in true }
-        sessionA.unlinkIssue(for: incident.id, expectedIssueNumber: 42)
-        await sessionA.waitForPersistenceForTesting()
-
-        let afterUnlink = try FeedbackFollowUpState.load(from: stateFile)
-        XCTAssertNil(afterUnlink.reports.first(where: { $0.incident == incident.id })?.issue)
-        XCTAssertEqual(afterUnlink.reports.first(where: { $0.incident == incident.id })?.effectiveExcludedIssueNumbers, [42])
-
-        // Session B (still holding the earlier unlinked baseline) runs automatic discovery and saves.
-        sessionB.refresh(force: true)
-        let refreshedB = await waitUntilAsync { !sessionB.isRefreshingForTesting }
-        XCTAssertTrue(refreshedB)
-        await sessionB.waitForPersistenceForTesting()
-
-        let afterStaleDiscovery = try FeedbackFollowUpState.load(from: stateFile)
-        let reportAfterB = try XCTUnwrap(afterStaleDiscovery.reports.first(where: { $0.incident == incident.id }))
-        XCTAssertNil(reportAfterB.issue, "Q27-07: Stale automatic discovery must NOT re-link explicitly unlinked issue #42")
-        XCTAssertTrue(reportAfterB.effectiveExcludedIssueNumbers.contains(42), "Exclusion #42 must survive automatic discovery merge")
-
-        // Explicit authorized relink from Session B MUST still succeed and clear exclusion 42!
-        sessionB.link("https://github.com/xykong/flux-markdown/issues/42", incident: incident.id)
-        let relinkedB = await waitUntilAsync { sessionB.state.reports.first(where: { $0.incident == incident.id })?.issue?.number == 42 }
-        XCTAssertTrue(relinkedB)
-        await sessionB.waitForPersistenceForTesting()
-        let afterManualRelink = try FeedbackFollowUpState.load(from: stateFile)
-        let relinkedReport = try XCTUnwrap(afterManualRelink.reports.first(where: { $0.incident == incident.id }))
-        XCTAssertEqual(relinkedReport.issue?.number, 42)
-        XCTAssertFalse(relinkedReport.effectiveExcludedIssueNumbers.contains(42))
-    }
 
     // MARK: - Q27-08 (P2): Oversized notes fail cleanly pre-upload instead of overflowing receipt storage
 
-    func testQ27_08_MetadataBudgetReservesReceiptHeadroomAndRefusesBeforeUpload() async throws {
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let zipURL = isolation.rootDirectory.appendingPathComponent("q27-08.zip")
-        let zipBytes = Data("PK\u{03}\u{04}dummy-zip-payload".utf8)
-        try zipBytes.write(to: zipURL)
-        let zipSHA = FeedbackAttachmentClient.digest(zipBytes)
-
-        // Size ASCII notes so an unbudgeted job.json would leave ~100 bytes free inside 256 KiB.
-        let probeDraft = IncidentDraft(incident)
-        probeDraft.includeDiagnostics = false
-        probeDraft.includeDocument = true
-        probeDraft.materialContext = FeedbackMaterialContext.captured(document: "# Sample\n", url: nil, first: nil, last: nil)
-        probeDraft.notes = ""
-        let baselineJob = try FeedbackAttachmentJob.prepare(probeDraft, zip: zipURL, expectedZipSHA256: zipSHA)
-        let baselineSize = try JSONEncoder().encode(baselineJob).count
-        try FileManager.default.removeItem(at: baselineJob.folder)
-
-        let tightNotesCount = max(1000, FeedbackAttachmentJob.maxMetadataBytes - baselineSize - 100)
-        let tightDraft = IncidentDraft(incident)
-        tightDraft.includeDiagnostics = false
-        tightDraft.includeDocument = true
-        tightDraft.materialContext = FeedbackMaterialContext.captured(document: "# Sample\n", url: nil, first: nil, last: nil)
-        tightDraft.notes = String(repeating: "a", count: tightNotesCount)
-
-        // 1. Preflight prepare MUST reject with .tooLarge BEFORE creating any uploadable job!
-        XCTAssertThrowsError(try FeedbackAttachmentJob.prepare(tightDraft, zip: zipURL, expectedZipSHA256: zipSHA)) { err in
-            XCTAssertEqual(err as? FeedbackAttachmentError, .tooLarge)
-        }
-        XCTAssertNil(try FeedbackAttachmentJob.loadIfPresent(incident.id))
-
-        // 2. Even if a pre-existing legacy .staged job on disk is right near the 256 KiB cap,
-        // upload() MUST refuse with .tooLarge BEFORE issuing any HTTP POST!
-        let legacyJob = try FeedbackAttachmentJob.prepare(probeDraft, zip: zipURL, expectedZipSHA256: zipSHA)
-        var bloated = legacyJob
-        bloated.notes = String(repeating: "b", count: tightNotesCount)
-        let bloatedData = try JSONEncoder().encode(bloated)
-        XCTAssertLessThanOrEqual(bloatedData.count, FeedbackAttachmentJob.maxMetadataBytes)
-        try PrivateFileWriter.writeAtomic(bloatedData, to: legacyJob.metadataFile)
-
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [R27AttachmentProtocol.self]
-        let client = FeedbackAttachmentClient(configuration: config)
-        do {
-            _ = try await FeedbackAttachmentCoordinator.shared.upload(
-                incident: incident.id,
-                expectedKey: legacyJob.key,
-                expectedSHA256: zipSHA,
-                sharePublic: false,
-                client: client
-            )
-            XCTFail("Upload must fail with .tooLarge before POSTing when receipt headroom is missing")
-        } catch let err as FeedbackAttachmentError {
-            XCTAssertEqual(err, .tooLarge)
-        }
-        XCTAssertEqual(R27AttachmentProtocol.uploadPostCount, 0, "Q27-08: Zero POST uploads must be sent when receipt cannot fit")
-        try? FileManager.default.removeItem(at: legacyJob.folder)
-
-        // 3. Control: notes within the post-upload receipt budget stage, upload, and persist their receipt cleanly.
-        let safeDraft = IncidentDraft(incident)
-        safeDraft.includeDiagnostics = false
-        safeDraft.includeDocument = true
-        safeDraft.materialContext = FeedbackMaterialContext.captured(document: "# Sample\n", url: nil, first: nil, last: nil)
-        safeDraft.notes = String(repeating: "c", count: max(1000, FeedbackAttachmentJob.maxMetadataBytes - baselineSize - 4096))
-        let safeJob = try FeedbackAttachmentJob.prepare(safeDraft, zip: zipURL, expectedZipSHA256: zipSHA)
-        let receiptID = String(repeating: "a", count: 64)
-        let deleteToken = String(repeating: "b", count: 64)
-        R27AttachmentProtocol.reset()
-        R27AttachmentProtocol.handler = { req in
-            if req.httpMethod?.uppercased() == "GET" {
-                return (404, Data("{}".utf8))
-            }
-            let payload: [String: Any] = [
-                "id": receiptID,
-                "size": zipBytes.count,
-                "sha256": zipSHA,
-                "delete_token": deleteToken,
-                "expires_at": Int(Date().timeIntervalSince1970) + 86400,
-                "visibility": "private",
-                "schema_version": 2
-            ]
-            return (200, try! JSONSerialization.data(withJSONObject: payload))
-        }
-        let receipt = try await FeedbackAttachmentCoordinator.shared.upload(
-            incident: incident.id,
-            expectedKey: safeJob.key,
-            expectedSHA256: zipSHA,
-            sharePublic: false,
-            client: client
-        )
-        XCTAssertEqual(receipt.id, receiptID)
-        let reloaded = try FeedbackAttachmentJob.load(incident.id)
-        XCTAssertEqual(reloaded.receipt?.id, receiptID)
-        XCTAssertEqual(reloaded.effectiveUploadState, .uploaded)
-        try? FileManager.default.removeItem(at: safeJob.folder)
-    }
 
     // MARK: - Q27-09 (P2): Retrying stalled file checks coalesces physical probes and releases capacity on return
 
@@ -963,74 +763,6 @@ final class Round27SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q27-10 (P3): Timed-out tracking retries immediately release their XPC reply closures
 
-    func testQ27_10_TimedOutTrackingRetriesReleaseReplyClosuresWhileWriteBlocked() throws {
-        let launcher = DirectFeedbackIssueLauncher()
-        launcher.markerWaitTimeoutForTesting = 0.05
-
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook)
-        let reg = PendingDirectFeedbackRegistration(incidentID: incident.id, date: incident.date, createdAt: Date())
-        let regData = try JSONEncoder().encode(reg)
-
-        let writeEntered = DispatchSemaphore(value: 0)
-        let releaseWrite = DispatchSemaphore(value: 0)
-        let countLock = NSLock()
-        var writeCount = 0
-        let persistHook: (PendingDirectFeedbackRegistration) -> Bool = { _ in
-            countLock.lock()
-            writeCount += 1
-            countLock.unlock()
-            writeEntered.signal()
-            _ = releaseWrite.wait(timeout: .now() + 3.0)
-            return true
-        }
-
-        // First call starts the blocked write and times out.
-        var firstReplies: [BrokerLaunchStatus] = []
-        let firstDone = expectation(description: "first timed out")
-        launcher.registerTrackingOnlyWithStatus(registrationData: regData, persistMarker: persistHook) { status in
-            firstReplies.append(status)
-            firstDone.fulfill()
-        }
-        XCTAssertEqual(writeEntered.wait(timeout: .now() + 2.0), .success)
-        wait(for: [firstDone], timeout: 2.0)
-        XCTAssertEqual(firstReplies, [.confirmedTrackingPending])
-
-        // Send 3 sequential retries capturing weak lifetime sentinels while the write stays blocked!
-        var weakSentinels: [() -> R27LifetimeSentinel?] = []
-        var retryReplyCounts = [0, 0, 0]
-        for idx in 0..<3 {
-            let done = expectation(description: "retry \(idx) timed out")
-            autoreleasepool {
-                let sentinel = R27LifetimeSentinel()
-                weakSentinels.append { [weak sentinel] in sentinel }
-                launcher.registerTrackingOnlyWithStatus(registrationData: regData, persistMarker: persistHook) { status in
-                    _ = sentinel // capture strongly inside reply closure
-                    XCTAssertEqual(status, .confirmedTrackingPending)
-                    countLock.lock()
-                    retryReplyCounts[idx] += 1
-                    countLock.unlock()
-                    done.fulfill()
-                }
-            }
-            wait(for: [done], timeout: 2.0)
-        }
-
-        // While the physical write is STILL blocked, waiter array must be empty AND sentinels released!
-        XCTAssertEqual(launcher.inFlightWaiterCountForTesting, 0, "Q27-10: Timed-out waiters must be unregistered immediately")
-        XCTAssertTrue(waitUntil(timeout: 1.0) { weakSentinels.allSatisfy { $0() == nil } },
-                      "Q27-10: Reply closure sentinels must be deallocated after timeout while write stays blocked")
-
-        // Release blocked write: verify exactly 1 physical write and ZERO duplicate replies!
-        releaseWrite.signal()
-        XCTAssertTrue(waitUntil { launcher.trackingState(for: incident.id) == .persisted })
-        countLock.lock()
-        let finalWrites = writeCount
-        let finalReplyCounts = retryReplyCounts
-        countLock.unlock()
-        XCTAssertEqual(finalWrites, 1)
-        XCTAssertEqual(finalReplyCounts, [1, 1, 1])
-        XCTAssertEqual(firstReplies.count, 1)
-    }
 
     // MARK: - Q27-11 (P3): Clean Source View reload retires previous image warning and blocks late failures
 

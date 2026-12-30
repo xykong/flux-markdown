@@ -20,19 +20,9 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r15-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
-        IncidentNotice.detachedSaveFailurePresenterForTesting = nil
         SafePasteboard.writerOverride = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         WebRendererHost.beforePDFExportPreflightHook = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: PreviewViewController.self) }
@@ -40,19 +30,9 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
     }
 
     override func tearDown() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
-        IncidentNotice.detachedSaveFailurePresenterForTesting = nil
         SafePasteboard.writerOverride = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         WebRendererHost.beforePDFExportPreflightHook = nil
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
@@ -282,43 +262,6 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q15-03
 
-    func testQ15_03_ConcurrentIncidentAfterClearBoundarySurvivesInMemoryAndOnDisk() throws {
-        let storeURL = isolation.rootDirectory.appendingPathComponent("incidents-q15-03.json")
-        let store = ErrorIncidentStore(fileURL: storeURL, asyncPersistence: true)
-
-        let beforeClear = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        store.record(beforeClear)
-        store.flush()
-        XCTAssertEqual(store.incidents.map(\.id), [beforeClear.id])
-
-        // Pause inside clear's disk write so we can concurrently record N+1 while clear is active.
-        let enteredClearWrite = expectation(description: "clear write entered")
-        let releaseClearWrite = DispatchSemaphore(value: 0)
-        var hookedOnce = false
-        store.beforeWriteForTesting = {
-            if !hookedOnce {
-                hookedOnce = true
-                enteredClearWrite.fulfill()
-                _ = releaseClearWrite.wait(timeout: .now() + 5)
-            }
-        }
-
-        var clearOK: Bool?
-        store.clearAsync(timeout: 5.0) { clearOK = $0 }
-        wait(for: [enteredClearWrite], timeout: 5.0)
-
-        let afterClear = ErrorIncident(kind: .mermaid, source: .app, phase: .failed)
-        store.record(afterClear)
-        releaseClearWrite.signal()
-
-        XCTAssertTrue(waitUntil { clearOK != nil })
-        XCTAssertEqual(clearOK, true)
-        store.flush()
-
-        XCTAssertEqual(store.incidents.map(\.id), [afterClear.id], "Incident N+1 recorded after clear cutoff must survive in memory")
-        let reopened = ErrorIncidentStore(fileURL: storeURL, asyncPersistence: false)
-        XCTAssertEqual(reopened.incidents.map(\.id), [afterClear.id], "Incident N+1 recorded after clear cutoff must survive on disk")
-    }
 
     // MARK: - Q15-04
 
@@ -593,311 +536,14 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q15-09 & Q15-10
 
-    func testQ15_09_UnconfirmedRendererFeedbackHandoffShowsUnconfirmedGuidanceAndPreservesOperationID() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let registry = RendererErrorRegistry()
-        let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 320))
-        let docToken = UUID()
-        IncidentNotice.setDocumentToken(docToken, for: hostView)
-        registry.onDeliveryFailure = { draft, unconfirmed in
-            guard IncidentNotice.documentToken(for: hostView) == docToken else { return false }
-            IncidentNotice.fallback(in: hostView, draft: draft, unconfirmed: unconfirmed)
-            return true
-        }
 
-        let gen = registry.beginDocument()
-        _ = registry.receive(["action": "record", "kind": "mermaid", "generation": gen, "id": "1", "reason": "operationFailed"])
-
-        // 1) Unconfirmed timeout -> shows unconfirmed guidance & preserves operationID across retry
-        var seenOpIDs: [UUID] = []
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, _, completion in
-            if let req = IncidentFeedbackRequest.decode(data), let opID = req.operationID {
-                seenOpIDs.append(opID)
-            }
-            completion(.unconfirmedTimeout)
-        }
-        registry.handle(["action": "report", "kind": "mermaid", "generation": gen, "id": "1", "reason": "operationFailed"])
-        let d1 = Date().addingTimeInterval(2.0)
-        while seenOpIDs.count < 1 && Date() < d1 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        let unconfirmedNotice = hostView.subviews.compactMap { $0 as? IncidentNotice }.last
-        XCTAssertNotNil(unconfirmedNotice)
-        let unconfirmedText = unconfirmedNotice?.allTextFieldStringsForTesting.joined(separator: "\n") ?? ""
-        XCTAssertTrue(
-            unconfirmedText.contains(ErrorFeedback.text("Could not confirm opening the feedback page in time. If the GitHub page did not open in your browser, copy the report or try again.")),
-            "Expected unconfirmed timeout guidance, got: \(unconfirmedText)"
-        )
-
-        // Retrying the same draft reuses the preserved operationID
-        registry.handle(["action": "report", "kind": "mermaid", "generation": gen, "id": "1", "reason": "operationFailed"])
-        let d2 = Date().addingTimeInterval(2.0)
-        while seenOpIDs.count < 2 && Date() < d2 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        XCTAssertEqual(seenOpIDs.count, 2)
-        XCTAssertEqual(seenOpIDs[0], seenOpIDs[1], "Timeout retry must reuse preserved operationID")
-
-        // 2) Definite failure -> shows definite failure text (NOT unconfirmed text)
-        unconfirmedNotice?.removeFromSuperview()
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, completion in
-            completion(.failed)
-        }
-        registry.handle(["action": "inspect", "kind": "mermaid", "generation": gen, "id": "1", "reason": "operationFailed"])
-        let failedNotice = hostView.subviews.compactMap { $0 as? IncidentNotice }.last
-        let failedText = failedNotice?.allTextFieldStringsForTesting.joined(separator: "\n") ?? ""
-        XCTAssertTrue(
-            failedText.contains(ErrorFeedback.text("Could not open FluxMarkdown to review this report. Copy the report, then use Help → Report an Issue in FluxMarkdown.")),
-            "Expected definite failure guidance, got: \(failedText)"
-        )
-    }
-
-    func testQ15_10_SameFileRefreshPreservesInFlightRendererFeedbackFailureUIWhileFileSwitchSuppressesIt() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let registry = RendererErrorRegistry()
-        var presentedDrafts: [(UUID, Bool)] = []
-        registry.onDeliveryFailure = { draft, unconfirmed in
-            presentedDrafts.append((draft.incident.id, unconfirmed))
-            return true
-        }
-
-        // Case 1: Same-file refresh commits while report handoff is in flight
-        let gen1 = registry.beginDocument()
-        let recorded1 = registry.receive(["action": "record", "kind": "typst", "generation": gen1, "id": "1", "reason": "operationFailed"])
-        XCTAssertNotNil(recorded1)
-
-        var pendingCompletion: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, completion in
-            pendingCompletion = completion
-        }
-        registry.handle(["action": "report", "kind": "typst", "generation": gen1, "id": "1", "reason": "operationFailed"])
-        let d3 = Date().addingTimeInterval(2.0)
-        while pendingCompletion == nil && Date() < d3 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        XCTAssertNotNil(pendingCompletion)
-
-        let staged = registry.stageDocument()
-        XCTAssertTrue(registry.commitStagedDocument(generation: staged))
-        pendingCompletion?(.failed)
-
-        XCTAssertEqual(presentedDrafts.count, 1, "Same-file refresh must preserve in-flight renderer feedback recovery UI")
-        XCTAssertEqual(presentedDrafts.first?.0, recorded1?.incident.id)
-
-        // Case 2: Switching to a different file (beginDocument) suppresses stale failure UI
-        presentedDrafts.removeAll()
-        let gen2 = registry.beginDocument()
-        _ = registry.receive(["action": "record", "kind": "typst", "generation": gen2, "id": "2", "reason": "operationFailed"])
-        pendingCompletion = nil
-        registry.handle(["action": "report", "kind": "typst", "generation": gen2, "id": "2", "reason": "operationFailed"])
-        let d4 = Date().addingTimeInterval(2.0)
-        while pendingCompletion == nil && Date() < d4 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        XCTAssertNotNil(pendingCompletion)
-
-        _ = registry.beginDocument()
-        pendingCompletion?(.failed)
-        XCTAssertTrue(presentedDrafts.isEmpty, "Switching files must suppress stale overlay from prior file")
-    }
 
     // MARK: - Q15-11
 
-    func testQ15_11_FinalAttachmentVerificationHonorsBusyStateTimeoutAndCancellation() throws {
-        let docURL = isolation.rootDirectory.appendingPathComponent("q15-11.md")
-        let imgURL = isolation.rootDirectory.appendingPathComponent("pic.png")
-        try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).write(to: imgURL)
-        try "![Pic](pic.png)\n".write(to: docURL, atomically: true, encoding: .utf8)
-
-        let incident = ErrorFeedback.capture(.images)
-        let draft = IncidentDraft(incident)
-        draft.includeDocument = true
-        draft.materialContext = FeedbackMaterialContext(
-            document: "![Pic](pic.png)\n",
-            sample: nil,
-            originalURL: docURL,
-            provenance: "selected-at-report-time",
-            mode: "document"
-        )
-        draft.attachmentResources = [imgURL]
-
-        let controller = IncidentReportWindow(draft: draft)
-        controller.attachmentVerifyTimeoutForTesting = 0.15
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !controller.isPreparingForTesting && controller.isRevealEnabledForTesting })
-
-        var uploadStarted = false
-        controller.openFeedback = { _ in uploadStarted = true }
-        controller.attachmentClient = {
-            uploadStarted = true
-            return FeedbackAttachmentClient()
-        }
-
-        let verifyEntered = expectation(description: "verify entered")
-        let releaseVerify = DispatchSemaphore(value: 0)
-        var verifyCompletedOnMain = false
-        controller.beforeVerifyCompleteForTesting = {
-            verifyEntered.fulfill()
-            _ = releaseVerify.wait(timeout: .now() + 5)
-        }
-        controller.onVerifyMainPathCompletedForTesting = {
-            verifyCompletedOnMain = true
-        }
-
-        controller.triggerContinueForTesting()
-        XCTAssertFalse(controller.isSubmitEnabledForTesting, "Continue button must disable while final verification is running")
-        wait(for: [verifyEntered], timeout: 5.0)
-
-        // Wait for the short verification deadline to expire.
-        XCTAssertTrue(waitUntil(timeout: 2.0) {
-            controller.isSubmitEnabledForTesting &&
-            controller.statusTextForTesting.contains(ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment."))
-        })
-
-        // Release late blocked verification; expired token must NOT start upload!
-        releaseVerify.signal()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { verifyCompletedOnMain })
-        XCTAssertFalse(uploadStarted, "Expired verification completion must never start upload")
-        controller.window?.close()
-    }
 
     // MARK: - Q15-12
 
-    func testQ15_12_SaveReportDetectsUncheckedDocumentChangeDuringAsyncWrite() throws {
-        let incident = ErrorFeedback.capture(.renderer)
-        let draft = IncidentDraft(incident)
-        let privateRef = "FM-" + String(repeating: "a", count: 64)
-        draft.includeDocument = true
-        draft.shareAttachment = false
-        draft.uploadedAttachmentReference = privateRef
-        draft.notes = "Initial notes"
-
-        let controller = IncidentReportWindow(draft: draft)
-        let saveURL = isolation.rootDirectory.appendingPathComponent("saved-report.md")
-        let pubQueue = DestinationPublicationQueue()
-        controller.reportPublicationQueue = pubQueue
-        controller.saveReportDestinationProviderForTesting = { saveURL }
-
-        let writerEntered = expectation(description: "writer entered")
-        let releaseWriter = DispatchSemaphore(value: 0)
-        var writtenText: String?
-        controller.saveReportFileWriterForTesting = { text, dest in
-            writerEntered.fulfill()
-            _ = releaseWriter.wait(timeout: .now() + 5)
-            try text.write(to: dest, atomically: true, encoding: .utf8)
-            writtenText = text
-        }
-
-        controller.saveReportForTesting()
-        wait(for: [writerEntered], timeout: 5.0)
-
-        // Uncheck Include current document while the write is paused (without editing notes/diagnostics).
-        controller.setIncludeDocumentForTesting(false)
-        releaseWriter.signal()
-
-        XCTAssertTrue(waitUntil(timeout: 5.0) {
-            writtenText != nil &&
-            controller.statusTextForTesting == ErrorFeedback.text("Previous report snapshot saved. Current edits are not in that file.")
-        })
-        let onDisk = try String(contentsOf: saveURL, encoding: .utf8)
-        XCTAssertTrue(onDisk.contains(privateRef), "Saved file must retain the originally confirmed attachment reference")
-        controller.window?.close()
-    }
 
     // MARK: - Q15-13 & B16-21
 
-    func testQ15_13_QuickLookPreferenceErrorAlertShowsDirectGitHubDisclosureAcrossAllSixLocales() throws {
-        // Bootstrap LocalizationManager in-process against the real MarkdownPreview bundle with
-        // isolated defaults so this test proves all six localized disclosures even when run
-        // standalone in a fresh XCTest process (B16-21).
-        LocalizationManager.resetForTesting(defaults: isolation.defaults)
-        LocalizationManager.resourceBundleProvider = { Bundle(for: PreviewViewController.self) }
-        LocalizationManager.bootstrapInProcess(initialPreference: "en")
-        defer { LocalizationManager.resetForTesting(defaults: isolation.defaults) }
-
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let expectedDirectByLocale: [String: String] = [
-            "en": "Opens GitHub with this error and system information. You confirm publication there.",
-            "zh-Hans": "将打开 GitHub，附带本次错误和系统信息，由你确认发布。",
-            "de": "Öffnet GitHub mit diesem Fehler und Systeminformationen. Du bestätigst die Veröffentlichung dort.",
-            "fr": "Ouvre GitHub avec cette erreur et les informations système. Vous y confirmez la publication.",
-            "es": "Abre GitHub con este error y la información del sistema. Allí confirmas la publicación.",
-            "ar": "يفتح GitHub مع هذا الخطأ ومعلومات النظام. أنت تؤكد النشر هناك.",
-        ]
-        let expectedDirectWithoutDiagnosticsByLocale: [String: String] = [
-            "en": "Opens GitHub with this error without system information. You confirm publication there.",
-            "zh-Hans": "将打开 GitHub，仅附带本次错误，不包含系统信息，由你确认发布。",
-            "de": "Öffnet GitHub mit diesem Fehler ohne Systeminformationen. Du bestätigst die Veröffentlichung dort.",
-            "fr": "Ouvre GitHub avec cette erreur sans les informations système. Vous y confirmez la publication.",
-            "es": "Abre GitHub con este error sin la información del sistema. Allí confirmas la publicación.",
-            "ar": "يفتح GitHub مع هذا الخطأ دون معلومات النظام. أنت تؤكد النشر هناك.",
-        ]
-        let expectedReviewByLocale: [String: String] = [
-            "en": "Opens FluxMarkdown to review this error and system information before you confirm on GitHub.",
-            "zh-Hans": "将打开 FluxMarkdown 以检查此错误和系统信息，随后在 GitHub 上由您确认提交。",
-            "de": "Öffnet FluxMarkdown, damit du diesen Fehler und Systeminformationen prüfen kannst, bevor du auf GitHub bestätigst.",
-            "fr": "Ouvre FluxMarkdown pour vérifier cette erreur et les informations système avant confirmation sur GitHub.",
-            "es": "Abre FluxMarkdown para revisar este error y la información del sistema antes de confirmar en GitHub.",
-            "ar": "يفتح FluxMarkdown لمراجعة هذا الخطأ ومعلومات النظام قبل التأكيد على GitHub.",
-        ]
-        let locales = ["en", "zh-Hans", "de", "fr", "es", "ar"]
-        var observedDistinctDirectLabels = Set<String>()
-        for locale in locales {
-            LocalizationManager.apply(languageCode: locale)
-            XCTAssertEqual(LocalizationManager.activeLanguage, locale, "LocalizationManager must resolve \(locale) bundle")
-            let expectedReportHelp = try XCTUnwrap(expectedDirectByLocale[locale])
-            let expectedReportHelpWithoutDiag = try XCTUnwrap(expectedDirectWithoutDiagnosticsByLocale[locale])
-            let expectedReviewHelp = try XCTUnwrap(expectedReviewByLocale[locale])
-            XCTAssertEqual(ErrorFeedback.reportActionHelp, expectedReportHelp, "Locale \(locale) reportActionHelp must match catalog")
-            XCTAssertEqual(
-                ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: false),
-                expectedReportHelpWithoutDiag,
-                "Locale \(locale) opt-out direct GitHub disclosure must match catalog"
-            )
-            XCTAssertEqual(ErrorFeedback.reviewActionHelp, expectedReviewHelp, "Locale \(locale) reviewActionHelp must match catalog")
-            XCTAssertNotEqual(expectedReportHelp, expectedReviewHelp, "Locale \(locale) must distinguish direct GitHub help from FluxMarkdown review help")
-            XCTAssertNotEqual(expectedReportHelp, expectedReportHelpWithoutDiag, "Locale \(locale) must distinguish opt-in and opt-out GitHub disclosures")
-            if locale != "en" {
-                XCTAssertNotEqual(expectedReportHelp, expectedDirectByLocale["en"], "Non-English locale \(locale) must not fall back to English")
-                XCTAssertNotEqual(expectedReportHelpWithoutDiag, expectedDirectWithoutDiagnosticsByLocale["en"], "Non-English opt-out disclosure for \(locale) must not fall back to English")
-            }
-            observedDistinctDirectLabels.insert(expectedReportHelp)
-
-            for includeDiag in [true, false] {
-                let draft = IncidentDraft(ErrorFeedback.capture(.usageSettings, stage: "usage-disable"))
-                draft.includeDiagnostics = includeDiag
-                let controls = IncidentFeedbackControls(draft: draft)
-                let labels = controls.arrangedSubviews.compactMap { ($0 as? NSTextField)?.stringValue }
-                let expectedDisclosure = includeDiag ? expectedReportHelp : expectedReportHelpWithoutDiag
-                XCTAssertTrue(
-                    labels.contains(expectedDisclosure),
-                    "Locale \(locale) (includeDiagnostics=\(includeDiag)) must show direct-GitHub disclosure, got: \(labels)"
-                )
-                XCTAssertFalse(
-                    labels.contains(expectedReviewHelp),
-                    "Locale \(locale) must not show FluxMarkdown-review disclosure for direct Report alert"
-                )
-
-                var observedReportTransport: ErrorFeedback.QuickLookFeedbackTransport?
-                ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, transport, completion in
-                    observedReportTransport = transport
-                    completion(.confirmed)
-                }
-                ErrorFeedback.report(draft, review: false)
-                let dReport = Date().addingTimeInterval(2.0)
-                while observedReportTransport == nil && Date() < dReport {
-                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-                }
-                XCTAssertEqual(observedReportTransport, .directGitHub, "Locale \(locale) Report must use directGitHub transport")
-
-                var observedReviewTransport: ErrorFeedback.QuickLookFeedbackTransport?
-                ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, transport, completion in
-                    observedReviewTransport = transport
-                    completion(.confirmed)
-                }
-                ErrorFeedback.report(draft, review: true)
-                XCTAssertEqual(observedReviewTransport, .hostReview, "Locale \(locale) Review must use hostReview transport")
-            }
-        }
-        XCTAssertEqual(observedDistinctDirectLabels.count, 6, "All 6 locales must render 6 distinct localized direct-GitHub disclosures")
-    }
 }

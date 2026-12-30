@@ -14,20 +14,11 @@ final class Round35SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r35-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
         ErrorFeedback.alertPresenterForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         DocumentOpenSupport.resolutionTimeoutForTesting = nil
         DocumentOpenSupport.resolverForTesting = nil
@@ -48,20 +39,11 @@ final class Round35SharedAndQuickLookTests: XCTestCase {
             win.close()
         }
         openedWindows.removeAll()
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
         ErrorFeedback.alertPresenterForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         DocumentOpenSupport.resolutionTimeoutForTesting = nil
         DocumentOpenSupport.resolverForTesting = nil
@@ -265,138 +247,9 @@ final class Round35SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-02
 
-    func testQ35_02_ConflictingUploadReceiptDoesNotExportRejectedLinkInCopyOrSaveReportAfterRelaunch() throws {
-        let jobsDir = isolation.rootDirectory.appendingPathComponent("q35-02-jobs", isDirectory: true)
-        try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = jobsDir
-
-        let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        let draft = IncidentDraft(incident)
-        draft.notes = String(repeating: "n", count: 601)
-        draft.includeDocument = true
-        draft.shareAttachment = true
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Conflict fixture\nHello world\n",
-            sample: nil,
-            originalURL: nil,
-            provenance: "test-fixture",
-            displayName: "conflict.md",
-            sourceFormat: .markdown,
-            windowScope: .full
-        )
-        let zipURL = try draft.prepareDocumentAttachment()
-        let zipSHA = try XCTUnwrap(draft.attachmentZipSHA256)
-        let zipSize = try Data(contentsOf: zipURL).count
-        let job = try FeedbackAttachmentJob.prepare(draft, zip: zipURL, expectedZipSHA256: zipSHA)
-
-        // Simulate a server receipt-ID conflict retained in `.uncertain` for deletion.
-        let rejectedLink = "https://t.xykong.cc/feedback/dl/rejected-conflict-link"
-        let conflictReceipt = FeedbackAttachmentReceipt(
-            id: "obj-conflict-999",
-            url: URL(string: rejectedLink),
-            size: zipSize,
-            sha256: zipSHA,
-            delete_token: "del-token-conflict",
-            expires_at: Int(Date().timeIntervalSince1970) + 3600,
-            visibility: "public"
-        )
-        _ = try FeedbackAttachmentJob.updateMetadataCAS(
-            incident: incident.id,
-            expectedKey: job.key,
-            expectedRevision: job.effectiveRevision
-        ) { current in
-            current.receipt = conflictReceipt
-            current.uploadState = .uncertain
-            current.receiptIDConflictDetected = true
-            current.opened = false
-            return true
-        }
-
-        // Simulate relaunch: load persisted job and construct draft.
-        let reloaded = try FeedbackAttachmentJob.load(incident.id)
-        XCTAssertEqual(reloaded.receipt?.url?.absoluteString, rejectedLink, "Journal must retain receipt for deletion")
-        let restoredDraft = reloaded.draft()
-        XCTAssertNil(restoredDraft.uploadedAttachment, "Conflicted receipt URL must NOT be restored into draft")
-        XCTAssertFalse(restoredDraft.finalReportText.contains(rejectedLink), "Copy/Save report text must NOT include rejected conflict link")
-
-        // Verify BOTH Copy Report AND Save Report omit the rejected conflict link.
-        var copiedText: String?
-        let win = IncidentReportWindow(draft: restoredDraft)
-        openedWindows.append(win)
-        win.copyToPasteboard = { text in copiedText = text; return true }
-        win.clickCopyReportForTesting()
-        XCTAssertNotNil(copiedText)
-        XCTAssertFalse(copiedText?.contains(rejectedLink) ?? true, "Copy Report must omit unverified conflict link")
-
-        let saveDest = isolation.rootDirectory.appendingPathComponent("q35-02-saved-report.txt")
-        var savedText: String?
-        win.saveReportDestinationProviderForTesting = { saveDest }
-        win.saveReportFileWriterForTesting = { text, _ in savedText = text }
-        win.saveReportForTesting()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { savedText != nil })
-        XCTAssertFalse(savedText?.contains(rejectedLink) ?? true, "Save Report must omit unverified conflict link")
-
-        // Positive control: confirmed `.uploaded` job without conflict DOES export its link.
-        _ = try FeedbackAttachmentJob.updateMetadataCAS(
-            incident: incident.id,
-            expectedKey: reloaded.key,
-            expectedRevision: reloaded.effectiveRevision
-        ) { current in
-            current.uploadState = .uploaded
-            current.receiptIDConflictDetected = nil
-            return true
-        }
-        let confirmedReloaded = try FeedbackAttachmentJob.load(incident.id)
-        let confirmedDraft = confirmedReloaded.draft()
-        XCTAssertEqual(confirmedDraft.uploadedAttachment?.absoluteString, rejectedLink)
-        XCTAssertTrue(confirmedDraft.finalReportText.contains(rejectedLink))
-    }
 
     // MARK: - Q-03
 
-    func testQ35_03_ReviewFeedbackFromTrackingPendingWarningPreservesRetryAndOpensNoSecondTab() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        ErrorFeedback.followRepliesEnabled = { true }
-
-        var brokerReviewCalls = 0
-        var trackingRetryCalls = 0
-        var finishTrackingRetry: ((SearchLaunchOutcome) -> Void)?
-
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { payload, _, done in
-            if IncidentFeedbackRequest.decode(payload)?.review == true {
-                brokerReviewCalls += 1
-            }
-            done(.confirmed)
-        }
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = { _, done in
-            trackingRetryCalls += 1
-            finishTrackingRetry = done
-        }
-
-        let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook, phase: .failed)
-        let draft = IncidentDraft(incident)
-
-        IncidentNotice.trackingPendingWarning(in: host, draft: draft)
-        let warning = host.subviews.compactMap { $0 as? IncidentNotice }.first
-        XCTAssertNotNil(warning)
-        XCTAssertTrue(warning?.isTrackingPendingOverlay == true)
-
-        // Choosing Feedback Options -> Review Feedback must NOT dismiss the tracking-pending warning.
-        warning?.triggerReviewForTesting()
-        XCTAssertEqual(brokerReviewCalls, 1)
-        XCTAssertNotNil(warning?.superview, "Review Feedback must not remove an unrelated reply-tracking retry warning")
-
-        // Clicking Try Again retries ONLY tracking (never opens a second browser tab) and removes
-        // the warning once tracking registration actually succeeds.
-        warning?.performPrimaryRecoveryForTesting()
-        XCTAssertEqual(trackingRetryCalls, 1)
-        XCTAssertEqual(brokerReviewCalls, 1, "Tracking retry must not open a second browser tab")
-        XCTAssertNotNil(warning?.superview)
-
-        finishTrackingRetry?(.confirmed)
-        XCTAssertNil(warning?.superview, "Confirmed tracking retry must dismiss the warning")
-    }
 
     // MARK: - Q-04
 
@@ -433,57 +286,6 @@ final class Round35SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-05
 
-    func testQ35_05_DamagedNonUTF8SourceSidecarAllowsReusingIntactVerifiedRecoveryZIP() throws {
-        let jobsDir = isolation.rootDirectory.appendingPathComponent("q35-05-jobs", isDirectory: true)
-        try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = jobsDir
-
-        let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        let original = IncidentDraft(incident)
-        original.notes = "Repro notes"
-        original.includeDocument = true
-        original.includeDiagnostics = true
-        original.shareAttachment = false
-        original.materialContext = FeedbackMaterialContext(
-            document: "# Valid Markdown\nBody text\n",
-            sample: nil,
-            originalURL: nil,
-            provenance: "test-fixture",
-            displayName: "repro.md",
-            sourceFormat: .markdown,
-            windowScope: .full
-        )
-        let zipURL = try original.prepareDocumentAttachment()
-        let zipSHA = try XCTUnwrap(original.attachmentZipSHA256)
-        let savedJob = try FeedbackAttachmentJob.prepare(original, zip: zipURL, expectedZipSHA256: zipSHA)
-
-        // Corrupt `document.txt` with non-UTF-8 bytes while keeping metadata and `reproduction.zip` intact.
-        try Data([0xFF, 0xFE, 0x80, 0xC0]).write(to: savedJob.documentFile)
-
-        // 1. Metadata loads cleanly; `draft()` marks source missing yet enables reuse of verified ZIP.
-        let meta = try FeedbackAttachmentJob.loadMetadata(incident.id)
-        let restored = meta.draft()
-        XCTAssertTrue(restored.restoredSourceDocumentMissing)
-        XCTAssertTrue(restored.includeDocument)
-        XCTAssertTrue(restored.attachmentZipVerified)
-
-        // 2. IncidentReportWindow background preparation adopts the intact verified ZIP cleanly.
-        let win = IncidentReportWindow(draft: restored)
-        openedWindows.append(win)
-        XCTAssertTrue(waitUntil(timeout: 4.0) {
-            !win.isPreparingForTesting && win.isRevealEnabledForTesting && win.isSubmitEnabledForTesting
-        }, "Expected verified ZIP reuse; attachmentInfo=\(win.attachmentInfoTextForTesting)")
-        XCTAssertFalse(win.attachmentInfoTextForTesting.contains("unavailable"))
-
-        // 3. `FeedbackAttachmentJob.prepare` succeeds under the lock without decoding damaged document.txt.
-        let prepared = try FeedbackAttachmentJob.prepare(restored, zip: savedJob.zip, expectedZipSHA256: zipSHA)
-        XCTAssertEqual(prepared.key, savedJob.key)
-        XCTAssertEqual(prepared.zipSHA256, zipSHA)
-
-        // 4. Negative control: deleting `reproduction.zip` forbids rebuilding from damaged source.
-        try FileManager.default.removeItem(at: savedJob.zip)
-        XCTAssertThrowsError(try FeedbackAttachmentJob.prepare(restored, zip: zipURL, expectedZipSHA256: zipSHA))
-    }
 
     // MARK: - Q-06
 
@@ -702,101 +504,9 @@ final class Round35SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-10
 
-    func testQ35_10_ExcludingDocumentDuringVerificationClearsPreparingMainStatus() throws {
-        let jobsDir = isolation.rootDirectory.appendingPathComponent("q35-10-jobs", isDirectory: true)
-        try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = jobsDir
-
-        let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-        let draft = IncidentDraft(incident)
-        draft.includeDocument = true
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Doc\nBody\n",
-            sample: nil,
-            originalURL: nil,
-            provenance: "test",
-            displayName: "doc.md",
-            sourceFormat: .markdown,
-            windowScope: .full
-        )
-
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        XCTAssertTrue(waitUntil(timeout: 4.0) { !win.isPreparingForTesting && win.isSubmitEnabledForTesting })
-
-        // Hold resource verification worker on a semaphore.
-        let verifyGate = DispatchSemaphore(value: 0)
-        let verifyEntered = DispatchSemaphore(value: 0)
-        var verifyFinishedMain = false
-        win.beforeVerifyCompleteForTesting = {
-            verifyEntered.signal()
-            _ = verifyGate.wait(timeout: .now() + 3.0)
-        }
-        win.onVerifyMainPathCompletedForTesting = {
-            verifyFinishedMain = true
-        }
-
-        win.clickSubmitForTesting()
-        XCTAssertEqual(verifyEntered.wait(timeout: .now() + 3.0), .success)
-        XCTAssertEqual(win.statusTextForTesting, ErrorFeedback.text("Preparing current document…"))
-
-        // Uncheck "Include current document" while verification is still pending.
-        win.setIncludeDocumentForTesting(false)
-        XCTAssertEqual(win.attachmentInfoTextForTesting, ErrorFeedback.text("Document excluded."))
-        XCTAssertTrue(win.isSubmitEnabledForTesting)
-        XCTAssertNotEqual(
-            win.statusTextForTesting,
-            ErrorFeedback.text("Preparing current document…"),
-            "Excluding document during verification must clear preparing main status"
-        )
-
-        // Releasing cancelled verify worker must keep the clean excluded state intact.
-        verifyGate.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { verifyFinishedMain })
-        XCTAssertEqual(win.attachmentInfoTextForTesting, ErrorFeedback.text("Document excluded."))
-        XCTAssertNotEqual(win.statusTextForTesting, ErrorFeedback.text("Preparing current document…"))
-        XCTAssertTrue(win.isSubmitEnabledForTesting)
-    }
 
     // MARK: - Q-11
 
-    func testQ35_11_HostNoticeReviewFeedbackHelpDescribesLocalInspectionAcrossSixLocales() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        let locales = ["en", "zh-Hans", "de", "fr", "es", "ar"]
-        var distinctNoDoc = Set<String>()
-        var distinctWithDoc = Set<String>()
-
-        for locale in locales {
-            LocalizationManager.apply(languageCode: locale)
-            let directHelp = ErrorFeedback.reportActionHelp
-            let reviewNoDoc = ErrorFeedback.reviewActionHelp(hasCapturedDocument: false)
-            let reviewWithDoc = ErrorFeedback.reviewActionHelp(hasCapturedDocument: true)
-
-            XCTAssertNotEqual(reviewNoDoc, directHelp, "Host review help (\(locale)) must not announce direct GitHub launch")
-            XCTAssertNotEqual(reviewWithDoc, directHelp, "Host captured-doc review help (\(locale)) must not announce direct GitHub launch")
-            XCTAssertNotEqual(reviewNoDoc, reviewWithDoc, "Host review help (\(locale)) must distinguish captured document")
-            distinctNoDoc.insert(reviewNoDoc)
-            distinctWithDoc.insert(reviewWithDoc)
-
-            let noticeNoDoc = IncidentNotice(draft: IncidentDraft(ErrorIncident(kind: .link, source: .app)), recoveryTitle: "Copy Link", recovery: {})
-            let hNo = noticeNoDoc.feedbackControlHelpForTesting
-            XCTAssertEqual(hNo.reportToolTip, directHelp)
-            XCTAssertEqual(hNo.reportA11yHelp, directHelp)
-            XCTAssertEqual(hNo.reviewMenuToolTip, reviewNoDoc)
-            XCTAssertEqual(hNo.optionsToolTip, reviewNoDoc)
-            XCTAssertEqual(hNo.optionsA11yHelp, reviewNoDoc)
-
-            let draftDoc = IncidentDraft(ErrorIncident(kind: .link, source: .app))
-            draftDoc.materialContext = FeedbackMaterialContext(document: "# A", sample: nil, originalURL: nil, provenance: "host", displayName: "a.md", sourceFormat: .markdown)
-            let noticeWithDoc = IncidentNotice(draft: draftDoc, recoveryTitle: "Copy Link", recovery: {})
-            let hDoc = noticeWithDoc.feedbackControlHelpForTesting
-            XCTAssertEqual(hDoc.reviewMenuToolTip, reviewWithDoc)
-            XCTAssertEqual(hDoc.optionsToolTip, reviewWithDoc)
-            XCTAssertEqual(hDoc.optionsA11yHelp, reviewWithDoc)
-        }
-        XCTAssertEqual(distinctNoDoc.count, 6)
-        XCTAssertEqual(distinctWithDoc.count, 6)
-    }
 
     // MARK: - Q-12
 

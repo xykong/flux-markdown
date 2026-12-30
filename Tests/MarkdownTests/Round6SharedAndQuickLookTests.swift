@@ -167,182 +167,18 @@ final class Round6SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - S2-01 / H6-04 / H6-15: Replacing restored document A with B blocks submit while B loads & resets sharing
 
-    func testS2_01_H6_04_H6_15_ReplacingRestoredDocumentBlocksSubmitDuringAsyncReadAndResetsPublicSharing() throws {
-        let dir = try makeTempDir("replace-race")
-        let docBURL = dir.appendingPathComponent("docB.md")
-        try "Document B body".write(to: docBURL, atomically: true, encoding: .utf8)
-
-        // Stage a persisted job for Document A with public sharing enabled.
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draftA = IncidentDraft(incident)
-        draftA.materialContext = .captured(document: "Document A body", url: dir.appendingPathComponent("docA.md"), first: nil, last: nil)
-        draftA.includeDocument = true
-        draftA.shareAttachment = true
-        draftA.notes = "Notes A"
-        let zipA = try draftA.prepareDocumentAttachment()
-        let jobA = try FeedbackAttachmentJob.prepare(draftA, zip: zipA, expectedZipSHA256: draftA.attachmentZipSHA256)
-
-        // Reopen as restored draft from persisted job A.
-        let restored = jobA.draft()
-        XCTAssertTrue(restored.restoredUpload)
-        XCTAssertTrue(restored.shareAttachment)
-
-        var openFeedbackCalls = 0
-        Round6RecordingURLProtocol.requestCount = 0
-        Round6RecordingURLProtocol.statusCode = 500
-        let uploadGate = DispatchSemaphore(value: 0)
-        let readerEntered = DispatchSemaphore(value: 0)
-
-        let window = IncidentReportWindow(draft: restored)
-        window.openFeedback = { _ in openFeedbackCalls += 1 }
-        window.attachmentClient = {
-            let config = URLSessionConfiguration.ephemeral
-            config.protocolClasses = [Round6RecordingURLProtocol.self]
-            return FeedbackAttachmentClient(configuration: config)
-        }
-        window.documentReaderForTesting = { url in
-            readerEntered.signal()
-            _ = uploadGate.wait(timeout: .now() + 5)
-            return try FeedbackReproduction.document(url)
-        }
-
-        // Start async replacement with Document B, wait until background read is in flight.
-        window.beginChooseDocumentForTesting(docBURL)
-        XCTAssertEqual(readerEntered.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(window.isReplacingDocumentForTesting)
-        XCTAssertFalse(window.isSubmitEnabledForTesting, "Submit must be disabled while replacement document B is still reading")
-        XCTAssertFalse(window.shareAttachmentStateForTesting, "H6-15: Public sharing checkbox must reset immediately on replacement")
-        XCTAssertFalse(restored.shareAttachment)
-
-        // Attempting to click Submit while B is still reading must NEVER upload A or open feedback!
-        window.clickSubmitForTesting()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertEqual(Round6RecordingURLProtocol.requestCount, 0)
-        XCTAssertEqual(openFeedbackCalls, 0)
-
-        // Release B read and verify B commits cleanly with private default sharing.
-        uploadGate.signal()
-        spinMainRunLoop(until: { !window.isReplacingDocumentForTesting && !window.isPreparingForTesting })
-        XCTAssertEqual(restored.materialContext?.document, "Document B body")
-        XCTAssertFalse(restored.shareAttachment, "H6-15: Replacement document B must default to private sharing")
-        XCTAssertNil(restored.uploadedAttachment)
-        XCTAssertNil(restored.uploadedAttachmentReference)
-        XCTAssertEqual(Round6RecordingURLProtocol.requestCount, 0)
-        window.close()
-    }
 
     // MARK: - H6-06: Corrupt/unreadable delete button cannot blindly delete a later replacement job B
 
-    func testH6_06_UnkeyedCorruptDeleteCannotDeleteReplacementJobB() throws {
-        let jobsRoot = try XCTUnwrap(FeedbackAttachmentJob.directoryOverride)
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let folder = jobsRoot.appendingPathComponent(incident.id.uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try Data("not-valid-json".utf8).write(to: folder.appendingPathComponent("job.json"))
-
-        let draft = IncidentDraft(incident)
-        let window = IncidentReportWindow(draft: draft)
-        // Window saw corrupt metadata at open time (displayedDeleteJobKey == nil, corrupt == true).
-
-        // Replace corrupt folder with a valid replacement job B under the same incident ID.
-        try FileManager.default.removeItem(at: folder)
-        let draftB = IncidentDraft(incident)
-        draftB.materialContext = .captured(document: "Replacement B", url: nil, first: nil, last: nil)
-        draftB.includeDocument = true
-        let zipB = try draftB.prepareDocumentAttachment()
-        let jobB = try FeedbackAttachmentJob.prepare(draftB, zip: zipB, expectedZipSHA256: draftB.attachmentZipSHA256)
-
-        // Clicking Delete on the stale corrupt-bound window must NOT delete jobB; it must rebind & stop.
-        window.clickDeleteForTesting()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-
-        let persisted = try FeedbackAttachmentJob.loadMetadataIfPresent(incident.id)
-        XCTAssertEqual(persisted?.key, jobB.key, "Valid replacement job B must survive stale unkeyed corrupt Delete click")
-        window.close()
-    }
 
     // MARK: - H6-07: Revoking a staged job prevents an in-flight prepare from recreating .staged on disk
 
-    func testH6_07_RevokePreventsInFlightCoordinatorPrepareFromResurrectingStagedJob() async throws {
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = .captured(document: "Sensitive doc", url: nil, first: nil, last: nil)
-        draft.includeDocument = true
-        let zip = try draft.prepareDocumentAttachment()
-        let sha = try XCTUnwrap(draft.attachmentZipSHA256)
-
-        let job = try FeedbackAttachmentJob.prepare(draft, zip: zip, expectedZipSHA256: sha)
-        let revGenBeforeDelete = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incident.id)
-
-        Round6RecordingURLProtocol.requestCount = 0
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [Round6RecordingURLProtocol.self]
-        let client = FeedbackAttachmentClient(configuration: config)
-        let outcome = try await FeedbackAttachmentCoordinator.shared.revoke(
-            incident: incident.id,
-            expectedKey: job.key,
-            client: client
-        )
-        XCTAssertEqual(outcome, .localDiscarded)
-        XCTAssertEqual(Round6RecordingURLProtocol.requestCount, 0, "No network request expected for local staged discard")
-
-        // Stale prepare with old revocation generation must abort without resurrecting the folder!
-        do {
-            _ = try await FeedbackAttachmentCoordinator.shared.prepare(
-                draft,
-                zip: zip,
-                expectedZipSHA256: sha,
-                expectedRevocationGeneration: revGenBeforeDelete
-            )
-            XCTFail("Expected stale prepare to abort after revocation")
-        } catch {
-            // Expected FeedbackAttachmentError.busy
-        }
-        let reloaded = try FeedbackAttachmentJob.loadMetadataIfPresent(incident.id)
-        XCTAssertNil(reloaded, "Revoked draft must never be resurrected on disk")
-    }
 
     // MARK: - H6-16: Reopening cached draft with existing .uncertain job reuses exact persisted ZIP & SHA-256
 
-    func testH6_16_ReopenedUncertainDraftReusesPersistedZIPWithoutSHA256Mismatch() throws {
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = .captured(document: "Exact content", url: nil, first: nil, last: nil)
-        draft.includeDocument = true
-        draft.notes = "Retry notes"
-        let zip = try draft.prepareDocumentAttachment()
-        let job = try FeedbackAttachmentJob.prepare(draft, zip: zip, expectedZipSHA256: draft.attachmentZipSHA256)
-
-        // Mark job as .uncertain (simulating 503 failure).
-        _ = try FeedbackAttachmentJob.updateMetadataCAS(incident: incident.id, expectedKey: job.key) { current in
-            current.uploadState = .uncertain
-            return true
-        }
-
-        // Reopen window from cached draft where `restoredUpload` is false (not restored from disk!).
-        draft.restoredUpload = false
-        draft.attachmentURL = nil
-        draft.attachmentZipSHA256 = nil
-        let window = IncidentReportWindow(draft: draft)
-        spinMainRunLoop(until: { !window.isPreparingForTesting })
-
-        XCTAssertEqual(draft.attachmentURL?.standardizedFileURL, job.zip.standardizedFileURL)
-        XCTAssertEqual(draft.attachmentZipSHA256, job.zipSHA256)
-        XCTAssertTrue(window.isSubmitEnabledForTesting)
-        window.close()
-    }
 
     // MARK: - H6-21: Truncated prefilled feedback URL keeps Copy Report & Save Report visible even on success
 
-    func testH6_21_TruncatedNotesKeepCopyAndSaveActionsVisibleWithoutBrowserFailure() {
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.notes = String(repeating: "x", count: 700)
-        let window = IncidentReportWindow(draft: draft)
-        window.updateStatus(failed: false)
-        XCTAssertFalse(window.isFailureActionsHiddenForTesting, "Copy/Save report actions must stay visible when prefilled GitHub URL truncates notes")
-        window.close()
-    }
 
     // MARK: - S2-04: Post-handshake render timeout recovers cleanly and settles strictly once
 
@@ -482,63 +318,7 @@ final class Round6SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - S2-09 / H6-10 / H6-08 / H6-09: Follow-up state merge, EACCES safety, and locked atomic updates
 
-    func testS2_09_H6_10_MergeRecoveredHistoryNeverMixesRepliesOrCursorsAcrossDifferentIssues() throws {
-        let id = UUID()
-        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
 
-        var disk = FeedbackFollowUpState()
-        disk.register(incident: id, date: baseDate)
-        try disk.associate(incident: id, candidates: [
-            FeedbackIssue(number: 11, title: "Disk #11", body: "", author: "reporter", createdAt: baseDate)
-        ], manual: true)
-        disk.merge(number: 11, replies: [
-            FeedbackReply(id: 100, author: "maintainer", body: "Reply to 11", createdAt: Date(timeIntervalSince1970: 1_700_000_100))
-        ])
-
-        var session = FeedbackFollowUpState()
-        session.register(incident: id, date: baseDate)
-        try session.associate(incident: id, candidates: [
-            FeedbackIssue(number: 22, title: "Session #22", body: "", author: "reporter", createdAt: baseDate)
-        ], manual: true)
-        session.merge(number: 22, replies: [
-            FeedbackReply(id: 200, author: "maintainer", body: "Reply to 22", createdAt: Date(timeIntervalSince1970: 1_700_005_000))
-        ])
-
-        session.mergeRecoveredDiskHistory(disk)
-        let merged = try XCTUnwrap(session.reports.first(where: { $0.incident == id }))
-        XCTAssertEqual(merged.issue?.number, 11)
-        XCTAssertEqual(merged.conflictingIssue?.number, 22)
-        XCTAssertEqual(merged.replies.map(\.id), [100], "Replies from #22 must NEVER mix into #11")
-        XCTAssertEqual(merged.effectiveLastReplyDate, Date(timeIntervalSince1970: 1_700_000_100), "Cursor for #11 must NOT advance to #22's reply timestamp")
-    }
-
-    func testH6_08_H6_09_LoadIfPresentDistinguishesEACCESAndAtomicUpdatePreservesConcurrentWrites() throws {
-        let dir = try makeTempDir("followup-lock")
-        let fileURL = dir.appendingPathComponent("feedback-follow-up.json")
-
-        // Missing file returns nil (ENOENT).
-        XCTAssertNil(try FeedbackFollowUpState.loadIfPresent(from: fileURL))
-
-        let idX = UUID()
-        let idA = UUID()
-        let idB = UUID()
-        let now = Date()
-
-        try FeedbackFollowUpState.updateAtomically(at: fileURL) { $0.register(incident: idX, date: now) }
-
-        // Temporarily deny directory access -> loadIfPresent MUST throw (never treat EACCES as empty!).
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: dir.path)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
-        XCTAssertThrowsError(try FeedbackFollowUpState.loadIfPresent(from: fileURL))
-
-        // Restore permissions and perform two independent atomic updates -> BOTH must survive!
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-        try FeedbackFollowUpState.updateAtomically(at: fileURL) { $0.register(incident: idA, date: now) }
-        try FeedbackFollowUpState.updateAtomically(at: fileURL) { $0.register(incident: idB, date: now) }
-
-        let finalState = try XCTUnwrap(try FeedbackFollowUpState.loadIfPresent(from: fileURL))
-        XCTAssertEqual(Set(finalState.reports.map(\.incident)), Set([idX, idA, idB]))
-    }
 
     // MARK: - S2-12 & H6-17: Non-oversized handoff message & fallback preserving other unresolved notices
 

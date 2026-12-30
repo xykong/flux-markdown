@@ -130,9 +130,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in FeedbackFollowUpController.shared.start() }
         ErrorFeedback.restorePendingUploads()
         if !FeedbackPanelStyle.isRunningUnderXCTest {
-            Task { @MainActor in
-                GeneralFeedbackDraftStore.shared.reconcileStartupRecoveryOnLaunch()
-            }
             QuickLookRepairController.shared.runStartupReconciliation()
         }
         _ = StarReminderStore.shared
@@ -583,97 +580,49 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    /// Injectable termination hooks for deterministic testing of bounded async shutdown flushes (H9-16, H9-30, H10-03, H10-19, H10-21, H10-23, Q11-07, Q11-09).
+    /// Injectable termination hooks for deterministic testing of bounded async shutdown flushes.
     static var terminationFlushTimeoutForTesting: TimeInterval?
     static var terminationFailureDeciderForTesting: ((Bool, Bool) -> Bool)?
     static var terminationFailureDeciderDetailedForTesting: ((Bool, Bool, Bool) -> Bool)?
     static var terminationFailureDeciderFullForTesting: ((AppearancePreference.SharedPreferenceFlushResult, Bool, Bool) -> Bool)?
     static var terminationPrefFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationPrefDetailedFlusherForTesting: ((TimeInterval, @escaping (AppearancePreference.SharedPreferenceFlushResult) -> Void) -> Void)?
-    static var terminationFollowUpFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationTelemetryFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationPublicationFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationQuickLookRepairFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationErrorHistoryClearFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
-    static var terminationMaterialSpillFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
-    static var terminationFailedSaveRecoveryFlusherForTesting: ((TimeInterval, @escaping (GeneralFeedbackDraftStore.RecoveryPersistenceFlushResult) -> Void) -> Void)?
     static var terminationLocalStateFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationNeedsFlushOverrideForTesting: (prefs: Bool, followUp: Bool, telemetry: Bool)?
     static var terminationNeedsPublicationFlushOverrideForTesting: Bool?
-    static var terminationNeedsFailedSaveRecoveryFlushOverrideForTesting: Bool?
     static var terminationNeedsQuickLookRepairFlushOverrideForTesting: Bool?
     static var terminationNeedsErrorHistoryClearFlushOverrideForTesting: Bool?
-    static var terminationNeedsMaterialSpillFlushOverrideForTesting: Bool?
     static var terminationNeedsLocalStateFlushOverrideForTesting: Bool?
-    /// Test hook inspecting the exact quit warning message, informative text, and captured incident stage (H14-06, H14-25).
     static var terminationWarningAlertPresenterForTesting: ((NSAlert, ErrorIncident) -> NSApplication.ModalResponse)?
     static var terminationReplyHandlerForTesting: ((Bool) -> Void)?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if Self.isRegisterOnlyLaunch { return .terminateNow }
         let needsPrefFlush = Self.terminationNeedsFlushOverrideForTesting?.prefs ?? AppearancePreference.shared.hasPendingSharedPreferenceWrites
-        // Capture the active OR unacknowledged failed telemetry write batch atomically so a
-        // failing opt-out write finishing before its UI callback never slips through `.terminateNow` (Q11-09, H11-06, H12-01).
         let capturedTelemetryBatchID = UsageTelemetry.shared.capturePendingPreferenceWriteBatchID()
         let needsTelemetryFlush = Self.terminationNeedsFlushOverrideForTesting?.telemetry ?? (capturedTelemetryBatchID != nil)
         let hasPendingRelaunch = MainActor.assumeIsolated {
             AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch
         }
-        let initialFollowUpNeedsFlush = Self.terminationNeedsFlushOverrideForTesting?.followUp ?? MainActor.assumeIsolated {
-            FeedbackFollowUpController.shared.hasPendingTerminationPersistence
-        }
-        let followUpIsRefreshing = MainActor.assumeIsolated {
-            FeedbackFollowUpController.shared.isRefreshingForTesting
-        }
-        // Track confirmed Save Report / HTML / ZIP / draft writes queued on DestinationPublicationQueue
-        // so quitting never silently abandons a confirmed file save (H13-02, H14-05).
         let needsPublicationFlush: Bool = {
             if let explicit = Self.terminationNeedsPublicationFlushOverrideForTesting { return explicit }
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return DestinationPublicationQueue.shared.hasPendingConfirmedWrites
         }()
-        // Defer quit while a GUI Quick Look repair is actively mutating/restoring system handlers (H14-03).
         let needsQuickLookRepairFlush: Bool = {
             if let explicit = Self.terminationNeedsQuickLookRepairFlushOverrideForTesting { return explicit }
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return QuickLookRepairController.shared.hasPendingRepair
         }()
-        // Defer quit while an asynchronous Clear Error History write is still pending (H14-07).
         let needsErrorHistoryClearFlush: Bool = {
             if let explicit = Self.terminationNeedsErrorHistoryClearFlushOverrideForTesting { return explicit }
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return ErrorFeedback.store.hasPendingClear
         }()
-        // Defer quit while a materials window is actively spilling a draft to disk, has an
-        // unacknowledged failed spill batch pending recovery, has an open/preserved materials
-        // editor with unsaved user edits, OR has unsaved active/archived general report drafts
-        // that must be durably preserved before exit or Restart Now (H16-16, H17-04, H20-03, H34-02, H-01).
-        let capturedMaterialSpillBatchID: UInt64? = {
-            if Self.terminationNeedsFlushOverrideForTesting != nil { return nil }
-            let openBatch = FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination()
-            let (generalBatch, handledGeneralIDs) = MainActor.assumeIsolated {
-                GeneralFeedbackDraftStore.shared.persistUnsavedDraftsOnTerminationWithHandledIDs()
-            }
-            // H-01: Exclude every incident already scheduled with merged parent edits by
-            // `persistUnsavedDraftsOnTerminationWithHandledIDs` so the closed-materials pass
-            // never cancels and overwrites newer parent notes/opt-out with an older cached copy!
-            let closedBatch = FeedbackMaterialWindow.persistClosedPreservedMaterialsOnTermination(excluding: handledGeneralIDs)
-            return closedBatch ?? generalBatch ?? openBatch ?? FeedbackMaterialWindow.capturePendingSpillSaveBatchID()
-        }()
-        let needsMaterialSpillFlush: Bool = {
-            if let explicit = Self.terminationNeedsMaterialSpillFlushOverrideForTesting { return explicit }
-            if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
-            return capturedMaterialSpillBatchID != nil
-        }()
-        // Defer quit while a failed-report recovery spill or recovery index commit is pending (H25-13, R62 H-F09).
-        let needsFailedSaveRecoveryFlush: Bool = {
-            if let explicit = Self.terminationNeedsFailedSaveRecoveryFlushOverrideForTesting { return explicit }
-            if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
-            return GeneralFeedbackDraftStore.shared.hasPendingRecoveryPersistence
-        }()
-        // R58 H-02, Q-04 & R61 H-F04: Defer quit while asynchronous Star reminder, recent-document
-        // history, Control-Tab MRU, or reading-position snapshot writes are still pending off-main
-        // so opt-outs, recent history, and scroll/zoom checkpoints survive immediate Cmd-Q or relaunch.
         let needsLocalStateFlush: Bool = {
             if let explicit = Self.terminationNeedsLocalStateFlushOverrideForTesting { return explicit }
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
@@ -682,23 +631,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 || TabMRUSwitching.hasPendingPersistence
                 || ReadingJourneyStore.shared.hasPendingPersistence
         }()
-        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || needsMaterialSpillFlush || needsFailedSaveRecoveryFlush || needsLocalStateFlush || hasPendingRelaunch
+        let willDeferTermination = needsPrefFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || needsLocalStateFlush || hasPendingRelaunch
         guard willDeferTermination else {
             return .terminateNow
-        }
-        // Freeze new follow-up work BEFORE sampling pending follow-up writes on EVERY deferred quit
-        // so an in-flight refresh cannot accept/merge new replies while other subsystems flush (H12-12).
-        let frozeFollowUp: Bool
-        if Self.terminationNeedsFlushOverrideForTesting == nil || followUpIsRefreshing || initialFollowUpNeedsFlush {
-            MainActor.assumeIsolated {
-                FeedbackFollowUpController.shared.freezeForTermination()
-            }
-            frozeFollowUp = true
-        } else {
-            frozeFollowUp = false
-        }
-        let needsFollowUpFlush = Self.terminationNeedsFlushOverrideForTesting?.followUp ?? MainActor.assumeIsolated {
-            FeedbackFollowUpController.shared.hasPendingTerminationPersistence
         }
 
         let timeout = Self.terminationFlushTimeoutForTesting ?? 2.5
@@ -710,25 +645,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             historySaved: !needsPrefFlush,
             historyUnreadableOnDisk: false
         )
-        var followUpSaved = !needsFollowUpFlush
         var telemetrySaved = !needsTelemetryFlush
         var publicationSaved = !needsPublicationFlush
         var qlRepairSaved = !needsQuickLookRepairFlush
         var errorHistoryClearSaved = !needsErrorHistoryClearFlush
-        var materialSpillSaved = !needsMaterialSpillFlush
-        var failedSaveRecoveryResult = GeneralFeedbackDraftStore.RecoveryPersistenceFlushResult(
-            saved: !needsFailedSaveRecoveryFlush,
-            completedFailure: false
-        )
         var localStateSaved = !needsLocalStateFlush
         var remainingTasks = (needsPrefFlush ? 1 : 0)
-            + (needsFollowUpFlush ? 1 : 0)
             + (needsTelemetryFlush ? 1 : 0)
             + (needsPublicationFlush ? 1 : 0)
             + (needsQuickLookRepairFlush ? 1 : 0)
             + (needsErrorHistoryClearFlush ? 1 : 0)
-            + (needsMaterialSpillFlush ? 1 : 0)
-            + (needsFailedSaveRecoveryFlush ? 1 : 0)
             + (needsLocalStateFlush ? 1 : 0)
         var outerTimer: DispatchSourceTimer?
 
@@ -737,13 +663,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             guard !settled else { settleLock.unlock(); return }
             settled = true
             let pResult = prefResult
-            var fSaved = followUpSaved
             let tSaved = telemetrySaved
             let pubSaved = publicationSaved
             let repairDone = qlRepairSaved
             let clearDone = errorHistoryClearSaved
-            let spillDone = materialSpillSaved
-            let recoveryResult = failedSaveRecoveryResult
             let localDone = localStateSaved
             let timer = outerTimer
             outerTimer = nil
@@ -763,15 +686,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         MainActor.assumeIsolated {
                             if AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch {
                                 AppRelaunchCoordinator.shared.launchPendingReplacementAfterConfirmedTermination { launched in
-                                    if !launched {
-                                        MainActor.assumeIsolated {
-                                            if frozeFollowUp {
-                                                FeedbackFollowUpController.shared.thawAfterCancelledTermination()
-                                            }
-                                            FeedbackMaterialWindow.thawAfterCancelledTermination()
-                                            GeneralFeedbackDraftStore.shared.thawAfterCancelledTermination()
-                                        }
-                                    }
                                     deliverReply(launched)
                                 }
                             } else {
@@ -781,186 +695,67 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     } else {
                         MainActor.assumeIsolated {
                             AppRelaunchCoordinator.shared.cancelPendingRelaunch()
-                            if frozeFollowUp {
-                                FeedbackFollowUpController.shared.thawAfterCancelledTermination()
-                            }
-                            FeedbackMaterialWindow.thawAfterCancelledTermination()
-                            GeneralFeedbackDraftStore.shared.thawAfterCancelledTermination()
                         }
                         deliverReply(false)
                     }
                 }
 
-                func evaluateAndReply(
-                    finalFollowUpSaved: Bool,
-                    finalRecoveryResult: GeneralFeedbackDraftStore.RecoveryPersistenceFlushResult,
-                    finalPrefResult: AppearancePreference.SharedPreferenceFlushResult = pResult
-                ) {
-                    let hasUnresolvedSpillFailureOrProbe = (Self.terminationMaterialSpillFlusherForTesting == nil && Self.terminationNeedsFlushOverrideForTesting == nil && Self.terminationNeedsMaterialSpillFlushOverrideForTesting == nil)
-                        ? MainActor.assumeIsolated { FeedbackMaterialWindow.hasUnresolvedSpillFailures || FeedbackMaterialWindow.hasOpenWindowsWithPendingSpillProbe }
-                        : false
-                    let effectiveSpillDone = spillDone && !hasUnresolvedSpillFailureOrProbe
-                    let finalRecoverySaved = finalRecoveryResult.saved
+                func evaluateAndReply(finalPrefResult: AppearancePreference.SharedPreferenceFlushResult = pResult) {
                     let pSaved = finalPrefResult.preferencesSaved && localDone
                     let hSaved = finalPrefResult.historySaved
-                    if pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved && finalRecoverySaved && repairDone && clearDone && effectiveSpillDone {
+                    if pSaved && hSaved && tSaved && pubSaved && repairDone && clearDone {
                         finishReply(true)
                         return
                     }
-                    let allAuxSaved = tSaved && pubSaved && finalRecoverySaved && repairDone && clearDone && effectiveSpillDone
+                    let allAuxSaved = tSaved && pubSaved && repairDone && clearDone
                     let effectivePrefResult = AppearancePreference.SharedPreferenceFlushResult(
                         preferencesSaved: pSaved,
                         historySaved: hSaved,
                         historyUnreadableOnDisk: finalPrefResult.historyUnreadableOnDisk
                     )
                     if let fullDecider = Self.terminationFailureDeciderFullForTesting {
-                        finishReply(fullDecider(effectivePrefResult, finalFollowUpSaved, allAuxSaved))
+                        finishReply(fullDecider(effectivePrefResult, true, allAuxSaved))
                         return
                     }
                     if let detailedDecider = Self.terminationFailureDeciderDetailedForTesting {
-                        finishReply(detailedDecider(pSaved && hSaved, finalFollowUpSaved, allAuxSaved))
+                        finishReply(detailedDecider(pSaved && hSaved, true, allAuxSaved))
                         return
                     }
                     if let decider = Self.terminationFailureDeciderForTesting {
-                        finishReply(decider(pSaved && hSaved, finalFollowUpSaved && allAuxSaved))
+                        finishReply(decider(pSaved && hSaved, allAuxSaved))
                         return
                     }
 
-                    // Name the specific failing subsystem(s) cleanly (separating preferences from
-                    // diagnostic history AND separating destination file publication from unsaved
-                    // report recovery persistence, Q11-07, R62 H-F09), capture ONE frozen draft
-                    // before presenting, and attach shared disclosure + opt-out controls (H10-23, H11-33, H14-25).
                     var failedNames: [String] = []
-                    var pendingNamesExcludingCompletedRecovery: [String] = []
                     var failedTags: [String] = []
-                    if !pSaved {
-                        let name = NSLocalizedString("preferences", comment: "Failed quit subsystem: preferences")
-                        failedNames.append(name)
-                        pendingNamesExcludingCompletedRecovery.append(name)
-                        failedTags.append("preferences")
-                    }
-                    if !hSaved {
-                        let name = NSLocalizedString("diagnostic history", comment: "Failed quit subsystem: diagnostic history")
-                        failedNames.append(name)
-                        pendingNamesExcludingCompletedRecovery.append(name)
-                        failedTags.append("history")
-                    }
-                    if !finalFollowUpSaved {
-                        let name = NSLocalizedString("feedback tracking", comment: "Failed quit subsystem: feedback tracking")
-                        failedNames.append(name)
-                        pendingNamesExcludingCompletedRecovery.append(name)
-                        failedTags.append("followup")
-                    }
-                    if !tSaved {
-                        let name = NSLocalizedString("usage statistics preference", comment: "Failed quit subsystem: usage statistics")
-                        failedNames.append(name)
-                        pendingNamesExcludingCompletedRecovery.append(name)
-                        failedTags.append("telemetry")
-                    }
-                    if !pubSaved {
-                        let name = NSLocalizedString("saved files", comment: "Failed quit subsystem: saved files")
-                        failedNames.append(name)
-                        pendingNamesExcludingCompletedRecovery.append(name)
-                        failedTags.append("publication")
-                    }
-                    if !finalRecoverySaved {
-                        let name = NSLocalizedString("unsaved report recovery", comment: "Failed quit subsystem: unsaved report recovery")
-                        failedNames.append(name)
-                        if !finalRecoveryResult.completedFailure {
-                            pendingNamesExcludingCompletedRecovery.append(name)
-                        }
-                        failedTags.append("recovery")
-                    }
-                    if !repairDone {
-                        let name = NSLocalizedString("Quick Look repair", comment: "Failed quit subsystem: Quick Look repair")
-                        failedNames.append(name)
-                        pendingNamesExcludingCompletedRecovery.append(name)
-                        failedTags.append("quicklook-repair")
-                    }
-                    if !clearDone {
-                        let name = NSLocalizedString("error history clear", comment: "Failed quit subsystem: error history clear")
-                        failedNames.append(name)
-                        pendingNamesExcludingCompletedRecovery.append(name)
-                        failedTags.append("history-clear")
-                    }
-                    if !effectiveSpillDone {
-                        let name = NSLocalizedString("reproduction materials", comment: "Failed quit subsystem: reproduction materials")
-                        failedNames.append(name)
-                        pendingNamesExcludingCompletedRecovery.append(name)
-                        failedTags.append("material-spill")
-                    }
+                    if !pSaved { failedNames.append(NSLocalizedString("preferences", comment: "")); failedTags.append("preferences") }
+                    if !hSaved { failedNames.append(NSLocalizedString("diagnostic history", comment: "")); failedTags.append("history") }
+                    if !tSaved { failedNames.append(NSLocalizedString("usage statistics preference", comment: "")); failedTags.append("telemetry") }
+                    if !pubSaved { failedNames.append(NSLocalizedString("saved files", comment: "")); failedTags.append("publication") }
+                    if !repairDone { failedNames.append(NSLocalizedString("Quick Look repair", comment: "")); failedTags.append("quicklook-repair") }
+                    if !clearDone { failedNames.append(NSLocalizedString("error history clear", comment: "")); failedTags.append("history-clear") }
                     let failingSummary = failedNames.joined(separator: ", ")
-                    let quitStage: String
-                    if failedTags.count > 1 {
-                        quitStage = "quit-save-multiple"
-                    } else if let only = failedTags.first {
-                        quitStage = "quit-save-\(only)"
-                    } else {
-                        quitStage = "quit-save"
-                    }
-                    // R42 Host F-10: Capture quit-timeout diagnostics strictly from cached preferences
-                    // so a stalled preference store never freezes the termination decision alert.
+                    let quitStage = failedTags.count > 1 ? "quit-save-multiple" : (failedTags.first.map { "quit-save-\($0)" } ?? "quit-save")
                     let frozenIncident = ErrorFeedback.capture(.general, reason: .operationFailed, stage: quitStage, useCachedPreferences: true)
                     let frozenDraft = IncidentDraft(frozenIncident)
 
                     let alert = NSAlert()
-                    let willRelaunch = MainActor.assumeIsolated {
-                        AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch
-                    }
+                    let willRelaunch = MainActor.assumeIsolated { AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch }
                     let affirmativeTitle: String
-                    let allNonRecoverySaved = pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && effectiveSpillDone
-                    // Require ALL non-history subsystems (including pubSaved, finalRecoverySaved, repairDone, clearDone, spillDone) to succeed
-                    // before showing the history-only message, and pick quit vs restart wording from actual relaunch state (H14-06, H16-26, R62 H-F09).
-                    if pSaved && finalFollowUpSaved && tSaved && pubSaved && finalRecoverySaved && repairDone && clearDone && effectiveSpillDone && !hSaved && finalPrefResult.historyUnreadableOnDisk {
-                        alert.messageText = NSLocalizedString("Preferences saved, but diagnostic history could not be updated", comment: "Termination warning when only unreadable history failed")
-                        if willRelaunch {
-                            alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.", comment: "Termination detail when unreadable history preserved with pending relaunch")
-                            affirmativeTitle = NSLocalizedString("Restart Now", comment: "Restart now button")
-                        } else {
-                            alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can quit now or report this problem.", comment: "Termination detail when unreadable history preserved during ordinary quit")
-                            affirmativeTitle = NSLocalizedString("Quit Anyway", comment: "Quit anyway button")
-                        }
-                    } else if allNonRecoverySaved && !finalRecoverySaved && finalRecoveryResult.completedFailure {
-                        if willRelaunch {
-                            alert.messageText = NSLocalizedString("Unsaved report recovery information could not be saved before restarting", comment: "Termination warning title when completed report recovery failure blocks restart")
-                            alert.informativeText = NSLocalizedString("Waiting will not resolve this error. Cancel restarting to keep your feedback window open and save a copy of your report, report this problem, or restart now.", comment: "Termination warning detail when completed report recovery failure blocks restart")
-                            affirmativeTitle = NSLocalizedString("Restart Now", comment: "Restart now button")
-                        } else {
-                            alert.messageText = NSLocalizedString("Unsaved report recovery information could not be saved before quitting", comment: "Termination warning title when completed report recovery failure blocks quit")
-                            alert.informativeText = NSLocalizedString("Waiting will not resolve this error. Cancel quitting to keep your feedback window open and save a copy of your report, report this problem, or quit anyway.", comment: "Termination warning detail when completed report recovery failure blocks quit")
-                            affirmativeTitle = NSLocalizedString("Quit Anyway", comment: "Quit anyway button")
-                        }
-                    } else if !finalRecoverySaved && finalRecoveryResult.completedFailure && !pendingNamesExcludingCompletedRecovery.isEmpty {
-                        let pendingSummary = pendingNamesExcludingCompletedRecovery.joined(separator: ", ")
-                        if willRelaunch {
-                            alert.messageText = NSLocalizedString("Some changes could not be saved before restarting", comment: "Termination flush warning title during confirmed relaunch")
-                            alert.informativeText = String(
-                                format: NSLocalizedString("Could not save unsaved report recovery information, and still waiting to save: %@. Cancel restarting to keep your feedback window open and save a copy, report this problem, or restart now without waiting.", comment: "Termination warning body when completed report recovery failure coincides with other pending saves during restart"),
-                                pendingSummary
-                            )
-                            affirmativeTitle = NSLocalizedString("Restart Now", comment: "Restart now button")
-                        } else {
-                            alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "Termination flush warning title")
-                            alert.informativeText = String(
-                                format: NSLocalizedString("Could not save unsaved report recovery information, and still waiting to save: %@. Cancel quitting to keep your feedback window open and save a copy, report this problem, or quit now without waiting.", comment: "Termination warning body when completed report recovery failure coincides with other pending saves during quit"),
-                                pendingSummary
-                            )
-                            affirmativeTitle = NSLocalizedString("Quit Anyway", comment: "Quit anyway button")
-                        }
+                    if pSaved && tSaved && pubSaved && repairDone && clearDone && !hSaved && finalPrefResult.historyUnreadableOnDisk {
+                        alert.messageText = NSLocalizedString("Preferences saved, but diagnostic history could not be updated", comment: "")
+                        alert.informativeText = NSLocalizedString(willRelaunch
+                            ? "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem."
+                            : "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can quit now or report this problem.", comment: "")
+                        affirmativeTitle = NSLocalizedString(willRelaunch ? "Restart Now" : "Quit Anyway", comment: "")
                     } else if willRelaunch {
-                        alert.messageText = NSLocalizedString("Some changes could not be saved before restarting", comment: "Termination flush warning title during confirmed relaunch")
-                        alert.informativeText = String(
-                            format: NSLocalizedString("Still waiting to save: %@. Cancel restarting to keep trying, report this problem, or restart now without waiting.", comment: "Termination flush warning body with subsystem details during confirmed relaunch"),
-                            failingSummary
-                        )
-                        affirmativeTitle = NSLocalizedString("Restart Now", comment: "Restart now button")
+                        alert.messageText = NSLocalizedString("Some changes could not be saved before restarting", comment: "")
+                        alert.informativeText = String(format: NSLocalizedString("Still waiting to save: %@. Cancel restarting to keep trying, report this problem, or restart now without waiting.", comment: ""), failingSummary)
+                        affirmativeTitle = NSLocalizedString("Restart Now", comment: "")
                     } else {
-                        alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "Termination flush warning title")
-                        alert.informativeText = String(
-                            format: NSLocalizedString("Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting.", comment: "Termination flush warning body with subsystem details"),
-                            failingSummary
-                        )
-                        affirmativeTitle = NSLocalizedString("Quit Anyway", comment: "Quit anyway button")
+                        alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "")
+                        alert.informativeText = String(format: NSLocalizedString("Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting.", comment: ""), failingSummary)
+                        affirmativeTitle = NSLocalizedString("Quit Anyway", comment: "")
                     }
                     alert.accessoryView = IncidentFeedbackControls(draft: frozenDraft)
                     alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
@@ -975,7 +770,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         response = alert.runModal()
                     }
                     if response == .alertSecondButtonReturn {
-                        // Cancel termination first so unsaved preference/opt-out/follow-up edits stay alive (H10-23, H11-33).
                         finishReply(false)
                         ErrorFeedback.report(frozenDraft, failure: { ErrorFeedback.showDraft($0, failed: true) })
                     } else {
@@ -983,104 +777,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
 
-                // R62 Q-F03: Recheck pending shared/local preference writes on MainActor before
-                // approving quit so edits accepted while an earlier quit flush was in flight are
-                // drained within the original deadline or explicitly reported as unsaved.
-                func finishWithPreferenceRecheck(
-                    finalFollowUpSaved: Bool,
-                    finalRecoveryResult: GeneralFeedbackDraftStore.RecoveryPersistenceFlushResult
-                ) {
-                    let usesRealPreferences = (Self.terminationPrefDetailedFlusherForTesting == nil
-                        && Self.terminationPrefFlusherForTesting == nil
-                        && Self.terminationNeedsFlushOverrideForTesting == nil)
-                    let hasLatePreferences = usesRealPreferences
-                        && (AppearancePreference.shared.hasPendingPreferencePlistWrites
-                            || AppearancePreference.shared.hasPendingLocalPreferenceWrites)
-                    if pResult.preferencesSaved && hasLatePreferences {
-                        let remaining = deadlineMonotonic - ProcessInfo.processInfo.systemUptime
-                        if remaining <= 0.02 {
-                            let failedPref = AppearancePreference.SharedPreferenceFlushResult(
-                                preferencesSaved: false,
-                                historySaved: pResult.historySaved,
-                                historyUnreadableOnDisk: pResult.historyUnreadableOnDisk
-                            )
-                            evaluateAndReply(
-                                finalFollowUpSaved: finalFollowUpSaved,
-                                finalRecoveryResult: finalRecoveryResult,
-                                finalPrefResult: failedPref
-                            )
-                        } else {
-                            AppearancePreference.shared.flushSharedPreferencesDetailedAsync(timeout: remaining) { latePref in
-                                let stillDirty = AppearancePreference.shared.hasPendingPreferencePlistWrites
-                                    || AppearancePreference.shared.hasPendingLocalPreferenceWrites
-                                let mergedPref = AppearancePreference.SharedPreferenceFlushResult(
-                                    preferencesSaved: latePref.preferencesSaved && !stillDirty,
-                                    historySaved: pResult.historySaved && latePref.historySaved,
-                                    historyUnreadableOnDisk: latePref.historyUnreadableOnDisk
-                                )
-                                evaluateAndReply(
-                                    finalFollowUpSaved: finalFollowUpSaved,
-                                    finalRecoveryResult: finalRecoveryResult,
-                                    finalPrefResult: mergedPref
-                                )
-                            }
-                        }
-                        return
-                    }
-                    evaluateAndReply(
-                        finalFollowUpSaved: finalFollowUpSaved,
-                        finalRecoveryResult: finalRecoveryResult,
-                        finalPrefResult: pResult
-                    )
-                }
-
-                // Recheck BOTH follow-up persistence AND late-arriving failed-report recovery spills
-                // (e.g., a destination write that failed during quit deferral and handed off to
-                // `failedSaveSpillIOQueue`) within the same remaining deadline before approving exit (H12-12, H25-13, R62 H-F09).
-                func finishWithRecoveryCheck(finalFollowUpSaved: Bool) {
-                    let hasLateRecovery = (Self.terminationNeedsFlushOverrideForTesting == nil
-                        && Self.terminationFailedSaveRecoveryFlusherForTesting == nil
-                        && Self.terminationNeedsFailedSaveRecoveryFlushOverrideForTesting == nil)
-                        && GeneralFeedbackDraftStore.shared.hasPendingRecoveryPersistence
-                    if recoveryResult.saved && hasLateRecovery {
-                        let remaining = deadlineMonotonic - ProcessInfo.processInfo.systemUptime
-                        if remaining <= 0.02 {
-                            let lateRes = GeneralFeedbackDraftStore.RecoveryPersistenceFlushResult(
-                                saved: false,
-                                completedFailure: GeneralFeedbackDraftStore.shared.hasCompletedRecoveryPersistenceFailure
-                            )
-                            finishWithPreferenceRecheck(finalFollowUpSaved: finalFollowUpSaved, finalRecoveryResult: lateRes)
-                        } else {
-                            GeneralFeedbackDraftStore.shared.waitForPendingRecoveryPersistenceDetailedAsync(timeout: remaining) { lateRes in
-                                finishWithPreferenceRecheck(finalFollowUpSaved: finalFollowUpSaved, finalRecoveryResult: lateRes)
-                            }
-                        }
-                        return
-                    }
-                    finishWithPreferenceRecheck(finalFollowUpSaved: finalFollowUpSaved, finalRecoveryResult: recoveryResult)
-                }
-
-                let hasUnflushedFollowUp = (Self.terminationFollowUpFlusherForTesting == nil && Self.terminationNeedsFlushOverrideForTesting == nil)
-                    ? MainActor.assumeIsolated { FeedbackFollowUpController.shared.hasPendingTerminationPersistence }
-                    : false
-                if fSaved && hasUnflushedFollowUp {
+                let usesRealPreferences = (Self.terminationPrefDetailedFlusherForTesting == nil
+                    && Self.terminationPrefFlusherForTesting == nil
+                    && Self.terminationNeedsFlushOverrideForTesting == nil)
+                let hasLatePreferences = usesRealPreferences
+                    && (AppearancePreference.shared.hasPendingPreferencePlistWrites
+                        || AppearancePreference.shared.hasPendingLocalPreferenceWrites)
+                if pResult.preferencesSaved && hasLatePreferences {
                     let remaining = deadlineMonotonic - ProcessInfo.processInfo.systemUptime
                     if remaining <= 0.02 {
-                        fSaved = false
-                        finishWithRecoveryCheck(finalFollowUpSaved: false)
+                        evaluateAndReply(finalPrefResult: AppearancePreference.SharedPreferenceFlushResult(
+                            preferencesSaved: false,
+                            historySaved: pResult.historySaved,
+                            historyUnreadableOnDisk: pResult.historyUnreadableOnDisk
+                        ))
                     } else {
-                        MainActor.assumeIsolated {
-                            FeedbackFollowUpController.shared.flushPendingPersistenceForTermination(
-                                timeout: remaining,
-                                thawOnFinish: false
-                            ) { lateOK in
-                                finishWithRecoveryCheck(finalFollowUpSaved: lateOK)
-                            }
+                        AppearancePreference.shared.flushSharedPreferencesDetailedAsync(timeout: remaining) { latePref in
+                            let stillDirty = AppearancePreference.shared.hasPendingPreferencePlistWrites
+                                || AppearancePreference.shared.hasPendingLocalPreferenceWrites
+                            evaluateAndReply(finalPrefResult: AppearancePreference.SharedPreferenceFlushResult(
+                                preferencesSaved: latePref.preferencesSaved && !stillDirty,
+                                historySaved: pResult.historySaved && latePref.historySaved,
+                                historyUnreadableOnDisk: latePref.historyUnreadableOnDisk
+                            ))
                         }
                     }
                     return
                 }
-                finishWithRecoveryCheck(finalFollowUpSaved: fSaved)
+                evaluateAndReply(finalPrefResult: pResult)
             }
         }
 
@@ -1089,7 +813,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateLater
         }
 
-        // Single outer deadline covering preferences, history, follow-up, AND telemetry opt-out writes (H10-03, H10-19).
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
         timer.schedule(deadline: .now() + max(0.05, timeout))
         timer.setEventHandler { finalizeDecision() }
@@ -1110,9 +833,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         if needsPrefFlush {
             if let detailedFlush = Self.terminationPrefDetailedFlusherForTesting {
-                detailedFlush(timeout) { res in
-                    completeSubtask { prefResult = res }
-                }
+                detailedFlush(timeout) { res in completeSubtask { prefResult = res } }
             } else if let legacyFlush = Self.terminationPrefFlusherForTesting {
                 legacyFlush(timeout) { ok in
                     completeSubtask {
@@ -1129,63 +850,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        if needsFollowUpFlush {
-            let flush = Self.terminationFollowUpFlusherForTesting ?? { t, cb in
-                MainActor.assumeIsolated {
-                    FeedbackFollowUpController.shared.flushPendingPersistenceForTermination(timeout: t, thawOnFinish: false, completion: cb)
-                }
-            }
-            flush(timeout) { ok in
-                completeSubtask { followUpSaved = ok }
-            }
-        }
         if needsTelemetryFlush {
             let flush = Self.terminationTelemetryFlusherForTesting ?? { t, cb in
                 UsageTelemetry.shared.flushPendingPreferenceWritesAsync(forBatchID: capturedTelemetryBatchID, timeout: t, completion: cb)
             }
-            flush(timeout) { ok in
-                completeSubtask { telemetrySaved = ok }
-            }
+            flush(timeout) { ok in completeSubtask { telemetrySaved = ok } }
         }
         if needsPublicationFlush {
             let flush = Self.terminationPublicationFlusherForTesting ?? { t, cb in
                 DestinationPublicationQueue.shared.flushPendingWritesAsync(timeout: t, completion: cb)
             }
-            flush(timeout) { ok in
-                completeSubtask { publicationSaved = ok }
-            }
+            flush(timeout) { ok in completeSubtask { publicationSaved = ok } }
         }
         if needsQuickLookRepairFlush {
             let flush = Self.terminationQuickLookRepairFlusherForTesting ?? { t, cb in
                 QuickLookRepairController.shared.waitForPendingRepairAsync(timeout: t, completion: cb)
             }
-            flush(timeout) { ok in
-                completeSubtask { qlRepairSaved = ok }
-            }
+            flush(timeout) { ok in completeSubtask { qlRepairSaved = ok } }
         }
         if needsErrorHistoryClearFlush {
             let flush = Self.terminationErrorHistoryClearFlusherForTesting ?? { t, cb in
                 ErrorFeedback.store.waitForPendingClearsAsync(timeout: t, completion: cb)
             }
-            flush(timeout) { ok in
-                completeSubtask { errorHistoryClearSaved = ok }
-            }
-        }
-        if needsMaterialSpillFlush {
-            let flush = Self.terminationMaterialSpillFlusherForTesting ?? { t, cb in
-                FeedbackMaterialWindow.waitForPendingSpillSavesAsync(forBatchID: capturedMaterialSpillBatchID, timeout: t, completion: cb)
-            }
-            flush(timeout) { ok in
-                completeSubtask { materialSpillSaved = ok }
-            }
-        }
-        if needsFailedSaveRecoveryFlush {
-            let flush = Self.terminationFailedSaveRecoveryFlusherForTesting ?? { t, cb in
-                GeneralFeedbackDraftStore.shared.waitForPendingRecoveryPersistenceDetailedAsync(timeout: t, completion: cb)
-            }
-            flush(timeout) { res in
-                completeSubtask { failedSaveRecoveryResult = res }
-            }
+            flush(timeout) { ok in completeSubtask { errorHistoryClearSaved = ok } }
         }
         if needsLocalStateFlush {
             let flush: (TimeInterval, @escaping (Bool) -> Void) -> Void = Self.terminationLocalStateFlusherForTesting ?? { t, cb in
@@ -1206,9 +893,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 TabMRUSwitching.waitForPendingPersistenceAsync(timeout: t, completion: done)
                 ReadingJourneyStore.shared.waitForPendingPersistenceAsync(timeout: t, completion: done)
             }
-            flush(timeout) { ok in
-                completeSubtask { localStateSaved = ok }
-            }
+            flush(timeout) { ok in completeSubtask { localStateSaved = ok } }
         }
         return .terminateLater
     }

@@ -19,14 +19,7 @@ final class Round37SharedAndQuickLookTests: XCTestCase {
         PrivateFileWriter.forceAtomicExchangeUnsupportedForTesting = false
         PrivateFileWriter.lastPreservedConflictURLForTesting = nil
         PrivateFileWriter.lstatRevisionProviderForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
-        ErrorFeedback.resetHostHandoffAttemptsForTesting()
         ErrorFeedback.alertPresenterForTesting = nil
         ErrorFeedback.alertDraftPresenterForTesting = nil
         UsageTelemetry.preferenceFailurePresenterForTesting = nil
@@ -48,14 +41,7 @@ final class Round37SharedAndQuickLookTests: XCTestCase {
         PrivateFileWriter.forceAtomicExchangeUnsupportedForTesting = false
         PrivateFileWriter.lastPreservedConflictURLForTesting = nil
         PrivateFileWriter.lstatRevisionProviderForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
-        ErrorFeedback.resetHostHandoffAttemptsForTesting()
         ErrorFeedback.alertPresenterForTesting = nil
         ErrorFeedback.alertDraftPresenterForTesting = nil
         UsageTelemetry.preferenceFailurePresenterForTesting = nil
@@ -541,60 +527,6 @@ final class Round37SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - QS-07 (P2): Restored report with missing custom diagnostics withholds uploaded receipt link/reference
 
-    @MainActor
-    func testQS07_RestoredUploadWithMissingCustomDiagnosticsWithholdsReceiptUntilRebuilt() throws {
-        let jobsDir = isolation.rootDirectory.appendingPathComponent("qs07-jobs", isDirectory: true)
-        let stageDir = isolation.rootDirectory.appendingPathComponent("qs07-stage", isDirectory: true)
-        try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = jobsDir
-        IncidentDraft.attachmentDirectoryOverride = stageDir
-
-        for visibility in ["public", "private"] {
-            let incident = ErrorIncident(kind: .renderer, source: .app, phase: .failed)
-            let draft = IncidentDraft(incident)
-            draft.notes = String(repeating: "Long note detail ", count: 50) // >600 chars
-            draft.includeDocument = true
-            draft.includeDiagnostics = true
-            draft.customDiagnostics = "EDITED_DIAGNOSTICS_SECRET_CONTENT"
-            draft.shareAttachment = (visibility == "public")
-            draft.materialContext = FeedbackMaterialContext(
-                document: "# Doc\n",
-                sample: nil,
-                originalURL: nil,
-                provenance: "test",
-                displayName: "qs07.md"
-            )
-            let zipURL = try draft.prepareDocumentAttachment()
-            let zipSHA = try XCTUnwrap(draft.attachmentZipSHA256)
-            let job = try FeedbackAttachmentJob.prepare(draft, zip: zipURL, expectedZipSHA256: zipSHA)
-            let zipBytes = try Data(contentsOf: job.zip)
-            let receipt = try makeReceipt(id: hexID(visibility == "public" ? "7" : "8"), zipBytes: zipBytes, visibility: visibility)
-
-            _ = try FeedbackAttachmentJob.updateMetadataCAS(incident: job.incident.id, expectedKey: job.key) { cur in
-                cur.receipt = receipt
-                cur.uploadState = .uploaded
-                return true
-            }
-
-            // Delete the custom diagnostics sidecar so restoration turns diagnostics off and flags review.
-            try FileManager.default.removeItem(at: job.diagnosticsFile)
-            let restoredJob = try XCTUnwrap(FeedbackAttachmentJob.load(job.incident.id))
-            let restored = restoredJob.draft()
-
-            XCTAssertTrue(restored.requiresDiagnosticsReview)
-            XCTAssertFalse(restored.includeDiagnostics)
-            XCTAssertEqual(restored.preparedAttachmentJobKey, job.key, "QS-07: Must retain job key for deletion")
-            XCTAssertNil(restored.uploadedAttachment, "QS-07: Must withhold public receipt URL on mismatched restored diagnostics")
-            XCTAssertNil(restored.uploadedAttachmentReference, "QS-07: Must withhold private receipt reference on mismatched restored diagnostics")
-            XCTAssertNil(restored.effectiveUploadedAttachmentURL)
-            XCTAssertNil(restored.effectiveUploadedAttachmentReference)
-            XCTAssertFalse(restored.finalReportText.contains(receipt.reference))
-            if let url = receipt.url {
-                XCTAssertFalse(restored.finalReportText.contains(url.absoluteString))
-            }
-        }
-    }
 
     // MARK: - QS-08 (P2): Usage preference failure captures cached preferences without blocking main thread
 
@@ -641,47 +573,6 @@ final class Round37SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - QS-09 (P3): Review controls prepare defaults early, keep empty cleared notes, and gate App version on diagnostics
 
-    @MainActor
-    func testQS09_AlertReviewControlsMatchDecodedURLInBothCheckboxStatesAndPreserveClearedEmptyNotes() throws {
-        let incident = ErrorIncident(
-            kind: .usageSettings,
-            source: .app,
-            environment: ["appVersion": "9.9.999"],
-            stage: "usage-disable"
-        )
-        let draft = IncidentDraft(incident)
-        let controls = IncidentFeedbackControls(draft: draft)
-
-        // Initial state (diagnostics ON): review preview and URL both include App version.
-        XCTAssertTrue(controls.previewedReviewReportForTesting().contains("9.9.999"))
-
-        // Turn diagnostics OFF: untouched auto-generated notes drop App version immediately.
-        controls.setIncludeDiagnosticsForTesting(false)
-        let previewOff = controls.previewedReviewReportForTesting()
-        XCTAssertFalse(previewOff.contains("9.9.999"), "QS-09: Disabling diagnostics must omit automatic App version from preview")
-        let urlOff = draft.incident.feedbackURL(
-            includeDiagnostics: draft.includeDiagnostics,
-            notes: draft.notes,
-            customDiagnostics: draft.customDiagnostics
-        )
-        let bodyOff = URLComponents(url: urlOff, resolvingAgainstBaseURL: false)?
-            .queryItems?.first(where: { $0.name == "body" })?.value ?? ""
-        XCTAssertFalse(bodyOff.contains("9.9.999"), "QS-09: Disabling diagnostics must omit automatic App version from decoded URL")
-
-        // User explicitly clears notes to "" in Review Feedback -> choosing Report must NOT re-inject defaults!
-        controls.applyReviewedNotesForTesting("")
-        draft.prepareDefaultContent()
-        XCTAssertEqual(draft.notes, "", "QS-09: Cleared reviewed notes must remain empty")
-        let urlEmpty = draft.incident.feedbackURL(
-            includeDiagnostics: false,
-            notes: draft.notes,
-            customDiagnostics: nil
-        )
-        let bodyEmpty = URLComponents(url: urlEmpty, resolvingAgainstBaseURL: false)?
-            .queryItems?.first(where: { $0.name == "body" })?.value ?? ""
-        XCTAssertFalse(bodyEmpty.contains("Observed problem:"))
-        XCTAssertFalse(bodyEmpty.contains("9.9.999"))
-    }
 
     // MARK: - QS-10 (P3): Failed second preview resets working truncation flag & read limit
 
@@ -724,45 +615,6 @@ final class Round37SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - QS-11 (P3): Quick Look fallback messages distinguish GitHub browser vs FluxMarkdown review across all 6 locales
 
-    @MainActor
-    func testQS11_FallbackMessagesDistinguishDirectGitHubVsHostReviewAcrossAllSixLocales() {
-        let transports: [ErrorFeedback.QuickLookFeedbackTransport] = [.directGitHub, .hostReview]
-        for lang in ["ar", "de", "en", "es", "fr", "zh-Hans"] {
-            LocalizationManager.bootstrapInProcess(initialPreference: lang)
-            var seenMessages = Set<String>()
-            for transport in transports {
-                for unconfirmed in [false, true] {
-                    let key = IncidentNotice.fallbackStatusKey(
-                        transport: transport,
-                        unconfirmed: unconfirmed,
-                        isQuickLookFallback: true
-                    )
-                    let localized = ErrorFeedback.text(key)
-                    XCTAssertFalse(localized.isEmpty)
-                    if lang != "en" {
-                        XCTAssertNotEqual(localized, key, "QS-11: Missing \(lang) translation for key: \(key)")
-                    }
-                    seenMessages.insert(localized)
-                }
-            }
-            XCTAssertEqual(seenMessages.count, 4, "QS-11: All 4 (transport x unconfirmed) outcomes must produce distinct localized copy in \(lang)")
-        }
-        LocalizationManager.bootstrapInProcess(initialPreference: "en")
-
-        // Verify IncidentReportWindow carries directGitHub unconfirmed copy (browser page, not report window).
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let draft = IncidentDraft(ErrorIncident(kind: .renderer, source: .quicklook, phase: .failed))
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        win.updateStatus(failed: true, unconfirmed: true, deliveryTransport: .directGitHub)
-        XCTAssertTrue(win.statusTextForTesting.contains("browser") || win.statusTextForTesting.contains("GitHub"))
-        XCTAssertFalse(win.statusTextForTesting.contains("report window"))
-
-        // And hostReview failure copy references FluxMarkdown review (not feedback page).
-        win.updateStatus(failed: true, unconfirmed: false, deliveryTransport: .hostReview)
-        XCTAssertTrue(win.statusTextForTesting.contains("FluxMarkdown"))
-        XCTAssertFalse(win.statusTextForTesting.contains("feedback page"))
-    }
 
     // MARK: - QS-12 (P3): Correcting plist value type ("18" -> 18) advances SharedPreferenceStore revision
 

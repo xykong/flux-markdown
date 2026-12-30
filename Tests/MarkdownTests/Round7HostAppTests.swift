@@ -351,212 +351,15 @@ final class Round7HostAppTests: XCTestCase {
 
     // MARK: - H7-11: FeedbackMaterialWindow blocks handoff while async resource validation is in flight
 
-    @MainActor
-    func testH7_11_FeedbackMaterialWindowBlocksHandoffDuringInFlightResourceValidation() throws {
-        let dir = try makeTempDir("h7-11")
-        let docURL = dir.appendingPathComponent("doc.md")
-        let resA = dir.appendingPathComponent("a.png")
-        let resB = dir.appendingPathComponent("b.png")
-        try "![a](a.png)\n![b](b.png)\n".write(to: docURL, atomically: true, encoding: .utf8)
-        try Data("A".utf8).write(to: resA)
-        try Data("B".utf8).write(to: resB)
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext(
-            document: "![a](a.png)\n![b](b.png)\n",
-            sample: "![a](a.png)\n",
-            originalURL: docURL,
-            provenance: "test",
-            displayName: "doc.md",
-            mode: "document"
-        )
-        draft.attachmentResources = [resA]
-
-        var handedOff: [IncidentDraft] = []
-        let win = FeedbackMaterialWindow(draft)
-        win.reportHandler = { handedOff.append($0) }
-        defer { win.window?.close() }
-
-        let entered = DispatchSemaphore(value: 0)
-        let gate = DispatchSemaphore(value: 0)
-        var validationResult: Bool?
-        win.applyResourceSelectionAsync([resB], validator: { _, _, _, _ in
-            entered.signal()
-            gate.wait()
-            return true
-        }, completion: { ok in
-            validationResult = ok
-        })
-        XCTAssertEqual(entered.wait(timeout: .now() + 2.0), .success)
-        XCTAssertTrue(win.isValidatingResources)
-
-        // Clicking Open Feedback Page while B is still validating MUST NOT hand off stale [resA]!
-        win.openPage()
-        XCTAssertTrue(handedOff.isEmpty, "openPage must be blocked while resource validation is in flight")
-
-        // Release validator -> now openPage hands off [resB]!
-        gate.signal()
-        spinMainRunLoop(until: { validationResult != nil && !win.isValidatingResources }, timeout: 2.0)
-        XCTAssertEqual(validationResult, true)
-        win.openPage()
-        XCTAssertEqual(handedOff.count, 1)
-        XCTAssertEqual(handedOff.first?.attachmentResources, [resB])
-    }
 
     // MARK: - H7-12: Cross-process flock contention never blocks the main thread
 
-    @MainActor
-    func testH7_12_SharedPreferenceAndFollowUpSavesDoNotBlockMainThreadUnderLockContention() async throws {
-        let dir = try makeTempDir("h7-12")
-
-        // 1. SharedPreferenceStore async save runs off main thread even while advisory lock is held
-        let plistURL = dir.appendingPathComponent("prefs.plist")
-        let lockURL = dir.appendingPathComponent(".prefs.plist.lock")
-        let lockFD = lockURL.withUnsafeFileSystemRepresentation { Darwin.open($0!, O_CREAT | O_RDWR, 0o600) }
-        XCTAssertGreaterThanOrEqual(lockFD, 0)
-        XCTAssertEqual(flock(lockFD, LOCK_EX), 0)
-
-        let store = SharedPreferenceStore(fileURL: plistURL)
-        store.set("dark", forKey: "preferredAppearanceMode")
-
-        var syncCompleted = false
-        store.synchronizeAsync { saved in
-            XCTAssertTrue(saved)
-            syncCompleted = true
-        }
-        // Main-queue heartbeat MUST run immediately while lockFD is still held!
-        var heartbeatRan = false
-        DispatchQueue.main.async { heartbeatRan = true }
-        await waitAsync(until: { heartbeatRan }, timeout: 1.0)
-        XCTAssertTrue(heartbeatRan, "Main thread must stay responsive while SharedPreferenceStore awaits flock")
-        XCTAssertFalse(syncCompleted, "Save should still be waiting on the held flock")
-
-        // Release lock -> background save finishes cleanly
-        _ = flock(lockFD, LOCK_UN)
-        Darwin.close(lockFD)
-        await waitAsync(until: { syncCompleted }, timeout: 2.0)
-        XCTAssertTrue(syncCompleted)
-
-        // 2. FeedbackFollowUpController register() does NOT block @MainActor while lock is held!
-        let followUpFile = dir.appendingPathComponent("follow-up.json")
-        let fuLock = dir.appendingPathComponent(".follow-up.json.lock")
-        let fuFD = fuLock.withUnsafeFileSystemRepresentation { Darwin.open($0!, O_CREAT | O_RDWR, 0o600) }
-        XCTAssertGreaterThanOrEqual(fuFD, 0)
-        XCTAssertEqual(flock(fuFD, LOCK_EX), 0)
-
-        let mockCfg = URLSessionConfiguration.ephemeral
-        mockCfg.protocolClasses = [R7GitHubMockProtocol.self]
-        let mockSession = URLSession(configuration: mockCfg)
-        defer { mockSession.invalidateAndCancel() }
-        R7GitHubMockProtocol.handler = { _ in (200, Data("[]".utf8)) }
-
-        let ctrl = FeedbackFollowUpController(file: followUpFile, session: mockSession, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
-        ctrl.enable(false)
-        // Re-enable only persistence path via untrack/register without real network (B9-41)
-        ctrl.enable(true)
-        let inc = ErrorIncident(kind: .renderer, source: .app)
-        ctrl.register(inc)
-
-        var fuHeartbeat = false
-        DispatchQueue.main.async { fuHeartbeat = true }
-        await waitAsync(until: { fuHeartbeat }, timeout: 1.0)
-        XCTAssertTrue(fuHeartbeat, "Main thread must stay responsive while FeedbackFollowUpController awaits flock")
-
-        _ = flock(fuFD, LOCK_UN)
-        Darwin.close(fuFD)
-        ctrl.enable(false)
-        await ctrl.waitForPersistenceForTesting()
-        let savedState = try XCTUnwrap(try FeedbackFollowUpState.loadIfPresent(from: followUpFile))
-        XCTAssertTrue(savedState.reports.contains(where: { $0.incident == inc.id }))
-    }
 
     // MARK: - H7-13: Reply refresh keeps missing-author comments and refuses to advance cursor past malformed rows
 
-    @MainActor
-    func testH7_13_ReplyRefreshPreservesUnknownAuthorAndDoesNotAdvancePastMalformedRow() async throws {
-        R7GitHubMockProtocol.reset()
-        let dir = try makeTempDir("h7-13")
-        let file = dir.appendingPathComponent("fu-h713.json")
-        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        let incidentID = UUID()
-
-        var seed = FeedbackFollowUpState()
-        seed.register(incident: incidentID, date: t0)
-        try seed.associate(
-            incident: incidentID,
-            candidates: [FeedbackIssue(number: 42, title: "Test", body: "", author: "reporter", createdAt: t0)],
-            manual: true
-        )
-        try seed.save(to: file)
-
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [R7GitHubMockProtocol.self]
-        let session = URLSession(configuration: config)
-        let ctrl = FeedbackFollowUpController(file: file, session: session, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
-
-        // Pass 1: Row 1 has invalid missing id (malformed!) at 10:00, Row 2 is valid at 10:05 ->
-        // Page MUST fail atomically without advancing lastReplyDate to 10:05!
-        let malformedJSON = """
-        [
-          {"user": {"login": "dev"}, "body": "corrupt missing id", "created_at": "2023-11-15T10:00:00Z"},
-          {"id": 102, "user": {"login": "dev"}, "body": "later reply", "created_at": "2023-11-15T10:05:00Z"}
-        ]
-        """
-        R7GitHubMockProtocol.handler = { _ in (200, Data(malformedJSON.utf8)) }
-        ctrl.refresh(force: true)
-        await waitAsync(until: { !ctrl.status.isEmpty }, timeout: 3.0)
-        XCTAssertNil(ctrl.state.reports.first?.lastReplyDate, "Malformed row must fail page atomically instead of advancing cursor past it")
-        XCTAssertTrue(ctrl.state.unread.isEmpty)
-
-        // Pass 2: Comment with null user (ghost/deleted GitHub account) -> kept with localized Unknown author label!
-        let ghostJSON = """
-        [
-          {"id": 101, "user": null, "body": "deleted user comment", "created_at": "2023-11-15T10:00:00Z"},
-          {"id": 102, "user": {"login": "dev"}, "body": "later reply", "created_at": "2023-11-15T10:05:00Z"}
-        ]
-        """
-        R7GitHubMockProtocol.handler = { _ in (200, Data(ghostJSON.utf8)) }
-        let ctrl2 = FeedbackFollowUpController(file: file, session: session, defaults: makeIsolatedDefaults(), attachmentJobsProvider: { [] })
-        ctrl2.refresh(force: true)
-        await waitAsync(until: { ctrl2.state.unread.count == 2 }, timeout: 3.0)
-        await ctrl2.waitForPersistenceForTesting()
-        XCTAssertEqual(ctrl2.state.unread.count, 2)
-        XCTAssertEqual(ctrl2.state.unread.first?.reply.author, "")
-        XCTAssertEqual(ctrl2.state.unread.first?.reply.displayAuthor, ErrorFeedback.text("Unknown author"))
-        session.invalidateAndCancel()
-    }
 
     // MARK: - H7-15: Clearing settings history preserves manually edited diagnostic text
 
-    @MainActor
-    func testH7_15_ClearSettingsHistoryPreservesManualDiagnosticEdits() {
-        let store = GeneralFeedbackDraftStore()
-        store.applyGeneratedDiagnostics("## Generated v1")
-        store.diagnostics = "## Generated v1\nMy manual diagnostic note!"
-        XCTAssertTrue(store.hasUserEditedDiagnostics)
-
-        // 1. Failure: MUST preserve edited text and never call regenerate!
-        var regenerated = false
-        store.applyClearSettingsHistoryResult(cleared: false) { regenerated = true }
-        XCTAssertFalse(regenerated)
-        XCTAssertTrue(store.diagnostics.contains("My manual diagnostic note!"))
-
-        // 2. Success with manual edit: MUST preserve edited text and explain it was preserved!
-        store.applyClearSettingsHistoryResult(cleared: true) { regenerated = true }
-        XCTAssertFalse(regenerated)
-        XCTAssertTrue(store.diagnostics.contains("My manual diagnostic note!"))
-
-        // 3. Success WITHOUT manual edit: regenerates cleanly!
-        store.applyGeneratedDiagnostics("## Generated v2")
-        XCTAssertFalse(store.hasUserEditedDiagnostics)
-        store.applyClearSettingsHistoryResult(cleared: true) {
-            regenerated = true
-            store.applyGeneratedDiagnostics("## Cleared")
-        }
-        XCTAssertTrue(regenerated)
-        XCTAssertEqual(store.diagnostics, "## Cleared")
-    }
 
     // MARK: - H7-19 & H7-20: Telemetry availability distinction & disclosure matches payload fields
 
@@ -630,30 +433,6 @@ final class Round7HostAppTests: XCTestCase {
 
     // MARK: - H7-24: Clearing conflict with nil primary link and linking new Issue clears conflict
 
-    func testH7_24_NilPrimaryConflictCanBeDismissedOrClearedOnNewLink() throws {
-        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        let idA = UUID()
-        let idB = UUID()
-
-        var disk = FeedbackFollowUpState()
-        disk.register(incident: idA, date: t0)
-        try disk.associate(incident: idA, candidates: [FeedbackIssue(number: 21, title: "Owned", body: "", author: "u", createdAt: t0)], manual: true)
-
-        var session = FeedbackFollowUpState()
-        session.register(incident: idB, date: t0)
-        try session.associate(incident: idB, candidates: [FeedbackIssue(number: 21, title: "Dup", body: "", author: "u", createdAt: t0)], manual: true)
-
-        session.mergeRecoveredDiskHistory(disk)
-        let reportB = try XCTUnwrap(session.reports.first(where: { $0.incident == idB }))
-        XCTAssertNil(reportB.issue)
-        XCTAssertEqual(reportB.conflictingIssue?.number, 21)
-
-        // Linking a valid different Issue #22 clears the obsolete conflict #21!
-        try session.associate(incident: idB, candidates: [FeedbackIssue(number: 22, title: "New", body: "", author: "u", createdAt: t0)], manual: true)
-        let afterLink = try XCTUnwrap(session.reports.first(where: { $0.incident == idB }))
-        XCTAssertEqual(afterLink.issue?.number, 22)
-        XCTAssertNil(afterLink.conflictingIssue)
-    }
 
     // MARK: - H7-25 & H7-26 & H17-45: Runtime batch-open failure summary & independent Settings accessibility selection
 
@@ -759,33 +538,4 @@ final class Round7HostAppTests: XCTestCase {
 
     // MARK: - H7-27: Secondary browser/clipboard fallback alerts include shared feedback disclosure & controls
 
-    @MainActor
-    func testH7_27_SecondaryFallbackAlertsIncludeFeedbackControlsAndHonorDiagnosticsExclusion() {
-        var inspectedAlert: NSAlert?
-        var reportedDraft: IncidentDraft?
-        FeedbackWindowController.shared.showFeatureFallback(
-            copyWriter: { _ in false },
-            presentAlert: { alert in
-                inspectedAlert = alert
-                // Verify accessory contains IncidentFeedbackControls!
-                let hasControls = (alert.accessoryView?.subviews.contains { $0 is IncidentFeedbackControls }) == true
-                XCTAssertTrue(hasControls, "Secondary browser fallback alert must include IncidentFeedbackControls")
-                // Toggle off "Include diagnostics" inside the accessory before clicking Report This Problem!
-                if let controls = alert.accessoryView?.subviews.first(where: { $0 is IncidentFeedbackControls }) as? IncidentFeedbackControls {
-                    for sub in controls.arrangedSubviews {
-                        if let btn = sub as? NSButton, btn.title == ErrorFeedback.text("Include diagnostics") {
-                            btn.performClick(nil)
-                        }
-                    }
-                }
-                return .alertSecondButtonReturn // Report This Problem
-            },
-            reportIncident: { draft in
-                reportedDraft = draft
-            }
-        )
-        XCTAssertNotNil(inspectedAlert)
-        XCTAssertNotNil(reportedDraft)
-        XCTAssertEqual(reportedDraft?.includeDiagnostics, false, "Diagnostics opt-out on secondary fallback alert must be honored on the shared draft")
-    }
 }

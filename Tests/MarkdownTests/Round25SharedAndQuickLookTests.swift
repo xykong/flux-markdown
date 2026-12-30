@@ -12,21 +12,9 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r25-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
         SafePasteboard.writerOverride = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: PreviewViewController.self) }
@@ -38,21 +26,9 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
             win.close()
         }
         openedWindows.removeAll()
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
         SafePasteboard.writerOverride = nil
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
@@ -177,146 +153,6 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q25-02 (P2): Paused Follow appends preserve active feedback source & image authorizations until commit
 
-    @MainActor
-    func testQ25_02_PausedAppendPreservesLiveFeedbackSourceAndImagesUntilCommit() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let doc = isolation.rootDirectory.appendingPathComponent("q25-02.md")
-        let img = isolation.rootDirectory.appendingPathComponent("pic.png")
-        try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).write(to: img)
-        let initialText = "# Live Page\n\n![pic](pic.png)\n\nInitial line\n"
-        try initialText.write(to: doc, atomically: true, encoding: .utf8)
-
-        let vc = makeIsolatedPreviewController()
-        defer { vc.viewWillDisappear() }
-        vc.currentURL = doc
-        vc.setPreviewModeForTesting(.expanded)
-        vc.setWebViewLoadedForTesting(true)
-        vc.asyncScriptRunnerForTesting = { _, done in
-            done(.success(["status": ["status": "completed"]]))
-        }
-        vc.evalScriptRunnerForTesting = { script, done in
-            if script.contains("quickLookFollowStatus") {
-                done(["active": true, "paused": false, "selected": false, "copying": false], nil)
-            } else {
-                done(nil, nil)
-            }
-        }
-        vc.setPendingMarkdownForTesting(initialText)
-        let initialDone = expectation(description: "initial commit")
-        vc.triggerPreviewRenderForTesting { outcome in
-            XCTAssertEqual(outcome, .succeeded)
-            initialDone.fulfill()
-        }
-        wait(for: [initialDone], timeout: 3.0)
-        let initialImgGen = vc.activeImageResourceGenerationForTesting
-        let initialScope = vc.currentFeedbackScopeForTesting
-
-        // Enable Follow and wait for its initial tail render to finish before appending.
-        var followInitRenderCount = 0
-        vc.asyncScriptRunnerForTesting = { _, done in
-            followInitRenderCount += 1
-            done(.success(["status": ["status": "completed"]]))
-        }
-        vc.startFollowingForTesting()
-        XCTAssertTrue(waitUntil { followInitRenderCount >= 1 && !vc.hasActiveRenderOwnerForTesting && vc.isFollowEnabledForTesting })
-        let initialImgGenAfterFollow = vc.activeImageResourceGenerationForTesting
-        let scopeAfterFollow = vc.currentFeedbackScopeForTesting
-
-        // Append an unseen sentinel line while holding image analysis, then return pausedWhileWaiting.
-        let appendedSentinel = "UNSEEN_Q25_02_SENTINEL"
-        let updatedText = initialText + appendedSentinel + "\n"
-        try updatedText.write(to: doc, atomically: true, encoding: .utf8)
-
-        let analysisLock = NSLock()
-        var analysisEnteredFlag = false
-        let releaseAnalysis = DispatchSemaphore(value: 0)
-        vc.beforeImageAnalysisCompleteForTesting = {
-            analysisLock.lock()
-            analysisEnteredFlag = true
-            analysisLock.unlock()
-            _ = releaseAnalysis.wait(timeout: .now() + 3.0)
-        }
-        var pausedSubmitted = false
-        vc.asyncScriptRunnerForTesting = { _, done in
-            pausedSubmitted = true
-            done(.success(["result": ["pausedWhileWaiting": true], "status": ["status": "completed"]]))
-        }
-
-        vc.triggerFollowPollTickForTesting()
-        XCTAssertTrue(waitUntil {
-            analysisLock.lock()
-            defer { analysisLock.unlock() }
-            return analysisEnteredFlag
-        })
-        releaseAnalysis.signal()
-        XCTAssertTrue(waitUntil { pausedSubmitted && vc.isFollowPausedForTesting })
-        vc.beforeImageAnalysisCompleteForTesting = nil
-
-        // Trigger a copy-block failure incident on the retained page via the renderer feedback bridge
-        // and inspect the captured document in the review transfer.
-        var interceptedTransfer: IncidentDocumentTransfer?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, done in
-            if transport == .hostDocumentReview {
-                interceptedTransfer = IncidentDocumentTransfer.decode(data)
-            }
-            done(.confirmed)
-        }
-        ErrorFeedback.confirmPrepareMaterialsForTesting = { true }
-        vc.handleErrorFeedbackForTesting([
-            "action": "record",
-            "kind": "copy",
-            "reason": "operationFailed",
-            "generation": scopeAfterFollow,
-            "id": "1",
-        ])
-        vc.handleErrorFeedbackForTesting([
-            "action": "inspect",
-            "kind": "copy",
-            "reason": "operationFailed",
-            "generation": scopeAfterFollow,
-            "id": "1",
-        ])
-        XCTAssertTrue(waitUntil { interceptedTransfer != nil })
-        XCTAssertFalse(
-            try XCTUnwrap(interceptedTransfer).document.contains(appendedSentinel),
-            "Paused append must NOT pollute the retained page's captured feedback source"
-        )
-        XCTAssertEqual(
-            vc.activeImageResourceGenerationForTesting,
-            initialImgGenAfterFollow,
-            "Paused append must preserve the retained page's image resource generation"
-        )
-
-        // Now commit the append cleanly and verify a subsequent incident DOES include the sentinel.
-        interceptedTransfer = nil
-        var committedAppendCount = 0
-        vc.asyncScriptRunnerForTesting = { _, done in
-            committedAppendCount += 1
-            done(.success(["status": ["status": "completed"]]))
-        }
-        vc.resumeFollowingForTesting()
-        XCTAssertTrue(waitUntil { committedAppendCount >= 1 && !vc.hasActiveRenderOwnerForTesting && vc.pendingMarkdownForTesting?.contains(appendedSentinel) == true && !vc.isFollowPausedForTesting })
-        let committedScope = vc.currentFeedbackScopeForTesting
-        vc.handleErrorFeedbackForTesting([
-            "action": "record",
-            "kind": "copy",
-            "reason": "operationFailed",
-            "generation": committedScope,
-            "id": "2",
-        ])
-        vc.handleErrorFeedbackForTesting([
-            "action": "inspect",
-            "kind": "copy",
-            "reason": "operationFailed",
-            "generation": committedScope,
-            "id": "2",
-        ])
-        XCTAssertTrue(waitUntil { interceptedTransfer != nil })
-        XCTAssertTrue(
-            try XCTUnwrap(interceptedTransfer).document.contains(appendedSentinel),
-            "Committed append must update the live feedback source to include the sentinel"
-        )
-    }
 
     // MARK: - Q25-03 (P2): First render reconciles preference refresh completing mid-analysis
 
@@ -631,79 +467,6 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q25-07 (P2): Quick Look report window shows selectable finalReportText and never recommends hidden Save
 
-    @MainActor
-    func testQ25_07_QuickLookReportWindowShowsSelectableFinalReportAndNoHiddenSave() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let incident = ErrorFeedback.capture(.renderer, reason: .operationFailed, stage: "q25-07")
-        let draft = IncidentDraft(incident)
-        let window = IncidentReportWindow(draft: draft)
-        openedWindows.append(window)
-
-        XCTAssertTrue(window.isSaveReportHiddenForTesting, "Save Report button must be hidden in Quick Look fallback")
-
-        // 1. Host materials failure & unconfirmed timeout must NOT recommend saving across all 6 locales.
-        let forbiddenSaveSubstrings: [String: [String]] = [
-            "en": ["save this report", "Save Report", "or save"],
-            "zh-Hans": ["保存"],
-            "de": ["speichern", "Bericht sichern"],
-            "fr": ["enregistrer", "Enregistrer", "enregistrez"],
-            "es": ["guardar", "Guardar", "guarda"],
-            "ar": ["احفظ", "حفظ"],
-        ]
-        for (lang, forbidden) in forbiddenSaveSubstrings {
-            LocalizationManager.apply(languageCode: lang)
-            for outcome in [SearchLaunchOutcome.failed, .unconfirmedTimeout] {
-                window.updateStatus(
-                    failed: nil,
-                    hostHandoffFailure: .init(action: .hostMaterials, outcome: outcome)
-                )
-                let msg = window.statusTextForTesting
-                for word in forbidden {
-                    XCTAssertFalse(
-                        msg.localizedCaseInsensitiveContains(word),
-                        "Quick Look hostMaterials (\(outcome)) in \(lang) must not mention hidden Save: \(msg)"
-                    )
-                }
-            }
-        }
-        LocalizationManager.apply(languageCode: "en")
-
-        // 2. Enter distinctive notes, toggle diagnostics OFF, and fail Copy Report.
-        window.copyToPasteboard = { _ in false }
-        let distinctiveNote = "UNIQUE_USER_NOTES_Q25_07_MARKER"
-        window.simulateNotesEditForTesting(distinctiveNote)
-        window.setIncludeDiagnosticsForTesting(false)
-        let expectedOff = draft.finalReportText
-        XCTAssertTrue(expectedOff.contains(distinctiveNote))
-
-        window.clickCopyReportForTesting()
-        XCTAssertFalse(window.isManualCopyFallbackHiddenForTesting)
-        XCTAssertTrue(window.isTechnicalHiddenForTesting, "Technical diagnostics panel must stay closed when diagnostics are excluded")
-        XCTAssertEqual(window.manualCopyTextForTesting, expectedOff, "Selectable fallback must equal finalReportText with diagnostics OFF")
-        XCTAssertEqual(window.notesTextForTesting, distinctiveNote, "Edited notes must survive Copy failure")
-        XCTAssertFalse(window.statusTextForTesting.localizedCaseInsensitiveContains("save"))
-
-        // 3. Toggle diagnostics ON and retry failed Copy Report -> selectable fallback updates to include diagnostics + notes.
-        window.setIncludeDiagnosticsForTesting(true)
-        let expectedOn = draft.finalReportText
-        window.clickCopyReportForTesting()
-        XCTAssertEqual(window.manualCopyTextForTesting, expectedOn, "Selectable fallback must equal finalReportText with diagnostics ON")
-        XCTAssertTrue(window.manualCopyTextForTesting.contains(distinctiveNote))
-        XCTAssertTrue(window.manualCopyTextForTesting.contains(draft.diagnosticsText))
-
-        // 4. Copy failure status across all 6 locales must never recommend saving.
-        for (lang, forbidden) in forbiddenSaveSubstrings {
-            LocalizationManager.apply(languageCode: lang)
-            window.clickCopyReportForTesting()
-            let msg = window.statusTextForTesting
-            for word in forbidden {
-                XCTAssertFalse(
-                    msg.localizedCaseInsensitiveContains(word),
-                    "Quick Look copy failure in \(lang) must not recommend hidden Save: \(msg)"
-                )
-            }
-        }
-    }
 
     // MARK: - Q25-08 (P3): Rejected Follow tail update restores source line offset and unknown flag
 
@@ -856,107 +619,9 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q25-10 (P3): Changing attachment visibility during verify clears Preparing state
 
-    @MainActor
-    func testQ25_10_ToggleSharingDuringVerifyClearsBusyStatusAndRequiresFreshSubmit() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        let incident = ErrorFeedback.capture(.renderer, reason: .operationFailed, stage: "q25-10")
-        let draft = IncidentDraft(incident)
-        let doc = isolation.rootDirectory.appendingPathComponent("q25-10.md")
-        try "# Attachment test\n".write(to: doc, atomically: true, encoding: .utf8)
-        draft.materialContext = .captured(document: "# Attachment test\n", url: doc, first: nil, last: nil)
-        draft.includeDocument = true
-        draft.shareAttachment = false
-
-        let window = IncidentReportWindow(draft: draft)
-        openedWindows.append(window)
-        window.metadataInspectorForTesting = { _ in .absent }
-
-        // Wait for local ZIP preparation to finish.
-        XCTAssertTrue(waitUntil { !window.isPreparingForTesting && window.isRevealEnabledForTesting && window.isSubmitEnabledForTesting })
-
-        var uploadStarts = 0
-        window.onUploadStartForTesting = { uploadStarts += 1 }
-
-        let verifyEntered = DispatchSemaphore(value: 0)
-        let releaseVerify = DispatchSemaphore(value: 0)
-        var verifyCompleted = false
-        window.beforeVerifyCompleteForTesting = {
-            verifyEntered.signal()
-            _ = releaseVerify.wait(timeout: .now() + 3.0)
-        }
-        window.onVerifyMainPathCompletedForTesting = {
-            verifyCompleted = true
-        }
-
-        // Start Submit -> enters pre-upload verification.
-        window.clickSubmitForTesting()
-        XCTAssertEqual(verifyEntered.wait(timeout: .now() + 3.0), .success)
-        XCTAssertFalse(window.isSubmitEnabledForTesting)
-
-        // Toggle sharing visibility while verification is held, then release verification.
-        window.setShareAttachmentForTesting(true)
-        releaseVerify.signal()
-        XCTAssertTrue(waitUntil { verifyCompleted })
-
-        XCTAssertEqual(uploadStarts, 0, "Changing sharing visibility during verification must not auto-upload")
-        XCTAssertTrue(window.isSubmitEnabledForTesting)
-        XCTAssertTrue(window.isRevealEnabledForTesting)
-        XCTAssertTrue(window.shareAttachmentStateForTesting)
-        XCTAssertFalse(window.statusTextForTesting.contains("Preparing"), "Status must not stay stuck on Preparing: \(window.statusTextForTesting)")
-        XCTAssertFalse(window.attachmentInfoTextForTesting.contains("Preparing"), "Attachment info must not stay stuck on Preparing: \(window.attachmentInfoTextForTesting)")
-
-        // Fresh submit starts upload with the new visibility (`shareAttachment == true`).
-        window.beforeVerifyCompleteForTesting = nil
-        window.clickSubmitForTesting()
-        XCTAssertTrue(waitUntil { uploadStarts == 1 })
-        XCTAssertTrue(draft.shareAttachment)
-    }
 
     // MARK: - Q25-11 (P3): Oversized Quick Look notes show size remedy without claiming browser failure
 
-    @MainActor
-    func testQ25_11_QuickLookOversizedNotesShowsSizeRemedyWithoutBrowserFailure() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let incident = ErrorFeedback.capture(.renderer, reason: .operationFailed, stage: "q25-11")
-        let draft = IncidentDraft(incident)
-        let window = IncidentReportWindow(draft: draft)
-        openedWindows.append(window)
-
-        var dispatchedCount = 0
-        window.openFeedback = { _ in dispatchedCount += 1 }
-
-        // 1. 8,001 ASCII bytes
-        let asciiTooLong = String(repeating: "a", count: 8001)
-        window.simulateNotesEditForTesting(asciiTooLong)
-        window.clickSubmitForTesting()
-        XCTAssertEqual(dispatchedCount, 0)
-        XCTAssertEqual(window.notesTextForTesting, asciiTooLong, "Full draft notes must survive local limit validation")
-        XCTAssertTrue(window.statusTextForTesting.contains("8,000"), "Must surface size-specific remedy: \(window.statusTextForTesting)")
-        XCTAssertFalse(window.statusTextForTesting.contains("could not be opened"), "Must not misreport as browser failure")
-        XCTAssertFalse(window.isFailureActionsHiddenForTesting, "Copy Report must remain reachable")
-
-        // 2. 2,667 three-byte UTF-8 characters (8,001 bytes, only 2,667 characters)
-        let utf8TooLong = String(repeating: "中", count: 2667)
-        XCTAssertEqual(utf8TooLong.utf8.count, 8001)
-        window.simulateNotesEditForTesting(utf8TooLong)
-        window.clickSubmitForTesting()
-        XCTAssertEqual(dispatchedCount, 0)
-        XCTAssertEqual(window.notesTextForTesting, utf8TooLong)
-        XCTAssertTrue(window.statusTextForTesting.contains("8,000"))
-
-        // 3. Total-envelope overflow (> 16,384 JSON bytes even with notes <= 8,000 bytes via JSON escaping of control chars)
-        let escapedTooLarge = String(repeating: "\u{0001}", count: 3500) // 3,500 UTF-8 bytes -> 21,000+ JSON bytes (\u0001)
-        XCTAssertLessThanOrEqual(escapedTooLarge.utf8.count, 8000)
-        window.simulateNotesEditForTesting(escapedTooLarge)
-        window.clickSubmitForTesting()
-        XCTAssertEqual(dispatchedCount, 0, "Total JSON envelope > 16,384 bytes must be rejected with size guidance")
-        XCTAssertTrue(window.statusTextForTesting.contains("16 KB"), "Expected 16 KB handoff size guidance, got: \(window.statusTextForTesting)")
-
-        // 4. Shortening note into accepted range dispatches exactly once.
-        window.simulateNotesEditForTesting("Short valid description")
-        window.clickSubmitForTesting()
-        XCTAssertEqual(dispatchedCount, 1)
-    }
 
     // MARK: - Q25-12 (P3): Full reply-tracking directory allows retry for an existing incident
 

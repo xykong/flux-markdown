@@ -12,13 +12,11 @@ final class Round45SharedAndQuickLookTests: XCTestCase {
         isolation = try TestEnvironmentIsolationGuard(label: "r45-shared")
         PrivateFileWriter.forceCrossVolumePreservedCopyForTesting = false
         PrivateFileWriter.onPreservedCrossVolumeChunkCopiedForTesting = nil
-        IncidentDraft.afterRetireLeafBeforeParentCleanupForTesting = nil
     }
 
     override func tearDown() {
         PrivateFileWriter.forceCrossVolumePreservedCopyForTesting = false
         PrivateFileWriter.onPreservedCrossVolumeChunkCopiedForTesting = nil
-        IncidentDraft.afterRetireLeafBeforeParentCleanupForTesting = nil
         isolation?.tearDown()
         isolation = nil
         super.tearDown()
@@ -112,61 +110,6 @@ final class Round45SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-02 (P1): Cancelling attachment preparation before commit resumes immediately and unblocks revoke
 
-    func testF02_CancellingAttachmentPrepareResumesImmediatelyAndUnblocksRevoke() async throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("f02-attach", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let zipURL = dir.appendingPathComponent("repro.zip")
-        let zipData = Data("PK\u{03}\u{04}dummy-zip-bytes".utf8)
-        try zipData.write(to: zipURL)
-        let zipSHA = FeedbackAttachmentClient.digest(zipData)
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        let coordinator = FeedbackAttachmentCoordinator()
-        let revGen = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incident.id)
-
-        let workerEntered = DispatchSemaphore(value: 0)
-        let releaseWorker = DispatchSemaphore(value: 0)
-        defer { releaseWorker.signal() }
-
-        let prepTask = Task {
-            try await coordinator.prepare(
-                draft,
-                zip: zipURL,
-                expectedZipSHA256: zipSHA,
-                expectedRevocationGeneration: revGen,
-                timeout: 15.0,
-                onWorkerThread: { _ in
-                    workerEntered.signal()
-                    _ = releaseWorker.wait(timeout: .now() + 10.0)
-                }
-            )
-        }
-
-        XCTAssertEqual(workerEntered.wait(timeout: .now() + 3.0), .success)
-        prepTask.cancel()
-
-        // Preparation MUST settle immediately with CancellationError while the worker is still held!
-        let cancelStart = Date()
-        do {
-            _ = try await prepTask.value
-            XCTFail("F-02: Cancelled preparation must throw CancellationError")
-        } catch is CancellationError {
-            XCTAssertLessThan(Date().timeIntervalSince(cancelStart), 2.0, "F-02: Cancelled prepare must not wait for 15s timeout or stalled worker")
-        }
-
-        // Revoke for the SAME incident MUST proceed promptly while the old worker is still blocked!
-        let client = FeedbackAttachmentClient(configuration: .ephemeral)
-        let revokeStart = Date()
-        let revokeOutcome = try await coordinator.revoke(incident: incident.id, client: client)
-        XCTAssertLessThan(Date().timeIntervalSince(revokeStart), 2.0, "F-02: Revoke must acquire incident immediately after cancelled prepare releases queue")
-        XCTAssertEqual(revokeOutcome, .notFound)
-
-        // Releasing the stalled worker afterwards must neither crash/double-resume nor commit a job.
-        releaseWorker.signal()
-        try await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertNil(try FeedbackAttachmentJob.loadMetadataIfPresent(incident.id))
-    }
 
     // MARK: - F-03 (P2): Suppressed deferred refresh skips repeated reads while selected and stays silent after dismissal
 
@@ -454,75 +397,6 @@ final class Round45SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-07 (P2): Deferred history loads do not block main thread and merge intervening records
 
-    func testF07_DeferredHistoryLoadsDoNotBlockMainThreadAndMergeInterveningRecords() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("f07-hist", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        // 1. ErrorIncidentStore deferred initial load
-        let incFile = dir.appendingPathComponent("error-incidents.json")
-        let oldIncident = ErrorIncident(kind: .renderer, source: .app)
-        try JSONEncoder().encode([oldIncident]).write(to: incFile)
-
-        let incReadEntered = DispatchSemaphore(value: 0)
-        let releaseIncRead = DispatchSemaphore(value: 0)
-        defer { releaseIncRead.signal() }
-        var incLoaded = false
-
-        let initStart = Date()
-        let incStore = ErrorIncidentStore(
-            fileURL: incFile,
-            asyncPersistence: true,
-            deferInitialDiskLoad: true,
-            initialDiskReaderForTesting: { url in
-                incReadEntered.signal()
-                _ = releaseIncRead.wait(timeout: .now() + 5.0)
-                return try Data(contentsOf: url)
-            },
-            onDeferredLoadComplete: { incLoaded = true }
-        )
-        XCTAssertLessThan(Date().timeIntervalSince(initStart), 0.5, "F-07: ErrorIncidentStore init must not block main thread")
-        XCTAssertEqual(incReadEntered.wait(timeout: .now() + 2.0), .success)
-
-        // Record a new incident while initial disk read is still blocked.
-        let liveIncident = ErrorIncident(kind: .fileSave, source: .app)
-        incStore.record(liveIncident)
-        releaseIncRead.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { incLoaded })
-        let allIDs = Set(incStore.incidents.map(\.id))
-        XCTAssertTrue(allIDs.contains(oldIncident.id), "F-07: Loaded disk incident must be present after deferred load")
-        XCTAssertTrue(allIDs.contains(liveIncident.id), "F-07: Intervening recorded incident must survive deferred load merge")
-
-        // 2. SettingsHistoryStore deferred initial load
-        let setFile = dir.appendingPathComponent("settings-history.json")
-        let seedStore = SettingsHistoryStore(fileURL: setFile, appVersion: "1.0.0")
-        seedStore.record(key: "preferredAppearanceMode", oldValue: "system", newValue: "light", source: .settings)
-        seedStore.flush()
-
-        let setReadEntered = DispatchSemaphore(value: 0)
-        let releaseSetRead = DispatchSemaphore(value: 0)
-        defer { releaseSetRead.signal() }
-        var setLoaded = false
-
-        let setStart = Date()
-        let histStore = SettingsHistoryStore(
-            fileURL: setFile,
-            appVersion: "1.0.0",
-            deferInitialDiskLoad: true,
-            initialDiskReaderForTesting: { url in
-                setReadEntered.signal()
-                _ = releaseSetRead.wait(timeout: .now() + 5.0)
-                return try Data(contentsOf: url)
-            },
-            onDeferredLoadComplete: { setLoaded = true }
-        )
-        XCTAssertLessThan(Date().timeIntervalSince(setStart), 0.5, "F-07: SettingsHistoryStore init must not block main thread")
-        XCTAssertEqual(setReadEntered.wait(timeout: .now() + 2.0), .success)
-        histStore.record(key: "preferredAppearanceMode", oldValue: "light", newValue: "dark", source: .settings)
-        releaseSetRead.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { setLoaded })
-        XCTAssertEqual(histStore.snapshot().knownSettings["preferredAppearanceMode"], "dark")
-        XCTAssertGreaterThanOrEqual(histStore.snapshot().events.count, 2)
-    }
 
     // MARK: - F-08 (P2): Queued bootstrap snapshot never undoes a Settings button currentMode write
 
@@ -556,28 +430,6 @@ final class Round45SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-09 (P2): Retiring older temp ZIP uses atomic rmdir and never deletes sibling newer ZIP
 
-    func testF09_RetireTemporaryAttachmentDoesNotDeleteConcurrentNewerSiblingZIP() throws {
-        let root = isolation.rootDirectory.appendingPathComponent("f09-att", isDirectory: true)
-        let incidentDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let leafA = incidentDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let leafB = incidentDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: leafA, withIntermediateDirectories: true)
-        let zipA = leafA.appendingPathComponent("FluxMarkdown-reproduction.zip")
-        try Data("OLD_ZIP_A".utf8).write(to: zipA)
-        let zipB = leafB.appendingPathComponent("FluxMarkdown-reproduction.zip")
-
-        IncidentDraft.afterRetireLeafBeforeParentCleanupForTesting = { dir in
-            guard dir.standardizedFileURL.path == incidentDir.standardizedFileURL.path else { return }
-            // Simulate preparation B creating its leaf and writing its ZIP right before A cleans up parent!
-            try? FileManager.default.createDirectory(at: leafB, withIntermediateDirectories: true)
-            try? Data("NEW_ZIP_B".utf8).write(to: zipB)
-        }
-
-        IncidentDraft.retireTemporaryAttachment(at: zipA, in: root)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: leafA.path), "Retired leaf A must be removed")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: zipB.path), "F-09: Concurrent newer leaf B ZIP must survive parent rmdir")
-        XCTAssertEqual(try Data(contentsOf: zipB), Data("NEW_ZIP_B".utf8))
-    }
 
     // MARK: - F-10 (P3): Referenced folder colliding with reserved root ZIP entry is rejected up front
 

@@ -13,13 +13,8 @@ final class Round62SharedAndQuickLookTests: XCTestCase {
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
         RecentDocumentHistory.moveProbeTimeoutForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
         IncidentNotice.preservedConflictObserverForTesting = nil
         IncidentNotice.revealPreservedFileHandlerForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.defaultOpenURLForTesting = nil
         ErrorFeedback.reportPrepared = nil
         FeedbackAttachmentJob.directoryOverride = nil
         FeedbackMaterialContext.LineIndex.referenceFormulaScanCountForTesting = 0
@@ -36,13 +31,8 @@ final class Round62SharedAndQuickLookTests: XCTestCase {
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
         RecentDocumentHistory.moveProbeTimeoutForTesting = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
         IncidentNotice.preservedConflictObserverForTesting = nil
         IncidentNotice.revealPreservedFileHandlerForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.defaultOpenURLForTesting = nil
         ErrorFeedback.reportPrepared = nil
         FeedbackAttachmentJob.directoryOverride = nil
         if let iso = isolation {
@@ -87,109 +77,6 @@ final class Round62SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-F01 (P1): Attachment delete must not write stale editor notes A back over merged handoff notes B
 
-    @MainActor
-    func testQ62_01_AttachmentDeletePreservesNewerMergedNotesWhenManualCopyBoxVisibleOrHidden() async throws {
-        for showManualCopyBox in [true, false] {
-            let rootDir = try XCTUnwrap(isolation).rootDirectory
-            let jobsDir = rootDir.appendingPathComponent("q62-01-jobs-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
-            FeedbackAttachmentJob.directoryOverride = jobsDir
-
-            let incident = ErrorIncident(kind: .renderer, source: .app)
-            let draftA = IncidentDraft(incident)
-            draftA.notes = "Notes A"
-            draftA.textEditRevision = ErrorFeedback.nextEditRevision(for: incident.id)
-            draftA.materialContext = FeedbackMaterialContext.captured(document: "# Doc A\n", url: nil, first: nil, last: nil)
-            draftA.includeDocument = true
-
-            // Stage a real local attachment job on disk for this incident inside isolated attachment dir.
-            let zipURL = try draftA.prepareDocumentAttachment()
-            let zipSHA = try XCTUnwrap(draftA.attachmentZipSHA256)
-            let job = try FeedbackAttachmentJob.prepare(draftA, zip: zipURL, expectedZipSHA256: zipSHA)
-            try job.save()
-            draftA.preparedAttachmentJobKey = job.key
-            draftA.attachmentURL = job.zip
-            draftA.attachmentFingerprint = job.fingerprint
-            draftA.attachmentZipSHA256 = job.zipSHA256
-            draftA.attachmentZipVerified = true
-
-            ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-            ErrorFeedback.showDraft(draftA, bringForward: false)
-            let window = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-            defer { window.window?.isReleasedWhenClosed = false; window.close() }
-
-            let isDeleteVisible = await waitUntilAsync(timeout: 2.0) { !window.isDeleteAttachmentHiddenForTesting }
-            XCTAssertTrue(isDeleteVisible)
-
-            if showManualCopyBox {
-                window.copyToPasteboard = { _ in false }
-                window.clickCopyReportForTesting()
-                XCTAssertFalse(window.isManualCopyFallbackHiddenForTesting)
-                XCTAssertTrue(window.manualCopyTextForTesting.contains("Notes A"))
-            }
-
-            let gateLock = NSLock()
-            var revokeEntered = false
-            var resumeContinuation: CheckedContinuation<Void, Never>?
-            var alreadyReleased = false
-            let releaseRevoke: () -> Void = {
-                gateLock.lock()
-                alreadyReleased = true
-                let cont = resumeContinuation
-                resumeContinuation = nil
-                gateLock.unlock()
-                cont?.resume()
-            }
-            defer { releaseRevoke() }
-
-            await FeedbackAttachmentCoordinator.shared.setBeforeStagedRemoveHookForTesting {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    gateLock.lock()
-                    revokeEntered = true
-                    if alreadyReleased {
-                        gateLock.unlock()
-                        cont.resume()
-                    } else {
-                        resumeContinuation = cont
-                        gateLock.unlock()
-                    }
-                }
-            }
-
-            // Start Delete -> pauses inside `beforeStagedRemoveHook` while `uploadTask != nil`.
-            window.clickDeleteForTesting()
-            let pausedInRevoke = await waitUntilAsync(timeout: 2.0) {
-                gateLock.lock(); defer { gateLock.unlock() }
-                return revokeEntered && window.isUploadingOrDeletingForTesting
-            }
-            XCTAssertTrue(pausedInRevoke)
-
-            // Merge a newer same-incident material handoff with notes B & higher textEditRevision.
-            let draftB = IncidentDraft(incident)
-            draftB.notes = "Notes B"
-            draftB.textEditRevision = ErrorFeedback.nextEditRevision(for: incident.id)
-            draftB.explicitMaterialSelection = true
-            draftB.materialRevision = draftA.materialRevision + 1
-            draftB.materialContext = FeedbackMaterialContext.captured(document: "# Doc B\n", url: nil, first: nil, last: nil)
-            let expectedRevB = draftB.textEditRevision
-            ErrorFeedback.showDraft(draftB, bringForward: false)
-
-            // Release staged deletion -> `.localDiscarded` must NOT clobber Notes B!
-            await FeedbackAttachmentCoordinator.shared.setBeforeStagedRemoveHookForTesting(nil)
-            releaseRevoke()
-            let revokeFinished = await waitUntilAsync(timeout: 2.0) { !window.isUploadingOrDeletingForTesting }
-            XCTAssertTrue(revokeFinished)
-
-            let liveDraft = try XCTUnwrap(ErrorFeedback.cachedDraft(for: incident.id))
-            XCTAssertEqual(liveDraft.notes, "Notes B", "Newer merged notes B must survive attachment deletion")
-            XCTAssertEqual(liveDraft.textEditRevision, expectedRevB)
-            XCTAssertEqual(window.notesTextForTesting, "Notes B")
-            if showManualCopyBox {
-                XCTAssertTrue(window.manualCopyTextForTesting.contains("Notes B"))
-                XCTAssertFalse(window.manualCopyTextForTesting.contains("Notes A"))
-            }
-        }
-    }
 
     // MARK: - Q-F02 (P1): Legacy scroll fallback waits for ReadingJourney disk hydration and never overwrites disk record
 
@@ -772,258 +659,15 @@ final class Round62SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-F12 & Q-F13 (P2): Independent fallback preserved conflicts + "Preserved copy saved." + diagram conflict protection
 
-    @MainActor
-    func testQ62_12_And_13_PreservedConflictsStayIndependentReportPreservedCopySavedAndSurviveDiagramErrors() throws {
-        let rootDir = try XCTUnwrap(isolation).rootDirectory
-        let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 420))
-        let draft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
-        draft.notes = "User report text"
-
-        IncidentNotice.copyReportWriter = { _ in false }
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-
-        let preservedA = rootDir.appendingPathComponent(".preserved-A.md")
-        let preservedB = rootDir.appendingPathComponent(".preserved-B.md")
-        try "Competing content A".write(to: preservedA, atomically: true, encoding: .utf8)
-        try "Competing content B".write(to: preservedB, atomically: true, encoding: .utf8)
-        let destA = rootDir.appendingPathComponent("destA.txt")
-        let destB = rootDir.appendingPathComponent("destB.txt")
-        let rescueDestA = rootDir.appendingPathComponent("rescued-A.md")
-        let rescueDestB = rootDir.appendingPathComponent("rescued-B.md")
-
-        var nextDest: URL = destA
-        IncidentNotice.saveReportDestinationProvider = { nextDest }
-        var nextConflictURL: URL = preservedA
-        IncidentNotice.saveReportFileWriterForTesting = { _, _ in
-            throw DestinationPublicationError.destinationChangedPreservingFile(
-                nextConflictURL,
-                isHiddenStaging: true
-            )
-        }
-
-        var observedActions: [(url: URL, action: () -> Void)] = []
-        IncidentNotice.preservedConflictObserverForTesting = { url, _, _, action in
-            observedActions.append((url, action))
-        }
-
-        IncidentNotice.fallback(in: hostView, draft: draft)
-        let fallbackNotice = try XCTUnwrap(hostView.subviews.compactMap { $0 as? IncidentNotice }.last)
-        // Trigger Copy Report (fails) -> reveals Save Report…
-        fallbackNotice.performPrimaryRecoveryForTesting()
-
-        let findSaveButton: () -> NSButton? = {
-            func walk(_ v: NSView) -> [NSButton] {
-                var out: [NSButton] = []
-                if let b = v as? NSButton { out.append(b) }
-                for s in v.subviews { out.append(contentsOf: walk(s)) }
-                return out
-            }
-            return walk(fallbackNotice).first { $0.title == ErrorFeedback.text("Save Report…") }
-        }
-        let saveBtn = try XCTUnwrap(findSaveButton())
-
-        // Trigger conflict A, then conflict B -> BOTH recovery buttons MUST remain independent!
-        nextDest = destA
-        nextConflictURL = preservedA
-        saveBtn.performClick(nil)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { fallbackNotice.preservedConflictActionCountForTesting == 1 })
-
-        nextDest = destB
-        nextConflictURL = preservedB
-        saveBtn.performClick(nil)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { fallbackNotice.preservedConflictActionCountForTesting == 2 })
-        XCTAssertEqual(fallbackNotice.preservedConflictURLsForTesting, [preservedA, preservedB])
-
-        // Rescue A first -> B's button MUST remain intact!
-        nextDest = rescueDestA
-        observedActions[0].action()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { fallbackNotice.preservedConflictActionCountForTesting == 1 })
-        XCTAssertEqual(fallbackNotice.preservedConflictURLsForTesting, [preservedB])
-        XCTAssertEqual(try String(contentsOf: rescueDestA, encoding: .utf8), "Competing content A")
-
-        // Rescue B -> displays "Preserved copy saved." (NEVER "Report saved.") and survives language switch!
-        nextDest = rescueDestB
-        observedActions[1].action()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { fallbackNotice.preservedConflictActionCountForTesting == 0 })
-        XCTAssertEqual(try String(contentsOf: rescueDestB, encoding: .utf8), "Competing content B")
-
-        let allLabels: () -> [String] = {
-            func walk(_ v: NSView) -> [String] {
-                var out: [String] = []
-                if let tf = v as? NSTextField { out.append(tf.stringValue) }
-                for s in v.subviews { out.append(contentsOf: walk(s)) }
-                return out
-            }
-            return walk(fallbackNotice)
-        }
-        XCTAssertTrue(allLabels().contains(ErrorFeedback.text("Preserved copy saved.")))
-        XCTAssertFalse(allLabels().contains(ErrorFeedback.text("Report saved.")))
-
-        // Language switch must keep localized "Preserved copy saved." rather than restoring old hidden-file warning.
-        LocalizationManager.apply(languageCode: "de")
-        fallbackNotice.refreshLocalization()
-        XCTAssertTrue(allLabels().contains("Gesicherte Kopie gespeichert."))
-
-        // Diagram variant: preserved-conflict diagram notice must NOT be replaced by a later ordinary diagram error!
-        LocalizationManager.apply(languageCode: "en")
-        let diagramHost = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 420))
-        let conflictNotice = IncidentNotice.attach(
-            to: diagramHost,
-            incident: ErrorIncident(kind: .diagramExport, source: .app),
-            guidance: "Another save changed the destination during export. The other saved file was preserved locally in a hidden temporary file. Save a visible copy so you do not lose it.",
-            recoveryTitle: "Save Preserved Copy…",
-            recovery: {},
-            dismissesOnRecovery: false,
-            noticeGroupKey: "preserved-conflict-diagram-\(UUID().uuidString)"
-        )
-        for _ in 0..<5 {
-            _ = IncidentNotice.attach(
-                to: diagramHost,
-                incident: ErrorIncident(kind: .diagramExport, source: .app),
-                recoveryTitle: "Try Again",
-                recovery: {},
-                noticeGroupKey: "diagram-export"
-            )
-        }
-        let mounted = diagramHost.subviews.compactMap { $0 as? IncidentNotice }
-        XCTAssertTrue(mounted.contains { $0 === conflictNotice },
-                      "Preserved-conflict diagram notice must survive ordinary diagram failures and notice-cap pressure")
-    }
 
     // MARK: - Q-F14 (P2): Retrying direct host browser launch clears the launch-failure fallback overlay
 
-    @MainActor
-    func testQ62_14_HostDirectBrowserLaunchRetryClearsFallbackOverlayAndRespectsDocumentSwitch() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 420))
-        let token1 = UUID()
-        IncidentNotice.setDocumentToken(token1, for: hostView)
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let notice = IncidentNotice.attach(to: hostView, incident: incident, recoveryTitle: "Reload", recovery: {})
-
-        var shouldOpen = false
-        var openedCount = 0
-        ErrorFeedback.defaultOpenURLForTesting = { _ in
-            openedCount += 1
-            return shouldOpen
-        }
-
-        // 1. First click fails -> mounts fallback overlay on top.
-        notice.triggerReportForTesting()
-        let fallback = try XCTUnwrap(hostView.subviews.compactMap { $0 as? IncidentNotice }.last)
-        XCTAssertTrue(fallback !== notice)
-        XCTAssertEqual(openedCount, 1)
-
-        // 2. Retry Report This Problem on the fallback with opener returning true -> fallback MUST dismiss!
-        shouldOpen = true
-        fallback.triggerReportForTesting()
-        XCTAssertEqual(openedCount, 2)
-        XCTAssertNil(fallback.superview, "Accepted direct host launch retry must dismiss the matching launch-failure overlay")
-        XCTAssertFalse(notice.isHidden, "Original underlying notice restores cleanly")
-
-        // 3. Control: replacing document token during launch prevents a stale launch confirmation from touching the new document.
-        shouldOpen = false
-        let incident2 = ErrorIncident(kind: .renderer, source: .app)
-        let notice2 = IncidentNotice.attach(to: hostView, incident: incident2, recoveryTitle: "Reload", recovery: {})
-        notice2.triggerReportForTesting()
-        let fallback2 = try XCTUnwrap(hostView.subviews.compactMap { $0 as? IncidentNotice }.last)
-        XCTAssertTrue(fallback2 !== notice2)
-        ErrorFeedback.defaultOpenURLForTesting = { _ in
-            // Simulate document switch happening while browser launch executes.
-            IncidentNotice.setDocumentToken(UUID(), for: hostView)
-            return true
-        }
-        fallback2.triggerReportForTesting()
-        // Document token changed mid-launch -> host-bound handler ignores dismissal!
-        XCTAssertNotNil(fallback2.superview)
-    }
 
     // MARK: - Q-F15 (P2): Replacement attachment merge preserves auto-generated summary provenance for diagnostics opt-out
 
-    @MainActor
-    func testQ62_15_ReplacementAttachmentMergePreservesAutoGeneratedSummaryProvenance() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-
-        // Seed cached draft with manually edited notes and NO generated-summary marker.
-        let cached = IncidentDraft(incident)
-        cached.restoreNotes("Prior manual notes for job A")
-        cached.preparedAttachmentJobKey = "job-key-A"
-        ErrorFeedback.showDraft(cached, bringForward: false)
-        let win = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-        defer { win.window?.isReleasedWhenClosed = false; win.close() }
-
-        // Open a replacement restored attachment job with distinct key B, diagnostics enabled,
-        // and untouched auto-generated default notes containing the app version.
-        let replacement = IncidentDraft(incident)
-        replacement.includeDiagnostics = true
-        replacement.prepareDefaultContent()
-        XCTAssertTrue(replacement.isUsingAutoGeneratedDefaultNotes)
-        XCTAssertTrue(replacement.notes.contains("App version:"))
-        replacement.preparedAttachmentJobKey = "job-key-B"
-
-        ErrorFeedback.showDraft(replacement, bringForward: false)
-        let live = try XCTUnwrap(ErrorFeedback.cachedDraft(for: incident.id))
-        XCTAssertTrue(live.isUsingAutoGeneratedDefaultNotes, "Replacement job merge must preserve generated-summary provenance")
-        XCTAssertTrue(live.notes.contains("App version:"))
-
-        // Toggle diagnostics OFF -> untouched generated notes MUST drop the App version line!
-        live.includeDiagnostics = false
-        XCTAssertFalse(live.notes.contains("App version:"), "Opting out of diagnostics must remove generated environment line")
-        XCTAssertFalse(live.finalReportText.contains("App version:"))
-
-        // Toggle diagnostics back ON -> generated environment line returns!
-        live.includeDiagnostics = true
-        XCTAssertTrue(live.notes.contains("App version:"))
-
-        // Control: manually edited notes containing "App version:" survive toggling diagnostics off!
-        live.restoreNotes("Manual note: App version: 9.9.9")
-        live.includeDiagnostics = false
-        XCTAssertEqual(live.notes, "Manual note: App version: 9.9.9")
-    }
 
     // MARK: - Q-F16 (P2): Quick Look 16 KB encoded overflow does not falsely blame the 8,000-byte notes limit
 
-    @MainActor
-    func testQ62_16_QuickLookEncodedPayloadOverflowDistinguishes16KBFrom8000ByteLimitAcrossLocales() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook)
-
-        // 1. 8,000 plain ASCII letters fit both raw 8,000-byte and 16 KB encoded limits.
-        let plainDraft = IncidentDraft(incident)
-        plainDraft.notes = String(repeating: "a", count: 8000)
-        XCTAssertNil(ErrorFeedback.quickLookFeedbackRequestLimitViolation(plainDraft, review: false, materialReview: false))
-
-        // 2. 8,000 ASCII double quotes fit raw 8,000 bytes, yet JSON escaping expands past 16,384 bytes -> `.encodedPayloadExceeded`!
-        let quoteDraft = IncidentDraft(incident)
-        quoteDraft.notes = String(repeating: "\"", count: 8000)
-        XCTAssertEqual(
-            ErrorFeedback.quickLookFeedbackRequestLimitViolation(quoteDraft, review: false, materialReview: false),
-            .encodedPayloadExceeded
-        )
-
-        // 3. 8,001 plain letters genuinely exceed raw 8,000-byte notes limit -> `.notesExceeded`.
-        let overRawDraft = IncidentDraft(incident)
-        overRawDraft.notes = String(repeating: "a", count: 8001)
-        XCTAssertEqual(
-            ErrorFeedback.quickLookFeedbackRequestLimitViolation(overRawDraft, review: false, materialReview: false),
-            .notesExceeded
-        )
-
-        // 4. Verify rendered message & absence of Continue Without Fragment button in all 6 locales!
-        let win = IncidentReportWindow(draft: quoteDraft)
-        defer { win.window?.isReleasedWhenClosed = false; win.close() }
-        for lang in ["en", "zh-Hans", "de", "fr", "es", "ar"] {
-            LocalizationManager.apply(languageCode: lang)
-            win.presentQuickLookPayloadSizeError(for: .directGitHub, violation: .encodedPayloadExceeded)
-            XCTAssertTrue(win.isHostHandoffRetryButtonHiddenForTesting, "Encoded overflow without sample must not offer Continue Without Fragment (\(lang))")
-            XCTAssertFalse(win.statusTextForTesting.contains("8,000") || win.statusTextForTesting.contains("8.000"),
-                           "16 KB encoded overflow must not blame the 8,000-byte limit in locale \(lang): \(win.statusTextForTesting)")
-            XCTAssertTrue(win.statusTextForTesting.contains("16"),
-                          "Encoded overflow message must mention the 16 KB limit in locale \(lang): \(win.statusTextForTesting)")
-        }
-    }
 
     // MARK: - Q-F17 (P3): German Quick Look recovery strings use consistent informal register
 

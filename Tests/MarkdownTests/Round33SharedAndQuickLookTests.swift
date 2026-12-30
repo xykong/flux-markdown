@@ -15,19 +15,10 @@ final class Round33SharedAndQuickLookTests: XCTestCase {
         isolation = try TestEnvironmentIsolationGuard(label: "r33-shared")
         PreviewViewController.maxPhysicalImageAnalysesGlobalForTesting = nil
         PreviewViewController.maxPhysicalImageAnalysesPerPathForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackReproduction.onBudgetCheckThreadForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         DocumentFinderReveal.defaultTimeoutForTesting = nil
@@ -48,19 +39,10 @@ final class Round33SharedAndQuickLookTests: XCTestCase {
         openedWindows.removeAll()
         PreviewViewController.maxPhysicalImageAnalysesGlobalForTesting = nil
         PreviewViewController.maxPhysicalImageAnalysesPerPathForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackReproduction.onBudgetCheckThreadForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         DocumentFinderReveal.defaultTimeoutForTesting = nil
@@ -186,60 +168,6 @@ final class Round33SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-02 (P1): Choosing a feedback document never runs budget scan on main thread
 
-    @MainActor
-    func testQ33_02_ChoosingFeedbackDocumentKeepsBudgetScanOffMainThreadEvenWhenNotesChangeMidRead() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in .absent }
-
-        let doc = isolation.rootDirectory.appendingPathComponent("q33-02.md")
-        try ("# Large Doc\n" + String(repeating: "line\n", count: 200)).write(to: doc, atomically: true, encoding: .utf8)
-
-        let incident = ErrorFeedback.capture(.renderer, stage: "q33-02", useCachedPreferences: true)
-        let draft = IncidentDraft(incident)
-        draft.includeDiagnostics = true
-        draft.includeDocument = false
-
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        XCTAssertTrue(waitUntil { !win.isPreparingForTesting })
-
-        // Case 1: Unchanged notes -> budget check runs strictly off main thread, ONCE (never repeated on main).
-        let lock = NSLock()
-        var budgetThreads: [Bool] = []
-        FeedbackReproduction.onBudgetCheckThreadForTesting = { isMain in
-            lock.lock(); budgetThreads.append(isMain); lock.unlock()
-        }
-        win.applyChosenDocumentAsyncForTesting(doc)
-        XCTAssertTrue(waitUntil { !win.isReplacingDocumentForTesting && draft.materialContext?.originalURL == doc })
-        lock.lock()
-        let unchangedThreads = budgetThreads
-        budgetThreads.removeAll()
-        lock.unlock()
-        XCTAssertEqual(unchangedThreads, [false], "Q33-02: Unchanged document choice must run budget check once off-main")
-
-        // Case 2: Notes edited mid-read -> recheck ALSO runs off-main under the same deadline, NEVER on main!
-        let doc2 = isolation.rootDirectory.appendingPathComponent("q33-02-b.md")
-        try "# Second Doc\nBody\n".write(to: doc2, atomically: true, encoding: .utf8)
-        let readEntered = DispatchSemaphore(value: 0)
-        let releaseRead = DispatchSemaphore(value: 0)
-        defer { releaseRead.signal() }
-        win.documentReaderForTesting = { url in
-            readEntered.signal()
-            _ = releaseRead.wait(timeout: .now() + 5.0)
-            return try FeedbackReproduction.document(url)
-        }
-        win.applyChosenDocumentAsyncForTesting(doc2)
-        XCTAssertEqual(readEntered.wait(timeout: .now() + 2.0), .success)
-        win.simulateNotesEditForTesting("Updated notes while replacement is reading")
-        releaseRead.signal()
-
-        XCTAssertTrue(waitUntil { !win.isReplacingDocumentForTesting && draft.materialContext?.originalURL == doc2 })
-        lock.lock()
-        let editedThreads = budgetThreads
-        lock.unlock()
-        XCTAssertGreaterThanOrEqual(editedThreads.count, 2, "Mid-read note change must trigger off-main recheck")
-        XCTAssertTrue(editedThreads.allSatisfy { !$0 }, "Q33-02: Every budget check (initial + mid-read recheck) must stay off the main thread")
-    }
 
     // MARK: - Q-03 (P1): Finder reveal timeout captures recovery using cached preferences without blocking main thread
 
@@ -623,205 +551,18 @@ final class Round33SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-10 (P2): Continuing into Attach Materials after timed-out direct report keeps same operationID on unchanged retry
 
-    @MainActor
-    func testQ33_10_TimedOutDirectReportThenMaterialsThenUnchangedRetryReusesOperationID() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        ErrorFeedback.confirmPrepareMaterialsForTesting = { true }
-
-        let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
-        let incident = ErrorFeedback.capture(.link, stage: "q33-10", useCachedPreferences: true)
-        let notice = IncidentNotice.attach(to: hostView, incident: incident)
-
-        var directOperationIDs: [UUID?] = []
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, finish in
-            if transport == .directGitHub, let req = IncidentFeedbackRequest.decode(data) {
-                directOperationIDs.append(req.operationID)
-                finish(directOperationIDs.count == 1 ? .unconfirmedTimeout : .confirmed)
-            } else {
-                finish(.confirmed)
-            }
-        }
-
-        // 1. Direct Report from notice -> times out unconfirmed -> mounts fallback notice.
-        notice.triggerReportForTesting()
-        XCTAssertTrue(waitUntil { directOperationIDs.count == 1 })
-        XCTAssertTrue(waitUntil { hostView.subviews.compactMap { $0 as? IncidentNotice }.contains { $0.isFallbackOverlay } })
-        let fallbackNotice = try XCTUnwrap(hostView.subviews.compactMap { $0 as? IncidentNotice }.first { $0.isFallbackOverlay })
-
-        // 2. Continue into Attach Reproduction Materials (calls prepareDefaultContent()).
-        let draft = ErrorFeedback.cachedDraft(for: incident.id) ?? IncidentDraft(incident)
-        ErrorFeedback.prepareMaterials(draft, skipConfirmation: true)
-
-        // 3. Return to fallback notice and retry Report without editing notes -> MUST reuse exact same operationID!
-        fallbackNotice.triggerReportForTesting()
-        XCTAssertTrue(waitUntil { directOperationIDs.count == 2 })
-        XCTAssertNotNil(directOperationIDs[0])
-        XCTAssertEqual(directOperationIDs[0], directOperationIDs[1],
-                       "Q33-10: Unchanged retry after materials action must reuse the exact same direct operationID")
-    }
 
     // MARK: - Q-11 (P2): Late reply-tracking result must not clear a newer Open My Feedback failure
 
-    @MainActor
-    func testQ33_11_LateReplyTrackingResultPreservesNewerOpenMyFeedbackFailure() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in .absent }
-
-        let incident = ErrorFeedback.capture(.link, stage: "q33-11", useCachedPreferences: true)
-        let draft = IncidentDraft(incident)
-        ErrorFeedback.showDraft(draft, failed: false, trackingPending: true)
-        let win = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-        openedWindows.append(win)
-
-        var finishTrackingRetry: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = { _, finish in
-            finishTrackingRetry = finish
-        }
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, transport, finish in
-            XCTAssertEqual(transport, .hostFollowUp)
-            finish(.failed)
-        }
-
-        // Start tracking retry (held), then trigger Open My Feedback which fails immediately!
-        ErrorFeedback.retryReplyTracking(draft)
-        XCTAssertNotNil(finishTrackingRetry)
-        ErrorFeedback.openFollowUp(incident)
-        XCTAssertEqual(win.hostHandoffFailureForTesting?.action, .hostFollowUp)
-        XCTAssertFalse(win.isHostHandoffRetryButtonHiddenForTesting)
-
-        // Now deliver late tracking retry completion (.confirmed) -> MUST preserve .hostFollowUp failure!
-        finishTrackingRetry?(.confirmed)
-        XCTAssertEqual(win.hostHandoffFailureForTesting?.action, .hostFollowUp,
-                       "Q33-11: Late tracking confirmation must not clear newer Open My Feedback failure")
-        XCTAssertFalse(win.isHostHandoffRetryButtonHiddenForTesting)
-        XCTAssertEqual(win.hostHandoffRetryButtonForTesting.title, ErrorFeedback.text("Open My Feedback"))
-
-        // Also verify late tracking failure preserves .hostFollowUp!
-        var finishTrackingRetry2: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = { _, finish in
-            finishTrackingRetry2 = finish
-        }
-        ErrorFeedback.retryReplyTracking(draft)
-        finishTrackingRetry2?(.failed)
-        XCTAssertEqual(win.hostHandoffFailureForTesting?.action, .hostFollowUp,
-                       "Q33-11: Late tracking failure must not clear newer Open My Feedback failure")
-    }
 
     // MARK: - Q-12 (P2): Attachment preparation maps size, disk-space, linked-resource, and missing-source errors distinctly
 
-    @MainActor
-    func testQ33_12_AttachmentPreparationMapsSizeOverflowDistinctlyFromMissingDocument() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in .absent }
-
-        let docURL = isolation.rootDirectory.appendingPathComponent("q33-12.md")
-        let nearLimitContent = String(repeating: "A", count: FeedbackReproduction.inputLimit - 2048)
-        try nearLimitContent.write(to: docURL, atomically: true, encoding: .utf8)
-
-        let incident = ErrorFeedback.capture(.renderer, stage: "q33-12", useCachedPreferences: true)
-        let draft = IncidentDraft(incident)
-        draft.includeDiagnostics = true
-        draft.materialContext = .selectedAtReportTime(document: nearLimitContent, url: docURL)
-        draft.includeDocument = true
-        draft.restoreNotes(String(repeating: "N", count: 4096)) // Pushes package past 20 MiB!
-
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !win.isPreparingForTesting })
-
-        // Must report the 20 MB package limit (NOT "Current document unavailable") and preserve selection!
-        XCTAssertEqual(
-            win.attachmentInfoTextForTesting,
-            ErrorFeedback.text("The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue."),
-            "Q33-12: Package overflow must report 20 MB limit instead of missing document"
-        )
-        XCTAssertNotNil(draft.materialContext?.document, "Q33-12: Document selection must stay preserved")
-
-        // Shortening notes back within budget prepares the ZIP cleanly!
-        win.simulateNotesEditForTesting("Short note")
-        XCTAssertTrue(waitUntil(timeout: 15.0) { !win.isPreparingForTesting && draft.attachmentURL != nil })
-        XCTAssertTrue(win.attachmentInfoTextForTesting.contains(ErrorFeedback.text("ZIP ready locally; not uploaded.")))
-    }
 
     // MARK: - Q-13 (P2): Submit button accessibility help reflects live diagnostics toggle even under truncated prefill
 
-    @MainActor
-    func testQ33_13_SubmitAccessibilityHelpUpdatesUnderTruncatedPrefillInBothDirections() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in .absent }
-
-        let incident = ErrorFeedback.capture(.reload, stage: "q33-13", useCachedPreferences: true)
-        let draft = IncidentDraft(incident)
-        draft.includeDiagnostics = true
-        draft.includeDocument = false
-        draft.restoreNotes("")
-
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        XCTAssertTrue(waitUntil { !win.isPreparingForTesting })
-        XCTAssertEqual(win.submitAccessibilityHelpForTesting,
-                       ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: true))
-
-        // Enter 601 characters to activate the truncated-prefill status branch.
-        win.simulateNotesEditForTesting(String(repeating: "x", count: 601))
-        XCTAssertTrue(win.statusTextForTesting.contains("shortened for URL limits"))
-
-        // Uncheck diagnostics -> accessibility help MUST update to WITHOUT system information!
-        win.setIncludeDiagnosticsForTesting(false)
-        XCTAssertEqual(win.submitAccessibilityHelpForTesting,
-                       ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: false),
-                       "Q33-13: Unchecking diagnostics with truncated prefill must update submit accessibilityHelp")
-
-        // Re-check diagnostics -> accessibility help MUST switch back to WITH system information!
-        win.setIncludeDiagnosticsForTesting(true)
-        XCTAssertEqual(win.submitAccessibilityHelpForTesting,
-                       ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: true),
-                       "Q33-13: Re-enabling diagnostics with truncated prefill must update submit accessibilityHelp")
-    }
 
     // MARK: - Q-14 (P2): Copy Link fallback alerts reuse one draft with disclosure & diagnostics opt-out on both attempts
 
-    @MainActor
-    func testQ33_14_CopyLinkFallbackAlertsExposeDiagnosticsChoiceAndSendSameDraft() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = false
-        var openedURLs: [URL] = []
-        ErrorFeedback.defaultOpenURLForTesting = { url in
-            openedURLs.append(url)
-            return true
-        }
-        defer { ErrorFeedback.defaultOpenURLForTesting = nil }
-
-        var alertsSeen = 0
-        var firstControls: IncidentFeedbackControls?
-        var secondControls: IncidentFeedbackControls?
-        let copied = SafePasteboard.copyLinkWithAlertFallback(
-            "https://github.com/xykong/flux-markdown",
-            writer: { _ in false },
-            presentAlert: { alert in
-                alertsSeen += 1
-                let controls = alert.accessoryView?.subviews.compactMap { $0 as? IncidentFeedbackControls }.first
-                if alertsSeen == 1 {
-                    firstControls = controls
-                    // Opt out of diagnostics on the first alert, then click Try Again!
-                    controls?.setIncludeDiagnosticsForTesting(false)
-                    return .alertFirstButtonReturn
-                } else {
-                    secondControls = controls
-                    // On retry failure alert, click Report This Problem!
-                    return .alertFirstButtonReturn
-                }
-            }
-        )
-        XCTAssertFalse(copied)
-        XCTAssertEqual(alertsSeen, 2)
-        XCTAssertNotNil(firstControls, "Q33-14: First Copy Link fallback alert must include IncidentFeedbackControls")
-        XCTAssertNotNil(secondControls, "Q33-14: Second Copy Link fallback alert must include IncidentFeedbackControls")
-        XCTAssertTrue(secondControls?.disclosureTextForTesting.contains("without system information") == true,
-                      "Q33-14: Second alert must inherit the diagnostics opt-out from the shared draft")
-        XCTAssertEqual(openedURLs.count, 1)
-        let body = URLComponents(url: openedURLs[0], resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "body" })?.value ?? ""
-        XCTAssertFalse(body.contains("Diagnostics"), "Q33-14: Submitted GitHub URL must honor diagnostics opt-out from fallback alert")
-    }
 
     // MARK: - Q-15 (P3): ShortcutProbe preserves truncatedByNodeCap when same child read exceeds deadline
 
@@ -865,54 +606,6 @@ final class Round33SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-16 (P3): Recovering feedback history merges excludedIssueOverflow and bounds merged exclusions to 64
 
-    func testQ33_16_MergeRecoveredHistoryPreservesOverflowFlagAndBoundsExclusions() throws {
-        let incidentID = UUID()
-        let now = Date()
-
-        // Older unlinked copy on disk (no exclusions, no overflow).
-        var disk = FeedbackFollowUpState()
-        disk.register(incident: incidentID, date: now)
-
-        // Local state: unlink issues 1..65 -> retains 2..65 and sets excludedIssueOverflow = true.
-        var local = FeedbackFollowUpState()
-        local.register(incident: incidentID, date: now)
-        for num in 1...65 {
-            let issue = FeedbackIssue(number: num, title: "Issue \(num)", body: "Incident: \(incidentID.uuidString)", author: "tester", createdAt: now)
-            try local.associate(incident: incidentID, candidates: [issue], manual: true, allowExcluded: true, compact: false)
-            XCTAssertTrue(local.unlinkIssue(incident: incidentID, expectedIssueNumber: num))
-        }
-        XCTAssertTrue(local.reports[0].isAutomaticDiscoveryDisabledByExclusionOverflow)
-
-        // Merge with older disk copy -> MUST retain excludedIssueOverflow and block auto-linking issue #1!
-        local.mergeRecoveredDiskHistory(disk, compact: false)
-        XCTAssertTrue(local.reports[0].isAutomaticDiscoveryDisabledByExclusionOverflow,
-                      "Q33-16: Recovery merge must preserve local excludedIssueOverflow")
-        let issue1 = FeedbackIssue(number: 1, title: "Issue 1", body: "Incident: \(incidentID.uuidString)", author: "tester", createdAt: now)
-        XCTAssertThrowsError(try local.associate(incident: incidentID, candidates: [issue1], manual: false),
-                             "Q33-16: Automatic association of evicted excluded issue #1 must remain blocked after recovery")
-
-        // Disjoint disk (1..40) + local (41..80) exclusions -> bounded to 64 AND overflow set!
-        let id2 = UUID()
-        var disk2 = FeedbackFollowUpState()
-        disk2.register(incident: id2, date: now)
-        for num in 1...40 {
-            let iss = FeedbackIssue(number: num, title: "Issue \(num)", body: "Incident: \(id2.uuidString)", author: "tester", createdAt: now)
-            try disk2.associate(incident: id2, candidates: [iss], manual: true, allowExcluded: true, compact: false)
-            XCTAssertTrue(disk2.unlinkIssue(incident: id2, expectedIssueNumber: num))
-        }
-        var local2 = FeedbackFollowUpState()
-        local2.register(incident: id2, date: now)
-        for num in 41...80 {
-            let iss = FeedbackIssue(number: num, title: "Issue \(num)", body: "Incident: \(id2.uuidString)", author: "tester", createdAt: now)
-            try local2.associate(incident: id2, candidates: [iss], manual: true, allowExcluded: true, compact: false)
-            XCTAssertTrue(local2.unlinkIssue(incident: id2, expectedIssueNumber: num))
-        }
-        local2.mergeRecoveredDiskHistory(disk2, compact: false)
-        XCTAssertLessThanOrEqual(local2.reports[0].effectiveExcludedIssueNumbers.count, 64,
-                                 "Q33-16: Merged exclusions must stay bounded to 64 entries")
-        XCTAssertTrue(local2.reports[0].isAutomaticDiscoveryDisabledByExclusionOverflow,
-                      "Q33-16: Dropping exclusions during merge must set excludedIssueOverflow")
-    }
 
     // MARK: - Q-17 (P3): Pending paths stay inside bounded high-water eviction order across consume/discard cycles
 

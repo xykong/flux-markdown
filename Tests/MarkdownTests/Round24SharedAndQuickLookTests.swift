@@ -12,19 +12,9 @@ final class Round24SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r24-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
         IncidentNotice.revealInspectorForTesting = nil
         IncidentNotice.revealActivateViewerForTesting = nil
         IncidentNotice.revealOpenFolderForTesting = nil
@@ -41,19 +31,9 @@ final class Round24SharedAndQuickLookTests: XCTestCase {
             win.close()
         }
         openedWindows.removeAll()
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
         IncidentNotice.revealInspectorForTesting = nil
         IncidentNotice.revealActivateViewerForTesting = nil
         IncidentNotice.revealOpenFolderForTesting = nil
@@ -597,105 +577,6 @@ final class Round24SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q24-08: Restored staged attachment preserves provenance and repairs missing ZIP
 
-    func testQ24_08_RestoredStagedAttachmentPreservesProvenanceAndRepairsMissingZIP() throws {
-        // Case 1: New staged job persists provenance and repairs missing ZIP under the original key.
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let docText = "# Repro\nHello world\n"
-        let originalProvenance = "selected-at-report-time"
-        let initialDraft = IncidentDraft(incident)
-        initialDraft.notes = "repro notes"
-        initialDraft.includeDiagnostics = false
-        initialDraft.includeDocument = true
-        initialDraft.shareAttachment = false
-        initialDraft.materialContext = FeedbackMaterialContext(
-            document: docText,
-            sample: nil,
-            originalURL: nil,
-            provenance: originalProvenance,
-            displayName: "repro.md",
-            startLineOffset: 0,
-            mode: "document"
-        )
-        let tmpAttDir = isolation.rootDirectory.appendingPathComponent("q24-08-tmp", isDirectory: true)
-        let firstZip = try initialDraft.prepareDocumentAttachment(in: tmpAttDir)
-        let savedJob = try FeedbackAttachmentJob.prepare(initialDraft, zip: firstZip)
-        XCTAssertEqual(savedJob.provenance, originalProvenance)
-        try FileManager.default.removeItem(at: savedJob.zip)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: savedJob.zip.path))
-
-        // Restore draft (simulating restorePendingUploads where missing ZIP clears attachmentFingerprint).
-        let reloaded = try XCTUnwrap(FeedbackAttachmentJob.loadIfPresent(incident.id))
-        XCTAssertEqual(reloaded.provenance, originalProvenance)
-        let restoredDraft = reloaded.draft()
-        XCTAssertEqual(restoredDraft.materialContext?.provenance, originalProvenance)
-        restoredDraft.attachmentFingerprint = nil
-
-        let rebuiltZip = try restoredDraft.prepareDocumentAttachment(in: tmpAttDir)
-        XCTAssertEqual(restoredDraft.attachmentFingerprint, savedJob.fingerprint, "Persisted provenance must produce the identical package fingerprint")
-        let repairedJob = try FeedbackAttachmentJob.prepare(restoredDraft, zip: rebuiltZip)
-        XCTAssertEqual(repairedJob.key, savedJob.key)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: repairedJob.zip.path))
-
-        // Case 2: Legacy staged job (provenance == nil) missing ZIP also repairs cleanly under its original key.
-        let legacyIncident = ErrorIncident(kind: .renderer, source: .app)
-        let legacyKey = String(repeating: "d", count: 64)
-        let legacyJob = FeedbackAttachmentJob(
-            incident: legacyIncident,
-            notes: "legacy notes",
-            includeDiagnostics: false,
-            document: docText,
-            displayName: "legacy.md",
-            fingerprint: "legacy-old-fingerprint",
-            key: legacyKey,
-            sharePublic: false,
-            zipSHA256: String(repeating: "0", count: 64),
-            zipSize: 128,
-            uploadState: .staged,
-            revision: 1,
-            mode: "document",
-            provenance: nil
-        )
-        try FileManager.default.createDirectory(at: legacyJob.folder, withIntermediateDirectories: true)
-        try Data(docText.utf8).write(to: legacyJob.documentFile)
-        try JSONEncoder().encode(legacyJob).write(to: legacyJob.metadataFile)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyJob.zip.path))
-
-        let legacyReloaded = try XCTUnwrap(FeedbackAttachmentJob.loadIfPresent(legacyIncident.id))
-        let legacyDraft = legacyReloaded.draft()
-        legacyDraft.attachmentFingerprint = nil
-        let legacyZip = try legacyDraft.prepareDocumentAttachment(in: tmpAttDir)
-        let legacyRepaired = try FeedbackAttachmentJob.prepare(legacyDraft, zip: legacyZip)
-        XCTAssertEqual(legacyRepaired.key, legacyKey)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyRepaired.zip.path))
-
-        // Control: uploaded job with missing ZIP must NEVER be replaced locally (must throw .existingJobConflict).
-        let uploadedIncident = ErrorIncident(kind: .renderer, source: .app)
-        let uploadedKey = String(repeating: "e", count: 64)
-        let uploadedJob = FeedbackAttachmentJob(
-            incident: uploadedIncident,
-            notes: "uploaded notes",
-            includeDiagnostics: false,
-            document: docText,
-            displayName: "uploaded.md",
-            fingerprint: "different-uploaded-fp",
-            key: uploadedKey,
-            sharePublic: false,
-            zipSHA256: String(repeating: "1", count: 64),
-            zipSize: 128,
-            uploadState: .uploaded,
-            revision: 1,
-            mode: "document",
-            provenance: nil
-        )
-        try FileManager.default.createDirectory(at: uploadedJob.folder, withIntermediateDirectories: true)
-        try Data(docText.utf8).write(to: uploadedJob.documentFile)
-        try JSONEncoder().encode(uploadedJob).write(to: uploadedJob.metadataFile)
-        let uploadedDraft = try XCTUnwrap(FeedbackAttachmentJob.loadIfPresent(uploadedIncident.id)).draft()
-        uploadedDraft.attachmentFingerprint = "changed-fp"
-        XCTAssertThrowsError(try FeedbackAttachmentJob.prepare(uploadedDraft, zip: legacyZip)) { err in
-            XCTAssertEqual(err as? FeedbackAttachmentError, .existingJobConflict)
-        }
-    }
 
     // MARK: - Q24-09: Stalled Finder reveal does not block B and late A never activates Finder
 
@@ -886,227 +767,12 @@ final class Round24SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q24-11: Renderer error reports surface reply-tracking warning bound to document epoch
 
-    @MainActor
-    func testQ24_11_RendererErrorReportSurfacesTrackingPendingWarningAndIsolatesDocumentSwitch() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let vc = makeIsolatedPreviewController()
-        defer { vc.viewWillDisappear() }
-        let doc1 = isolation.rootDirectory.appendingPathComponent("q24-11-a.md")
-        let doc2 = isolation.rootDirectory.appendingPathComponent("q24-11-b.md")
-        try "# A\n".write(to: doc1, atomically: true, encoding: .utf8)
-        try "# B\n".write(to: doc2, atomically: true, encoding: .utf8)
-
-        let ePrep1 = expectation(description: "prep doc 1")
-        vc.preparePreviewOfFile(at: doc1) { _ in ePrep1.fulfill() }
-        wait(for: [ePrep1], timeout: 3.0)
-
-        let gen1 = vc.currentFeedbackScopeForTesting
-        var capturedCallback: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, done in
-            capturedCallback = done
-        }
-
-        vc.handleErrorFeedbackForTesting([
-            "action": "record",
-            "kind": "mermaid",
-            "generation": gen1,
-            "id": "1",
-        ])
-        vc.handleErrorFeedbackForTesting([
-            "action": "report",
-            "kind": "mermaid",
-            "generation": gen1,
-            "id": "1",
-        ])
-        XCTAssertTrue(waitUntil(timeout: 2.0) { capturedCallback != nil })
-        XCTAssertNotNil(capturedCallback)
-        capturedCallback?(.confirmedTrackingPending)
-        XCTAssertTrue(waitUntil(timeout: 2.0) {
-            vc.currentAllNoticesForTesting().contains { $0.isFallbackOverlay && $0.fallbackActionTitleKeyForTesting == "Open My Feedback" }
-        }, "Renderer report with .confirmedTrackingPending must show inline tracking warning")
-
-        // Switch documents while a second report is in flight -> stale tracking warning must NOT mount on doc 2.
-        capturedCallback = nil
-        vc.handleErrorFeedbackForTesting([
-            "action": "record",
-            "kind": "mermaid",
-            "generation": gen1,
-            "id": "2",
-        ])
-        vc.handleErrorFeedbackForTesting([
-            "action": "report",
-            "kind": "mermaid",
-            "generation": gen1,
-            "id": "2",
-        ])
-        XCTAssertTrue(waitUntil(timeout: 2.0) { capturedCallback != nil })
-        let staleCallback = try XCTUnwrap(capturedCallback)
-        let ePrep2 = expectation(description: "prep doc 2")
-        vc.preparePreviewOfFile(at: doc2) { _ in ePrep2.fulfill() }
-        wait(for: [ePrep2], timeout: 3.0)
-
-        staleCallback(.confirmedTrackingPending)
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
-        XCTAssertFalse(
-            vc.currentAllNoticesForTesting().contains { $0.fallbackActionTitleKeyForTesting == "Open My Feedback" },
-            "Stale tracking warning from prior document must not appear on the new document"
-        )
-    }
 
     // MARK: - Q24-12: Retrying reply tracking uses marker-only path and never opens a second browser tab
 
-    func testQ24_12_RetryReplyTrackingNeverOpensSecondBrowserFormAfterTTLExpiryOrRestart() throws {
-        var browserOpenCount = 0
-        var persistAttempts = 0
-        var currentNow = Date()
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook)
-        let request = IncidentFeedbackRequest(
-            incident: incident,
-            includeDiagnostics: false,
-            notes: "",
-            review: false,
-            operationID: UUID(),
-            trackReplies: true
-        )
-        let reqData = try JSONEncoder().encode(request)
-
-        let launcher1 = DirectFeedbackIssueLauncher()
-        launcher1.markerWaitTimeoutForTesting = 0.2
-
-        let expFirst = expectation(description: "initial open with failed marker write")
-        var firstStatus: BrokerLaunchStatus?
-        launcher1.launchWithStatus(
-            requestData: reqData,
-            opener: { _ in
-                browserOpenCount += 1
-                return true
-            },
-            persistMarker: { _ in
-                persistAttempts += 1
-                return false
-            },
-            reply: { status in
-                firstStatus = status
-                expFirst.fulfill()
-            }
-        )
-        wait(for: [expFirst], timeout: 2.0)
-        XCTAssertEqual(firstStatus, .confirmedTrackingPending)
-        XCTAssertEqual(browserOpenCount, 1)
-        XCTAssertEqual(persistAttempts, 1)
-
-        // Construct a brand-new launcher instance (simulating broker restart / expired TTL cache).
-        let launcher2 = DirectFeedbackIssueLauncher()
-        launcher2.markerWaitTimeoutForTesting = 0.2
-        let reg = PendingDirectFeedbackRegistration(incidentID: incident.id, date: incident.date, createdAt: Date())
-        let regData = try JSONEncoder().encode(reg)
-
-        let expRetry = expectation(description: "marker-only retry succeeds")
-        var retryStatus: BrokerLaunchStatus?
-        launcher2.registerTrackingOnlyWithStatus(
-            registrationData: regData,
-            persistMarker: { decoded in
-                XCTAssertEqual(decoded.incidentID, incident.id)
-                persistAttempts += 1
-                return true
-            },
-            reply: { status in
-                retryStatus = status
-                expRetry.fulfill()
-            }
-        )
-        wait(for: [expRetry], timeout: 2.0)
-        XCTAssertEqual(retryStatus, .confirmed)
-        XCTAssertEqual(browserOpenCount, 1, "Retrying reply tracking must NEVER open a second browser form")
-
-        // Verify Quick Look ErrorFeedback.retryReplyTracking routes through the marker-only transport.
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        var receivedTrackingData: Data?
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = { data, done in
-            receivedTrackingData = data
-            done(.confirmed)
-        }
-        let expQLRetry = expectation(description: "QL tracking retry confirmed")
-        ErrorFeedback.retryReplyTracking(IncidentDraft(incident), onConfirmed: { _ in expQLRetry.fulfill() })
-        wait(for: [expQLRetry], timeout: 2.0)
-        XCTAssertEqual(PendingDirectFeedbackRegistration.decode(try XCTUnwrap(receivedTrackingData))?.incidentID, incident.id)
-    }
 
     // MARK: - Q24-13: Review Feedback failure/timeout after clipboard failure updates same overlay
 
-    @MainActor
-    func testQ24_13_ClipboardFallbackReviewFeedbackSurfacesFailureAndUnconfirmedTimeout() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        IncidentNotice.copyReportWriter = { _ in false }
-        IncidentNotice.saveReportDestinationProvider = nil
-
-        let host = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
-        let token = UUID()
-        IncidentNotice.setDocumentToken(token, for: host)
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook)
-        let draft = IncidentDraft(incident)
-
-        IncidentNotice.fallback(in: host, draft: draft)
-        let notice = try XCTUnwrap(host.subviews.compactMap { $0 as? IncidentNotice }.first)
-
-        func allButtons(in view: NSView) -> [NSButton] {
-            var list: [NSButton] = []
-            for sub in view.subviews {
-                if let b = sub as? NSButton { list.append(b) }
-                list.append(contentsOf: allButtons(in: sub))
-            }
-            return list
-        }
-        func allLabels(in view: NSView) -> [String] {
-            var list: [String] = []
-            for sub in view.subviews {
-                if let tf = sub as? NSTextField { list.append(tf.stringValue) }
-                list.append(contentsOf: allLabels(in: sub))
-            }
-            return list
-        }
-        func allTextViews(in view: NSView) -> [NSTextView] {
-            var list: [NSTextView] = []
-            for sub in view.subviews {
-                if let tv = sub as? NSTextView { list.append(tv) }
-                list.append(contentsOf: allTextViews(in: sub))
-            }
-            return list
-        }
-
-        // Trigger Copy Report -> fails -> shows Quick Look-specific message & Review Feedback button.
-        let copyBtn = try XCTUnwrap(allButtons(in: notice).first { $0.title == ErrorFeedback.text("Copy Report") })
-        copyBtn.performClick(nil)
-        XCTAssertTrue(
-            allLabels(in: notice).contains { $0.contains("choose Review Feedback") },
-            "Quick Look clipboard fallback must describe Review Feedback rather than unavailable Save"
-        )
-        let textView = try XCTUnwrap(allTextViews(in: notice).first)
-        XCTAssertEqual(textView.string, draft.finalReportText)
-
-        // Click Review Feedback -> simulate .failed.
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, done in
-            done(.failed)
-        }
-        let reviewBtn = try XCTUnwrap(allButtons(in: notice).first { $0.title == ErrorFeedback.text("Review Feedback…") })
-        reviewBtn.performClick(nil)
-        XCTAssertTrue(
-            allLabels(in: notice).contains { $0.contains("Could not open FluxMarkdown to review this report") },
-            "Failed Review Feedback handoff must update the same overlay"
-        )
-        XCTAssertEqual(textView.string, draft.finalReportText)
-
-        // Click Review Feedback again -> simulate .unconfirmedTimeout.
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, done in
-            done(.unconfirmedTimeout)
-        }
-        reviewBtn.performClick(nil)
-        XCTAssertTrue(
-            allLabels(in: notice).contains { $0.contains("did not confirm opening this report in time") },
-            "Timed-out Review Feedback handoff must distinguish unconfirmed status"
-        )
-        XCTAssertEqual(textView.string, draft.finalReportText)
-    }
 
     // MARK: - Q24-14: ShortcutProbe classifies initial Finder accessibility errors separately from no-focused-window
 

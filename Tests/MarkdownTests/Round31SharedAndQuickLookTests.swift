@@ -15,19 +15,10 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         isolation = try TestEnvironmentIsolationGuard(label: "r31-shared")
         PreviewViewController.maxPhysicalImageAnalysesGlobalForTesting = nil
         PreviewViewController.maxPhysicalImageAnalysesPerPathForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.apply(languageCode: "en")
@@ -40,19 +31,10 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         openedWindows.removeAll()
         PreviewViewController.maxPhysicalImageAnalysesGlobalForTesting = nil
         PreviewViewController.maxPhysicalImageAnalysesPerPathForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
         ErrorFeedback.liveMaterialDraftProvider = nil
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
@@ -168,97 +150,6 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-02 (P1): Retrying a materials handoff reuses the single live materials draft/window
 
-    func testQ31_02_RetryingMaterialsHandoffReusesLiveMaterialsDraftWithoutDuplicateWindow() throws {
-        let handoffDir = isolation.rootDirectory.appendingPathComponent("q02-handoff-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: handoffDir, withIntermediateDirectories: true)
-
-        var presentedDrafts: [IncidentDraft] = []
-        ErrorFeedback.materialPresenter = { draft in
-            presentedDrafts.append(draft)
-        }
-
-        let opID = UUID()
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook)
-        var req = IncidentFeedbackRequest(incident: incident, includeDiagnostics: true, notes: "Q31-02 notes")
-        req.materialReview = true
-        req.sample = "sample line"
-        req.operationID = opID
-        let handoff = IncidentFeedbackHandoff(request: req, createdAt: Date())
-
-        let token1 = try handoff.persist(in: handoffDir)
-        let url1 = URL(string: "markdownpreview://report-error?handoff=\(token1.uuidString)")!
-        XCTAssertTrue(ErrorFeedback.receive(url1, handoffDirectory: handoffDir))
-        ErrorFeedback.waitForHandoffReceiveQueueForTesting()
-        XCTAssertTrue(waitUntil { presentedDrafts.count == 1 })
-
-        // Simulate user editing notes in the open materials window (held via `presentedDrafts[0]`,
-        // NOT in `ErrorFeedback.drafts` or `ErrorFeedback.windows`!).
-        let liveFirstDraft = presentedDrafts[0]
-        liveFirstDraft.notes = "User unsaved materials edit"
-        XCTAssertFalse(ErrorFeedback.hasCachedDraftForTesting(incidentID: liveFirstDraft.incident.id))
-
-        // Deliver a second handoff token with the SAME operationID (simulating broker restart retry).
-        let token2 = try handoff.persist(in: handoffDir)
-        let url2 = URL(string: "markdownpreview://report-error?handoff=\(token2.uuidString)")!
-        XCTAssertTrue(ErrorFeedback.receive(url2, handoffDirectory: handoffDir))
-        ErrorFeedback.waitForHandoffReceiveQueueForTesting()
-        XCTAssertTrue(waitUntil { presentedDrafts.count == 2 })
-
-        XCTAssertTrue(presentedDrafts[1] === liveFirstDraft,
-                      "Q31-02: Duplicate operationID must reuse the exact live materials IncidentDraft")
-        XCTAssertEqual(presentedDrafts[1].notes, "User unsaved materials edit")
-
-        // Also verify production wiring (`FeedbackMaterialWindow.show` + `liveMaterialDraftProvider`),
-        // where `FeedbackMaterialWindow` isolates its working draft (H31-01) so the weak reference
-        // to the original incoming draft is freed while `retained` keeps the live window alive!
-        let spillDir = isolation.rootDirectory.appendingPathComponent("q02-spill-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true)
-        MainActor.assumeIsolated {
-            FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
-            FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
-        }
-        defer {
-            MainActor.assumeIsolated {
-                for w in FeedbackMaterialWindow.allRetainedForTesting { w.close() }
-                FeedbackMaterialWindow.spillDirectoryForTesting = nil
-                FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
-            }
-        }
-        ErrorFeedback.materialPresenter = { FeedbackMaterialWindow.show($0) }
-        ErrorFeedback.liveMaterialDraftProvider = { FeedbackMaterialWindow.liveDraft(for: $0) }
-        let opIDProd = UUID()
-        let prodIncident = ErrorIncident(kind: .renderer, source: .quicklook)
-        var prodReq = IncidentFeedbackRequest(incident: prodIncident, includeDiagnostics: true, notes: "Q31-02 prod notes")
-        prodReq.materialReview = true
-        prodReq.sample = "prod initial sample"
-        prodReq.operationID = opIDProd
-        let prodHandoff = IncidentFeedbackHandoff(request: prodReq, createdAt: Date())
-
-        let prodTok1 = try prodHandoff.persist(in: handoffDir)
-        XCTAssertTrue(ErrorFeedback.receive(URL(string: "markdownpreview://report-error?handoff=\(prodTok1.uuidString)")!, handoffDirectory: handoffDir))
-        ErrorFeedback.waitForHandoffReceiveQueueForTesting()
-        XCTAssertTrue(waitUntil { MainActor.assumeIsolated { FeedbackMaterialWindow.retainedCountForTesting == 1 } })
-
-        let firstWin: FeedbackMaterialWindow = try MainActor.assumeIsolated {
-            let win = try XCTUnwrap(FeedbackMaterialWindow.allRetainedForTesting.first)
-            win.setSourceTextForTesting("prod unsaved user edit")
-            return win
-        }
-
-        // Deliver a second handoff token with the SAME operationID -> MUST reuse `firstWin` without spawning a second window!
-        let prodTok2 = try prodHandoff.persist(in: handoffDir)
-        XCTAssertTrue(ErrorFeedback.receive(URL(string: "markdownpreview://report-error?handoff=\(prodTok2.uuidString)")!, handoffDirectory: handoffDir))
-        ErrorFeedback.waitForHandoffReceiveQueueForTesting()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-
-        MainActor.assumeIsolated {
-            XCTAssertEqual(FeedbackMaterialWindow.retainedCountForTesting, 1,
-                           "Q31-02 + H31-01: Production materials retry must NOT open a duplicate window")
-            XCTAssertTrue(FeedbackMaterialWindow.allRetainedForTesting.first === firstWin)
-            XCTAssertEqual(firstWin.editorTextForTesting, "prod unsaved user edit",
-                           "Q31-02 + H31-01: Production materials retry must preserve live unsaved edits")
-        }
-    }
 
     // MARK: - Q-03 (P2): Rebuilding WebView clears expired activeSearchSizeRecheckToken and coalesce key
 
@@ -587,143 +478,15 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q-08 (P2): Document picker rejects exact 20 MiB document that overflows with manifest.json while preserving prior selection
 
-    func testQ31_08_DocumentPickerRejectsOversizedPackageWithManifestAndKeepsPriorSelection() throws {
-        let exactLimitFile = isolation.rootDirectory.appendingPathComponent("exact-20mib.md")
-        // Create an exact 20 MiB ASCII payload (readable by FeedbackReproduction.document, but
-        // exceeds FeedbackReproduction.inputLimit once manifest.json is added!).
-        let exact20MiB = String(repeating: "a", count: FeedbackReproduction.inputLimit)
-        try Data(exact20MiB.utf8).write(to: exactLimitFile)
-
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.includeDiagnostics = false
-        draft.includeDocument = true
-        draft.materialContext = FeedbackMaterialContext.captured(document: "# Prior Usable Doc\n", url: nil, first: nil, last: nil)
-
-        let panel = IncidentReportWindow(draft: draft)
-        openedWindows.append(panel)
-        panel.window?.isReleasedWhenClosed = false
-        XCTAssertTrue(waitUntil(timeout: 5.0) { !panel.isPreparingForTesting })
-        let priorZip = draft.attachmentURL
-        XCTAssertNotNil(priorZip)
-
-        panel.applyChosenDocumentAsyncForTesting(exactLimitFile)
-        XCTAssertTrue(waitUntil(timeout: 10.0) { !panel.isReplacingDocumentForTesting && !panel.isPreparingForTesting })
-
-        // Prior usable selection MUST remain active and status MUST report the 20 MB limit!
-        XCTAssertEqual(draft.materialContext?.document, "# Prior Usable Doc\n",
-                       "Q31-08: Rejecting an over-budget replacement must preserve the prior usable document")
-        XCTAssertTrue(draft.includeDocument)
-        XCTAssertTrue(panel.statusTextForTesting.contains("20 MB"),
-                      "Q31-08: Status must report the 20 MB limit, got: \(panel.statusTextForTesting)")
-    }
 
     // MARK: - Q-09 (P2): Escaped-notes metadata overflow does not offer Continue Without Fragment or discard excerpt
 
-    func testQ31_09_EscapedNotesMetadataOverflowKeepsSampleAndDoesNotOfferContinueWithoutFragment() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook)
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Doc\nBody\n",
-            sample: "EXCERPT_MUST_SURVIVE_Q31_09",
-            originalURL: nil,
-            provenance: "captured",
-            displayName: "doc.md"
-        )
-        draft.includeDocument = true
-        // 4,000 ASCII ESC bytes = 4,000 UTF-8 bytes (<= 8,000), but JSON-escaping each `\u001b`
-        // expands to 6 bytes -> 24,000 bytes in request metadata alone (> 16,384 byte limit)!
-        draft.notes = String(repeating: "\u{001B}", count: 4000)
-        XCTAssertLessThanOrEqual(draft.notes.utf8.count, 8000)
-
-        XCTAssertFalse(ErrorFeedback.canResolvePayloadOverflowByDroppingSample(draft, transport: .hostDocumentReview),
-                       "Q31-09: Removing sample cannot shrink metadata-only overflow in hostDocumentReview")
-        XCTAssertFalse(ErrorFeedback.canResolvePayloadOverflowByDroppingSample(draft, transport: .hostMaterials),
-                       "Q31-09: Removing sample cannot shrink notes that alone exceed 16 KB")
-        XCTAssertEqual(
-            ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: true, materialReview: false),
-            .encodedPayloadExceeded
-        )
-
-        ErrorFeedback.report(draft, review: true)
-        let panel = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-        openedWindows.append(panel)
-        panel.window?.isReleasedWhenClosed = false
-
-        XCTAssertEqual(draft.materialContext?.sample, "EXCERPT_MUST_SURVIVE_Q31_09",
-                       "Q31-09: Excerpt must remain intact when metadata alone overflows")
-        XCTAssertTrue(panel.isHostHandoffRetryButtonHiddenForTesting,
-                      "Q31-09: Continue Without Fragment must NOT be offered when dropping sample cannot make the request fit")
-    }
 
     // MARK: - Q-10 (P2): Quick Look Report and Review use distinct transport pending keys and do not suppress each other
 
-    func testQ31_10_QuickLookReportAndReviewDoNotSuppressEachOther() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        ErrorFeedback.followRepliesEnabled = { false }
-
-        var sentTransports: [ErrorFeedback.QuickLookFeedbackTransport] = []
-        var completions: [(SearchLaunchOutcome) -> Void] = []
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, transport, finish in
-            sentTransports.append(transport)
-            completions.append(finish)
-        }
-
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook)
-        let draft = IncidentDraft(incident)
-
-        // Start Report This Problem (.directGitHub) and leave it pending.
-        ErrorFeedback.report(draft, review: false)
-        XCTAssertEqual(sentTransports, [.directGitHub])
-
-        // Duplicate Report click while pending still coalesces!
-        ErrorFeedback.report(draft, review: false)
-        XCTAssertEqual(sentTransports, [.directGitHub])
-
-        // Distinct Review Feedback click MUST NOT be suppressed by pending directGitHub!
-        ErrorFeedback.report(draft, review: true)
-        XCTAssertEqual(sentTransports, [.directGitHub, .hostReview],
-                       "Q31-10: Quick Look Review Feedback must not be silently dropped while Report This Problem is pending")
-
-        // Settle both cleanly
-        for cb in completions { cb(.confirmed) }
-    }
 
     // MARK: - Q-11 (P2): Replacement Quick Look editor receives late report failure from closed earlier editor
 
-    func testQ31_11_ReplacementQuickLookEditorReceivesLateReportFailure() throws {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = true
-        ErrorFeedback.followRepliesEnabled = { false }
-
-        var capturedDirectFinish: ((SearchLaunchOutcome) -> Void)?
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, transport, finish in
-            if transport == .directGitHub {
-                capturedDirectFinish = finish
-            } else {
-                finish(.failed)
-            }
-        }
-
-        let incident = ErrorIncident(kind: .renderer, source: .quicklook)
-        let draft = IncidentDraft(incident)
-
-        // Start direct report from an editor whose handler declines delivery (simulating closed editor).
-        ErrorFeedback.report(draft, review: false, onDeliveryFailureHandled: { _, _ in false })
-        XCTAssertNotNil(capturedDirectFinish)
-
-        // Open replacement Quick Look fallback editor via failed My Feedback handoff for the SAME incident!
-        ErrorFeedback.openFollowUp(incident)
-        let replacement = try XCTUnwrap(ErrorFeedback.windowForTesting(incidentID: incident.id))
-        openedWindows.append(replacement)
-        replacement.window?.isReleasedWhenClosed = false
-        XCTAssertFalse(replacement.isBrowserLaunchFailedForTesting)
-
-        // Now deliver the late failure from the closed earlier report -> replacement MUST receive it!
-        capturedDirectFinish?(.failed)
-        XCTAssertTrue(replacement.isBrowserLaunchFailedForTesting,
-                      "Q31-11: Live replacement Quick Look editor must receive late browser-launch failure")
-    }
 
     // MARK: - Q-12 (P2): Late preference refresh after timeout applies cached dark theme on poll
 

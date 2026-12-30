@@ -15,19 +15,7 @@ final class Round28SharedAndQuickLookTests: XCTestCase {
         PrivateFileWriter.lstatRevisionProviderForTesting = nil
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
         DestinationPublicationQueue.shared.destinationExpectationProviderForTesting = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.replacementConfirmationProviderForTesting = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
-        IncidentNotice.detachedSaveFailurePresenterForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         FeedbackAttachmentJob.directoryOverride = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
@@ -43,19 +31,7 @@ final class Round28SharedAndQuickLookTests: XCTestCase {
         PrivateFileWriter.lstatRevisionProviderForTesting = nil
         DestinationPublicationQueue.shared.replaceExistingConfirmationProviderForTesting = nil
         DestinationPublicationQueue.shared.destinationExpectationProviderForTesting = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.replacementConfirmationProviderForTesting = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.beforeSaveReportWriteHookForTesting = nil
-        IncidentNotice.detachedSaveFailurePresenterForTesting = nil
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
-        ErrorFeedback.quickLookTrackingRetrySenderForTesting = nil
-        ErrorFeedback.quickLookPreferenceTimeoutForTesting = nil
-        ErrorFeedback.confirmPrepareMaterialsForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         FeedbackAttachmentJob.directoryOverride = nil
         if let defaults = isolation?.defaults {
@@ -249,137 +225,6 @@ final class Round28SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q28-02 (P2): Non-overlapping replace succeeds on approval, preserves file on cancel, rejects concurrent change
 
-    @MainActor
-    func testQ28_02_ReportAndPDFWritersAllowConfirmedReplaceDistinguishCancelAndRejectConcurrentChange() throws {
-        // 1) IncidentReportWindow saveReport: two non-overlapping saves to the same file
-        let reportURL = isolation.rootDirectory.appendingPathComponent("q28-02-report.md")
-        let queue = DestinationPublicationQueue()
-        let draft = IncidentDraft(ErrorFeedback.capture(.renderer, stage: "q28-02"))
-        draft.notes = "First snapshot notes"
-        let win = IncidentReportWindow(draft: draft)
-        openedWindows.append(win)
-        win.reportPublicationQueue = queue
-        win.saveReportDestinationProviderForTesting = { reportURL }
-
-        // Save #1 (absent destination -> succeeds without confirmation prompt)
-        var confirmCalls = 0
-        win.replacementConfirmationProviderForTesting = { _, _ in
-            confirmCalls += 1
-            return true
-        }
-        win.saveReportForTesting()
-        XCTAssertTrue(waitUntil { FileManager.default.fileExists(atPath: reportURL.path) } && waitDrained(queue))
-        XCTAssertEqual(confirmCalls, 0)
-        let firstBytes = try Data(contentsOf: reportURL)
-        XCTAssertTrue(String(decoding: firstBytes, as: UTF8.self).contains("First snapshot notes"))
-
-        // Save #2 (existing unchanged destination after queue drained -> Replace approved -> succeeds!)
-        win.setNotesForTesting("Second snapshot notes")
-        win.saveReportForTesting()
-        XCTAssertTrue(waitUntil { confirmCalls == 1 } && waitDrained(queue))
-        let secondBytes = try Data(contentsOf: reportURL)
-        XCTAssertTrue(String(decoding: secondBytes, as: UTF8.self).contains("Second snapshot notes"))
-
-        // Save #3 (user cancels Replace -> file stays intact, NO failure banner!)
-        win.setNotesForTesting("Third cancelled notes")
-        win.replacementConfirmationProviderForTesting = { _, _ in
-            confirmCalls += 1
-            return false
-        }
-        var detachedFailures = 0
-        win.detachedSaveFailurePresenterForTesting = { _, _, _, _, _ in detachedFailures += 1 }
-        win.saveReportForTesting()
-        XCTAssertTrue(waitUntil { confirmCalls == 2 } && waitDrained(queue))
-        XCTAssertEqual(try Data(contentsOf: reportURL), secondBytes, "Cancel must leave existing report intact")
-        XCTAssertEqual(detachedFailures, 0, "Cancel must stay distinct from failure")
-
-        // Save #4 (file mutates AFTER Replace consent -> must reject and preserve external edit!)
-        let externalReport = Data("CONCURRENT_EXTERNAL_REPORT_EDIT".utf8)
-        win.replacementConfirmationProviderForTesting = { _, _ in
-            confirmCalls += 1
-            try? externalReport.write(to: reportURL, options: .atomic)
-            return true
-        }
-        win.setNotesForTesting("Fourth stale notes")
-        win.saveReportForTesting()
-        XCTAssertTrue(waitUntil { confirmCalls == 3 } && waitDrained(queue))
-        XCTAssertEqual(try Data(contentsOf: reportURL), externalReport, "Changed file after consent must produce conflict")
-
-        // 2) PDFPrintOperationRunner (production PDF writer): non-overlapping replace + cancel + conflict
-        let pdfDest = isolation.rootDirectory.appendingPathComponent("q28-02-export.pdf")
-        let pdfQueue = DestinationPublicationQueue()
-        let firstPDF = Data("%PDF-1.4 FIRST".utf8)
-        let secondPDF = Data("%PDF-1.4 SECOND".utf8)
-        let thirdPDF = Data("%PDF-1.4 THIRD".utf8)
-
-        func runPDFCommit(
-            bytes: Data,
-            confirm: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
-        ) -> (succeeded: Bool, cancelled: Bool) {
-            let staging = isolation.rootDirectory.appendingPathComponent(".flux-pdf-\(UUID().uuidString).pdf")
-            try? bytes.write(to: staging)
-            let ticket = pdfQueue.reserveTicket(for: pdfDest)
-            let arbiter = PDFPublicationArbiter()
-            var succeeded = false
-            var cancelled = false
-            let exp = expectation(description: "pdf commit")
-            let runner = PDFPrintOperationRunner(
-                stagingURL: staging,
-                destinationURL: pdfDest,
-                protectedInputURLs: [],
-                protectedInputIdentity: nil,
-                ioQueue: DispatchQueue(label: "test.q28-02.pdf.\(UUID().uuidString)"),
-                arbiter: arbiter,
-                destinationTicket: ticket,
-                destinationExpectation: nil,
-                publicationQueue: pdfQueue,
-                hostWindow: nil,
-                replaceConfirmationProvider: confirm,
-                beginCommit: nil,
-                onCancelled: {
-                    cancelled = true
-                    exp.fulfill()
-                },
-                completion: { ok in
-                    succeeded = ok
-                    exp.fulfill()
-                }
-            )
-            runner.printOperationDidRun(NSPrintOperation(), success: true, contextInfo: nil)
-            wait(for: [exp], timeout: 3.0)
-            _ = waitDrained(pdfQueue)
-            return (succeeded, cancelled)
-        }
-
-        // First PDF save (absent)
-        let r1 = runPDFCommit(bytes: firstPDF, confirm: { _, _ in true })
-        XCTAssertTrue(r1.succeeded && !r1.cancelled)
-        XCTAssertEqual(try Data(contentsOf: pdfDest), firstPDF)
-
-        // Second non-overlapping PDF save (approved Replace)
-        var pdfConfirmCount = 0
-        let r2 = runPDFCommit(bytes: secondPDF, confirm: { _, _ in
-            pdfConfirmCount += 1
-            return true
-        })
-        XCTAssertEqual(pdfConfirmCount, 1)
-        XCTAssertTrue(r2.succeeded && !r2.cancelled)
-        XCTAssertEqual(try Data(contentsOf: pdfDest), secondPDF)
-
-        // Third PDF save (user cancels Replace -> distinct cancellation, previous PDF intact)
-        let r3 = runPDFCommit(bytes: thirdPDF, confirm: { _, _ in false })
-        XCTAssertTrue(!r3.succeeded && r3.cancelled)
-        XCTAssertEqual(try Data(contentsOf: pdfDest), secondPDF)
-
-        // Fourth PDF save (file changes after consent -> conflict failure, preserves external PDF)
-        let externalPDF = Data("%PDF-1.4 EXTERNAL_CHANGE".utf8)
-        let r4 = runPDFCommit(bytes: thirdPDF, confirm: { _, _ in
-            try? externalPDF.write(to: pdfDest, options: .atomic)
-            return true
-        })
-        XCTAssertTrue(!r4.succeeded && !r4.cancelled)
-        XCTAssertEqual(try Data(contentsOf: pdfDest), externalPDF)
-    }
 
     // MARK: - Q28-03 (P2): Stopping Follow cancels forced Start/Resume tail during image analysis
 
@@ -789,88 +634,6 @@ final class Round28SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q28-08 (P2): Legacy missing-ZIP staged repair refreshes fingerprint, digest, size, and provenance
 
-    func testQ28_08_LegacyMissingZipStagedRepairUpdatesVerificationMetadataAndPassesReloadVerification() throws {
-        let root = isolation.rootDirectory.appendingPathComponent("q28-08-attachments", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        FeedbackAttachmentJob.directoryOverride = root
-
-        for (label, initialDigest, initialSize) in [
-            ("stale-digest", String(repeating: "a", count: 64) as String?, 12 as Int?),
-            ("missing-digest", nil as String?, nil as Int?),
-        ] {
-            let incident = ErrorFeedback.capture(.renderer, stage: "q28-08-\(label)")
-            let jobFolder = root.appendingPathComponent(incident.id.uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(at: jobFolder, withIntermediateDirectories: true)
-
-            let originalKey = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
-            let docText = "# Legacy Doc \(label)\n"
-            let legacyJob = FeedbackAttachmentJob(
-                incident: incident,
-                notes: "legacy notes",
-                includeDiagnostics: false,
-                document: docText,
-                displayName: "legacy.md",
-                fingerprint: "legacy-old-fingerprint-\(label)",
-                key: originalKey,
-                receipt: nil,
-                sharePublic: false,
-                created: Date(),
-                zipSHA256: initialDigest,
-                zipSize: initialSize,
-                uploadState: .staged,
-                revision: 1,
-                resourceCount: 0,
-                sourceFormat: .markdown,
-                windowScope: nil,
-                startLineOffset: nil,
-                startLineUnknown: nil,
-                provenance: nil
-            )
-            // Persist legacy metadata + document WITHOUT zip.
-            try PrivateFileWriter.writeAtomic(Data(docText.utf8), to: legacyJob.documentFile)
-            let encoded = try JSONEncoder().encode(legacyJob)
-            try PrivateFileWriter.writeAtomic(encoded, to: legacyJob.metadataFile)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: legacyJob.zip.path))
-
-            // Rebuild a real candidate ZIP under restored draft provenance (different fingerprint & digest).
-            let draft = IncidentDraft(incident)
-            draft.includeDocument = true
-            draft.includeDiagnostics = false
-            draft.shareAttachment = false
-            draft.notes = "legacy notes"
-            draft.preparedAttachmentJobKey = originalKey
-            draft.materialContext = FeedbackMaterialContext(
-                document: docText,
-                sample: nil,
-                originalURL: nil,
-                provenance: "restored-feedback-draft",
-                displayName: "legacy.md",
-                startLineOffset: 0,
-                sourceFormat: .markdown,
-                windowScope: .full,
-                startLineUnknown: false
-            )
-            let candidateZipURL = isolation.rootDirectory.appendingPathComponent("q28-08-\(label).zip")
-            let candidateZipBytes = Data("PK\u{03}\u{04}REBUILT_ZIP_\(label)".utf8)
-            try candidateZipBytes.write(to: candidateZipURL)
-            let expectedSHA = FeedbackAttachmentClient.digest(candidateZipBytes)
-            let updatedFingerprint = FeedbackAttachmentClient.digest(Data("rebuilt-fp-\(label)".utf8))
-            draft.attachmentFingerprint = updatedFingerprint
-
-            let repaired = try FeedbackAttachmentJob.prepare(draft, zip: candidateZipURL, expectedZipSHA256: expectedSHA)
-            XCTAssertEqual(repaired.key, originalKey, "\(label): Original key must be preserved")
-            XCTAssertEqual(repaired.zipSHA256, expectedSHA, "\(label): Repaired metadata must record new ZIP SHA-256")
-            XCTAssertEqual(repaired.zipSize, candidateZipBytes.count, "\(label): Repaired metadata must record new ZIP size")
-            XCTAssertEqual(repaired.fingerprint, updatedFingerprint, "\(label): Repaired metadata must record updated fingerprint")
-            XCTAssertEqual(repaired.provenance, "restored-feedback-draft")
-
-            // Reload from disk and verify readVerifiedZIP() agrees completely.
-            let reloaded = try FeedbackAttachmentJob.load(incident.id)
-            XCTAssertEqual(reloaded.zipSHA256, expectedSHA)
-            XCTAssertEqual(reloaded.zipSize, candidateZipBytes.count)
-            XCTAssertEqual(try reloaded.readVerifiedZIP(), candidateZipBytes)
-        }
-    }
 
     // MARK: - Q28-09 (P3): Pausing during image analysis restores reading-time collection for retained preview
 

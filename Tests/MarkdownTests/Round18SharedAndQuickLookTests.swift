@@ -43,14 +43,9 @@ final class Round18SharedAndQuickLookTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r18-shared")
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
-        PendingDirectFeedbackRegistration.readFileDataForTesting = nil
         IncidentNotice.copyReportWriter = nil
         LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.resourceBundleProvider = { Bundle(for: PreviewViewController.self) }
@@ -58,14 +53,9 @@ final class Round18SharedAndQuickLookTests: XCTestCase {
     }
 
     override func tearDown() {
-        ErrorFeedback.isQuickLookProcessOverrideForTesting = nil
-        ErrorFeedback.quickLookReportSenderForTesting = nil
-        ErrorFeedback.quickLookReportOutcomeSenderForTesting = nil
         ErrorFeedback.followRepliesEnabled = nil
-        ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         RecentDocumentHistory.mountedMoveClassifierForTesting = nil
-        PendingDirectFeedbackRegistration.readFileDataForTesting = nil
         IncidentNotice.copyReportWriter = nil
         if let defaults = isolation?.defaults {
             LocalizationManager.resetForTesting(defaults: defaults)
@@ -330,120 +320,9 @@ final class Round18SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q18-06: Broker lease expiry carries .unconfirmed so operationID is preserved and no duplicate draft opens
 
-    func testQ18_06_BrokerLeaseExpiryRepliesUnconfirmedAndDeduplicatesRetryAcrossLateSuccess() {
-        let coordinator = FeedbackHandoffBrokerCoordinator(ttl: 60, inFlightLeaseTimeout: 0.08)
-        let opID = UUID()
-        var launchCount = 0
-        var deferredSettle: ((Bool) -> Void)?
-
-        let firstExp = expectation(description: "first lease expires as unconfirmed")
-        var firstStatus: BrokerLaunchStatus?
-        coordinator.dispatchWithStatus(operationID: opID, reply: { status in
-            firstStatus = status
-            firstExp.fulfill()
-        }) { settle in
-            launchCount += 1
-            deferredSettle = settle
-        }
-        wait(for: [firstExp], timeout: 2.0)
-        XCTAssertEqual(firstStatus, .unconfirmed, "Broker lease expiry must reply .unconfirmed, not definitive .failed")
-        XCTAssertEqual(launchCount, 1)
-
-        // Replay while unconfirmed must also reply .unconfirmed and NOT start a second host open.
-        let replayUnconfirmedExp = expectation(description: "replay while unconfirmed")
-        var replayStatus: BrokerLaunchStatus?
-        coordinator.dispatchWithStatus(operationID: opID, reply: { status in
-            replayStatus = status
-            replayUnconfirmedExp.fulfill()
-        }) { _ in
-            launchCount += 1
-        }
-        wait(for: [replayUnconfirmedExp], timeout: 2.0)
-        XCTAssertEqual(replayStatus, .unconfirmed)
-        XCTAssertEqual(launchCount, 1)
-
-        // Late host open succeeds -> next retry with same operationID reconciles to .confirmed with ZERO duplicate launch!
-        deferredSettle?(true)
-        let reconcileExp = expectation(description: "retry after late success reconciles")
-        var finalStatus: BrokerLaunchStatus?
-        coordinator.dispatchWithStatus(operationID: opID, reply: { status in
-            finalStatus = status
-            reconcileExp.fulfill()
-        }) { _ in
-            launchCount += 1
-        }
-        wait(for: [reconcileExp], timeout: 2.0)
-        XCTAssertEqual(finalStatus, .confirmed)
-        XCTAssertEqual(launchCount, 1, "Late success must reconcile without creating a duplicate host review draft")
-    }
 
     // MARK: - Q18-07 / H18-09 / H18-10: Async non-blocking registration drain & transient read failure preserves marker
 
-    @MainActor
-    func testQ18_07_H18_09_H18_10_RegistrationDrainIsNonBlockingCoalescedAndRetainsMarkerOnTransientError() async throws {
-        let regDir = isolation.rootDirectory.appendingPathComponent("q18-07-reg")
-        try FileManager.default.createDirectory(at: regDir, withIntermediateDirectories: true)
-        let incident = ErrorFeedback.capture(.renderer, stage: "render-markdown")
-        _ = try PendingDirectFeedbackRegistration(incidentID: incident.id, date: incident.date, createdAt: Date()).persist(in: regDir)
-        let markerURL = regDir.appendingPathComponent(PendingDirectFeedbackRegistration.prefix + incident.id.uuidString + ".json")
-
-        let prefs = AppearancePreference(
-            sharedStore: SharedPreferenceStore(
-                fileURL: isolation.rootDirectory.appendingPathComponent("q18-07-prefs.plist"),
-                alwaysReload: false
-            ),
-            localStore: isolation.defaults,
-            migrateFromAppGroup: false,
-            history: nil,
-            reportSaveFailures: false
-        )
-        prefs.feedbackFollowRepliesEnabled = true
-        let followFile = isolation.rootDirectory.appendingPathComponent("q18-07-followup.json")
-        let controller = FeedbackFollowUpController(
-            file: followFile,
-            defaults: isolation.defaults,
-            attachmentJobsProvider: { [] },
-            directRegistrationDirectory: regDir,
-            sharedPreference: prefs
-        )
-
-        // H18-10: Transient read failure leaves marker intact on disk so the next drain recovers it!
-        PendingDirectFeedbackRegistration.readFileDataForTesting = { _, _ in
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
-        }
-        controller.consumePendingDirectRegistrations()
-        await controller.waitForDirectRegistrationDrainForTesting()
-        XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path), "Transient read error must NOT delete the only tracking marker")
-        XCTAssertTrue(controller.state.reports.isEmpty)
-
-        // Restore reader and hold the directory lock briefly on a background thread while calling show()/consume:
-        // main actor must return immediately without blocking on the lock!
-        PendingDirectFeedbackRegistration.readFileDataForTesting = nil
-        let lockPath = regDir.appendingPathComponent("transfer.lock").path
-        let lockHeld = expectation(description: "lock acquired")
-        let releaseLock = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard fd >= 0 else { lockHeld.fulfill(); return }
-            defer { Darwin.close(fd) }
-            _ = flock(fd, LOCK_EX)
-            lockHeld.fulfill()
-            _ = releaseLock.wait(timeout: .now() + 2.0)
-            _ = flock(fd, LOCK_UN)
-        }
-        await fulfillment(of: [lockHeld], timeout: 2.0)
-
-        let t0 = CFAbsoluteTimeGetCurrent()
-        controller.consumePendingDirectRegistrations()
-        controller.consumePendingDirectRegistrations()
-        let elapsed = CFAbsoluteTimeGetCurrent() - t0
-        XCTAssertLessThan(elapsed, 0.15, "consumePendingDirectRegistrations must not block @MainActor on shared directory lock")
-
-        releaseLock.signal()
-        await controller.waitForDirectRegistrationDrainForTesting()
-        XCTAssertEqual(controller.state.reports.map(\.incident), [incident.id], "Retained marker must import cleanly on retry")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path), "Marker must be acknowledged only after durable history save")
-    }
 
     // MARK: - Q18-08: Repeated generation rotations never exceed physical concurrency ceiling of 5
 

@@ -23,20 +23,10 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         try super.setUpWithError()
         isolation = try TestEnvironmentIsolationGuard(label: "r12-shared")
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.onMetadataInspectThreadForTesting = nil
     }
 
     override func tearDown() {
         IncidentNotice.copyReportWriter = nil
-        IncidentNotice.saveReportDestinationProvider = nil
-        IncidentNotice.saveReportFileWriterForTesting = nil
-        IncidentNotice.saveReportPublicationQueue = .shared
-        IncidentReportWindow.defaultMetadataInspectorForTesting = nil
-        IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         isolation?.tearDown()
         isolation = nil
         super.tearDown()
@@ -130,149 +120,9 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q12-02: IncidentReportWindow and IncidentNotice fallback report saves serialize via DestinationPublicationQueue off-main
 
-    @MainActor
-    func testQ12_02_ReportSavesUseDestinationQueueOffMain() throws {
-        let target = isolation.rootDirectory.appendingPathComponent("report.txt")
-        let queue = DestinationPublicationQueue()
-        let aEntered = DispatchSemaphore(value: 0)
-        let releaseA = DispatchSemaphore(value: 0)
-
-        // Enqueue an earlier confirmed save A that holds the destination queue off-main.
-        let ticketA = queue.reserveTicket()
-        queue.enqueueConfirmedWrite(ticket: ticketA, to: target) { _, done in
-            aEntered.signal()
-            _ = releaseA.wait(timeout: .now() + 5)
-            try? Data("OLDER_SAVE_A".utf8).write(to: target)
-            done()
-        }
-        XCTAssertEqual(aEntered.wait(timeout: .now() + 3), .success)
-
-        // Save B via IncidentReportWindow while A is held: main thread MUST stay responsive AND B MUST win!
-        let incident = ErrorIncident(kind: .renderer, source: .app)
-        let draft = IncidentDraft(incident)
-        draft.notes = "NEWER_REPORT_B"
-        IncidentReportWindow.defaultMetadataInspectorForTesting = { _ in .absent }
-        let window = IncidentReportWindow(draft: draft)
-        window.reportPublicationQueue = queue
-        window.saveReportDestinationProviderForTesting = { target }
-
-        var mainThreadRanBeforeRelease = false
-        window.saveReportForTesting()
-        DispatchQueue.main.async { mainThreadRanBeforeRelease = true }
-        XCTAssertTrue(waitUntil(timeout: 1.0) { mainThreadRanBeforeRelease }, "Main queue must not block on held destination write")
-
-        releaseA.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) {
-            queue.inFlightTicketCountForTesting == 0
-                && ((try? String(contentsOf: target, encoding: .utf8))?.contains("NEWER_REPORT_B") == true)
-        })
-        window.close()
-
-        // Now verify IncidentNotice fallback Save Report also routes through DestinationPublicationQueue off-main.
-        let target2 = isolation.rootDirectory.appendingPathComponent("fallback-report.txt")
-        let a2Entered = DispatchSemaphore(value: 0)
-        let releaseA2 = DispatchSemaphore(value: 0)
-        let ticketA2 = queue.reserveTicket()
-        queue.enqueueConfirmedWrite(ticket: ticketA2, to: target2) { _, done in
-            a2Entered.signal()
-            _ = releaseA2.wait(timeout: .now() + 5)
-            try? Data("OLDER_FALLBACK_A".utf8).write(to: target2)
-            done()
-        }
-        XCTAssertEqual(a2Entered.wait(timeout: .now() + 3), .success)
-
-        let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 320))
-        let draft2 = IncidentDraft(ErrorIncident(kind: .link, source: .app))
-        draft2.notes = "FALLBACK_REPORT_B"
-        IncidentNotice.copyReportWriter = { _ in false }
-        IncidentNotice.saveReportPublicationQueue = queue
-        IncidentNotice.saveReportDestinationProvider = { target2 }
-        IncidentNotice.fallback(in: hostView, draft: draft2)
-        let notice = try XCTUnwrap(hostView.subviews.compactMap { $0 as? IncidentNotice }.last)
-        notice.performPrimaryRecoveryForTesting() // fails Copy -> mounts Save Report button
-
-        func findButton(in view: NSView, titleContains: String) -> NSButton? {
-            if let b = view as? NSButton, b.title.contains(titleContains) { return b }
-            for sub in view.subviews {
-                if let found = findButton(in: sub, titleContains: titleContains) { return found }
-            }
-            return nil
-        }
-        let saveBtn = try XCTUnwrap(findButton(in: notice, titleContains: ErrorFeedback.text("Save Report…")))
-        saveBtn.performClick(nil)
-
-        var mainRan2 = false
-        DispatchQueue.main.async { mainRan2 = true }
-        XCTAssertTrue(waitUntil(timeout: 1.0) { mainRan2 })
-        releaseA2.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) {
-            queue.inFlightTicketCountForTesting == 0
-                && ((try? String(contentsOf: target2, encoding: .utf8))?.contains("FALLBACK_REPORT_B") == true)
-        })
-    }
 
     // MARK: - Q12-03: Stale session does not recreate resolved conflict after switching Issues (adoptConflicting: true)
 
-    func testQ12_03_StaleSessionDoesNotRecreateConflictAfterAdoptConflicting() throws {
-        let now = Date()
-        let id = UUID()
-        let unrelatedID = UUID()
-        let issue10 = FeedbackIssue(number: 10, title: "Issue 10", body: "", author: "alice", createdAt: now)
-        let issue20 = FeedbackIssue(number: 20, title: "Issue 20", body: "", author: "bob", createdAt: now)
-
-        var disk = FeedbackFollowUpState()
-        disk.register(incident: id, date: now)
-        try disk.associate(incident: id, candidates: [issue10], manual: true)
-        var sessionOther = FeedbackFollowUpState()
-        sessionOther.register(incident: id, date: now)
-        try sessionOther.associate(incident: id, candidates: [issue20], manual: true)
-        disk.mergeRecoveredDiskHistory(sessionOther, compact: false)
-        // Ensure disk starts with primary #10 and conflict #20 (or swap via merge order).
-        var baseDisk = FeedbackFollowUpState()
-        baseDisk.register(incident: id, date: now)
-        try baseDisk.associate(incident: id, candidates: [issue10], manual: true)
-        var with20 = FeedbackFollowUpState()
-        with20.register(incident: id, date: now)
-        try with20.associate(incident: id, candidates: [issue20], manual: true)
-        with20.mergeRecoveredDiskHistory(baseDisk, compact: false)
-        XCTAssertEqual(with20.reports.first?.issue?.number, 10)
-        XCTAssertEqual(with20.reports.first?.conflictingIssue?.number, 20)
-
-        // Both Session A and Session B load primary #10 + conflict #20.
-        var sessionA = with20
-        let loadedPrimariesB: [UUID: Int] = [id: 10]
-        let loadedConflictsB: [UUID: Int] = [id: 20]
-        var sessionB = with20
-
-        // Session A switches to #20 (`adoptConflicting: true`) and persists.
-        let resolution = try XCTUnwrap(sessionA.resolveIssueConflict(incident: id, adoptConflicting: true))
-        var diskAfterA = with20
-        try diskAfterA.mergeAtomicDelta(
-            from: sessionA,
-            loadedFromDisk: [id],
-            untracked: [],
-            loadedPrimariesFromDisk: [id: 10],
-            loadedConflictsFromDisk: [id: 20],
-            conflictResolutions: [id: resolution]
-        )
-        XCTAssertEqual(diskAfterA.reports.first?.issue?.number, 20)
-        XCTAssertNil(diskAfterA.reports.first?.conflictingIssue)
-
-        // Session B registers an unrelated report and saves its unchanged 10/20 snapshot.
-        sessionB.register(incident: unrelatedID, date: now)
-        var diskAfterB = diskAfterA
-        try diskAfterB.mergeAtomicDelta(
-            from: sessionB,
-            loadedFromDisk: [id],
-            untracked: [],
-            loadedPrimariesFromDisk: loadedPrimariesB,
-            loadedConflictsFromDisk: loadedConflictsB
-        )
-        let finalReport = try XCTUnwrap(diskAfterB.reports.first(where: { $0.incident == id }))
-        XCTAssertEqual(finalReport.issue?.number, 20, "Adopted Issue #20 must remain primary")
-        XCTAssertNil(finalReport.conflictingIssue, "Stale session B must not recreate resolved conflict #10")
-        XCTAssertTrue(diskAfterB.reports.contains(where: { $0.incident == unrelatedID }))
-    }
 
     // MARK: - Q12-04: Bounded deadlines for stalled initial read and stalled image analysis
 
@@ -560,95 +410,12 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q12-09: Older incident write does not drop newer supplemental diagnostics for same UUID
 
-    func testQ12_09_OlderIncidentWriteDoesNotDropNewerSupplementalDiagnostics() throws {
-        let storeURL = isolation.rootDirectory.appendingPathComponent("incidents-q12-09.json")
-        let store = ErrorIncidentStore(fileURL: storeURL, asyncPersistence: true)
-        let write1Entered = DispatchSemaphore(value: 0)
-        let releaseWrite1 = DispatchSemaphore(value: 0)
-        var writes = 0
-        store.beforeWriteForTesting = {
-            writes += 1
-            if writes == 1 {
-                write1Entered.signal()
-                _ = releaseWrite1.wait(timeout: .now() + 5)
-            }
-        }
-
-        let initial = ErrorIncident(kind: .fileRead, source: .app)
-        store.record(initial)
-        XCTAssertEqual(write1Entered.wait(timeout: .now() + 3), .success)
-
-        // While initial write is held, record an enriched copy of the SAME incident UUID with supplemental quickLookCheck!
-        var enriched = initial
-        enriched.quickLookCheck = IncidentQuickLookCheck(
-            date: Date(),
-            fields: ["installedCopyRegistered": "true", "signature": "valid"]
-        )
-        store.record(enriched)
-
-        releaseWrite1.signal()
-        store.flush()
-
-        XCTAssertEqual(store.incidents.first(where: { $0.id == initial.id })?.quickLookCheck?.fields["installedCopyRegistered"], "true")
-        let reloaded = ErrorIncidentStore(fileURL: storeURL, asyncPersistence: false)
-        XCTAssertEqual(reloaded.incidents.first(where: { $0.id == initial.id })?.quickLookCheck?.fields["installedCopyRegistered"], "true")
-    }
 
     // MARK: - Q12-10: Clearing error history asynchronously never blocks main thread and preserves post-clear records
 
-    func testQ12_10_ClearErrorHistoryAsyncDoesNotBlockMainAndPreservesPostClearRecord() throws {
-        let storeURL = isolation.rootDirectory.appendingPathComponent("incidents-q12-10.json")
-        let store = ErrorIncidentStore(fileURL: storeURL, asyncPersistence: true)
-        let writeEntered = DispatchSemaphore(value: 0)
-        let releaseWrite = DispatchSemaphore(value: 0)
-        var blockedOnce = false
-        store.beforeWriteForTesting = {
-            if !blockedOnce {
-                blockedOnce = true
-                writeEntered.signal()
-                _ = releaseWrite.wait(timeout: .now() + 5)
-            }
-        }
-
-        let oldIncident = ErrorIncident(kind: .renderer, source: .app)
-        store.record(oldIncident)
-        XCTAssertEqual(writeEntered.wait(timeout: .now() + 3), .success)
-
-        var clearResult: Bool?
-        var mainCallbackRanWhileBlocked = false
-        store.clearAsync(timeout: 2.0) { ok in clearResult = ok }
-        DispatchQueue.main.async { mainCallbackRanWhileBlocked = true }
-        XCTAssertTrue(waitUntil(timeout: 1.0) { mainCallbackRanWhileBlocked }, "Main thread must run while writer is still held")
-
-        // Record a brand new incident AFTER clearAsync was requested.
-        let newerIncident = ErrorIncident(kind: .exportPDF, source: .app)
-        store.record(newerIncident)
-
-        releaseWrite.signal()
-        XCTAssertTrue(waitUntil(timeout: 3.0) { clearResult == true })
-        store.flush()
-
-        let reloaded = ErrorIncidentStore(fileURL: storeURL, asyncPersistence: false)
-        XCTAssertFalse(reloaded.incidents.contains(where: { $0.id == oldIncident.id }))
-        XCTAssertTrue(reloaded.incidents.contains(where: { $0.id == newerIncident.id }))
-    }
 
     // MARK: - Q12-11: Large multiline diagnostics use O(log N) URL builds and respect 6000-byte bound
 
-    func testQ12_11_LargeMultilineDiagnosticsBoundedURLBuildCount() {
-        let incident = ErrorIncident(kind: .general, source: .app)
-        let hugeMultiline = String(repeating: "x\n", count: 32_768)
-        ErrorIncident.urlBuildCountForTesting = 0
-        let result = incident.feedbackURLWithMetadata(
-            includeDiagnostics: true,
-            notes: "User details",
-            customDiagnostics: hugeMultiline
-        )
-        XCTAssertTrue(result.truncated)
-        XCTAssertLessThanOrEqual(result.url.absoluteString.utf8.count, 6000)
-        XCTAssertTrue(result.url.absoluteString.contains(incident.id.uuidString))
-        XCTAssertLessThanOrEqual(ErrorIncident.urlBuildCountForTesting, 25, "Binary search must avoid quadratic 30,000+ URL rebuilds")
-    }
 
     // MARK: - Q12-12: Preview preparation and reading saves resolve paths off the main thread
 
@@ -872,25 +639,6 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Q12-18: Live temporary ZIP owned by an open window survives sweep until released
 
-    func testQ12_18_LiveTemporaryAttachmentSurvivesSweepUntilReleased() throws {
-        let root = isolation.rootDirectory.appendingPathComponent("temp-attachments-q12-18", isDirectory: true)
-        let incidentDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let prepDir = incidentDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: prepDir, withIntermediateDirectories: true)
-        let zipURL = prepDir.appendingPathComponent("FluxMarkdown-reproduction.zip")
-        try Data(repeating: 0x50, count: 1024).write(to: zipURL)
-
-        IncidentDraft.retainActiveTemporaryAttachmentDirectory(for: zipURL)
-        // Sweep with a future clock (+48h) AND tiny byte budget (1 byte): live owned directory MUST survive!
-        let future = Date().addingTimeInterval(48 * 3600)
-        IncidentDraft.sweepTemporaryAttachments(in: root, maxAge: 86400, maxTotalBytes: 1, now: future)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: zipURL.path))
-
-        // After window releases ownership, sweep cleans it up cleanly.
-        IncidentDraft.releaseActiveTemporaryAttachmentDirectory(for: zipURL)
-        IncidentDraft.sweepTemporaryAttachments(in: root, maxAge: 86400, maxTotalBytes: 1, now: future)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: zipURL.path))
-    }
 
     // MARK: - Q12-19: Failed settings-history writes enforce in-memory 200-event / 20-startup retention bounds
 
@@ -1004,34 +752,4 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - Feedback Panel Visual Design System & Responsive Height Invariants
 
-    func testFeedbackPanelStyleCoverageAndReportWindowResponsiveHeight() throws {
-        // Every FailureKind resolves a valid contextual SF Symbol badge.
-        for kind in FailureKind.allCases {
-            let style = FeedbackPanelStyle.badgeStyle(for: kind)
-            XCTAssertNotNil(
-                FeedbackPanelStyle.symbol(style.symbol, fallbacks: style.fallbacks),
-                "FailureKind.\(kind.rawValue) must resolve a valid SF Symbol"
-            )
-        }
-        XCTAssertEqual(FeedbackPanelStyle.layoutDirection(for: "ar"), .rightToLeft)
-        XCTAssertEqual(FeedbackPanelStyle.layoutDirection(for: "en"), .leftToRight)
-
-        // IncidentReportWindow mounts adaptive canvas + expands/collapses height cleanly without leaving dead void.
-        let draft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
-        draft.includeDocument = false
-        let controller = IncidentReportWindow(draft: draft)
-        let window = try XCTUnwrap(controller.window)
-        XCTAssertTrue(window.contentView is FeedbackCanvasView)
-        let collapsedHeight = window.frame.height
-        XCTAssertGreaterThanOrEqual(collapsedHeight, window.minSize.height)
-
-        controller.clickToggleTechnicalForTesting()
-        XCTAssertFalse(controller.isTechnicalHiddenForTesting)
-        let expandedHeight = window.frame.height
-        XCTAssertGreaterThan(expandedHeight, collapsedHeight, "Expanding Diagnostics must grow window height to fit details")
-
-        controller.clickToggleTechnicalForTesting()
-        XCTAssertTrue(controller.isTechnicalHiddenForTesting)
-        XCTAssertLessThan(window.frame.height, expandedHeight, "Collapsing Diagnostics must restore snug height")
-    }
 }

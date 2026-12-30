@@ -58,8 +58,6 @@ final class Round41SharedAndQuickLookTests: XCTestCase {
         PrivateFileWriter.preserveDisplacedHookForTesting = nil
         PrivateFileWriter.forceAtomicExchangeUnsupportedForTesting = false
         PrivateFileWriter.lastPreservedConflictURLForTesting = nil
-        FeedbackAttachmentJob.AssociationLease.shouldFailAcquireForTesting = nil
-        PendingDirectFeedbackRegistration.readFileDataForTesting = nil
         DocumentOpenSupport.failureReasonClassifierForTesting = nil
         DocumentOpenSupport.classificationTimeoutForTesting = nil
         IncidentNotice.revealInspectorForTesting = nil
@@ -96,8 +94,6 @@ final class Round41SharedAndQuickLookTests: XCTestCase {
         PrivateFileWriter.preserveDisplacedHookForTesting = nil
         PrivateFileWriter.forceAtomicExchangeUnsupportedForTesting = false
         PrivateFileWriter.lastPreservedConflictURLForTesting = nil
-        FeedbackAttachmentJob.AssociationLease.shouldFailAcquireForTesting = nil
-        PendingDirectFeedbackRegistration.readFileDataForTesting = nil
         DocumentOpenSupport.failureReasonClassifierForTesting = nil
         DocumentOpenSupport.classificationTimeoutForTesting = nil
         IncidentNotice.revealInspectorForTesting = nil
@@ -241,119 +237,9 @@ final class Round41SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-03 (P1): Failed association lease acquisition blocks unlocked POST and remains retryable
 
-    func testF03_FailedAssociationLeasePreventsUnlockedPostAndRetriesCleanlyOnRecovery() async throws {
-        let incident = makeIncident()
-        let zipBytes = Data("PK-r41-f03".utf8)
-        let receiptID = String(repeating: "a", count: 64)
-        let jobKey = String(repeating: "b", count: 64)
-        let receipt = FeedbackAttachmentReceipt(
-            id: receiptID,
-            url: nil,
-            size: zipBytes.count,
-            sha256: FeedbackAttachmentClient.digest(zipBytes),
-            delete_token: String(repeating: "d", count: 64),
-            expires_at: Int(Date().timeIntervalSince1970) + 86_400,
-            visibility: "private"
-        )
-        let job = FeedbackAttachmentJob(
-            incident: incident,
-            notes: "",
-            includeDiagnostics: false,
-            document: "# doc",
-            displayName: "doc.md",
-            fingerprint: FeedbackAttachmentClient.digest(zipBytes),
-            key: jobKey,
-            receipt: receipt,
-            opened: true,
-            linked: false,
-            created: Date(),
-            zipSHA256: FeedbackAttachmentClient.digest(zipBytes),
-            zipSize: zipBytes.count,
-            uploadState: .uploaded,
-            revision: 1
-        )
-        let folder = FeedbackAttachmentJob.root.appendingPathComponent(incident.id.uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try zipBytes.write(to: folder.appendingPathComponent("reproduction.zip"))
-        try Data("# doc".utf8).write(to: folder.appendingPathComponent("document.txt"))
-        try JSONEncoder().encode(job).write(to: folder.appendingPathComponent("job.json"))
-
-        let reqLock = NSLock()
-        var postedIssues: [Int] = []
-        QS41AttachmentURLProtocol.setHandler { req in
-            if let body = req.httpBody,
-               let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-               let issueNum = json["issue"] as? Int {
-                reqLock.lock(); postedIssues.append(issueNum); reqLock.unlock()
-            } else {
-                reqLock.lock(); postedIssues.append(-1); reqLock.unlock()
-            }
-            return .success((204, Data()))
-        }
-        let client = makeClient()
-
-        // 1) Inject lease acquisition failure -> ZERO requests sent and job stays unlinked/retryable.
-        FeedbackAttachmentJob.AssociationLease.shouldFailAcquireForTesting = { _, _ in true }
-        let coordA = FeedbackAttachmentCoordinator()
-        let coordB = FeedbackAttachmentCoordinator()
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { await coordA.associate(incident: incident.id, issue: 101, client: client) }
-            group.addTask { await coordB.associate(incident: incident.id, issue: 202, client: client) }
-        }
-        reqLock.lock(); let unlockedCount = postedIssues.count; reqLock.unlock()
-        XCTAssertEqual(unlockedCount, 0, "Failed lease acquisition must send zero unlocked association requests")
-        let afterFail = try XCTUnwrap(try FeedbackAttachmentJob.loadMetadataIfPresent(incident.id))
-        XCTAssertFalse(afterFail.linked)
-        XCTAssertNil(afterFail.linkedIssueNumber)
-
-        // 2) Restore lease acquisition -> retry succeeds and journal agrees with last serialized target.
-        FeedbackAttachmentJob.AssociationLease.shouldFailAcquireForTesting = nil
-        await coordB.associate(incident: incident.id, issue: 202, client: client)
-        let afterRecovery = try XCTUnwrap(try FeedbackAttachmentJob.loadMetadataIfPresent(incident.id))
-        XCTAssertTrue(afterRecovery.linked)
-        XCTAssertEqual(afterRecovery.linkedIssueNumber, 202)
-        XCTAssertNil(afterRecovery.associationPendingIssueNumber)
-    }
 
     // MARK: - F-04 (P1) & F-16 (P2): Transient EACCES retains Stop Tracking; renamed marker rejected by ID
 
-    func testF04_And_F16_DirectRegistrationEACCESRetainsSuppressionAndRenamedMarkerRejected() throws {
-        let parentDir = isolation.rootDirectory.appendingPathComponent("f04-parent", isDirectory: true)
-        let regDir = parentDir.appendingPathComponent("direct-regs", isDirectory: true)
-        try FileManager.default.createDirectory(at: regDir, withIntermediateDirectories: true)
-
-        let idA = UUID()
-        let idB = UUID()
-        let regA = PendingDirectFeedbackRegistration(incidentID: idA, date: Date(), createdAt: Date())
-        try regA.persist(in: regDir)
-
-        // F-16: Write a renamed marker `direct-reg-<idA>.json` carrying payload for `idB` -> MUST NOT register idB.
-        let mismatchedReg = PendingDirectFeedbackRegistration(incidentID: idB, date: Date(), createdAt: Date())
-        let mismatchedFile = regDir.appendingPathComponent(PendingDirectFeedbackRegistration.prefix + idA.uuidString + ".json")
-        try PrivateFileWriter.writeAtomic(try JSONEncoder().encode(mismatchedReg), to: mismatchedFile)
-
-        let mismatchedBatch = PendingDirectFeedbackRegistration.peekAll(in: regDir)
-        XCTAssertTrue(mismatchedBatch.records.isEmpty, "Renamed marker whose filename UUID != payload incidentID must not register")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: mismatchedFile.path), "Mismatched unchanged marker should be cleaned up")
-
-        // F-04: Persist valid marker, then make parent directory inaccessible (chmod 000 -> EACCES).
-        try regA.persist(in: regDir)
-        chmodRestoreURLs.append(parentDir)
-        XCTAssertEqual(Darwin.chmod(parentDir.path, 0o000), 0)
-
-        let deniedPeek = PendingDirectFeedbackRegistration.peekAll(in: regDir)
-        XCTAssertTrue(deniedPeek.hadTransientFailure, "EACCES on directory must be reported as transient failure")
-        let confirmedUnderEACCES = PendingDirectFeedbackRegistration.acknowledge([idA], in: regDir)
-        XCTAssertTrue(confirmedUnderEACCES.isEmpty, "EACCES must NEVER confirm marker absence or clear Stop Tracking suppression")
-
-        // Restore permissions: marker is still present and confirmable on genuine unlink.
-        XCTAssertEqual(Darwin.chmod(parentDir.path, 0o700), 0)
-        chmodRestoreURLs.removeAll { $0 == parentDir }
-        let afterRestore = PendingDirectFeedbackRegistration.peekAll(in: regDir)
-        XCTAssertEqual(afterRestore.records.map(\.incidentID), [idA])
-        let confirmedAfterRestore = PendingDirectFeedbackRegistration.acknowledge([idA], in: regDir)
-        XCTAssertEqual(confirmedAfterRestore, [idA])
-    }
 
     // MARK: - F-05 (P1): Displaced conflict surfaces structured URL & recovery in DiagramExportBridge and PDF runner
 
@@ -447,59 +333,6 @@ final class Round41SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-07 (P1): Failed document replacement cannot restore a deleted attachment reference
 
-    func testF07_FailedDocumentReplacementDoesNotRestoreRevokedAttachmentReference() throws {
-        let incident = makeIncident()
-        let draft = IncidentDraft(incident)
-        draft.materialContext = FeedbackMaterialContext(
-            document: "# Original",
-            sample: nil,
-            originalURL: nil,
-            provenance: "test",
-            displayName: "orig.md"
-        )
-        draft.includeDocument = true
-        draft.shareAttachment = false
-        draft.notes = "Stable user notes"
-        draft.preparedAttachmentJobKey = String(repeating: "k", count: 64)
-        draft.attachmentFingerprint = "fp-orig"
-        draft.attachmentZipSHA256 = String(repeating: "z", count: 64)
-        draft.attachmentZipVerified = true
-        draft.uploadedAttachmentReference = "FM-\(String(repeating: "c", count: 64))"
-        draft.uploadedAttachmentFingerprint = "fp-orig"
-        draft.uploadedAttachmentVisibility = "private"
-        draft.uploadedAttachmentRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incident.id)
-
-        let window = IncidentReportWindow(draft: draft)
-        openedReportWindows.append(window)
-
-        let readerEntered = DispatchSemaphore(value: 0)
-        let readerRelease = DispatchSemaphore(value: 0)
-        window.documentReaderForTesting = { _ in
-            readerEntered.signal()
-            _ = readerRelease.wait(timeout: .now() + 2.0)
-            throw CocoaError(.fileReadNoPermission)
-        }
-
-        let missingFile = isolation.rootDirectory.appendingPathComponent("replacement.md")
-        window.beginChooseDocumentForTesting(missingFile)
-        XCTAssertEqual(readerEntered.wait(timeout: .now() + 2.0), .success)
-
-        // Delete the uploaded attachment in My Feedback while the replacement read is pending!
-        FeedbackAttachmentCoordinator.advanceRevocationGenerationForTesting(for: incident.id)
-        ErrorFeedback.invalidateAttachmentReceipt(for: incident.id, deletedKey: String(repeating: "k", count: 64))
-        NotificationCenter.default.post(name: FeedbackAttachmentJob.jobsDidChange, object: nil, userInfo: ["incidentID": incident.id])
-
-        // Now fail the document replacement read and wait for rollback to settle.
-        readerRelease.signal()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { !window.isReplacingDocumentForTesting })
-
-        // Original user notes & document survive, but the deleted attachment reference MUST stay absent!
-        XCTAssertEqual(draft.notes, "Stable user notes")
-        XCTAssertEqual(draft.materialContext?.document, "# Original")
-        XCTAssertNil(draft.uploadedAttachmentReference)
-        XCTAssertNil(draft.effectiveUploadedAttachmentReference)
-        XCTAssertFalse(draft.finalReportText.contains("FM-\(String(repeating: "c", count: 64))"))
-    }
 
     // MARK: - F-08 (P2): Quick Look consumes recovery retry only when a content read starts
 
@@ -619,57 +452,6 @@ final class Round41SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-10 (P2): Malformed deferred boundary check restarts scan without losing history or read flags
 
-    func testF10_MalformedDeferredCommentCursorNormalizesOnLoadWithoutDroppingHistory() throws {
-        let dir = isolation.rootDirectory.appendingPathComponent("f10-followup", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let sinceISO = "2026-10-01T00:00:00Z"
-
-        for (label, page, expectedID) in [
-            ("zero-page", Optional(0), Optional(Int64(12))),
-            ("excessive-page", Optional(FeedbackFollowUpState.maxPersistedPaginationPage + 5), Optional(Int64(12))),
-            ("missing-expected-id", Optional(2), Optional<Int64>.none),
-            ("missing-page", Optional<Int>.none, Optional(Int64(12))),
-        ] {
-            var state = FeedbackFollowUpState()
-            let incident = UUID()
-            let now = Date()
-            state.register(incident: incident, date: now)
-            let issue = FeedbackIssue(number: 42, title: "Bug", body: "Incident ID: \(incident.uuidString)", author: "reporter", createdAt: now)
-            try state.associate(incident: incident, candidates: [issue], manual: true, bodyAlreadyVerified: true)
-            let reply = FeedbackReply(id: 99, author: "maintainer", body: "Fixed", createdAt: now)
-            state.merge(number: 42, replies: [reply])
-            _ = state.activate(FeedbackUnreadReply(incident: incident, issue: issue, reply: reply), open: { _ in true })
-            state.updateCommentCursor(
-                incident: incident,
-                issueNumber: 42,
-                cursor: FeedbackCommentCursor(
-                    sinceISO: sinceISO,
-                    nextPage: 3,
-                    lastPageLastCommentID: 42,
-                    scanGeneration: 2,
-                    pendingBoundaryCheckPage: page,
-                    pendingBoundaryCheckExpectedID: expectedID
-                )
-            )
-
-            // Direct storage validation rejects writing malformed deferred pairs.
-            XCTAssertThrowsError(try state.validateForStorage(), "validateForStorage must reject \(label)")
-
-            // Persisted malformed cursor loaded from disk restarts scan cleanly from page 1 of original sinceISO
-            // while preserving replies and read flags!
-            let url = dir.appendingPathComponent("followup-\(label).json")
-            try JSONEncoder().encode(state).write(to: url)
-            let loaded = try FeedbackFollowUpState.load(from: url)
-            XCTAssertEqual(loaded.reports.count, 1, "Report must survive \(label)")
-            XCTAssertTrue(loaded.reports[0].isAcknowledged(99), "Read flag must survive \(label)")
-            let normalized = try XCTUnwrap(loaded.reports[0].commentCursor)
-            XCTAssertEqual(normalized.sinceISO, sinceISO)
-            XCTAssertEqual(normalized.nextPage, 1)
-            XCTAssertNil(normalized.pendingBoundaryCheckPage)
-            XCTAssertNil(normalized.pendingBoundaryCheckExpectedID)
-            XCTAssertEqual(normalized.scanGeneration, 3)
-        }
-    }
 
     // MARK: - F-11 (P2): Numeric plist values return .unavailable instead of bridging to Bool
 
@@ -843,61 +625,6 @@ final class Round41SharedAndQuickLookTests: XCTestCase {
 
     // MARK: - F-15 (P2): Stale .repair- directories cleaned under lock while preserving sole recoverable copy
 
-    func testF15_InterruptedRepairDirectoriesPrunedWhenLiveExistsAndPreservedWhenSoleCopy() throws {
-        let incidentA = makeIncident()
-        let incidentB = makeIncident()
-        let zipBytes = Data("PK-r41-f15".utf8)
-        let sha = FeedbackAttachmentClient.digest(zipBytes)
-        let oldDate = Date().addingTimeInterval(-7200)
-
-        func writeValidJob(at folder: URL, incident: ErrorIncident) throws {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let job = FeedbackAttachmentJob(
-                incident: incident,
-                notes: "",
-                includeDiagnostics: false,
-                document: "# doc",
-                displayName: "doc.md",
-                fingerprint: sha,
-                key: String(repeating: "e", count: 64),
-                receipt: nil,
-                opened: false,
-                linked: false,
-                created: Date(),
-                zipSHA256: sha,
-                zipSize: zipBytes.count,
-                uploadState: .staged,
-                revision: 1
-            )
-            try zipBytes.write(to: folder.appendingPathComponent("reproduction.zip"))
-            try Data("# doc".utf8).write(to: folder.appendingPathComponent("document.txt"))
-            try JSONEncoder().encode(job).write(to: folder.appendingPathComponent("job.json"))
-        }
-
-        // Case 1: Live job A exists + stale `.repair-A-...` copy exists -> prune deletes `.repair-`, keeps live A!
-        let liveA = FeedbackAttachmentJob.root.appendingPathComponent(incidentA.id.uuidString, isDirectory: true)
-        try writeValidJob(at: liveA, incident: incidentA)
-        let repairA = FeedbackAttachmentJob.root.appendingPathComponent(".repair-\(incidentA.id.uuidString)-\(UUID().uuidString)", isDirectory: true)
-        try writeValidJob(at: repairA, incident: incidentA)
-        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: repairA.path)
-
-        // Case 2: Live job B is absent, stale `.repair-B-...` is the sole valid non-expired copy -> preserved!
-        let repairB = FeedbackAttachmentJob.root.appendingPathComponent(".repair-\(incidentB.id.uuidString)-\(UUID().uuidString)", isDirectory: true)
-        try writeValidJob(at: repairB, incident: incidentB)
-        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: repairB.path)
-
-        // Case 3: Incomplete `.repair-` (only document.txt, no job.json) -> deleted after grace interval!
-        let partialRepair = FeedbackAttachmentJob.root.appendingPathComponent(".repair-\(UUID().uuidString)-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: partialRepair, withIntermediateDirectories: true)
-        try Data("partial".utf8).write(to: partialRepair.appendingPathComponent("document.txt"))
-        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: partialRepair.path)
-
-        FeedbackAttachmentJob.pruneExpired(now: Date())
-        XCTAssertTrue(FileManager.default.fileExists(atPath: liveA.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: repairA.path), "Redundant stale .repair- directory must be pruned")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: repairB.path), "Sole recoverable .repair- copy must be preserved")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: partialRepair.path), "Incomplete stale .repair- directory must be pruned")
-    }
 
     // MARK: - F-17 (P2): Malformed web link surfaces contextual .link incident with Copy Link
 
