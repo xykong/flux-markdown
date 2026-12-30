@@ -63,7 +63,7 @@ app: check_toolchain generate
 	if [ -f scripts/issue64/asset-closure.py ]; then \
 		settings_out=$$(mktemp "$${TMPDIR:-/tmp}/flux-build-settings.XXXXXX") || exit 1; \
 		trap 'rm -f "$$err_log" "$$settings_out"' EXIT INT TERM HUP; \
-		if ! xcodebuild -project FluxMarkdown.xcodeproj -target Markdown -configuration $(or $(CONFIGURATION),Release) -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) -showBuildSettings >"$$settings_out" 2>"$$err_log"; then \
+		if ! xcodebuild -project FluxMarkdown.xcodeproj -scheme Markdown -configuration $(or $(CONFIGURATION),Release) -destination 'platform=macOS,arch=$(HOST_ARCH)' $(if $(LOCAL_DEPLOYMENT_TARGET),MACOSX_DEPLOYMENT_TARGET=$(LOCAL_DEPLOYMENT_TARGET)) -showBuildSettings >"$$settings_out" 2>"$$err_log"; then \
 			cat "$$err_log" >&2; \
 			echo "Error: failed to read Markdown build settings for packaged renderer verification." >&2; \
 			exit 1; \
