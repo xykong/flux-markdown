@@ -834,7 +834,7 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
         let expectedReviewByLocale: [String: String] = [
             "en": "Opens FluxMarkdown to review this error and system information before you confirm on GitHub.",
             "zh-Hans": "将打开 FluxMarkdown 以检查此错误和系统信息，随后在 GitHub 上由您确认提交。",
-            "de": "Öffnet FluxMarkdown, damit Sie diesen Fehler und Systeminformationen prüfen können, bevor Sie auf GitHub bestätigen.",
+            "de": "Öffnet FluxMarkdown, damit du diesen Fehler und Systeminformationen prüfen kannst, bevor du auf GitHub bestätigst.",
             "fr": "Ouvre FluxMarkdown pour vérifier cette erreur et les informations système avant confirmation sur GitHub.",
             "es": "Abre FluxMarkdown para revisar este error y la información del sistema antes de confirmar en GitHub.",
             "ar": "يفتح FluxMarkdown لمراجعة هذا الخطأ ومعلومات النظام قبل التأكيد على GitHub.",

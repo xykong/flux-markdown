@@ -44,13 +44,13 @@ final class AppZoomTests: XCTestCase {
         let restored = NativeMagnifyingWebView.initialReadingZoom(from: pref)
         XCTAssertEqual(restored, 1.5, accuracy: 0.001, "Initial reading zoom must restore saved non-default zoomLevel (1.5)")
 
-        // Confirm MarkdownWebView delegates all four zoom restore sites (including pre-initial-reset
-        // initialZoom payload for H14-11) to initialReadingZoom
+        // Confirm MarkdownWebView delegates all five zoom restore sites (including pre-initial-reset
+        // initialZoom payload for H14-11 and hydrated global zoom for R62 H-F01) to initialReadingZoom
         let appSource = try String(
             contentsOf: projectRoot().appendingPathComponent("Sources/Markdown/MarkdownWebView.swift"),
             encoding: .utf8
         )
-        XCTAssertEqual(appSource.components(separatedBy: "initialReadingZoom(from:").count - 1, 4)
+        XCTAssertEqual(appSource.components(separatedBy: "initialReadingZoom(from:").count - 1, 5)
     }
 
     // MARK: - Step Zoom In / Out / Reset via real NativeMagnifyingWebView

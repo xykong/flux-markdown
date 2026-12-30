@@ -952,16 +952,18 @@ final class RenderBenchmarkHarnessTests: XCTestCase {
             }
         }
 
-        // 2. B-F19 + B-F20: Complete 11x7 table passes, and a controlled 80ms post-render
+        // 2. B-F19 + B-F20: Complete 11x7 TSV table (matching real renderTSVTable DOM with generated
+        // Column 1..7 `<thead>` + 11 `<tbody>` data rows) passes, and a controlled 80ms post-render
         // validation delay MUST NOT inflate measured `roundtripMs`!
+        let validHeader = "<thead><tr>" + (1...7).map { "<th>Column \($0)</th>" }.joined() + "</tr></thead>"
         let validRows = [
-            "<tr><th>id</th><th>service</th><th>region</th><th>p50_ms</th><th>p95_ms</th><th>p99_ms</th><th>status</th></tr>"
+            "<tr><td>id</td><td>service</td><td>region</td><td>p50_ms</td><td>p95_ms</td><td>p99_ms</td><td>status</td></tr>"
         ] + (1...9).map { i in
             "<tr><td>\(i)</td><td>svc-\(i)</td><td>us-west</td><td>1.0</td><td>2.0</td><td>3.0</td><td>ok</td></tr>"
         } + [
             "<tr><td>10</td><td>search-index</td><td>ap-south</td><td>3.9</td><td>8.2</td><td>13.4</td><td>ok</td></tr>"
         ]
-        let validTable = "<table>" + validRows.joined() + "</table>"
+        let validTable = "<table>" + validHeader + "<tbody>" + validRows.joined() + "</tbody></table>"
         let validEncoded = String(data: try JSONSerialization.data(withJSONObject: [validTable]), encoding: .utf8)!
         let safeValidTable = String(validEncoded.dropFirst().dropLast())
         _ = try await harness.webView.evaluateJavaScript("""

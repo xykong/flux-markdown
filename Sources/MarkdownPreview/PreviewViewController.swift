@@ -10555,6 +10555,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     internal func markCommittedVisibleRenderForTesting() {
         hasCommittedUsableRenderForCurrentDocument = true
+        if pendingLegacyScrollWorkItem == nil {
+            legacyScrollFallbackResolvedDocGen = documentGeneration
+        }
         webView?.isHidden = false
     }
 
@@ -10712,6 +10715,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
 
     internal var legacyScrollFallbackResolvedDocGenForTesting: Int { legacyScrollFallbackResolvedDocGen }
+    internal var isLegacyScrollFallbackResolvedForCurrentDocumentForTesting: Bool {
+        legacyScrollFallbackResolvedDocGen == documentGeneration
+    }
 
     internal func triggerPreviewRenderForTesting(completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
         renderPendingMarkdown(completion: completion)

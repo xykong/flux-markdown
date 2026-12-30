@@ -1022,7 +1022,11 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
         let prepOK = expectation(description: "prep ok")
         vc2.preparePreviewOfFile(at: file) { _ in prepOK.fulfill() }
         wait(for: [prepOK], timeout: 5.0)
-        XCTAssertTrue(waitUntil { vc2.hasCommittedUsableRenderForTesting && vc2.webView?.isHidden == false })
+        XCTAssertTrue(waitUntil {
+            vc2.hasCommittedUsableRenderForTesting
+                && vc2.webView?.isHidden == false
+                && vc2.isLegacyScrollFallbackResolvedForCurrentDocumentForTesting
+        })
         vc2.viewWillDisappear()
         XCTAssertEqual(vc2.appearancePreferences.getScrollPosition(for: file.path), 0,
                        "Genuine visible scroll back to top must save 0")

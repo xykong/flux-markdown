@@ -984,8 +984,8 @@ final class Round29SharedAndQuickLookTests: XCTestCase {
         draft.notes = boundaryNotes
         XCTAssertEqual(
             ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: true, materialReview: false),
-            .notesExceeded,
-            "Q29-21 & Q31-09: Document review validation must include placeholder transferToken UUID and classify metadata-only overflow as .notesExceeded"
+            .encodedPayloadExceeded,
+            "Q29-21, Q31-09 & R62 Q-F12: Document review validation must include placeholder transferToken UUID and classify notes<=8KB encoded-envelope overflow as .encodedPayloadExceeded"
         )
 
         let matDraft = IncidentDraft(ErrorFeedback.capture(.renderer, stage: "q29-27"))

@@ -416,9 +416,12 @@ export const INSTRUMENT_SCRIPT = `
     if (outputDiv && !result.error_ui_visible) {
       if (isTsv) {
         const table = hasQuerySelector ? outputDiv.querySelector('table') : null;
-        const rows = table && typeof table.querySelectorAll === 'function'
-          ? Array.from(table.querySelectorAll('tr'))
-          : [];
+        const tbody = table && typeof table.querySelector === 'function' ? table.querySelector('tbody') : null;
+        const rows = tbody && typeof tbody.querySelectorAll === 'function'
+          ? Array.from(tbody.querySelectorAll('tr'))
+          : (table && typeof table.querySelectorAll === 'function'
+            ? Array.from(table.querySelectorAll('tr'))
+            : []);
         const rowCellCounts = rows.map(r =>
           typeof r.querySelectorAll === 'function' ? r.querySelectorAll('th, td').length : 0
         );

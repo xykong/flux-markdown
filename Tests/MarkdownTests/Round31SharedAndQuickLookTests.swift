@@ -643,7 +643,7 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
                        "Q31-09: Removing sample cannot shrink notes that alone exceed 16 KB")
         XCTAssertEqual(
             ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: true, materialReview: false),
-            .notesExceeded
+            .encodedPayloadExceeded
         )
 
         ErrorFeedback.report(draft, review: true)

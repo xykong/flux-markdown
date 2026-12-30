@@ -260,7 +260,10 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                         if (root && !hasErrorUi) {
                             if (isTsv) {
                                 const table = root.querySelector('table');
-                                const rows = table ? Array.from(table.querySelectorAll('tr')) : [];
+                                const tbody = table ? table.querySelector('tbody') : null;
+                                const rows = tbody
+                                    ? Array.from(tbody.querySelectorAll('tr'))
+                                    : (table ? Array.from(table.querySelectorAll('tr')) : []);
                                 const counts = rows.map(r => r.querySelectorAll('th, td').length);
                                 tsvRowCount = rows.length;
                                 tsvMinColCount = counts.length > 0 ? Math.min(...counts) : 0;
@@ -503,12 +506,14 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
                       hasExpectedContent,
                       mermaidCountMatches,
                       tsvValid else {
+                    let diagRows = (json["tsv_row_count"] as? Int) ?? -1
+                    let diagFirst = (json["tsv_first_header_cell"] as? String) ?? ""
                     finishActiveRender(
                         requestID: replyID,
                         result: .failure(NSError(
                             domain: "Benchmark",
                             code: 10,
-                            userInfo: [NSLocalizedDescriptionKey: "renderMarkdown fulfilled without valid completed fixture render: loggedError=\(activeRenderLoggedError) status=\(renderStatus) generationAdvanced=\(generationAdvanced) errorUiVisible=\(errorUiVisible) hasExpectedContent=\(hasExpectedContent) mermaidCount=\(mermaidCount) expectedMermaid=\(activeRenderExpectedMermaidCount) tsvValid=\(tsvValid)"]
+                            userInfo: [NSLocalizedDescriptionKey: "renderMarkdown fulfilled without valid completed fixture render: loggedError=\(activeRenderLoggedError) status=\(renderStatus) generationAdvanced=\(generationAdvanced) errorUiVisible=\(errorUiVisible) hasExpectedContent=\(hasExpectedContent) mermaidCount=\(mermaidCount) expectedMermaid=\(activeRenderExpectedMermaidCount) tsvValid=\(tsvValid) tsvRows=\(diagRows) tsvFirst=\(diagFirst)"]
                         ))
                     )
                     return
