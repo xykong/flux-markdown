@@ -1647,7 +1647,7 @@ pdir = rec["parent_dir"]
 pid = rec.get("parent_dir_id") if isinstance(rec.get("parent_dir_id"), str) else ""
 if tname in (".", "..") or "/" in tname:
     sys.exit(f"❌ Invalid target_name {tname!r} in quarantine journal {jpath}")
-if not os.path.basename(qdir).startswith(".flux-quarantine."):
+if not os.path.basename(qdir).startswith((".flux-quarantine.", ".flux-uninstall.")):
     sys.exit(f"❌ Unexpected quarantine directory prefix in {jpath}: {qdir}")
 if not os.path.lexists(qdir):
     os.unlink(jpath)
@@ -1736,6 +1736,7 @@ known_files = {
     "FluxMarkdown.app",
     "ql-prefs-snapshot.json",
     "ql-prefs-written",
+    "ql-prefs-written.tmp",
     "ql-prefs-written.ckpt.tmp",
     "ql-election-snapshot.json",
     "ql-election-written.json",
@@ -2954,7 +2955,7 @@ reconcile_dev_editor_baseline_roles() {
 import json, sys
 from pathlib import Path
 obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-raise SystemExit(0 if isinstance(obj, dict) and obj.get("format") == "role-handlers" else 1)
+raise SystemExit(0 if isinstance(obj, dict) and (obj.get("format") == "role-handlers" or "preEditorRoles" in obj) else 1)
 PY_DETECT_RB_MODE
         then
             readback_flag="--default-md-roles"
@@ -3040,7 +3041,7 @@ def verify_role_maps(saved_roles, broles, lroles):
         for rk, rv in rm.items():
             if not is_non_self(rv):
                 continue
-            brm = broles.get(uti)
+            brm = broles.get(uti, {})
             lrm = lroles.get(uti)
             if not isinstance(brm, dict) or not isinstance(lrm, dict) or rk not in lrm:
                 raise SystemExit(1)
@@ -3884,6 +3885,7 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
     print(f"TXN_STAGE_DIR_ID={shlex.quote(stage_dir_id)}")
     print(f"TXN_QL_BASE_SEQ={shlex.quote(ql_base_seq_str)}")
     print(f"TXN_QL_BASE_EPOCH={shlex.quote(ql_base_epoch_str)}")
+    print(f"TXN_TX_ID={shlex.quote(rec_tx_id)}")
 
 
 def detect_pending_ql_on_disk(record: dict) -> dict:
@@ -4300,6 +4302,7 @@ PY_TXN_REC
     local TXN_STAGE_DIR_ID=""
     local TXN_QL_BASE_SEQ=""
     local TXN_QL_BASE_EPOCH=""
+    local TXN_TX_ID=""
     eval "$rec_exports"
 
     if [ "$TXN_HAS_POST_STEPS" != "true" ]; then
@@ -4371,7 +4374,7 @@ for uti, rm in roles.items():
     if not isinstance(uti, str) or not uti or not isinstance(rm, dict):
         raise SystemExit(1)
     for rk, rv in rm.items():
-        if rk not in ("all", "viewer", "editor") or not isinstance(rv, str):
+        if rk not in ("all", "viewer", "editor") or not isinstance(rv, str) or not rv.strip():
             raise SystemExit(1)
 PY_VAL_SUP_ROLES
     }
@@ -4540,15 +4543,16 @@ for uti in sorted(all_utis):
         lv = l_rm.get(rk, "")
         pv = p_rm.get(rk, "")
         bv = b_rm.get(rk, "")
-        if isinstance(lv, str) and lv and lv.lower() != SELF_ID:
+        if isinstance(lv, str) and lv.strip() and lv.strip().lower() != SELF_ID:
             out_rm[rk] = lv
-        elif isinstance(pv, str) and pv and pv.lower() != SELF_ID:
+        elif isinstance(pv, str) and pv.strip() and pv.strip().lower() != SELF_ID:
             out_rm[rk] = pv
-        elif isinstance(bv, str) and bv and bv.lower() != SELF_ID:
+        elif isinstance(bv, str) and bv.strip() and bv.strip().lower() != SELF_ID:
             out_rm[rk] = bv
-        else:
-            out_rm[rk] = lv if isinstance(lv, str) else ""
-    merged_roles[uti] = out_rm
+        elif isinstance(lv, str) and lv.strip():
+            out_rm[rk] = lv
+    if out_rm:
+        merged_roles[uti] = out_rm
 merged_obj = {"format": "role-handlers", "schemaVersion": 1, "roles": merged_roles}
 
 # R45 F-04: Strictly verify original staging directory parent, prefix, non-symlink dir, dev:ino, and owner UID!
@@ -4604,11 +4608,13 @@ PY_PERSIST_SUP_ROLES
                     ); then
                         rm -rf "$cap_tmp" || true
                         local old_sup_file="$TXN_SUPERSEDED_LIVE_ROLES_FILE"
+                        local old_sup_pending="$TXN_SUPERSEDED_LIVE_ROLES_PENDING"
                         TXN_SUPERSEDED_LIVE_ROLES_FILE="$new_sup_file"
                         TXN_SUPERSEDED_LIVE_ROLES_PENDING=true
                         if ! _checkpoint_txn_dev; then
                             rm -f "$new_sup_file" 2>/dev/null || true
                             TXN_SUPERSEDED_LIVE_ROLES_FILE="$old_sup_file"
+                            TXN_SUPERSEDED_LIVE_ROLES_PENDING="$old_sup_pending"
                             can_run_rereg=false
                             all_post_ok=false
                             echo "❌ Failed to journal persisted live-role snapshot before re-registration; retaining $TXN_FILE without running lsregister." >&2
@@ -5571,8 +5577,9 @@ raise SystemExit(3)
 PY_ROLLBACK_SWAP
                         if [ "$rb_swap_rc" -eq 0 ]; then
                             restored_by_swap=true
-                            if [ "$rb_editor_pending" = true ]; then
-                                # R40 F-01: Keep the displaced staged bundle at rollback_slot until editor restoration finishes!
+                            if [ "$rb_editor_pending" = true ] || [ "$rb_rereg_pending" = true ]; then
+                                # R40 F-01 & R62 I-F08: Keep the displaced staged bundle at rollback_slot
+                                # until BOTH editor restoration AND rollback re-registration finish!
                                 if python3 - "$STAGE_DIR/previous.app" "$rollback_slot" "$STAGED_OBJECT_ID" <<'PY_KEEP_SWAP_SLOT'
 import ctypes, os, sys
 src, dst, exp_id = sys.argv[1:4]
@@ -6157,7 +6164,7 @@ for jp_str in (txn_raw, quar_raw):
         continue
     if not isinstance(obj, dict):
         continue
-    for ik in ("stage_dir_id", "backup_id", "staged_id", "quarantine_dir_id", "expected_id", "bundle_id"):
+    for ik in ("stage_dir_id", "backup_id", "staged_id", "quarantine_dir_id", "expected_bundle_id", "expected_id", "bundle_id"):
         iv = obj.get(ik)
         if isinstance(iv, str) and iv in src_anc_ids:
             sys.exit(
@@ -6165,14 +6172,20 @@ for jp_str in (txn_raw, quar_raw):
                 f"{ik}={iv} in {jp}. Copy the backup bundle outside the installer staging directory before retrying."
             )
     cleanup_paths = []
-    for k in ("stage_dir", "backup_path", "staged_path", "rollback_slot", "ql_work_dir", "quarantine_dir", "quarantined_path"):
+    for k in ("stage_dir", "backup", "staged", "backup_path", "staged_path", "rollback_slot", "ql_work_dir", "quarantine_dir", "quarantined_path"):
         v = obj.get(k)
         if isinstance(v, str) and v:
             cleanup_paths.append((k, v))
+            if k in ("staged", "backup") and not obj.get("stage_dir"):
+                sp = os.path.dirname(v)
+                if os.path.basename(sp).startswith(".flux-"):
+                    cleanup_paths.append((f"{k}_stage_dir", sp))
     qdir = obj.get("quarantine_dir")
-    bname = obj.get("base_name")
-    if isinstance(qdir, str) and qdir and isinstance(bname, str) and bname:
-        cleanup_paths.append(("quarantined_entry", os.path.join(qdir, bname)))
+    if isinstance(qdir, str) and qdir:
+        for nk in ("target_name", "base_name"):
+            bname = obj.get(nk)
+            if isinstance(bname, str) and bname:
+                cleanup_paths.append(("quarantined_entry", os.path.join(qdir, bname)))
     for k, raw_p in cleanup_paths:
         for probe in (raw_p, os.path.realpath(raw_p)):
             try:
@@ -7293,7 +7306,10 @@ def run_bounded_bytes(argv: list[str]) -> tuple[int, bytes, bytes]:
 
 def write_journal_atomic(path_str: str, payload: dict) -> None:
     target_path = Path(path_str)
-    fd, tmp = tempfile.mkstemp(prefix=".ql-journal-", suffix=".tmp", dir=str(target_path.parent))
+    # R62 I-F16: Use deterministic owner-verified temp slot recognized by stage cleaners.
+    tmp_path = target_path.with_name(target_path.name + ".tmp")
+    tmp = str(tmp_path)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, sort_keys=True))
@@ -7599,34 +7615,47 @@ else
                 DEFAULT_HANDLER_FAILED+=("$uti")
                 continue
             fi
+            VERIFY_MODE="uti"
             VERIFY_TARGET="$uti"
             case "$uti" in
-                .*) VERIFY_TARGET="${uti#.}" ;;
+                .*)
+                    VERIFY_MODE="ext"
+                    VERIFY_TARGET="${uti#.}"
+                    ;;
             esac
             VERIFY_RC=0
-            run_bounded_cmd "$DUTI_VERIFY_OUT" duti -x "$VERIFY_TARGET" || VERIFY_RC=$?
+            if [ "$VERIFY_MODE" = "ext" ]; then
+                run_bounded_cmd "$DUTI_VERIFY_OUT" duti -x "$VERIFY_TARGET" || VERIFY_RC=$?
+            else
+                # R62 I-F14: Query UTIs with `duti -d <uti>` (1-line bundle ID), not extension-only `duti -x`!
+                run_bounded_cmd "$DUTI_VERIFY_OUT" duti -d "$VERIFY_TARGET" || VERIFY_RC=$?
+            fi
             if [ "$VERIFY_RC" -eq 125 ]; then
                 echo "   ⚠️  duti verification left unresolved child ownership for $uti; preserving $SWIFT_TMP_DIR" >&2
                 DEFAULT_HANDLER_OK=false
                 DEFAULT_HANDLER_UNRESOLVED=true
                 DEFAULT_HANDLER_FAILED+=("$uti")
                 break
-            elif [ "$VERIFY_RC" -eq 0 ] && python3 - "$DUTI_VERIFY_OUT" "$BUNDLE_ID" <<'PY_VERIFY_DUTI'
+            elif [ "$VERIFY_RC" -eq 0 ] && python3 - "$DUTI_VERIFY_OUT" "$BUNDLE_ID" "$VERIFY_MODE" <<'PY_VERIFY_DUTI'
 import sys
 from pathlib import Path
 
-out_path, expected_id = sys.argv[1:3]
+out_path, expected_id, mode = sys.argv[1:4]
 try:
     raw = Path(out_path).read_text(encoding="utf-8", errors="replace")
 except OSError:
     sys.exit(1)
-# B11: `duti -x <ext>` prints 3 lines: app name, filesystem path, and exact bundle identifier.
-# Compare ONLY the bundle identifier field exactly (case-insensitive) so neither a suffixed ID
-# (`com.xykong.Markdown.Other`) nor an app path containing the expected string can falsely pass!
 lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-if len(lines) < 3:
-    sys.exit(1)
-actual_bundle_id = lines[2]
+if mode == "ext":
+    # B11: `duti -x <ext>` prints 3 lines: app name, filesystem path, and exact bundle identifier.
+    if len(lines) < 3:
+        sys.exit(1)
+    actual_bundle_id = lines[2]
+else:
+    # R62 I-F14: `duti -d <uti>` prints 1 line: exact bundle identifier.
+    if len(lines) != 1:
+        sys.exit(1)
+    actual_bundle_id = lines[0]
 sys.exit(0 if actual_bundle_id.lower() == expected_id.lower() else 1)
 PY_VERIFY_DUTI
             then

@@ -1772,7 +1772,7 @@ cleanup_verified_vendor_stage_dir() {
                 }
                 flock($lfh, LOCK_UN);
                 close($lfh);
-            } elsif ($name =~ /^(?:ql-ledger-live\.plist\.cmd-\d+\.(?:out|err)|(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+|superseded-live-roles-[0-9A-Za-z._-]+\.json|ql-changes\.json\.edckpt\.\d+|ql-changes\.json\.elec\.tmp\.\d+)$/) {
+            } elsif ($name =~ /^(?:ql-ledger-live\.plist\.cmd-\d+\.(?:out|err)|(?:editor-state-before|superseded-live-roles)\.json\.tmp\.\d+|superseded-live-roles-[0-9A-Za-z._-]+\.json|ql-changes\.json\.edckpt\.\d+|ql-changes\.json\.elec\.tmp\.\d+|ql-changes\.json\.ckpt\.tmp|ql-changes\.json\.edinv\.\d+|ql-domain-before\.meta\.json\.tmp\.\d+)$/) {
                 # R43 F-22: Verify regular-file type AND matching owner UID for temp checkpoint files.
                 if (!@est || -l $full || !-f _) {
                     warn "Unexpected non-file scratch entry \"$name\" in $sdir; retaining $sdir untouched.\n";
@@ -2862,13 +2862,24 @@ JXA_TXN
     local cur_uid
     cur_uid=$(id -u)
 
+    # B22-03, B23-08, B32-08 & R62 I-F07: Normalize legacy v1 missing user_uid from disk owner
+    # IMMEDIATELY after decoding (BEFORE any rollback journal persistence!) so a schema-v2
+    # rewrite NEVER persists `"user_uid": ""` and self-corrupts the journal on crash or unlink failure!
+    local effective_rec_uid="$rec_uid"
+    if [ -z "$effective_rec_uid" ]; then
+        effective_rec_uid=$(/usr/bin/stat -f '%u' "$txn_file" 2>/dev/null || true)
+        if ! [[ "$effective_rec_uid" =~ ^[0-9]+$ ]]; then
+            printf 'Could not determine numeric disk owner for legacy transaction journal %s; preserving untouched.\n' "$txn_file" >&2
+            return 1
+        fi
+        rec_uid="$effective_rec_uid"
+    fi
+
     # B23-11: Validate recorded UID BEFORE the committed branch performs ANY user-specific
     # commit_seq update, stage cleanup, or journal removal!
     if [ "$rec_phase" = "committed" ]; then
-        local txn_disk_uid=""
-        txn_disk_uid=$(/usr/bin/stat -f '%u' "$txn_file" 2>/dev/null || true)
-        if { [ -n "$rec_uid" ] && [ "$rec_uid" != "$cur_uid" ]; } || { [ -z "$rec_uid" ] && [ -n "$txn_disk_uid" ] && [ "$txn_disk_uid" != "$cur_uid" ]; }; then
-            printf 'Committed transaction journal %s belongs to uid=%s (current uid=%s); refusing user-specific finalization and preserving %s untouched.\n' "$txn_file" "${rec_uid:-$txn_disk_uid}" "$cur_uid" "$txn_file" >&2
+        if [ "$rec_uid" != "$cur_uid" ]; then
+            printf 'Committed transaction journal %s belongs to uid=%s (current uid=%s); refusing user-specific finalization and preserving %s untouched.\n' "$txn_file" "$rec_uid" "$cur_uid" "$txn_file" >&2
             return 1
         fi
         if [ -n "$rec_ql_base_seq" ]; then
@@ -2918,15 +2929,54 @@ JXA_TXN
 
     local bundle_ok=false
     if [ "$rec_init_state" = "absent" ]; then
+        # R62 I-F01: Infer pending post-step flags BEFORE isolating/removing `$target` so fresh-install
+        # recovery retains the verified helper bundle in a journaled `rollback_slot` whenever editor or
+        # repair recovery still needs it (critical for `--uninstall` where `source_app` is empty!).
+        if [ "$rec_phase" = "install" ]; then
+            if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
+                rec_prefs_p="true"
+                rec_elec_p="true"
+                rec_editors_p="true"
+            elif [ "$rec_repair_in_prog" = "true" ]; then
+                rec_editors_p="true"
+            fi
+        fi
+        local abs_needs_helper=false
+        if [ "$rec_rereg_p" = "true" ] || [ "$rec_editors_p" = "true" ] || [ "$rec_sup_roles_p" = "true" ] || [ "$rec_repair_in_prog" = "true" ]; then
+            abs_needs_helper=true
+        fi
         if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+            if [ -z "$rec_rb_slot" ] && [ -n "$rec_staged_id" ] && [ -n "$rec_stage_dir" ] && [ -d "$rec_stage_dir" ] && [ ! -L "$rec_stage_dir" ]; then
+                local cand_slot=""
+                for cand_slot in "$rec_stage_dir/rollback-target.app" "$rec_stage_dir/rollback-recovered.app"; do
+                    if [ -d "$cand_slot" ] && [ ! -L "$cand_slot" ] && [ "$(/usr/bin/stat -f '%d:%i' "$cand_slot" 2>/dev/null || true)" = "$rec_staged_id" ]; then
+                        rec_rb_slot="$cand_slot"
+                        break
+                    fi
+                done
+            fi
             bundle_ok=true
         else
             local cur_target_id=""
             cur_target_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
             if [ -n "$rec_staged_id" ] && [ "$cur_target_id" = "$rec_staged_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
                 local abs_parent="$app_dir"
-                [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && abs_parent="$rec_ql_work"
-                local abs_slot="$abs_parent/.flux-unconfirmed-rollback-$$.app"
+                [ -n "$rec_stage_dir" ] && [ -d "$rec_stage_dir" ] && [ ! -L "$rec_stage_dir" ] && abs_parent="$rec_stage_dir"
+                if [ "$abs_parent" = "$app_dir" ] && [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ ! -L "$rec_ql_work" ]; then
+                    abs_parent="$rec_ql_work"
+                fi
+                local abs_slot=""
+                if [ "$abs_needs_helper" = true ]; then
+                    abs_slot="${rec_rb_slot:-$abs_parent/rollback-recovered.app}"
+                    if [ -e "$abs_slot" ] || [ -L "$abs_slot" ]; then
+                        abs_slot="$abs_parent/rollback-recovered-$$.app"
+                    fi
+                    write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
+                        "$rec_backup" "$rec_backup_id" "$abs_slot" "$rec_staged_id" \
+                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" "$rec_sup_roles_p" "$rec_sup_roles_file" || return 1
+                else
+                    abs_slot="$abs_parent/.flux-unconfirmed-rollback-$$.app"
+                fi
                 if /usr/bin/osascript -l JavaScript - "$target" "$abs_slot" <<'JXA_ABS_ISO' >/dev/null 2>&1
 ObjC.import('Foundation');
 ObjC.import('stdlib');
@@ -2935,7 +2985,11 @@ function run(argv) { if ($.renameatx_np(-2, argv[0], -2, argv[1], 4) !== 0) $.ex
 JXA_ABS_ISO
                 then
                     if [ "$(/usr/bin/stat -f '%d:%i' "$abs_slot" 2>/dev/null || true)" = "$rec_staged_id" ]; then
-                        if remove_verified_bundle_quarantined "$abs_slot" "$rec_staged_id" "$abs_parent" "$( [ "$abs_parent" = "$rec_stage_dir" ] && printf '%s' "$rec_stage_dir_id" || true )"; then
+                        if [ "$abs_needs_helper" = true ]; then
+                            rec_rb_slot="$abs_slot"
+                            bundle_ok=true
+                            printf 'Isolated unconfirmed FluxMarkdown bundle to %s for interrupted fresh-install recovery.\n' "$rec_rb_slot" >&2
+                        elif remove_verified_bundle_quarantined "$abs_slot" "$rec_staged_id" "$abs_parent" "$( [ "$abs_parent" = "$rec_stage_dir" ] && printf '%s' "$rec_stage_dir_id" || true )"; then
                             bundle_ok=true
                             printf 'Removed unconfirmed FluxMarkdown bundle from interrupted fresh install.\n' >&2
                         fi
@@ -2952,11 +3006,6 @@ JXA_ABS_UNDO
         if [ "$bundle_ok" != true ]; then
             printf 'Foreign or unrecognized object occupies %s while interrupted fresh-install transaction %s is pending; retaining %s untouched.\n' "$target" "$txn_file" "$txn_file" >&2
             return 1
-        fi
-        if [ "$rec_phase" = "install" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
-            rec_prefs_p="true"
-            rec_elec_p="true"
-            rec_editors_p="true"
         fi
     elif [ ! -e "$target" ] && [ ! -L "$target" ]; then
         local bak_src=""
@@ -3018,21 +3067,31 @@ JXA_TXN_RESTORE
                 post_swap_pid=$(/usr/bin/stat -f '%d:%i' "$post_swap_pdir" 2>/dev/null || true)
                 post_swap_bid=$(/usr/bin/stat -f '%d:%i' "$rec_backup" 2>/dev/null || true)
                 if [ "$post_swap_pdir" = "$rec_stage_dir" ] && [ "$post_swap_pid" = "$rec_stage_dir_id" ] && [ "$post_swap_bid" = "$rec_staged_id" ]; then
-                    # R42 F-07 & R45 F-07: If rollback re-registration or editor/superseded-role
-                    # reconciliation is still pending, move the verified current helper bundle into
-                    # `rec_rb_slot` instead of deleting it before reconciliation completes!
-                    if { [ "$rec_rereg_p" = "true" ] || [ "$rec_editors_p" = "true" ] || [ "$rec_sup_roles_p" = "true" ] || [ "$rec_repair_in_prog" = "true" ]; } \
-                        && [ -n "$rec_rb_slot" ] && [ ! -e "$rec_rb_slot" ] && [ ! -L "$rec_rb_slot" ]; then
-                        if ! /usr/bin/osascript -l JavaScript - "$rec_backup" "$rec_rb_slot" <<'JXA_REC_PRESERVE_HELPER' >/dev/null 2>&1
+                    # R42 F-07, R45 F-07 & R62 I-F01: If rollback re-registration or editor/superseded-role
+                    # reconciliation is still pending, assign & persist `rec_rb_slot` when empty and move
+                    # the verified current helper bundle into `rec_rb_slot` instead of deleting it!
+                    if [ "$rec_rereg_p" = "true" ] || [ "$rec_editors_p" = "true" ] || [ "$rec_sup_roles_p" = "true" ] || [ "$rec_repair_in_prog" = "true" ]; then
+                        if [ -z "$rec_rb_slot" ]; then
+                            rec_rb_slot="$rec_stage_dir/rollback-recovered.app"
+                            if [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; then
+                                rec_rb_slot="$rec_stage_dir/rollback-recovered-$$.app"
+                            fi
+                            write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
+                                "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+                                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" "$rec_editors_p" "$rec_sup_roles_p" "$rec_sup_roles_file" || return 1
+                        fi
+                        if [ ! -e "$rec_rb_slot" ] && [ ! -L "$rec_rb_slot" ]; then
+                            if ! /usr/bin/osascript -l JavaScript - "$rec_backup" "$rec_rb_slot" <<'JXA_REC_PRESERVE_HELPER' >/dev/null 2>&1
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) {
     if ($.renameatx_np(-2, argv[0], -2, argv[1], 4) !== 0) throw Error('RENAME_EXCL failed');
 }
 JXA_REC_PRESERVE_HELPER
-                        then
-                            printf 'Failed to preserve current helper bundle from %s to %s; retaining %s.\n' "$rec_backup" "$rec_rb_slot" "$txn_file" >&2
-                            return 1
+                            then
+                                printf 'Failed to preserve current helper bundle from %s to %s; retaining %s.\n' "$rec_backup" "$rec_rb_slot" "$txn_file" >&2
+                                return 1
+                            fi
                         fi
                     elif ! remove_verified_bundle_quarantined "$rec_backup" "$rec_staged_id" "$rec_stage_dir" "$rec_stage_dir_id"; then
                         printf 'Failed quarantined removal of post-swap displaced staged bundle %s; retaining %s.\n' "$rec_backup" "$txn_file" >&2
@@ -3073,8 +3132,19 @@ JXA_REC_PRESERVE_HELPER
                         rec_editors_p="true"
                     fi
                 fi
-                # B20-04: Persist resolved `bak_src` and preserved `staged` so an interruption before
-                # reverse exchange never loses the live backup path!
+                # B20-04 & R62 I-F01: Reserve and persist a non-empty `rec_rb_slot` BEFORE the reverse
+                # exchange whenever post-step recovery needs the current helper bundle (so neither
+                # RENAME_SWAP nor a mid-recovery crash discards the only capable helper binary!).
+                local upg_needs_helper=false
+                if [ "$rec_rereg_p" = "true" ] || [ "$rec_editors_p" = "true" ] || [ "$rec_sup_roles_p" = "true" ] || [ "$rec_repair_in_prog" = "true" ]; then
+                    upg_needs_helper=true
+                    if [ -z "$rec_rb_slot" ] && [ -n "$rec_stage_dir" ] && [ -d "$rec_stage_dir" ] && [ ! -L "$rec_stage_dir" ]; then
+                        rec_rb_slot="$rec_stage_dir/rollback-recovered.app"
+                        if [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; then
+                            rec_rb_slot="$rec_stage_dir/rollback-recovered-$$.app"
+                        fi
+                    fi
+                fi
                 rec_backup="$bak_src"
                 write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                     "$bak_src" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
@@ -3142,19 +3212,41 @@ function run(argv) {
 JXA_TXN_RB_SWAP
                     if [ "$rb_swap_rc" -eq 0 ]; then
                         if [ "$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)" = "$rec_backup_id" ] && [ "$(/usr/bin/stat -f '%d:%i' "$bak_src" 2>/dev/null || true)" = "$rec_staged_id" ]; then
-                            local bak_parent_dir
-                            bak_parent_dir=$(/usr/bin/dirname "$bak_src")
-                            local bak_parent_id=""
-                            [ "$bak_parent_dir" = "$rec_stage_dir" ] && bak_parent_id="$rec_stage_dir_id"
-                            if remove_verified_bundle_quarantined "$bak_src" "$rec_staged_id" "$bak_parent_dir" "$bak_parent_id"; then
-                                bundle_ok=true
-                                printf 'Recovered previous FluxMarkdown bundle atomically via RENAME_SWAP.\n' >&2
-                                if [ "${FLUX_TEST_KILL_AFTER_RECOVERY_RESTORE:-0}" = "1" ]; then
-                                    kill -KILL $$
+                            if [ "$upg_needs_helper" = true ] && [ -n "$rec_rb_slot" ] && [ ! -e "$rec_rb_slot" ] && [ ! -L "$rec_rb_slot" ]; then
+                                # R62 I-F01: Retain verified displaced current helper bundle in `rec_rb_slot`
+                                # until re-registration / editor / repair post-steps complete!
+                                if /usr/bin/osascript -l JavaScript - "$bak_src" "$rec_rb_slot" <<'JXA_REC_KEEP_SWAP_HELPER' >/dev/null 2>&1
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    if ($.renameatx_np(-2, argv[0], -2, argv[1], 4) !== 0) throw Error('RENAME_EXCL retain helper failed');
+}
+JXA_REC_KEEP_SWAP_HELPER
+                                then
+                                    bundle_ok=true
+                                    printf 'Recovered previous FluxMarkdown bundle atomically via RENAME_SWAP (retained helper at %s).\n' "$rec_rb_slot" >&2
+                                    if [ "${FLUX_TEST_KILL_AFTER_RECOVERY_RESTORE:-0}" = "1" ]; then
+                                        kill -KILL $$
+                                    fi
+                                else
+                                    identity_race_detected=true
+                                    printf 'Failed to retain displaced helper bundle %s at %s after rollback swap; preserving %s and %s untouched.\n' "$bak_src" "$rec_rb_slot" "$bak_src" "$txn_file" >&2
                                 fi
                             else
-                                identity_race_detected=true
-                                printf 'Displaced staged bundle %s failed quarantined deletion verification after rollback swap; preserving %s and %s untouched.\n' "$bak_src" "$bak_src" "$txn_file" >&2
+                                local bak_parent_dir
+                                bak_parent_dir=$(/usr/bin/dirname "$bak_src")
+                                local bak_parent_id=""
+                                [ "$bak_parent_dir" = "$rec_stage_dir" ] && bak_parent_id="$rec_stage_dir_id"
+                                if remove_verified_bundle_quarantined "$bak_src" "$rec_staged_id" "$bak_parent_dir" "$bak_parent_id"; then
+                                    bundle_ok=true
+                                    printf 'Recovered previous FluxMarkdown bundle atomically via RENAME_SWAP.\n' >&2
+                                    if [ "${FLUX_TEST_KILL_AFTER_RECOVERY_RESTORE:-0}" = "1" ]; then
+                                        kill -KILL $$
+                                    fi
+                                else
+                                    identity_race_detected=true
+                                    printf 'Displaced staged bundle %s failed quarantined deletion verification after rollback swap; preserving %s and %s untouched.\n' "$bak_src" "$bak_src" "$txn_file" >&2
+                                fi
                             fi
                         else
                             identity_race_detected=true
@@ -3431,15 +3523,7 @@ JXA_TXN_RB_FB
                     need_pre_rereg_role_capture=true
                 else
                     local _probe_helper=""
-                    if [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ -x "${FLUX_EDITOR_RECONCILE_BIN}" ]; then
-                        _probe_helper="$FLUX_EDITOR_RECONCILE_BIN"
-                    elif [ -n "$rec_rb_slot" ] && [ -x "$rec_rb_slot/Contents/MacOS/FluxMarkdown" ]; then
-                        _probe_helper="$rec_rb_slot/Contents/MacOS/FluxMarkdown"
-                    elif [ -n "${source_app:-}" ] && [ -x "$source_app/Contents/MacOS/FluxMarkdown" ]; then
-                        _probe_helper="$source_app/Contents/MacOS/FluxMarkdown"
-                    elif [ -x "$target/Contents/MacOS/FluxMarkdown" ]; then
-                        _probe_helper="$target/Contents/MacOS/FluxMarkdown"
-                    fi
+                    _probe_helper=$(resolve_verified_vendor_helper "$rec_rb_slot" "$rec_staged_id" "$rec_stage_dir" "$rec_stage_dir_id" || true)
                     if [ -n "$_probe_helper" ] && /usr/bin/perl -e '
                         use strict; use warnings;
                         my ($path, $needle) = @ARGV;
@@ -3467,15 +3551,7 @@ JXA_TXN_RB_FB
                 all_post_ok=false
                 printf 'Persisted pending live-role snapshot %s is missing, invalid, or unbound to verified stage %s; retaining %s without running lsregister.\n' "${rec_sup_roles_file:-<empty>}" "${rec_stage_dir:-<empty>}" "$txn_file" >&2
             elif [ "$need_pre_rereg_role_capture" = true ]; then
-                if [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ -x "${FLUX_EDITOR_RECONCILE_BIN}" ]; then
-                    rec_live_helper="$FLUX_EDITOR_RECONCILE_BIN"
-                elif [ -n "$rec_rb_slot" ] && [ -x "$rec_rb_slot/Contents/MacOS/FluxMarkdown" ]; then
-                    rec_live_helper="$rec_rb_slot/Contents/MacOS/FluxMarkdown"
-                elif [ -n "${source_app:-}" ] && [ -x "$source_app/Contents/MacOS/FluxMarkdown" ]; then
-                    rec_live_helper="$source_app/Contents/MacOS/FluxMarkdown"
-                elif [ -x "$target/Contents/MacOS/FluxMarkdown" ]; then
-                    rec_live_helper="$target/Contents/MacOS/FluxMarkdown"
-                fi
+                rec_live_helper=$(resolve_verified_vendor_helper "$rec_rb_slot" "$rec_staged_id" "$rec_stage_dir" "$rec_stage_dir_id" || true)
                 if [ -z "$rec_live_helper" ]; then
                     can_run_rereg=false
                     all_post_ok=false
@@ -3567,6 +3643,21 @@ JXA_TXN_RB_FB
                             } elsif (exists($bobj->{preEditorRoles})) {
                                 exit 1 unless validate_role_map($bobj->{preEditorRoles});
                                 $base_roles = $bobj->{preEditorRoles};
+                            } elsif (exists($bobj->{preEditors})) {
+                                # R62 I-F04: Preserve legacy preEditors-only ledger entries during role merge!
+                                exit 1 unless ref($bobj->{preEditors}) eq "HASH";
+                                for my $bk (keys %{$bobj->{preEditors}}) {
+                                    my $bv = $bobj->{preEditors}{$bk};
+                                    exit 1 unless defined($bk) && length($bk) > 0 && is_json_str($bv);
+                                    $base_roles->{$bk} = { all => $bv } if length($bv) > 0;
+                                }
+                            } else {
+                                # R62 I-F04: Preserve legacy flat editor-state-before.json entries during role merge!
+                                for my $bk (keys %$bobj) {
+                                    my $bv = $bobj->{$bk};
+                                    exit 1 unless defined($bk) && length($bk) > 0 && is_json_str($bv);
+                                    $base_roles->{$bk} = { all => $bv } if length($bv) > 0;
+                                }
                             }
                         }
 
@@ -3588,11 +3679,11 @@ JXA_TXN_RB_FB
                                     $orm{$rk} = $pv;
                                 } elsif ($bv ne "" && lc($bv) ne "com.xykong.markdown") {
                                     $orm{$rk} = $bv;
-                                } else {
+                                } elsif ($lv ne "") {
                                     $orm{$rk} = $lv;
                                 }
                             }
-                            $mroles{$uti} = \%orm;
+                            $mroles{$uti} = \%orm if scalar(keys %orm) > 0;
                         }
                         my $merged_obj = { format => "role-handlers", schemaVersion => 1, roles => \%mroles };
 
@@ -3624,11 +3715,13 @@ JXA_TXN_RB_FB
                     ' -- "$cap_tmp/live-roles.out" "$prev_sup_file" "$fallback_ed_base" "$rec_stage_dir" "$rec_stage_dir_id" "$target" "$rec_uid" 2>/dev/null); then
                         rm -rf "$cap_tmp" || true
                         local old_sup_file="$rec_sup_roles_file"
+                        local old_sup_pending="$rec_sup_roles_p"
                         rec_sup_roles_file="$new_sup_file"
                         rec_sup_roles_p="true"
                         if ! _checkpoint_txn_vendor; then
                             rm -f "$new_sup_file" 2>/dev/null || true
                             rec_sup_roles_file="$old_sup_file"
+                            rec_sup_roles_p="$old_sup_pending"
                             can_run_rereg=false
                             all_post_ok=false
                             printf 'Failed to journal persisted live-role snapshot before re-registration; retaining %s without running lsregister.\n' "$txn_file" >&2
@@ -3762,13 +3855,15 @@ JXA_TXN_RB_FB
             rec_repair_in_prog="false"
         elif [ "$rip_sup_rc" -eq 2 ] || [ "$rec_rereg_p" = "true" ]; then
             all_post_ok=false
-        elif [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ]; then
+        elif [ -n "$rec_ql_work" ] && _verify_vendor_replay_work_dir "$rec_ql_work"; then
             local rip_prefs_ok=false
             local rip_elec_ok=false
             local rip_editors_ok=false
             local rip_ed_rc=0
             reconcile_interrupted_editor_state "$rec_ql_work" "" "true" "${rec_rb_slot:-}" || rip_ed_rc=$?
             if [ "$rip_ed_rc" -eq 125 ]; then
+                unresolved_child_ownership=true
+                keep_work_on_exit=true
                 return 125
             elif [ "$rip_ed_rc" -eq 0 ]; then
                 rip_editors_ok=true
@@ -3810,6 +3905,12 @@ JXA_TXN_RB_FB
 
             local rip_exp_rc=0
             run_bounded_cmd "$rip_live_err" "$defaults_bin" export "$ql_domain" "$rip_live_plist" || rip_exp_rc=$?
+            if [ "$rip_exp_rc" -eq 125 ]; then
+                unresolved_child_ownership=true
+                keep_work_on_exit=true
+                printf 'Interrupted repair Quick Look preference export left unresolved child ownership (rc=125); retaining %s and %s.\n' "$rec_ql_work" "$txn_file" >&2
+                return 125
+            fi
             local rip_check_rc=0
             if [ "$rip_snap_state" = "present" ] || [ "$rip_snap_state" = "present_legacy" ]; then
                 local plist_digest_ok=true
@@ -3854,7 +3955,12 @@ JXA_RIP_CMP
                 # the same `defaults domains` check before counting preferences equivalent!
                 local rip_dom_rc=0
                 ql_domain_listed "$rec_ql_work" || rip_dom_rc=$?
-                if [ "$rip_dom_rc" -eq 1 ]; then
+                if [ "$rip_dom_rc" -eq 125 ]; then
+                    unresolved_child_ownership=true
+                    keep_work_on_exit=true
+                    printf 'Interrupted repair Quick Look domain probe left unresolved child ownership (rc=125); retaining %s and %s.\n' "$rec_ql_work" "$txn_file" >&2
+                    return 125
+                elif [ "$rip_dom_rc" -eq 1 ]; then
                     rip_prefs_ok=true
                 else
                     all_post_ok=false
@@ -3886,6 +3992,12 @@ JXA_RIP_CMP
                         local rip_pk_file="$rec_ql_work/ql-election-live.out"
                         local rip_pk_rc=0
                         run_bounded_cmd "$rip_pk_file" "$pluginkit_bin" -m -A -D -v -i com.xykong.Markdown.QuickLook || rip_pk_rc=$?
+                        if [ "$rip_pk_rc" -eq 125 ]; then
+                            unresolved_child_ownership=true
+                            keep_work_on_exit=true
+                            printf 'Interrupted repair Quick Look election probe left unresolved child ownership (rc=125); retaining %s and %s.\n' "$rec_ql_work" "$txn_file" >&2
+                            return 125
+                        fi
                         local rip_pk_out=""
                         local rip_pk_read_ok=false
                         if [ "$rip_pk_rc" -eq 0 ]; then
@@ -4171,6 +4283,60 @@ vendor_editor_baseline_has_non_self() {
     [ "$verdict" != "no-non-self" ]
 }
 
+# R62 I-F17: Resolve and verify helper executable (non-symlink bundle, parent containment inside
+# verified staging dir, pinned staged_id, valid FluxMarkdown bundle, non-symlink binary) before execution.
+resolve_verified_vendor_helper() {
+    local slot_path="${1:-}"
+    local exp_staged_id="${2:-}"
+    local exp_stage_dir="${3:-}"
+    local exp_stage_dir_id="${4:-}"
+    if [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ -x "${FLUX_EDITOR_RECONCILE_BIN}" ]; then
+        printf '%s' "$FLUX_EDITOR_RECONCILE_BIN"
+        return 0
+    fi
+    if [ -n "$slot_path" ] && [ -d "$slot_path" ] && [ ! -L "$slot_path" ] && [ -n "$exp_staged_id" ]; then
+        local slot_bin="$slot_path/Contents/MacOS/FluxMarkdown"
+        local slot_id=""
+        slot_id=$(/usr/bin/stat -f '%d:%i' "$slot_path" 2>/dev/null || true)
+        if [ "$slot_id" = "$exp_staged_id" ] && [ -f "$slot_bin" ] && [ ! -L "$slot_bin" ] && [ -x "$slot_bin" ] && validate_flux_bundle_at_path "$slot_path"; then
+            local slot_parent_ok=true
+            if [ -n "$exp_stage_dir" ]; then
+                if ! /usr/bin/perl -MCwd=abs_path -MFile::Basename=dirname -e '
+                    my ($slot, $sdir, $sdir_id) = @ARGV;
+                    my @sst = lstat($sdir);
+                    exit 1 unless @sst && !-l $sdir && -d _;
+                    exit 1 if defined($sdir_id) && length($sdir_id) && "$sst[0]:$sst[1]" ne $sdir_id;
+                    my $sp = abs_path(dirname($slot)) // "";
+                    my $sd = abs_path($sdir) // "";
+                    exit 1 unless $sp ne "" && $sp eq $sd;
+                    exit 0;
+                ' -- "$slot_path" "$exp_stage_dir" "$exp_stage_dir_id" 2>/dev/null; then
+                    slot_parent_ok=false
+                fi
+            fi
+            if [ "$slot_parent_ok" = true ]; then
+                printf '%s' "$slot_bin"
+                return 0
+            fi
+        fi
+    fi
+    if [ -n "${source_app:-}" ] && [ -d "$source_app" ] && [ ! -L "$source_app" ]; then
+        local src_bin="$source_app/Contents/MacOS/FluxMarkdown"
+        if [ -f "$src_bin" ] && [ ! -L "$src_bin" ] && [ -x "$src_bin" ]; then
+            printf '%s' "$src_bin"
+            return 0
+        fi
+    fi
+    if [ -n "${target:-}" ] && [ -d "$target" ] && [ ! -L "$target" ]; then
+        local tgt_bin="$target/Contents/MacOS/FluxMarkdown"
+        if [ -f "$tgt_bin" ] && [ ! -L "$tgt_bin" ] && [ -x "$tgt_bin" ]; then
+            printf '%s' "$tgt_bin"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 # reconcile interrupted default Markdown editor takeovers from `ql-changes.json` or durable
 # `editor-state-before.json` using stock macOS `/usr/bin/perl` + native `--reconcile-editor-state`.
 reconcile_interrupted_editor_state() {
@@ -4180,6 +4346,9 @@ reconcile_interrupted_editor_state() {
     local ed_rb_slot="${4:-}"
     local ed_force_reconcile="${5:-false}"
     local ed_override_baseline_file="${6:-}"
+    local ed_exp_staged_id="${7:-${rec_staged_id:-${staged_object_id:-}}}"
+    local ed_exp_stage_dir="${8:-${rec_stage_dir:-${work:-}}}"
+    local ed_exp_stage_dir_id="${9:-${rec_stage_dir_id:-${work_dir_id:-}}}"
     local ed_baseline_file=""
     local ed_mode=""
     if [ -n "$ed_override_baseline_file" ] && [ -f "$ed_override_baseline_file" ] && [ ! -L "$ed_override_baseline_file" ]; then
@@ -4334,19 +4503,10 @@ reconcile_interrupted_editor_state() {
     fi
 
     if [ "$ed_check" = "needs-restore" ] || [ "$ed_check" = "needs-restore-companion" ]; then
-        # R42 F-07: Prefer verified CURRENT helper (explicit override -> retained rollback slot ->
-        # verified source bundle) BEFORE falling back to a potentially older restored target binary,
-        # and verify the postcondition readback so a no-op binary can NEVER retire editor recovery!
+        # R42 F-07 & R62 I-F17: Prefer verified CURRENT helper (explicit override -> identity-verified
+        # retained rollback slot -> verified source bundle) BEFORE falling back to restored target!
         local helper_bin=""
-        if [ -n "${FLUX_EDITOR_RECONCILE_BIN:-}" ] && [ -x "${FLUX_EDITOR_RECONCILE_BIN}" ]; then
-            helper_bin="$FLUX_EDITOR_RECONCILE_BIN"
-        elif [ -n "$ed_rb_slot" ] && [ -x "$ed_rb_slot/Contents/MacOS/FluxMarkdown" ]; then
-            helper_bin="$ed_rb_slot/Contents/MacOS/FluxMarkdown"
-        elif [ -n "${source_app:-}" ] && [ -x "$source_app/Contents/MacOS/FluxMarkdown" ]; then
-            helper_bin="$source_app/Contents/MacOS/FluxMarkdown"
-        elif [ -x "$target/Contents/MacOS/FluxMarkdown" ]; then
-            helper_bin="$target/Contents/MacOS/FluxMarkdown"
-        fi
+        helper_bin=$(resolve_verified_vendor_helper "$ed_rb_slot" "$ed_exp_staged_id" "$ed_exp_stage_dir" "$ed_exp_stage_dir_id" || true)
         if [ -z "$helper_bin" ]; then
             printf 'Cannot reconcile interrupted default Markdown editor changes: no verified FluxMarkdown helper binary available; retaining %s.\n' "$txn_file" >&2
             return 1
@@ -4494,10 +4654,12 @@ reconcile_interrupted_editor_state() {
                             exit 1 unless exists($lrm->{$rk});
                             my $pv;
                             if ($has_pre) {
-                                exit 1 unless exists($before_roles->{$uti}) && ref($before_roles->{$uti}) eq "HASH";
-                                my $brm = $before_roles->{$uti};
-                                $pv = exists($brm->{$rk}) ? $brm->{$rk} : undef;
-                                exit 1 if defined($pv) && !$is_json_str->($pv);
+                                if (exists($before_roles->{$uti})) {
+                                    exit 1 unless ref($before_roles->{$uti}) eq "HASH";
+                                    my $brm = $before_roles->{$uti};
+                                    $pv = exists($brm->{$rk}) ? $brm->{$rk} : undef;
+                                    exit 1 if defined($pv) && !$is_json_str->($pv);
+                                }
                             }
                             exit 1 unless $check_pair->($sv, $pv, $lrm->{$rk});
                         }
@@ -4565,7 +4727,6 @@ ql_domain_listed() {
     local dom_rc=0
     run_bounded_cmd "$dom_file" "$defaults_bin" domains || dom_rc=$?
     if [ "$dom_rc" -eq 125 ]; then
-        rm -f "$dom_file" || true
         return 125
     fi
     if [ "$dom_rc" -ne 0 ] || [ ! -f "$dom_file" ]; then
@@ -5395,7 +5556,9 @@ cleanup() {
         if [ -d "$work/previous.app" ] && [ ! -L "$work/previous.app" ]; then
             local init_prev_bak_id=""
             init_prev_bak_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
-            if [ -n "$initial_target_id" ] && [ "$init_prev_bak_id" = "$initial_target_id" ] && validate_flux_bundle_at_path "$work/previous.app" && [ -d "$work/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
+            # R62 I-F02: Only require rollback re-registration when registration/repair actually started
+            # or was recorded; pre-registration bundle rollbacks must NOT run lsregister -f!
+            if [ -n "$initial_target_id" ] && [ "$init_prev_bak_id" = "$initial_target_id" ] && validate_flux_bundle_at_path "$work/previous.app" && [ -d "$work/previous.app/Contents/PlugIns/MarkdownPreview.appex" ] && { [ "${ql_registration_intent_recorded:-false}" = true ] || [ "$repair_started" = true ] || [ "${repair_in_progress_recorded:-false}" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; }; then
                 rb_rereg_pending=true
             fi
         fi
@@ -5483,7 +5646,7 @@ JXA_CLEANUP_MIDSWAP_REV
                     can_restore_previous=false
                     printf 'Previous target backup %s/previous.app is missing while rolling back upgrade; preserving %s and %s untouched.\n' "$work" "$target" "$txn_file" >&2
                 fi
-                if [ "$has_prev_backup" = true ] && [ -d "$work/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                if [ "$has_prev_backup" = true ] && [ -d "$work/previous.app/Contents/PlugIns/MarkdownPreview.appex" ] && { [ "${ql_registration_intent_recorded:-false}" = true ] || [ "$repair_started" = true ] || [ "${repair_in_progress_recorded:-false}" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; }; then
                     rb_rereg_pending=true
                 fi
                 if [ "$repair_started" = true ] && [ -f "$rb_ledger" ]; then
@@ -5623,10 +5786,15 @@ JXA_RETAIN_HELPER
                 fi
                 if [ "$allow_swap_rollback" = true ] && [ "$restored_by_swap" != true ] && [ "$backup_mismatch_detected" != true ] && [ "$rb_swap_mismatch" != true ]; then
                     local allow_fallback_isolate=true
-                    if [ "$has_prev_backup" = true ]; then
+                    # R62 I-F01: Persist rollback checkpoint WITH `rollback_slot` BEFORE isolating `$target`
+                    # on BOTH upgrades AND fresh installs with pending repair/editor/QL recovery so a crash
+                    # right after isolation never leaves `--uninstall` without its helper bundle!
+                    if [ "$has_prev_backup" = true ] || [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ] || [ "$rb_editors_pending" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
+                        local fb_bak_path=""
+                        [ "$has_prev_backup" = true ] && fb_bak_path="$work/previous.app"
                         # B16-02, B23-09 & R42 F-02: Carry full recovery state (including rb_editors_pending) in fallback rollback checkpoint!
                         if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
-                            "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
+                            "$fb_bak_path" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
                             "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" "${rb_editors_pending:-false}"; then
                             rb_txn_active=true
                         else
@@ -5746,6 +5914,7 @@ JXA_RESTORE_EXCL
         fi
         local live_rereg_ran=false
         if [ "$previous_restored_on_disk" = true ]; then
+            if [ "${rb_rereg_pending:-false}" = true ]; then
                             local rereg_ok=true
                             if [ "$unresolved_child_ownership" = true ]; then
                                 rereg_ok=false
@@ -5806,10 +5975,13 @@ JXA_RESTORE_EXCL
                             else
                                 printf '%s\n' 'Registration failed; previous application bundle restored on disk, but re-registration recovery failed (see warnings above).' >&2
                             fi
+            else
+                printf '%s\n' 'Installation aborted before registration; previous application restored.' >&2
+            fi
         elif [ "$placed" = true ] && [ ! -e "$work/previous.app" ] && [ ! -L "$work/previous.app" ] && [ ! -e "$target" ] && [ ! -L "$target" ]; then
             printf '%s\n' 'Registration failed; incomplete installation removed.' >&2
         fi
-        if [ "$repair_started" = true ]; then
+        if [ "$repair_started" = true ] || [ "${rb_editors_pending:-false}" = true ]; then
             if [ "$unresolved_child_ownership" = true ]; then
                 rb_repair_in_prog=true
                 rb_editors_pending=true
@@ -5897,6 +6069,7 @@ JXA_RESTORE_EXCL
                         fi
                     fi
                 fi
+                if [ "$repair_started" = true ]; then
                 local ql_keys_rc=0
                 restore_ql_keys_if_changed || ql_keys_rc=$?
                 if [ "$ql_keys_rc" -eq 0 ]; then
@@ -5939,6 +6112,7 @@ JXA_RESTORE_EXCL
                         keep_work=true
                         printf 'Quick Look extension election recovery failed; original snapshot preserved at %s\n' "$ql_election_snap" >&2
                     fi
+                fi
                 fi
             fi
         fi
@@ -6061,6 +6235,8 @@ trap cleanup EXIT
 # NEVER delete a previous.app supplied as the rollback install source!
 verify_source_distinct_from_journal_cleanup_paths() {
     /usr/bin/perl -MCwd=abs_path -MFile::Basename=dirname -MJSON::PP -e '
+        use Encode ();
+        use File::Basename qw(basename);
         my ($src_raw, $txn_p, $quar_p) = @ARGV;
         my $src_real = abs_path($src_raw) // die "Cannot physically resolve source bundle: $src_raw\n";
         my %src_anc_ids = ();
@@ -6084,6 +6260,10 @@ verify_source_distinct_from_journal_cleanup_paths() {
             return 1 if $il eq $ol || index($il, "$ol/") == 0;
             return 0;
         };
+        my $to_fs_bytes = sub {
+            my ($s) = @_;
+            return Encode::encode("UTF-8", $s, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        };
         my @cleanup_paths = ();
         my @cleanup_ids = ();
         for my $jp ($txn_p, $quar_p) {
@@ -6093,17 +6273,32 @@ verify_source_distinct_from_journal_cleanup_paths() {
             close($fh);
             my $obj = eval { JSON::PP->new->utf8->decode($raw) };
             next unless ref($obj) eq "HASH";
-            for my $k (qw(stage_dir backup_path staged_path rollback_slot ql_work_dir quarantine_dir quarantined_path)) {
+            # R62 I-F12: Inspect the actual schema keys (`backup`, `staged`, `target_name`,
+            # `expected_bundle_id`, plus stage parent derived from `staged`/`backup` on legacy v1
+            # journals) and encode decoded JSON paths to UTF-8 bytes before filesystem/byte checks!
+            for my $k (qw(stage_dir backup staged backup_path staged_path rollback_slot ql_work_dir quarantine_dir quarantined_path)) {
                 my $v = $obj->{$k};
                 if (defined($v) && !ref($v) && length($v)) {
-                    push @cleanup_paths, [$jp, $k, $v];
+                    my $vb = $to_fs_bytes->($v);
+                    push @cleanup_paths, [$jp, $k, $vb];
+                    if (($k eq "staged" || $k eq "backup") && (!defined($obj->{stage_dir}) || !length($obj->{stage_dir}))) {
+                        my $sp = dirname($vb);
+                        if (basename($sp) =~ /^\.flux-/) {
+                            push @cleanup_paths, [$jp, "${k}_stage_dir", $sp];
+                        }
+                    }
                 }
             }
-            if (defined($obj->{quarantine_dir}) && !ref($obj->{quarantine_dir}) && length($obj->{quarantine_dir})
-                && defined($obj->{base_name}) && !ref($obj->{base_name}) && length($obj->{base_name})) {
-                push @cleanup_paths, [$jp, "quarantined_entry", "$obj->{quarantine_dir}/$obj->{base_name}"];
+            if (defined($obj->{quarantine_dir}) && !ref($obj->{quarantine_dir}) && length($obj->{quarantine_dir})) {
+                my $qdb = $to_fs_bytes->($obj->{quarantine_dir});
+                for my $nk (qw(target_name base_name)) {
+                    if (defined($obj->{$nk}) && !ref($obj->{$nk}) && length($obj->{$nk})) {
+                        my $nb = $to_fs_bytes->($obj->{$nk});
+                        push @cleanup_paths, [$jp, "quarantined_entry", "$qdb/$nb"];
+                    }
+                }
             }
-            for my $ik (qw(stage_dir_id backup_id staged_id quarantine_dir_id expected_id bundle_id)) {
+            for my $ik (qw(stage_dir_id backup_id staged_id quarantine_dir_id expected_bundle_id expected_id bundle_id)) {
                 my $iv = $obj->{$ik};
                 if (defined($iv) && !ref($iv) && $iv =~ /^\d+:\d+$/) {
                     push @cleanup_ids, [$jp, $ik, $iv];
@@ -6150,6 +6345,7 @@ reconcile_native_gui_ledger_and_capture_baseline() {
         /usr/bin/perl -MJSON::PP -MCwd=realpath -MIO::Handle -MB -e '
             use strict;
             use warnings;
+            use Encode ();
             my ($ledger_path, $defaults_bin, $pluginkit_bin, $cmd_to, $unresolved_file, $user_unresolved_file, $sup_code) = @ARGV;
             my $domain = "com.apple.preferences.extensions.QuickLook";
             my $ext_id = "com.xykong.Markdown.QuickLook";
@@ -6424,12 +6620,64 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                     open(my $w, ">:raw", $pf) or die "Cannot write temp plist: $!\n";
                     print $w $out;
                     close($w);
-                    my ($prc, $jout, $jerr) = run_sup("/usr/bin/plutil", "-convert", "json", "-o", "-", $pf);
+                    # R62 I-F06: Read ONLY `userHasOrdered` and `displayOrder` via key-scoped
+                    # `plutil -type` / `-extract` after confirming a dictionary root via `xml1`,
+                    # so unrelated `<date>` / `<data>` / non-finite `<real>` plist keys never fail!
+                    my ($xrc, $xout, $xerr) = run_sup("/usr/bin/plutil", "-convert", "xml1", "-o", "-", $pf);
+                    if ($xrc != 0) {
+                        unlink($pf);
+                        die "Failed to parse Quick Look plist: $xerr\n";
+                    }
+                    if ($xout !~ m{<plist\b[^>]*>\s*<dict(?:\s*/>|>)}s) {
+                        unlink($pf);
+                        die "Quick Look export root is not a dictionary\n";
+                    }
+                    my %d = ();
+                    my ($urc, $utype, $uerr) = run_sup("/usr/bin/plutil", "-type", "userHasOrdered", $pf);
+                    if ($urc == 0) {
+                        $utype =~ s/^\s+|\s+$//g;
+                        if ($utype eq "bool") {
+                            my ($vrc, $vout, $verr) = run_sup("/usr/bin/plutil", "-extract", "userHasOrdered", "raw", "-o", "-", $pf);
+                            if ($vrc != 0) {
+                                unlink($pf);
+                                die "Failed to extract userHasOrdered from Quick Look plist: $verr\n";
+                            }
+                            $vout =~ s/^\s+|\s+$//g;
+                            if ($vout eq "true") {
+                                $d{userHasOrdered} = JSON::PP::true;
+                            } elsif ($vout eq "false") {
+                                $d{userHasOrdered} = JSON::PP::false;
+                            } else {
+                                $d{userHasOrdered} = "non-bool:$vout";
+                            }
+                        } else {
+                            $d{userHasOrdered} = "non-bool:$utype";
+                        }
+                    } elsif (lc("$uerr\n$utype") !~ /no value at that key path/) {
+                        unlink($pf);
+                        die "Failed to inspect userHasOrdered type in Quick Look plist: $uerr\n";
+                    }
+                    my ($drc, $dtype, $derr) = run_sup("/usr/bin/plutil", "-type", "displayOrder", $pf);
+                    if ($drc == 0) {
+                        $dtype =~ s/^\s+|\s+$//g;
+                        if ($dtype eq "array") {
+                            my ($jrc, $jout, $jerr) = run_sup("/usr/bin/plutil", "-extract", "displayOrder", "json", "-o", "-", $pf);
+                            if ($jrc != 0) {
+                                # Non-JSON element inside displayOrder (e.g. <date>/<data>) -> mark malformed array element
+                                $d{displayOrder} = [{}];
+                            } else {
+                                my $arr = eval { JSON::PP->new->utf8->decode($jout) };
+                                $d{displayOrder} = (ref($arr) eq "ARRAY") ? $arr : [{}];
+                            }
+                        } else {
+                            $d{displayOrder} = "non-array:$dtype";
+                        }
+                    } elsif (lc("$derr\n$dtype") !~ /no value at that key path/) {
+                        unlink($pf);
+                        die "Failed to inspect displayOrder type in Quick Look plist: $derr\n";
+                    }
                     unlink($pf);
-                    die "Failed to parse Quick Look plist: $jerr\n" unless $prc == 0;
-                    my $d = eval { JSON::PP->new->utf8->decode($jout) };
-                    die "Quick Look export root is not a dictionary\n" unless ref($d) eq "HASH";
-                    return $d;
+                    return \%d;
                 }
                 if (lc("$err\n$out") =~ /does not exist/) {
                     my ($drc, $dout, $derr) = run_sup($defaults_bin, "domains");
@@ -6522,9 +6770,12 @@ reconcile_native_gui_ledger_and_capture_baseline() {
                         push @all, $st_val;
                         if (defined($exp_path) && length($exp_path) > 0) {
                             die "Unparseable pluginkit row missing absolute path for $ext_id\n" unless length($pp) > 0;
-                            my $ne = eval { realpath($exp_path) } // $exp_path;
+                            # R62 I-F11: Encode JSON-decoded expectedExtensionPath to UTF-8 bytes so
+                            # byte-level comparison against raw pluginkit output works for non-ASCII paths!
+                            my $exp_path_fs = Encode::encode("UTF-8", $exp_path, Encode::FB_CROAK | Encode::LEAVE_SRC);
+                            my $ne = eval { realpath($exp_path_fs) } // $exp_path_fs;
                             my $nc = eval { realpath($pp) } // $pp;
-                            next unless $pp eq $exp_path || $nc eq $ne;
+                            next unless $pp eq $exp_path_fs || $nc eq $ne;
                         }
                         push @m, $st_val;
                     }
@@ -6856,6 +7107,8 @@ perform_verified_uninstall() {
         # RENAME_EXCL when `$dst` is vacant, or retain it untouched and report its exact location.
         if [ -e "$qdir/FluxMarkdown.app" ] || [ -L "$qdir/FluxMarkdown.app" ]; then
             if /usr/bin/osascript -l JavaScript - "$qdir/FluxMarkdown.app" "$dst" <<'JXA_UNINST_RESTORE' >/dev/null 2>&1; then
+ObjC.import('Foundation');
+ObjC.import('stdlib');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) {
     if ($.renameatx_np(-2, argv[0], -2, argv[1], 4) !== 0) $.exit(1);
