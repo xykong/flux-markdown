@@ -234,10 +234,14 @@ function metricsForSVG(svg: SVGSVGElement): SVGMetrics | undefined {
     if (!svg.querySelector('text, tspan, foreignObject')) {
         return height !== undefined ? { width, height } : { width };
     }
-    // A conservative cap from declared font sizes, including embedded CSS.
+    // A conservative cap from declared font sizes, including embedded CSS and root SVG attributes (R63 W-F14).
     // This is metadata, not computed CSS: no external styles/fonts are fetched.
+    const fontNodes = [
+        ...((svg.hasAttribute('style') || svg.hasAttribute('font-size')) ? [svg] : []),
+        ...Array.from(svg.querySelectorAll('style, [style], [font-size]')),
+    ];
     const declarations = stripCSSComments(
-        Array.from(svg.querySelectorAll('style, [style], [font-size]'))
+        fontNodes
             .flatMap(node => [node.localName === 'style' ? node.textContent || '' : node.getAttribute('style') || '', `font-size:${node.getAttribute('font-size') || ''}`]).join(';')
     );
     const values = Array.from(declarations.matchAll(/font-size\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*(px|pt|pc|in|cm|mm|q|em|rem|%)?(?=\s*[;}!]|\s*$)/gi));

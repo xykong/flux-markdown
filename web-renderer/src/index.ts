@@ -184,9 +184,13 @@ function fluxTaskLists(md: MarkdownIt): void {
                 const match = /^\[([ \t\n\v\f\rxX])\]([ \t\n\v\f\r])/.exec(tok.content);
                 if (!match) continue;
                 const checked = match[1] === 'x' || match[1] === 'X';
+                const consumedLines = (match[1] === '\n' || match[1] === '\r') ? 1 : 0;
                 const sep = (match[2] === '\n' || match[2] === '\r') ? match[2] : ' ';
                 tok.content = sep + tok.content.slice(match[0].length);
-                tok.meta = Object.assign(tok.meta || {}, { taskListChecked: checked });
+                tok.meta = Object.assign(tok.meta || {}, {
+                    taskListChecked: checked,
+                    ...(consumedLines > 0 ? { taskListConsumedLines: consumedLines } : {}),
+                });
                 const listItem = tokens[i - 2];
                 const existingItemClass = listItem.attrGet('class') || '';
                 if (!existingItemClass.split(/\s+/).includes('task-list-item')) {
@@ -5991,12 +5995,18 @@ async function renderMarkdownImpl(
         if (!isCurrent()) return;
         await renderVegaDiagrams(roots, currentTheme, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted, { signal: renderSignal });
         if (!isCurrent()) return;
-        // R59 W-F08: Count retained Graphviz blocks outside the appended Follow slice so incremental
-        // Follow enforces the exact same 32-diagram document budget as a fresh open.
+        // R59 W-F08, R63 W-F11: Count ONLY renderer-owned retained Graphviz diagrams and owned
+        // Graphviz failure nodes outside the appended Follow slice so document-authored spans with
+        // `.graphviz-diagram` / `.graphviz-error` classes cannot exhaust the 32-diagram budget.
         const priorGraphvizCount = previous
-            ? Array.from(outputDiv.querySelectorAll('.graphviz-diagram, .graphviz-error')).filter(
-                el => !roots.some(r => r === el || r.contains(el))
-            ).length
+            ? Array.from(outputDiv.querySelectorAll('.graphviz-diagram, .graphviz-error')).filter(el => {
+                if (roots.some(r => r === el || r.contains(el))) return false;
+                if (el.classList.contains('graphviz-diagram')) {
+                    const lang = originalDiagramSource(el)?.language;
+                    return lang === 'dot' || lang === 'graphviz';
+                }
+                return isRendererOwned(el, 'error-node');
+            }).length
             : 0;
         await renderGraphvizDiagrams(roots, isCurrent, logToSwift, outputDiv, protectPostPublishSelection, handleDiagramMounted, {
             signal: renderSignal,

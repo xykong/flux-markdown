@@ -2060,8 +2060,14 @@ function clearThemeRefreshFailureNotice(host: HTMLElement): void {
     themeRefreshErrorNodes.delete(host);
 }
 
-function attachThemeRefreshFailureNotice(host: HTMLElement, kind: 'mermaid' | 'vega'): void {
+function attachThemeRefreshFailureNotice(
+    host: HTMLElement,
+    kind: 'mermaid' | 'vega',
+    reason: 'timeout' | 'module' | 'error' = 'error'
+): void {
     const cls = kind === 'mermaid' ? 'mermaid-error' : 'vega-error';
+    const timeoutCls = kind === 'mermaid' ? 'mermaid-timeout-error' : 'vega-timeout-error';
+    const failureAttr = kind === 'mermaid' ? 'data-mermaid-failure' : 'data-vega-failure';
     const tracked = themeRefreshErrorNodes.get(host);
     let notice = (tracked && host.contains(tracked) && isRendererOwned(tracked, 'error-node')) ? tracked : null;
     if (!notice) {
@@ -2072,6 +2078,16 @@ function attachThemeRefreshFailureNotice(host: HTMLElement, kind: 'mermaid' | 'v
         markRendererOwned(notice, 'error-node');
         markRendererOwned(notice, 'diagnostic-notice');
         host.appendChild(notice);
+    }
+    // R63 W-F09: Preserve timeout and module-unavailable failure metadata on theme-refresh notices
+    // (and clear stale flags when reusing an existing notice) so error-feedback offers Retry
+    // instead of sending readers to edit valid source syntax.
+    notice.classList.toggle(timeoutCls, reason === 'timeout');
+    notice.classList.toggle('module-load-error', reason === 'module');
+    if (reason === 'timeout') {
+        notice.setAttribute(failureAttr, 'timeout');
+    } else {
+        notice.removeAttribute(failureAttr);
     }
     themeRefreshErrorNodes.set(host, notice);
     notice.textContent = rendererLabels().diagramThemeRefreshError;
@@ -2105,7 +2121,7 @@ export async function refreshThemeDependentDiagrams(
 
     const stagedMermaid: Array<{ div: HTMLElement; sanitized: string; code: string }> = [];
     const stagedVega: Array<{ div: HTMLElement; sanitized: string; needsDarkPrintBackdrop: boolean }> = [];
-    const failedTargets: Array<{ div: HTMLElement; kind: 'mermaid' | 'vega' }> = [];
+    const failedTargets: Array<{ div: HTMLElement; kind: 'mermaid' | 'vega'; reason: 'timeout' | 'module' | 'error' }> = [];
 
     const mermaidDivs = queryRoots(scopeRoots, '.mermaid')
         .filter((div): div is HTMLElement => div instanceof HTMLElement && !hasOwnedMermaidRenderError(div) && !!originalDiagramSource(div));
@@ -2126,7 +2142,7 @@ export async function refreshThemeDependentDiagrams(
                 mermaidCurrentTheme = mermaidTheme;
             }
             // Retry KaTeX CSS if any Mermaid diagram in this batch needs `$$` math labels (W11-05).
-            let katexCssFailed = false;
+            let katexCssFailureReason: 'timeout' | 'module' | null = null;
             const needsKatex = mermaidDivs.some(div => (originalDiagramSource(div)?.source || '').includes('$$'));
             if (needsKatex) {
                 const loadKatexCss = mermaidKatexLoaderForTesting ?? (() => import('katex/dist/katex.min.css'));
@@ -2156,7 +2172,7 @@ export async function refreshThemeDependentDiagrams(
                     if (katexErr instanceof MermaidCancelledError || !stillActive()) return 'stale';
                     logToSwift('JS Error loading katex stylesheet for mermaid');
                     if (!stillActive()) return 'stale';
-                    katexCssFailed = true;
+                    katexCssFailureReason = katexErr instanceof MermaidTimeoutError ? 'timeout' : 'module';
                 }
             }
             const reservedThemeIds = collectReservedDocumentIds(scopeRoots);
@@ -2164,8 +2180,8 @@ export async function refreshThemeDependentDiagrams(
                 if (!stillActive() || !div.isConnected) return 'stale';
                 const code = originalDiagramSource(div)?.source || '';
                 if (!code) continue;
-                if (katexCssFailed && code.includes('$$')) {
-                    failedTargets.push({ div, kind: 'mermaid' });
+                if (katexCssFailureReason && code.includes('$$')) {
+                    failedTargets.push({ div, kind: 'mermaid', reason: katexCssFailureReason });
                     break;
                 }
                 const processedCode = preprocessMermaidNewlines(preprocessMermaidGanttTaskColons(code));
@@ -2178,7 +2194,7 @@ export async function refreshThemeDependentDiagrams(
                 try {
                     const remainingMs = mermaidDeadlineAt - Date.now();
                     if (remainingMs <= 0) {
-                        throw new Error(`Mermaid theme refresh timed out after ${Math.round(mermaidTimeoutMs)}ms`);
+                        throw new MermaidTimeoutError(`Mermaid theme refresh timed out after ${Math.round(mermaidTimeoutMs)}ms`);
                     }
                     const activeMermaid = mermaidInstance;
                     const { svg } = await raceWithMermaidDeadline(
@@ -2201,15 +2217,17 @@ export async function refreshThemeDependentDiagrams(
                     stagedMermaid.push({ div, sanitized: verifyTemplate.innerHTML, code });
                 } catch (err: unknown) {
                     if (err instanceof MermaidCancelledError || !stillActive()) return 'stale';
+                    const reason: 'timeout' | 'error' = err instanceof MermaidTimeoutError ? 'timeout' : 'error';
                     logToSwift('[Mermaid] Theme refresh failed; preserving previous batch');
-                    failedTargets.push({ div, kind: 'mermaid' });
+                    failedTargets.push({ div, kind: 'mermaid', reason });
                     break;
                 }
             }
         } catch (err: unknown) {
             if (err instanceof MermaidCancelledError || !stillActive()) return 'stale';
+            const reason: 'timeout' | 'module' = err instanceof MermaidTimeoutError ? 'timeout' : 'module';
             logToSwift('[Mermaid] Theme refresh module unavailable; preserving previous batch');
-            failedTargets.push({ div: mermaidDivs[0], kind: 'mermaid' });
+            failedTargets.push({ div: mermaidDivs[0], kind: 'mermaid', reason });
         }
     }
 
@@ -2248,7 +2266,7 @@ export async function refreshThemeDependentDiagrams(
                 try {
                     const remainingForDiv = vegaThemeDeadline - Date.now();
                     if (remainingForDiv <= 0) {
-                        throw new Error('Vega rendering timed out');
+                        throw new VegaTimeoutError('Vega rendering timed out');
                     }
                     const rawSpec = JSON.parse(src);
                     let sharedLoader = createSharedVegaLoaderSession(vegaModule, signal);
@@ -2271,7 +2289,7 @@ export async function refreshThemeDependentDiagrams(
                         if (!stillActive() || !div.isConnected) return 'stale';
                         const remainingForSvg = vegaThemeDeadline - Date.now();
                         if (remainingForSvg <= 0) {
-                            throw new Error('Vega rendering timed out');
+                            throw new VegaTimeoutError('Vega rendering timed out');
                         }
                         if (sharedLoader?.isAborted()) {
                             sharedLoader = createSharedVegaLoaderSession(vegaModule, signal);
@@ -2295,23 +2313,25 @@ export async function refreshThemeDependentDiagrams(
                     stagedVega.push({ div, sanitized: verifyTemplate.innerHTML, needsDarkPrintBackdrop: authorBg.needsDarkPrintBackdrop });
                 } catch (err) {
                     if (err instanceof VegaAbortedError || !stillActive()) return 'stale';
+                    const reason: 'timeout' | 'error' = err instanceof VegaTimeoutError ? 'timeout' : 'error';
                     logToSwift('[Vega] Theme refresh failed; preserving previous batch');
-                    failedTargets.push({ div, kind: 'vega' });
+                    failedTargets.push({ div, kind: 'vega', reason });
                     break;
                 }
             }
-        } catch {
-            if (!stillActive()) return 'stale';
+        } catch (err) {
+            if (err instanceof VegaAbortedError || !stillActive()) return 'stale';
+            const reason: 'timeout' | 'module' = err instanceof VegaTimeoutError ? 'timeout' : 'module';
             logToSwift('[Vega] Theme refresh module unavailable; preserving previous batch');
-            failedTargets.push({ div: vegaDivs[0], kind: 'vega' });
+            failedTargets.push({ div: vegaDivs[0], kind: 'vega', reason });
         }
     }
 
     if (!stillActive()) return 'stale';
 
     if (failedTargets.length > 0) {
-        for (const { div, kind } of failedTargets) {
-            if (div.isConnected) attachThemeRefreshFailureNotice(div, kind);
+        for (const { div, kind, reason } of failedTargets) {
+            if (div.isConnected) attachThemeRefreshFailureNotice(div, kind, reason);
         }
         return 'failed';
     }
@@ -2688,12 +2708,22 @@ export function analyzeGraphvizImageRefs(src: string): { candidateRefs: string[]
         edgeTaillabelImages: string[];
         edgeStyle: string;
     }
+    interface EdgeRecord {
+        labelImages: string[];
+        xlabelImages: string[];
+        headlabelImages: string[];
+        taillabelImages: string[];
+        style: string;
+    }
     const isStyleInvis = (style: string): boolean =>
         style.length > 0 && style.split(',').some(part => part.trim().toLowerCase() === 'invis');
     const nodes = new Map<string, { image: string; labelImages: string[]; xlabelImages: string[]; style: string }>();
-    const edgeImageSets: string[][] = [];
+    const nonStrictEdges: EdgeRecord[] = [];
+    const strictEdges = new Map<string, EdgeRecord>();
     const graphLabelByScope = new Map<number, { labelImages: string[]; xlabelImages: string[] }>();
     let scopeCounter = 0;
+    let isStrictGraph = false;
+    let isDirectedGraph = true;
 
     const recordAttrAssignment = (keyRaw: string, valTok: GraphvizDotToken, target: ParsedAttrs): void => {
         const key = keyRaw.toLowerCase();
@@ -2790,19 +2820,54 @@ export function analyzeGraphvizImageRefs(src: string): { candidateRefs: string[]
         }
     };
 
-    const recordEdgeImages = (edgeAttrs: ParsedAttrs, scope: ScopeDefaults): void => {
-        const effectiveStyle = edgeAttrs.style ?? scope.edgeStyle;
-        if (isStyleInvis(effectiveStyle)) return;
-        edgeImageSets.push([
-            ...(edgeAttrs.labelImages ?? scope.edgeLabelImages),
-            ...(edgeAttrs.xlabelImages ?? scope.edgeXlabelImages),
-            ...(edgeAttrs.headlabelImages ?? scope.edgeHeadlabelImages),
-            ...(edgeAttrs.taillabelImages ?? scope.edgeTaillabelImages),
-        ]);
+    const recordEdgeImages = (
+        endpointGroups: ReadonlyArray<ReadonlyArray<string>>,
+        edgeAttrs: ParsedAttrs,
+        scope: ScopeDefaults
+    ): void => {
+        // R63 W-F06: In `strict` graphs/digraphs, subsequent declarations for the same edge
+        // update only explicitly supplied attributes on that unique edge (normalizing endpoint
+        // order for undirected `strict graph`), so superseding an HTML `<IMG>` label with a plain
+        // label clears the old image from `requiredRefs` while preserving it in `candidateRefs`.
+        const makeNewRecord = (): EdgeRecord => ({
+            labelImages: [...(edgeAttrs.labelImages ?? scope.edgeLabelImages)],
+            xlabelImages: [...(edgeAttrs.xlabelImages ?? scope.edgeXlabelImages)],
+            headlabelImages: [...(edgeAttrs.headlabelImages ?? scope.edgeHeadlabelImages)],
+            taillabelImages: [...(edgeAttrs.taillabelImages ?? scope.edgeTaillabelImages)],
+            style: edgeAttrs.style ?? scope.edgeStyle,
+        });
+        if (isStrictGraph && endpointGroups.length >= 2) {
+            let recordedAnyPair = false;
+            for (let idx = 0; idx < endpointGroups.length - 1; idx++) {
+                const left = endpointGroups[idx];
+                const right = endpointGroups[idx + 1];
+                for (const u of left) {
+                    for (const v of right) {
+                        recordedAnyPair = true;
+                        const key = isDirectedGraph
+                            ? `${u}\0${v}`
+                            : (u <= v ? `${u}\0${v}` : `${v}\0${u}`);
+                        const existing = strictEdges.get(key);
+                        if (!existing) {
+                            strictEdges.set(key, makeNewRecord());
+                        } else {
+                            if (edgeAttrs.labelImages !== undefined) existing.labelImages = [...edgeAttrs.labelImages];
+                            if (edgeAttrs.xlabelImages !== undefined) existing.xlabelImages = [...edgeAttrs.xlabelImages];
+                            if (edgeAttrs.headlabelImages !== undefined) existing.headlabelImages = [...edgeAttrs.headlabelImages];
+                            if (edgeAttrs.taillabelImages !== undefined) existing.taillabelImages = [...edgeAttrs.taillabelImages];
+                            if (edgeAttrs.style !== undefined) existing.style = edgeAttrs.style;
+                        }
+                    }
+                }
+            }
+            if (recordedAnyPair) return;
+        }
+        nonStrictEdges.push(makeNewRecord());
     };
 
-    const parseBlock = (parentScope: ScopeDefaults): void => {
+    const parseBlock = (parentScope: ScopeDefaults): string[] => {
         const myScopeId = ++scopeCounter;
+        const blockNodes: string[] = [];
         const scope: ScopeDefaults = {
             nodeImage: parentScope.nodeImage,
             nodeLabelImages: [...parentScope.nodeLabelImages],
@@ -2817,7 +2882,7 @@ export function analyzeGraphvizImageRefs(src: string): { candidateRefs: string[]
         const scopeGraphLabels = { labelImages: [] as string[], xlabelImages: [] as string[] };
         graphLabelByScope.set(myScopeId, scopeGraphLabels);
 
-        const parseSubgraphExpr = (): boolean => {
+        const parseSubgraphExpr = (): string[] | null => {
             if (tokens[pos]?.kind === 'ident' && tokens[pos].value.toLowerCase() === 'subgraph') {
                 pos++;
                 if (pos < tokens.length && isIdToken(tokens[pos]) && tokens[pos + 1]?.kind === 'punct' && tokens[pos + 1].value === '{') {
@@ -2826,17 +2891,16 @@ export function analyzeGraphvizImageRefs(src: string): { candidateRefs: string[]
             }
             if (tokens[pos]?.kind === 'punct' && tokens[pos].value === '{') {
                 pos++;
-                parseBlock(scope);
-                return true;
+                return parseBlock(scope);
             }
-            return false;
+            return null;
         };
 
         while (pos < tokens.length) {
             const tok = tokens[pos];
             if (tok.kind === 'punct' && tok.value === '}') {
                 pos++;
-                return;
+                return blockNodes;
             }
             if (tok.kind === 'punct' && (tok.value === ';' || tok.value === ',')) {
                 pos++;
@@ -2844,20 +2908,28 @@ export function analyzeGraphvizImageRefs(src: string): { candidateRefs: string[]
             }
             // Subgraph or anonymous block (possibly followed by edgeop `->` / `--`)
             if ((tok.kind === 'ident' && tok.value.toLowerCase() === 'subgraph') || (tok.kind === 'punct' && tok.value === '{')) {
-                if (parseSubgraphExpr()) {
+                const subNodes = parseSubgraphExpr();
+                if (subNodes !== null) {
+                    blockNodes.push(...subNodes);
                     if (tokens[pos]?.kind === 'edgeop') {
+                        const endpointGroups: string[][] = [subNodes];
                         while (tokens[pos]?.kind === 'edgeop') {
                             pos++;
                             if ((tokens[pos]?.kind === 'ident' && tokens[pos].value.toLowerCase() === 'subgraph') || (tokens[pos]?.kind === 'punct' && tokens[pos].value === '{')) {
-                                parseSubgraphExpr();
+                                const rhsSub = parseSubgraphExpr() ?? [];
+                                blockNodes.push(...rhsSub);
+                                endpointGroups.push(rhsSub);
                             } else if (isIdToken(tokens[pos])) {
-                                ensureNode(tokens[pos].value, scope);
+                                const rhsId = tokens[pos].value;
+                                ensureNode(rhsId, scope);
+                                blockNodes.push(rhsId);
+                                endpointGroups.push([rhsId]);
                                 pos++;
                                 skipOptionalPort();
                             }
                         }
                         const edgeAttrs = parseAttrLists();
-                        recordEdgeImages(edgeAttrs, scope);
+                        recordEdgeImages(endpointGroups, edgeAttrs, scope);
                     }
                     continue;
                 }
@@ -2902,20 +2974,28 @@ export function analyzeGraphvizImageRefs(src: string): { candidateRefs: string[]
                 skipOptionalPort();
                 if (tokens[pos]?.kind === 'edgeop') {
                     ensureNode(firstNodeId, scope);
+                    blockNodes.push(firstNodeId);
+                    const endpointGroups: string[][] = [[firstNodeId]];
                     while (tokens[pos]?.kind === 'edgeop') {
                         pos++;
                         if ((tokens[pos]?.kind === 'ident' && tokens[pos].value.toLowerCase() === 'subgraph') || (tokens[pos]?.kind === 'punct' && tokens[pos].value === '{')) {
-                            parseSubgraphExpr();
+                            const rhsSub = parseSubgraphExpr() ?? [];
+                            blockNodes.push(...rhsSub);
+                            endpointGroups.push(rhsSub);
                         } else if (isIdToken(tokens[pos])) {
-                            ensureNode(tokens[pos].value, scope);
+                            const rhsId = tokens[pos].value;
+                            ensureNode(rhsId, scope);
+                            blockNodes.push(rhsId);
+                            endpointGroups.push([rhsId]);
                             pos++;
                             skipOptionalPort();
                         }
                     }
                     const edgeAttrs = parseAttrLists();
-                    recordEdgeImages(edgeAttrs, scope);
+                    recordEdgeImages(endpointGroups, edgeAttrs, scope);
                 } else {
                     const nodeEntry = ensureNode(firstNodeId, scope);
+                    blockNodes.push(firstNodeId);
                     const nodeAttrs = parseAttrLists();
                     if (nodeAttrs.image !== undefined) nodeEntry.image = nodeAttrs.image;
                     if (nodeAttrs.labelImages !== undefined) nodeEntry.labelImages = nodeAttrs.labelImages;
@@ -2926,9 +3006,10 @@ export function analyzeGraphvizImageRefs(src: string): { candidateRefs: string[]
             }
             pos++;
         }
+        return blockNodes;
     };
 
-    // Skip optional `[strict] (graph|digraph) [id]` prelude to the root `{` block.
+    // Parse optional `[strict] (graph|digraph) [id]` prelude before the root `{` block.
     const rootScope: ScopeDefaults = {
         nodeImage: '',
         nodeLabelImages: [],
@@ -2942,6 +3023,16 @@ export function analyzeGraphvizImageRefs(src: string): { candidateRefs: string[]
     };
     const braceIdx = tokens.findIndex(t => t.kind === 'punct' && t.value === '{');
     if (braceIdx >= 0) {
+        let h = 0;
+        if (h < braceIdx && tokens[h].kind === 'ident' && tokens[h].value.toLowerCase() === 'strict') {
+            isStrictGraph = true;
+            h++;
+        }
+        if (h < braceIdx && tokens[h].kind === 'ident') {
+            const gKind = tokens[h].value.toLowerCase();
+            if (gKind === 'graph') isDirectedGraph = false;
+            else if (gKind === 'digraph') isDirectedGraph = true;
+        }
         pos = braceIdx + 1;
         parseBlock(rootScope);
     } else {
@@ -2965,9 +3056,15 @@ export function analyzeGraphvizImageRefs(src: string): { candidateRefs: string[]
         for (const r of node.labelImages) if (r.trim()) requiredRefs.add(r);
         for (const r of node.xlabelImages) if (r.trim()) requiredRefs.add(r);
     }
-    for (const edgeRefs of edgeImageSets) {
-        for (const r of edgeRefs) if (r.trim()) requiredRefs.add(r);
-    }
+    const emitEdgeRecord = (edge: EdgeRecord): void => {
+        if (isStyleInvis(edge.style)) return;
+        for (const r of edge.labelImages) if (r.trim()) requiredRefs.add(r);
+        for (const r of edge.xlabelImages) if (r.trim()) requiredRefs.add(r);
+        for (const r of edge.headlabelImages) if (r.trim()) requiredRefs.add(r);
+        for (const r of edge.taillabelImages) if (r.trim()) requiredRefs.add(r);
+    };
+    for (const edge of strictEdges.values()) emitEdgeRecord(edge);
+    for (const edge of nonStrictEdges) emitEdgeRecord(edge);
     for (const gl of graphLabelByScope.values()) {
         for (const r of gl.labelImages) if (r.trim()) requiredRefs.add(r);
         for (const r of gl.xlabelImages) if (r.trim()) requiredRefs.add(r);
@@ -3109,7 +3206,7 @@ function parseRootSvgOpeningTagAttributes(decoded: string): Map<string, string> 
     return null;
 }
 
-function parseDataUriImageDimensions(dataUri: string): { width: string; height: string } | null {
+export function parseDataUriImageDimensions(dataUri: string): { width: string; height: string } | null {
     // R61 W-F06: Split at the first comma and parse MIME parameters separately from `;base64`
     // so a greedy parameter match never consumes `;base64` and falls back to 48x48px.
     const trimmed = dataUri.trim();
@@ -3126,9 +3223,15 @@ function parseDataUriImageDimensions(dataUri: string): { width: string; height: 
     const isBase64 = params.length > 0 && params[params.length - 1] === 'base64';
     if (subtype === 'svg+xml') {
         try {
-            const decoded = isBase64
-                ? new TextDecoder().decode(decodeBase64PrefixBytes(body, 65536) ?? new Uint8Array())
-                : decodeURIComponent(body);
+            let decoded: string;
+            if (isBase64) {
+                const rawBytes = decodeBase64PrefixBytes(body, 65536) ?? new Uint8Array();
+                decoded = typeof TextDecoder !== 'undefined'
+                    ? new TextDecoder().decode(rawBytes)
+                    : Array.from(rawBytes, b => String.fromCharCode(b)).join('');
+            } else {
+                decoded = decodeURIComponent(body);
+            }
             // R62 W-F09: Parse exact attribute names on the root `<svg ...>` opening tag with a
             // bounded, quote-aware scanner so suffixed attributes like `stroke-width` or
             // `data-height` never shadow real `width` / `height` attributes.
@@ -3148,12 +3251,20 @@ function parseDataUriImageDimensions(dataUri: string): { width: string; height: 
                     };
                     return { width: formatDim(wm[1], wm[2]), height: formatDim(hm[1], hm[2]) };
                 }
+                // R63 W-F15: Support signed decimal exponent notation in viewBox coordinates
+                // (matching `svg-image-layout.ts`), validating finite numbers and positive size.
                 const vbRaw = attrs.get('viewbox');
-                const vb = vbRaw !== undefined
-                    ? /^\s*[0-9.+-]+[\s,]+[0-9.+-]+[\s,]+([0-9.]+)[\s,]+([0-9.]+)\s*$/.exec(vbRaw)
-                    : null;
-                if (vb && Number(vb[1]) > 0 && Number(vb[2]) > 0) {
-                    return { width: `${vb[1]}px`, height: `${vb[2]}px` };
+                const numPat = '([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?)';
+                const vbRe = new RegExp(`^\\s*${numPat}[\\s,]+${numPat}[\\s,]+${numPat}[\\s,]+${numPat}\\s*$`, 'i');
+                const vb = vbRaw !== undefined ? vbRe.exec(vbRaw) : null;
+                if (vb) {
+                    const x = Number(vb[1]);
+                    const y = Number(vb[2]);
+                    const w = Number(vb[3]);
+                    const h = Number(vb[4]);
+                    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+                        return { width: `${w}px`, height: `${h}px` };
+                    }
                 }
             }
         } catch { /* ignore */ }
@@ -3435,7 +3546,7 @@ async function executeGraphvizInWorker(
         throw new GraphvizCancelledError();
     }
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        throw new Error('Graphviz layout timed out');
+        throw new GraphvizTimeoutError('Graphviz layout timed out');
     }
 
     const deadlineAt = Date.now() + Math.max(1, timeoutMs);
@@ -3446,16 +3557,18 @@ async function executeGraphvizInWorker(
         worker = activeGraphvizWorker;
         isSharedReusable = true;
     } else {
-        // R55 W-01: Race worker acquisition against the remaining render deadline and abort signal,
-        // and immediately terminate any late-resolved worker if acquisition finishes after expiry.
+        // R55 W-01, R63 W-F07/W-F08: Race worker acquisition against the remaining render deadline
+        // and abort signal, surface startup timeouts as `GraphvizTimeoutError`, and abort the
+        // factory waiter so stalled imports are evicted and late workers are never leaked.
         const acquireRemainingMs = deadlineAt - Date.now();
         if (acquireRemainingMs <= 0) {
-            throw new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`);
+            throw new GraphvizTimeoutError(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`);
         }
         let acquireSettled = false;
         let acquireTimer: ReturnType<typeof setTimeout> | undefined;
         let acquirePoll: ReturnType<typeof setInterval> | undefined;
         let onAcquireAbort: (() => void) | undefined;
+        const acquireController = typeof AbortController === 'function' ? new AbortController() : undefined;
 
         const clearAcquireGuards = () => {
             if (acquireTimer !== undefined) { clearTimeout(acquireTimer); acquireTimer = undefined; }
@@ -3477,7 +3590,10 @@ async function executeGraphvizInWorker(
                     })
                 );
             } else {
-                rawAcquire = Promise.resolve(createDefaultGraphvizWorkerWithResult());
+                rawAcquire = Promise.resolve(createDefaultGraphvizWorkerWithResult({
+                    signal: acquireController?.signal,
+                    isAlive: () => !acquireSettled && isCurrent() && !signal?.aborted,
+                }));
             }
         } catch (err) {
             rawAcquire = Promise.resolve({
@@ -3508,6 +3624,7 @@ async function executeGraphvizInWorker(
                 onAcquireAbort = () => {
                     if (acquireSettled) return;
                     acquireSettled = true;
+                    acquireController?.abort();
                     clearAcquireGuards();
                     reject(new GraphvizCancelledError());
                 };
@@ -3516,12 +3633,14 @@ async function executeGraphvizInWorker(
             acquireTimer = setTimeout(() => {
                 if (acquireSettled) return;
                 acquireSettled = true;
+                acquireController?.abort();
                 clearAcquireGuards();
-                reject(new Error(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`));
+                reject(new GraphvizTimeoutError(`Graphviz layout timed out after ${Math.round(timeoutMs)}ms`));
             }, acquireRemainingMs);
             acquirePoll = setInterval(() => {
                 if (!acquireSettled && (!isCurrent() || signal?.aborted)) {
                     acquireSettled = true;
+                    acquireController?.abort();
                     clearAcquireGuards();
                     reject(new GraphvizCancelledError());
                 }
@@ -3535,6 +3654,7 @@ async function executeGraphvizInWorker(
             clearAcquireGuards();
         } catch (err) {
             acquireSettled = true;
+            acquireController?.abort();
             clearAcquireGuards();
             throw err;
         }

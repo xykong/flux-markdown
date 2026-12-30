@@ -654,6 +654,16 @@ export async function waitForExportReady(
                 }
             }
 
+            // R63 W-F02: Re-check document.fonts after forcing layout at the final success boundary
+            // so a second font load triggered while waiting on images/SVGs runs another bounded pass
+            // under the original deadline and abort signal rather than prematurely reporting ready.
+            if (!needsAnotherPass && document.fonts) {
+                root.getBoundingClientRect();
+                if (document.fonts.status === 'loading') {
+                    needsAnotherPass = true;
+                }
+            }
+
             if (!needsAnotherPass) {
                 return;
             }

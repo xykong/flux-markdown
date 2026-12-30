@@ -744,7 +744,7 @@ function selectedContentInternal(root: HTMLElement, range: Range, format: CopyFo
                 pre.append(code);
                 return pre;
             }
-            const math = originalMathSource(node);
+            const math = originalNestedMathSource(node) ?? originalMathSource(node);
             if (math !== undefined) {
                 if (isVisibilityHidden(node)) return null;
                 const span = document.createElement('span');
@@ -1616,7 +1616,17 @@ converter.addRule('selection-source', {
 });
 converter.addRule('selection-math', {
     filter: node => isOwnedSelectionNode(node) && node.hasAttribute('data-selection-math'),
-    replacement: (_content, node) => (node as HTMLElement).dataset.selectionMath || '',
+    replacement: (_content, node) => {
+        const raw = (node as HTMLElement).dataset.selectionMath || '';
+        // R63 W-F03: Protect original table-cell math lexemes (which already hold their exact
+        // table-level pipe escaping from `math-syntax.ts`) from parity-based generic cell escaping.
+        if (activeSelectionToken && (node as Element).closest?.('td, th')) {
+            const idx = activeTableCodePlaceholders.length;
+            activeTableCodePlaceholders.push(raw);
+            return `\uE000FLUXTCODE${activeSelectionToken}:${idx}\uE001`;
+        }
+        return raw;
+    },
 });
 converter.addRule('selection-raw', {
     filter: node => isOwnedSelectionNode(node) && node.hasAttribute('data-selection-raw'),

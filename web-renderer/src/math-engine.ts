@@ -96,6 +96,7 @@ export async function renderMathSources(
                 sourceId: source.id,
                 code: 'input-limit' as const,
             })), ...result.errors],
+            ...(result.errorDetails ? { errorDetails: result.errorDetails } : {}),
             limitKinds,
             css: result.css };
     }

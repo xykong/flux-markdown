@@ -10,39 +10,106 @@ export function sanitizeMathOutput(html: string): { html: string; ids: string[];
         USE_PROFILES: { html: true, svg: true, mathMl: true },
         ADD_TAGS: ['mjx-container', 'mjx-assistive-mml', 'use'],
         ADD_ATTR: ['jax', 'display', 'overflow'],
-        FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject', 'img', 'image', 'mglyph', 'audio', 'video', 'source'],
-        FORBID_ATTR: ['srcdoc', 'name', 'autofocus', 'data-flux-ui-control'],
+        FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject', 'img', 'image', 'mglyph', 'audio', 'video', 'source', 'template'],
+        FORBID_ATTR: ['srcdoc', 'name', 'autofocus', 'data-flux-ui-control', 'data-invalid-image-source', 'background', 'poster'],
         RETURN_DOM_FRAGMENT: true,
     }) ?? document.createDocumentFragment();
-    // FORBID_TAGS enforces the boundary. Removal metadata only tells callers
+    // FORBID_TAGS / FORBID_ATTR enforce the boundary. Removal metadata only tells callers
     // that a formula lost visible resource content and must not appear complete.
-    const blockedResources = DOMPurify.removed.some(item => 'element' in item && item.element instanceof Element && /^(?:.*:)?(?:image|mglyph|img)$/i.test(item.element.localName));
+    const blockedResources = DOMPurify.removed.some(item =>
+        ('element' in item && item.element instanceof Element && /^(?:.*:)?(?:image|mglyph|img)$/i.test(item.element.localName))
+        || ('attribute' in item && item.attribute instanceof Attr && /^(?:background|poster)$/i.test(item.attribute.localName))
+    );
     const identities = new Map<string, Element[]>();
     fragment.querySelectorAll('[id]').forEach(node => {
         const id = node.getAttribute('id')!;
         identities.set(id, [...(identities.get(id) || []), node]);
     });
-    fragment.querySelectorAll('use').forEach(node => {
-        const refs = Array.from(node.attributes).filter(attr => attr.localName === 'href').map(attr => attr.value);
-        const valid = refs.length > 0 && refs.every(ref => {
-            if (!/^#[^\s]+$/.test(ref)) return false;
+    const isValidMathUse = (startUse: Element): boolean => {
+        let budget = 256;
+        const visit = (useNode: Element, visiting: Set<Element>, depth: number): boolean => {
+            if (depth > 8 || budget <= 0) return false;
+            budget--;
+            const refs = Array.from(useNode.attributes).filter(attr => attr.localName === 'href').map(attr => attr.value);
+            if (refs.length === 0 || new Set(refs).size !== 1) return false;
+            const ref = refs[0];
+            if (!/^#[^\s#]+$/.test(ref)) return false;
             const targets = identities.get(ref.slice(1));
-            return targets?.length === 1 && targets[0].matches('path, g') && !!targets[0].closest('defs');
-        });
-        if (!valid || new Set(refs).size !== 1) node.remove();
-    });
-    // Math links are internal references. Their actual targets are validated by
-    // the document session after all mathematical items have been collected.
-    fragment.querySelectorAll('a').forEach(node => {
-        for (const attribute of Array.from(node.attributes)) {
-            if (attribute.localName === 'href' && !/^#[^\s]+$/.test(attribute.value)) node.removeAttributeNode(attribute);
+            if (!targets || targets.length !== 1) return false;
+            const target = targets[0];
+            if (!target.matches('path, g') || !target.closest('defs')) return false;
+            if (target === useNode || target.contains(useNode) || visiting.has(target)) return false;
+            for (const ancestor of visiting) {
+                if (target.contains(ancestor)) return false;
+            }
+            visiting.add(target);
+            try {
+                for (const nestedUse of Array.from(target.querySelectorAll('use'))) {
+                    if (visiting.has(nestedUse)) return false;
+                    visiting.add(nestedUse);
+                    const ok = visit(nestedUse, visiting, depth + 1);
+                    visiting.delete(nestedUse);
+                    if (!ok) return false;
+                }
+                return true;
+            } finally {
+                visiting.delete(target);
+            }
+        };
+        return visit(startUse, new Set<Element>([startUse]), 0);
+    };
+    let mathRemovedUse = true;
+    while (mathRemovedUse) {
+        mathRemovedUse = false;
+        const useNodes = Array.from(fragment.querySelectorAll('use'));
+        const toRemove = useNodes.filter(node => !isValidMathUse(node));
+        for (const node of toRemove) {
+            const removedId = node.getAttribute('id');
+            node.remove();
+            if (removedId) {
+                const list = identities.get(removedId)?.filter(el => el !== node);
+                if (list && list.length > 0) identities.set(removedId, list);
+                else identities.delete(removedId);
+                mathRemovedUse = true;
+            }
+        }
+    }
+    // Math links are internal `#...` references across both `<a>` and MathML `[href]`.
+    // Their actual targets are validated by the document session after collection.
+    const links: string[] = [];
+    fragment.querySelectorAll('*').forEach(node => {
+        if (node.localName.toLowerCase() === 'use') return;
+        const hrefAttrs = Array.from(node.attributes).filter(attr => attr.localName === 'href');
+        if (hrefAttrs.length === 0) return;
+        let standardHref: string | null = null;
+        let xlinkHref: string | null = null;
+        for (const attribute of hrefAttrs) {
+            if (!/^#[^\s#]+$/.test(attribute.value)) {
+                node.removeAttributeNode(attribute);
+            } else if (attribute.namespaceURI === XLINK_NS || attribute.name.toLowerCase() === 'xlink:href') {
+                xlinkHref = attribute.value;
+            } else {
+                standardHref = attribute.value;
+            }
+        }
+        const surviving = standardHref ?? xlinkHref;
+        if (node.localName.toLowerCase() === 'a') {
+            if (standardHref === null && xlinkHref !== null) {
+                node.setAttribute('href', xlinkHref);
+            }
+            node.removeAttributeNS(XLINK_NS, 'href');
+            node.removeAttribute('xlink:href');
+        }
+        if (surviving) {
+            links.push(surviving);
         }
     });
     fragment.querySelectorAll('[style]').forEach(node => {
-        if (/url\s*\(|@import|expression\s*\(/i.test(node.getAttribute('style') || '')) node.removeAttribute('style');
+        if (/\\|url\s*\(|(?:-webkit-)?image-set\s*\(|@import|expression\s*\(/i.test(node.getAttribute('style') || '')) {
+            node.removeAttribute('style');
+        }
     });
     const ids = Array.from(fragment.querySelectorAll('[id]')).map(node => node.id);
-    const links = Array.from(fragment.querySelectorAll('a[href]')).map(node => node.getAttribute('href')!);
     const paths = fragment.querySelectorAll('svg path').length;
     const formulas = fragment.querySelectorAll('mjx-container').length;
     const container = document.createElement('div');
@@ -50,7 +117,7 @@ export function sanitizeMathOutput(html: string): { html: string; ids: string[];
     return { html: container.innerHTML, ids, links, paths, formulas, blockedResources };
 }
 
-const ALLOWED_DOCUMENT_URI_RE = /^(?:(?:https?|mailto|local-md|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$)|(?!javascript:|vbscript:|data:)[a-z0-9+.\-_/\\.]+:\d{1,7}(?::\d{1,7})?$)/i;
+const ALLOWED_DOCUMENT_URI_RE = /^(?:(?:https?|mailto|local-md):|file:\/\/(?:localhost)?\/|[^a-z]|[a-z][a-z0-9+.\-]*(?:[^a-z0-9+.\-:]|$)|(?!javascript:|vbscript:|data:|file:)[a-z0-9+.\-_/\\.]+:\d{1,7}(?::\d{1,7})?$)/i;
 const SAFE_DATA_IMAGE_URI_RE = /^data:image\/(?:png|apng|jpe?g|jfif|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon|svg\+xml)(?:;[a-z0-9=+-]+)*,/i;
 
 function isSafeSrcsetCandidateURL(url: string): boolean {
@@ -120,67 +187,104 @@ function validateLocalSVGUseReferences(fragment: DocumentFragment): boolean {
     const svgs = Array.from(fragment.querySelectorAll('svg'));
     for (const svg of svgs) {
         if (svg.parentElement?.closest('svg')) continue;
-        const idCounts = new Map<string, number>();
-        const byId = new Map<string, Element>();
-        svg.querySelectorAll('[id]').forEach(el => {
-            const id = el.getAttribute('id');
-            if (!id) return;
-            idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
-            byId.set(id, el);
-        });
-        const useNodes = Array.from(svg.querySelectorAll('use'));
-        for (const node of useNodes) {
-            const hasHref = node.hasAttribute('href');
-            const rawHref = hasHref
-                ? node.getAttribute('href')
-                : (node.getAttributeNS(XLINK_NS, 'href') ?? node.getAttribute('xlink:href'));
-            // Reject any extra non-local or malformed href attribute regardless of precedence.
-            const allHrefs = Array.from(node.attributes)
-                .filter(attr => attr.localName === 'href')
-                .map(attr => attr.value);
-            const targetId = rawHref ? decodeLocalSVGFragmentId(rawHref) : null;
-            if (!rawHref || targetId === null || allHrefs.some(v => decodeLocalSVGFragmentId(v) === null)) {
-                node.remove();
-                removedAny = true;
+        // Iterate to fixpoint so removing an invalid `<use id="...">` also drops dependents (R63 WH-F04),
+        // and include the root `<svg id="...">` when checking ambiguity/ancestry (R63 WH-F03).
+        let changedInSvg = true;
+        while (changedInSvg) {
+            changedInSvg = false;
+            const idCounts = new Map<string, number>();
+            const byId = new Map<string, Element>();
+            const idNodes = [...(svg.hasAttribute('id') ? [svg] : []), ...Array.from(svg.querySelectorAll('[id]'))];
+            for (const el of idNodes) {
+                const id = el.getAttribute('id');
+                if (!id) continue;
+                idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+                byId.set(id, el);
+            }
+
+            const useNodes = Array.from(svg.querySelectorAll('use'));
+            const directTargets = new Map<Element, { rawHref: string; target: Element }>();
+            const invalidUses = new Set<Element>();
+
+            for (const node of useNodes) {
+                const hasHref = node.hasAttribute('href');
+                const rawHref = hasHref
+                    ? node.getAttribute('href')
+                    : (node.getAttributeNS(XLINK_NS, 'href') ?? node.getAttribute('xlink:href'));
+                const allHrefs = Array.from(node.attributes)
+                    .filter(attr => attr.localName === 'href')
+                    .map(attr => attr.value);
+                const targetId = rawHref ? decodeLocalSVGFragmentId(rawHref) : null;
+                if (!rawHref || targetId === null || allHrefs.some(v => decodeLocalSVGFragmentId(v) === null)) {
+                    invalidUses.add(node);
+                    continue;
+                }
+                if (idCounts.get(targetId) !== 1) {
+                    invalidUses.add(node);
+                    continue;
+                }
+                const target = byId.get(targetId);
+                if (!target || target === node || target.contains(node)) {
+                    invalidUses.add(node);
+                    continue;
+                }
+                directTargets.set(node, { rawHref, target });
+            }
+
+            const isValidUseGraph = (startNode: Element): boolean => {
+                let budget = 256;
+                const visit = (useNode: Element, visiting: Set<Element>, depth: number): boolean => {
+                    if (depth > 8 || budget <= 0 || invalidUses.has(useNode)) return false;
+                    budget--;
+                    const info = directTargets.get(useNode);
+                    if (!info) return false;
+                    const target = info.target;
+                    if (visiting.has(target)) return false;
+                    for (const active of visiting) {
+                        if (target.contains(active)) return false;
+                    }
+                    visiting.add(target);
+                    try {
+                        if (target.localName.toLowerCase() === 'use') {
+                            return visit(target, visiting, depth + 1);
+                        }
+                        for (const nestedUse of Array.from(target.querySelectorAll('use'))) {
+                            if (visiting.has(nestedUse) || invalidUses.has(nestedUse)) return false;
+                            visiting.add(nestedUse);
+                            const ok = visit(nestedUse, visiting, depth + 1);
+                            visiting.delete(nestedUse);
+                            if (!ok) return false;
+                        }
+                        return true;
+                    } finally {
+                        visiting.delete(target);
+                    }
+                };
+                return visit(startNode, new Set<Element>([startNode]), 0);
+            };
+
+            const toRemove: Element[] = [];
+            for (const node of useNodes) {
+                if (invalidUses.has(node) || !isValidUseGraph(node)) {
+                    toRemove.push(node);
+                }
+            }
+            if (toRemove.length > 0) {
+                for (const node of toRemove) {
+                    node.remove();
+                    removedAny = true;
+                }
+                changedInSvg = true;
                 continue;
             }
-            if (idCounts.get(targetId) !== 1) {
-                node.remove();
-                removedAny = true;
-                continue;
+            // All remaining `<use>` nodes in this SVG are valid and cycle-free; normalize onto `href`.
+            for (const node of useNodes) {
+                const info = directTargets.get(node);
+                if (!info) continue;
+                node.setAttribute('href', info.rawHref);
+                node.removeAttributeNS(XLINK_NS, 'href');
+                node.removeAttribute('xlink:href');
             }
-            const target = byId.get(targetId);
-            if (!target || target === node || target.contains(node)) {
-                node.remove();
-                removedAny = true;
-                continue;
-            }
-            // Reject cyclic or overly deep `<use>` chains inside the SVG.
-            let current: Element | undefined = target;
-            const visited = new Set<Element>([node]);
-            let validChain = true;
-            for (let depth = 0; depth < 8 && current && current.localName.toLowerCase() === 'use'; depth++) {
-                if (visited.has(current)) { validChain = false; break; }
-                visited.add(current);
-                const nextRef = current.hasAttribute('href')
-                    ? current.getAttribute('href')
-                    : (current.getAttributeNS(XLINK_NS, 'href') ?? current.getAttribute('xlink:href'));
-                const nextId = nextRef ? decodeLocalSVGFragmentId(nextRef) : null;
-                if (nextId === null) { validChain = false; break; }
-                if (idCounts.get(nextId) !== 1) { validChain = false; break; }
-                const nextEl = byId.get(nextId);
-                if (!nextEl || nextEl.contains(current)) { validChain = false; break; }
-                current = nextEl;
-            }
-            if (!validChain || (current && current.localName.toLowerCase() === 'use')) {
-                node.remove();
-                removedAny = true;
-                continue;
-            }
-            // Normalize validated reference onto standard `href` and strip legacy `xlink:href`.
-            node.setAttribute('href', rawHref);
-            node.removeAttributeNS(XLINK_NS, 'href');
-            node.removeAttribute('xlink:href');
         }
     }
     // Remove any orphaned `<use>` outside `<svg>`.
@@ -220,17 +324,106 @@ function isDomClobberingSVGId(id: string): boolean {
     return (id in document) || (domClobberProbeForm !== null && id in domClobberProbeForm);
 }
 
-function rewriteUrlFragments(value: string, renameMap: ReadonlyMap<string, string>): string {
-    return value.replace(/url\(\s*(['"]?)#([^\s)'"]+)\1\s*\)/gi, (match, quote: string, rawId: string) => {
+function escapeCssIdent(value: string): string {
+    const cssApi = (globalThis as unknown as { CSS?: { escape?: (s: string) => string } }).CSS;
+    if (cssApi && typeof cssApi.escape === 'function') {
+        return cssApi.escape(value);
+    }
+    let out = '';
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code === 0x0000) {
+            out += '\uFFFD';
+        } else if (
+            (code >= 0x0001 && code <= 0x001F)
+            || code === 0x007F
+            || (i === 0 && code >= 0x0030 && code <= 0x0039)
+            || (i === 1 && code >= 0x0030 && code <= 0x0039 && value.charCodeAt(0) === 0x002D)
+        ) {
+            out += `\\${code.toString(16)} `;
+        } else if (i === 0 && value.length === 1 && code === 0x002D) {
+            out += '\\-';
+        } else if (
+            code >= 0x0080
+            || code === 0x002D
+            || code === 0x005F
+            || (code >= 0x0030 && code <= 0x0039)
+            || (code >= 0x0041 && code <= 0x005A)
+            || (code >= 0x0061 && code <= 0x007A)
+        ) {
+            out += value[i];
+        } else {
+            out += `\\${value[i]}`;
+        }
+    }
+    return out;
+}
+
+function escapeCssString(value: string): string {
+    let out = '';
+    for (let i = 0; i < value.length; i++) {
+        const ch = value[i];
+        if (ch === '\\' || ch === '"') out += `\\${ch}`;
+        else if (ch === '\n') out += '\\a ';
+        else if (ch === '\r') out += '\\d ';
+        else if (ch === '\f') out += '\\c ';
+        else if (ch === '\0') out += '\uFFFD';
+        else out += ch;
+    }
+    return out;
+}
+
+function rewriteUrlFragmentsWithStatus(
+    value: string,
+    renameMap: ReadonlyMap<string, string>
+): { value: string; unrewritable: boolean } {
+    let unrewritable = false;
+    const rewritten = value.replace(/url\(\s*(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|[^'\\])*)'|#([^\s)'"]+))\s*\)/gi, (match, dq?: string, sq?: string, bare?: string) => {
+        if (dq !== undefined || sq !== undefined) {
+            const quote = dq !== undefined ? '"' : "'";
+            const rawInner = dq !== undefined ? dq : sq!;
+            const unescaped = unescapeCssStringContent(rawInner);
+            if (unescaped.invalid) {
+                unrewritable = true;
+                return match;
+            }
+            const trimmed = unescaped.decoded.trim();
+            if (!trimmed.startsWith('#')) return match;
+            const rawId = trimmed.slice(1);
+            let lookup = rawId;
+            try { lookup = decodeURIComponent(rawId); } catch { /* keep raw */ }
+            const mapped = renameMap.get(lookup) ?? renameMap.get(rawId);
+            if (!mapped) return match;
+            const escaped = quote === '"' ? escapeCssString(mapped) : escapeCssString(mapped).replace(/'/g, "\\'");
+            return `url(${quote}#${escaped}${quote})`;
+        }
+        const rawId = bare ?? '';
+        if (rawId.includes('\\')) {
+            const parsed = readCssEscapedIdent(rawId, 0);
+            if (parsed.invalid || parsed.nextPos !== rawId.length) {
+                unrewritable = true;
+                return match;
+            }
+            const mapped = renameMap.get(parsed.decoded);
+            return mapped ? `url(#${escapeCssIdent(mapped)})` : match;
+        }
         let lookup = rawId;
         try { lookup = decodeURIComponent(rawId); } catch { /* keep raw */ }
         const mapped = renameMap.get(lookup) ?? renameMap.get(rawId);
-        return mapped ? `url(${quote}#${mapped}${quote})` : match;
+        return mapped ? `url(#${mapped})` : match;
     });
+    return { value: rewritten, unrewritable };
+}
+
+function rewriteUrlFragments(value: string, renameMap: ReadonlyMap<string, string>): string {
+    return rewriteUrlFragmentsWithStatus(value, renameMap).value;
 }
 
 const CSS_GROUP_AT_RULES = new Set([
-    'media', 'supports', 'layer', 'container', 'document', 'scope', 'starting-style',
+    'media', 'supports', 'layer', 'container', 'document', '-moz-document', 'scope', 'starting-style',
+]);
+const CSS_KEYFRAMES_AT_RULES = new Set([
+    'keyframes', '-webkit-keyframes', '-moz-keyframes',
 ]);
 
 function readCssEscapedIdent(css: string, start: number): { decoded: string; nextPos: number; invalid: boolean } {
@@ -325,13 +518,30 @@ export function rewriteSvgStylesheetIds(
     if (!css || renameMap.size === 0) return { css, unrewritable: false };
     const len = css.length;
     const out: string[] = [];
-    const blockStack: Array<'group' | 'decl'> = [];
+    const blockStack: Array<'group' | 'keyframes' | 'decl'> = [];
     let currentAtRule = '';
     let unrewritable = false;
     let i = 0;
 
     const inSelectorContext = (): boolean =>
         blockStack.length === 0 || blockStack[blockStack.length - 1] === 'group';
+    const inKeyframesContext = (): boolean =>
+        blockStack.length > 0 && blockStack[blockStack.length - 1] === 'keyframes';
+
+    const skipCssWsAndComments = (src: string, startPos: number): { pos: number; invalid: boolean } => {
+        let p = startPos;
+        while (p < src.length) {
+            if (/\s/.test(src[p])) { p++; continue; }
+            if (src[p] === '/' && src[p + 1] === '*') {
+                const close = src.indexOf('*/', p + 2);
+                if (close < 0) return { pos: src.length, invalid: true };
+                p = close + 2;
+                continue;
+            }
+            break;
+        }
+        return { pos: p, invalid: false };
+    };
 
     const matchesRenamedAttrOp = (op: string, val: string, caseInsensitive: boolean): boolean => {
         const needle = caseInsensitive ? val.toLowerCase() : val;
@@ -377,7 +587,17 @@ export function rewriteSvgStylesheetIds(
         }
         if (ch === '{') {
             if (inSelectorContext()) {
-                blockStack.push(CSS_GROUP_AT_RULES.has(currentAtRule) ? 'group' : 'decl');
+                if (CSS_KEYFRAMES_AT_RULES.has(currentAtRule)) {
+                    blockStack.push('keyframes');
+                } else if (CSS_GROUP_AT_RULES.has(currentAtRule)) {
+                    blockStack.push('group');
+                } else {
+                    blockStack.push('decl');
+                }
+            } else if (inKeyframesContext()) {
+                // Individual keyframe blocks (`from { ... }`, `50% { ... }`, `to { ... }`)
+                // contain ordinary declarations (`fill`, `filter: url(#...)`), not CSS nesting.
+                blockStack.push('decl');
             } else {
                 // Nested rule block inside a declaration block (CSS nesting): cannot safely
                 // guarantee `#id` selectors inside nested rules were rewritten.
@@ -420,7 +640,7 @@ export function rewriteSvgStylesheetIds(
                 }
                 const mapped = ident.decoded ? renameMap.get(ident.decoded) : undefined;
                 if (mapped) {
-                    out.push(`#${mapped}`);
+                    out.push(`#${escapeCssIdent(mapped)}`);
                 } else {
                     out.push(css.slice(i, ident.nextPos));
                 }
@@ -428,9 +648,11 @@ export function rewriteSvgStylesheetIds(
                 continue;
             }
             if (ch === '[') {
-                // Parse attribute selector `[ ... ]` in selector context.
+                // Parse attribute selector `[ ... ]` in selector context, skipping CSS comments
+                // and backslash escapes accurately (R63 WH-F07).
                 let j = i + 1;
                 let strQuote: '"' | "'" | '' = '';
+                let unclosedInAttr = false;
                 while (j < len) {
                     const c = css[j];
                     if (strQuote) {
@@ -439,44 +661,161 @@ export function rewriteSvgStylesheetIds(
                         j++;
                         continue;
                     }
+                    if (c === '/' && css[j + 1] === '*') {
+                        const commentEnd = css.indexOf('*/', j + 2);
+                        if (commentEnd < 0) { unclosedInAttr = true; j = len; break; }
+                        j = commentEnd + 2;
+                        continue;
+                    }
+                    if (c === '\\') { j += 2; continue; }
                     if (c === '"' || c === "'") { strQuote = c; j++; continue; }
                     if (c === ']') break;
                     j++;
                 }
-                if (j >= len) {
+                if (j >= len || unclosedInAttr) {
                     unrewritable = true;
                     out.push(css.slice(i));
                     break;
                 }
                 const rawAttrSelector = css.slice(i, j + 1);
-                const inner = css.slice(i + 1, j).trim();
-                const attrMatch = /^(?:([A-Za-z0-9_*-]*)\|)?([A-Za-z_-][A-Za-z0-9_-]*)(?:\s*([~|^$*]?=)\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s\]"'=<>`]+))(?:\s+([iIsS]))?)?$/s.exec(inner);
-                if (attrMatch && attrMatch[2].toLowerCase() === 'id') {
-                    const nsPrefix = attrMatch[1] !== undefined ? `${attrMatch[1]}|` : '';
-                    const op = attrMatch[3];
-                    if (op) {
-                        const rawVal = attrMatch[4] ?? attrMatch[5] ?? attrMatch[6] ?? '';
-                        const isQuoted = attrMatch[4] !== undefined || attrMatch[5] !== undefined;
-                        const parsedVal = isQuoted
-                            ? unescapeCssStringContent(rawVal)
-                            : readCssEscapedIdent(rawVal, 0);
-                        const caseInsensitive = attrMatch[7]?.toLowerCase() === 'i';
-                        if (parsedVal.invalid) {
-                            unrewritable = true;
-                            out.push(rawAttrSelector);
-                        } else if (op === '=' && !caseInsensitive) {
-                            const mapped = renameMap.get(parsedVal.decoded);
-                            out.push(mapped ? `[${nsPrefix}id="${mapped}"]` : rawAttrSelector);
-                        } else {
-                            if (matchesRenamedAttrOp(op, parsedVal.decoded, caseInsensitive)) {
-                                unrewritable = true;
-                            }
-                            out.push(rawAttrSelector);
-                        }
-                    } else {
-                        out.push(rawAttrSelector);
-                    }
+                const inner = css.slice(i + 1, j);
+                let p = 0;
+                const s0 = skipCssWsAndComments(inner, p);
+                if (s0.invalid) {
+                    unrewritable = true;
+                    out.push(rawAttrSelector);
+                    i = j + 1;
+                    continue;
+                }
+                p = s0.pos;
+                let nsPrefix = '';
+                if (inner[p] === '|') {
+                    nsPrefix = '|';
+                    p++;
+                } else if (inner[p] === '*' && inner[p + 1] === '|') {
+                    nsPrefix = '*|';
+                    p += 2;
                 } else {
+                    const firstIdent = readCssEscapedIdent(inner, p);
+                    if (!firstIdent.invalid && firstIdent.nextPos > p && inner[firstIdent.nextPos] === '|' && inner[firstIdent.nextPos + 1] !== '=') {
+                        nsPrefix = `${inner.slice(p, firstIdent.nextPos)}|`;
+                        p = firstIdent.nextPos + 1;
+                    }
+                }
+                const nameTok = readCssEscapedIdent(inner, p);
+                if (nameTok.invalid || nameTok.nextPos === p) {
+                    unrewritable = true;
+                    out.push(rawAttrSelector);
+                    i = j + 1;
+                    continue;
+                }
+                p = nameTok.nextPos;
+                const attrNameLower = nameTok.decoded.toLowerCase();
+                if (attrNameLower !== 'id') {
+                    out.push(rawAttrSelector);
+                    i = j + 1;
+                    continue;
+                }
+                const s1 = skipCssWsAndComments(inner, p);
+                if (s1.invalid) {
+                    unrewritable = true;
+                    out.push(rawAttrSelector);
+                    i = j + 1;
+                    continue;
+                }
+                p = s1.pos;
+                if (p >= inner.length) {
+                    // Presence selector `[id]` does not match specific ID value.
+                    out.push(rawAttrSelector);
+                    i = j + 1;
+                    continue;
+                }
+                let op = '';
+                if (inner[p] === '=') {
+                    op = '=';
+                    p += 1;
+                } else if ('~|^$*'.includes(inner[p]) && inner[p + 1] === '=') {
+                    op = inner.slice(p, p + 2);
+                    p += 2;
+                } else {
+                    unrewritable = true;
+                    out.push(rawAttrSelector);
+                    i = j + 1;
+                    continue;
+                }
+                const s2 = skipCssWsAndComments(inner, p);
+                if (s2.invalid) {
+                    unrewritable = true;
+                    out.push(rawAttrSelector);
+                    i = j + 1;
+                    continue;
+                }
+                p = s2.pos;
+                let parsedVal: { decoded: string; invalid: boolean };
+                let isQuoted = false;
+                if (inner[p] === '"' || inner[p] === "'") {
+                    isQuoted = true;
+                    const q = inner[p];
+                    let k = p + 1;
+                    let closedQ = false;
+                    while (k < inner.length) {
+                        if (inner[k] === '\\') { k += 2; continue; }
+                        if (inner[k] === q) { closedQ = true; break; }
+                        k++;
+                    }
+                    if (!closedQ) {
+                        unrewritable = true;
+                        out.push(rawAttrSelector);
+                        i = j + 1;
+                        continue;
+                    }
+                    parsedVal = unescapeCssStringContent(inner.slice(p + 1, k));
+                    p = k + 1;
+                } else {
+                    const valTok = readCssEscapedIdent(inner, p);
+                    if (valTok.invalid || valTok.nextPos === p) {
+                        // Malformed unquoted attribute value (e.g. `[id=body!]`) — check remainder.
+                        parsedVal = { decoded: '', invalid: true };
+                    } else {
+                        parsedVal = { decoded: valTok.decoded, invalid: false };
+                    }
+                    p = valTok.nextPos;
+                }
+                const s3 = skipCssWsAndComments(inner, p);
+                if (s3.invalid) {
+                    unrewritable = true;
+                    out.push(rawAttrSelector);
+                    i = j + 1;
+                    continue;
+                }
+                const hadSpaceBeforeFlag = s3.pos > p;
+                p = s3.pos;
+                let caseInsensitive = false;
+                let trailingGarbage = false;
+                if (p < inner.length) {
+                    const flagCh = inner[p];
+                    if ((flagCh === 'i' || flagCh === 'I' || flagCh === 's' || flagCh === 'S') && (isQuoted || hadSpaceBeforeFlag)) {
+                        caseInsensitive = flagCh === 'i' || flagCh === 'I';
+                        p++;
+                        const s4 = skipCssWsAndComments(inner, p);
+                        if (s4.invalid || s4.pos < inner.length) trailingGarbage = true;
+                    } else {
+                        trailingGarbage = true;
+                    }
+                }
+                if (trailingGarbage) {
+                    // Invalid selector syntax such as `[id=body!]` never matches in CSS; leave unchanged without rewriting.
+                    out.push(rawAttrSelector);
+                } else if (parsedVal.invalid) {
+                    unrewritable = true;
+                    out.push(rawAttrSelector);
+                } else if (op === '=' && !caseInsensitive) {
+                    const mapped = renameMap.get(parsedVal.decoded);
+                    out.push(mapped ? `[${nsPrefix}id="${escapeCssString(mapped)}"]` : rawAttrSelector);
+                } else {
+                    if (matchesRenamedAttrOp(op, parsedVal.decoded, caseInsensitive)) {
+                        unrewritable = true;
+                    }
                     out.push(rawAttrSelector);
                 }
                 i = j + 1;
@@ -486,11 +825,17 @@ export function rewriteSvgStylesheetIds(
             i++;
             continue;
         }
+        if (inKeyframesContext()) {
+            out.push(ch);
+            i++;
+            continue;
+        }
         // Declaration context: rewrite `url(#...)` references while preserving `#hex` color literals.
         if ((ch === 'u' || ch === 'U') && /^url\s*\(/i.test(css.slice(i, i + 12))) {
             const openParen = css.indexOf('(', i);
             let j = openParen + 1;
             let strQuote: '"' | "'" | '' = '';
+            let closedParen = false;
             while (j < len) {
                 const c = css[j];
                 if (strQuote) {
@@ -500,11 +845,18 @@ export function rewriteSvgStylesheetIds(
                     continue;
                 }
                 if (c === '"' || c === "'") { strQuote = c; j++; continue; }
-                if (c === ')') { j++; break; }
+                if (c === ')') { j++; closedParen = true; break; }
                 j++;
             }
+            if (!closedParen) {
+                unrewritable = true;
+                out.push(css.slice(i));
+                break;
+            }
             const urlExpr = css.slice(i, j);
-            out.push(rewriteUrlFragments(urlExpr, renameMap));
+            const urlRes = rewriteUrlFragmentsWithStatus(urlExpr, renameMap);
+            if (urlRes.unrewritable) unrewritable = true;
+            out.push(urlRes.value);
             i = j;
             continue;
         }
@@ -532,13 +884,14 @@ function rewriteClobberingLocalSVGIds(
         const idCounts = new Map<string, number>();
         const existingIds = new Set<string>();
         const elementsById = new Map<string, Element>();
-        svg.querySelectorAll('[id]').forEach(el => {
+        const idNodes = [...(svg.hasAttribute('id') ? [svg] : []), ...Array.from(svg.querySelectorAll('[id]'))];
+        for (const el of idNodes) {
             const id = el.getAttribute('id');
-            if (!id) return;
+            if (!id) continue;
             existingIds.add(id);
             idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
             elementsById.set(id, el);
-        });
+        }
         const renameMap = new Map<string, string>();
         for (const [id, count] of idCounts) {
             if (count !== 1 || !isDomClobberingSVGId(id)) continue;
@@ -625,8 +978,8 @@ function preprocessSVGClobberingIdsInHTML(html: string): string {
 const documentPolicy = {
     USE_PROFILES: { html: true, svg: true, mathMl: true },
     ADD_TAGS: ['use'],
-    FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject'],
-    FORBID_ATTR: ['srcdoc', 'name', 'autofocus', 'data-flux-ui-control'],
+    FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select', 'base', 'link', 'meta', 'foreignObject', 'template'],
+    FORBID_ATTR: ['srcdoc', 'name', 'autofocus', 'data-flux-ui-control', 'data-invalid-image-source'],
     ADD_ATTR: ['data-heading-slug', 'data-heading-unicode-slug'],
     ADD_URI_SAFE_ATTR: ['data-source-line', 'data-source-line-end', 'data-heading-slug', 'data-heading-unicode-slug'],
     // `notes.md:12` is an editor-style line reference, not a scheme. Keep relative
@@ -634,15 +987,15 @@ const documentPolicy = {
     ALLOWED_URI_REGEXP: ALLOWED_DOCUMENT_URI_RE,
 };
 
-let documentSrcsetHookDepth = 0;
 let documentSrcsetHookInstalled = false;
-let invalidSrcsetNodes = new WeakSet<Element>();
+const invalidSrcsetStack: Array<WeakSet<Element>> = [];
 
 function ensureDocumentSrcsetHook(): void {
     if (documentSrcsetHookInstalled) return;
     documentSrcsetHookInstalled = true;
     DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
-        if (documentSrcsetHookDepth <= 0) return;
+        const activeInvalidSet = invalidSrcsetStack[invalidSrcsetStack.length - 1];
+        if (!activeInvalidSet) return;
         if (data.attrName !== 'srcset') return;
         const tag = node.tagName?.toLowerCase();
         if (tag !== 'img' && tag !== 'source') return;
@@ -654,13 +1007,17 @@ function ensureDocumentSrcsetHook(): void {
         } else {
             data.keepAttr = false;
             if (raw.length > 0 && node instanceof Element) {
-                invalidSrcsetNodes.add(node);
+                activeInvalidSet.add(node);
             }
         }
     });
 }
 
-function enforceSanitizedSrcsets(fragment: DocumentFragment): void {
+function enforceSanitizedSrcsets(
+    fragment: DocumentFragment,
+    invalidSet: WeakSet<Element>,
+    options?: { tagInvalidImageSource?: boolean }
+): void {
     fragment.querySelectorAll('img[srcset], source[srcset]').forEach(el => {
         const raw = (el.getAttribute('srcset') || '').trim();
         const sanitized = sanitizeSrcsetValue(raw);
@@ -668,17 +1025,18 @@ function enforceSanitizedSrcsets(fragment: DocumentFragment): void {
             el.setAttribute('srcset', sanitized);
         } else {
             el.removeAttribute('srcset');
-            if (raw.length > 0) invalidSrcsetNodes.add(el);
+            if (raw.length > 0) invalidSet.add(el);
         }
     });
+    if (options?.tagInvalidImageSource === false) return;
     // Tag any `<img>` whose authored non-empty `srcset` (or enclosing `<picture>` `<source srcset>`)
     // was stripped to empty with no surviving `src`, `srcset`, or `<picture>` `<source srcset>` so
     // image preparation registers an owned error instead of silently passing export (W14-06, W18-13).
     fragment.querySelectorAll('img').forEach(img => {
         const pic = img.closest('picture');
         const activePicSources = pic ? eligiblePrecedingPictureSources(pic, img) : [];
-        const hasInvalidPicSource = activePicSources.some(c => invalidSrcsetNodes.has(c));
-        if (!invalidSrcsetNodes.has(img) && !hasInvalidPicSource) return;
+        const hasInvalidPicSource = activePicSources.some(c => invalidSet.has(c));
+        if (!invalidSet.has(img) && !hasInvalidPicSource) return;
         const hasSrc = Boolean(img.getAttribute('src')?.trim());
         const hasSrcset = Boolean(img.getAttribute('srcset')?.trim());
         const hasPicSource = activePicSources.some(c => Boolean(c.getAttribute('srcset')?.trim()));
@@ -686,6 +1044,27 @@ function enforceSanitizedSrcsets(fragment: DocumentFragment): void {
             img.setAttribute('data-invalid-image-source', 'true');
         }
     });
+}
+
+function sanitizeFragmentWithSrcsetEnforcement(
+    input: string,
+    policy: Parameters<typeof DOMPurify.sanitize>[1],
+    options?: { tagInvalidImageSource?: boolean }
+): DocumentFragment {
+    ensureDocumentSrcsetHook();
+    const invalidSet = new WeakSet<Element>();
+    invalidSrcsetStack.push(invalidSet);
+    let fragment: DocumentFragment;
+    try {
+        fragment = (DOMPurify.sanitize(input, { ...(policy as Record<string, unknown>), RETURN_DOM_FRAGMENT: true }) as DocumentFragment | null)
+            ?? document.createDocumentFragment();
+    } finally {
+        invalidSrcsetStack.pop();
+    }
+    // DOMPurify's `forceKeepAttr` branch skips re-writing a mutated `data.attrValue`,
+    // so apply the validated candidate list explicitly on the inert fragment.
+    enforceSanitizedSrcsets(fragment, invalidSet, options);
+    return fragment;
 }
 
 /** Documents may contain presentation HTML, never executable page content. */
@@ -699,18 +1078,7 @@ export function sanitizeDocumentHTML(html: string): string {
 /** Keep nodes inert until mathematical inputs have been extracted. */
 export function sanitizeDocumentFragment(html: string): DocumentFragment {
     const safeInput = preprocessSVGClobberingIdsInHTML(html);
-    ensureDocumentSrcsetHook();
-    invalidSrcsetNodes = new WeakSet<Element>();
-    documentSrcsetHookDepth++;
-    let fragment: DocumentFragment;
-    try {
-        fragment = DOMPurify.sanitize(safeInput, { ...documentPolicy, RETURN_DOM_FRAGMENT: true }) ?? document.createDocumentFragment();
-    } finally {
-        documentSrcsetHookDepth--;
-    }
-    // DOMPurify's `forceKeepAttr` branch skips re-writing a mutated `data.attrValue`,
-    // so apply the validated candidate list explicitly on the inert fragment.
-    enforceSanitizedSrcsets(fragment);
+    const fragment = sanitizeFragmentWithSrcsetEnforcement(safeInput, documentPolicy);
     validateLocalSVGUseReferences(fragment);
     normalizeSVGAnchors(fragment);
     return fragment;
@@ -720,8 +1088,9 @@ const diagramPolicy = {
     USE_PROFILES: { html: true, svg: true, svgFilters: true, mathMl: true },
     ADD_TAGS: ['foreignobject', 'use'],
     HTML_INTEGRATION_POINTS: { foreignobject: true, 'annotation-xml': true },
-    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'base', 'link', 'meta'],
-    FORBID_ATTR: ['srcdoc', 'autofocus', 'data-flux-ui-control'],
+    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'base', 'link', 'meta', 'template'],
+    FORBID_ATTR: ['srcdoc', 'autofocus', 'data-flux-ui-control', 'data-invalid-image-source'],
+    ALLOWED_URI_REGEXP: ALLOWED_DOCUMENT_URI_RE,
     RETURN_DOM_FRAGMENT: true as const,
 };
 
@@ -744,7 +1113,7 @@ export function sanitizeDetachedSVGDocument(xml: string): {
     const preUseCount = xmlDoc.querySelectorAll('use').length;
     const { unrewritableIdReferences } = rewriteClobberingLocalSVGIds(xmlDoc, viewIdMap);
     const serialized = new XMLSerializer().serializeToString(xmlDoc.documentElement);
-    const fragment = DOMPurify.sanitize(serialized, diagramPolicy) ?? document.createDocumentFragment();
+    const fragment = sanitizeFragmentWithSrcsetEnforcement(serialized, diagramPolicy, { tagInvalidImageSource: false });
     const removedInvalidUse = validateLocalSVGUseReferences(fragment);
     normalizeSVGAnchors(fragment);
     const rootSvg = fragment.firstElementChild?.localName === 'svg'
@@ -763,7 +1132,7 @@ export function sanitizeDetachedSVGDocument(xml: string): {
 /** Diagram engines also embed user-provided links; sanitize their SVG output into a live DOM fragment (W18-12). */
 export function sanitizeDiagramFragment(html: string): DocumentFragment {
     const safeInput = preprocessSVGClobberingIdsInHTML(html);
-    const fragment = DOMPurify.sanitize(safeInput, diagramPolicy) ?? document.createDocumentFragment();
+    const fragment = sanitizeFragmentWithSrcsetEnforcement(safeInput, diagramPolicy);
     // Typst represents glyphs with local SVG use references. Never permit use
     // to load external SVG content or unresolved targets even when other links use https.
     validateLocalSVGUseReferences(fragment);

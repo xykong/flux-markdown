@@ -30,6 +30,15 @@ export interface SearchOptions {
     useRegex: boolean;
 }
 
+export interface SvgUseOccurrence {
+    /** Ordered chain of ancestor/hop elements from the visible outer `<use>` down to the target `<text>`'s parent hops. */
+    hops: Element[];
+    /** Referenced `<text>` element inside `<defs>` or elsewhere in the SVG. */
+    textEl: Element;
+    /** 0-based match index inside `textEl`. */
+    matchOrdinalInText: number;
+}
+
 export interface SearchMatch {
     mathematical?: boolean;
     svgText?: boolean;
@@ -43,6 +52,8 @@ export interface SearchMatch {
     fallbackRange?: { startNode: Text; startOffset: number; endNode: Text; endOffset: number };
     /** Live DOM Range mapped onto post-split nodes for active-match custom highlight styling (WR-06). */
     resolvedFallbackRange?: Range;
+    /** Per-instance `<use>` hop chain for distinct nested SVG `<use>` matches (R63 W-F10). */
+    svgUseOccurrence?: SvgUseOccurrence;
     index: number; // Global match index
 }
 
@@ -535,6 +546,7 @@ interface CompactSearchRun {
     matchCount: number;
     starts?: Int32Array;
     ends?: Int32Array;
+    svgUseOccurrences?: SvgUseOccurrence[];
 }
 
 function closestForeignObjectInRoot(el: Element, root: HTMLElement): Element | null {
@@ -632,6 +644,7 @@ export class SearchEngine {
     private ownedRangeHighlightActive = false;
     private ownedActiveRangeHighlightActive = false;
     private activeTargets: Element[] = [];
+    private activeSvgUseOverlayRect: Element | null = null;
     private materializedStart = -1;
     private materializedEnd = -1;
     private fullScanCount = 0;
@@ -726,6 +739,12 @@ export class SearchEngine {
             }
         }
         this.activeTargets = [];
+        if (this.activeSvgUseOverlayRect) {
+            unmarkRendererOwned(this.activeSvgUseOverlayRect, 'search-active');
+            unmarkRendererOwned(this.activeSvgUseOverlayRect, 'ui-control');
+            this.activeSvgUseOverlayRect.remove();
+            this.activeSvgUseOverlayRect = null;
+        }
         for (const [el, addedClasses] of this.ownedClassTargets) {
             if (addedClasses.has('math-search-highlight')) {
                 el.classList.remove('math-search-highlight');
@@ -905,6 +924,8 @@ export class SearchEngine {
         }
         if (run.kind === 'svg-use') {
             if (!run.owner.isConnected || !contentDiv.contains(run.owner)) return null;
+            const localIdx = globalIndex - run.firstMatchIndex;
+            const svgUseOccurrence = run.svgUseOccurrences?.[localIdx];
             return {
                 match: {
                     svgText: true,
@@ -912,6 +933,7 @@ export class SearchEngine {
                     textNode: document.createTextNode(''),
                     startOffset: 0,
                     endOffset: 0,
+                    ...(svgUseOccurrence ? { svgUseOccurrence } : {}),
                     index: globalIndex,
                 },
                 spanCost: 1,
@@ -1581,6 +1603,83 @@ export class SearchEngine {
             }
             return { count: total, hitCycle, hitBudget };
         };
+        const MAX_SVG_USE_OCCURRENCES_PER_OWNER = 512;
+
+        const collectUseTargetOccurrences = (
+            targetEl: Element,
+            activePath: Set<Element>,
+            useDepth: number,
+            inheritedVisHidden: boolean,
+            prefixHops: readonly Element[],
+            out: SvgUseOccurrence[],
+            budgetRef: { steps: number }
+        ): void => {
+            if (useDepth > 8 || budgetRef.steps <= 0 || out.length >= MAX_SVG_USE_OCCURRENCES_PER_OWNER) return;
+            if (activePath.has(targetEl)) return;
+            if (isSelfDisplayHidden(targetEl)) return;
+            const targetTag = targetEl.localName.toLowerCase();
+            if (['script', 'style', 'noscript', 'title', 'desc'].includes(targetTag)) return;
+
+            activePath.add(targetEl);
+            try {
+                const stack: Array<{ el: Element; visHidden: boolean; hops: Element[] }> = [
+                    { el: targetEl, visHidden: inheritedVisHidden, hops: [...prefixHops] },
+                ];
+                while (stack.length > 0 && budgetRef.steps > 0 && out.length < MAX_SVG_USE_OCCURRENCES_PER_OWNER) {
+                    budgetRef.steps--;
+                    const current = stack.pop()!;
+                    const el = current.el;
+                    if (el !== targetEl) {
+                        if (isSelfDisplayHidden(el)) continue;
+                        if (activePath.has(el)) continue;
+                    }
+                    const elTag = el.localName.toLowerCase();
+                    if (el !== targetEl && SVG_USE_NON_RENDERED_TAGS.has(elTag)) continue;
+                    const effectiveVisHidden = resolveElementVisibilityHidden(el, current.visHidden);
+                    if (elTag === 'use') {
+                        const nested = resolveLocalSvgUseTarget(el);
+                        if (nested) {
+                            const addedSelf = el !== targetEl && !activePath.has(el);
+                            if (addedSelf) activePath.add(el);
+                            try {
+                                collectUseTargetOccurrences(
+                                    nested,
+                                    activePath,
+                                    useDepth + 1,
+                                    effectiveVisHidden,
+                                    [...current.hops, el],
+                                    out,
+                                    budgetRef
+                                );
+                            } finally {
+                                if (addedSelf) activePath.delete(el);
+                            }
+                        }
+                    } else if (elTag === 'text') {
+                        const runs = collectTextElementRuns(el, effectiveVisHidden);
+                        if (runs.length > 0) {
+                            const count = countMatchesInRuns(runs);
+                            for (let occ = 0; occ < count && out.length < MAX_SVG_USE_OCCURRENCES_PER_OWNER; occ++) {
+                                out.push({
+                                    hops: [...current.hops],
+                                    textEl: el,
+                                    matchOrdinalInText: occ,
+                                });
+                            }
+                        }
+                    } else {
+                        const nextHops = [...current.hops, el];
+                        const children = el.children;
+                        for (let ci = children.length - 1; ci >= 0; ci--) {
+                            stack.push({ el: children[ci], visHidden: effectiveVisHidden, hops: nextHops });
+                        }
+                    }
+                }
+            } finally {
+                activePath.delete(targetEl);
+            }
+        };
+
         for (const useEl of Array.from(root.querySelectorAll('svg use'))) {
             if (useEl.closest(SKIP_ANCESTOR_SELECTOR) || hasSkippedRendererOrDiffAncestor(useEl, root)) continue;
             if (isInsideNonRenderedSVG(useEl, root) || isHiddenNode(useEl, root, visibilityCache)) continue;
@@ -1589,6 +1688,16 @@ export class SearchEngine {
             svgUseTraversalBudget = MAX_SVG_USE_TRAVERSAL_STEPS;
             const { count: totalUseMatches } = countUseTargetMatches(targetEl, new Set<Element>([useEl]), 0, false);
             if (totalUseMatches > 0) {
+                const svgUseOccurrences: SvgUseOccurrence[] = [];
+                collectUseTargetOccurrences(
+                    targetEl,
+                    new Set<Element>([useEl]),
+                    0,
+                    false,
+                    [useEl],
+                    svgUseOccurrences,
+                    { steps: MAX_SVG_USE_TRAVERSAL_STEPS }
+                );
                 indexedRuns.push({
                     run: {
                         kind: 'svg-use',
@@ -1596,6 +1705,7 @@ export class SearchEngine {
                         runOrdinalInOwner: 0,
                         firstMatchIndex: 0,
                         matchCount: totalUseMatches,
+                        ...(svgUseOccurrences.length > 0 ? { svgUseOccurrences } : {}),
                     },
                     sortNode: useEl,
                 });
@@ -1874,6 +1984,12 @@ export class SearchEngine {
             }
         }
         this.activeTargets = [];
+        if (this.activeSvgUseOverlayRect) {
+            unmarkRendererOwned(this.activeSvgUseOverlayRect, 'search-active');
+            unmarkRendererOwned(this.activeSvgUseOverlayRect, 'ui-control');
+            this.activeSvgUseOverlayRect.remove();
+            this.activeSvgUseOverlayRect = null;
+        }
         if (this.ownedActiveRangeHighlightActive) {
             this.ownedActiveRangeHighlightActive = false;
             try {
@@ -1899,6 +2015,34 @@ export class SearchEngine {
                 this.activeTargets.push(target);
             }
         }
+
+        // R63 W-F10: For nested `<svg><use>` matches, compute the exact instance geometry along
+        // the resolved hop chain and attach a transient renderer-owned SVG overlay rect (without
+        // mutating shared `<defs>`) so each counted occurrence is visually distinct and scrollable.
+        let svgUseTargetBox: { x: number; y: number; width: number; height: number; svg: SVGSVGElement } | null = null;
+        if (match.svgUseOccurrence) {
+            svgUseTargetBox = resolveSvgUseOccurrenceBounds(match.element, match.svgUseOccurrence);
+            if (svgUseTargetBox) {
+                const SVG_NS = 'http://www.w3.org/2000/svg';
+                const overlay = document.createElementNS(SVG_NS, 'rect');
+                overlay.setAttribute('class', `${this.activeHighlightClassName} svg-use-search-active-rect`);
+                overlay.setAttribute('x', String(svgUseTargetBox.x));
+                overlay.setAttribute('y', String(svgUseTargetBox.y));
+                overlay.setAttribute('width', String(svgUseTargetBox.width));
+                overlay.setAttribute('height', String(svgUseTargetBox.height));
+                overlay.setAttribute('rx', '2');
+                overlay.setAttribute('pointer-events', 'none');
+                overlay.setAttribute('fill', 'rgba(255, 193, 7, 0.35)');
+                overlay.setAttribute('stroke', '#f59e0b');
+                overlay.setAttribute('stroke-width', '1.5');
+                overlay.setAttribute('aria-hidden', 'true');
+                markRendererOwned(overlay, 'search-active');
+                markRendererOwned(overlay, 'ui-control');
+                svgUseTargetBox.svg.appendChild(overlay);
+                this.activeSvgUseOverlayRect = overlay;
+            }
+        }
+
         if (match.resolvedFallbackRange) {
             try {
                 const globalAny = globalThis as unknown as {
@@ -1917,20 +2061,196 @@ export class SearchEngine {
             // so late progressive blockquote collapse never hides the active Find match (W23-09, R45 F-04, R46 F-08).
             markCommittedViewportNavigation();
             recordProgrammaticFindScroll();
-            if (typeof targets[0].scrollIntoView === 'function') {
-                const reducedMotion = typeof window.matchMedia === 'function'
-                    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            const reducedMotion = typeof window.matchMedia === 'function'
+                && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            const behavior: ScrollBehavior = (reducedMotion || isReadingRenderInProgress()) ? 'auto' : 'smooth';
+            let scrolledExactSvgUse = false;
+            if (svgUseTargetBox && this.activeSvgUseOverlayRect) {
+                const screenY = projectSvgBoxCenterToDocumentY(svgUseTargetBox);
+                if (screenY !== null && typeof window.scrollTo === 'function') {
+                    const targetScrollTop = Math.max(0, Math.round(screenY - (window.innerHeight || 0) / 2));
+                    try {
+                        window.scrollTo({ top: targetScrollTop, left: window.scrollX, behavior });
+                    } catch {
+                        window.scrollTo(window.scrollX, targetScrollTop);
+                    }
+                    scrolledExactSvgUse = true;
+                } else if (typeof this.activeSvgUseOverlayRect.scrollIntoView === 'function') {
+                    this.activeSvgUseOverlayRect.scrollIntoView({ behavior, block: 'center', inline: 'nearest' });
+                    scrolledExactSvgUse = true;
+                }
+            }
+            if (!scrolledExactSvgUse && typeof targets[0].scrollIntoView === 'function') {
                 targets[0].scrollIntoView({
-                    behavior: (reducedMotion || isReadingRenderInProgress()) ? 'auto' : 'smooth',
+                    behavior,
                     block: 'center',
                     inline: 'nearest'
                 });
             }
             if (revealCollapsed && targets[0] instanceof Element) {
-                activeFindRevealListener?.(targets[0]);
+                activeFindRevealListener?.(this.activeSvgUseOverlayRect ?? targets[0]);
             }
         }
     }
+}
+
+type Affine2D = [number, number, number, number, number, number];
+
+function multiplyAffine2D(m1: Affine2D, m2: Affine2D): Affine2D {
+    return [
+        m1[0] * m2[0] + m1[2] * m2[1],
+        m1[1] * m2[0] + m1[3] * m2[1],
+        m1[0] * m2[2] + m1[2] * m2[3],
+        m1[1] * m2[2] + m1[3] * m2[3],
+        m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+        m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+    ];
+}
+
+function parseSvgTransformToAffine(raw: string | null): Affine2D {
+    let cur: Affine2D = [1, 0, 0, 1, 0, 0];
+    if (!raw) return cur;
+    const fnRe = /([a-zA-Z]+)\s*\(([^)]*)\)/g;
+    let m: RegExpExecArray | null;
+    while ((m = fnRe.exec(raw)) !== null) {
+        const name = m[1].toLowerCase();
+        const nums = (m[2].match(/[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi) || []).map(Number);
+        if (nums.some(n => !Number.isFinite(n))) continue;
+        let step: Affine2D | null = null;
+        if (name === 'translate' && nums.length >= 1) {
+            step = [1, 0, 0, 1, nums[0], nums[1] ?? 0];
+        } else if (name === 'scale' && nums.length >= 1) {
+            step = [nums[0], 0, 0, nums[1] ?? nums[0], 0, 0];
+        } else if (name === 'matrix' && nums.length >= 6) {
+            step = [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]];
+        } else if (name === 'rotate' && nums.length >= 1) {
+            const rad = (nums[0] * Math.PI) / 180;
+            const cos = Math.cos(rad);
+            const sin = Math.sin(rad);
+            if (nums.length >= 3) {
+                const cx = nums[1], cy = nums[2];
+                step = multiplyAffine2D(
+                    multiplyAffine2D([1, 0, 0, 1, cx, cy], [cos, sin, -sin, cos, 0, 0]),
+                    [1, 0, 0, 1, -cx, -cy]
+                );
+            } else {
+                step = [cos, sin, -sin, cos, 0, 0];
+            }
+        }
+        if (step) cur = multiplyAffine2D(cur, step);
+    }
+    return cur;
+}
+
+function parseSvgNumericAttr(el: Element, attr: string): number {
+    const raw = el.getAttribute(attr);
+    if (!raw) return 0;
+    const m = /^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)/i.exec(raw);
+    const v = m ? Number(m[1]) : 0;
+    return Number.isFinite(v) ? v : 0;
+}
+
+function resolveSvgUseOccurrenceBounds(
+    outerUse: Element,
+    occurrence: SvgUseOccurrence
+): { x: number; y: number; width: number; height: number; svg: SVGSVGElement } | null {
+    const svg = outerUse.closest('svg') as SVGSVGElement | null;
+    if (!svg) return null;
+    // Start with ancestor transforms from outer `<svg>` down to `outerUse`'s parent.
+    const outerAncestors: Element[] = [];
+    for (let p: Element | null = outerUse.parentElement; p && p !== svg; p = p.parentElement) {
+        outerAncestors.push(p);
+    }
+    outerAncestors.reverse();
+    let matrix: Affine2D = [1, 0, 0, 1, 0, 0];
+    for (const anc of outerAncestors) {
+        matrix = multiplyAffine2D(matrix, parseSvgTransformToAffine(anc.getAttribute('transform')));
+    }
+    for (const hop of occurrence.hops) {
+        matrix = multiplyAffine2D(matrix, parseSvgTransformToAffine(hop.getAttribute('transform')));
+        if (hop.localName.toLowerCase() === 'use') {
+            const ux = parseSvgNumericAttr(hop, 'x');
+            const uy = parseSvgNumericAttr(hop, 'y');
+            if (ux !== 0 || uy !== 0) {
+                matrix = multiplyAffine2D(matrix, [1, 0, 0, 1, ux, uy]);
+            }
+        }
+    }
+    const textEl = occurrence.textEl;
+    matrix = multiplyAffine2D(matrix, parseSvgTransformToAffine(textEl.getAttribute('transform')));
+
+    let bx = parseSvgNumericAttr(textEl, 'x');
+    let by = parseSvgNumericAttr(textEl, 'y');
+    let bw = 0;
+    let bh = 0;
+    try {
+        const bboxFn = (textEl as unknown as { getBBox?: () => { x: number; y: number; width: number; height: number } }).getBBox;
+        if (typeof bboxFn === 'function') {
+            const b = bboxFn.call(textEl);
+            if (b && Number.isFinite(b.width) && Number.isFinite(b.height) && (b.width > 0 || b.height > 0)) {
+                bx = b.x;
+                by = b.y;
+                bw = b.width;
+                bh = b.height;
+            }
+        }
+    } catch { /* ignore */ }
+    if (bw <= 0 || bh <= 0) {
+        const fs = parseSvgNumericAttr(textEl, 'font-size') || 16;
+        const textLen = Math.max(1, (textEl.textContent || '').trim().length);
+        bw = Math.max(24, Math.round(textLen * fs * 0.6));
+        bh = Math.max(14, Math.round(fs * 1.2));
+        // SVG `<text y="...">` places the baseline at y; place highlight box above baseline.
+        by = by - Math.round(bh * 0.8);
+    }
+
+    const corners: Array<[number, number]> = [
+        [bx, by],
+        [bx + bw, by],
+        [bx, by + bh],
+        [bx + bw, by + bh],
+    ];
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const [cx, cy] of corners) {
+        const tx = matrix[0] * cx + matrix[2] * cy + matrix[4];
+        const ty = matrix[1] * cx + matrix[3] * cy + matrix[5];
+        if (tx < minX) minX = tx;
+        if (ty < minY) minY = ty;
+        if (tx > maxX) maxX = tx;
+        if (ty > maxY) maxY = ty;
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+    return {
+        x: minX,
+        y: minY,
+        width: Math.max(4, maxX - minX),
+        height: Math.max(4, maxY - minY),
+        svg,
+    };
+}
+
+function projectSvgBoxCenterToDocumentY(
+    box: { x: number; y: number; width: number; height: number; svg: SVGSVGElement }
+): number | null {
+    const svgRect = box.svg.getBoundingClientRect();
+    if (!Number.isFinite(svgRect.top) || svgRect.height <= 0) return null;
+    const vbRaw = box.svg.getAttribute('viewBox');
+    let vbY = 0;
+    let vbH = parseSvgNumericAttr(box.svg, 'height') || svgRect.height;
+    if (vbRaw) {
+        const parts = (vbRaw.match(/[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi) || []).map(Number);
+        if (parts.length === 4 && parts.every(Number.isFinite) && parts[3] > 0) {
+            vbY = parts[1];
+            vbH = parts[3];
+        }
+    }
+    if (!Number.isFinite(vbH) || vbH <= 0) return null;
+    const centerSvgY = box.y + box.height / 2;
+    const scaleY = svgRect.height / vbH;
+    return svgRect.top + window.scrollY + (centerSvgY - vbY) * scaleY;
 }
 
 const RENDERER_OR_OPAQUE_BREAK_SELECTOR = 'mjx-assistive-mml';

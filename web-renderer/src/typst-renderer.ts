@@ -1877,19 +1877,39 @@ function transpilePreparedTypst(cleaned: string, ctx?: TypstTranspileLiteralCont
                                 ? `{\\left${delimSpec.left} ${matrixTex} \\right${delimSpec.right}}`
                                 : matrixTex;
                         } else {
-                            const countRowCols = (rowStr: string): number => {
-                                let count = 1;
-                                let braceDepth = 0;
-                                for (let k = 0; k < rowStr.length; k++) {
-                                    const ch = rowStr[k];
+                            // R63 W-F05: Derive outer matrix column count from the parsed outer Typst
+                            // cells BEFORE recursive expansion so `&` separators inside nested `mat(...)`
+                            // cells never inflate the outer column count or shift `augment` rules.
+                            const countOuterCellCols = (rawCell: string): number => {
+                                let cols = 1;
+                                let paren = 0;
+                                let bracket = 0;
+                                let brace = 0;
+                                let inString = false;
+                                for (let k = 0; k < rawCell.length; k++) {
+                                    const ch = rawCell[k];
                                     if (ch === '\\') { k++; continue; }
-                                    if (ch === '{') braceDepth++;
-                                    else if (ch === '}') { if (braceDepth > 0) braceDepth--; }
-                                    else if (ch === '&' && braceDepth === 0) count++;
+                                    if (inString) {
+                                        if (ch === '"') inString = false;
+                                        continue;
+                                    }
+                                    if (ch === '"') { inString = true; continue; }
+                                    if (ch === '(') paren++;
+                                    else if (ch === ')') { if (paren > 0) paren--; }
+                                    else if (ch === '[') bracket++;
+                                    else if (ch === ']') { if (bracket > 0) bracket--; }
+                                    else if (ch === '{') brace++;
+                                    else if (ch === '}') { if (brace > 0) brace--; }
+                                    else if (ch === '&' && paren === 0 && bracket === 0 && brace === 0) {
+                                        cols++;
+                                    }
                                 }
-                                return count;
+                                return cols;
                             };
-                            const numCols = Math.max(1, ...texRows.map(countRowCols));
+                            const numCols = Math.max(
+                                1,
+                                ...rows.map(row => row.reduce((sum, cell) => sum + countOuterCellCols(cell), 0))
+                            );
                             const numRows = texRows.length;
                             const vlineSet = new Set<number>();
                             const hlineSet = new Set<number>();

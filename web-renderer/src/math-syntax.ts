@@ -2133,7 +2133,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 token.meta = Object.assign({}, token.meta, { rawOriginalHtmlBlock });
             }
             if (token.type === 'inline') {
-                collectInlineChildren(token.children || [], token, sourceRange, table, tableStart, token.content, 0);
+                const taskListConsumedLines = Number((token.meta as { taskListConsumedLines?: number } | undefined)?.taskListConsumedLines || 0);
+                collectInlineChildren(token.children || [], token, sourceRange, table, tableStart, token.content, taskListConsumedLines);
             } else if (token.type.startsWith('flux_math_')) {
                 registerMathToken(token, token, sourceRange, table, tableStart);
             }

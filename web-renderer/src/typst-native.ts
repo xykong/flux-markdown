@@ -116,7 +116,8 @@ function retireSlot(slot: TypstNativeSlot): void {
 function acquireSlotWorker(
     slot: TypstNativeSlot,
     workerFactory?: () => TypstNativeWorkerLike | null | Promise<TypstNativeWorkerLike | null>,
-    shouldDiscard?: () => boolean
+    shouldDiscard?: () => boolean,
+    acquireSignal?: AbortSignal
 ): Promise<TypstNativeWorkerLike | null> {
     if (workerFactory) {
         return Promise.resolve().then(() => workerFactory()).then(
@@ -134,21 +135,29 @@ function acquireSlotWorker(
         return Promise.resolve(slot.worker);
     }
     if (!slot.workerPromise) {
-        const created = createDefaultTypstNativeWorker().then(
+        const created = createDefaultTypstNativeWorker({
+            signal: acquireSignal,
+            isAlive: () => !slot.retired && !(shouldDiscard?.()),
+        }).then(
             worker => {
-                if (slot.retired) {
+                if (slot.retired || shouldDiscard?.()) {
                     terminateWorkerSafe(worker);
+                    if (!slot.retired && slot.workerPromise === created) {
+                        slot.workerPromise = null;
+                    }
                     return null;
                 }
                 if (!worker) {
-                    slot.workerPromise = null;
+                    if (slot.workerPromise === created) {
+                        slot.workerPromise = null;
+                    }
                     return null;
                 }
                 slot.worker = worker;
                 return worker;
             },
             () => {
-                if (!slot.retired) {
+                if (!slot.retired && slot.workerPromise === created) {
                     slot.workerPromise = null;
                 }
                 return null;
@@ -288,12 +297,19 @@ export async function renderTypstViaNative(
             let worker: TypstNativeWorkerLike | null;
             try {
                 let acquireSettled = false;
+                const acquireController = typeof AbortController === 'function' ? new AbortController() : undefined;
                 try {
                     worker = await awaitWithDeadline(() =>
-                        acquireSlotWorker(slot, options?.workerFactory, () => acquireSettled || !checkAlive())
+                        acquireSlotWorker(
+                            slot,
+                            options?.workerFactory,
+                            () => acquireSettled || !checkAlive(),
+                            acquireController?.signal
+                        )
                     );
                 } finally {
                     acquireSettled = true;
+                    acquireController?.abort();
                 }
             } catch (error) {
                 if (error instanceof TypstCancelledError || !isCurrent() || signal?.aborted) return '';

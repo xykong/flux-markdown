@@ -5,7 +5,7 @@ import { feedbackGeneration, isFeedbackCommitPending } from './error-feedback';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { isCommandOnly } from './keyboard-shortcuts';
 import { revealCollapsedAncestors } from './blockquote-collapse';
-import { findSourceLineTarget } from './position-navigation';
+import { buildTextRangeForOffsets, findSourceLineTarget, resolveTSVSourceLineSpan } from './position-navigation';
 import { updateReadingControlsLayout, shellElementById } from './reading-controls';
 import { findElementByAnchor, findElementByExactId } from './anchor-navigation';
 
@@ -243,12 +243,142 @@ function findVisibleOwnedTableRow(container: HTMLElement | undefined, root: HTML
     return null;
 }
 
+function activeTsvSourcePre(root: HTMLElement | null): HTMLPreElement | null {
+    if (!root || !root.classList.contains('source-mode')) return null;
+    if (root.querySelector('.source-diff-line')) return null;
+    const pre = root.querySelector<HTMLPreElement>('pre[data-tsv-source="true"]');
+    return pre && root.contains(pre) ? pre : null;
+}
+
+function measureTsvSourceLineRect(
+    pre: HTMLPreElement,
+    lineNumber: number,
+    firstLineNum: number
+): { top: number; bottom: number; lineText: string } | null {
+    const text = pre.textContent || '';
+    const span = resolveTSVSourceLineSpan(text, lineNumber, firstLineNum);
+    if (!span) return null;
+    const lineText = text.slice(span.startOffset, span.endOffset);
+    const range = buildTextRangeForOffsets(pre, span.startOffset, span.endOffset);
+    if (range && typeof range.getBoundingClientRect === 'function') {
+        const rr = readingRect(range);
+        if (rr.height > 0 || rr.width > 0) {
+            return { top: rr.top, bottom: rr.bottom, lineText };
+        }
+    }
+    const preRect = readingRect(pre);
+    if (preRect.height > 0 && span.totalLines > 0) {
+        const lineStep = preRect.height / span.totalLines;
+        const top = preRect.top + span.localIndex * lineStep;
+        return { top, bottom: top + lineStep, lineText };
+    }
+    return { top: preRect.top, bottom: preRect.bottom, lineText };
+}
+
+function countTsvSourceLines(text: string): number {
+    if (!text.length) return 0;
+    let lines = 0;
+    let lineStart = 0;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text.charCodeAt(i);
+        if (ch === 13 || ch === 10) {
+            if (ch === 13 && i + 1 < text.length && text.charCodeAt(i + 1) === 10) i++;
+            lines++;
+            lineStart = i + 1;
+        }
+    }
+    if (lineStart < text.length) lines++;
+    return lines;
+}
+
+function hashNormalizedString(raw: string): string {
+    let value = 2166136261;
+    const normalized = raw.replace(/\s+/g, ' ').trim().slice(0, 4096);
+    for (let i = 0; i < normalized.length; i++) {
+        value = Math.imul(value ^ normalized.charCodeAt(i), 16777619);
+    }
+    return (value >>> 0).toString(16);
+}
+
+function captureVisibleTsvSourceLine(
+    pre: HTMLPreElement,
+    readingLineTop: number
+): { sourceLine: number; top: number; hash: string } | null {
+    const text = pre.textContent || '';
+    const totalLines = countTsvSourceLines(text);
+    if (totalLines <= 0) return null;
+    const firstLineNum = Math.max(1, Number(pre.dataset.sourceLineStart || '1') || 1);
+
+    // Prefer binary search over real text-range geometry when available; otherwise fall back to
+    // proportional line-step calculation against `<pre>` geometry (R63 W-F01).
+    const firstMeasured = measureTsvSourceLineRect(pre, firstLineNum, firstLineNum);
+    const lastMeasured = totalLines > 1
+        ? measureTsvSourceLineRect(pre, firstLineNum + totalLines - 1, firstLineNum)
+        : firstMeasured;
+    if (!firstMeasured || !lastMeasured) return null;
+
+    let chosenIndex = 0;
+    if (totalLines > 1 && lastMeasured.bottom > firstMeasured.bottom) {
+        let lo = 0;
+        let hi = totalLines - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            const m = measureTsvSourceLineRect(pre, firstLineNum + mid, firstLineNum);
+            if (m && m.bottom > readingLineTop) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        chosenIndex = lo;
+    } else {
+        const preRect = readingRect(pre);
+        if (preRect.height > 0) {
+            const lineStep = preRect.height / totalLines;
+            if (lineStep > 0) {
+                chosenIndex = Math.max(0, Math.min(totalLines - 1, Math.floor((readingLineTop - preRect.top) / lineStep)));
+            }
+        }
+    }
+    const lineNum = firstLineNum + chosenIndex;
+    const finalMeasured = measureTsvSourceLineRect(pre, lineNum, firstLineNum);
+    if (!finalMeasured) return null;
+    return {
+        sourceLine: lineNum,
+        top: finalMeasured.top,
+        hash: hashNormalizedString(finalMeasured.lineText),
+    };
+}
+
 export function captureReadingState(): ReadingState {
     const root=shellElementById('markdown-preview');
     const list=blocks();
     const isSource=!!root?.classList.contains('source-mode');
     const rect=root && readingRect(root);
     const top=Math.max(80,shellElementById('reading-controls')?.getBoundingClientRect().bottom || 0)+8;
+    const capturedZoom = hasQueuedDocumentZoom()
+        ? getCurrentReadingZoom()
+        : (parseFloat(root?.style.getPropertyValue('zoom') || '') || getCurrentReadingZoom());
+    // R63 W-F01: TSV Source renders a single `<pre data-tsv-source="true">` without row spans.
+    // Capture the exact visible TSV line and its vertical top offset so switching TSV Preview <-> Source
+    // or reloading TSV Source preserves the reader's row instead of jumping back to line 1.
+    const tsvPre = activeTsvSourcePre(root);
+    if (tsvPre) {
+        const capturedTsvLine = captureVisibleTsvSourceLine(tsvPre, top);
+        if (capturedTsvLine) {
+            return {
+                id: '',
+                hash: capturedTsvLine.hash,
+                index: Math.max(0, list.indexOf(tsvPre)),
+                top: capturedTsvLine.top,
+                scrollY: window.scrollY,
+                zoom: capturedZoom,
+                mode: 'source',
+                kind: 'block',
+                sourceLine: capturedTsvLine.sourceLine,
+            };
+        }
+    }
     let element=rect && document.elementFromPoint?.(Math.max(2,rect.left)+Math.min(rect.width,innerWidth-Math.max(2,rect.left))/2,Math.min(top,innerHeight-2));
     // R62 W-F02: Within a table, capture the renderer-owned row line and row-relative top
     // before climbing to the top-level container so long tables preserve row position across
@@ -268,9 +398,6 @@ export function captureReadingState(): ReadingState {
     const lineNode=anchor?.hasAttribute('data-source-line') ? anchor : anchor?.querySelector<HTMLElement>(':scope > [data-source-line]');
     const parsedLine=Number(lineNode?.getAttribute('data-source-line') || '');
     const sourceLine=Number.isInteger(parsedLine) && parsedLine>0 ? parsedLine : undefined;
-    const capturedZoom = hasQueuedDocumentZoom()
-        ? getCurrentReadingZoom()
-        : (parseFloat(root?.style.getPropertyValue('zoom') || '') || getCurrentReadingZoom());
     const isHeadingBlock = (el: HTMLElement | undefined): boolean => {
         if (!el) return false;
         return isSource
@@ -594,11 +721,31 @@ export function restoreReadingState(
         }
     }
 
-    if (!target && list.length > 0) {
+    let tsvRestoredLineTop: number | null = null;
+    const tsvRestorePre = currentMode === 'source' ? activeTsvSourcePre(root) : null;
+    if (
+        (!target || target === tsvRestorePre)
+        && tsvRestorePre
+        && typeof state.sourceLine === 'number'
+        && Number.isInteger(state.sourceLine)
+        && state.sourceLine > 0
+    ) {
+        const firstLineNum = Math.max(1, Number(tsvRestorePre.dataset.sourceLineStart || '1') || 1);
+        const measured = measureTsvSourceLineRect(tsvRestorePre, state.sourceLine, firstLineNum);
+        if (measured) {
+            revealCollapsedAncestors(tsvRestorePre, { focus: false });
+            if (isElementVisibleInLayout(tsvRestorePre, root)) {
+                tsvRestoredLineTop = measured.top;
+                target = undefined;
+            }
+        }
+    }
+
+    if (tsvRestoredLineTop === null && !target && list.length > 0) {
         target = list[Math.max(0, Math.min(list.length - 1, state.index))];
     }
 
-    if (target) {
+    if (tsvRestoredLineTop === null && target) {
         // Reveal renderer-collapsed blockquotes and closed <details> before measuring target geometry (W07).
         revealCollapsedAncestors(target, { focus: false });
         if (!isElementVisibleInLayout(target, root)) {
@@ -625,8 +772,13 @@ export function restoreReadingState(
     const expectedEpoch = readingEpoch;
     const expectedDocId = documentId;
     const expectedNavRev = readingNavigationRevision;
-    if(target)window.scrollBy({top:readingRect(target).top-state.top,left:0,behavior:'instant' as ScrollBehavior});
-    else window.scrollTo({top:state.scrollY || 0,left:0,behavior:'instant' as ScrollBehavior});
+    if (tsvRestoredLineTop !== null) {
+        window.scrollBy({ top: tsvRestoredLineTop - state.top, left: 0, behavior: 'instant' as ScrollBehavior });
+    } else if (target) {
+        window.scrollBy({ top: readingRect(target).top - state.top, left: 0, behavior: 'instant' as ScrollBehavior });
+    } else {
+        window.scrollTo({ top: state.scrollY || 0, left: 0, behavior: 'instant' as ScrollBehavior });
+    }
     expectedProgrammaticScroll = {
         epoch: expectedEpoch,
         docId: expectedDocId,

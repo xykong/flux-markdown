@@ -941,13 +941,16 @@ describe('Round 23 Codex audit regressions (W23-01..W23-25)', () => {
         expect(posted).toHaveLength(2);
         const copyReq = posted[1];
         diagramActionResult(copyReq.id, copyReq.generation, 'copied');
-        const statusEl = document.querySelector('#reading-status, #workflow-status');
-        const afterCopyText = document.body.textContent || '';
+        const feedbackEl = document.querySelector<HTMLElement>('body > #zoom-feedback');
+        expect(feedbackEl).not.toBeNull();
+        expect(feedbackEl!.hidden).toBe(false);
+        expect(feedbackEl!.textContent).toContain('Copied');
 
         // Late old receipt for expired Save must be ignored and must not overwrite Copy result.
         diagramActionResult(lostSave.id, lostSave.generation, 'saved');
-        expect(document.body.textContent || '').toBe(afterCopyText);
-        expect(statusEl).not.toBeUndefined();
+        expect(document.querySelector<HTMLElement>('body > #zoom-feedback')).toBe(feedbackEl);
+        expect(feedbackEl!.hidden).toBe(false);
+        expect(feedbackEl!.textContent).toContain('Copied');
 
         // Acknowledged open Save panel does NOT expire and blocks duplicate submission until terminal receipt.
         requestDiagramAction(host, 'png');
