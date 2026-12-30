@@ -323,15 +323,44 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             git_run(tap, 'add', '.')
             git_run(tap, 'commit', '-m', 'init')
 
+            fake_bin = tmp / 'fake-bin'
+            fake_bin.mkdir()
+            hdiutil_called = tmp / 'hdiutil.called'
+            hdiutil_stub = fake_bin / 'hdiutil'
+            hdiutil_stub.write_text(
+                f'#!/bin/bash\nprintf "%s\\n" "$*" >> {str(hdiutil_called)!r}\nexit 99\n',
+                encoding='utf-8',
+            )
+            hdiutil_stub.chmod(0o755)
+            dmg_path = repo / 'build/artifacts/FluxMarkdown.dmg'
             wrong_sha = 'a' * 64
+            base_env = clean_git_env(
+                HOMEBREW_TAP_DIR=str(tap),
+                FLUX_ALLOW_LOCAL_TAP_ORIGIN='1',
+                FLUX_DMG_PATH=str(dmg_path),
+                PATH=f'{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin',
+            )
             r = subprocess.run(
                 ['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'],
                 cwd=repo,
-                env=clean_git_env(HOMEBREW_TAP_DIR=str(tap), FLUX_ALLOW_LOCAL_TAP_ORIGIN='1', FLUX_EXPECTED_DMG_SHA256=wrong_sha),
+                env={**base_env, 'FLUX_EXPECTED_DMG_SHA256': wrong_sha},
                 capture_output=True, text=True,
             )
             self.assertNotEqual(r.returncode, 0, 'Mismatched FLUX_EXPECTED_DMG_SHA256 must abort before updating casks')
+            self.assertRegex((r.stdout + r.stderr).lower(), r'sha.?256|mismatch|digest', f'T-F08: expected digest mismatch diagnostic: {r.stdout}\n{r.stderr}')
+            self.assertFalse(hdiutil_called.exists(), 'T-F08: digest mismatch must abort BEFORE invoking hdiutil attach!')
             self.assertEqual((tap / 'Casks/flux-markdown.rb').read_text(encoding='utf-8'), 'orig-tap\n')
+            self.assertEqual((tap / 'Drafts/flux-markdown-official.rb').read_text(encoding='utf-8'), 'orig-off\n')
+
+            # Positive control: matching digest passes pre-mount verification and reaches hdiutil attach!
+            real_sha = hashlib.sha256(dmg_path.read_bytes()).hexdigest()
+            subprocess.run(
+                ['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'],
+                cwd=repo,
+                env={**base_env, 'FLUX_EXPECTED_DMG_SHA256': real_sha},
+                capture_output=True, text=True,
+            )
+            self.assertTrue(hdiutil_called.exists(), 'T-F08 control: matching digest must advance past digest check into hdiutil attach')
 
     def test_b7_09_delete_release_writes_recovery_log_on_partial_failure(self):
         with tempfile.TemporaryDirectory(prefix='flux-r7-del-') as d:

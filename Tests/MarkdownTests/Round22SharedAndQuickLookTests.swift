@@ -254,9 +254,8 @@ final class Round22SharedAndQuickLookTests: XCTestCase {
 
         // 2. DiagramExportBridge refuses overwriting an external sentinel created after destination confirmation
         let diagramTarget = isolation.rootDirectory.appendingPathComponent("q22-01-diagram.svg")
-        let bridge = DiagramExportBridge(
-            pasteboard: NSPasteboard(name: NSPasteboard.Name("com.flux.r22.q22-01.\(UUID().uuidString)"))
-        )
+        let pb = makeDisposablePasteboard(prefix: "com.flux.r22.q22-01")
+        let bridge = DiagramExportBridge(pasteboard: pb)
         bridge.publicationQueue = DestinationPublicationQueue()
         let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
         let webView = WKWebView(frame: hostView.bounds)
@@ -962,7 +961,7 @@ final class Round22SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(htmlOut.size, unprefixedOut.size)
 
         // Q22-30: Verify superseded copy cancellation & DiagramExportService concurrency ceiling
-        let pb = NSPasteboard(name: NSPasteboard.Name("com.flux.r22.q22-30.\(UUID().uuidString)"))
+        let pb = makeDisposablePasteboard(prefix: "com.flux.r22.q22-30")
         let bridge = DiagramExportBridge(service: DiagramExportService(), pasteboard: pb)
         bridge.publicationQueue = DestinationPublicationQueue()
         let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
@@ -979,6 +978,13 @@ final class Round22SharedAndQuickLookTests: XCTestCase {
         XCTAssertLessThanOrEqual(bridge.service.activeRasterizationCountForTesting, 2, "Live physical rasterizations must remain bounded")
         XCTAssertEqual(replies["1"], "cancelled")
         XCTAssertEqual(replies["2"], "cancelled")
+        // T-F24: Wait for request 3's async copy completion to settle before teardown releases `pb`.
+        _ = waitUntil(timeout: 5.0) {
+            if let st = replies["3"] {
+                return st != "acknowledged" && st != "retrying"
+            }
+            return false
+        }
     }
 
     // MARK: - Q22-31, Q22-32, Q22-33, Q22-34, Q22-35: Paused Search recheck, failed/unknown Open limit check, coalescing & Finder reveal

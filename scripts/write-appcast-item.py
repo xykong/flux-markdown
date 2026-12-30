@@ -62,6 +62,12 @@ def acquire_appcast_lock_fd(path: Path) -> tuple[int, Path]:
             except OSError as exc:
                 if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
                     raise
+                contention_file = os.environ.get('FLUX_TEST_APPCAST_LOCK_CONTENTION_FILE', '').strip()
+                if contention_file:
+                    try:
+                        Path(contention_file).write_text('contended\n', encoding='utf-8')
+                    except OSError:
+                        pass
             rem = deadline - time.monotonic()
             if rem <= 0:
                 sys.exit(f'❌ Timed out after {timeout}s waiting for appcast lock {lock_path}')

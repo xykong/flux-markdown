@@ -159,8 +159,7 @@ final class Round24SharedAndQuickLookTests: XCTestCase {
         XCTAssertFalse(vc.hasActiveRenderOwnerForTesting)
         XCTAssertNil(vc.stagedFeedbackGenerationForTesting)
         // Verify A's copy generation still accepts copy operations.
-        let pb = NSPasteboard(name: NSPasteboard.Name("r24-q01-\(UUID().uuidString)"))
-        pb.clearContents()
+        let pb = makeDisposablePasteboard(prefix: "r24-q01")
         XCTAssertTrue(vc.handleBlockCopyBodyForTesting(["id": "1", "generation": copyGenA, "text": "Version A"], pasteboard: pb))
         XCTAssertEqual(pb.string(forType: .string), "Version A")
 

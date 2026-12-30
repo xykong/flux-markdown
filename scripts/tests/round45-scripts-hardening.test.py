@@ -895,9 +895,17 @@ class Round45ScriptsHardeningTests(unittest.TestCase):
         self.assertIn('exit "$preview_rc"', doc)
         self.assertNotIn('"build/artifacts/v${release_version}/FluxMarkdown.dmg"', doc)
 
-        # Functional test of the documented resolve + detached worktree + preserved failure exit code flow
+        # R62 T-F15: Extract and execute the ACTUAL fenced bash snippet from docs/user/AUTO_UPDATE.md
+        # Section 2.2 with stubbed `npm` and `generate-appcast.sh`, verifying exit-code preservation
+        # and worktree removal on npm failure, generator failure, and success!
+        m_snip = re.search(r"### 2\.2[^\n]*\n.*?```bash\n(.*?)\n```", doc, re.S)
+        self.assertIsNotNone(m_snip, "T-F15: Could not extract Section 2.2 fenced bash recipe from AUTO_UPDATE.md")
+        raw_recipe = m_snip.group(1)
+
         with tempfile.TemporaryDirectory(prefix="flux-r45-f20-") as d:
             tmp = Path(d)
+            wt_tmp = tmp / "wt-tmp"
+            wt_tmp.mkdir()
             repo = tmp / "repo"
             repo.mkdir()
             _git(repo, "init", "-b", "master")
@@ -907,6 +915,11 @@ class Round45ScriptsHardeningTests(unittest.TestCase):
             (repo / ".version").write_text(f"{ver}\n", encoding="utf-8")
             (repo / "scripts").mkdir()
             shutil.copy2(ROOT / "scripts/verify-release-correction.py", repo / "scripts/verify-release-correction.py")
+            call_log = tmp / "calls.log"
+            gen_stub = _make_exec(
+                repo / "scripts/generate-appcast.sh",
+                f'#!/bin/bash\nprintf "GEN:%s|%s\\n" "$FLUX_EXPECTED_DMG_SHA256" "$*" >> {json.dumps(str(call_log))}\nexit "${{STUB_GEN_RC:-0}}"\n',
+            )
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "init")
             _git(repo, "tag", f"v{ver}")
@@ -921,31 +934,41 @@ class Round45ScriptsHardeningTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Verify manifest resolution + failing subshell exit code preserved after worktree removal!
-            script = textwrap.dedent(f"""
-                set -euo pipefail
-                release_version={json.dumps(ver)}
-                resolved_manifest="$({json.dumps(sys.executable)} -B scripts/verify-release-correction.py resolve-manifest-dmg --version "$release_version")"
-                dmg_path="$({json.dumps(sys.executable)} -B -c 'import json, pathlib, sys; print(pathlib.Path(json.loads(sys.argv[1])["dmg_path"]).resolve())' "$resolved_manifest")"
-                expected_dmg_sha256="$({json.dumps(sys.executable)} -B -c 'import json, sys; print(json.loads(sys.argv[1])["dmg_sha256"])' "$resolved_manifest")"
-                [ -f "$dmg_path" ]
-                [ "$expected_dmg_sha256" = {json.dumps(sha)} ]
-                preview_dir="$(mktemp -d "${{TMPDIR:-/tmp}}/flux-r45-f20-wt.XXXXXX")"
-                git worktree add --detach "$preview_dir" "v${{release_version}}" >/dev/null 2>&1
-                preview_rc=0
-                (
-                  set -euo pipefail
-                  cd "$preview_dir"
-                  checkout_version="$(tr -d '[:space:]' < .version)"
-                  [ "$checkout_version" = "$release_version" ]
-                  exit 42
-                ) || preview_rc=$?
-                git worktree remove --force "$preview_dir" >/dev/null 2>&1
-                [ ! -e "$preview_dir" ]
-                [ "$preview_rc" -eq 0 ] || exit "$preview_rc"
-            """)
-            r = subprocess.run(["bash", "-c", script], cwd=repo, env=_clean_git_env(), capture_output=True, text=True, timeout=20)
-            self.assertEqual(r.returncode, 42, f"F-20: expected preserved subshell exit 42, got {r.returncode}: {r.stderr}")
+            stub_bin = tmp / "stub-bin"
+            stub_bin.mkdir()
+            _make_exec(
+                stub_bin / "npm",
+                f'#!/bin/bash\nprintf "NPM:%s\\n" "$*" >> {json.dumps(str(call_log))}\nexit "${{STUB_NPM_RC:-0}}"\n',
+            )
+            recipe = raw_recipe.replace('release_version="1.25.310"', f'release_version="{ver}"')
+
+            try:
+                for label, npm_rc, gen_rc, expected_rc in (
+                    ("npm-fails", "37", "0", 37),
+                    ("gen-fails", "0", "42", 42),
+                    ("both-ok", "0", "0", 0),
+                ):
+                    call_log.unlink(missing_ok=True)
+                    env = _clean_git_env({
+                        "PATH": f"{stub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                        "TMPDIR": str(wt_tmp),
+                        "STUB_NPM_RC": npm_rc,
+                        "STUB_GEN_RC": gen_rc,
+                    })
+                    r = subprocess.run(["bash", "-c", recipe], cwd=repo, env=env, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(r.returncode, expected_rc, f"T-F15 ({label}): expected exit {expected_rc}, got {r.returncode}: {r.stdout}\n{r.stderr}")
+                    self.assertEqual(list(wt_tmp.glob("flux-appcast-preview.*")), [], f"T-F15 ({label}): preview worktree dir must be removed!")
+                    calls = call_log.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(calls[0], "NPM:--prefix web-renderer ci", f"T-F15 ({label}): unexpected call order {calls}")
+                    if npm_rc != "0":
+                        self.assertEqual(len(calls), 1, f"T-F15 ({label}): generator must not run after npm failure")
+                    else:
+                        self.assertEqual(len(calls), 2, f"T-F15 ({label}): expected npm + generator calls, got {calls}")
+                        self.assertEqual(calls[1], f"GEN:{sha}|--from-tag --require-packaged-key {dmg.resolve()}")
+            finally:
+                for leftover in wt_tmp.glob("flux-appcast-preview.*"):
+                    subprocess.run(["git", "worktree", "remove", "--force", str(leftover)], cwd=repo, env=_clean_git_env(), capture_output=True)
+                    shutil.rmtree(leftover, ignore_errors=True)
 
     # ------------------------------------------------------------------
     # F-21 (P2): verify-release-correction.py validates asset identity fields & historical null digests

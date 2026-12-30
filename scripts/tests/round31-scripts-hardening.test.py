@@ -1228,37 +1228,104 @@ class Round31ScriptsHardeningTests(unittest.TestCase):
 
     # MARK: - B-18, B-19, B-30, B-47: Standalone manifest latest-only guard, stale index fail-closed, appcast hardlink preflight, public feed lock cleanup
     def test_b31_18_and_19_and_30_and_47_manifest_stale_index_appcast_and_feed_lock(self):
-        # 1. B-18: Standalone release-manifest.py write refuses replacing unpublished latest-only version A!
+        # 1. B-18 & R62 T-F03: Real tagged repo release-manifest.py write refuses replacing unpublished
+        # latest-only version A (without completion checkpoint), then archives A and advances to B once
+        # A has a matching publication checkpoint!
         with tempfile.TemporaryDirectory(prefix='flux-b31-18-') as d:
-            tmp = Path(d)
-            art = tmp / 'artifacts'
-            art.mkdir()
-            dmg_b = art / 'FluxMarkdown.dmg'
-            dmg_b.write_bytes(b'dmg-b')
-            notes_b = art / 'release-notes-v1.2.0.md'
-            notes_b.write_text('- Fix B\n', encoding='utf-8')
-            mp_b = art / 'flux-markdown-v1.2.0.tar.gz'
-            mp_b.write_bytes(b'mp-b')
-            inst_b = tmp / 'install-flux-markdown.sh'
-            inst_b.write_bytes(b'#!/bin/bash\nexit 0\n')
-            # Plant a latest-only unpublished release-manifest.json for version 1.1.0 (NO release-manifest-v1.1.0.json!)
+            repo = Path(d) / 'repo'
+            repo.mkdir()
+            def _git_local(*args):
+                subprocess.run(['git', *args], cwd=repo, env=clean_git_env(), check=True, capture_output=True, text=True)
+            def _portfile(ver: str, tar_bytes: bytes) -> str:
+                rmd = subprocess.check_output(['/usr/bin/openssl', 'dgst', '-rmd160'], input=tar_bytes).decode().strip().split()[-1]
+                sha = hashlib.sha256(tar_bytes).hexdigest()
+                return (
+                    f'github.setup xykong flux-markdown {ver} v\n'
+                    f'checksums rmd160 {rmd} \\\n'
+                    f'          sha256 {sha} \\\n'
+                    f'          size {len(tar_bytes)}\n'
+                )
+            _git_local('init', '-b', 'master')
+            _git_local('config', 'user.email', 'test@example.com')
+            _git_local('config', 'user.name', 'Test')
+            (repo / 'macports').mkdir(parents=True)
+            art = repo / 'build/artifacts'
+            art.mkdir(parents=True)
+            tar_a = b'tar-a-payload'
+            (repo / '.version').write_text('1.66.973\n', encoding='utf-8')
+            (repo / 'CHANGELOG.md').write_text('## [1.66.973] - 2026-12-26\n\n### Bug Fixes\n- Fix A\n', encoding='utf-8')
+            (repo / 'macports/Portfile').write_text(_portfile('1.66.973', tar_a), encoding='utf-8')
+            _git_local('add', '.version', 'CHANGELOG.md', 'macports/Portfile')
+            _git_local('commit', '-m', 'v1.66.973')
+            oid_a = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, env=clean_git_env(), text=True).strip()
+            _git_local('tag', 'v1.66.973')
+            notes_a = '### Bug Fixes\n- Fix A\n'
+            (art / 'FluxMarkdown.dmg').write_bytes(b'dmg-a')
+            (repo / 'release_notes_tmp.md').write_text(notes_a, encoding='utf-8')
+            (art / 'release-notes-v1.66.973.md').write_text(notes_a, encoding='utf-8')
+            (art / 'FluxMarkdown-1.66.973-macports-source.tar.gz').write_bytes(tar_a)
+            (art / 'prep-v1.66.973.json').write_text(json.dumps({
+                'version': '1.66.973', 'tag': 'v1.66.973', 'commit': oid_a,
+                'notes_path': 'build/artifacts/release-notes-v1.66.973.md',
+                'notes_sha256': hashlib.sha256(notes_a.encode('utf-8')).hexdigest(),
+                'changelog_sha256': hashlib.sha256((repo / 'CHANGELOG.md').read_bytes()).hexdigest(),
+            }, indent=2) + '\n', encoding='utf-8')
+            r_a = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/release-manifest.py'), 'write', '--target-commit', oid_a],
+                cwd=repo, env=clean_git_env(), capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r_a.returncode, 0, f'T-F03 setup A failed: {r_a.stdout}\n{r_a.stderr}')
             latest = art / 'release-manifest.json'
-            latest_bytes = (json.dumps({'version': '1.1.0', 'tag': 'v1.1.0', 'commit': 'a' * 40}) + '\n').encode('utf-8')
-            latest.write_bytes(latest_bytes)
+            v_a_path = art / 'release-manifest-v1.66.973.json'
+            latest_a_bytes = latest.read_bytes()
+            # Keep ONLY latest-only version A (no versioned copy, no publication checkpoint!)
+            v_a_path.unlink()
+
+            # Prepare version B cleanly on a new commit + tag
+            tar_b = b'tar-b-payload'
+            (repo / '.version').write_text('1.67.980\n', encoding='utf-8')
+            (repo / 'CHANGELOG.md').write_text('## [1.67.980] - 2026-12-27\n\n### Bug Fixes\n- Fix B\n', encoding='utf-8')
+            (repo / 'macports/Portfile').write_text(_portfile('1.67.980', tar_b), encoding='utf-8')
+            _git_local('add', '.version', 'CHANGELOG.md', 'macports/Portfile')
+            _git_local('commit', '-m', 'v1.67.980')
+            oid_b = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, env=clean_git_env(), text=True).strip()
+            _git_local('tag', 'v1.67.980')
+            notes_b = '### Bug Fixes\n- Fix B\n'
+            (art / 'FluxMarkdown.dmg').write_bytes(b'dmg-b')
+            (repo / 'release_notes_tmp.md').write_text(notes_b, encoding='utf-8')
+            (art / 'release-notes-v1.67.980.md').write_text(notes_b, encoding='utf-8')
+            (art / 'FluxMarkdown-1.67.980-macports-source.tar.gz').write_bytes(tar_b)
+            (art / 'prep-v1.67.980.json').write_text(json.dumps({
+                'version': '1.67.980', 'tag': 'v1.67.980', 'commit': oid_b,
+                'notes_path': 'build/artifacts/release-notes-v1.67.980.md',
+                'notes_sha256': hashlib.sha256(notes_b.encode('utf-8')).hexdigest(),
+                'changelog_sha256': hashlib.sha256((repo / 'CHANGELOG.md').read_bytes()).hexdigest(),
+            }, indent=2) + '\n', encoding='utf-8')
 
             r = subprocess.run(
-                [
-                    sys.executable, str(ROOT / 'scripts/release-manifest.py'), 'write',
-                    '--manifest', str(latest),
-                    '--version', '1.2.0', '--tag', 'v1.2.0', '--commit', 'b' * 40,
-                    '--dmg', str(dmg_b), '--notes', str(notes_b),
-                    '--installer', str(inst_b), '--macports-tarball', str(mp_b),
-                ],
-                capture_output=True, text=True, timeout=15,
+                [sys.executable, str(ROOT / 'scripts/release-manifest.py'), 'write', '--target-commit', oid_b],
+                cwd=repo, env=clean_git_env(), capture_output=True, text=True, timeout=20,
             )
             self.assertNotEqual(r.returncode, 0, f'B-18: must refuse overwriting unpublished latest-only manifest! stdout={r.stdout}')
-            self.assertEqual(latest.read_bytes(), latest_bytes, 'B-18: version A latest-only manifest bytes must stay untouched!')
-            self.assertFalse((art / 'release-manifest-v1.2.0.json').exists())
+            self.assertIn('1.66.973', r.stdout + r.stderr, f'T-F03: refusal diagnostic must name unpublished version A: {r.stdout}\n{r.stderr}')
+            self.assertEqual(latest.read_bytes(), latest_a_bytes, 'B-18: version A latest-only manifest bytes must stay untouched!')
+            self.assertFalse((art / 'release-manifest-v1.67.980.json').exists())
+
+            # Positive control: supplying matching publication checkpoint allows archiving A and advancing to B!
+            (art / 'publication-checkpoint-v1.66.973.json').write_text(json.dumps({
+                'version': '1.66.973',
+                'manifest_sha256': hashlib.sha256(latest_a_bytes).hexdigest(),
+                'github': 'complete',
+                'sparkle': 'complete',
+                'homebrew': 'pending',
+            }), encoding='utf-8')
+            r_ok = subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/release-manifest.py'), 'write', '--target-commit', oid_b],
+                cwd=repo, env=clean_git_env(), capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r_ok.returncode, 0, f'T-F03 control failed: {r_ok.stdout}\n{r_ok.stderr}')
+            self.assertEqual(v_a_path.read_bytes(), latest_a_bytes)
+            self.assertEqual(json.loads(latest.read_text(encoding='utf-8'))['version'], '1.67.980')
 
         # 2. B-30: write-appcast-item.py preflights os.link BEFORE moving live appcast.xml when RENAME_SWAP unavailable!
         appcast_mod = _load_py_module(ROOT / 'scripts/write-appcast-item.py', 'r31_write_appcast')

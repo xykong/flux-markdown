@@ -448,7 +448,8 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         try """
         #!/bin/bash
         sleep 30 &
-        echo $! > "\(holderPidFile.path)"
+        echo $! > "\(holderPidFile.path).tmp"
+        mv "\(holderPidFile.path).tmp" "\(holderPidFile.path)"
         exit 0
         """.write(to: leakScript, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: leakScript.path)
@@ -463,15 +464,19 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         let elapsed1 = ProcessInfo.processInfo.systemUptime - start1
         XCTAssertTrue(r1.timedOut, "Pipe-holding descendant after leader exit must fail boundedly instead of hanging")
         XCTAssertTrue(r1.killedSurvivingDescendants, "Surviving pipe-holding descendant must be reported")
-        XCTAssertNotEqual(r1.terminationStatus, 0, "Surviving descendant must fail non-zero")
+        XCTAssertEqual(r1.terminationStatus, 125, "Surviving descendant must fail with bounded status 125")
         XCTAssertLessThan(elapsed1, 8.0, "Bounded cleanup must complete promptly")
-        if let pidStr = try? String(contentsOf: holderPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           let hpid = Int32(pidStr), hpid > 0 {
+        let hpidStr = try String(contentsOf: holderPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let hpid = try XCTUnwrap(Int32(hpidStr), "T-F17: holder.pid must be written and parseable: \(hpidStr)")
+        XCTAssertGreaterThan(hpid, 0)
+        do {
             let dl = ProcessInfo.processInfo.systemUptime + 2.0
             while ProcessInfo.processInfo.systemUptime < dl && kill(hpid, 0) == 0 {
                 Thread.sleep(forTimeInterval: 0.05)
             }
+            errno = 0
             XCTAssertNotEqual(kill(hpid, 0), 0, "Pipe-holding descendant pid=\(hpid) must not survive bounded cleanup")
+            XCTAssertEqual(errno, ESRCH, "T-F17: Pipe-holding descendant probe must confirm ESRCH")
         }
 
         // 2. B29-19: Leader exits 0 while a descendant redirects stdout/stderr to /dev/null ->
@@ -481,7 +486,8 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         try """
         #!/bin/bash
         sleep 30 >/dev/null 2>&1 &
-        echo $! > "\(redirectedPidFile.path)"
+        echo $! > "\(redirectedPidFile.path).tmp"
+        mv "\(redirectedPidFile.path).tmp" "\(redirectedPidFile.path)"
         exit 0
         """.write(to: redirectedLeakScript, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: redirectedLeakScript.path)
@@ -493,15 +499,19 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
             timeout: 4.0
         )
         XCTAssertTrue(rRedirect.killedSurvivingDescendants, "B29-19: redirected-output descendant surviving leader exit must be detected")
-        XCTAssertNotEqual(rRedirect.terminationStatus, 0, "B29-19: redirected-output surviving descendant must never report status 0")
+        XCTAssertEqual(rRedirect.terminationStatus, 125, "B29-19: redirected-output surviving descendant must never report status 0")
         XCTAssertFalse(rRedirect.unresolvedOwnership)
-        if let pidStr = try? String(contentsOf: redirectedPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           let rpid = Int32(pidStr), rpid > 0 {
+        let rpidStr = try String(contentsOf: redirectedPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rpid = try XCTUnwrap(Int32(rpidStr), "T-F17: redirected.pid must be written and parseable: \(rpidStr)")
+        XCTAssertGreaterThan(rpid, 0)
+        do {
             let dl = ProcessInfo.processInfo.systemUptime + 2.0
             while ProcessInfo.processInfo.systemUptime < dl && kill(rpid, 0) == 0 {
                 Thread.sleep(forTimeInterval: 0.05)
             }
+            errno = 0
             XCTAssertNotEqual(kill(rpid, 0), 0, "B29-19: redirected-output descendant pid=\(rpid) must not survive")
+            XCTAssertEqual(errno, ESRCH, "T-F17: redirected-output descendant probe must confirm ESRCH")
         }
 
         // 3. B29-19: Timeout with a SIGTERM-ignoring descendant after leader exits on SIGTERM ->
@@ -511,7 +521,8 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         try """
         #!/bin/bash
         /bin/bash -c 'trap "" TERM; sleep 30' >/dev/null 2>&1 &
-        echo $! > "\(stubPidFile.path)"
+        echo $! > "\(stubPidFile.path).tmp"
+        mv "\(stubPidFile.path).tmp" "\(stubPidFile.path)"
         sleep 30
         """.write(to: stubbornScript, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubbornScript.path)
@@ -523,14 +534,19 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
             timeout: 0.8
         )
         XCTAssertTrue(rStubborn.timedOut, "B29-19: stubborn descendant script must time out boundedly")
+        XCTAssertEqual(rStubborn.terminationStatus, 124, "T-F17: stubborn descendant timeout must report exact status 124")
         XCTAssertFalse(rStubborn.unresolvedOwnership)
-        if let pidStr = try? String(contentsOf: stubPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           let spid = Int32(pidStr), spid > 0 {
+        let spidStr = try String(contentsOf: stubPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let spid = try XCTUnwrap(Int32(spidStr), "T-F17: stubborn.pid must be written and parseable: \(spidStr)")
+        XCTAssertGreaterThan(spid, 0)
+        do {
             let dl = ProcessInfo.processInfo.systemUptime + 2.0
             while ProcessInfo.processInfo.systemUptime < dl && kill(spid, 0) == 0 {
                 Thread.sleep(forTimeInterval: 0.05)
             }
+            errno = 0
             XCTAssertNotEqual(kill(spid, 0), 0, "B29-19: SIGTERM-ignoring descendant pid=\(spid) must be SIGKILLed")
+            XCTAssertEqual(errno, ESRCH, "T-F17: SIGTERM-ignoring descendant probe must confirm ESRCH")
         }
 
         // 4. Output larger than the macOS 64 KiB pipe buffer (256 KiB) must drain concurrently without deadlocking!
@@ -551,5 +567,21 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         XCTAssertFalse(r2.timedOut, "256 KiB output must drain concurrently without pipe-buffer deadlock")
         XCTAssertEqual(r2.terminationStatus, 0)
         XCTAssertEqual(r2.output.count, 256 * 1024)
+
+        // 5. T-F17 negative control: Early nonzero exit without spawning children must report its
+        // exact exit status (7), never timedOut or killedSurvivingDescendants.
+        let earlyFailScript = dir.appendingPathComponent("early-fail.sh")
+        try "#!/bin/bash\necho 'early-error' >&2\nexit 7\n".write(to: earlyFailScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: earlyFailScript.path)
+        let rEarly = try runBoundedDiagnosticProcess(
+            executablePath: earlyFailScript.path,
+            arguments: [],
+            environment: ProcessInfo.processInfo.environment,
+            timeout: 4.0
+        )
+        XCTAssertFalse(rEarly.timedOut)
+        XCTAssertFalse(rEarly.killedSurvivingDescendants)
+        XCTAssertFalse(rEarly.unresolvedOwnership)
+        XCTAssertEqual(rEarly.terminationStatus, 7)
     }
 }

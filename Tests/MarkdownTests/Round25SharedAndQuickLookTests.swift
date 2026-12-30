@@ -403,8 +403,7 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
 
     @MainActor
     func testQ25_04_DiagramCopyBSupersedingRetrySettlesACancelled() throws {
-        let pb = NSPasteboard(name: NSPasteboard.Name("r25-q04-\(UUID().uuidString)"))
-        pb.clearContents()
+        let pb = makeDisposablePasteboard(prefix: "r25-q04")
         let service = DiagramExportService()
         var pendingRasterizations: [(Data) -> Void] = []
         service.rasterizeOverride = { _, done in
@@ -494,8 +493,7 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
 
     @MainActor
     func testQ25_05_DiagramCopyAndQuickLookOpenAppAcknowledgePromptly() throws {
-        let pb = NSPasteboard(name: NSPasteboard.Name("r25-q05-\(UUID().uuidString)"))
-        pb.clearContents()
+        let pb = makeDisposablePasteboard(prefix: "r25-q05")
         let service = DiagramExportService()
         var finishRasterize: ((Data) -> Void)?
         service.rasterizeOverride = { _, done in
@@ -952,7 +950,7 @@ final class Round25SharedAndQuickLookTests: XCTestCase {
         window.simulateNotesEditForTesting(escapedTooLarge)
         window.clickSubmitForTesting()
         XCTAssertEqual(dispatchedCount, 0, "Total JSON envelope > 16,384 bytes must be rejected with size guidance")
-        XCTAssertTrue(window.statusTextForTesting.contains("8,000"))
+        XCTAssertTrue(window.statusTextForTesting.contains("16 KB"), "Expected 16 KB handoff size guidance, got: \(window.statusTextForTesting)")
 
         // 4. Shortening note into accepted range dispatches exactly once.
         window.simulateNotesEditForTesting("Short valid description")

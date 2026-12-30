@@ -981,7 +981,7 @@ exit 1
                 self.assertEqual(git_run(repo, 'show', ':appcast.xml') + '\n', staged_correction,
                                  'Staged appcast.xml blob MUST survive untouched')
 
-    # MARK: - B19-12 (P2): Standalone appcast.xml --prune-only and insertion serialize via shared flock
+    # MARK: - B19-12 & R62 T-F10: Standalone appcast.xml --prune-only and insertion serialize via shared flock with proven contention & cleanup
 
     def test_b19_12_concurrent_appcast_prune_and_insert_serialize_without_losing_item(self):
         base_xml = (
@@ -990,6 +990,16 @@ exit 1
             '  <channel>\n'
             '    <title>FluxMarkdown</title>\n'
             '    <language>en</language>\n\n'
+            '    <item>\n'
+            '      <title>Version 1.0.3</title>\n'
+            '      <sparkle:version>3</sparkle:version>\n'
+            '      <sparkle:shortVersionString>1.0.3</sparkle:shortVersionString>\n'
+            '    </item>\n'
+            '    <item>\n'
+            '      <title>Version 1.0.2</title>\n'
+            '      <sparkle:version>2</sparkle:version>\n'
+            '      <sparkle:shortVersionString>1.0.2</sparkle:shortVersionString>\n'
+            '    </item>\n'
             '    <item>\n'
             '      <title>Version 1.0.1</title>\n'
             '      <sparkle:version>1</sparkle:version>\n'
@@ -1000,17 +1010,18 @@ exit 1
         )
         new_item = (
             '    <item>\n'
-            '      <title>Version 1.1.2</title>\n'
-            '      <link>https://github.com/xykong/flux-markdown/releases/tag/v1.1.2</link>\n'
+            '      <title>Version 1.1.4</title>\n'
+            '      <link>https://github.com/xykong/flux-markdown/releases/tag/v1.1.4</link>\n'
             '      <pubDate>Tue, 22 Dec 2026 00:00:00 +0000</pubDate>\n'
-            '      <description><![CDATA[<p>Release 1.1.2</p>]]></description>\n'
-            '      <sparkle:version>2</sparkle:version>\n'
-            '      <sparkle:shortVersionString>1.1.2</sparkle:shortVersionString>\n'
+            '      <description><![CDATA[<p>Release 1.1.4</p>]]></description>\n'
+            '      <sparkle:version>4</sparkle:version>\n'
+            '      <sparkle:shortVersionString>1.1.4</sparkle:shortVersionString>\n'
             '      <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>\n'
-            '      <enclosure url="https://github.com/xykong/flux-markdown/releases/download/v1.1.2/FluxMarkdown-1.1.2.dmg" '
-            'sparkle:edSignature="SIG112" length="1024" type="application/octet-stream" />\n'
+            '      <enclosure url="https://github.com/xykong/flux-markdown/releases/download/v1.1.4/FluxMarkdown.dmg" '
+            'sparkle:edSignature="SIG114" length="1024" type="application/octet-stream" />\n'
             '    </item>\n'
         )
+        from ql_test_isolation import ScopedProcessGroup
         for first_op in ('prune', 'write'):
             with self.subTest(first_op=first_op), tempfile.TemporaryDirectory(prefix=f'flux-b19-12-{first_op}-') as d:
                 tmp = Path(d)
@@ -1018,40 +1029,48 @@ exit 1
                 appcast.write_text(base_xml, encoding='utf-8')
                 ready_f = tmp / 'ready'
                 release_f = tmp / 'release'
+                contend_f = tmp / 'contended'
 
-                env1 = clean_git_env(
-                    FLUX_TEST_APPCAST_BARRIER_OP=first_op,
-                    FLUX_TEST_APPCAST_BARRIER_READY_FILE=str(ready_f),
-                    FLUX_TEST_APPCAST_BARRIER_RELEASE_FILE=str(release_f),
-                )
-                if first_op == 'prune':
-                    p1 = subprocess.Popen([sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--prune-only', '--max-items', '15', str(appcast)], env=env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                else:
-                    p1 = subprocess.Popen([sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--max-items', '15', str(appcast), '1.1.2'], env=env1, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                    p1.stdin.write(new_item)
-                    p1.stdin.close()
-                    p1.stdin = None
+                with ScopedProcessGroup() as procs:
+                    try:
+                        env1 = clean_git_env(
+                            FLUX_TEST_APPCAST_BARRIER_OP=first_op,
+                            FLUX_TEST_APPCAST_BARRIER_READY_FILE=str(ready_f),
+                            FLUX_TEST_APPCAST_BARRIER_RELEASE_FILE=str(release_f),
+                        )
+                        env2 = clean_git_env(
+                            FLUX_TEST_APPCAST_LOCK_CONTENTION_FILE=str(contend_f),
+                        )
+                        if first_op == 'prune':
+                            p1 = procs.popen([sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--prune-only', '--max-items', '2', str(appcast)], env=env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        else:
+                            p1 = procs.popen([sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--max-items', '2', str(appcast), '1.1.4'], env=env1, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                            p1.stdin.write(new_item)
+                            p1.stdin.close()
+                            p1.stdin = None
 
-                self.assertTrue(wait_for_file(ready_f, timeout=5.0))
-                # Launch the second operation while p1 holds the lock!
-                if first_op == 'prune':
-                    p2 = subprocess.Popen([sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--max-items', '15', str(appcast), '1.1.2'], env=clean_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                    p2.stdin.write(new_item)
-                    p2.stdin.close()
-                    p2.stdin = None
-                else:
-                    p2 = subprocess.Popen([sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--prune-only', '--max-items', '15', str(appcast)], env=clean_git_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                time.sleep(0.15)
-                self.assertIsNone(p2.poll(), 'Second mutating appcast operation must block on shared flock until first completes')
-                release_f.write_text('go\n', encoding='utf-8')
-                o1, e1 = p1.communicate(timeout=10)
-                o2, e2 = p2.communicate(timeout=10)
-                self.assertEqual(p1.returncode, 0, e1)
-                self.assertEqual(p2.returncode, 0, e2)
+                        self.assertTrue(wait_for_file(ready_f, timeout=5.0))
+                        # Launch the second operation while p1 holds the exclusive flock and wait
+                        # for deterministic EWOULDBLOCK contention signal before releasing p1!
+                        if first_op == 'prune':
+                            p2 = procs.popen([sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--max-items', '2', str(appcast), '1.1.4'], env=env2, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                            p2.stdin.write(new_item)
+                            p2.stdin.close()
+                            p2.stdin = None
+                        else:
+                            p2 = procs.popen([sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--prune-only', '--max-items', '2', str(appcast)], env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        self.assertTrue(wait_for_file(contend_f, timeout=5.0), 'T-F10: second writer must demonstrably contend on shared appcast flock')
+                        self.assertIsNone(p2.poll(), 'Second mutating appcast operation must remain blocked while first holds flock')
+                        release_f.write_text('go\n', encoding='utf-8')
+                        o1, e1 = p1.communicate(timeout=10)
+                        o2, e2 = p2.communicate(timeout=10)
+                        self.assertEqual(p1.returncode, 0, e1)
+                        self.assertEqual(p2.returncode, 0, e2)
+                    finally:
+                        release_f.write_text('go\n', encoding='utf-8')
                 final_txt = appcast.read_text(encoding='utf-8')
-                self.assertIn('<sparkle:shortVersionString>1.1.2</sparkle:shortVersionString>', final_txt,
-                              f'{first_op}: newly inserted item 1.1.2 MUST survive concurrent prune')
-                self.assertIn('<sparkle:shortVersionString>1.0.1</sparkle:shortVersionString>', final_txt)
+                retained = re.findall(r'<sparkle:shortVersionString>([^<]+)</sparkle:shortVersionString>', final_txt)
+                self.assertEqual(retained, ['1.1.4', '1.0.3'], f'{first_op}: expected exact retained versions [1.1.4, 1.0.3], got {retained}')
 
                 # Also verify stale --expected-input-sha256 fails explicitly!
                 r_stale = subprocess.run(

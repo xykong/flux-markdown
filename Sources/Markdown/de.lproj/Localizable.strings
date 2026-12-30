@@ -109,7 +109,7 @@
 "Clear" = "Löschen";
 "Settings history cleared." = "Einstellungsverlauf gelöscht.";
 "Report saved." = "Bericht gespeichert.";
-"Could not save the report. You can copy it instead." = "Der Bericht konnte nicht gespeichert werden. Sie können ihn kopieren.";
+"Could not save the report. You can copy it instead." = "Der Bericht konnte nicht gespeichert werden. Du kannst ihn stattdessen kopieren.";
 "GitHub opened with a shortened summary. Copy or save the full report if needed." = "GitHub wurde mit einer gekürzten Zusammenfassung geöffnet. Den vollständigen Bericht können Sie kopieren oder speichern.";
 "GitHub opened. Review the form and submit when ready." = "GitHub wurde geöffnet. Prüfen Sie das Formular vor dem Absenden.";
 "Could not open the browser. Copy the report or save it and try again." = "Der Browser konnte nicht geöffnet werden. Kopieren oder speichern Sie den Bericht und versuchen Sie es erneut.";

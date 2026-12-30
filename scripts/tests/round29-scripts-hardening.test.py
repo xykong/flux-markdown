@@ -935,7 +935,7 @@ class Round29ScriptsHardeningTests(unittest.TestCase):
         r = subprocess.run(['node', '-e', node_script], capture_output=True, text=True, timeout=15)
         self.assertEqual(r.returncode, 0, f'B29-12/B29-27 failed: {r.stdout}\n{r.stderr}')
 
-    # MARK: - B29-15: check-links.sh rejects regular files accessed as directories via /. and /%2e
+    # MARK: - B29-15 & R62 T-F09: check-links.sh rejects regular files accessed as directories via /. and /%2e in BOTH explicit-file and tracked modes
     def test_b29_15_check_links_rejects_dot_directory_on_regular_file(self):
         with tempfile.TemporaryDirectory(prefix='flux-b29-15-') as d:
             repo = Path(d) / 'repo'
@@ -943,26 +943,53 @@ class Round29ScriptsHardeningTests(unittest.TestCase):
                 'Makefile': 'all:\n\t@true\n',
                 'scripts/helper.sh': '#!/bin/bash\n',
                 'good.md': '[dir](scripts/.) [rootdir](/scripts/%2e)\n',
-                'bad1.md': '[doc](/Makefile/.)\n',
-                'bad2.md': '[doc](/Makefile/%2e)\n',
-                'bad3.md': '[doc](Makefile/.)\n',
             })
             shutil.copy2(ROOT / 'scripts/check-links.sh', repo / 'scripts/check-links.sh')
             (repo / 'web-renderer').mkdir(parents=True, exist_ok=True)
             (repo / 'web-renderer/node_modules').symlink_to(ROOT / 'web-renderer/node_modules')
-            for mode_env in ({}, {'FLUX_CHECK_LINKS_TRACKED': '0'}):
-                r_good = subprocess.run(
-                    ['/bin/bash', str(repo / 'scripts/check-links.sh'), 'good.md'],
-                    cwd=repo, env=clean_git_env(**mode_env), capture_output=True, text=True, timeout=15,
+
+            bad_cases = {
+                'bad1.md': '[doc](/Makefile/.)\n',
+                'bad2.md': '[doc](/Makefile/%2e)\n',
+                'bad3.md': '[doc](Makefile/.)\n',
+            }
+            for fname, body in bad_cases.items():
+                (repo / fname).write_text(body, encoding='utf-8')
+
+            # 1. Explicit-file mode matrix
+            r_good = subprocess.run(
+                ['/bin/bash', str(repo / 'scripts/check-links.sh'), 'good.md'],
+                cwd=repo, env=clean_git_env(), capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_good.returncode, 0, f'explicit good.md must pass: {r_good.stderr}')
+            for bad in bad_cases:
+                r_bad = subprocess.run(
+                    ['/bin/bash', str(repo / 'scripts/check-links.sh'), bad],
+                    cwd=repo, env=clean_git_env(), capture_output=True, text=True, timeout=15,
                 )
-                self.assertEqual(r_good.returncode, 0, f'good.md must pass ({mode_env}): {r_good.stderr}')
-                for bad in ('bad1.md', 'bad2.md', 'bad3.md'):
-                    r_bad = subprocess.run(
-                        ['/bin/bash', str(repo / 'scripts/check-links.sh'), bad],
-                        cwd=repo, env=clean_git_env(**mode_env), capture_output=True, text=True, timeout=15,
+                self.assertNotEqual(r_bad.returncode, 0, f'B29-15 explicit: {bad} must fail')
+                self.assertIn('NOT A DIRECTORY', r_bad.stderr)
+                self.assertIn(bad, r_bad.stderr)
+
+            # 2. Tracked mode (NO positional file args!): untracked bad*.md files are ignored so
+            # repo passes initially; adding each bad file into git index makes tracked mode reject it!
+            r_tracked_ok = subprocess.run(
+                ['/bin/bash', str(repo / 'scripts/check-links.sh')],
+                cwd=repo, env=clean_git_env(), capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_tracked_ok.returncode, 0, f'T-F09 tracked mode with only untracked bad files must pass: {r_tracked_ok.stderr}')
+            for bad in bad_cases:
+                subprocess.run(['git', 'add', bad], cwd=repo, env=clean_git_env(), check=True, capture_output=True, text=True)
+                try:
+                    r_tracked_bad = subprocess.run(
+                        ['/bin/bash', str(repo / 'scripts/check-links.sh')],
+                        cwd=repo, env=clean_git_env(), capture_output=True, text=True, timeout=15,
                     )
-                    self.assertNotEqual(r_bad.returncode, 0, f'B29-15: {bad} must fail ({mode_env})')
-                    self.assertIn('NOT A DIRECTORY', r_bad.stderr)
+                    self.assertNotEqual(r_tracked_bad.returncode, 0, f'T-F09 tracked mode: {bad} must fail')
+                    self.assertIn('NOT A DIRECTORY', r_tracked_bad.stderr)
+                    self.assertIn(bad, r_tracked_bad.stderr)
+                finally:
+                    subprocess.run(['git', 'rm', '--cached', '-q', bad], cwd=repo, env=clean_git_env(), check=True, capture_output=True, text=True)
 
     # MARK: - B29-16 & B29-17: asset-closure.py rejects &nbsp; URLs and rawtext <textarea>/<title> tags on Py 3.9 & 3.14
     def test_b29_16_and_17_asset_closure_nbsp_and_rawtext_py39(self):
@@ -1212,9 +1239,13 @@ class Round29ScriptsHardeningTests(unittest.TestCase):
               const target = {{ id: 'eq1', closest: () => containers[0] }};
               const containers = Array.from({{ length: 12 }}, (_, idx) => {{
                 const count = brokenSplit ? (idx === 1 ? 0 : idx === 2 ? 2 : 1) : 1;
-                const math = {{ getAttribute: () => idx === 0 ? 'a^2+b^2=c^2' : 'x', textContent: idx === 0 ? 'a2+b2=c2(1)' : 'x' }};
+                const math = {{
+                  getAttribute: (k) => k === 'display' ? (idx === 0 ? 'block' : null) : (idx === 0 ? 'a^2+b^2=c^2' : 'x'),
+                  textContent: idx === 0 ? 'a2+b2=c2(1)' : 'x',
+                }};
                 const maths = Array.from({{ length: count }}, () => math);
                 return {{
+                  getAttribute: (k) => k === 'display' ? (idx === 0 ? 'true' : null) : null,
                   querySelector: (s) => s === 'svg' ? {{ getBoundingClientRect: () => ({{ width: 10, height: 10 }}) }} : (s.includes('math') ? (maths[0] || null) : null),
                   querySelectorAll: (s) => s.includes('math') ? maths : [],
                   closest: () => null,

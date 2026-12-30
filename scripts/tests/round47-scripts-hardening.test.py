@@ -320,7 +320,7 @@ class Round47ScriptsHardeningTests(unittest.TestCase):
             r_script = subprocess.run(
                 ["/bin/bash", str(ROOT / "scripts/test-recent-document-history.sh")],
                 cwd=str(ROOT),
-                env=_clean_git_env(FLUX_RECENT_DOC_PROBE_BIN=str(probe_bin)),
+                env=_clean_git_env(FLUX_RECENT_DOC_PROBE_BIN=str(probe_bin), FLUX_RECENT_DOC_LIVE_SYSTEM="0"),
                 capture_output=True,
                 text=True,
                 timeout=45,

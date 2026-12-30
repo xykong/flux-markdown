@@ -74,7 +74,7 @@ bash scripts/test-recent-document-history.sh
 
 See [`docs/performance/PERFORMANCE.md`](../performance/PERFORMANCE.md) and `benchmark/`:
 
-- Layer 1 (Playwright over local HTTP server): `node benchmark/js-bench/bench.mjs`
+- Layer 1 (Playwright over local HTTP server): requires a built `web-renderer/dist/`, separate benchmark dependencies (`npm --prefix benchmark/js-bench ci`), and Playwright's headless Chromium browser (e.g. `npx --prefix benchmark/js-bench playwright install chromium` if not already present), then run `node benchmark/js-bench/bench.mjs` (note: `bash benchmark/run-all.sh` handles benchmark dependency installation separately).
 - Layer 2 (Real `WKWebView` via XCTest): `xcodebuild test ... -only-testing:MarkdownTests/RenderBenchmarkTests`
 - Layer 3 (Quick Look thumbnail wall-clock): `bash benchmark/ql-bench/ql-bench.sh`
 - Real WebKit 2 MiB progressive-load comparison: `python3 benchmark/quicklook-load/compare.py --renderer current web-renderer/dist`

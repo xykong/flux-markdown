@@ -48,7 +48,7 @@ def clean_git_env(extra=None):
     merged = {
         k: v
         for k, v in os.environ.items()
-        if k not in GIT_ENV_STRIP and k not in ("FLUX_DIAG_CMD_TIMEOUT", "FLUX_DIAG_CMD_TIMEOUT_SECONDS")
+        if k not in GIT_ENV_STRIP and k not in ("FLUX_DIAG_CMD_TIMEOUT", "FLUX_DIAG_CMD_TIMEOUT_SECONDS", "FLUX_GIT_INDEX_LOCK_TIMEOUT")
     }
     merged["PYTHONDONTWRITEBYTECODE"] = "1"
     merged = apply_ql_test_isolation(merged, _QL_ISO_DIR_R34)
@@ -319,7 +319,7 @@ class Round34ScriptsHardeningTests(unittest.TestCase):
                 )
                 cmd = (
                     f"source {shlex.quote(str(ROOT / 'scripts/release-repo-guard.sh'))} && "
-                    f"export FLUX_GIT_INDEX_LOCK_TIMEOUT_SECONDS=10 && "
+                    f"export FLUX_GIT_INDEX_LOCK_TIMEOUT=10 && "
                     f"exec {shlex.quote(sys.executable)} -B -c {shlex.quote(guard_py_driver)}"
                 )
                 proc = subprocess.Popen(
@@ -525,6 +525,9 @@ class Round34ScriptsHardeningTests(unittest.TestCase):
 
             # B-21: Verify formal manifest-bound finalizer fails closed when publish-release.sh lacks +x or checkpoint missing
             hb_src = (ROOT / "scripts/update-homebrew-cask.sh").read_text(encoding="utf-8")
+            wr_s = hb_src.index("write_homebrew_verified_receipt()")
+            wr_e = hb_src.index("PY_WRITE_HB_REC\n}", wr_s) + len("PY_WRITE_HB_REC\n}")
+            wr_block = hb_src[wr_s:wr_e]
             fn_s = hb_src.index("record_verified_homebrew_and_finalize_publisher()")
             fn_e = hb_src.index("    # B26-18: Resolve expected tree modes", fn_s)
             fin_block = hb_src[fn_s:fn_e]
@@ -546,6 +549,8 @@ class Round34ScriptsHardeningTests(unittest.TestCase):
                 f"HANDOFF_DMG_SHA256={json.dumps(dmg_sha)}\n"
                 f"RENDERED_TAP_SHA256={'3'*64}\nRENDERED_OFFICIAL_SHA256={'4'*64}\n"
                 "EXPECTED_TAP_REPO_LOWER=xykong/homebrew-tap\n"
+                + wr_block
+                + "\n"
                 + fin_block
                 + f"\nrecord_verified_homebrew_and_finalize_publisher {json.dumps(readme_oid)}\n",
                 encoding="utf-8",

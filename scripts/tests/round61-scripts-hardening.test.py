@@ -1036,18 +1036,24 @@ try {
     # B-F20, B-F21, B-F22 (P3): Docs accurately match manifest DMG, preview zoom logs, & Make stamp
     # ------------------------------------------------------------------
     def test_bf20_bf21_bf22_docs_accuracy_invariants(self):
-        # B-F20: Manual Homebrew guide hashes versioned manifest DMG verified against public download
+        # B-F20 & T-F05: Manual Homebrew guide hashes versioned manifest DMG verified against
+        # canonical public FluxMarkdown.dmg release asset URL (not FluxMarkdown-${VERSION}.dmg).
         hb_doc = (ROOT / "docs/release/HOMEBREW_SUBMISSION.md").read_text(encoding="utf-8")
         self.assertIn("release-manifest-v${VERSION}.json", hb_doc)
+        self.assertIn("/releases/download/v${VERSION}/FluxMarkdown.dmg", hb_doc)
+        self.assertNotIn("FluxMarkdown-${VERSION}.dmg", hb_doc)
         self.assertNotIn("SHA256=$(shasum -a 256 build/artifacts/FluxMarkdown.dmg", hb_doc)
 
-        # B-F21: ZOOM.md expected messages exist literally in PreviewViewController.swift!
+        # B-F21 & T-F34: ZOOM.md AND TESTING.md expected messages exist literally in PreviewViewController.swift!
         zoom_doc = (ROOT / "docs/features/ZOOM.md").read_text(encoding="utf-8")
+        testing_doc = (ROOT / "docs/testing/TESTING.md").read_text(encoding="utf-8")
         pvc_src = (ROOT / "Sources/MarkdownPreview/PreviewViewController.swift").read_text(encoding="utf-8")
         self.assertNotIn("performKeyEquivalent called", zoom_doc)
         self.assertNotIn("`handleKeyDownEvent`", zoom_doc)
+        self.assertNotIn("`handleKeyDownEvent`", testing_doc)
         for msg in ("Zoom In triggered", "Zoom Out triggered", "Reset Zoom triggered", "performKeyEquivalent handled the event"):
             self.assertIn(msg, zoom_doc)
+            self.assertIn(msg, testing_doc)
             self.assertIn(msg, pvc_src)
 
         # B-F22: BUILD_COMPATIBILITY.md and DEVELOPMENT.md document .dependencies-installed stamp!

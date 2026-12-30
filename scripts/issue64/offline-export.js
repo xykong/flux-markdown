@@ -14,7 +14,7 @@ assert(links.length===1,'Expected single offline reference link');
 const pythagoreanContainers=formulas.filter(node=>{
     const math=node.querySelector('mjx-assistive-mml math');
     if(!math)return false;
-    const isDisplay=node.getAttribute('display')==='true'||math.getAttribute('display')==='block';
+    const isDisplay=node.getAttribute?.('display')==='true'||math.getAttribute?.('display')==='block';
     if(!isDisplay)return false;
     const latex=(math.getAttribute('data-latex')||'').replace(/\s+/g,'');
     const text=(math.textContent||'').replace(/\s+/g,'');

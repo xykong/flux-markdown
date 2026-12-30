@@ -606,6 +606,7 @@ class Round10ScriptsHardeningTests(unittest.TestCase):
             )
             r = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--prune-only', '--max-items', '15', str(appcast)],
+                env=clean_git_env(),
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

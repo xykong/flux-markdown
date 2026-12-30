@@ -381,7 +381,7 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
 
             run_env = _clean_git_env({
                 'PATH': f'{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin',
-                'FLUX_REMOTE_BUILD_TIMEOUT': '30',
+                'RELEASE_REMOTE_BUILD_TIMEOUT_SECONDS': '30',
             })
             # B24-07: Launched gh returning 126 MUST preserve dispatch intent/token!
             r126 = subprocess.run(
@@ -527,7 +527,10 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
             r = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), '--prune-only', '--max-items', '1',
                  '--output-sha256-file', str(sha_out), str(ac)],
-                env={k: v for k, v in os.environ.items() if not k.startswith('APPCAST_')},
+                env={
+                    k: v for k, v in os.environ.items()
+                    if not k.startswith('APPCAST_') and not k.startswith('FLUX_TEST_APPCAST_')
+                },
                 capture_output=True, text=True,
             )
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -971,22 +974,45 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
                 lm_mod.validate_distinct_io_paths([inp], inp, tmp / 'bundle.json')
             lm_mod.validate_distinct_io_paths([inp], tmp / 'summary.json', tmp / 'bundle.json')
 
-    # MARK: - B24-41 & B24-45: Appcast digest isolation & bounded test-runner deadline
+    # MARK: - B24-41, B24-45 & R62 T-F01: Appcast digest & barrier env isolation across rounds
     def test_b24_41_and_45_appcast_env_isolation_and_bounded_runner(self):
         with tempfile.TemporaryDirectory(prefix='flux-b24-41-') as d:
             tmp = Path(d)
             outer_digest = tmp / 'outer.sha256'
+            absent_digest = tmp / 'absent.sha256'
+            barrier_ready = tmp / 'barrier-ready.sentinel'
             orig_bytes = (('b' * 64) + '\n').encode('utf-8')
+            orig_barrier = b'keep-barrier-sentinel\n'
             outer_digest.write_bytes(orig_bytes)
-            r = subprocess.run(
-                [sys.executable, str(ROOT / 'scripts/tests/round23-scripts-hardening.test.py'),
-                 'Round23ScriptsHardeningTests.test_b23_19_to_b23_26_sparkle_appcast_delete_and_homebrew'],
-                cwd=ROOT,
-                env={**os.environ, 'APPCAST_DIGEST_OUT': str(outer_digest)},
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertEqual(outer_digest.read_bytes(), orig_bytes, 'Outer APPCAST_DIGEST_OUT receipt must remain untouched!')
+            barrier_ready.write_bytes(orig_barrier)
+            targets = [
+                ('scripts/tests/round23-scripts-hardening.test.py', 'Round23ScriptsHardeningTests.test_b23_19_to_b23_26_sparkle_appcast_delete_and_homebrew'),
+                ('scripts/tests/round10-scripts-hardening.test.py', 'Round10ScriptsHardeningTests.test_b10_28_appcast_pruning_ignores_commented_item_examples'),
+                ('scripts/tests/round13-scripts-hardening.test.py', 'Round13ScriptsHardeningTests.test_b13_18_19_21_22_23_42_artifacts_appcast_notes_and_homebrew'),
+                ('scripts/tests/round26-scripts-hardening.test.py', 'Round26ScriptsHardeningTests.test_b26_14_and_15_appcast_namespaces_and_receipt_fallback'),
+                ('scripts/tests/round27-scripts-hardening.test.py', 'Round27ScriptsHardeningTests.test_b27_18_and_41_write_appcast_single_channel_and_anchored_slots'),
+            ]
+            for rel_script, test_id in targets:
+                for digest_path, existed in ((outer_digest, True), (absent_digest, False)):
+                    env = {
+                        **os.environ,
+                        'APPCAST_DIGEST_OUT': str(digest_path),
+                        'FLUX_TEST_APPCAST_BARRIER_OP': 'prune',
+                        'FLUX_TEST_APPCAST_BARRIER_READY_FILE': str(barrier_ready),
+                    }
+                    env.pop('APPCAST_RECEIPT_SNAPSHOT_JSON', None)
+                    r = subprocess.run(
+                        [sys.executable, '-B', str(ROOT / rel_script), test_id],
+                        cwd=ROOT,
+                        env=env,
+                        capture_output=True, text=True, timeout=45,
+                    )
+                    self.assertEqual(r.returncode, 0, f'{test_id} failed: {r.stdout}\n{r.stderr}')
+                    if existed:
+                        self.assertEqual(outer_digest.read_bytes(), orig_bytes, f'{test_id} mutated outer APPCAST_DIGEST_OUT!')
+                    else:
+                        self.assertFalse(absent_digest.exists(), f'{test_id} created absent APPCAST_DIGEST_OUT!')
+                    self.assertEqual(barrier_ready.read_bytes(), orig_barrier, f'{test_id} mutated outer FLUX_TEST_APPCAST_BARRIER_READY_FILE!')
 
 
 if __name__ == '__main__':

@@ -1,6 +1,21 @@
+import AppKit
 import Darwin
 import Foundation
 import XCTest
+
+extension XCTestCase {
+    /// T-F24: Allocates a uniquely named disposable pasteboard and unconditionally registers
+    /// `releaseGlobally()` on XCTest teardown (covering throws and early returns).
+    func makeDisposablePasteboard(prefix: String, onRelease: (() -> Void)? = nil) -> NSPasteboard {
+        let board = NSPasteboard(name: NSPasteboard.Name("\(prefix)-\(UUID().uuidString)"))
+        board.clearContents()
+        addTeardownBlock {
+            board.releaseGlobally()
+            onRelease?()
+        }
+        return board
+    }
+}
 
 /// Shared test isolation guard that replaces EVERY global preference, language,
 /// update-diagnostics, Quick Look, magnification, and attachment directory provider
@@ -262,6 +277,7 @@ internal struct BoundedWaitOutcome {
     let unresolvedOwnership: Bool
     let leaderReaped: Bool
     let statusUnavailable: Bool
+    let abortedByCaller: Bool
 
     init(
         terminationStatus: Int32,
@@ -269,7 +285,8 @@ internal struct BoundedWaitOutcome {
         killedSurvivingDescendants: Bool,
         unresolvedOwnership: Bool,
         leaderReaped: Bool,
-        statusUnavailable: Bool = false
+        statusUnavailable: Bool = false,
+        abortedByCaller: Bool = false
     ) {
         self.terminationStatus = terminationStatus
         self.timedOut = timedOut
@@ -277,6 +294,7 @@ internal struct BoundedWaitOutcome {
         self.unresolvedOwnership = unresolvedOwnership
         self.leaderReaped = leaderReaped
         self.statusUnavailable = statusUnavailable
+        self.abortedByCaller = abortedByCaller
     }
 }
 
@@ -318,7 +336,10 @@ internal func evaluateBoundedSubprocessWaitDetailed(
     pollLeader: () -> LeaderPollResult,
     isGroupAlive: () -> Bool,
     sendTerm: () -> Void,
-    sendKill: () -> Void
+    sendKill: () -> Void,
+    pollInterval: TimeInterval = 0.01,
+    beforePoll: ((UInt64) -> Bool)? = nil,
+    onTermKillPoll: ((UInt64) -> Void)? = nil
 ) -> BoundedWaitOutcome {
     var leaderReaped = false
     var statusObtained = false
@@ -327,6 +348,7 @@ internal func evaluateBoundedSubprocessWaitDetailed(
     var timedOut = false
     var killedSurvivingDescendants = false
     var unresolvedOwnership = false
+    var abortedByCaller = false
 
     func checkLeader() -> Bool {
         if leaderReaped { return true }
@@ -347,6 +369,10 @@ internal func evaluateBoundedSubprocessWaitDetailed(
     }
 
     while true {
+        if let beforePoll, beforePoll(mainDeadline) {
+            abortedByCaller = true
+            break
+        }
         if checkLeader() {
             if nowNanos() > mainDeadline {
                 timedOut = true
@@ -357,35 +383,47 @@ internal func evaluateBoundedSubprocessWaitDetailed(
             timedOut = true
             break
         }
-        sleepSeconds(0.01)
+        sleepSeconds(pollInterval)
     }
 
-    // B31-21: Cap natural descendant drain strictly at the remaining mainDeadline (never grant a
-    // fresh post-deadline grace window) and recheck deadline expiry after natural exit.
-    if leaderReaped && !timedOut && isGroupAlive() {
+    // B31-21 & T-F16: Single shared natural-drain, deadline-expiry, and group-quiescence
+    // coordinator used directly by both `runBoundedSubprocess` and deterministic clock tests.
+    if !abortedByCaller && leaderReaped && !timedOut && isGroupAlive() {
         let rawGrace = monotonicDeadlineNanos(after: 0.02, from: nowNanos())
         let exitTeardownGrace = min(rawGrace, mainDeadline)
         while isGroupAlive() && nowNanos() < exitTeardownGrace {
+            if let beforePoll, beforePoll(exitTeardownGrace) {
+                abortedByCaller = true
+                break
+            }
             sleepSeconds(0.005)
         }
         let afterDrain = nowNanos()
-        if afterDrain > mainDeadline || (isGroupAlive() && afterDrain >= mainDeadline) {
-            timedOut = true
-        } else if isGroupAlive() {
-            killedSurvivingDescendants = true
+        if !abortedByCaller {
+            if afterDrain > mainDeadline || (isGroupAlive() && afterDrain >= mainDeadline) {
+                timedOut = true
+            } else if isGroupAlive() {
+                killedSurvivingDescendants = true
+            }
         }
     }
 
-    if !leaderReaped || isGroupAlive() {
+    if abortedByCaller || !leaderReaped || isGroupAlive() {
         sendTerm()
         let termDeadline = monotonicDeadlineNanos(after: max(0.05, termGrace), from: nowNanos())
         while (!checkLeader() || isGroupAlive()) && nowNanos() < termDeadline {
+            if !abortedByCaller {
+                onTermKillPoll?(termDeadline)
+            }
             sleepSeconds(0.01)
         }
         if !leaderReaped || isGroupAlive() {
             sendKill()
             let killDeadline = monotonicDeadlineNanos(after: max(0.05, killGrace), from: nowNanos())
             while (!checkLeader() || isGroupAlive()) && nowNanos() < killDeadline {
+                if !abortedByCaller {
+                    onTermKillPoll?(killDeadline)
+                }
                 sleepSeconds(0.01)
             }
         }
@@ -401,7 +439,19 @@ internal func evaluateBoundedSubprocessWaitDetailed(
             killedSurvivingDescendants: killedSurvivingDescendants,
             unresolvedOwnership: true,
             leaderReaped: leaderReaped,
-            statusUnavailable: statusUnavailable
+            statusUnavailable: statusUnavailable,
+            abortedByCaller: abortedByCaller
+        )
+    }
+    if abortedByCaller {
+        return BoundedWaitOutcome(
+            terminationStatus: 2,
+            timedOut: false,
+            killedSurvivingDescendants: killedSurvivingDescendants,
+            unresolvedOwnership: false,
+            leaderReaped: leaderReaped,
+            statusUnavailable: statusUnavailable,
+            abortedByCaller: true
         )
     }
     if timedOut {
@@ -411,7 +461,8 @@ internal func evaluateBoundedSubprocessWaitDetailed(
             killedSurvivingDescendants: killedSurvivingDescendants,
             unresolvedOwnership: false,
             leaderReaped: leaderReaped,
-            statusUnavailable: statusUnavailable
+            statusUnavailable: statusUnavailable,
+            abortedByCaller: false
         )
     }
     // B25-45: If the child's wait status was lost (e.g., ECHILD), NEVER decode default 0 as exit 0!
@@ -422,7 +473,8 @@ internal func evaluateBoundedSubprocessWaitDetailed(
             killedSurvivingDescendants: killedSurvivingDescendants,
             unresolvedOwnership: false,
             leaderReaped: leaderReaped,
-            statusUnavailable: true
+            statusUnavailable: true,
+            abortedByCaller: false
         )
     }
     let exitCode: Int32 = decodeWaitStatus(rawStatus)
@@ -432,7 +484,8 @@ internal func evaluateBoundedSubprocessWaitDetailed(
         killedSurvivingDescendants: killedSurvivingDescendants,
         unresolvedOwnership: false,
         leaderReaped: leaderReaped,
-        statusUnavailable: false
+        statusUnavailable: false,
+        abortedByCaller: false
     )
 }
 
@@ -698,97 +751,37 @@ func runBoundedSubprocess(
         drainFD(&errPipe[0], into: &errData, limit: maxStderrBytes, overflowFlag: &stderrOverflow, label: "stderr", deadline: deadline)
     }
 
-    var leaderReaped = false
-    var statusObtained = false
-    var statusUnavailable = false
-    var rawStatus: Int32 = 0
-    var timedOut = false
-    var killedSurvivingDescendants = false
-    var unresolvedOwnership = false
-    var abortedForOutputOverflow = false
-
-    func checkLeader() -> Bool {
-        if leaderReaped { return true }
-        switch pollLeaderReaped(childPid) {
-        case .running:
-            return false
-        case .exited(let st):
-            rawStatus = st
-            leaderReaped = true
-            statusObtained = true
-            return true
-        case .statusUnavailable:
-            leaderReaped = true
-            statusObtained = false
-            statusUnavailable = true
-            return true
-        }
-    }
-
-    while true {
-        drainPipes(deadline: mainDeadline)
-        if stdoutOverflow || stderrOverflow {
-            abortedForOutputOverflow = true
-            closePipeEnd(&outPipe[0])
-            closePipeEnd(&errPipe[0])
-            break
-        }
-        if checkLeader() {
-            if DispatchTime.now().uptimeNanoseconds > mainDeadline {
-                timedOut = true
-            }
-            break
-        }
-        if DispatchTime.now().uptimeNanoseconds >= mainDeadline {
-            timedOut = true
-            break
-        }
-        Thread.sleep(forTimeInterval: 0.005)
-    }
-
-    if !abortedForOutputOverflow && leaderReaped && !timedOut && processGroupIsAlive(childPid) {
-        let rawGrace = monotonicDeadlineNanos(after: 0.02, from: DispatchTime.now().uptimeNanoseconds)
-        let exitTeardownGrace = min(rawGrace, mainDeadline)
-        while processGroupIsAlive(childPid) && DispatchTime.now().uptimeNanoseconds < exitTeardownGrace {
-            drainPipes(deadline: exitTeardownGrace)
+    // T-F16: Execute the SINGLE shared wait/drain/escalation/status coordinator directly!
+    let waitOutcome = evaluateBoundedSubprocessWaitDetailed(
+        mainDeadline: mainDeadline,
+        termGrace: termGrace,
+        killGrace: killGrace,
+        nowNanos: { DispatchTime.now().uptimeNanoseconds },
+        sleepSeconds: { Thread.sleep(forTimeInterval: $0) },
+        pollLeader: { pollLeaderReaped(childPid) },
+        isGroupAlive: { processGroupIsAlive(childPid) },
+        sendTerm: { _ = kill(-childPid, SIGTERM) },
+        sendKill: { _ = kill(-childPid, SIGKILL) },
+        pollInterval: 0.005,
+        beforePoll: { phaseDeadline in
+            drainPipes(deadline: phaseDeadline)
             if stdoutOverflow || stderrOverflow {
-                abortedForOutputOverflow = true
                 closePipeEnd(&outPipe[0])
                 closePipeEnd(&errPipe[0])
-                break
+                return true
             }
-            Thread.sleep(forTimeInterval: 0.005)
-        }
-        let afterDrain = DispatchTime.now().uptimeNanoseconds
-        if !abortedForOutputOverflow {
-            if afterDrain > mainDeadline || (processGroupIsAlive(childPid) && afterDrain >= mainDeadline) {
-                timedOut = true
-            } else if processGroupIsAlive(childPid) {
-                killedSurvivingDescendants = true
+            return false
+        },
+        onTermKillPoll: { phaseDeadline in
+            drainPipes(deadline: phaseDeadline)
+            if stdoutOverflow || stderrOverflow {
+                closePipeEnd(&outPipe[0])
+                closePipeEnd(&errPipe[0])
             }
         }
-    }
+    )
 
-    if abortedForOutputOverflow || !leaderReaped || processGroupIsAlive(childPid) {
-        _ = kill(-childPid, SIGTERM)
-        let termDeadline = monotonicDeadlineNanos(after: max(0.05, termGrace), from: DispatchTime.now().uptimeNanoseconds)
-        while (!checkLeader() || processGroupIsAlive(childPid)) && DispatchTime.now().uptimeNanoseconds < termDeadline {
-            if !abortedForOutputOverflow { drainPipes(deadline: termDeadline) }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-        if !leaderReaped || processGroupIsAlive(childPid) {
-            _ = kill(-childPid, SIGKILL)
-            let killDeadline = monotonicDeadlineNanos(after: max(0.05, killGrace), from: DispatchTime.now().uptimeNanoseconds)
-            while (!checkLeader() || processGroupIsAlive(childPid)) && DispatchTime.now().uptimeNanoseconds < killDeadline {
-                if !abortedForOutputOverflow { drainPipes(deadline: killDeadline) }
-                Thread.sleep(forTimeInterval: 0.01)
-            }
-        }
-        if !leaderReaped || processGroupIsAlive(childPid) {
-            unresolvedOwnership = true
-        }
-    }
-
+    var abortedForOutputOverflow = waitOutcome.abortedByCaller || stdoutOverflow || stderrOverflow
     if !abortedForOutputOverflow {
         let finalDrainDeadline = monotonicDeadlineNanos(after: 0.25, from: DispatchTime.now().uptimeNanoseconds)
         while (outPipe[0] >= 0 || errPipe[0] >= 0) && DispatchTime.now().uptimeNanoseconds < finalDrainDeadline {
@@ -807,7 +800,7 @@ func runBoundedSubprocess(
         }
     }
 
-    if unresolvedOwnership {
+    if waitOutcome.unresolvedOwnership {
         preserveTmpDir = true
         try? outData.write(to: tmpDir.appendingPathComponent("stdout.bin"))
         try? errData.write(to: tmpDir.appendingPathComponent("stderr.bin"))
@@ -815,90 +808,56 @@ func runBoundedSubprocess(
             "executable": executable,
             "pid": Int(childPid),
             "pgid": Int(childPid),
-            "timedOut": timedOut,
-            "leaderReaped": leaderReaped,
+            "timedOut": waitOutcome.timedOut,
+            "leaderReaped": waitOutcome.leaderReaped,
             "groupAlive": processGroupIsAlive(childPid),
         ]
         if let jsonData = try? JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]) {
             try? jsonData.write(to: tmpDir.appendingPathComponent("unresolved-ownership.json"))
         }
         return BoundedSubprocessResult(
-            terminationStatus: 125,
-            timedOut: timedOut,
+            terminationStatus: waitOutcome.terminationStatus,
+            timedOut: waitOutcome.timedOut,
             stdout: outData,
             stderr: errData,
-            killedSurvivingDescendants: killedSurvivingDescendants,
+            killedSurvivingDescendants: waitOutcome.killedSurvivingDescendants,
             unresolvedOwnership: true,
             preservedEvidenceDirectory: tmpDir,
-            leaderReaped: leaderReaped,
-            statusUnavailable: statusUnavailable,
+            leaderReaped: waitOutcome.leaderReaped,
+            statusUnavailable: waitOutcome.statusUnavailable,
             stdoutExceededLimit: stdoutOverflow,
             stderrExceededLimit: stderrOverflow,
             outputReadError: readErrorMsg
         )
     }
 
-    if stdoutOverflow || stderrOverflow {
+    if abortedForOutputOverflow || stdoutOverflow || stderrOverflow {
         return BoundedSubprocessResult(
             terminationStatus: 2,
             timedOut: false,
             stdout: outData,
             stderr: errData,
-            killedSurvivingDescendants: killedSurvivingDescendants,
+            killedSurvivingDescendants: waitOutcome.killedSurvivingDescendants,
             unresolvedOwnership: false,
             preservedEvidenceDirectory: nil,
-            leaderReaped: leaderReaped,
-            statusUnavailable: statusUnavailable,
+            leaderReaped: waitOutcome.leaderReaped,
+            statusUnavailable: waitOutcome.statusUnavailable,
             stdoutExceededLimit: stdoutOverflow,
             stderrExceededLimit: stderrOverflow,
             outputReadError: readErrorMsg
         )
     }
 
-    if timedOut {
-        return BoundedSubprocessResult(
-            terminationStatus: 124,
-            timedOut: true,
-            stdout: outData,
-            stderr: errData,
-            killedSurvivingDescendants: killedSurvivingDescendants,
-            unresolvedOwnership: false,
-            preservedEvidenceDirectory: nil,
-            leaderReaped: leaderReaped,
-            statusUnavailable: statusUnavailable,
-            stdoutExceededLimit: false,
-            stderrExceededLimit: false,
-            outputReadError: readErrorMsg
-        )
-    }
-
-    if statusUnavailable || !statusObtained {
-        return BoundedSubprocessResult(
-            terminationStatus: 125,
-            timedOut: false,
-            stdout: outData,
-            stderr: errData,
-            killedSurvivingDescendants: killedSurvivingDescendants,
-            unresolvedOwnership: false,
-            preservedEvidenceDirectory: nil,
-            leaderReaped: leaderReaped,
-            statusUnavailable: true,
-            stdoutExceededLimit: false,
-            stderrExceededLimit: false,
-            outputReadError: readErrorMsg
-        )
-    }
-
     return BoundedSubprocessResult(
-        terminationStatus: decodeWaitStatus(rawStatus),
-        timedOut: false,
+        terminationStatus: waitOutcome.terminationStatus,
+        timedOut: waitOutcome.timedOut,
         stdout: outData,
         stderr: errData,
-        killedSurvivingDescendants: killedSurvivingDescendants,
+        killedSurvivingDescendants: waitOutcome.killedSurvivingDescendants,
         unresolvedOwnership: false,
         preservedEvidenceDirectory: nil,
-        leaderReaped: leaderReaped,
-        statusUnavailable: false,
+        leaderReaped: waitOutcome.leaderReaped,
+        statusUnavailable: waitOutcome.statusUnavailable,
         stdoutExceededLimit: false,
         stderrExceededLimit: false,
         outputReadError: readErrorMsg

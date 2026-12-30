@@ -58,13 +58,15 @@ class Round57ScriptsHardeningTests(unittest.TestCase):
                 events.append(("link", Path(dst).name))
                 return orig_link(src, dst)
 
+            from unittest import mock as _mock
             mod._fsync_dir = spy_fsync_dir
             mod.os.link = spy_link
             try:
                 # 1. Darwin RENAME_SWAP appcast publication: MUST fsync parent dir AFTER new bytes are live!
                 events.clear()
-                os.environ.pop("FLUX_TEST_DISABLE_RENAME_SWAP", None)
-                mod._atomic_publish_checked_appcast(appcast, new_xml, prior_xml)
+                env_no_disable = {k: v for k, v in os.environ.items() if k != "FLUX_TEST_DISABLE_RENAME_SWAP"}
+                with _mock.patch.dict(os.environ, env_no_disable, clear=True):
+                    mod._atomic_publish_checked_appcast(appcast, new_xml, prior_xml)
                 dir_syncs = [e for e in events if e[0] == "fsync_dir"]
                 self.assertEqual(len(dir_syncs), 1, f"Expected 1 post-swap dir fsync, got {events}")
                 self.assertEqual(dir_syncs[-1][2], new_xml.encode("utf-8"), "Dir fsync must occur AFTER new appcast is live")
@@ -73,11 +75,8 @@ class Round57ScriptsHardeningTests(unittest.TestCase):
                 events.clear()
                 prior2 = appcast.read_bytes()
                 new_xml_2 = "<rss><channel><title>fallback</title></channel></rss>\n"
-                os.environ["FLUX_TEST_DISABLE_RENAME_SWAP"] = "1"
-                try:
+                with _mock.patch.dict(os.environ, {"FLUX_TEST_DISABLE_RENAME_SWAP": "1"}, clear=False):
                     mod._atomic_publish_checked_appcast(appcast, new_xml_2, prior2)
-                finally:
-                    os.environ.pop("FLUX_TEST_DISABLE_RENAME_SWAP", None)
                 dir_syncs = [e for e in events if e[0] == "fsync_dir"]
                 self.assertEqual(len(dir_syncs), 2, f"Expected 2 dir fsyncs (displace + final link), got {events}")
                 self.assertIsNone(dir_syncs[0][2], "First dir fsync follows displacement rename")
@@ -102,33 +101,33 @@ class Round57ScriptsHardeningTests(unittest.TestCase):
             try:
                 # 3a. Absent receipt -> os.link followed by post-placement dir fsync!
                 receipt_events.clear()
-                mod._atomic_publish_checked_digest(receipt, sha1, {"existed": False, "dev_ino": None, "bytes": b""})
+                env_no_disable = {k: v for k, v in os.environ.items() if k != "FLUX_TEST_DISABLE_RENAME_SWAP"}
+                with _mock.patch.dict(os.environ, env_no_disable, clear=True):
+                    mod._atomic_publish_checked_digest(receipt, sha1, {"existed": False, "dev_ino": None, "bytes": b""})
                 self.assertEqual(len(receipt_events), 1)
                 self.assertEqual(receipt_events[-1][2], (sha1 + "\n").encode("utf-8"))
 
                 # 3b. Existing receipt (Darwin RENAME_SWAP) -> post-swap dir fsync with sha2 live!
                 receipt_events.clear()
                 st1 = os.lstat(receipt)
-                mod._atomic_publish_checked_digest(
-                    receipt,
-                    sha2,
-                    {"existed": True, "dev_ino": (st1.st_dev, st1.st_ino), "bytes": (sha1 + "\n").encode("utf-8")},
-                )
+                with _mock.patch.dict(os.environ, env_no_disable, clear=True):
+                    mod._atomic_publish_checked_digest(
+                        receipt,
+                        sha2,
+                        {"existed": True, "dev_ino": (st1.st_dev, st1.st_ino), "bytes": (sha1 + "\n").encode("utf-8")},
+                    )
                 self.assertEqual(len(receipt_events), 1)
                 self.assertEqual(receipt_events[-1][2], (sha2 + "\n").encode("utf-8"))
 
                 # 3c. Existing receipt (fallback) -> post-link dir fsync with sha3 live!
                 receipt_events.clear()
                 st2 = os.lstat(receipt)
-                os.environ["FLUX_TEST_DISABLE_RENAME_SWAP"] = "1"
-                try:
+                with _mock.patch.dict(os.environ, {"FLUX_TEST_DISABLE_RENAME_SWAP": "1"}, clear=False):
                     mod._atomic_publish_checked_digest(
                         receipt,
                         sha3,
                         {"existed": True, "dev_ino": (st2.st_dev, st2.st_ino), "bytes": (sha2 + "\n").encode("utf-8")},
                     )
-                finally:
-                    os.environ.pop("FLUX_TEST_DISABLE_RENAME_SWAP", None)
                 self.assertGreaterEqual(len(receipt_events), 3)
                 self.assertEqual(receipt_events[-1][2], (sha3 + "\n").encode("utf-8"), "Final dir fsync must happen AFTER fallback receipt os.link")
 
@@ -144,16 +143,13 @@ class Round57ScriptsHardeningTests(unittest.TestCase):
                     return orig_fsync_dir(dir_path)
 
                 mod._fsync_dir = fail_final_fsync
-                os.environ["FLUX_TEST_DISABLE_RENAME_SWAP"] = "1"
-                try:
+                with _mock.patch.dict(os.environ, {"FLUX_TEST_DISABLE_RENAME_SWAP": "1"}, clear=False):
                     with self.assertRaises(OSError):
                         mod._atomic_publish_checked_digest(
                             receipt,
                             sha4,
                             {"existed": True, "dev_ino": (st3.st_dev, st3.st_ino), "bytes": (sha3 + "\n").encode("utf-8")},
                         )
-                finally:
-                    os.environ.pop("FLUX_TEST_DISABLE_RENAME_SWAP", None)
                 self.assertTrue(mod._receipt_recovery_path(receipt).is_file(), "Recovery mapping must remain intact when final dir fsync fails")
             finally:
                 mod._fsync_dir = orig_fsync_dir

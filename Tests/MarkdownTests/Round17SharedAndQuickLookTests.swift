@@ -549,7 +549,7 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
     func testQ17_07_OlderDiagramFailureDoesNotReplaceNewerDiagramCopyPNGAction() {
         let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
         let webView = WKWebView(frame: hostView.bounds)
-        let pb = NSPasteboard(name: NSPasteboard.Name("com.flux.r17.q17-07.\(UUID().uuidString)"))
+        let pb = makeDisposablePasteboard(prefix: "com.flux.r17.q17-07")
         let service = DiagramExportService()
         var rasterizedSVGs: [String] = []
         service.rasterizeOverride = { svg, completion in

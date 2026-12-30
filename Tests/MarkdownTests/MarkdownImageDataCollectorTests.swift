@@ -615,13 +615,80 @@ extension MarkdownImageDataCollectorTests {
     }
 
     func testCLIExporterAuthorizesDocumentFolderAbsoluteImagesAndHostLimits() throws {
-        var root = URL(fileURLWithPath: #filePath)
-        while root.path != "/" && !FileManager.default.fileExists(atPath: root.appendingPathComponent("project.yml").path) {
-            root.deleteLastPathComponent()
+        // T-F20: Exercise CLIExporter's ACTUAL shared image-analysis and scheme-handler setup
+        // entry points against a sibling absolute image, an outside absolute image, an inline SVG,
+        // and 33 small relative PNGs (exceeding Quick Look's 32-image limit).
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-cli-img-tf20-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let docDir = tempRoot.appendingPathComponent("doc", isDirectory: true)
+        let outsideDir = tempRoot.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: docDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+        let tinyPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00])
+        let siblingAbs = docDir.appendingPathComponent("sibling-abs.png")
+        let outsideAbs = outsideDir.appendingPathComponent("outside-abs.png")
+        let inlineSVG = docDir.appendingPathComponent("inline.svg")
+        try tinyPNG.write(to: siblingAbs)
+        try tinyPNG.write(to: outsideAbs)
+        try Data("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"></svg>".utf8).write(to: inlineSVG)
+
+        var relativePNGs: [URL] = []
+        for i in 1...33 {
+            let url = docDir.appendingPathComponent(String(format: "shot-%02d.png", i))
+            try tinyPNG.write(to: url)
+            relativePNGs.append(url)
         }
-        let cliSource = try String(contentsOf: root.appendingPathComponent("Sources/Markdown/CLIExporter.swift"), encoding: .utf8)
-        XCTAssertTrue(cliSource.contains("absoluteImageFolders:"), "CLIExporter must authorize absolute images inside the input document's folder")
-        XCTAssertTrue(cliSource.contains(".hostApp"), "CLIExporter must use hostApp streaming image limits")
+
+        let docURL = docDir.appendingPathComponent("report.md")
+        var lines: [String] = [
+            "![sib](\(siblingAbs.path))",
+            "![out](\(outsideAbs.path))",
+            "![svg](inline.svg)",
+        ]
+        for i in 1...33 {
+            lines.append(String(format: "![s%02d](shot-%02d.png)", i, i))
+        }
+        let markdown = lines.joined(separator: "\n")
+        try Data(markdown.utf8).write(to: docURL)
+
+        let analysis = try XCTUnwrap(CLIExporter.analyzeImagesForExport(fileURL: docURL, content: markdown))
+        let handler = CLIExporter.makeConfiguredLocalSchemeHandler(analysis: analysis, inputURL: docURL)
+
+        XCTAssertEqual(handler.limits, .hostApp, "T-F20: CLIExporter handler must use .hostApp limits")
+
+        let canonicalSibling = siblingAbs.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalOutside = outsideAbs.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalSVG = inlineSVG.resolvingSymlinksInPath().standardizedFileURL
+        let canonical33rd = relativePNGs[32].resolvingSymlinksInPath().standardizedFileURL
+
+        XCTAssertTrue(analysis.allowedFileURLs.contains(canonicalSibling),
+                      "T-F20: CLIExporter must authorize absolute images inside the input document's folder")
+        XCTAssertTrue(handler.allowedFileURLs.contains(canonicalSibling),
+                      "T-F20: LocalSchemeHandler must receive the authorized sibling absolute image")
+        XCTAssertFalse(analysis.allowedFileURLs.contains(canonicalOutside),
+                       "T-F20: CLIExporter must deny absolute images outside the input document's folder")
+        XCTAssertFalse(handler.allowedFileURLs.contains(canonicalOutside),
+                       "T-F20: LocalSchemeHandler must not authorize outside absolute images")
+        XCTAssertTrue(analysis.allowedFileURLs.contains(canonical33rd),
+                      "T-F20: CLIExporter must use .hostApp limit (>32 images) so the 33rd eligible image is authorized")
+        XCTAssertTrue(handler.allowedFileURLs.contains(canonical33rd))
+        XCTAssertEqual(analysis.allowedFileURLs.count, 35,
+                       "Expected 1 sibling absolute PNG + 1 SVG + 33 relative PNGs = 35 authorized files")
+        XCTAssertTrue(analysis.allowedFileURLs.contains(canonicalSVG))
+        XCTAssertNotNil(analysis.inlinePayload.resolvedDataURL(for: "inline.svg"),
+                        "Eligible SVG should be inlined by CLIExporter")
+        XCTAssertNil(analysis.inlinePayload.resolvedDataURL(for: siblingAbs.path),
+                     "Raster PNG should stream via local-md:// rather than inline Base64 in CLIExporter")
+
+        // TSV documents skip Markdown image collection and authorize zero local image URLs.
+        let tsvURL = docDir.appendingPathComponent("data.tsv")
+        let tsvAnalysis = CLIExporter.analyzeImagesForExport(fileURL: tsvURL, content: "a\tb\n1\t2\n")
+        XCTAssertNil(tsvAnalysis)
+        let tsvHandler = CLIExporter.makeConfiguredLocalSchemeHandler(analysis: tsvAnalysis, inputURL: tsvURL)
+        XCTAssertEqual(tsvHandler.limits, .hostApp)
+        XCTAssertTrue(tsvHandler.allowedFileURLs.isEmpty)
     }
 
     // MARK: - Wave 1 Regressions (I1, I2, I3, I5, I6, I7, I8, F9, F11)

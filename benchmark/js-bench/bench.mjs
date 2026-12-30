@@ -211,9 +211,14 @@ export function parseFixtureFilterArg(argv) {
   return trimmed;
 }
 
-const isDirectEntrypoint = Boolean(
-  process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
-);
+const isDirectEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]));
+  } catch {
+    return import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+  }
+})();
 const args = isDirectEntrypoint ? process.argv.slice(2) : [];
 const parseCliOrExit = (fn) => {
   try {
@@ -1770,7 +1775,7 @@ async function main() {
   console.log(`     ${latestPath} (latest)`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isDirectEntrypoint) {
   main().catch(err => {
     console.error('Benchmark failed:', err);
     process.exit(1);

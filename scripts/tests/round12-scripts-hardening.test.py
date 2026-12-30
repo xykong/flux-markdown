@@ -542,7 +542,7 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(r_dir.returncode, 2, r_dir.stdout + r_dir.stderr)
-            self.assertIn('not an existing directory', r_dir.stderr)
+            self.assertIn('not a symlink or existing directory', r_dir.stderr)
 
         # 2. B12-16: verify-release-entitlements.sh rejects packaged LSMinimumSystemVersion=12.0 even if binaries are valid
         with tempfile.TemporaryDirectory(prefix='flux-b12-16-') as d:
@@ -819,11 +819,9 @@ assert.ok(ext.notesMarkdown.includes('line1\n\n\nline2'), 'Interior blank lines 
             self.assertEqual(validated['candidateProvenance'], 'verified-build-record:my%20build%20record.provenance.json')
             # Negative control: mismatched digest must be rejected by producer (candidateCommit=None) & packet validator!
             ns_bad = dict(ns_prod, executable_sha='d' * 64)
-            os.environ['FLUX_CANDIDATE_PROVENANCE_JSON'] = str(prov_file)
-            try:
+            from unittest import mock as _mock
+            with _mock.patch.dict(os.environ, {'FLUX_CANDIDATE_PROVENANCE_JSON': str(prov_file)}, clear=False):
                 exec(m_prod.group(0), ns_bad)
-            finally:
-                os.environ.pop('FLUX_CANDIDATE_PROVENANCE_JSON', None)
             self.assertIsNone(ns_bad['candidate_commit'])
             with self.assertRaises(ValueError):
                 pkt_mod.validate_export_evidence(ev, 'e' * 64)

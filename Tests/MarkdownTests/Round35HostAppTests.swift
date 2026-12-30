@@ -270,31 +270,89 @@ final class Round35HostAppTests: XCTestCase {
         let floodOut = try extractZIPEntryBytes(from: validZIP, entry: "diagnostics.txt", executable: floodStub.path, timeout: 5.0)
         XCTAssertEqual(floodOut, Data("OK-AFTER-STDERR".utf8))
 
-        // 4. R43 F-16: Silent stalled extractor must fail promptly at deadline and clean up!
+        // 4. R43 F-16 & T-F17: Silent stalled extractor must prove it started, fail with exact
+        // ZIPExtract code 124 at deadline, and clean up!
+        let stallStartedFile = isolation.rootDirectory.appendingPathComponent("stall.started")
         let stallStub = isolation.rootDirectory.appendingPathComponent("stub-stall.sh")
-        try "#!/bin/sh\nsleep 30\n".write(to: stallStub, atomically: true, encoding: .utf8)
+        try """
+        #!/bin/sh
+        printf "started\\n" > "\(stallStartedFile.path).tmp"
+        mv "\(stallStartedFile.path).tmp" "\(stallStartedFile.path)"
+        exec /bin/sleep 30
+        """.write(to: stallStub, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stallStub.path)
         let t0 = Date()
-        XCTAssertThrowsError(try extractZIPEntryBytes(from: validZIP, entry: "diagnostics.txt", executable: stallStub.path, timeout: 0.25))
+        var stallError: NSError?
+        XCTAssertThrowsError(try extractZIPEntryBytes(from: validZIP, entry: "diagnostics.txt", executable: stallStub.path, timeout: 0.25)) { err in
+            stallError = err as NSError
+        }
         XCTAssertLessThan(Date().timeIntervalSince(t0), 4.0, "R43 F-16: Silent stalled extractor must time out promptly")
+        let unwrappedStallErr = try XCTUnwrap(stallError)
+        XCTAssertEqual(unwrappedStallErr.domain, "ZIPExtract")
+        XCTAssertEqual(unwrappedStallErr.code, 124, "T-F17: Stalled extractor must throw ZIPExtract timeout code 124")
+        let stallMarker = try String(contentsOf: stallStartedFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(stallMarker, "started", "T-F17: Stall stub must prove it started before timeout")
 
-        // 5. R43 F-16: Leader exiting 0 while a descendant holds stdout open must be cleaned up and rejected!
+        // 5. R43 F-16 & T-F17: Leader exiting 0 while a descendant holds stdout open must prove
+        // forced descendant cleanup, reaped leader, available status, no unresolved group, exact
+        // ZIPExtract code 126, AND verified ESRCH death of the recorded descendant PID!
         let childPidFile = isolation.rootDirectory.appendingPathComponent("descendant.pid")
         let leakStub = isolation.rootDirectory.appendingPathComponent("stub-leak-descendant.sh")
         try """
         #!/bin/sh
         /bin/sleep 30 &
-        echo "$!" > "\(childPidFile.path)"
+        echo "$!" > "\(childPidFile.path).tmp"
+        mv "\(childPidFile.path).tmp" "\(childPidFile.path)"
         printf "partial-ok"
         exit 0
         """.write(to: leakStub, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: leakStub.path)
+        let rawLeakResult = try runBoundedSubprocess(
+            executable: leakStub.path,
+            arguments: ["-p", validZIP.path, "diagnostics.txt"],
+            timeout: 1.0
+        )
+        XCTAssertTrue(rawLeakResult.killedSurvivingDescendants, "T-F17: Surviving descendant must trigger forced cleanup")
+        XCTAssertTrue(rawLeakResult.leaderReaped, "T-F17: Exiting leader must be reaped")
+        XCTAssertFalse(rawLeakResult.statusUnavailable, "T-F17: Leader exit status must remain available")
+        XCTAssertFalse(rawLeakResult.unresolvedOwnership, "T-F17: Cleanup must leave zero unresolved group ownership")
+        let rawPidStr = try String(contentsOf: childPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDpid = try XCTUnwrap(pid_t(rawPidStr), "T-F17: Descendant PID file must parse: \(rawPidStr)")
+        XCTAssertGreaterThan(rawDpid, 0)
+        errno = 0
+        XCTAssertNotEqual(kill(rawDpid, 0), 0, "T-F17: Surviving descendant must be dead after raw bounded cleanup")
+        XCTAssertEqual(errno, ESRCH, "T-F17: Dead descendant probe must confirm ESRCH")
+
+        try FileManager.default.removeItem(at: childPidFile)
+        var leakError: NSError?
         XCTAssertThrowsError(try extractZIPEntryBytes(from: validZIP, entry: "diagnostics.txt", executable: leakStub.path, timeout: 1.0),
-                             "R43 F-16: Lingering descendant holding streams open must fail extraction and be killed")
-        if let pidStr = try? String(contentsOf: childPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           let dpid = pid_t(pidStr), dpid > 0 {
-            XCTAssertNotEqual(kill(dpid, 0), 0, "R43 F-16: Surviving descendant must be confirmed dead after cleanup")
+                             "R43 F-16: Lingering descendant holding streams open must fail extraction and be killed") { err in
+            leakError = err as NSError
         }
+        let unwrappedLeakErr = try XCTUnwrap(leakError)
+        XCTAssertEqual(unwrappedLeakErr.domain, "ZIPExtract")
+        XCTAssertEqual(unwrappedLeakErr.code, 126, "T-F17: Surviving descendant cleanup must map to ZIPExtract code 126")
+        let pidStr = try String(contentsOf: childPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let dpid = try XCTUnwrap(pid_t(pidStr), "T-F17: Descendant PID file must exist and parse: \(pidStr)")
+        XCTAssertGreaterThan(dpid, 0)
+        errno = 0
+        XCTAssertNotEqual(kill(dpid, 0), 0, "R43 F-16: Surviving descendant must be confirmed dead after cleanup")
+        XCTAssertEqual(errno, ESRCH, "T-F17: Descendant probe must confirm ESRCH")
+
+        // 6. T-F17 negative control: An early nonzero-exit extractor that never writes a PID file
+        // MUST surface its exact exit code (7) and NOT satisfy timeout (124) or descendant (126) checks!
+        let earlyExitStub = isolation.rootDirectory.appendingPathComponent("stub-early-exit.sh")
+        try "#!/bin/sh\necho 'early-boom' >&2\nexit 7\n".write(to: earlyExitStub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: earlyExitStub.path)
+        var earlyError: NSError?
+        XCTAssertThrowsError(try extractZIPEntryBytes(from: validZIP, entry: "diagnostics.txt", executable: earlyExitStub.path, timeout: 1.0)) { err in
+            earlyError = err as NSError
+        }
+        let unwrappedEarlyErr = try XCTUnwrap(earlyError)
+        XCTAssertEqual(unwrappedEarlyErr.domain, "ZIPExtract")
+        XCTAssertEqual(unwrappedEarlyErr.code, 7, "T-F17: Early nonzero exit must report its real exit code 7, never 124/126")
+        XCTAssertNotEqual(unwrappedEarlyErr.code, 124)
+        XCTAssertNotEqual(unwrappedEarlyErr.code, 126)
     }
 
     // MARK: - H-02

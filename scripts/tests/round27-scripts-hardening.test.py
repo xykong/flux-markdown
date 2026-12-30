@@ -1012,14 +1012,20 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
             feed = tmp / 'appcast.xml'
             feed.write_text(two_channel_xml, encoding='utf-8')
             orig_bytes = feed.read_bytes()
-            with self.assertRaises(ValueError):
-                wai.prune_items(two_channel_xml, 1)
-            with self.assertRaises(ValueError):
-                wai.prune_file(feed, max_items=1)
-            with self.assertRaises(ValueError):
-                wai.write_item(feed, '1.3.3', make_item('1.3.3', '3'), max_items=10)
-            with self.assertRaises(ValueError):
-                wai.verify_baseline_diff(feed, feed, '1.2.2')
+            from unittest import mock as _mock
+            isolated_env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith('APPCAST_') and not k.startswith('FLUX_TEST_APPCAST_')
+            }
+            with _mock.patch.dict(os.environ, isolated_env, clear=True):
+                with self.assertRaises(ValueError):
+                    wai.prune_items(two_channel_xml, 1)
+                with self.assertRaises(ValueError):
+                    wai.prune_file(feed, max_items=1)
+                with self.assertRaises(ValueError):
+                    wai.write_item(feed, '1.3.3', make_item('1.3.3', '3'), max_items=10)
+                with self.assertRaises(ValueError):
+                    wai.verify_baseline_diff(feed, feed, '1.2.2')
             self.assertEqual(feed.read_bytes(), orig_bytes, 'B27-18: Multi-channel feed must remain unchanged')
 
         # B27-41: Moving <category>stable</category> or <!-- comment --> across retained items A and B fails!
@@ -1074,23 +1080,37 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
             # Positive control: legitimate insert + tail pruning succeeds!
             good_f = tmp / 'good.xml'
             good_f.write_text(base_xml, encoding='utf-8')
-            wai.write_item(good_f, '1.3.3', make_item('1.3.3', '3'), max_items=2)
-            wai.verify_baseline_diff(good_f, base_f, '1.3.3', max_items=2, require_target=True)
+            from unittest import mock as _mock
+            isolated_env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith('APPCAST_') and not k.startswith('FLUX_TEST_APPCAST_')
+            }
+            with _mock.patch.dict(os.environ, isolated_env, clear=True):
+                wai.write_item(good_f, '1.3.3', make_item('1.3.3', '3'), max_items=2)
+                wai.verify_baseline_diff(good_f, base_f, '1.3.3', max_items=2, require_target=True)
 
-    # MARK: - B27-17: generate-appcast.sh identical fast path refuses overwriting competing file created during prep
+    # MARK: - B27-17 & R62 T-F04: generate-appcast.sh identical fast path refuses overwriting competing file created during prep
     def test_b27_17_generate_appcast_identical_fast_path_preserves_competing_receipt(self):
         with tempfile.TemporaryDirectory(prefix='flux-b27-17-') as d:
             tmp = Path(d)
             dmg = tmp / 'FluxMarkdown.dmg'
             dmg.write_bytes(b'fake-dmg-content')
-            cl = tmp / 'CHANGELOG.md'
+            repo = tmp / 'repo'
+            repo.mkdir()
+            (repo / '.version').write_text('1.2.3\n', encoding='utf-8')
+            (repo / 'scripts').mkdir()
+            for fn in ('generate-appcast.sh', 'write-appcast-item.py', 'render-release-notes.cjs', 'release-repo-guard.sh'):
+                shutil.copy2(ROOT / 'scripts' / fn, repo / 'scripts' / fn)
+            (repo / 'web-renderer').mkdir()
+            os.symlink(ROOT / 'web-renderer/node_modules', repo / 'web-renderer/node_modules')
+            cl = repo / 'CHANGELOG.md'
             cl.write_text('## [1.2.3] - 2026-12-22\n\n- Fix test\n', encoding='utf-8')
             rendered_html = subprocess.check_output(
-                ['node', str(ROOT / 'scripts/render-release-notes.cjs'), str(cl), '1.2.3'],
+                ['node', str(repo / 'scripts/render-release-notes.cjs'), str(cl), '1.2.3'],
                 text=True,
             ).strip()
-            appcast = tmp / 'appcast.xml'
-            appcast.write_text(
+            appcast = repo / 'appcast.xml'
+            appcast_xml = (
                 '<?xml version="1.0" encoding="utf-8"?>\n'
                 '<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">\n'
                 '    <channel>\n'
@@ -1108,11 +1128,37 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
                 f'            <description><![CDATA[\n                {rendered_html}\n            ]]></description>\n'
                 '        </item>\n'
                 '    </channel>\n'
-                '</rss>\n',
+                '</rss>\n'
+            )
+            appcast.write_text(appcast_xml, encoding='utf-8')
+            orig_appcast_bytes = appcast.read_bytes()
+            expected_appcast_sha = hashlib.sha256(orig_appcast_bytes).hexdigest()
+
+            # 1. Positive control: identical existing item with clean receipt succeeds and writes digest!
+            clean_receipt = tmp / 'clean-digest.sha256'
+            clean_sign = tmp / 'sign_update_clean'
+            clean_sign.write_text(
+                '#!/bin/bash\n'
+                f'echo \'sparkle:edSignature="TESTSIG==" length="{len(dmg.read_bytes())}"\'\n',
                 encoding='utf-8',
             )
+            clean_sign.chmod(0o755)
+            r_ok = subprocess.run(
+                ['/bin/bash', str(repo / 'scripts/generate-appcast.sh'), str(dmg)],
+                cwd=repo,
+                env=_clean_env({
+                    'SPARKLE_SIGN_UPDATE': str(clean_sign),
+                    'SPARKLE_SKIP_KEY_VERIFY': '1',
+                    'APPCAST_DIGEST_OUT': str(clean_receipt),
+                }),
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r_ok.returncode, 0, f'T-F04 positive control failed: {r_ok.stdout}\n{r_ok.stderr}')
+            self.assertEqual(appcast.read_bytes(), orig_appcast_bytes, 'Identical entry run must leave appcast bytes intact')
+            self.assertEqual(clean_receipt.read_text(encoding='utf-8').strip(), expected_appcast_sha)
+
+            # 2. Competing receipt created mid-prep must trigger the receipt-conflict refusal!
             receipt_out = tmp / 'digest.sha256'
-            # Stub sign_update creates an unrelated sentinel file at receipt_out mid-preparation!
             sign_stub = tmp / 'sign_update'
             sign_stub.write_text(
                 '#!/bin/bash\n'
@@ -1121,18 +1167,9 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
                 encoding='utf-8',
             )
             sign_stub.chmod(0o755)
-            # Run generate-appcast.sh against a minimal fake repo copy with .version=1.2.3
-            repo = tmp / 'repo'
-            repo.mkdir()
-            (repo / '.version').write_text('1.2.3\n', encoding='utf-8')
-            (repo / 'scripts').mkdir()
-            for fn in ('generate-appcast.sh', 'write-appcast-item.py', 'render-release-notes.cjs', 'release-repo-guard.sh'):
-                shutil.copy2(ROOT / 'scripts' / fn, repo / 'scripts' / fn)
             env = _clean_env({
                 'SPARKLE_SIGN_UPDATE': str(sign_stub),
                 'SPARKLE_SKIP_KEY_VERIFY': '1',
-                'APPCAST_FILE_OVERRIDE': str(appcast),
-                'CHANGELOG_FILE_OVERRIDE': str(cl),
                 'APPCAST_DIGEST_OUT': str(receipt_out),
             })
             r = subprocess.run(
@@ -1140,7 +1177,11 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
                 cwd=repo, env=env, capture_output=True, text=True, timeout=20,
             )
             self.assertNotEqual(r.returncode, 0, 'B27-17: Identical fast path must refuse overwriting concurrent sentinel!')
+            combined = r.stdout + r.stderr
+            self.assertNotIn('Appcast file not found', combined, f'T-F04: Must reach identical receipt check, not missing-feed error: {combined}')
+            self.assertRegex(combined.lower(), r'receipt|digest|changed|exists|concurrent', f'T-F04: Expected receipt conflict diagnostic, got: {combined}')
             self.assertEqual(receipt_out.read_text(encoding='utf-8'), 'precious-concurrent-file\n')
+            self.assertEqual(appcast.read_bytes(), orig_appcast_bytes)
 
     # MARK: - B27-19, B27-20, B27-21: Homebrew manual resume isolated commit, manifest binding & finalizer strictness
     def test_b27_19_20_21_homebrew_and_finalizer_bindings(self):

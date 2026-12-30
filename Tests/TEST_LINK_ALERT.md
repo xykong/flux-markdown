@@ -61,18 +61,24 @@
 
 ---
 
-## 诊断排查（只读，不修改安装或默认打开方式）
+## 诊断排查（区分被动只读日志与主动诊断会话）
 
-如果 QuickLook 未按预期响应，请先收集只读日志，**不要在排查过程中覆盖安装或更改默认文件关联**：
+如果 QuickLook 未按预期响应，请先使用**被动只读**日志流观察，**不要在排查过程中覆盖安装或更改默认文件关联**：
 
 ```bash
 log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
 ```
 
-如需系统级诊断包，请使用只读诊断脚本：
+如需收集结构化系统诊断包，可运行**主动诊断会话脚本** `scripts/diagnose-quicklook-session.sh`。该脚本不会修改应用安装、修复注册、清理缓存或更改默认编辑器关联，但默认会写入本地会话目录、执行一次 QuickLook 自检（会更新应用本地保存的最近一次自检结果/时间/版本记录）并在 Finder 中展示一个非私密测试文件：
 
 ```bash
 bash scripts/diagnose-quicklook-session.sh
+```
+
+若希望跳过自检与 Finder 界面展示（避免刷新上次自检记录或切出 Finder），可附加 `--no-ui`；注意这会同步减少采集到的证据范围（不包含自检与 Finder 预览阶段记录）：
+
+```bash
+bash scripts/diagnose-quicklook-session.sh --no-ui
 ```
 
 若确认是 QuickLook 注册异常，请在主应用菜单中使用 **FluxMarkdown → Help → Repair Quick Look**，该操作会保留用户已有的 Markdown 编辑器偏好设置。

@@ -2955,7 +2955,7 @@ reconcile_dev_editor_baseline_roles() {
 import json, sys
 from pathlib import Path
 obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-raise SystemExit(0 if isinstance(obj, dict) and (obj.get("format") == "role-handlers" or "preEditorRoles" in obj) else 1)
+raise SystemExit(0 if isinstance(obj, dict) and obj.get("format") == "role-handlers" else 1)
 PY_DETECT_RB_MODE
         then
             readback_flag="--default-md-roles"

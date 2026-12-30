@@ -634,6 +634,27 @@ final class HomebrewTapTests: XCTestCase {
         XCTAssertEqual(outcomeAlive.terminationStatus, 124)
         XCTAssertTrue(termSent, "Descendant still alive at mainDeadline must be terminated immediately")
         XCTAssertFalse(outcomeAlive.unresolvedOwnership)
+
+        // T-F16: Shared coordinator also handles live runner's `beforePoll` overflow abort path!
+        clock = 1_000_000_000
+        termSent = false
+        let outcomeOverflow = evaluateBoundedSubprocessWaitDetailed(
+            mainDeadline: dl,
+            termGrace: 0.05,
+            killGrace: 0.05,
+            nowNanos: { clock },
+            sleepSeconds: { clock += UInt64($0 * 1_000_000_000) },
+            pollLeader: { termSent ? .exited(15) : .running },
+            isGroupAlive: { !termSent },
+            sendTerm: { termSent = true },
+            sendKill: {},
+            beforePoll: { _ in true }
+        )
+        XCTAssertTrue(outcomeOverflow.abortedByCaller)
+        XCTAssertTrue(termSent, "T-F16: Caller overflow abort must send SIGTERM through shared coordinator")
+        XCTAssertEqual(outcomeOverflow.terminationStatus, 2)
+        XCTAssertFalse(outcomeOverflow.timedOut)
+        XCTAssertFalse(outcomeOverflow.unresolvedOwnership)
     }
 
     func testHomebrewTapFixtureStripsInheritedFaultInjectionSwitches() throws {

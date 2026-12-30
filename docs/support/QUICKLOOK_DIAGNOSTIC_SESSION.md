@@ -5,11 +5,14 @@ Finder preview. Do not repeat repairs or clear caches before collecting.
 
 The collector is `scripts/diagnose-quicklook-session.sh`. It uses only macOS tools
 (Bash, JXA, Unified Logging and ZIP); reporters do not need Python, Node or Xcode.
-A current app with `diagnosticSessionSchema: 2` supplies complete structured stages.
-**The published v1.44.761 does not include these new stages.** They are presently
-in the local diagnostic build. Older versions are accepted, but the report will
-explicitly lack correlated stages; a command's self-test result is kept separate
-from verified stage evidence. Do not describe an older-version run as complete.
+Current released builds (`v1.45.774` and newer; see `CHANGELOG.md`) advertise
+`diagnosticSessionSchema: 2` and emit complete correlated stage records.
+**Historical rollout note:** earlier releases such as `v1.44.761` did not include
+schema-2 stages. The collector determines capability dynamically from the installed
+app's baseline metadata: older versions are still accepted, but their reports are
+explicitly marked partial and lack correlated stages (a command's self-test result
+is kept separate from verified stage evidence; never describe an older-version run
+as complete).
 
 ## Reporter steps
 
@@ -90,6 +93,8 @@ it is not a confirmed fix or proven duplicate. Preserve its separate Sequoia con
 Apply the inactivity rule during later reviews; no automatic scheduled closer was
 created. New evidence may justify reopening a closed report.
 
-Do not request another reporter run until an inspectable collector and suitable
-instrumented build are actually available to that reporter. Current local validation
-and publication status are recorded in `docs/debug/DEBUG_QUICKLOOK_DIAGNOSTIC_SESSION.md`.
+Before requesting a reporter run, confirm that the reporter has an inspectable
+collector script and a released build with `diagnosticSessionSchema: 2` (`v1.45.774+`)
+— or explicitly record the run as partial if collected against an older version.
+Historical local validation and rollout notes are recorded in
+`docs/debug/DEBUG_QUICKLOOK_DIAGNOSTIC_SESSION.md`.

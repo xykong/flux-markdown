@@ -18,5 +18,5 @@
 - 修复后图标/更多入口28×28，百分比按钮高28且最小宽48。固定 border-box、居中与不拉伸，清除 details 的正文外边距；专注层通用动作样式只作用于专注工具栏，不覆盖图表小控件。
 - App/Quick Look、Mermaid/引用SVG、浅深主题、50%/100%/150%/300%文档倍率和菜单展开/收起矩阵通过，专注层也通过。Apple Silicon全部10项阅读WebKit回归通过；Intel新增几何用例通过：`/tmp/flux-toolbar-{arm,intel}.log`。
 - 全量Jest：634项、70套通过；TypeScript/Vite及Debug App构建通过。未修改Swift逻辑或正式部署目标。
-- 安装本地 `1.51.834-dev-reading4`；实际前台复核正文、更多菜单、专注层，控件紧凑同高。截图：[正文](evidence/diagram-toolbar/normal.png)、[展开菜单](evidence/diagram-toolbar/menu-open.png)、[专注层](evidence/diagram-toolbar/focus.png)。
+- 安装本地 `1.51.834-dev-reading4`；实际前台复核正文、更多菜单、专注层，控件紧凑同高。截图：[正文/展开菜单共用截图](evidence/diagram-toolbar/normal.png)（注：历史存档中 `normal.png` 与 [展开菜单](evidence/diagram-toolbar/menu-open.png) 实为同一张展开菜单状态截图，未单独留存收起态截图）、[专注层](evidence/diagram-toolbar/focus.png)。
 - 先前安装版保留在 `~/Library/Application Support/FluxMarkdown/Install Backups/20261118-110127/FluxMarkdown.app`；保持编辑器关联，签名与安装资源摘要再次校验。

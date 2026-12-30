@@ -297,7 +297,7 @@ class Round26ScriptsHardeningTests(unittest.TestCase):
         # Structural checks + real behavioral test for B26-03 via ready/release barrier!
         self.assertIn('intent_installed_by_this_run = True', mp_txt)
         self.assertIn('installed_intent_dev_ino', mp_txt)
-        self.assertIn('if tar_replaced and preserve_tmp_tar and retain_export_intent:', mp_txt)
+        self.assertIn('if tar_replaced and locals().get("tar_inspect_failed") is True:', mp_txt)
         self.assertIn('preserve_ttmp = True', rel_txt)
 
         # B26-03 live barrier test: place unrelated sentinel at previously absent intent path after preflight ->
@@ -817,11 +817,17 @@ class Round26ScriptsHardeningTests(unittest.TestCase):
                 '            <enclosure url="https://github.com/xykong/flux-markdown/releases/download/v1.1.11/FluxMarkdown.dmg" length="200" type="application/octet-stream" sp:edSignature="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="/>\n'
                 '        </item>'
             )
-            wa.write_item(feed, '1.1.11', new_item, max_items=15)
-            out_txt = feed.read_bytes().decode('utf-8')
-            self.assertIn(hist_item, out_txt, 'Historical item with dc:creator & sp: prefix must survive byte-for-byte!')
-            wa.verify_baseline_diff(feed, base, '1.1.11', max_items=15, require_target=True)
-            wa.prune_file(feed, max_items=1)
+            from unittest import mock as _mock
+            isolated_env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith('APPCAST_') and not k.startswith('FLUX_TEST_APPCAST_')
+            }
+            with _mock.patch.dict(os.environ, isolated_env, clear=True):
+                wa.write_item(feed, '1.1.11', new_item, max_items=15)
+                out_txt = feed.read_bytes().decode('utf-8')
+                self.assertIn(hist_item, out_txt, 'Historical item with dc:creator & sp: prefix must survive byte-for-byte!')
+                wa.verify_baseline_diff(feed, base, '1.1.11', max_items=15, require_target=True)
+                wa.prune_file(feed, max_items=1)
             self.assertNotIn('1.0.10', feed.read_text(encoding='utf-8'))
 
         # B26-15: Fallback receipt placement records durable recovery mapping on EIO (displaced read) AND EPERM (candidate link), and retry reconciles!

@@ -45,8 +45,8 @@ Measured serially in fresh native WebKit processes on a 2 MiB dense Markdown cor
 
 ## 2. Running Benchmarks
 
-- **All layers**: `bash benchmark/run-all.sh` (pass `LOCAL_DEPLOYMENT_TARGET=12.0` on Xcode 27+)
-- **Layer 1 (Playwright over local HTTP server)**: `node benchmark/js-bench/bench.mjs`
+- **All layers**: `bash benchmark/run-all.sh` (pass `LOCAL_DEPLOYMENT_TARGET=12.0` on Xcode 27+; installs `benchmark/js-bench` dependencies separately)
+- **Layer 1 (Playwright over local HTTP server)**: ensure `web-renderer/dist/` is built, install the separate benchmark package (`npm --prefix benchmark/js-bench ci`) with Playwright headless Chromium available (`npx --prefix benchmark/js-bench playwright install chromium` if needed), then run `node benchmark/js-bench/bench.mjs`
 - **Layer 2 (Native `WKWebView` via XCTest)**: `xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug -only-testing:MarkdownTests/RenderBenchmarkTests`
 - **Layer 3 (Quick Look thumbnail wall-clock)**: `bash benchmark/ql-bench/ql-bench.sh`
 - **2 MiB Progressive Load WebKit probe**: `python3 benchmark/quicklook-load/compare.py --renderer current web-renderer/dist --case dense --runs 5`

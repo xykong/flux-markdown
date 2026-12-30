@@ -12,11 +12,13 @@ scripts/test-issue64-product-export.sh /path/to/FluxMarkdown.app /tmp/new-issue6
 
 ### Full suite (including interactive keyboard/focus checks)
 
-By default, `TestWindowPolicy` uses `secondary-background` (`allowsFocus == false`), which intentionally blocks focus-dependent interactive cases with `blocked-environment` so unattended runs never steal focus. To run the complete end-to-end suite including interactive keyboard cases locally, attach a secondary display (or explicitly opt into foreground policy on an unlocked desktop session) and pass `FLUX_TEST_WINDOW_POLICY=secondary-foreground`:
+By default, `TestWindowPolicy` uses `secondary-background` (`allowsFocus == false`), which intentionally blocks focus-dependent interactive cases with `blocked-environment` so unattended runs never steal focus. To run the complete end-to-end suite including interactive keyboard cases locally, you need **both** an unlocked desktop session **and** a sufficiently large secondary display, and pass `FLUX_TEST_WINDOW_POLICY=secondary-foreground`:
 
 ```sh
 FLUX_TEST_WINDOW_POLICY=secondary-foreground scripts/test-issue64-math.sh
 ```
+
+Note that `secondary-foreground` still excludes the primary display from candidate screens (`Tests/Support/TestWindowPolicy.swift`), so a single-display Mac cannot run the local interactive suite and will record `blocked-environment` even with `FLUX_TEST_WINDOW_POLICY=secondary-foreground`. On single-display machines, use the non-interactive product export check (`scripts/test-issue64-product-export.sh`) above instead.
 
 Running `scripts/test-issue64-math.sh` without overriding `FLUX_TEST_WINDOW_POLICY` still runs and retains all non-interactive checks before reporting `blocked-environment` and exiting non-zero at the first focus-dependent interactive case.
 

@@ -122,8 +122,9 @@ Note that `log stream` only monitors real-time logs — it does not open Finder 
 
 Look for these log messages:
 - `readingZoom in` / `readingZoom out` / `readingZoom reset` - Native zoom step called on the reading column
-- `Local event monitor triggered` - Event captured by monitor
-- `handleKeyDownEvent` - Event processed by handler
+- `Zoom In triggered` / `Zoom Out triggered` / `Reset Zoom triggered` - Quick Look zoom action handled
+- `Local event monitor triggered` - Event captured by local key monitor
+- `performKeyEquivalent handled the event` - Key equivalent intercepted when Quick Look delivers the shortcut directly to the preview view
 
 #### Expected Behavior
 
@@ -171,7 +172,7 @@ qlmanage -m | grep -i markdown
 
 ### Fixtures overview
 
-All fixtures in this repo live under `Tests/fixtures/`.
+Manual app and Quick Look test fixtures live under `Tests/fixtures/`. Benchmark workloads (Markdown and TSV inputs read by `benchmark/js-bench/bench.mjs`, `RenderBenchmarkTests`, and `benchmark/ql-bench/ql-bench.sh`) live separately under `benchmark/fixtures/`.
 
 ## Troubleshooting
 
@@ -220,4 +221,4 @@ log stream --predicate 'subsystem == "com.markdownquicklook.app" AND eventMessag
 
 - Swift unit tests: `Tests/MarkdownTests/`
 - Renderer unit tests: `web-renderer/test/`
-- Benchmarks: `benchmark/` (see `benchmark/run-all.sh`)
+- Benchmarks: `benchmark/` (inputs in `benchmark/fixtures/`, runner in `benchmark/run-all.sh`)

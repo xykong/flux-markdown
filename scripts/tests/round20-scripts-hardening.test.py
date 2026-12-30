@@ -1156,7 +1156,7 @@ class Round20ScriptsHardeningTests(unittest.TestCase):
                     # Also verify detach_dmg_mount_verified returns nonzero (incomplete cleanup) with short deadline!
                     res_det = subprocess.run(
                         ['/bin/bash', '-c', f'source "{ROOT}/scripts/release-repo-guard.sh"; detach_dmg_mount_verified "{mp}" "{snap}" "/dev/disk99"'],
-                        env=clean_git_env(FLUX_HDIUTIL_DETACH_TIMEOUT='1', PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin'),
+                        env=clean_git_env(FLUX_DMG_DETACH_BUDGET='1', FLUX_HDIUTIL_CMD_TIMEOUT='1', PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin'),
                         capture_output=True, text=True, timeout=15,
                     )
                     self.assertNotEqual(res_det.returncode, 0, f'{case}: incomplete entity inventory must NOT report confirmed detach')

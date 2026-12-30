@@ -249,46 +249,87 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
             self.assertFalse(stale.exists())
             self.assertEqual((out_dir / 'FluxMarkdown.app/Contents/Info.plist').read_bytes(), b'CANDIDATE-PLIST')
 
-    # MARK: - B25-04: Sparkle activation recovery preserves independently restored keys
+    # MARK: - B25-04 & R62 T-F02: Sparkle activation recovery preserves independently restored keys
     def test_b25_04_sparkle_recovery_preserves_unknown_restored_pair(self):
-        for rotate_flag in (False, True):
-            with self.subTest(rotate=rotate_flag), tempfile.TemporaryDirectory(prefix='flux-b25-04-') as d:
+        for had_existing in (False, True):
+            with self.subTest(had_existing=had_existing), tempfile.TemporaryDirectory(prefix='flux-b25-04-') as d:
                 tmp = Path(d)
-                key_dir = tmp / 'keys'
-                key_dir.mkdir()
-                priv = key_dir / 'sparkle_eddsa_private.key'
-                pub = key_dir / 'sparkle_eddsa_public.key'
+                proj = tmp / 'proj'
+                (proj / 'scripts').mkdir(parents=True)
+                key_dir = proj / '.sparkle-keys'
+                key_dir.mkdir(parents=True)
+                script_copy = proj / 'scripts/generate-sparkle-keys.sh'
+                shutil.copy2(ROOT / 'scripts/generate-sparkle-keys.sh', script_copy)
+                script_copy.chmod(0o755)
+                priv = key_dir / 'sparkle_private_key.pem'
+                pub = key_dir / 'sparkle_public_key.txt'
                 # Independently restored third key pair!
-                priv.write_bytes(b'RESTORED-PRIV-THIRD-GEN')
-                pub.write_bytes(b'RESTORED-PUB-THIRD-GEN')
-                intent = key_dir / '.sparkle-keys.activation-intent.json'
+                priv.write_bytes(b'RESTORED-PRIV-THIRD-GEN\n')
+                pub.write_bytes(b'RESTORED-PUB-THIRD-GEN\n')
+                intent = key_dir / '.activation-intent.json'
                 intent_obj = {
-                    'rotate': rotate_flag,
-                    'priv_target': str(priv),
-                    'pub_target': str(pub),
+                    'generation': 'gen-20261222-test',
+                    'had_existing': had_existing,
                     'new_priv_sha256': hashlib.sha256(b'NEW-PRIV').hexdigest(),
                     'new_pub_sha256': hashlib.sha256(b'NEW-PUB').hexdigest(),
                 }
-                if rotate_flag:
-                    bak_priv = key_dir / 'priv.bak'
-                    bak_pub = key_dir / 'pub.bak'
-                    bak_priv.write_bytes(b'OLD-PRIV')
-                    bak_pub.write_bytes(b'OLD-PUB')
+                bak_dir = None
+                if had_existing:
+                    bak_dir = key_dir / 'backup-20261222-000000'
+                    bak_dir.mkdir()
+                    (bak_dir / 'sparkle_private_key.pem').write_bytes(b'OLD-PRIV\n')
+                    (bak_dir / 'sparkle_public_key.txt').write_bytes(b'OLD-PUB\n')
                     intent_obj.update({
-                        'old_priv_sha256': hashlib.sha256(b'OLD-PRIV').hexdigest(),
-                        'old_pub_sha256': hashlib.sha256(b'OLD-PUB').hexdigest(),
-                        'priv_backup': str(bak_priv),
-                        'pub_backup': str(bak_pub),
+                        'old_priv_sha256': hashlib.sha256(b'OLD-PRIV\n').hexdigest(),
+                        'old_pub_sha256': hashlib.sha256(b'OLD-PUB\n').hexdigest(),
+                        'backup_dir': str(bak_dir),
                     })
-                intent.write_text(json.dumps(intent_obj), encoding='utf-8')
-                r = subprocess.run(
-                    ['/bin/bash', str(ROOT / 'scripts/generate-sparkle-keys.sh'), '--output-dir', str(key_dir)],
-                    env=_clean_env(), capture_output=True, text=True,
-                )
-                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertEqual(priv.read_bytes(), b'RESTORED-PRIV-THIRD-GEN', 'Restored private key must NEVER be deleted or overwritten!')
-                self.assertEqual(pub.read_bytes(), b'RESTORED-PUB-THIRD-GEN', 'Restored public key must NEVER be deleted or overwritten!')
-                self.assertTrue(intent.is_file(), 'Activation intent must be preserved on unknown live generation!')
+                intent_bytes = (json.dumps(intent_obj) + '\n').encode('utf-8')
+                intent.write_bytes(intent_bytes)
+                argv = ['/bin/bash', str(script_copy)] + (['--rotate'] if had_existing else [])
+                r = subprocess.run(argv, cwd=proj, env=_clean_env(), capture_output=True, text=True, timeout=20)
+                self.assertEqual(r.returncode, 1, f'T-F02: expected recovery refusal exit 1 (not usage exit 2), got {r.returncode}: {r.stdout}\n{r.stderr}')
+                self.assertIn('independently restored or unknown generation', (r.stdout + r.stderr).lower(), f'T-F02: missing unknown-generation diagnostic: {r.stdout}\n{r.stderr}')
+                self.assertEqual(priv.read_bytes(), b'RESTORED-PRIV-THIRD-GEN\n', 'Restored private key must NEVER be deleted or overwritten!')
+                self.assertEqual(pub.read_bytes(), b'RESTORED-PUB-THIRD-GEN\n', 'Restored public key must NEVER be deleted or overwritten!')
+                self.assertEqual(intent.read_bytes(), intent_bytes, 'Activation intent must be preserved on unknown live generation!')
+                if bak_dir is not None:
+                    self.assertEqual((bak_dir / 'sparkle_private_key.pem').read_bytes(), b'OLD-PRIV\n')
+                    self.assertEqual((bak_dir / 'sparkle_public_key.txt').read_bytes(), b'OLD-PUB\n')
+
+        # Recognized interrupted-activation control: live priv is NEW while live pub is still OLD ->
+        # recovery MUST roll back cleanly to OLD pair from backup_dir and clear .activation-intent.json!
+        with tempfile.TemporaryDirectory(prefix='flux-b25-04-ctrl-') as d:
+            proj = Path(d) / 'proj'
+            (proj / 'scripts').mkdir(parents=True)
+            key_dir = proj / '.sparkle-keys'
+            key_dir.mkdir(parents=True)
+            script_copy = proj / 'scripts/generate-sparkle-keys.sh'
+            shutil.copy2(ROOT / 'scripts/generate-sparkle-keys.sh', script_copy)
+            script_copy.chmod(0o755)
+            priv = key_dir / 'sparkle_private_key.pem'
+            pub = key_dir / 'sparkle_public_key.txt'
+            bak_dir = key_dir / 'backup-20261222-ctrl'
+            bak_dir.mkdir()
+            (bak_dir / 'sparkle_private_key.pem').write_bytes(b'OLD-PRIV-CTRL\n')
+            (bak_dir / 'sparkle_public_key.txt').write_bytes(b'OLD-PUB-CTRL\n')
+            priv.write_bytes(b'NEW-PRIV-CTRL\n')
+            pub.write_bytes(b'OLD-PUB-CTRL\n')
+            intent = key_dir / '.activation-intent.json'
+            intent.write_text(json.dumps({
+                'generation': 'gen-ctrl',
+                'had_existing': True,
+                'new_priv_sha256': hashlib.sha256(b'NEW-PRIV-CTRL\n').hexdigest(),
+                'new_pub_sha256': hashlib.sha256(b'NEW-PUB-CTRL\n').hexdigest(),
+                'old_priv_sha256': hashlib.sha256(b'OLD-PRIV-CTRL\n').hexdigest(),
+                'old_pub_sha256': hashlib.sha256(b'OLD-PUB-CTRL\n').hexdigest(),
+                'backup_dir': str(bak_dir),
+            }), encoding='utf-8')
+            # Run without --rotate so after recovery restores OLD pair, script exits cleanly noticing existing keys!
+            r_ctrl = subprocess.run(['/bin/bash', str(script_copy)], cwd=proj, env=_clean_env(), capture_output=True, text=True, timeout=20)
+            self.assertEqual(priv.read_bytes(), b'OLD-PRIV-CTRL\n', f'T-F02 control: expected rollback to OLD priv; out={r_ctrl.stdout}\nerr={r_ctrl.stderr}')
+            self.assertEqual(pub.read_bytes(), b'OLD-PUB-CTRL\n')
+            self.assertFalse(intent.exists(), 'T-F02 control: completed rollback must clear activation intent')
 
     # MARK: - B25-05, B25-17, B25-18, B25-19: Homebrew canonical finalization, template anchor, mode check, exact version status
     def test_b25_05_17_18_19_homebrew_and_publish_hardening(self):

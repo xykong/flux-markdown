@@ -974,7 +974,7 @@ final class Round16SharedAndQuickLookTests: XCTestCase {
         // Toggle showCopyButtons OFF externally while preview stays mounted.
         vc.appearancePreferences.showCopyButtons = false
         XCTAssertTrue(vc.effectiveBlockCopyEnabledForTesting, "Still-visible copy buttons must keep working until Reload")
-        let pb = NSPasteboard(name: NSPasteboard.Name("com.flux.r16.q16-13.\(UUID().uuidString)"))
+        let pb = makeDisposablePasteboard(prefix: "com.flux.r16.q16-13")
         let acceptedBeforeReload = vc.handleBlockCopyBodyForTesting([
             "id": "1",
             "generation": vc.currentCopyGenerationForTesting,
@@ -1072,7 +1072,8 @@ final class Round16SharedAndQuickLookTests: XCTestCase {
     func testQ16_15_DiagramSaveHandoffOutcomesRecordDiagramExportWithDistinctGuidanceAndCopyPNG() {
         let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
         let webView = WKWebView(frame: hostView.bounds)
-        let bridge = DiagramExportBridge(pasteboard: NSPasteboard(name: NSPasteboard.Name("com.flux.r16.q16-15.\(UUID().uuidString)")))
+        let pb = makeDisposablePasteboard(prefix: "com.flux.r16.q16-15")
+        let bridge = DiagramExportBridge(pasteboard: pb)
         let gen = UUID().uuidString
         let fileURL = isolation.rootDirectory.appendingPathComponent("diagram.md")
 

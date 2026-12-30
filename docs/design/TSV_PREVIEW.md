@@ -14,6 +14,10 @@
 
 ## 资源预算
 - QuickLook、主应用重新加载和 CLI 导出读取最多 500 KiB + 1 字节探测截断。主应用首次打开使用 SwiftUI FileDocument：系统先提供完整 FileWrapper，应用只解码前 500 KiB，并保留原始 Data 以防系统保存时覆盖成截断数据；首次打开的系统级分配不受此预算约束，这是当前架构的明确限制。格式相关处理不改变 Markdown 预算。
+- **后续实现更新（当前行为说明）**：以上条目保留 2026-10-28 初版设计上下文。当前实现已调整截断 TSV 的保留与写入保护策略（见 `Sources/Markdown/MarkdownDocument.swift` 与 `Tests/MarkdownTests/Round7HostAppTests.swift` 中的 `testH7_10_MarkdownDocumentBoundsTSVRetentionAndPreventsTruncatedSave`）：
+  1. 主应用在解码前先执行 **32 MiB** 文档准入上限检查（`BoundedFileReader.documentLimit`），超过 32 MiB 的 TSV 直接按 `.fileTooLarge` 拒绝打开。
+  2. TSV 预览上限仍为 **500 KiB**（`512,000` 字节 + 1 字节截断探测）；Quick Look 的 Markdown 预览预算已独立提高至 **2 MiB**（`2,097,152` 字节 + 1 字节探测），两者互不混用。
+  3. 主应用首次打开完整的小型 TSV（`<= 500 KiB`）时保留完整 `originalData`；首次打开已截断的 TSV（`> 500 KiB` 且 `<= 32 MiB`）时**不再**在内存中保留完整多 MB `originalData`（`originalData = nil`），且 `serializedData` 在没有新重载内容覆盖时明确抛出 `CocoaError.fileWriteNoPermission` 拒绝写出截断视图，以同时避免内存膨胀与截断覆盖源文件。
 - 最多展示 1,000 行、100 列、20,000 个单元格（包含补齐格）。按最终展示宽度限制行数，解析过程也必须有界，不能先 split 整个无限输入再截断。
 - 字节截断时仅显示完整记录；无完整记录时显示“首条记录超过预览限制”等明确说明。EOF 时允许最后一行没有换行。截断落在 CRLF 中间须正确识别记录边界。
 - 不把截断后的部分字段伪装成完整数据。明确提示已显示的范围及限制原因，不声称已知全文件行数。

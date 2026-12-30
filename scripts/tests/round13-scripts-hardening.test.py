@@ -1107,7 +1107,13 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             )
             feed_path.write_text(feed_xml, encoding='utf-8')
             base_path.write_text(feed_xml, encoding='utf-8')
-            wmod.write_item(feed_path, '1.2.3', make_item('1.2.3', '3'), max_items=1)
+            from unittest import mock as _mock
+            isolated_env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith('APPCAST_') and not k.startswith('FLUX_TEST_APPCAST_')
+            }
+            with _mock.patch.dict(os.environ, isolated_env, clear=True):
+                wmod.write_item(feed_path, '1.2.3', make_item('1.2.3', '3'), max_items=1)
             after_text = feed_path.read_text(encoding='utf-8')
             for marker in ('<!-- keep-before -->', '<!-- keep-after -->', '<!-- keep-old-before -->', '<!-- keep-old-after -->'):
                 self.assertIn(marker, after_text, f'Adjacent comment {marker} must survive replace & prune')

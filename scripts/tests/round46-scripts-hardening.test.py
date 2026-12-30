@@ -1097,12 +1097,10 @@ class Round46ScriptsHardeningTests(unittest.TestCase):
             "run_bounded": lambda _argv: (0, fake_payload, ""),
         }
         exec("from __future__ import annotations\n" + m_iso.group(1), ns)
-        os.environ["FLUX_TEST_REMOTE_DISPATCH_PAGE_SIZE"] = "2"
-        try:
+        from unittest import mock as _mock
+        with _mock.patch.dict(os.environ, {"FLUX_TEST_REMOTE_DISPATCH_PAGE_SIZE": "2"}, clear=False):
             res = ns["reconcile_pending_dispatch"]("tok-f16", "2026-12-28T10:00:00Z")
             self.assertEqual(res[0], "transient-error", f"F-16: contradictory full page must fail as transient-error, got {res!r}")
-        finally:
-            os.environ.pop("FLUX_TEST_REMOTE_DISPATCH_PAGE_SIZE", None)
 
     # ------------------------------------------------------------------
     # F-17 (P2): Standalone generate-appcast.sh rejects duplicate keys in release manifests

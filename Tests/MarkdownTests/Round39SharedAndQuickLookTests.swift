@@ -517,24 +517,34 @@ final class Round39SharedAndQuickLookTests: XCTestCase {
         prefs.applyLocalLanguage = { observedLanguages.append("local:\($0)") }
         prefs.applyObservedLanguage = { observedLanguages.append("obs:\($0)") }
 
-        // Pause background refresh after reading "en", then let it queue main-thread completion,
-        // and immediately select "de" locally on main BEFORE the queued completion drains!
-        let readDone = DispatchSemaphore(value: 0)
-        let releaseCommit = DispatchSemaphore(value: 0)
-        defer { releaseCommit.signal() }
+        // T-F18: Pause deterministically AFTER SharedPreferenceStore has committed the old "en"
+        // snapshot and captured its revision for waiter delivery, BEFORE delivering onto main!
+        let committedOldSnapshot = DispatchSemaphore(value: 0)
+        let releaseDelivery = DispatchSemaphore(value: 0)
+        defer { releaseDelivery.signal() }
         var heldOnce = false
+        var committedOldRev: UInt64?
         let lock = NSLock()
-        store.afterFinalFingerprintBeforeCommitForTesting = {
+        store.beforeDeliverAsyncRefreshWaitersForTesting = { rev in
             lock.lock()
             let hold = !heldOnce
-            heldOnce = true
+            if hold {
+                heldOnce = true
+                committedOldRev = rev
+            }
             lock.unlock()
             if hold {
-                readDone.signal()
-                _ = releaseCommit.wait(timeout: .now() + 5.0)
+                committedOldSnapshot.signal()
+                _ = releaseDelivery.wait(timeout: .now() + 5.0)
             }
         }
-        // Bump mtime with same "en" so refresh reads disk and commits.
+
+        var evaluatedEvents: [(refreshedRev: UInt64, latestRev: UInt64, superseded: Bool)] = []
+        prefs.onAsyncRefreshRevisionEvaluatedForTesting = { refreshedRev, latestRev, superseded in
+            evaluatedEvents.append((refreshedRev, latestRev, superseded))
+        }
+
+        // Bump mtime with same "en" so refresh reads disk and commits cleanly.
         try initialData.write(to: plistURL, options: .atomic)
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(2)], ofItemAtPath: plistURL.path)
 
@@ -542,16 +552,29 @@ final class Round39SharedAndQuickLookTests: XCTestCase {
         _ = prefs.observePreferenceChangesNonBlockingWithRevision(timeout: 3.0) { _, _ in
             refreshedCalls += 1
         }
-        XCTAssertEqual(readDone.wait(timeout: .now() + 3.0), .success)
-        // Release background worker to enqueue its "en" callback on main thread, pause briefly
-        // WITHOUT pumping main RunLoop, then immediately switch local uiLanguage to "de"!
-        releaseCommit.signal()
-        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertEqual(committedOldSnapshot.wait(timeout: .now() + 3.0), .success,
+                       "T-F18: Background refresh must commit the old English snapshot before local mutation")
+        let oldRev = try XCTUnwrap(committedOldRev)
+
+        // Commit local German selection while the old committed English snapshot is held right
+        // before delivery, guaranteeing refreshedRev < latest.revision on the main-thread callback!
         prefs.uiLanguage = "de"
+        let newRevAfterLocalWrite = store.cachedSnapshotWithRevision().revision
+        XCTAssertLessThan(oldRev, newRevAfterLocalWrite,
+                          "T-F18: Local German write must strictly advance store revision past old committed revision")
 
-        // Now drain the main RunLoop so the queued "en" callback executes!
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+        // Release waiter delivery and deterministically wait until AppearancePreference evaluates
+        // the superseded revision comparison on main!
+        releaseDelivery.signal()
+        XCTAssertTrue(waitUntil(timeout: 3.0) {
+            evaluatedEvents.contains(where: { $0.refreshedRev == oldRev })
+        }, "T-F18: Queued stale English refresh callback must execute its main-thread revision comparison")
 
+        let staleEval = try XCTUnwrap(evaluatedEvents.first(where: { $0.refreshedRev == oldRev }))
+        XCTAssertLessThan(staleEval.refreshedRev, staleEval.latestRev)
+        XCTAssertGreaterThanOrEqual(staleEval.latestRev, newRevAfterLocalWrite)
+        XCTAssertTrue(staleEval.superseded, "T-F18: Stale queued English callback must be detected as superseded")
+        XCTAssertEqual(refreshedCalls, 0, "T-F18: Superseded stale English refresh must not fire public refresh callback")
         XCTAssertEqual(prefs.uiLanguage, "de")
         XCTAssertFalse(observedLanguages.contains("obs:en"), "F-06: Queued stale English callback must NOT roll back German: \(observedLanguages)")
         XCTAssertEqual(observedLanguages.last, "local:de")

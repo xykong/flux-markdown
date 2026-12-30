@@ -203,9 +203,8 @@ final class Round27SharedAndQuickLookTests: XCTestCase {
 
         // 1. Reserve a ticket for a missing path; pause expectation capture, create a competing
         // sentinel file, then resume. Without revision-bound consent its bytes MUST survive.
-        let bridge = DiagramExportBridge(
-            pasteboard: NSPasteboard(name: NSPasteboard.Name("com.flux.r27.q27-01.\(UUID().uuidString)"))
-        )
+        let pb = makeDisposablePasteboard(prefix: "com.flux.r27.q27-01")
+        let bridge = DiagramExportBridge(pasteboard: pb)
         bridge.publicationQueue = queue
         bridge.saveDestinationProviderForTesting = { _ in dest }
         let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))

@@ -1628,7 +1628,7 @@ if dirty_paths == {'macports/Portfile'}:
             # R62 RC-F06: Require HEAD to still match the originally verified parent BEFORE installing
             # the tarball, writing the receipt, or retiring any cleanup evidence!
             def _require_pinned_portfile_head(stage_label: str) -> None:
-                cur_h = git_out('rev-parse', '--verify', 'HEAD').strip()
+                cur_h = subprocess.check_output(['git', 'rev-parse', '--verify', 'HEAD'], text=True).strip()
                 cur_sym = subprocess.run(['git', 'symbolic-ref', '-q', 'HEAD'], capture_output=True, text=True).stdout.strip()
                 if cur_h != head or cur_sym != 'refs/heads/master':
                     sys.exit(

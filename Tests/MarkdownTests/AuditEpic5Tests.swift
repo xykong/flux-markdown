@@ -122,6 +122,30 @@ final class AuditEpic5Tests: XCTestCase {
         XCTAssertGreaterThan(checkedSymbols, 8)
     }
 
+    private func validateSyncedLocalizedValue(
+        key: String,
+        lang: String,
+        appDict: [String: String],
+        qlDict: [String: String]
+    ) -> String? {
+        guard let appValue = appDict[key] else {
+            return "Markdown/\(lang).lproj missing required synced key '\(key)'"
+        }
+        guard let qlValue = qlDict[key] else {
+            return "MarkdownPreview/\(lang).lproj missing required synced key '\(key)'"
+        }
+        if appValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Markdown/\(lang).lproj has empty translation for '\(key)'"
+        }
+        if qlValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "MarkdownPreview/\(lang).lproj has empty translation for '\(key)'"
+        }
+        if qlValue != appValue {
+            return "Translation drift in \(lang) for '\(key)': app='\(appValue)' vs ql='\(qlValue)'"
+        }
+        return nil
+    }
+
     func testLocalizationParityAndNoCommentKeys() throws {
         let root = projectRoot()
         let langs = ["en", "de", "fr", "es", "zh-Hans", "ar"]
@@ -141,11 +165,29 @@ final class AuditEpic5Tests: XCTestCase {
             XCTAssertNil(appDict["Search menu item"], "\(lang) still has comment-as-key 'Search menu item'")
 
             for key in requiredSharedKeys {
-                XCTAssertNotNil(qlDict[key], "MarkdownPreview/\(lang).lproj missing shared key '\(key)'")
+                let appShared = try XCTUnwrap(appDict[key], "Markdown/\(lang).lproj missing shared key '\(key)'")
+                let qlShared = try XCTUnwrap(qlDict[key], "MarkdownPreview/\(lang).lproj missing shared key '\(key)'")
+                XCTAssertFalse(appShared.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                               "Markdown/\(lang).lproj has empty shared key '\(key)'")
+                XCTAssertFalse(qlShared.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                               "MarkdownPreview/\(lang).lproj has empty shared key '\(key)'")
             }
-            XCTAssertEqual(qlDict[syncedErrorKey], appDict[syncedErrorKey],
-                           "Translation drift in \(lang) for '\(syncedErrorKey)'")
+            // T-F23: Unwrap and verify non-empty trimmed translations in BOTH targets before comparing equality.
+            let appSynced = try XCTUnwrap(appDict[syncedErrorKey], "Markdown/\(lang).lproj missing synced key '\(syncedErrorKey)'")
+            let qlSynced = try XCTUnwrap(qlDict[syncedErrorKey], "MarkdownPreview/\(lang).lproj missing synced key '\(syncedErrorKey)'")
+            XCTAssertFalse(appSynced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            XCTAssertFalse(qlSynced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            XCTAssertNil(validateSyncedLocalizedValue(key: syncedErrorKey, lang: lang, appDict: appDict, qlDict: qlDict))
+            XCTAssertEqual(qlSynced, appSynced, "Translation drift in \(lang) for '\(syncedErrorKey)'")
         }
+
+        // T-F23 negative controls: simultaneous deletion, simultaneous empty strings, and one-sided drift MUST fail!
+        XCTAssertNotNil(validateSyncedLocalizedValue(key: syncedErrorKey, lang: "fr", appDict: [:], qlDict: [:]),
+                        "T-F23: Simultaneous deletion from both dictionaries must fail parity check")
+        XCTAssertNotNil(validateSyncedLocalizedValue(key: syncedErrorKey, lang: "fr", appDict: [syncedErrorKey: "   \n"], qlDict: [syncedErrorKey: "   \n"]),
+                        "T-F23: Simultaneous whitespace-only translations must fail parity check")
+        XCTAssertNotNil(validateSyncedLocalizedValue(key: syncedErrorKey, lang: "fr", appDict: [syncedErrorKey: "A"], qlDict: [syncedErrorKey: "B"]),
+                        "T-F23: One-sided translation drift must fail parity check")
     }
 
     func testMarkdownAppScopesViewModePerWindowAndRemovesDeadToastAndPollingTimer() throws {

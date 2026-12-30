@@ -157,6 +157,7 @@ public class SharedPreferenceStore {
     var afterDiskReadBeforeWriteInSynchronize: (() -> Void)?
     var afterDiskReadBeforeFingerprintCapture: (() -> Void)?
     var afterFinalFingerprintBeforeCommitForTesting: (() -> Void)?
+    var beforeDeliverAsyncRefreshWaitersForTesting: ((UInt64) -> Void)?
     var diskDataReaderForTesting: ((URL) throws -> Data)?
     var beforeMigrationLockForTesting: (() -> Void)?
     var migrationRetryDelayForTesting: TimeInterval = 1.0
@@ -1128,6 +1129,7 @@ public class SharedPreferenceStore {
         let reader = diskDataReaderForTesting
         let hook = afterDiskReadBeforeFingerprintCapture
         let afterFinalHook = afterFinalFingerprintBeforeCommitForTesting
+        let beforeDeliverHook = beforeDeliverAsyncRefreshWaitersForTesting
         let (currentState, backoffUntil, lastTransientFP, startMutationEpoch, startDiskLoadEpoch): (SnapshotState, TimeInterval, FileFingerprint?, UInt64, UInt64) = queue.sync {
             (snapshotState, transientRetryBackoffUntil, lastTransientFailureFingerprint, mutationEpoch, authoritativeDiskLoadEpoch)
         }
@@ -1206,6 +1208,9 @@ public class SharedPreferenceStore {
                     self.asyncRefreshInFlight = false
                 }
                 return (didChange, self.cache, self.cacheRevision, callbacks, pending)
+            }
+            if !waiters.isEmpty {
+                beforeDeliverHook?(updatedRev)
             }
             for waiter in waiters {
                 waiter.deliver(changed, updatedSnap, updatedRev, false)

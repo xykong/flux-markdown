@@ -720,8 +720,12 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
     # MARK: - B9-27 & B9-28: test-update-locally sets local feed on NEW app too & stop-server validates identity
 
     def test_b9_27_b9_28_test_update_locally_new_app_feed_and_stop_server(self):
-        with tempfile.TemporaryDirectory(prefix='flux-r9-upd-') as d:
-            tmp = Path(d)
+        tmp = Path(tempfile.mkdtemp(prefix='flux-r9-upd-'))
+        work_dir = None
+        stop_script = None
+        server_pid = None
+        cleanup_confirmed = False
+        try:
             src = make_disposable_app(tmp / 'FluxMarkdown.app', version='1.5.20', build='20', with_nested=False)
             r = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/test-update-locally.sh'), str(src)],
@@ -729,40 +733,71 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
                 env=clean_git_env(TMPDIR=str(tmp), FLUX_LOCAL_UPDATE_STOP_SERVER='0'),
                 capture_output=True, text=True, timeout=45,
             )
+            work_dirs = list(tmp.glob('flux-sparkle-local-test.*'))
+            if work_dirs:
+                work_dir = work_dirs[0]
+                stop_script = work_dir / 'stop-server.sh'
+                if (work_dir / 'server.json').is_file():
+                    try:
+                        server_pid = int(json.loads((work_dir / 'server.json').read_text(encoding='utf-8'))['pid'])
+                    except Exception:
+                        server_pid = None
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            work_dir = next(tmp.glob('flux-sparkle-local-test.*'))
-            stop_script = work_dir / 'stop-server.sh'
-            try:
-                info = json.loads((work_dir / 'server.json').read_text(encoding='utf-8'))
-                expected_feed = f"http://127.0.0.1:{info['port']}/appcast.xml"
-                self.assertTrue(info.get('serve_dir'), 'server.json must record serve_dir for identity checks')
+            self.assertIsNotNone(work_dir)
+            info = json.loads((work_dir / 'server.json').read_text(encoding='utf-8'))
+            server_pid = int(info['pid'])
+            expected_feed = f"http://127.0.0.1:{info['port']}/appcast.xml"
+            self.assertTrue(info.get('serve_dir'), 'server.json must record serve_dir for identity checks')
 
-                # B9-28: BOTH old copy AND archived new copy inside UPDATE_ZIP must point at 127.0.0.1 feed!
-                old_plist = plistlib.loads((work_dir / 'FluxMarkdown-old.app/Contents/Info.plist').read_bytes())
-                self.assertEqual(old_plist['SUFeedURL'], expected_feed)
-                with zipfile.ZipFile(work_dir / 'FluxMarkdown-update.zip') as zf:
-                    new_plist = plistlib.loads(zf.read('FluxMarkdown-new.app/Contents/Info.plist'))
-                self.assertEqual(new_plist['SUFeedURL'], expected_feed)
-                self.assertEqual(new_plist['SUPublicEDKey'], old_plist['SUPublicEDKey'])
+            # B9-28: BOTH old copy AND archived new copy inside UPDATE_ZIP must point at 127.0.0.1 feed!
+            old_plist = plistlib.loads((work_dir / 'FluxMarkdown-old.app/Contents/Info.plist').read_bytes())
+            self.assertEqual(old_plist['SUFeedURL'], expected_feed)
+            with zipfile.ZipFile(work_dir / 'FluxMarkdown-update.zip') as zf:
+                new_plist = plistlib.loads(zf.read('FluxMarkdown-new.app/Contents/Info.plist'))
+            self.assertEqual(new_plist['SUFeedURL'], expected_feed)
+            self.assertEqual(new_plist['SUPublicEDKey'], old_plist['SUPublicEDKey'])
 
-                # B9-27: Broken `ps` shim while server is alive MUST return non-zero and NOT stop server!
-                bad_ps = tmp / 'bad-ps'
-                bad_ps.write_text('#!/bin/bash\nexit 1\n', encoding='utf-8')
-                bad_ps.chmod(0o755)
-                r_bad_stop = subprocess.run(
+            # B9-27: Broken `ps` shim while server is alive MUST return non-zero and LEAVE server alive!
+            bad_ps = tmp / 'bad-ps'
+            bad_ps.write_text('#!/bin/bash\nexit 1\n', encoding='utf-8')
+            bad_ps.chmod(0o755)
+            r_bad_stop = subprocess.run(
+                ['/bin/bash', str(stop_script)],
+                env=clean_git_env(FLUX_STOP_SERVER_PS_BIN=str(bad_ps)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r_bad_stop.returncode, 0, 'Unverified ps failure must exit non-zero')
+            # T-F06: Immediately verify the recorded server is still alive after the rejected stop!
+            os.kill(server_pid, 0)
+
+            # T-F06: Normal stop-server.sh runs under clean_git_env() (immune to inherited broken
+            # FLUX_STOP_SERVER_PS_BIN), verifies identity, sends SIGTERM, waits for exit, and returns 0!
+            r_stop = subprocess.run(
+                ['/bin/bash', str(stop_script)],
+                env=clean_git_env(),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_stop.returncode, 0, r_stop.stdout + r_stop.stderr)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(server_pid, 0)
+            cleanup_confirmed = True
+        finally:
+            if not cleanup_confirmed and stop_script is not None and stop_script.is_file():
+                r_em = subprocess.run(
                     ['/bin/bash', str(stop_script)],
-                    env=clean_git_env(FLUX_STOP_SERVER_PS_BIN=str(bad_ps)),
+                    env=clean_git_env(),
                     capture_output=True, text=True, timeout=15,
                 )
-                self.assertNotEqual(r_bad_stop.returncode, 0, 'Unverified ps failure must exit non-zero')
-
-                # Normal stop-server.sh verifies identity, sends SIGTERM, waits for exit, and returns 0!
-                r_stop = subprocess.run(['/bin/bash', str(stop_script)], capture_output=True, text=True, timeout=15)
-                self.assertEqual(r_stop.returncode, 0, r_stop.stdout + r_stop.stderr)
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(int(info['pid']), 0)
-            finally:
-                subprocess.run(['/bin/bash', str(stop_script)], capture_output=True, timeout=10)
+                if r_em.returncode == 0:
+                    cleanup_confirmed = True
+            if not cleanup_confirmed and server_pid is None:
+                cleanup_confirmed = True
+            if cleanup_confirmed:
+                shutil.rmtree(tmp, ignore_errors=True)
+            else:
+                raise AssertionError(
+                    f'T-F06: Could not confirm loopback server pid={server_pid} shutdown; retaining {tmp}'
+                )
 
     # MARK: - B9-29 & B9-30: Issue 64 memory monitor deadline & profile-footprint phase transition rejection
 

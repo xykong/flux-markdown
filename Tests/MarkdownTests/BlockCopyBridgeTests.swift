@@ -71,4 +71,37 @@ final class BlockCopyBridgeTests: XCTestCase {
         XCTAssertTrue(BlockCopyBridge.write(expected, to: board))
         XCTAssertEqual(board.string(forType: .string), expected)
     }
+
+    func testDisposablePasteboardHelperReleasesOnNormalEarlyReturnAndThrow() {
+        // T-F24: Verify disposable named pasteboards allocated via `makeDisposablePasteboard`
+        // register cleanup and also verify scoped cleanup on early return and thrown errors.
+        var releasedTeardownBoard = false
+        let teardownBoard = makeDisposablePasteboard(prefix: "com.flux.tf24.teardown") {
+            releasedTeardownBoard = true
+        }
+        XCTAssertTrue(BlockCopyBridge.write("hello", to: teardownBoard))
+        XCTAssertEqual(teardownBoard.string(forType: .string), "hello")
+        XCTAssertFalse(releasedTeardownBoard, "Teardown release waits until test method finishes")
+
+        enum SyntheticFailure: Error { case boom }
+        func runWithScopedBoard(shouldThrow: Bool, earlyReturn: Bool, onRelease: () -> Void) throws -> String {
+            let scoped = NSPasteboard(name: NSPasteboard.Name("com.flux.tf24.scoped-\(UUID().uuidString)"))
+            defer {
+                scoped.releaseGlobally()
+                onRelease()
+            }
+            XCTAssertTrue(BlockCopyBridge.write("payload", to: scoped))
+            if earlyReturn { return "early" }
+            if shouldThrow { throw SyntheticFailure.boom }
+            return scoped.string(forType: .string) ?? ""
+        }
+
+        var earlyReleased = false
+        XCTAssertEqual(try? runWithScopedBoard(shouldThrow: false, earlyReturn: true) { earlyReleased = true }, "early")
+        XCTAssertTrue(earlyReleased, "T-F24: Early return must release disposable pasteboard")
+
+        var throwReleased = false
+        XCTAssertThrowsError(try runWithScopedBoard(shouldThrow: true, earlyReturn: false) { throwReleased = true })
+        XCTAssertTrue(throwReleased, "T-F24: Thrown error must release disposable pasteboard")
+    }
 }

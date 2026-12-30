@@ -1275,20 +1275,11 @@ final class CLIExporter: NSObject {
 
             if self.isFinished() { return }
 
-            let analysis: MarkdownImageDataCollector.AnalysisResult?
-            if resolved.pathExtension.lowercased() == "tsv" {
-                analysis = nil
-            } else {
-                analysis = MarkdownImageDataCollector.analyze(
-                    from: resolved,
-                    content: content,
-                    limits: .hostApp,
-                    inlineFileExtensions: ["svg"],
-                    includeInlinePayload: true,
-                    absoluteImageFolders: [resolved.deletingLastPathComponent()],
-                    shouldCancel: { [weak self] in self?.isFinished() ?? true }
-                )
-            }
+            let analysis = Self.analyzeImagesForExport(
+                fileURL: resolved,
+                content: content,
+                shouldCancel: { [weak self] in self?.isFinished() ?? true }
+            )
 
             if self.isFinished() { return }
 
@@ -1342,23 +1333,52 @@ final class CLIExporter: NSObject {
         }
     }
 
+    /// Shared CLI image analysis entry point used by both live export and regression tests (T-F20).
+    static func analyzeImagesForExport(
+        fileURL: URL,
+        content: String,
+        shouldCancel: @escaping () -> Bool = { false }
+    ) -> MarkdownImageDataCollector.AnalysisResult? {
+        if fileURL.pathExtension.lowercased() == "tsv" {
+            return nil
+        }
+        return MarkdownImageDataCollector.analyze(
+            from: fileURL,
+            content: content,
+            limits: .hostApp,
+            inlineFileExtensions: ["svg"],
+            includeInlinePayload: true,
+            absoluteImageFolders: [fileURL.deletingLastPathComponent()],
+            shouldCancel: shouldCancel
+        )
+    }
+
+    /// Shared `LocalSchemeHandler` configuration used by both live export and regression tests (T-F20).
+    static func makeConfiguredLocalSchemeHandler(
+        analysis: MarkdownImageDataCollector.AnalysisResult?,
+        inputURL: URL?
+    ) -> LocalSchemeHandler {
+        let handler = LocalSchemeHandler()
+        handler.limits = .hostApp
+        if let analysis {
+            handler.setAuthorizedResources(
+                analysis.authorizedResources,
+                baseDirectory: analysis.canonicalBaseDirectory,
+                prefixAliases: analysis.prefixAliases
+            )
+        } else if let inputURL {
+            handler.setAuthorizedResources([], baseDirectory: inputURL.deletingLastPathComponent())
+        }
+        return handler
+    }
+
     private func setupWebView() {
         let config = WKWebViewConfiguration()
         let ucc = WKUserContentController()
         ucc.add(self, name: "logger")
         config.userContentController = ucc
 
-        let handler = LocalSchemeHandler()
-        handler.limits = .hostApp
-        if let analysis = imageAnalysis {
-            handler.setAuthorizedResources(
-                analysis.authorizedResources,
-                baseDirectory: analysis.canonicalBaseDirectory,
-                prefixAliases: analysis.prefixAliases
-            )
-        } else if let inputURL = resolvedInputURL {
-            handler.setAuthorizedResources([], baseDirectory: inputURL.deletingLastPathComponent())
-        }
+        let handler = Self.makeConfiguredLocalSchemeHandler(analysis: imageAnalysis, inputURL: resolvedInputURL)
         localSchemeHandler = handler
         config.setURLSchemeHandler(handler, forURLScheme: "local-md")
 

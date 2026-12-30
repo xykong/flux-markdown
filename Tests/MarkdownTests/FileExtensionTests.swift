@@ -240,145 +240,152 @@ final class FileExtensionTests: XCTestCase {
 
     // MARK: - UTI Declaration Tests (Info.plist)
 
+    private func projectRoot() -> URL {
+        URL(fileURLWithPath: #file)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private func parsePlistDictionary(data: Data) throws -> [String: Any] {
+        let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        return try XCTUnwrap(obj as? [String: Any], "Info.plist root must be a dictionary")
+    }
+
+    private func loadPlistDictionary(relativePath: String) throws -> [String: Any] {
+        let url = projectRoot().appendingPathComponent(relativePath)
+        return try parsePlistDictionary(data: try Data(contentsOf: url))
+    }
+
+    private func appDocumentContentTypes(from plist: [String: Any]) throws -> Set<String> {
+        let docTypes = try XCTUnwrap(plist["CFBundleDocumentTypes"] as? [[String: Any]],
+                                     "App Info.plist must contain CFBundleDocumentTypes")
+        var utis = Set<String>()
+        for entry in docTypes {
+            if let types = entry["LSItemContentTypes"] as? [String] {
+                utis.formUnion(types)
+            }
+        }
+        return utis
+    }
+
+    private func appExportedTypeMap(from plist: [String: Any]) throws -> [String: Set<String>] {
+        let exported = try XCTUnwrap(plist["UTExportedTypeDeclarations"] as? [[String: Any]],
+                                     "App Info.plist must contain UTExportedTypeDeclarations")
+        var result: [String: Set<String>] = [:]
+        for decl in exported {
+            guard let id = decl["UTTypeIdentifier"] as? String else { continue }
+            let tags = decl["UTTypeTagSpecification"] as? [String: Any]
+            let exts = (tags?["public.filename-extension"] as? [String]) ?? []
+            result[id, default: []].formUnion(exts)
+        }
+        return result
+    }
+
+    private func quickLookSupportedContentTypes(from plist: [String: Any]) throws -> Set<String> {
+        let nsExt = try XCTUnwrap(plist["NSExtension"] as? [String: Any],
+                                  "Extension Info.plist must contain NSExtension")
+        let attrs = try XCTUnwrap(nsExt["NSExtensionAttributes"] as? [String: Any],
+                                  "Extension Info.plist must contain NSExtensionAttributes")
+        let types = try XCTUnwrap(attrs["QLSupportedContentTypes"] as? [String],
+                                  "Extension Info.plist must contain QLSupportedContentTypes")
+        return Set(types)
+    }
+
     func testUTIDeclarations_appInfoPlistExists() {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Markdown/Info.plist")
+        let plistURL = projectRoot().appendingPathComponent("Sources/Markdown/Info.plist")
         XCTAssertTrue(FileManager.default.fileExists(atPath: plistURL.path),
                       "Sources/Markdown/Info.plist must exist")
     }
 
     func testUTIDeclarations_extensionInfoPlistExists() {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/MarkdownPreview/Info.plist")
+        let plistURL = projectRoot().appendingPathComponent("Sources/MarkdownPreview/Info.plist")
         XCTAssertTrue(FileManager.default.fileExists(atPath: plistURL.path),
                       "Sources/MarkdownPreview/Info.plist must exist")
     }
 
     func testUTIDeclarations_appPlistContainsMmdUTI() throws {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Markdown/Info.plist")
-        let plistContent = try String(contentsOf: plistURL, encoding: .utf8)
-        XCTAssertTrue(plistContent.contains("com.fluxmarkdown.mmd"),
-                      "App Info.plist must declare com.fluxmarkdown.mmd UTI")
-        XCTAssertTrue(plistContent.contains("<string>mmd</string>"),
-                      "App Info.plist must map .mmd extension to UTI")
+        let plist = try loadPlistDictionary(relativePath: "Sources/Markdown/Info.plist")
+        let docUTIs = try appDocumentContentTypes(from: plist)
+        let exported = try appExportedTypeMap(from: plist)
+        XCTAssertTrue(docUTIs.contains("com.fluxmarkdown.mmd"),
+                      "App Info.plist CFBundleDocumentTypes must declare com.fluxmarkdown.mmd UTI")
+        XCTAssertEqual(exported["com.fluxmarkdown.mmd"]?.contains("mmd"), true,
+                       "App Info.plist UTExportedTypeDeclarations must map .mmd extension to com.fluxmarkdown.mmd")
     }
 
     func testUTIDeclarations_appPlistContainsLivemdUTI() throws {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Markdown/Info.plist")
-        let plistContent = try String(contentsOf: plistURL, encoding: .utf8)
-        XCTAssertTrue(plistContent.contains("com.fluxmarkdown.livemd"),
-                      "App Info.plist must declare com.fluxmarkdown.livemd UTI")
-        XCTAssertTrue(plistContent.contains("<string>livemd</string>"),
-                      "App Info.plist must map .livemd extension to UTI")
+        let plist = try loadPlistDictionary(relativePath: "Sources/Markdown/Info.plist")
+        let docUTIs = try appDocumentContentTypes(from: plist)
+        let exported = try appExportedTypeMap(from: plist)
+        XCTAssertTrue(docUTIs.contains("com.fluxmarkdown.livemd"),
+                      "App Info.plist CFBundleDocumentTypes must declare com.fluxmarkdown.livemd UTI")
+        XCTAssertEqual(exported["com.fluxmarkdown.livemd"]?.contains("livemd"), true,
+                       "App Info.plist UTExportedTypeDeclarations must map .livemd extension to com.fluxmarkdown.livemd")
     }
 
     func testUTIDeclarations_appPlistContainsMdcUTI() throws {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Markdown/Info.plist")
-        let plistContent = try String(contentsOf: plistURL, encoding: .utf8)
-        XCTAssertTrue(plistContent.contains("com.fluxmarkdown.mdc"),
-                      "App Info.plist must declare com.fluxmarkdown.mdc UTI")
-        XCTAssertTrue(plistContent.contains("<string>mdc</string>"),
-                      "App Info.plist must map .mdc extension to UTI")
+        let plist = try loadPlistDictionary(relativePath: "Sources/Markdown/Info.plist")
+        let docUTIs = try appDocumentContentTypes(from: plist)
+        let exported = try appExportedTypeMap(from: plist)
+        XCTAssertTrue(docUTIs.contains("com.fluxmarkdown.mdc"),
+                      "App Info.plist CFBundleDocumentTypes must declare com.fluxmarkdown.mdc UTI")
+        XCTAssertEqual(exported["com.fluxmarkdown.mdc"]?.contains("mdc"), true,
+                       "App Info.plist UTExportedTypeDeclarations must map .mdc extension to com.fluxmarkdown.mdc")
     }
 
     func testUTIDeclarations_appPlistContainsMdwnExtension() throws {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Markdown/Info.plist")
-        let plistContent = try String(contentsOf: plistURL, encoding: .utf8)
-        XCTAssertTrue(plistContent.contains("<string>mdwn</string>"),
-                      "App Info.plist must declare mdwn extension")
+        let plist = try loadPlistDictionary(relativePath: "Sources/Markdown/Info.plist")
+        let exported = try appExportedTypeMap(from: plist)
+        XCTAssertEqual(exported["com.fluxmarkdown.mdwn"]?.contains("mdwn"), true,
+                       "App Info.plist must export .mdwn extension under com.fluxmarkdown.mdwn")
     }
 
     func testUTIDeclarations_appPlistExportsMarkdownExtensions() throws {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Markdown/Info.plist")
-        let plistContent = try String(contentsOf: plistURL, encoding: .utf8)
-        XCTAssertTrue(plistContent.contains("UTExportedTypeDeclarations"),
-                      "App Info.plist must use UTExportedTypeDeclarations for unknown extensions")
+        let plist = try loadPlistDictionary(relativePath: "Sources/Markdown/Info.plist")
+        let exported = try appExportedTypeMap(from: plist)
         let exportedExtensions = ["markdown", "mdown", "mkd", "mkdn", "mkdown", "mdwn"]
         for ext in exportedExtensions {
-            XCTAssertTrue(plistContent.contains("com.fluxmarkdown.\(ext)"),
-                          "App Info.plist must export UTI for .\(ext)")
+            XCTAssertEqual(exported["com.fluxmarkdown.\(ext)"]?.contains(ext), true,
+                           "App Info.plist must export UTI com.fluxmarkdown.\(ext) for .\(ext)")
         }
     }
 
     func testUTIDeclarations_extensionPlistContainsMmdUTI() throws {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/MarkdownPreview/Info.plist")
-        let plistContent = try String(contentsOf: plistURL, encoding: .utf8)
-        XCTAssertTrue(plistContent.contains("com.fluxmarkdown.mmd"),
+        let plist = try loadPlistDictionary(relativePath: "Sources/MarkdownPreview/Info.plist")
+        let extUTIs = try quickLookSupportedContentTypes(from: plist)
+        XCTAssertTrue(extUTIs.contains("com.fluxmarkdown.mmd"),
                       "Extension Info.plist QLSupportedContentTypes must include com.fluxmarkdown.mmd")
     }
 
     func testUTIDeclarations_extensionPlistContainsLivemdUTI() throws {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/MarkdownPreview/Info.plist")
-        let plistContent = try String(contentsOf: plistURL, encoding: .utf8)
-        XCTAssertTrue(plistContent.contains("com.fluxmarkdown.livemd"),
+        let plist = try loadPlistDictionary(relativePath: "Sources/MarkdownPreview/Info.plist")
+        let extUTIs = try quickLookSupportedContentTypes(from: plist)
+        XCTAssertTrue(extUTIs.contains("com.fluxmarkdown.livemd"),
                       "Extension Info.plist QLSupportedContentTypes must include com.fluxmarkdown.livemd")
     }
 
     func testUTIDeclarations_extensionPlistContainsMdcUTI() throws {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/MarkdownPreview/Info.plist")
-        let plistContent = try String(contentsOf: plistURL, encoding: .utf8)
-        XCTAssertTrue(plistContent.contains("com.fluxmarkdown.mdc"),
+        let plist = try loadPlistDictionary(relativePath: "Sources/MarkdownPreview/Info.plist")
+        let extUTIs = try quickLookSupportedContentTypes(from: plist)
+        XCTAssertTrue(extUTIs.contains("com.fluxmarkdown.mdc"),
                       "Extension Info.plist QLSupportedContentTypes must include com.fluxmarkdown.mdc")
     }
 
     func testUTIDeclarations_extensionPlistContainsIAWriterMarkdownUTI() throws {
-        let plistURL = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/MarkdownPreview/Info.plist")
-        let plistContent = try String(contentsOf: plistURL, encoding: .utf8)
-        XCTAssertTrue(plistContent.contains("net.ia.markdown"),
+        let plist = try loadPlistDictionary(relativePath: "Sources/MarkdownPreview/Info.plist")
+        let extUTIs = try quickLookSupportedContentTypes(from: plist)
+        XCTAssertTrue(extUTIs.contains("net.ia.markdown"),
                       "Extension Info.plist QLSupportedContentTypes must include iA Writer's net.ia.markdown UTI")
     }
 
     func testUTIDeclarations_bothPlistsDeclareSameUTIs() throws {
-        let root = URL(fileURLWithPath: #file)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let appPlist = try String(contentsOf: root.appendingPathComponent("Sources/Markdown/Info.plist"), encoding: .utf8)
-        let extPlist = try String(contentsOf: root.appendingPathComponent("Sources/MarkdownPreview/Info.plist"), encoding: .utf8)
+        let appPlist = try loadPlistDictionary(relativePath: "Sources/Markdown/Info.plist")
+        let extPlist = try loadPlistDictionary(relativePath: "Sources/MarkdownPreview/Info.plist")
+        let appUTIs = try appDocumentContentTypes(from: appPlist)
+        let extUTIs = try quickLookSupportedContentTypes(from: extPlist)
 
-        let requiredUTIs = [
+        let requiredUTIs: Set<String> = [
             "net.daringfireball.markdown",
             "public.markdown",
             "net.ia.markdown",
@@ -397,12 +404,25 @@ final class FileExtensionTests: XCTestCase {
             "com.fluxmarkdown.mdwn",
             "public.tab-separated-values-text",
         ]
-        for uti in requiredUTIs {
-            XCTAssertTrue(appPlist.contains(uti),
-                          "App Info.plist must reference UTI: \(uti)")
-            XCTAssertTrue(extPlist.contains(uti),
-                          "Extension Info.plist must reference UTI: \(uti)")
-        }
+        XCTAssertEqual(appUTIs, extUTIs,
+                       "App CFBundleDocumentTypes union and Quick Look QLSupportedContentTypes must match exactly")
+        XCTAssertTrue(requiredUTIs.isSubset(of: appUTIs),
+                      "App Info.plist missing required UTIs: \(requiredUTIs.subtracting(appUTIs))")
+        XCTAssertTrue(requiredUTIs.isSubset(of: extUTIs),
+                      "Extension Info.plist missing required UTIs: \(requiredUTIs.subtracting(extUTIs))")
+
+        // T-F21 negative control: commenting out <string>com.fluxmarkdown.mmd</string> in XML while
+        // keeping its literal text MUST drop the parsed QLSupportedContentTypes entry!
+        let extXML = try String(contentsOf: projectRoot().appendingPathComponent("Sources/MarkdownPreview/Info.plist"), encoding: .utf8)
+        let targetElement = "<string>com.fluxmarkdown.mmd</string>"
+        XCTAssertTrue(extXML.contains(targetElement))
+        let commentedXML = extXML.replacingOccurrences(of: targetElement, with: "<!-- \(targetElement) -->")
+        XCTAssertTrue(commentedXML.contains("com.fluxmarkdown.mmd"), "Raw string check would still pass on commented XML")
+        let parsedCommented = try parsePlistDictionary(data: Data(commentedXML.utf8))
+        let commentedUTIs = try quickLookSupportedContentTypes(from: parsedCommented)
+        XCTAssertEqual(commentedUTIs.count, extUTIs.count - 1)
+        XCTAssertFalse(commentedUTIs.contains("com.fluxmarkdown.mmd"),
+                       "T-F21: Deserialized plist check must reject commented-out com.fluxmarkdown.mmd")
     }
 
     // MARK: - Supported Extension Enumeration Test

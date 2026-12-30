@@ -1126,18 +1126,34 @@ class Round35ScriptsHardeningTests(unittest.TestCase):
             ok_if, reason_if = validate_png_thumbnail(bad_inter_filter)
             self.assertFalse(ok_if, f"Interlaced invalid filter byte 9 must be rejected: {(ok_if, reason_if)}")
 
-            # 6. B-18: bench.mjs with empty fixtures directory exits nonzero and keeps prior latest JSON intact!
-            empty_fixtures = root / "empty-fixtures"
-            empty_fixtures.mkdir()
-            sentinel_out = root / "js-bench-latest.json"
+            # 6. B-18 & R62 T-F07: Disposable project running real bench.mjs entrypoint with empty
+            # benchmark/fixtures/ (and separately a non-matching --fixture filter) exits 1 with exact
+            # diagnostics BEFORE launching Chromium, keeping benchmark/results/js-bench-latest.json intact!
+            bench_proj = root / "bench-proj"
+            (bench_proj / "benchmark/js-bench").mkdir(parents=True)
+            (bench_proj / "benchmark/fixtures").mkdir(parents=True)
+            (bench_proj / "benchmark/results").mkdir(parents=True)
+            (bench_proj / "web-renderer/dist").mkdir(parents=True)
+            shutil.copy2(ROOT / "benchmark/js-bench/bench.mjs", bench_proj / "benchmark/js-bench/bench.mjs")
+            shutil.copy2(ROOT / "benchmark/fixture-expectations.json", bench_proj / "benchmark/fixture-expectations.json")
+            (bench_proj / "web-renderer/dist/index.html").write_text("<!doctype html><html></html>\n", encoding="utf-8")
+            sentinel_out = bench_proj / "benchmark/results/js-bench-latest.json"
             sentinel_bytes = b'{"results":[{"fixture":"keep-me"}]}\n'
             sentinel_out.write_bytes(sentinel_bytes)
-            r_js = run_cmd(
-                ["node", str(ROOT / "benchmark/js-bench/bench.mjs"), "--fixtures", str(empty_fixtures), "--output", str(sentinel_out)],
-                timeout=20,
-            )
-            self.assertNotEqual(r_js.returncode, 0, "Empty fixtures dir must fail nonzero before launching Chromium!")
+
+            r_js = run_cmd(["node", str(bench_proj / "benchmark/js-bench/bench.mjs")], cwd=bench_proj, timeout=20)
+            self.assertEqual(r_js.returncode, 1, f"T-F07: Empty fixtures dir must exit 1 (not usage exit 2): {r_js.stderr}")
+            self.assertIn("No benchmark fixtures", r_js.stderr)
             self.assertEqual(sentinel_out.read_bytes(), sentinel_bytes, "Existing benchmark output must stay unchanged!")
+
+            (bench_proj / "benchmark/fixtures/01-sample.md").write_text("# Sample\n", encoding="utf-8")
+            r_miss = run_cmd(
+                ["node", str(bench_proj / "benchmark/js-bench/bench.mjs"), "--fixture", "nonexistent-xyz"],
+                cwd=bench_proj, timeout=20,
+            )
+            self.assertEqual(r_miss.returncode, 1, f"T-F07: Unmatched --fixture filter must exit 1: {r_miss.stderr}")
+            self.assertIn("No fixtures match filter", r_miss.stderr)
+            self.assertEqual(sentinel_out.read_bytes(), sentinel_bytes)
 
             # Verify Swift RenderBenchmarkTests also guards empty fixtures before saveResults!
             swift_bench = (ROOT / "benchmark/swift-bench/RenderBenchmarkTests.swift").read_text(encoding="utf-8")
