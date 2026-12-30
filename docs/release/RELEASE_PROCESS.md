@@ -74,8 +74,8 @@ Perl/Shell 可执行代码。GitHub Release 说明与 Sparkle HTML 共用
 
 ### 产物与测试
 
-- 默认采用 prepare-only 流程。正式包保持 macOS 11、arm64/x86_64；本地 Xcode
-  不支持 macOS 11 时使用固定 Xcode 16.4 的远程发布构建，不能提高正式部署目标绕过。
+- 默认采用 prepare-only 流程。正式包保持 macOS 12.0、arm64/x86_64 双架构；本机
+  兼容 Xcode（16.4 / 27+）可直接本地构建，也可使用 `RELEASE_REMOTE_BUILD=1` 走远程构建。
 - 验证工作流对应最终标签 SHA，不把旧提交的绿灯当作新代码通过。
   纯文档收尾提交可引用同一产品/脚本内容的验证，并说明对应提交。
 - 记录真实的通过数、跳过数和失败原因。CI 失败先看日志；外部依赖失败可以针对

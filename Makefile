@@ -166,7 +166,7 @@ delete-release:
 	./scripts/delete_release.sh "$(VERSION)"
 
 check_toolchain:
-	@./scripts/check-build-toolchain.sh $(or $(LOCAL_DEPLOYMENT_TARGET),11.0)
+	@./scripts/check-build-toolchain.sh $(or $(LOCAL_DEPLOYMENT_TARGET),12.0)
 
 clean:
 	@if [ -d FluxMarkdown.xcodeproj ]; then \

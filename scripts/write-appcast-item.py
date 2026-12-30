@@ -1686,8 +1686,8 @@ def validate_managed_item_element(
     if not desc_text:
         raise ValueError(f'Target appcast item <description> for {target_version} must be non-empty')
     min_sys = node.findall('s:minimumSystemVersion', namespaces=ns)
-    if (min_sys[0].text or '').strip() != '11.0':
-        raise ValueError(f'Target appcast item minimumSystemVersion must be 11.0 (got {(min_sys[0].text or "")!r})')
+    if (min_sys[0].text or '').strip() != '12.0':
+        raise ValueError(f'Target appcast item minimumSystemVersion must be 12.0 (got {(min_sys[0].text or "")!r})')
     enc = node.findall('enclosure')[0]
     sig_attr = f'{{{SPARKLE}}}edSignature'
     required_enc_attrs = {'url', 'length', 'type', sig_attr}

@@ -54,12 +54,12 @@ git diff --check
 
 ```bash
 set -euo pipefail
-RELEASE_REMOTE_BUILD=1 RELEASE_PREPARE_ONLY=1 make release minor
+RELEASE_PREPARE_ONLY=1 make release minor
 ```
 
-这是实际准备操作：脚本会提交版本、创建并推送标签、触发远程构建、生成 DMG 和源码包。
+这是实际准备操作：脚本会提交版本、创建并推送标签、在隔离目录构建正式包（或传 `RELEASE_REMOTE_BUILD=1` 走远程构建）、生成 DMG 和源码包。
 它在 manifest 生成后停下。patch/major 仅在用户明确指定时替换命令中的 minor。
-本地兼容工具链可以省略 `RELEASE_REMOTE_BUILD=1`，但必须保持正式包 macOS 11 和双架构。
+无论本地构建还是远程构建，均须保持正式包 macOS 12.0 和 `arm64/x86_64` 双架构。
 
 准备成功后确定本次目标版本，并从该版本已验证的 manifest 解析唯一的版本绑定 DMG 路径与摘要（不要复用可被新版本覆盖的共享 `build/artifacts/FluxMarkdown.dmg`）；后续命令沿用这些变量：
 
@@ -79,7 +79,7 @@ node scripts/render-release-notes.cjs CHANGELOG.md "$release_version" > "$eviden
 ```
 
 检查远程工作流 SHA 与标签一致、构建来源/包版本、主程序/扩展/搜索服务的双架构和
-macOS 11 最低目标、嵌套签名和权限。远程下载脚本已有这些检查，但仍需记录执行结果。
+macOS 12.0 最低目标、嵌套签名和权限。远程下载脚本已有这些检查，但仍需记录执行结果。
 查看原始 `release_notes_tmp.md` 和 HTML 预览：用户条目、发起人/实现者、链接和限制
 说明正确，署名在对应条目内。不要改写已绑定 manifest 的 notes。
 

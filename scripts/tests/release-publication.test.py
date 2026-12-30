@@ -155,7 +155,7 @@ exit 0
         # Use REAL write-appcast-item.py in the generate-appcast mock so commits, retry dedup & baseline checks run for real (P3-14, B7-10).
         self.write_script('scripts/generate-appcast.sh', f'''
 VER=$(tr -d '[:space:]' < .version)
-ITEM="<item><title>Version $VER</title><link>https://github.com/xykong/flux-markdown/releases/tag/v$VER</link><pubDate>Mon, 08 Nov 2026 00:00:00 +0000</pubDate><description><![CDATA[<p>notes</p>]]></description><sparkle:version>1</sparkle:version><sparkle:shortVersionString>$VER</sparkle:shortVersionString><sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion><enclosure url=\\"https://github.com/xykong/flux-markdown/releases/download/v$VER/FluxMarkdown.dmg\\" length=\\"{len(RFC8032_V2_MSG)}\\" type=\\"application/octet-stream\\" sparkle:edSignature=\\"{RFC8032_V2_SIG_B64}\\"/></item>"
+ITEM="<item><title>Version $VER</title><link>https://github.com/xykong/flux-markdown/releases/tag/v$VER</link><pubDate>Mon, 08 Nov 2026 00:00:00 +0000</pubDate><description><![CDATA[<p>notes</p>]]></description><sparkle:version>1</sparkle:version><sparkle:shortVersionString>$VER</sparkle:shortVersionString><sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion><enclosure url=\\"https://github.com/xykong/flux-markdown/releases/download/v$VER/FluxMarkdown.dmg\\" length=\\"{len(RFC8032_V2_MSG)}\\" type=\\"application/octet-stream\\" sparkle:edSignature=\\"{RFC8032_V2_SIG_B64}\\"/></item>"
 printf '%s' "$ITEM" | "{sys.executable}" scripts/write-appcast-item.py appcast.xml "$VER"
 ''')
 

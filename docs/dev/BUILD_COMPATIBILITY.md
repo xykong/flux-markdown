@@ -1,8 +1,8 @@
 # Build and compatibility contract
 
-The product minimum remains macOS 11. Release CI is pinned to Xcode 16.4 on macos-15 and builds arm64 and x86_64. A deployment target is not a substitute for runtime acceptance on the minimum OS. Vite explicitly targets Safari 14 syntax; browser API/WASM compatibility still requires minimum-system testing.
+The product minimum is macOS 12.0 (Monterey), shipping as Universal (`arm64` + `x86_64`) binaries. Both local Xcode 27+ and Release CI (`macos-15` + Xcode 16.4) build `arm64` and `x86_64` for macOS 12.0 natively. A deployment target is not a substitute for runtime acceptance on the minimum OS. Vite explicitly targets Safari 14 syntax; browser API/WASM compatibility still requires minimum-system testing.
 
-Xcode 27 rejects the 11.0 target. Local `make app` detects this before invoking xcodebuild. Select a compatible installation for this command with `DEVELOPER_DIR`; no script changes the global xcode-select setting. For local diagnostics on a newer system, `make app LOCAL_DEPLOYMENT_TARGET=12.0` is explicit and temporary. Do not distribute it as a macOS 11 build.
+`scripts/check-build-toolchain.sh` validates the requested deployment target before invoking `xcodebuild` and never mutates the global `xcode-select` setting. Passing `LOCAL_DEPLOYMENT_TARGET` on the CLI is reserved for temporary local diagnostics and is rejected by release packaging.
 
 Renderer checks: `npm ci`, `npm run typecheck`, `npm test -- --runInBand`, `npm run build` from web-renderer. `scripts/test-renderer-webkit.sh` then tests the actual bundle offline in WebKit, including native Typst fonts/WASM and diagram engines. Both CI renderer jobs build; the macOS jobs run real WebKit checks.
 

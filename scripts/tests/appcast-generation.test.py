@@ -330,9 +330,9 @@ class AppcastTests(unittest.TestCase):
         self.assertEqual(self.generate('n\n').returncode, 0)
         self.assertEqual(before, (self.root / 'appcast.xml').read_bytes())
 
-        # Conflicting minimumSystemVersion (e.g., 13.0 instead of 11.0) must NOT be treated as identical!
+        # Conflicting minimumSystemVersion (e.g., 13.0 instead of 12.0) must NOT be treated as identical!
         appcast_path = self.root / 'appcast.xml'
-        appcast_path.write_text(appcast_path.read_text().replace('<sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>',
+        appcast_path.write_text(appcast_path.read_text().replace('<sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>',
                                                                  '<sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>'))
         res_minos = self.generate('n\n')
         self.assertNotEqual(res_minos.returncode, 0)

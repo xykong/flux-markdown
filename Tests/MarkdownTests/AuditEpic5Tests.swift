@@ -200,9 +200,9 @@ final class AuditEpic5Tests: XCTestCase {
         XCTAssertFalse(source.contains("preferenceObservationTimer"),
                        "Redundant 10-second polling timer in AppDelegate must be removed.")
         XCTAssertFalse(source.contains(".focusedSceneValue"),
-                       "MarkdownApp must not use macOS 12-only .focusedSceneValue (deploymentTarget is macOS 11.0).")
+                       "MarkdownApp should scope ViewMode via DocumentViewModeSelection instead of .focusedSceneValue.")
         XCTAssertTrue(source.contains("DocumentViewModeContext") && source.contains("DocumentViewModeSelection"),
-                      "ViewMode should be scoped per document window via macOS 11-compatible DocumentViewModeSelection.")
+                      "ViewMode should be scoped per document window via DocumentViewModeSelection.")
         XCTAssertEqual(source.components(separatedBy: "showToolbarToast(reloadSuccessToastMessage)").count - 1, 1,
                        "Reload toast should only fire after ToolbarFeedbackObserver confirms actual reload success.")
     }

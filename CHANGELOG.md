@@ -2,6 +2,9 @@
 ### Added
 - **Reveal in Finder**: Open the active saved Markdown file directly in Finder from **File → Reveal in Finder (`⌥⌘R`)**, the document toolbar folder button, or the preview context menu, with off-main-thread file checks and contextual recovery (**Open Containing Folder** or explicit **Copy Document Path**) if the file was moved or removed.
 
+### Changed
+- **Minimum system requirement raised to macOS 12 Monterey**: Release builds now target **macOS 12.0+** while continuing to ship as Universal (`arm64` + `x86_64`) binaries for both Apple Silicon and Intel Macs. macOS 11 Big Sur installations remain on `v1.66.973` via Sparkle.
+
 ### Fixed
 - **Local images, `<picture>`/`srcset`, and HTML/PDF export**: Fixed local image resolution across folders containing `#`/`%`/spaces, query/fragment suffixes (`?raw=true`, `#gh-dark-mode-only`), HTML entities, `file://` URLs, `<picture>`/`<source srcset>` (including filenames containing commas), and BMP images; raised Host App and CLI image budgets to 256 images / 256 MiB while keeping Quick Look bounded at 32 images, 8 MiB each and 8 MiB combined; switched to descriptor-safe `openat`/`O_NOFOLLOW` reading and linear-time single-pass Markdown/HTML image parsing; and moved HTML export image inlining to structured DOM slots so non-image links and code snippets are never altered.
 - **Manual Reload (`⌘R`) & live file monitoring**: Fixed manual reload to force a full re-render and refresh edited local images even when Markdown text is unchanged, preserve `forceFullRender` when queued before renderer handshake, report reload completion only after rendering finishes, avoid auto-retry loops on unchanged unreadable files, and close file-monitor descriptor/generation races.

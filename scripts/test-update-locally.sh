@@ -216,7 +216,7 @@ if [ -z "$SOURCE_APP" ]; then
         SOURCE_APP="/Applications/FluxMarkdown.app"
     else
         echo "❌ Usage: $0 [/path/to/built/FluxMarkdown.app]" >&2
-        echo "   Provide a built FluxMarkdown.app (or build first with 'make app LOCAL_DEPLOYMENT_TARGET=12.0')." >&2
+        echo "   Provide a built FluxMarkdown.app (or build first with 'make app')." >&2
         exit 2
     fi
 fi
@@ -649,7 +649,7 @@ if by_arch is not None:
 
 if not candidates:
     # Minimal non-Mach-O test fixture omitting LSMinimumSystemVersion defaults to the project target.
-    candidates.append("11.0")
+    candidates.append("12.0")
 effective_min = max(candidates, key=lambda s: parse_ver_tuple(s))
 print(effective_min)
 PY_VERIFY_NEW

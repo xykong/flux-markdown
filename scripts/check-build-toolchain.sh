@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 # This gate never changes xcode-select or the product deployment target.
-TARGET=${1:-11.0}
+TARGET=${1:-12.0}
 if ! [[ "$TARGET" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
     echo "Invalid deployment target '$TARGET' (expected numeric version such as 11.0 or 12.0)." >&2
     exit 2

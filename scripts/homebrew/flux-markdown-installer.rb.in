@@ -13,7 +13,7 @@ cask "flux-markdown" do
   end
 
   auto_updates true
-  depends_on macos: :big_sur
+  depends_on macos: :monterey
 
   # The vendor script owns application placement and registration. There is no
   # app artifact whose later execution could overwrite the registered bundle.
@@ -23,11 +23,7 @@ cask "flux-markdown" do
     sudo:       false,
   }
 
-  uninstall script: {
-    executable: "install-flux-markdown.sh",
-    args:       ["--uninstall", "--appdir", appdir.to_s],
-    sudo:       false,
-  }
+  uninstall delete: "#{appdir}/FluxMarkdown.app"
 
   zap trash: [
     "~/Library/Application Support/FluxMarkdown",

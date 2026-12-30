@@ -822,7 +822,7 @@ if (
     and (item.findtext('title') or '').strip() == f'Version {version}'
     and item.findtext('s:shortVersionString', namespaces=NS) == version
     and item.findtext('s:version', namespaces=NS) == build
-    and item.findtext('s:minimumSystemVersion', namespaces=NS) == '11.0'
+    and item.findtext('s:minimumSystemVersion', namespaces=NS) == '12.0'
     and item.findtext('link') == release_url
     and enc is not None
     and enc.get('url') == url
@@ -879,7 +879,7 @@ TEMP_ITEM=$(cat <<EOF
             <link>$RELEASE_URL</link>
             <sparkle:version>$BUILD_NUMBER</sparkle:version>
             <sparkle:shortVersionString>$FULL_VERSION</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
+            <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
             <pubDate>$PUB_DATE</pubDate>
             <enclosure
                 url="$DOWNLOAD_URL"

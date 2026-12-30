@@ -30,6 +30,6 @@ make ci-linux                      # Local mirror of CI Linux docs-and-renderer 
 ```
 
 ## Toolchain Invariants
-- **Deployment target**: macOS `11.0`, Universal (`arm64` + `x86_64`). Local Xcode ≥27 uses `LOCAL_DEPLOYMENT_TARGET=12.0` for local diagnostics; GitHub Actions (`macos-15` + Xcode 16.4) is the authoritative macOS 11 gate.
+- **Deployment target**: macOS `12.0`, Universal (`arm64` + `x86_64`), supported natively by both local Xcode 27+ and GitHub Actions (`macos-15` + Xcode 16.4).
 - **Unified Python**: `uv`-managed Python `3.14` (`.python-version`, `scripts/lib/python.sh`); never introduce a dual Python matrix.
 - **Localization**: 6 locales (`en`, `zh-Hans`, `de`, `es`, `fr`, `ar`), switched at runtime via `Bundle.main` swizzle in `Sources/Shared/LocalizationManager.swift`.

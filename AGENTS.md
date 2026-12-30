@@ -45,8 +45,8 @@ macOS QuickLook extension for Markdown files. Hybrid architecture: Native Swift 
 - **Sandbox & Entitlements**: Host app (`Markdown`) runs **unsandboxed** (Debug & Release omit App Sandbox to support arbitrary local document opening, external images, CLI PDF export, and Sparkle updates). Quick Look extension (`MarkdownPreview`) and XPC broker (`SearchLauncher`) run with **App Sandbox enabled** and scoped read/write exceptions (`com.apple.security.files.user-selected.read-only`, scoped home/app-group exceptions, verified at release time by `scripts/verify-release-entitlements.sh`; see `docs/dev/ARCHITECTURE.md`).
 - **Release Flow**:
   1. **Prepare changes**: Verify issue/report authors, credit them inside the corresponding CHANGELOG items, test, and directly merge own work into master. PR analysis is only for external or explicitly requested PRs.
-  2. **Prepare artifacts**: Default to `RELEASE_REMOTE_BUILD=1 RELEASE_PREPARE_ONLY=1 make release minor`. The script owns version/build calculation, commits the version before tagging, and binds final artifacts in a manifest.
-  3. **Verify and publish**: Validate the final tag build, tests, macOS 11/universal targets, signatures and manifest, then run `scripts/publish-release.sh`. Explicitly commit/push noninteractive Homebrew changes and verify both remote cask files.
+  2. **Prepare artifacts**: Run `RELEASE_PREPARE_ONLY=1 make release minor` (local Xcode targeting macOS 12.0 + Universal, or `RELEASE_REMOTE_BUILD=1` for CI remote build). The script owns version/build calculation, commits the version before tagging, and binds final artifacts in a manifest.
+  3. **Verify and publish**: Validate the final tag build, tests, macOS 12.0/universal targets, signatures and manifest, then run `scripts/publish-release.sh`. Explicitly commit/push noninteractive Homebrew changes and verify both remote cask files.
   4. **Celebration artwork (required)**: Generate version-specific artwork, inspect the original and final 1200×800 WebP (target 100–200 KB), upload it at the top of Release Notes, verify public download and actual browser rendering. Broken/unavailable rendering remains pending.
   5. **Close out**: Read back GitHub, the actual public Sparkle feed and Homebrew; verify inline credits, record evidence and remaining limits, and perform applicable issue follow-up. Published channels or a successful script do not imply all acceptance checks passed.
   6. Read `docs/release/RELEASE_PROCESS.md` and `docs/release/RELEASE_RUNBOOK.md` before any release/correction. Use `docs/release/RELEASE_RECORD_TEMPLATE.md` for the result. Metadata corrections never rebuild published artifacts or rewrite manifest-bound notes.
@@ -216,12 +216,10 @@ log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
   choose patch-only releases unless the user explicitly requests one. The third
   component remains the script-generated commit-count build number.
 
-## Architecture verification scope (maintainer decision, 2026-11-09)
+## Architecture verification scope (maintainer decision, 2026-12-31)
 
+- Official deployment target is **macOS 12.0 (Monterey)**, Universal (`arm64` + `x86_64`), raised from macOS 11.0 based on 180-day production telemetry (4,009 installations: 79 active Intel `x86_64`, 0 macOS 11).
 - Validate Intel (`x86_64`) functionality on the available Intel device.
-- macOS 11 runtime testing is not required and must not block acceptance or release.
-- This testing-scope decision does not change the minimum deployment target or
-  imply macOS 11 runtime verification. Preserve existing build configuration.
 - Signing, notarization and installed-app functional checks remain applicable.
 
 ## Python engineering tooling policy (maintainer decision, 2026-12-30)
@@ -261,4 +259,4 @@ log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
     compiled bundle outputs; raw regex/substring matching on production source files
     does not count as a behavioral regression test.
   - **Continuous CI Signal**: Keep unpushed local `master` commits ≤ 1 working day
-    and verify green GitHub Actions CI (Xcode 16.4 / macOS 11 target) routinely.
+    and verify green GitHub Actions CI (Xcode 16.4 / macOS 12.0 target) routinely.

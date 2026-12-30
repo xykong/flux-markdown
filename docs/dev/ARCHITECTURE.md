@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-**FluxMarkdown** is a macOS native Markdown viewer and Finder Quick Look extension built on a hybrid **Swift (AppKit + SwiftUI) + TypeScript (`WKWebView`)** architecture. It runs offline with bundled renderer assets across macOS 11+ (`arm64` + `x86_64` Universal binaries).
+**FluxMarkdown** is a macOS native Markdown viewer and Finder Quick Look extension built on a hybrid **Swift (AppKit + SwiftUI) + TypeScript (`WKWebView`)** architecture. It runs offline with bundled renderer assets across macOS 12+ (`arm64` + `x86_64` Universal binaries).
 
 ## 2. Process & Target Topology
 

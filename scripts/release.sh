@@ -26,7 +26,7 @@ fi
 
 if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
     echo "❌ Error: LOCAL_DEPLOYMENT_TARGET must not be set during release preparation." >&2
-    echo "   Use RELEASE_REMOTE_BUILD=1 (recommended) or Xcode 16.4 targeting macOS 11.0." >&2
+    echo "   Use local Xcode targeting macOS 12.0 or RELEASE_REMOTE_BUILD=1." >&2
     exit 1
 fi
 

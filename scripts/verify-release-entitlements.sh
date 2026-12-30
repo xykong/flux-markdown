@@ -252,19 +252,19 @@ for label, plist_path, expected_id, expected_exec in bundles:
     if not allow_host_arch:
         if label in ("FluxMarkdown.app", "MarkdownPreview.appex"):
             ls_min = info.get("LSMinimumSystemVersion")
-            if not isinstance(ls_min, str) or ls_min.strip() != "11.0":
-                sys.exit(f"{label} LSMinimumSystemVersion must be '11.0' (got {ls_min!r})")
+            if not isinstance(ls_min, str) or ls_min.strip() != "12.0":
+                sys.exit(f"{label} LSMinimumSystemVersion must be '12.0' (got {ls_min!r})")
         else:
             ls_min = info.get("LSMinimumSystemVersion")
-            if ls_min is not None and (not isinstance(ls_min, str) or ls_min.strip() != "11.0"):
-                sys.exit(f"{label} LSMinimumSystemVersion must be '11.0' when present (got {ls_min!r})")
+            if ls_min is not None and (not isinstance(ls_min, str) or ls_min.strip() != "12.0"):
+                sys.exit(f"{label} LSMinimumSystemVersion must be '12.0' when present (got {ls_min!r})")
         by_arch = info.get("LSMinimumSystemVersionByArchitecture")
         if by_arch is not None:
             if not isinstance(by_arch, dict):
                 sys.exit(f"{label} LSMinimumSystemVersionByArchitecture must be a dictionary (got {type(by_arch).__name__})")
             for arch_key, arch_min in by_arch.items():
-                if not isinstance(arch_min, str) or arch_min.strip() != "11.0":
-                    sys.exit(f"{label} LSMinimumSystemVersionByArchitecture[{arch_key!r}] must be '11.0' (got {arch_min!r})")
+                if not isinstance(arch_min, str) or arch_min.strip() != "12.0":
+                    sys.exit(f"{label} LSMinimumSystemVersionByArchitecture[{arch_key!r}] must be '12.0' (got {arch_min!r})")
     versions.add(short_v)
     builds.add(build_v)
 
@@ -315,7 +315,7 @@ if not expected_sparkle_key and source_info_plist:
         sys.exit(f"Packaged SUPublicEDKey ({pub_key!r}) differs from source Info.plist ({src_key!r})")
 PY
 
-echo "🔐 Verifying exact architectures and per-slice macOS 11.0 minimum deployment target..."
+echo "🔐 Verifying exact architectures and per-slice macOS 12.0 minimum deployment target..."
 APP_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Contents/Info.plist")
 APPEX_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APPEX_PATH/Contents/Info.plist")
 LAUNCHER_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$LAUNCHER_PATH/Contents/Info.plist")
@@ -365,15 +365,15 @@ platform_matches = re.findall(r'^\s*platform\s+(\S+)\s*$', text, re.MULTILINE)
 minos_matches = re.findall(r'^\s*minos\s+(\S+)\s*$', text, re.MULTILINE)
 if len(platform_matches) != 1 or platform_matches[0] != "MACOS":
     sys.exit(f"Unexpected macOS platform metadata for {arch} slice of {binary}: {platform_matches!r}")
-if len(minos_matches) != 1 or minos_matches[0] != "11.0":
-    sys.exit(f"Deployment target for {arch} slice of {binary} is not macOS 11.0 (got {minos_matches!r})")
+if len(minos_matches) != 1 or minos_matches[0] != "12.0":
+    sys.exit(f"Deployment target for {arch} slice of {binary} is not macOS 12.0 (got {minos_matches!r})")
 PY
         done
     fi
 done
 
 # B31-14: Verify packaged embedded Sparkle.framework Mach-O and required update helpers cover all
-# required host architectures and have a macOS minimum OS compatible with macOS 11.0 (<= 11.0)!
+# required host architectures and have a macOS minimum OS compatible with macOS 12.0 (<= 12.0)!
 echo "🔐 Verifying embedded Sparkle.framework runtime architectures and minimum OS..."
 SPARKLE_FW="$APP_PATH/Contents/Frameworks/Sparkle.framework"
 [ -d "$SPARKLE_FW" ] && [ ! -L "$SPARKLE_FW" ] || fail "Missing embedded Sparkle.framework at $SPARKLE_FW"
@@ -460,20 +460,20 @@ def parse_ver(s: str) -> tuple[int, ...]:
         parts.append(0)
     return tuple(parts[:3])
 
-# Accept LC_BUILD_VERSION (platform MACOS + minos <= 11.0) OR legacy LC_VERSION_MIN_MACOSX (version <= 11.0).
+# Accept LC_BUILD_VERSION (platform MACOS + minos <= 12.0) OR legacy LC_VERSION_MIN_MACOSX (version <= 12.0).
 if "LC_BUILD_VERSION" in text:
     platforms = re.findall(r'^\s*platform\s+(\S+)\s*$', text, re.MULTILINE)
     minos = re.findall(r'^\s*minos\s+([0-9]+(?:\.[0-9]+)*)\s*$', text, re.MULTILINE)
     if len(platforms) != 1 or platforms[0] != "MACOS" or len(minos) != 1:
         sys.exit(f"Unexpected macOS build metadata for {arch} slice of Sparkle binary {binary}: {text!r}")
-    if parse_ver(minos[0]) > (11, 0, 0):
-        sys.exit(f"Sparkle binary {binary} ({arch}) requires macOS {minos[0]} > 11.0")
+    if parse_ver(minos[0]) > (12, 0, 0):
+        sys.exit(f"Sparkle binary {binary} ({arch}) requires macOS {minos[0]} > 12.0")
 elif "LC_VERSION_MIN_MACOSX" in text:
     vers = re.findall(r'^\s*version\s+([0-9]+(?:\.[0-9]+)*)\s*$', text, re.MULTILINE)
     if len(vers) != 1:
         sys.exit(f"Unexpected LC_VERSION_MIN_MACOSX metadata for {arch} slice of Sparkle binary {binary}: {text!r}")
-    if parse_ver(vers[0]) > (11, 0, 0):
-        sys.exit(f"Sparkle binary {binary} ({arch}) requires macOS {vers[0]} > 11.0")
+    if parse_ver(vers[0]) > (12, 0, 0):
+        sys.exit(f"Sparkle binary {binary} ({arch}) requires macOS {vers[0]} > 12.0")
 else:
     sys.exit(f"Missing macOS deployment target load command for {arch} slice of Sparkle binary {binary}")
 PY_SPK_MINOS

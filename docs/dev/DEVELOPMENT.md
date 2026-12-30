@@ -11,7 +11,7 @@ See [`AGENTS.md`](../../AGENTS.md) and [`.clinerules`](../../.clinerules) for pr
 
 ## Prerequisites
 
-- macOS with Xcode (Release builds target macOS 11.0 with Xcode 16.4; on newer local Xcodes such as Xcode 27 that drop SDK deployment target 11.0, pass `LOCAL_DEPLOYMENT_TARGET=12.0` / `MACOSX_DEPLOYMENT_TARGET=12.0` temporarily on CLI without changing `project.yml`).
+- macOS with Xcode (Release builds target macOS 12.0, Universal `arm64` + `x86_64`, supported natively by Xcode 16.4 and Xcode 27+).
 - `xcodegen` (`brew install xcodegen`)
 - Node.js `^20.19.0 || >=22.12.0` (Vite 7 engine requirement; CI uses Node.js 24)
 - `uv` (`brew install uv`) with unified Python `3.14` (pinned in `.python-version`; run `uv python install --managed-python 3.14`)
