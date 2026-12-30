@@ -1,6 +1,6 @@
-import MarkdownIt from 'markdown-it';
+import MarkdownIt, { type PluginSimple } from 'markdown-it';
 import { installMathSyntax } from '../src/math-syntax';
-const footnote: MarkdownIt.PluginSimple = require('markdown-it-footnote');
+const footnote: PluginSimple = require('markdown-it-footnote');
 
 function parse(source: string) {
     const md = new MarkdownIt({ html: true });

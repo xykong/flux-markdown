@@ -4,12 +4,15 @@
   "description": "Web renderer for macOS Quick Look Extension",
   "main": "index.js",
   "scripts": {
-    "build": "npm run typecheck && vite build",
+    "build": "npm run typecheck:src && vite build",
+    "build:vite": "vite build",
     "preview": "vite preview",
     "test": "jest",
     "test:bundle": "jest --testPathIgnorePatterns=/node_modules/ --runTestsByPath test/bundle-artifact.postbuild.test.ts",
     "playground": "vite --port 5174 --open /acceptance.html",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "npm run typecheck:src && npm run typecheck:test",
+    "typecheck:src": "tsc --noEmit",
+    "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
     "dev": "vite"
   },
   "dependencies": {

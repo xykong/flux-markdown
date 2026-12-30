@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "moduleDetection": "force",
+    "baseUrl": ".",
+    "paths": {
+      "@mathjax/src/js/*": ["node_modules/@mathjax/src/cjs/*"],
+      "@mathjax/mathjax-newcm-font/js/*": ["node_modules/@mathjax/mathjax-newcm-font/cjs/*"]
+    }
+  },
+  "include": [
+    "src/**/*",
+    "test/**/*.ts"
+  ]
+}

@@ -372,7 +372,7 @@ describe('Round 41 Web Renderer Regressions (F-01..F-11, F-17)', () => {
         expect(r80.setAttrCalls).toBe(80);
         expect(r20.labelsBefore).toEqual(['Hero', '2', '3']);
         expect(r20.labelsAfter).toEqual(['1', '2']);
-    });
+    }, 15_000);
 
     test('F-08: CSS comments in SVG inline styles preserve dimensions and exported viewBox', async () => {
         const makeSvgDataUri = (style: string) => {

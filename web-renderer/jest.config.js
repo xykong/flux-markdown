@@ -1,6 +1,7 @@
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'jest-environment-jsdom',
+  maxWorkers: '50%',
   testPathIgnorePatterns: [
     '/node_modules/',
     '\\.postbuild\\.test\\.ts$'
@@ -27,13 +28,15 @@ module.exports = {
   ],
   transform: {
     '^.+\\.tsx?$': ['ts-jest', {
-      tsconfig: { module: 'commonjs', moduleResolution: 'node', baseUrl: '.', paths: {
+      diagnostics: false,
+      tsconfig: { module: 'commonjs', moduleResolution: 'node', isolatedModules: true, baseUrl: '.', paths: {
         '@mathjax/src/js/*': ['node_modules/@mathjax/src/cjs/*'],
         '@mathjax/mathjax-newcm-font/js/*': ['node_modules/@mathjax/mathjax-newcm-font/cjs/*']
       } }
     }],
     'node_modules/(?:tex2typst|markdown-it-github-alerts)/.+\\.m?js$': ['ts-jest', {
-      tsconfig: { module: 'commonjs', moduleResolution: 'node', allowJs: true }
+      diagnostics: false,
+      tsconfig: { module: 'commonjs', moduleResolution: 'node', isolatedModules: true, allowJs: true }
     }]
   }
 };
