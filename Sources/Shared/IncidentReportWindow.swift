@@ -115,7 +115,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate {
         content.addArrangedSubview(deleteAttachment)
 
         let sharing = NSTextField(wrappingLabelWithString: ErrorFeedback.text(
-            "Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Only maintainers can retrieve private files; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here."
+            "Attachments go to FluxMarkdown (t.xykong.cc), privately by default. Maintainers retrieve private files through audited access, and host administrators have storage access; GitHub shows a reference only. Enable public sharing to publish a download link. Unlinked files expire in 7 days; private files within 30 days. You can delete uploaded files here."
         ))
         sharing.font = .systemFont(ofSize: 11)
         sharing.textColor = .secondaryLabelColor
@@ -213,7 +213,19 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate {
         prepareAttachment()
     }
 
-    @objc private func dismiss() { window?.close() }
+    @objc private func dismiss() {
+        if draft.restoredUpload, uploadTask == nil,
+           var job = (try? FeedbackAttachmentJob.loadIfPresent(draft.incident.id)) ?? nil,
+           !job.opened {
+            if job.receipt == nil && job.uploadState == .staged {
+                try? FileManager.default.removeItem(at: job.folder)
+            } else {
+                job.opened = true
+                try? job.save(writeDocument: false)
+            }
+        }
+        window?.close()
+    }
 
     private func prepareAttachment(continueToGitHub: Bool = false) {
         guard uploadTask == nil else { return }

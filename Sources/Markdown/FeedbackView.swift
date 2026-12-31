@@ -189,7 +189,7 @@ struct FeedbackView: View {
                                 store.refresh()
                                 store.status = feedbackText("Settings history cleared.")
                             } else {
-                                store.status = feedbackText("Could not clear settings history.")
+                                store.status = feedbackText("Could not clear settings history on disk. Try again or check disk permissions.")
                             }
                         }
                     }

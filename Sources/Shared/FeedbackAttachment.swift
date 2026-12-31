@@ -366,8 +366,12 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     }
 
     static var directoryOverride: URL?
+    private static let xctestFallbackRoot: URL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("FluxMarkdown-XCTest-FeedbackUploads-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
     static var root: URL {
-        directoryOverride ?? SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("FeedbackUploads", isDirectory: true)
+        if let directoryOverride { return directoryOverride }
+        if FeedbackPanelStyle.isRunningUnderXCTest { return xctestFallbackRoot }
+        return SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("FeedbackUploads", isDirectory: true)
     }
     var folder: URL { Self.root.appendingPathComponent(incident.id.uuidString, isDirectory: true) }
     var zip: URL { folder.appendingPathComponent("reproduction.zip") }
@@ -488,7 +492,12 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         for child in children {
             guard let id = UUID(uuidString: child.lastPathComponent),
                   let job = try? load(id) else { continue }
-            if job.uploadState == .uncertain || job.uploadState == .uploading { continue }
+            if job.uploadState == .uncertain || job.uploadState == .uploading {
+                if now.timeIntervalSince(job.created) > 30 * 86400 {
+                    try? FileManager.default.removeItem(at: job.folder)
+                }
+                continue
+            }
             if let receipt = job.receipt, receipt.expires_at > 0, receipt.expires_at <= nowEpoch {
                 try? FileManager.default.removeItem(at: job.folder)
             } else if job.uploadState == .staged, job.receipt == nil, now.timeIntervalSince(job.created) > 7 * 86400 {

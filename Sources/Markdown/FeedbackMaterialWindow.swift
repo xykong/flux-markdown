@@ -329,7 +329,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate {
             panel.nameFieldStringValue = "FluxMarkdown-reproduction.zip"
             panel.allowedContentTypes = [.zip]
             guard panel.runModal() == .OK, let url = panel.url else { return }
-            status.stringValue = ErrorFeedback.text("Preparing reproduction ZIP…")
+            status.stringValue = ErrorFeedback.text("Preparing ZIP…")
             writePackageAsync(to: url, package: package) { [weak self] result in
                 guard let self else { return }
                 switch result {

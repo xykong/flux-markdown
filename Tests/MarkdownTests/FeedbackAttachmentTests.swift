@@ -424,4 +424,46 @@ extension FeedbackAttachmentTests {
             canSafelyDeleteRoot = true
         }
     }
+
+    @MainActor func testXCTestDefaultRootAvoidsLiveAppSupportAndDismissSuppressesRepeatedRestore() throws {
+        let prevJobs = FeedbackAttachmentJob.directoryOverride
+        let prevStaging = IncidentDraft.attachmentDirectoryOverride
+        FeedbackAttachmentJob.directoryOverride = nil
+        let defaultTestRoot = FeedbackAttachmentJob.root
+        XCTAssertFalse(
+            defaultTestRoot.path.contains("/Library/Application Support/FluxMarkdown"),
+            "Under XCTest, FeedbackAttachmentJob.root must isolate outside live Application Support even when directoryOverride is nil"
+        )
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("flux-dismiss-restore-\(UUID().uuidString)")
+        FeedbackAttachmentJob.directoryOverride = root.appendingPathComponent("jobs", isDirectory: true)
+        IncidentDraft.attachmentDirectoryOverride = root.appendingPathComponent("staging", isDirectory: true)
+        defer {
+            FeedbackAttachmentJob.directoryOverride = prevJobs
+            IncidentDraft.attachmentDirectoryOverride = prevStaging
+            try? FileManager.default.removeItem(at: root)
+        }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // 1. Dismissing a restored staged (un-uploaded) job removes it so it won't nag on next launch.
+        let stagedDraft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
+        stagedDraft.materialContext = FeedbackMaterialContext(document: "# staged\n", sample: nil, originalURL: nil, provenance: "test")
+        let stagedZip = try stagedDraft.prepareDocumentAttachment(in: root.appendingPathComponent("pkg1"))
+        let stagedJob = try FeedbackAttachmentJob.prepare(stagedDraft, zip: stagedZip)
+        let stagedWindow = IncidentReportWindow(draft: stagedJob.draft())
+        stagedWindow.perform(NSSelectorFromString("dismiss"))
+        XCTAssertNil(try FeedbackAttachmentJob.loadIfPresent(stagedDraft.incident.id))
+
+        // 2. Dismissing a restored uncertain job marks it opened=true so it stops popping up on relaunch while staying on disk.
+        let uncertainDraft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
+        uncertainDraft.materialContext = FeedbackMaterialContext(document: "# uncertain\n", sample: nil, originalURL: nil, provenance: "test")
+        let uncertainZip = try uncertainDraft.prepareDocumentAttachment(in: root.appendingPathComponent("pkg2"))
+        var uncertainJob = try FeedbackAttachmentJob.prepare(uncertainDraft, zip: uncertainZip)
+        uncertainJob.uploadState = .uncertain
+        try uncertainJob.save(writeDocument: false)
+        let uncertainWindow = IncidentReportWindow(draft: uncertainJob.draft())
+        uncertainWindow.perform(NSSelectorFromString("dismiss"))
+        let reloaded = try XCTUnwrap(try FeedbackAttachmentJob.loadIfPresent(uncertainDraft.incident.id))
+        XCTAssertTrue(reloaded.opened)
+    }
 }
