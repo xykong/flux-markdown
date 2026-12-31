@@ -1,4 +1,7 @@
 ## [Unreleased]
+_无待发布的变更_
+
+## [1.67.1347] - 2027-01-01
 ### Added
 - **Reveal in Finder**: Open the active saved Markdown file directly in Finder from **File → Reveal in Finder (`⌥⌘R`)**, the document toolbar folder button, or the preview context menu, with off-main-thread file checks and contextual recovery (**Open Containing Folder** or explicit **Copy Document Path**) if the file was moved or removed.
 
