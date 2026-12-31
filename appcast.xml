@@ -7,6 +7,45 @@
         <language>zh-CN</language>
 
         <item>
+            <title>Version 1.67.1347</title>
+            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.67.1347</link>
+            <sparkle:version>1347</sparkle:version>
+            <sparkle:shortVersionString>1.67.1347</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
+            <pubDate>Thu, 31 Dec 2026 16:29:58 +0000</pubDate>
+            <enclosure
+                url="https://github.com/xykong/flux-markdown/releases/download/v1.67.1347/FluxMarkdown.dmg"
+                sparkle:edSignature="v60mn4dgnPFiXTEjkCqVIoV8mtdHx81QMOUP2A8N6Eq7oVc3NX4dQpip5Qgdutxzo1cr2xi50DbPRhfKPHy6DA=="
+                length="40412981"
+                type="application/octet-stream" />
+            <description><![CDATA[
+                <h2>更新内容</h2>
+<h3>Added</h3>
+<ul>
+<li><strong>Reveal in Finder</strong>: Open the active saved Markdown file directly in Finder from <strong>File → Reveal in Finder (<code>⌥⌘R</code>)</strong>, the document toolbar folder button, or the preview context menu, with off-main-thread file checks and contextual recovery (<strong>Open Containing Folder</strong> or explicit <strong>Copy Document Path</strong>) if the file was moved or removed.</li>
+</ul>
+<h3>Changed</h3>
+<ul>
+<li><strong>Minimum system requirement raised to macOS 12 Monterey</strong>: Release builds now target <strong>macOS 12.0+</strong> while continuing to ship as Universal (<code>arm64</code> + <code>x86_64</code>) binaries for both Apple Silicon and Intel Macs. macOS 11 Big Sur installations remain on <code>v1.66.973</code> via Sparkle.</li>
+</ul>
+<h3>Fixed</h3>
+<ul>
+<li><strong>Local images, <code>&lt;picture&gt;</code>/<code>srcset</code>, and HTML/PDF export</strong>: Fixed local image resolution across folders containing <code>#</code>/<code>%</code>/spaces, query/fragment suffixes (<code>?raw=true</code>, <code>#gh-dark-mode-only</code>), HTML entities, <code>file://</code> URLs, <code>&lt;picture&gt;</code>/<code>&lt;source srcset&gt;</code> (including filenames containing commas), and BMP images; raised Host App and CLI image budgets to 256 images / 256 MiB while keeping Quick Look bounded at 32 images, 8 MiB each and 8 MiB combined; switched to descriptor-safe <code>openat</code>/<code>O_NOFOLLOW</code> reading and linear-time single-pass Markdown/HTML image parsing; and moved HTML export image inlining to structured DOM slots so non-image links and code snippets are never altered.</li>
+<li><strong>Manual Reload (<code>⌘R</code>) &amp; live file monitoring</strong>: Fixed manual reload to force a full re-render and refresh edited local images even when Markdown text is unchanged, preserve <code>forceFullRender</code> when queued before renderer handshake, report reload completion only after rendering finishes, avoid auto-retry loops on unchanged unreadable files, and close file-monitor descriptor/generation races.</li>
+<li><strong>Quick Look says why local images are missing</strong>: When Quick Look leaves out a local image, the notice now names the reason it can show: the image is outside your home folder (the only place Quick Look can read), it is given by an absolute path (Quick Look shows document-relative images only), or the file was not found. It previously always pointed to the preview's size limits. <strong>Open in FluxMarkdown</strong> stays the recovery; other cases keep the previous guidance. Contributed by <a href="https://github.com/ziadulhuq">@ziadulhuq</a> in <a href="https://github.com/xykong/flux-markdown/pull/85">PR #85</a>.</li>
+<li><strong>Non-UTF-8 text encodings and <code>NSCocoaErrorDomain:261</code> recovery</strong>: Added safe read support for UTF-8 (with BOM stripping), UTF-16/UTF-32 (BOM and conservative BOM-less UTF-16), and common legacy text encodings (<code>Windows-1252</code>, <code>Windows-1251</code>, <code>GB18030</code>, <code>Big5</code>, <code>Shift-JIS</code>, <code>EUC-JP</code>, <code>EUC-KR</code>) across the host app, live reload, Quick Look preview/Follow, CLI PDF export, and reproduction packaging, while still rejecting binary files and corrupted UTF-8 without mojibake and preserving original bytes on save. Remaining unrecognized-encoding errors now show localized encoding-specific guidance across all 6 languages and offer <strong>Open in External Editor</strong> recovery. Thanks to <a href="https://github.com/raidianblaster">@raidianblaster</a> for reporting <a href="https://github.com/xykong/flux-markdown/issues/86">#86</a> (confirmation on the reporter's specific file is still pending).</li>
+<li><strong>Renderer reliability, source line numbers, RTL/language updates &amp; layout</strong>: Fixed Source View line-number toggling and static source export (excluding deleted diff rows and emitting <code>no-referrer</code>/CSP meta tags), dynamic native toolbar width reservation (preventing overlap with the Finder button), live UI language/RTL updates without reopening documents, Safari 14 <code>structuredClone</code> and CSS fallbacks, <code>&lt;picture&gt;</code> failure-loop prevention, search/zoom/copy fidelity, and YAML frontmatter parsing limits.</li>
+<li><strong>System appearance sync across window chrome, TOC sidebar &amp; Feature Guide</strong>: Synchronized Host App window/app appearance (<code>NSWindow</code>/<code>NSApp</code>), dynamic circular toolbar icon colors, <code>WKWebView</code> <code>effectiveAppearance</code> observation, renderer <code>prefers-color-scheme</code> updates (including Source View), dark/light media-query exclusions for <code>data-theme=&quot;light&quot;</code>, and Feature Guide gesture-hint contrast so switching between System, Light, and Dark modes keeps the titlebar, toolbar buttons, TOC sidebar, and Feature Guide visually consistent. Thanks to <a href="https://github.com/official-Cromatin">@official-Cromatin</a> for reporting <a href="https://github.com/xykong/flux-markdown/issues/89">#89</a>.</li>
+<li><strong>Prevent outer viewport horizontal panning and header splitting</strong>: Disabled outer <code>html</code>/<code>body</code> horizontal overflow and elastic overscroll (<code>overflow-x: clip; overscroll-behavior: none</code>) while preserving independent horizontal scrolling inside wide code blocks, tables, math, TSV, and diagram containers so trackpad/Magic Mouse panning and vertical overscroll no longer pull the reading header (<code>← →</code> / <code>Contents</code>) away from the native toolbar buttons. Thanks to <a href="https://github.com/official-Cromatin">@official-Cromatin</a> for reporting <a href="https://github.com/xykong/flux-markdown/issues/90">#90</a>.</li>
+<li><strong>Host app navigation, shortcuts, preferences &amp; recovery</strong>: Fixed symlink-aware relative link resolution, Reading Journey token/cap handling, MRU <code>Control-Tab</code> respect for custom macOS shortcuts, user window-drag preservation during launch restoration, multi-process preference dirty-key merging, font-size bounds validation, external editor exit-code checking, and inline contextual feedback for Sparkle manual downloads and GitHub Star reminder failures.</li>
+<li><strong>Quick Look lifecycle, authenticated XPC handoffs, feedback attachments &amp; telemetry</strong>: Hardened Quick Look preview cancellation/teardown and privacy-safe logging; switched XPC feedback handoffs to short-lived single-use authenticated tokens; bound optional attachment uploads to explicit consent snapshots with ZIP SHA-256 verification and revocation support; compacted follow-up reply history under 8 MiB with main-actor GitHub polling and delivery-confirmed notifications; and enforced 90-day telemetry retention and atomic opt-out gating before upload start.</li>
+</ul>
+<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.67.1347">查看完整更新日志</a></p>
+            ]]></description>
+        </item>
+        
+
+        <item>
             <title>Version 1.66.973</title>
             <link>https://github.com/xykong/flux-markdown/releases/tag/v1.66.973</link>
             <sparkle:version>973</sparkle:version>
@@ -400,25 +439,6 @@
 <li><strong>Per-diagram zoom</strong>: Mermaid and standalone SVG images share localized zoom-out/reset/zoom-in controls on hover or keyboard focus. Each diagram scales independently, with local scrolling when enlarged; controls are excluded from copying, search and exports.</li>
 </ul>
 <p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.47.799">查看完整更新日志</a></p>
-            ]]></description>
-        </item>
-        
-
-
-        <item>
-            <title>Version 1.46.779</title>
-            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.46.779</link>
-            <sparkle:version>779</sparkle:version>
-            <sparkle:shortVersionString>1.46.779</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
-            <pubDate>Sun, 08 Nov 2026 08:50:58 +0000</pubDate>
-            <enclosure
-                url="https://github.com/xykong/flux-markdown/releases/download/v1.46.779/FluxMarkdown.dmg"
-                sparkle:edSignature="OZsPFt3zINCcSp+1n65VePoBkxOxFS4+w8A4LO3oVL7hJU5OrEtNBtPAsQgXpubhx4lW4cmkZQc3+G2VJXaQDQ=="
-                length="45258174"
-                type="application/octet-stream" />
-            <description><![CDATA[
-                <h2>更新内容</h2><h3>Fixed</h3><ul><li><strong>Letter sequence typography</strong> (#68): Preserve <code>(c)</code> / <code>(C)</code> after matching <code>(b)</code> / <code>(B)</code> sequence markers, including across paragraphs, list items and inline formatting. Independent copyright abbreviations and other smart typography retain their existing behavior. Thanks to <a href="https://github.com/lgsoltek">@lgsoltek</a> for reporting <a href="https://github.com/xykong/flux-markdown/issues/68">#68</a> and suggesting automatic sequence detection.</li></ul><p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.46.779">查看完整更新日志</a></p>
             ]]></description>
         </item>
     </channel>
