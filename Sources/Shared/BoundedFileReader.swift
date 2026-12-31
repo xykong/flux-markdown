@@ -2362,6 +2362,11 @@ struct WindowStartFinder {
     private var pendingAfterCut: (byte: UInt64, line: Int)?
     private(set) var linesBeforeCut = 0
 
+    init(cut: UInt64, size: UInt64) {
+        self.cut = cut
+        self.size = size
+    }
+
     var start: (byte: UInt64, line: Int)? { safe ?? outsideFence ?? afterCut }
 
     /// Use as `MarkdownLineScanner.feed`'s callback; returns true once a safe line with visible content is found.
@@ -3815,25 +3820,37 @@ enum PreviewFileReader {
                 }
             }
             var stopped = false
-            combined.withUnsafeBytes { raw in
+            combined.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 let bytes = raw.bindMemory(to: UInt8.self)
                 var i = 0
                 while i + unit <= usable {
                     let scalar: UInt32
                     if unit == 2 {
-                        let u: UInt16 = bigEndian
-                            ? (UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1])
-                            : (UInt16(bytes[i + 1]) << 8) | UInt16(bytes[i])
+                        let b0 = UInt16(bytes[i])
+                        let b1 = UInt16(bytes[i + 1])
+                        let u: UInt16 = bigEndian ? ((b0 << 8) | b1) : ((b1 << 8) | b0)
                         scalar = UInt32(u)
                     } else {
-                        scalar = bigEndian
-                            ? (UInt32(bytes[i]) << 24) | (UInt32(bytes[i + 1]) << 16) | (UInt32(bytes[i + 2]) << 8) | UInt32(bytes[i + 3])
-                            : (UInt32(bytes[i + 3]) << 24) | (UInt32(bytes[i + 2]) << 16) | (UInt32(bytes[i + 1]) << 8) | UInt32(bytes[i])
+                        let b0 = UInt32(bytes[i])
+                        let b1 = UInt32(bytes[i + 1])
+                        let b2 = UInt32(bytes[i + 2])
+                        let b3 = UInt32(bytes[i + 3])
+                        if bigEndian {
+                            scalar = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+                        } else {
+                            scalar = (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+                        }
                     }
                     let nextOffset = pos + UInt64(i + unit)
-                    if scanner.feedFixedWidthScalar(scalar, nextByteOffset: nextOffset, isUTF16: unit == 2, lineEnded: { next, wasBlank, lines, inFence in
-                        finder.lineEnded(next: next, wasBlank: wasBlank, lines: lines, inFence: inFence)
-                    }) {
+                    let found = scanner.feedFixedWidthScalar(
+                        scalar,
+                        nextByteOffset: nextOffset,
+                        isUTF16: unit == 2,
+                        lineEnded: { next, wasBlank, lines, inFence in
+                            finder.lineEnded(next: next, wasBlank: wasBlank, lines: lines, inFence: inFence)
+                        }
+                    )
+                    if found {
                         stopped = true
                         break
                     }
