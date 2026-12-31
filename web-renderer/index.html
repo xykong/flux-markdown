@@ -7,9 +7,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Markdown Preview</title>
     <style>
+        html {
+            overflow-x: clip;
+            overscroll-behavior: none;
+        }
+
         body {
             margin: 0;
             padding: 20px;
+            overflow-x: clip;
+            overscroll-behavior: none;
             background-color: #ffffff; /* Default light */
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
         }
@@ -20,7 +27,7 @@
             color: #c9d1d9;
         }
         @media (prefers-color-scheme: dark) {
-            :root:not([data-theme="default"]) body {
+            :root:not([data-theme="default"]):not([data-theme="light"]) body {
                 background-color: #0d1117;
                 color: #c9d1d9;
             }
@@ -54,7 +61,7 @@
             color: #8b949e;
         }
         @media (prefers-color-scheme: dark) {
-            :root:not([data-theme="default"]) body > #loading-status {
+            :root:not([data-theme="default"]):not([data-theme="light"]) body > #loading-status {
                 color: #8b949e;
             }
         }
@@ -103,7 +110,7 @@
             border-right-color: rgba(255, 255, 255, 0.1);
         }
         @media (prefers-color-scheme: dark) {
-            :root:not([data-theme="default"]) body > #link-status-bar {
+            :root:not([data-theme="default"]):not([data-theme="light"]) body > #link-status-bar {
                 background: rgba(22, 27, 34, 0.93);
                 color: #c9d1d9;
                 border-top-color: rgba(255, 255, 255, 0.1);

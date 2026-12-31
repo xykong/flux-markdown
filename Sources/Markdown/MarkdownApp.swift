@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import Sparkle
 import os.log
 
@@ -20,6 +21,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var launchWelcomeWindow: NSWindowController?
+    private var appAppearanceCancellable: AnyCancellable?
+
+    /// Keeps NSApp.appearance synchronized with AppearancePreference so all window titlebars,
+    /// panels, Welcome, Settings, and native controls follow System / Light / Dark dynamically (#89).
+    static func applyAppAppearance(_ mode: AppearanceMode, to app: NSApplication = NSApp) {
+        app.appearance = mode.nsAppearance
+    }
 
     func applicationWillUpdate(_ notification: Notification) {
         DocumentMenuPolicy.reconcile(NSApp.mainMenu)
@@ -106,6 +114,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         _ = updaterController
+        if !FeedbackPanelStyle.isRunningUnderXCTest {
+            Self.applyAppAppearance(AppearancePreference.shared.cachedRenderPreferencesSnapshot().appearanceMode)
+            appAppearanceCancellable = AppearancePreference.shared.objectWillChange
+                .sink {
+                    DispatchQueue.main.async {
+                        Self.applyAppAppearance(AppearancePreference.shared.cachedRenderPreferencesSnapshot().appearanceMode)
+                    }
+                }
+        }
         TabMRUController.shared.start()
         DocumentMenuPolicy.startObserving()
         ErrorFeedback.supplementProvider = { incident, completion in
@@ -1344,6 +1361,7 @@ private struct DocumentPreviewScene: View {
                     CircularToolbarIconButton(
                         systemName: "folder",
                         foregroundColor: Color(NSColor.labelColor),
+                        tintNSColor: .labelColor,
                         helpText: NSLocalizedString("Reveal in Finder (⌥⌘R)", comment: "Reveal in Finder tooltip"),
                         appearance: renderPrefs.appearanceMode.nsAppearance
                     ) {
@@ -1353,6 +1371,7 @@ private struct DocumentPreviewScene: View {
                     CircularToolbarIconButton(
                         systemName: "arrow.clockwise",
                         foregroundColor: Color(NSColor.labelColor),
+                        tintNSColor: .labelColor,
                         helpText: NSLocalizedString("Reload File (⌘R)", comment: "Reload file tooltip"),
                         appearance: renderPrefs.appearanceMode.nsAppearance
                     ) {
@@ -1364,6 +1383,7 @@ private struct DocumentPreviewScene: View {
                 CircularToolbarIconButton(
                     systemName: "textformat.size.smaller",
                     foregroundColor: Color(NSColor.labelColor),
+                    tintNSColor: .labelColor,
                     helpText: NSLocalizedString("Zoom Out", comment: "Zoom out tooltip"),
                     appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
@@ -1374,6 +1394,7 @@ private struct DocumentPreviewScene: View {
                 CircularToolbarIconButton(
                     systemName: "arrow.uturn.backward",
                     foregroundColor: Color(NSColor.labelColor),
+                    tintNSColor: .labelColor,
                     helpText: NSLocalizedString("Reset Zoom (⌘0)", comment: "Reset zoom tooltip"),
                     appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
@@ -1384,6 +1405,7 @@ private struct DocumentPreviewScene: View {
                 CircularToolbarIconButton(
                     systemName: "textformat.size.larger",
                     foregroundColor: Color(NSColor.labelColor),
+                    tintNSColor: .labelColor,
                     helpText: NSLocalizedString("Zoom In", comment: "Zoom in tooltip"),
                     appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
@@ -1394,6 +1416,7 @@ private struct DocumentPreviewScene: View {
                 CircularToolbarIconButton(
                     systemName: "questionmark.circle",
                     foregroundColor: Color(NSColor.labelColor),
+                    tintNSColor: .labelColor,
                     helpText: NSLocalizedString("Show Help", comment: "Show help tooltip"),
                     appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
@@ -1404,6 +1427,7 @@ private struct DocumentPreviewScene: View {
                 CircularToolbarIconButton(
                     systemName: viewMode == .source ? "eye.fill" : "doc.text.fill",
                     foregroundColor: viewMode == .source ? .blue : Color(NSColor.labelColor),
+                    tintNSColor: viewMode == .source ? .systemBlue : .labelColor,
                     helpText: viewMode == .source
                         ? NSLocalizedString("Show Preview", comment: "Show preview tooltip")
                         : NSLocalizedString("Show Source", comment: "Show source tooltip"),
@@ -1415,6 +1439,7 @@ private struct DocumentPreviewScene: View {
                 CircularToolbarIconButton(
                     systemName: renderPrefs.appearanceMode == .light ? "sun.max.fill" : renderPrefs.appearanceMode == .dark ? "moon.fill" : "circle.lefthalf.filled",
                     foregroundColor: renderPrefs.appearanceMode == .light ? .yellow : Color(NSColor.labelColor),
+                    tintNSColor: renderPrefs.appearanceMode == .light ? .systemYellow : .labelColor,
                     helpText: NSLocalizedString("Toggle Theme (System / Light / Dark)", comment: "Theme toggle tooltip"),
                     appearance: renderPrefs.appearanceMode.nsAppearance
                 ) {
@@ -1435,7 +1460,10 @@ private struct DocumentPreviewScene: View {
         // Match the renderer's physical right-edge reservation in every language.
         .environment(\.layoutDirection, .leftToRight)
         StarReminderCard(session: starReminder)
-            .preferredColorScheme(renderPrefs.appearanceMode == .system ? nil : (renderPrefs.appearanceMode == .dark ? .dark : .light))
+        }
+        .preferredColorScheme(renderPrefs.appearanceMode == .system ? nil : (renderPrefs.appearanceMode == .dark ? .dark : .light))
+        .onChange(of: renderPrefs.appearanceMode) { mode in
+            hostWindowBox.window?.appearance = mode.nsAppearance
         }
         .onDisappear { starReminder.invalidate() }
         .onChange(of: file.fileURL) { url in
@@ -1470,6 +1498,7 @@ private struct DocumentPreviewScene: View {
         .background(DocumentPathContext(url: file.fileURL))
         .background(WindowAccessor(fileURL: file.fileURL, onWindowAttached: { window in
             hostWindowBox.window = window
+            window.appearance = renderPrefs.appearanceMode.nsAppearance
         }))
         .background(ToolbarFeedbackObserver { result in
             switch result {

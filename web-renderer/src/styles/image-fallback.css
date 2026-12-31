@@ -42,7 +42,7 @@ img.image-load-failed::after {
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="default"]) img.image-load-failed {
+  :root:not([data-theme="default"]):not([data-theme="light"]) img.image-load-failed {
     background: #2d2020;
     border-color: #856404;
     color: #ffc107;

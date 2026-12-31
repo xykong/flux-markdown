@@ -78,32 +78,32 @@
 }
 
 @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="default"]) .callout[data-callout-type="note"],
-    :root:not([data-theme="default"]) .markdown-alert.markdown-alert-note {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .callout[data-callout-type="note"],
+    :root:not([data-theme="default"]):not([data-theme="light"]) .markdown-alert.markdown-alert-note {
         border-color: #1f6feb;
         background-color: #0d2040;
         color: #79c0ff;
     }
-    :root:not([data-theme="default"]) .callout[data-callout-type="tip"],
-    :root:not([data-theme="default"]) .markdown-alert.markdown-alert-tip {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .callout[data-callout-type="tip"],
+    :root:not([data-theme="default"]):not([data-theme="light"]) .markdown-alert.markdown-alert-tip {
         border-color: #238636;
         background-color: #0b2a14;
         color: #56d364;
     }
-    :root:not([data-theme="default"]) .callout[data-callout-type="important"],
-    :root:not([data-theme="default"]) .markdown-alert.markdown-alert-important {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .callout[data-callout-type="important"],
+    :root:not([data-theme="default"]):not([data-theme="light"]) .markdown-alert.markdown-alert-important {
         border-color: #8957e5;
         background-color: #1c0f30;
         color: #d2a8ff;
     }
-    :root:not([data-theme="default"]) .callout[data-callout-type="warning"],
-    :root:not([data-theme="default"]) .markdown-alert.markdown-alert-warning {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .callout[data-callout-type="warning"],
+    :root:not([data-theme="default"]):not([data-theme="light"]) .markdown-alert.markdown-alert-warning {
         border-color: #d29922;
         background-color: #261d07;
         color: #e3b341;
     }
-    :root:not([data-theme="default"]) .callout[data-callout-type="caution"],
-    :root:not([data-theme="default"]) .markdown-alert.markdown-alert-caution {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .callout[data-callout-type="caution"],
+    :root:not([data-theme="default"]):not([data-theme="light"]) .markdown-alert.markdown-alert-caution {
         border-color: #da3633;
         background-color: #2c0809;
         color: #ff7b72;
@@ -258,22 +258,22 @@
 [data-theme="dark"] .mermaid-error pre.mermaid-error-source { background-color: #161b22; color: #c9d1d9; }
 
 @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="default"]) .vega-error,
-    :root:not([data-theme="default"]) .graphviz-error,
-    :root:not([data-theme="default"]) .mermaid-error,
-    :root:not([data-theme="default"]) .render-error,
-    :root:not([data-theme="default"]) .source-render-error {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .vega-error,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .graphviz-error,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .mermaid-error,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .render-error,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .source-render-error {
         background-color: #2d2020;
         border-color: #742a2a;
         color: #feb2b2;
     }
-    :root:not([data-theme="default"]) .render-error-details summary { color: #8b949e; }
-    :root:not([data-theme="default"]) .render-error-details pre { background-color: #3b1a1a; color: #feb2b2; }
-    :root:not([data-theme="default"]) .mermaid-error-title { color: #feb2b2; }
-    :root:not([data-theme="default"]) .markdown-body .mermaid-error-message,
-    :root:not([data-theme="default"]) .mermaid-error pre.mermaid-error-message { background-color: #3b1a1a; color: #feb2b2; }
-    :root:not([data-theme="default"]) .markdown-body .mermaid-error-source,
-    :root:not([data-theme="default"]) .mermaid-error pre.mermaid-error-source { background-color: #161b22; color: #c9d1d9; }
+    :root:not([data-theme="default"]):not([data-theme="light"]) .render-error-details summary { color: #8b949e; }
+    :root:not([data-theme="default"]):not([data-theme="light"]) .render-error-details pre { background-color: #3b1a1a; color: #feb2b2; }
+    :root:not([data-theme="default"]):not([data-theme="light"]) .mermaid-error-title { color: #feb2b2; }
+    :root:not([data-theme="default"]):not([data-theme="light"]) .markdown-body .mermaid-error-message,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .mermaid-error pre.mermaid-error-message { background-color: #3b1a1a; color: #feb2b2; }
+    :root:not([data-theme="default"]):not([data-theme="light"]) .markdown-body .mermaid-error-source,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .mermaid-error pre.mermaid-error-source { background-color: #161b22; color: #c9d1d9; }
 }
 
 @media print {

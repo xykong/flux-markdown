@@ -210,4 +210,70 @@ final class ThemeSwitchRenderModeTests: XCTestCase {
             "MarkdownWebView.reloadFromDisk must bind directly to diskReloadForcesFullRender (P3-06)."
         )
     }
+
+    func testIssue89SystemAppearanceChangeDispatchesThemeUpdateInSystemModeOnly() throws {
+        let iso = try TestEnvironmentIsolationGuard(label: "issue89-system-appearance")
+        defer { iso.tearDown() }
+
+        let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: WKWebViewConfiguration())
+        let coordinator = MarkdownWebView.Coordinator(appearancePreferences: iso.preference)
+        coordinator.currentWebView = webView
+        defer { MarkdownWebView.dismantleNSView(webView, coordinator: coordinator) }
+
+        var scripts: [String] = []
+        coordinator.themeJavaScriptEvaluatorForTesting = { js, completion in
+            scripts.append(js)
+            completion(nil, nil)
+        }
+
+        // Initially committed in System mode while macOS was Light.
+        webView.appearance = NSAppearance(named: .aqua)
+        coordinator.seedCommittedRenderForThemeTesting(
+            webView: webView,
+            content: "# Example document",
+            fileURL: nil,
+            appearanceMode: .system,
+            resolvedTheme: "light"
+        )
+
+        // macOS flips to Dark -> must dispatch system theme update once.
+        webView.appearance = NSAppearance(named: .darkAqua)
+        coordinator.handleSystemAppearanceDidChange(in: webView)
+        XCTAssertEqual(scripts, ["window.updateTheme('system');"])
+
+        // Repeated notification at the same appearance must be a no-op.
+        coordinator.handleSystemAppearanceDidChange(in: webView)
+        XCTAssertEqual(scripts, ["window.updateTheme('system');"])
+
+        // macOS flips back to Light -> must dispatch again.
+        webView.appearance = NSAppearance(named: .aqua)
+        coordinator.handleSystemAppearanceDidChange(in: webView)
+        XCTAssertEqual(scripts, ["window.updateTheme('system');", "window.updateTheme('system');"])
+
+        // Explicit Light mode must ignore macOS Dark appearance changes.
+        coordinator.seedCommittedRenderForThemeTesting(
+            webView: webView,
+            content: "# Example document",
+            fileURL: nil,
+            appearanceMode: .light,
+            resolvedTheme: "light"
+        )
+        webView.appearance = NSAppearance(named: .darkAqua)
+        coordinator.handleSystemAppearanceDidChange(in: webView)
+        XCTAssertEqual(scripts.count, 2, "Explicit light mode must ignore system appearance transitions")
+    }
+
+    func testIssue89CircularToolbarButtonUsesDynamicLabelColorAndFollowsSystemAppearance() {
+        let target = NSObject()
+        let button = CircularToolbarButton.make(
+            systemName: "questionmark.circle",
+            accessibilityDescription: "Show Help",
+            tintColor: .labelColor,
+            target: target,
+            action: #selector(NSObject.description),
+            appearance: AppearanceMode.system.nsAppearance
+        )
+        XCTAssertNil(button.appearance, "System mode toolbar buttons must inherit window/system appearance")
+        XCTAssertEqual(button.contentTintColor, NSColor.labelColor, "Toolbar buttons should use dynamic NSColor.labelColor")
+    }
 }

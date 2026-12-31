@@ -461,7 +461,7 @@ describe('Round 32 Codex audit regressions (W32-01..W32-16)', () => {
     test('W32-13: manual feedback summary textarea defines high-contrast dark mode foreground and background', () => {
         const css = readFileSync(resolve(__dirname, '../src/styles/error-feedback.css'), 'utf8');
         expect(css).toContain('[data-theme="dark"] .error-feedback-fallback-summary');
-        expect(css).toContain(':root:not([data-theme="default"]) .error-feedback-fallback-summary');
+        expect(css).toContain(':root:not([data-theme="default"]):not([data-theme="light"]) .error-feedback-fallback-summary');
         expect(css).toContain('background: #161b22;');
         expect(css).toContain('color: #f0f6fc;');
         expect(css).toContain('.error-feedback-fallback-summary:focus');

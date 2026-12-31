@@ -27,7 +27,7 @@
     filter: invert(1) hue-rotate(180deg);
 }
 @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="default"]) .typst-math-block.typst-native svg {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .typst-math-block.typst-native svg {
         filter: invert(1) hue-rotate(180deg);
     }
 }

@@ -225,4 +225,100 @@ describe('updateTheme edge cases', () => {
     window.updateTheme('light');
     expect(document.documentElement.getAttribute('data-theme')).toBe('default');
   });
+
+  test('Issue #89: OS prefers-color-scheme change updates data-theme and Source View classes in system mode only', async () => {
+    const listeners = new Set<() => void>();
+    let darkMatches = false;
+    const prevMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: jest.fn((query: string) => ({
+        get matches() { return query.includes('dark') ? darkMatches : !darkMatches; },
+        media: query,
+        onchange: null,
+        addEventListener: (_event: string, fn: () => void) => { listeners.add(fn); },
+        removeEventListener: (_event: string, fn: () => void) => { listeners.delete(fn); },
+        addListener: (fn: () => void) => { listeners.add(fn); },
+        removeListener: (fn: () => void) => { listeners.delete(fn); },
+        dispatchEvent: () => true,
+      })),
+    });
+    try {
+      // Initial render in system mode while OS is light (Swift passes resolved theme 'light' + appearanceMode 'system').
+      await window.renderMarkdown('# Example document', { theme: 'light', appearanceMode: 'system' });
+      expect(document.documentElement.getAttribute('data-theme')).toBe('default');
+      expect(listeners.size).toBeGreaterThan(0);
+
+      // OS switches to dark mode -> matchMedia change listener must switch data-theme to "dark" automatically.
+      darkMatches = true;
+      for (const fn of listeners) fn();
+      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+
+      // Source View rendered in system mode also updates wrapper classes when OS toggles light/dark via matchMedia.
+      window.renderSource('# Example source', 'dark', undefined, { appearanceMode: 'system' });
+      const wrap = document.querySelector('.source-diff-wrap');
+      expect(wrap?.classList.contains('source-view-dark')).toBe(true);
+      darkMatches = false;
+      for (const fn of listeners) fn();
+      expect(document.documentElement.getAttribute('data-theme')).toBe('default');
+      expect(wrap?.classList.contains('source-view-light')).toBe(true);
+      expect(wrap?.classList.contains('source-view-dark')).toBe(false);
+
+      // Explicit dark mode ignores OS light mode when matchMedia fires.
+      window.updateTheme('dark');
+      darkMatches = false;
+      for (const fn of listeners) fn();
+      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: prevMatchMedia,
+      });
+    }
+  });
+});
+
+describe('Issue #89 & #90 stylesheet contracts', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const rendererRoot = path.resolve(__dirname, '..');
+
+  test('Issue #89: help-overlay.css styles .help-gesture-guide in both light and dark themes', () => {
+    const css = fs.readFileSync(path.join(rendererRoot, 'src/styles/help-overlay.css'), 'utf8');
+    expect(css).toContain('.help-gesture-guide');
+    expect(css).toContain('[data-theme="dark"] .help-gesture-guide');
+    expect(css).toContain(':root:not([data-theme="default"]):not([data-theme="light"]) .help-gesture-guide');
+  });
+
+  test('Issue #89: all prefers-color-scheme dark selectors excluding default also exclude light', () => {
+    const files = [
+      'index.html',
+      'src/html-export.ts',
+      'src/styles/help-overlay.css',
+      'src/styles/table-of-contents.css',
+      'src/styles/source-view.css',
+      'src/styles/diff-animations.css',
+      'src/styles/callouts.css',
+      'src/styles/image-fallback.css',
+      'src/styles/typst.css',
+      'src/styles/error-feedback.css',
+      'src/styles/line-numbers.css',
+    ];
+    for (const rel of files) {
+      const content = fs.readFileSync(path.join(rendererRoot, rel), 'utf8');
+      const matches = content.match(/:not\(\[data-theme="default"\]\)(?!:not\(\[data-theme="light"\]\))/g);
+      expect(matches).toBeNull();
+    }
+  });
+
+  test('Issue #90: outer html/body viewport disables horizontal overflow and elastic overscroll while keeping print open', () => {
+    const html = fs.readFileSync(path.join(rendererRoot, 'index.html'), 'utf8');
+    expect(html).toMatch(/html\s*\{[^}]*overflow-x:\s*clip;[^}]*overscroll-behavior:\s*none;/s);
+    expect(html).toMatch(/body\s*\{[^}]*overflow-x:\s*clip;[^}]*overscroll-behavior:\s*none;/s);
+    const tocCss = fs.readFileSync(path.join(rendererRoot, 'src/styles/table-of-contents.css'), 'utf8');
+    expect(tocCss).toContain('overscroll-behavior-x: contain;');
+    expect(tocCss).toContain('overflow-x: visible !important;');
+  });
 });

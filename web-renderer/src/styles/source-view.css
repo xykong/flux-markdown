@@ -10,7 +10,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="default"]) {
+    :root:not([data-theme="default"]):not([data-theme="light"]) {
         --source-bg: #161b22;
         --source-fg: #e6edf3;
     }

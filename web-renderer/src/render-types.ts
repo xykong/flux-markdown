@@ -8,6 +8,7 @@ export interface RenderOptions {
     canChooseImageFolder?: boolean;
     canOpenInHostApp?: boolean;
     theme?: string;
+    appearanceMode?: 'system' | 'light' | 'dark';
     imageData?: Record<string, string>;
     imageAssets?: Record<string, string>;
     imageAliases?: Record<string, string>;

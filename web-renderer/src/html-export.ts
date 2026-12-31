@@ -1312,7 +1312,7 @@ function assembleStandaloneHTML(cssText: string, meta: DocumentExportMetadata, i
             color: #c9d1d9;
         }
         @media (prefers-color-scheme: dark) {
-            :root:not([data-theme="default"]) body {
+            :root:not([data-theme="default"]):not([data-theme="light"]) body {
                 background-color: #0d1117;
                 color: #c9d1d9;
             }

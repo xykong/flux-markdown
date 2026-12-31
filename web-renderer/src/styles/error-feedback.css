@@ -84,16 +84,16 @@
     outline-offset: 1px;
 }
 @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="default"]) .error-feedback-controls > button,
-    :root:not([data-theme="default"]) .error-feedback-hint,
-    :root:not([data-theme="default"]) .error-feedback-fallback,
-    :root:not([data-theme="default"]) .diagram-action-error { color: #ff7777; }
-    :root:not([data-theme="default"]) .error-feedback-fallback-summary {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .error-feedback-controls > button,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .error-feedback-hint,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .error-feedback-fallback,
+    :root:not([data-theme="default"]):not([data-theme="light"]) .diagram-action-error { color: #ff7777; }
+    :root:not([data-theme="default"]):not([data-theme="light"]) .error-feedback-fallback-summary {
         background: #161b22;
         color: #f0f6fc;
         border-color: rgba(255, 119, 119, 0.55);
     }
-    :root:not([data-theme="default"]) .error-feedback-fallback-summary:focus {
+    :root:not([data-theme="default"]):not([data-theme="light"]) .error-feedback-fallback-summary:focus {
         outline-color: #58a6ff;
     }
 }

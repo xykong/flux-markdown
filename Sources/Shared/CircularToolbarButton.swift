@@ -74,6 +74,11 @@ final class CircularToolbarButton: NSButton, NSViewToolTipOwner {
         updateToolTipRect()
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let localPoint = superview.map { convert(point, from: $0) } ?? point
         return bounds.contains(localPoint) ? self : nil
@@ -111,6 +116,7 @@ final class CircularToolbarButton: NSButton, NSViewToolTipOwner {
 struct CircularToolbarIconButton: NSViewRepresentable {
     let systemName: String
     let foregroundColor: Color
+    let tintNSColor: NSColor?
     let helpText: String
     let appearance: NSAppearance?
     let action: () -> Void
@@ -118,12 +124,14 @@ struct CircularToolbarIconButton: NSViewRepresentable {
     init(
         systemName: String,
         foregroundColor: Color,
+        tintNSColor: NSColor? = nil,
         helpText: String,
         appearance: NSAppearance? = nil,
         action: @escaping () -> Void
     ) {
         self.systemName = systemName
         self.foregroundColor = foregroundColor
+        self.tintNSColor = tintNSColor
         self.helpText = helpText
         self.appearance = appearance
         self.action = action
@@ -137,7 +145,7 @@ struct CircularToolbarIconButton: NSViewRepresentable {
         CircularToolbarButton.make(
             systemName: systemName,
             accessibilityDescription: helpText,
-            tintColor: NSColor(foregroundColor),
+            tintColor: tintNSColor ?? NSColor(foregroundColor),
             target: context.coordinator,
             action: #selector(Coordinator.performAction),
             toolTip: helpText,
@@ -151,7 +159,7 @@ struct CircularToolbarIconButton: NSViewRepresentable {
         button.configure(
             systemName: systemName,
             accessibilityDescription: helpText,
-            tintColor: NSColor(foregroundColor),
+            tintColor: tintNSColor ?? NSColor(foregroundColor),
             toolTip: helpText
         )
     }

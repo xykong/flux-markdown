@@ -82,10 +82,11 @@ struct MarkdownWebView: NSViewRepresentable {
         #endif
 
         let webView = ResizableWKWebView(frame: .zero, configuration: webConfiguration)
-        webView.appearance = NSAppearance(named: .aqua)
+        webView.appearance = appearanceMode.nsAppearance
         webView.navigationDelegate = coordinator
         Self.bindRevealInFinder(on: webView, coordinator: coordinator)
         coordinator.currentWebView = webView
+        coordinator.attachAppearanceObservation(to: webView)
         coordinator.onReadingToolsTrailingInsetChanged = onReadingToolsTrailingInsetChanged
         coordinator.errorRegistry.onRecover = { [weak coordinator] incident in
             guard let coordinator else { return }
@@ -156,6 +157,7 @@ struct MarkdownWebView: NSViewRepresentable {
         } else {
             webView.appearance = nil
         }
+        context.coordinator.attachAppearanceObservation(to: webView)
 
         context.coordinator.modelIsTruncated = isTruncated
         context.coordinator.onDiskReload = onDiskReload
@@ -1786,8 +1788,59 @@ struct MarkdownWebView: NSViewRepresentable {
         /// R44 Host F-12: Queues Back/Forward command intent when the fresh DOM has not yet
         /// bound its canonical `documentId`, replaying once binding completes for the same URL/generation.
         private var pendingNativeReadingNavigation: (direction: Int, generation: String?, url: URL)?
+        private var effectiveAppearanceObservation: NSKeyValueObservation?
+        private var systemAppearanceNotificationObserver: NSObjectProtocol?
+        private weak var observedAppearanceWebView: WKWebView?
+
+        func attachAppearanceObservation(to webView: WKWebView) {
+            if observedAppearanceWebView !== webView {
+                effectiveAppearanceObservation?.invalidate()
+                observedAppearanceWebView = webView
+                effectiveAppearanceObservation = webView.observe(\.effectiveAppearance, options: [.new]) { [weak self, weak webView] _, _ in
+                    DispatchQueue.main.async {
+                        guard let self, let webView else { return }
+                        self.handleSystemAppearanceDidChange(in: webView)
+                    }
+                }
+            }
+            if systemAppearanceNotificationObserver == nil {
+                systemAppearanceNotificationObserver = DistributedNotificationCenter.default().addObserver(
+                    forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self, let webView = self.currentWebView else { return }
+                    self.handleSystemAppearanceDidChange(in: webView)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak webView] in
+                        guard let self, let webView else { return }
+                        self.handleSystemAppearanceDidChange(in: webView)
+                    }
+                }
+            }
+        }
+
+        /// Re-applies System appearance dynamically when macOS toggles Light/Dark Mode (#89).
+        internal func handleSystemAppearanceDidChange(in webView: WKWebView) {
+            guard requestedAppearanceMode == .system,
+                  currentWebView === webView,
+                  (isWebViewLoaded || themeJavaScriptEvaluatorForTesting != nil),
+                  !isExportingPDF else { return }
+            let resolvedTheme = WebRendererHost.resolvedTheme(for: webView)
+            let target = ResolvedThemeTarget(mode: .system, resolvedTheme: resolvedTheme)
+            if lastAppliedThemeTarget == target && (requestedThemeTarget == nil || requestedThemeTarget == target) {
+                return
+            }
+            requestedThemeTarget = target
+            if inFlightThemeTarget == nil {
+                dispatchNextThemeUpdate(in: webView)
+            }
+        }
 
         deinit {
+            effectiveAppearanceObservation?.invalidate()
+            if let obs = systemAppearanceNotificationObserver {
+                DistributedNotificationCenter.default().removeObserver(obs)
+            }
             NotificationCenter.default.removeObserver(self)
             stopFileMonitoring()
             let remaining = pendingPreservedConflicts
@@ -4242,6 +4295,13 @@ struct MarkdownWebView: NSViewRepresentable {
                 deferredRenderAfterPDFExport = nil
                 for cb in deferred.reloadCompletions { cb(nil) }
             }
+            effectiveAppearanceObservation?.invalidate()
+            effectiveAppearanceObservation = nil
+            observedAppearanceWebView = nil
+            if let obs = systemAppearanceNotificationObserver {
+                DistributedNotificationCenter.default().removeObserver(obs)
+                systemAppearanceNotificationObserver = nil
+            }
             webView.navigationDelegate = nil
             WebRendererHost.removeMessageHandlers(from: webView.configuration.userContentController, names: WebRendererHost.appMessageHandlers)
             NotificationCenter.default.removeObserver(self)
@@ -4945,6 +5005,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                 }
                 options["theme"] = capturedTheme
+                options["appearanceMode"] = appearanceMode.rawValue
                 options["fontSize"] = baseFontSize
                 options["codeHighlightTheme"] = codeHighlightTheme
                 options["enableMermaid"] = enableMermaid
@@ -5693,6 +5754,7 @@ struct MarkdownWebView: NSViewRepresentable {
             lastCommittedContentByURL = (url: fileURL, content: content)
             lastRenderedFileURL = fileURL
             lastViewMode = .preview
+            requestedAppearanceMode = appearanceMode
             lastAppearanceMode = appearanceMode
             lastRenderedTruncated = false
             modelIsTruncated = false

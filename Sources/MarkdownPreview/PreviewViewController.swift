@@ -6914,6 +6914,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             // theme toggle or macOS appearance change during async image analysis is never reverted (S5-06).
             var finalOptions = preparedOptions
             finalOptions["theme"] = self.currentThemeString()
+            finalOptions["appearanceMode"] = self.effectiveAppearanceMode.rawValue
             finalOptions["documentGeneration"] = feedbackGeneration
             if followSession != nil {
                 finalOptions["followSessionRender"] = true

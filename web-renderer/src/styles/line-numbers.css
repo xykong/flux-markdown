@@ -70,6 +70,12 @@ html[data-theme="dark"][data-line-numbers="true"] #markdown-preview {
   --line-num-color: rgba(200,200,200,0.3);
   --line-num-border: rgba(200,200,200,0.15);
 }
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="default"]):not([data-theme="light"])[data-line-numbers="true"] #markdown-preview {
+    --line-num-color: rgba(200,200,200,0.3);
+    --line-num-border: rgba(200,200,200,0.15);
+  }
+}
 
 /* Don't show line numbers on code blocks (pre is a direct child but has its own
    line numbering via highlight.js; suppress the gutter number there) */

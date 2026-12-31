@@ -68,7 +68,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="default"]) {
+  :root:not([data-theme="default"]):not([data-theme="light"]) {
     --diff-add-bg:           rgba(46, 160, 67, 0.15);
     --diff-add-bg-bright:    rgba(46, 160, 67, 0.32);
     --diff-add-char-bg:      rgba(74, 222, 128, 0.30);

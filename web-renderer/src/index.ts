@@ -1849,6 +1849,34 @@ let feedbackEpoch = 0;
 let themeRevision = 0;
 let committedThemeRevision = 0;
 let activeTheme: 'dark' | 'default' = 'default';
+let requestedThemeMode: 'system' | 'light' | 'dark' = 'system';
+let systemColorSchemeListenerInstalled = false;
+
+function ensureSystemColorSchemeListener(): void {
+    if (systemColorSchemeListenerInstalled || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+        return;
+    }
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (!mq) return;
+    const onSchemeChange = (event?: MediaQueryListEvent): void => {
+        if (requestedThemeMode !== 'system') return;
+        const isDark = typeof event?.matches === 'boolean'
+            ? event.matches
+            : (window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ?? mq.matches);
+        const resolved: 'dark' | 'default' = isDark ? 'dark' : 'default';
+        if (resolved !== activeTheme || document.documentElement.getAttribute('data-theme') !== resolved) {
+            window.updateTheme('system');
+        }
+    };
+    if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', onSchemeChange);
+        systemColorSchemeListenerInstalled = true;
+    } else if (typeof mq.addListener === 'function') {
+        mq.addListener(onSchemeChange);
+        systemColorSchemeListenerInstalled = true;
+    }
+}
+ensureSystemColorSchemeListener();
 let currentThemeRefresh: Promise<void> = Promise.resolve();
 let currentThemeRefreshGen = 0;
 let currentThemeRefreshOwnerRender: Promise<RenderResult> | null = null;
@@ -4390,7 +4418,17 @@ async function renderMarkdownImpl(
     const deferLiveGenerationBump = protectSelection && !!outputRoot && livePublishedPending;
     const liveGenAtStart = renderGeneration;
 
-    let requestedTheme = options.theme || 'default';
+    const rawRequestedTheme = options.theme || 'default';
+    if (options.appearanceMode === 'system' || rawRequestedTheme === 'system') {
+        requestedThemeMode = 'system';
+    } else if (options.appearanceMode === 'dark' || rawRequestedTheme === 'dark') {
+        requestedThemeMode = 'dark';
+    } else {
+        requestedThemeMode = 'light';
+    }
+    ensureSystemColorSchemeListener();
+
+    let requestedTheme = rawRequestedTheme;
     if (requestedTheme === 'system') {
         requestedTheme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default';
     } else if (requestedTheme === 'light') {
@@ -6224,7 +6262,17 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         beginPendingFeedbackGeneration(options.documentGeneration);
     }
     const capturedSourcePendingFeedbackRev = pendingFeedbackGenerationRevision();
-    const normalizedTheme = (theme === 'light') ? 'default' : theme;
+    if (options.appearanceMode === 'system' || theme === 'system') {
+        requestedThemeMode = 'system';
+    } else if (options.appearanceMode === 'dark' || theme === 'dark') {
+        requestedThemeMode = 'dark';
+    } else {
+        requestedThemeMode = 'light';
+    }
+    ensureSystemColorSchemeListener();
+    const normalizedTheme = theme === 'system'
+        ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default')
+        : ((theme === 'light') ? 'default' : theme);
     // W30-05: Capture live font-size, Contents-side, and native-toolbar-width revisions BEFORE
     // Source View can suspend on selection/copy so newer native settings survive a deferred commit.
     const startFontSizeRev = fontSizeRevision;
@@ -6527,13 +6575,26 @@ window.clearDiffMarks = function () {
 window.updateTheme = function (theme: string) {
     let normalizedTheme = theme;
     if (theme === 'system') {
+        requestedThemeMode = 'system';
+        ensureSystemColorSchemeListener();
         normalizedTheme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
             ? 'dark' : 'default';
-    } else if (theme === 'light') {
-        normalizedTheme = 'default';
+    } else if (theme === 'dark') {
+        requestedThemeMode = 'dark';
+    } else {
+        requestedThemeMode = 'light';
+        if (theme === 'light') {
+            normalizedTheme = 'default';
+        }
     }
     activeTheme = normalizedTheme === 'dark' ? 'dark' : 'default';
     document.documentElement.setAttribute('data-theme', normalizedTheme);
+    // Keep Source View wrapper classes synchronized during live theme changes (#89).
+    const isDark = activeTheme === 'dark';
+    document.querySelectorAll('.source-diff-wrap, .source-print-wrap').forEach((el) => {
+        el.classList.toggle('source-view-dark', isDark);
+        el.classList.toggle('source-view-light', !isDark);
+    });
     const myThemeRev = ++themeRevision;
     abortActiveWork(false);
     const themeSignal = activeThemeAbort.signal;

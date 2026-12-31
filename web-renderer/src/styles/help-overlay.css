@@ -215,6 +215,13 @@ body > div#help-overlay[role="dialog"].help-overlay-visible .help-dialog {
     flex-wrap: wrap;
 }
 
+.help-gesture-guide {
+    margin: 10px 0 0;
+    font-size: 11px;
+    line-height: 1.5;
+    color: #57606a;
+}
+
 .help-badge {
     display: inline-flex;
     align-items: center;
@@ -404,6 +411,10 @@ body > div#help-overlay[role="dialog"].help-overlay-visible .help-dialog {
     color: #8b949e;
 }
 
+[data-theme="dark"] .help-gesture-guide {
+    color: #8b949e;
+}
+
 [data-theme="dark"] .help-badge-app {
     background: #272115;
     color: #bb8009;
@@ -411,12 +422,12 @@ body > div#help-overlay[role="dialog"].help-overlay-visible .help-dialog {
 }
 
 [data-theme="dark"] .help-item-dimmed .help-label {
-    color: #484f58;
+    color: #6e7681;
 }
 
 [data-theme="dark"] .help-footer {
     border-top-color: #30363d;
-    color: #484f58;
+    color: #8b949e;
 }
 
 [data-theme="dark"] .help-footer kbd {
@@ -495,6 +506,10 @@ body > div#help-overlay[role="dialog"].help-overlay-visible .help-dialog {
         color: #8b949e;
     }
 
+    :root:not([data-theme="default"]):not([data-theme="light"]) .help-gesture-guide {
+        color: #8b949e;
+    }
+
     :root:not([data-theme="default"]):not([data-theme="light"]) .help-badge-app {
         background: #272115;
         color: #bb8009;
@@ -502,12 +517,12 @@ body > div#help-overlay[role="dialog"].help-overlay-visible .help-dialog {
     }
 
     :root:not([data-theme="default"]):not([data-theme="light"]) .help-item-dimmed .help-label {
-        color: #484f58;
+        color: #6e7681;
     }
 
     :root:not([data-theme="default"]):not([data-theme="light"]) .help-footer {
         border-top-color: #30363d;
-        color: #484f58;
+        color: #8b949e;
     }
 
     :root:not([data-theme="default"]):not([data-theme="light"]) .help-footer kbd {

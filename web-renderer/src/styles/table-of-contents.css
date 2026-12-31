@@ -115,7 +115,14 @@ html[data-toc-docked="true"] body > #reading-layout { display: grid; grid-templa
 .toc-nav::-webkit-scrollbar-thumb { background: var(--toc-divider); border: 1px solid var(--reading-bg); border-radius: 6px; }
 @media (prefers-reduced-motion: reduce) { .toc-link { transition: none; } }
 @media (pointer: coarse) { .reading-tool-button, .toc-link { min-height: 44px; } }
+/* Keep wide code blocks and tables horizontally scrollable without chaining overscroll to the outer viewport (#90). */
+.markdown-body pre,
+.markdown-body table {
+    overscroll-behavior-x: contain;
+}
+
 @media print {
+    html, body { overflow-x: visible !important; overscroll-behavior: auto !important; }
     body > #reading-controls, #reading-layout > #toc-container { display: none !important; }
     html[data-reading-controls] body { padding-top: 20px !important; padding-right: 20px !important; }
     html[data-toc-docked] body > #reading-layout { display: block !important; }
