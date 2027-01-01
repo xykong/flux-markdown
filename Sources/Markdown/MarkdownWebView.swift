@@ -3805,7 +3805,7 @@ struct MarkdownWebView: NSViewRepresentable {
             let capturedSavePanel = htmlSavePanelProviderForTesting
             let capturedReplaceConfirm = htmlReplaceConfirmationProviderForTesting
             let resolvedFrozenLanguage = frozenUILanguage ?? (frozenSettings["uiLanguage"] as? String)
-            weak let hostWindow = originWebView?.window
+            weak var hostWindow = originWebView?.window
             let expectedBytes = Data(htmlString.utf8)
             let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
             DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self, weak originWebView, weak hostWindow] isSuperseded, expectation, selfPubRev, releaseQueue in

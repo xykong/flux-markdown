@@ -6696,7 +6696,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedURL = self.currentURL
         let capturedDocGen = self.documentGeneration
         let capturedWebViewEpoch = self.webViewEpoch
-        weak let originatingWebView = activeWebView
+        weak var originatingWebView = activeWebView
         let isStandaloneMermaid = capturedURL?.pathExtension.lowercased() == "mmd"
         let content = WebRendererHost.prepareRenderContent(rawContent, for: capturedURL, isSourceView: false)
         let effectiveAppended: String? = isStandaloneMermaid ? nil : appended
