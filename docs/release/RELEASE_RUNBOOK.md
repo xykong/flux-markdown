@@ -94,7 +94,8 @@ macOS 12.0 最低目标、嵌套签名和权限。远程下载脚本已有这些
 set -euo pipefail
 : "${release_version:?Set release_version from Section B verification before publishing}"
 publish_rc=0
-./scripts/publish-release.sh --expected-version "$release_version" || publish_rc=$?
+# 已获授权自动化执行传 `--yes` 直接完成受保护 Homebrew 提交与推送；若需先人工审查再续跑，传 `--non-interactive`（或在 PTY 下由 120s 超时自动转交接退出 2）
+./scripts/publish-release.sh --expected-version "$release_version" --yes || publish_rc=$?
 echo "publish_rc=$publish_rc"
 if [ -f "build/artifacts/publication-status-v${release_version}.txt" ]; then
   echo "versioned_status (v${release_version}):"

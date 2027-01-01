@@ -415,6 +415,53 @@ class AppcastTests(unittest.TestCase):
         self.assertEqual(versions[1], '1.0.25')
         self.assertEqual(versions[-1], '1.0.12')
 
+    def test_identical_derived_data_sign_update_binaries_are_deduplicated(self):
+        # Remove project-root signer so DerivedData lookup runs under HOME=self.root
+        (self.root / 'sign_update').unlink()
+        signer_body = (
+            '#!/bin/sh\n'
+            'echo \'sparkle:edSignature="fake-signature" length="3"\'\n'
+        )
+        for suffix in ('aaa111', 'bbb222'):
+            bin_dir = (
+                self.root
+                / 'Library/Developer/Xcode/DerivedData'
+                / f'FluxMarkdown-{suffix}'
+                / 'SourcePackages/artifacts/sparkle/Sparkle/bin'
+            )
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            s = bin_dir / 'sign_update'
+            s.write_text(signer_body, encoding='utf-8')
+            s.chmod(0o755)
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('identical sign_update binaries in DerivedData', result.stderr)
+
+    def test_distinct_derived_data_sign_update_binaries_still_fail_fast(self):
+        (self.root / 'sign_update').unlink()
+        for suffix, sig in (('aaa111', 'sig-a'), ('bbb222', 'sig-b')):
+            bin_dir = (
+                self.root
+                / 'Library/Developer/Xcode/DerivedData'
+                / f'FluxMarkdown-{suffix}'
+                / 'SourcePackages/artifacts/sparkle/Sparkle/bin'
+            )
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            s = bin_dir / 'sign_update'
+            s.write_text(f'#!/bin/sh\necho \'sparkle:edSignature="{sig}" length="3"\'\n', encoding='utf-8')
+            s.chmod(0o755)
+        result = self.generate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Multiple different sign_update binaries found in DerivedData', result.stderr)
+
+    def test_conflicting_appcast_item_fails_fast_under_flux_noninteractive(self):
+        # Seed a conflicting 1.2.3 entry, then verify FLUX_NONINTERACTIVE=1 fails immediately without prompting
+        self.assertEqual(self.generate().returncode, 0)
+        (self.root / 'CHANGELOG.md').write_text('## [1.2.3] - 2026-11-08\n### Fixed\n- Updated note\n', encoding='utf-8')
+        result = self.generate(extra_env={'FLUX_NONINTERACTIVE': '1'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('non-interactive mode requires APPCAST_FORCE_REPLACE=1', result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

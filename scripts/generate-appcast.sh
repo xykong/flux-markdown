@@ -292,14 +292,47 @@ elif [ -x "$PROJECT_ROOT/sign_update" ]; then
 else
     CANDIDATES=()
     while IFS= read -r candidate; do
-        [ -n "$candidate" ] && CANDIDATES+=("$candidate")
+        [ -n "$candidate" ] && [ ! -L "$candidate" ] && CANDIDATES+=("$candidate")
     done < <(find ~/Library/Developer/Xcode/DerivedData/FluxMarkdown-* -path "*/Sparkle/bin/sign_update" -type f -perm +111 2>/dev/null | sort -u)
     if [ "${#CANDIDATES[@]}" -eq 1 ]; then
         SIGN_UPDATE="${CANDIDATES[0]}"
     elif [ "${#CANDIDATES[@]}" -gt 1 ]; then
-        echo "❌ Error: Multiple sign_update binaries found in DerivedData; set SPARKLE_SIGN_UPDATE explicitly:" >&2
-        printf '   %s\n' "${CANDIDATES[@]}" >&2
-        exit 1
+        SIGN_DEDUP_OUT=""
+        SIGN_DEDUP_RC=0
+        SIGN_DEDUP_OUT=$(python3 - "${CANDIDATES[@]}" <<'PY_DEDUP_SIGN_UPDATE'
+import hashlib, os, sys
+paths = sys.argv[1:]
+digests = {}
+ordered = []
+for p in paths:
+    if os.path.islink(p) or not os.path.isfile(p):
+        continue
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    d = h.hexdigest()
+    digests.setdefault(d, []).append(p)
+    ordered.append((p, d))
+if len(digests) == 1 and ordered:
+    only_digest = next(iter(digests))
+    print(f"IDENTICAL\t{only_digest}\t{ordered[0][0]}")
+    sys.exit(0)
+for p, d in ordered:
+    print(f"DIFF\t{d[:12]}\t{p}")
+sys.exit(1)
+PY_DEDUP_SIGN_UPDATE
+        ) || SIGN_DEDUP_RC=$?
+        if [ "$SIGN_DEDUP_RC" -eq 0 ]; then
+            IFS=$'\t' read -r _SIGN_KIND _SIGN_SHA SIGN_UPDATE <<< "$SIGN_DEDUP_OUT"
+            echo "ℹ️  Found ${#CANDIDATES[@]} identical sign_update binaries in DerivedData (sha256=${_SIGN_SHA:0:12}); using ${SIGN_UPDATE}" >&2
+        else
+            echo "❌ Error: Multiple different sign_update binaries found in DerivedData; set SPARKLE_SIGN_UPDATE explicitly:" >&2
+            while IFS=$'\t' read -r _k _d _p; do
+                [ -n "$_p" ] && printf '   %s (sha256=%s)\n' "$_p" "$_d" >&2
+            done <<< "$SIGN_DEDUP_OUT"
+            exit 1
+        fi
     fi
 fi
 
@@ -861,9 +894,24 @@ fi
 if [ "$EXISTING_STATE" = "conflict" ]; then
     echo "⚠️  Warning: Version $FULL_VERSION already exists in appcast.xml with different metadata, minimum OS, description, or signature." >&2
     if [ "${APPCAST_FORCE_REPLACE:-0}" != "1" ]; then
+        if [ -n "${CI:-}" ] || [ "${FLUX_NONINTERACTIVE:-0}" = "1" ]; then
+            echo "❌ Cancelled replacement of conflicting appcast item (non-interactive mode requires APPCAST_FORCE_REPLACE=1)." >&2
+            exit 1
+        fi
+        APPCAST_PROMPT_TIMEOUT="${FLUX_PROMPT_TIMEOUT_SECONDS:-120}"
+        if ! [[ "$APPCAST_PROMPT_TIMEOUT" =~ ^[0-9]+$ ]] || [ "$APPCAST_PROMPT_TIMEOUT" -gt 3600 ]; then
+            echo "❌ Invalid FLUX_PROMPT_TIMEOUT_SECONDS='$APPCAST_PROMPT_TIMEOUT' (expected integer 0..3600)." >&2
+            exit 1
+        fi
         REPLY="n"
-        if ! read -p "   Do you want to replace it? (y/N): " -n 1 -r; then
-            REPLY="n"
+        if [ "$APPCAST_PROMPT_TIMEOUT" -gt 0 ]; then
+            if ! read -t "$APPCAST_PROMPT_TIMEOUT" -p "   Do you want to replace it? (y/N): " -n 1 -r; then
+                REPLY="n"
+            fi
+        else
+            if ! read -p "   Do you want to replace it? (y/N): " -n 1 -r; then
+                REPLY="n"
+            fi
         fi
         echo
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then

@@ -26,6 +26,8 @@ OFFICIAL_REL="Drafts/flux-markdown-official.rb"
 CASK_FILE="$TAP_DIR/$CASK_REL"
 OFFICIAL_CASK_FILE="$TAP_DIR/$OFFICIAL_REL"
 ALLOW_DIRTY=0
+AUTO_YES=0
+NON_INTERACTIVE=0
 RESUME_MANUAL=0
 REFRESH_HANDOFF_BASE=0
 VERSION_ARG_PROVIDED=0
@@ -90,6 +92,14 @@ while [ "$#" -gt 0 ]; do
             ALLOW_DIRTY=1
             shift
             ;;
+        -y|--yes)
+            AUTO_YES=1
+            shift
+            ;;
+        --non-interactive)
+            NON_INTERACTIVE=1
+            shift
+            ;;
         --resume-manual)
             RESUME_MANUAL=1
             shift
@@ -99,7 +109,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         -h|--help)
-            echo "Usage: $0 [--allow-dirty] [--resume-manual | --refresh-handoff-base] [VERSION]"
+            echo "Usage: $0 [--allow-dirty] [--yes | --non-interactive] [--resume-manual | --refresh-handoff-base] [VERSION]"
             exit 0
             ;;
         -*)
@@ -117,6 +127,20 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$AUTO_YES" -eq 1 ] && [ "$NON_INTERACTIVE" -eq 1 ]; then
+    echo "❌ Error: --yes cannot be combined with --non-interactive." >&2
+    exit 5
+fi
+if { [ "$AUTO_YES" -eq 1 ] || [ "$NON_INTERACTIVE" -eq 1 ]; } && { [ "$RESUME_MANUAL" -eq 1 ] || [ "$REFRESH_HANDOFF_BASE" -eq 1 ]; }; then
+    echo "❌ Error: --yes / --non-interactive cannot be combined with --resume-manual or --refresh-handoff-base." >&2
+    exit 5
+fi
+PROMPT_TIMEOUT_SECONDS="${FLUX_PROMPT_TIMEOUT_SECONDS:-120}"
+if ! [[ "$PROMPT_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || [ "$PROMPT_TIMEOUT_SECONDS" -gt 3600 ]; then
+    echo "❌ Error: Invalid FLUX_PROMPT_TIMEOUT_SECONDS='$PROMPT_TIMEOUT_SECONDS' (expected integer 0..3600)." >&2
+    exit 5
+fi
 
 if [ "$REFRESH_HANDOFF_BASE" -eq 1 ] && [ "$RESUME_MANUAL" -eq 1 ]; then
     echo "❌ Error: --refresh-handoff-base and --resume-manual are mutually exclusive." >&2
@@ -2485,23 +2509,46 @@ PY_SAVE_PENDING
     }
 
     echo "📝 Changes detected in: ${CHANGED_FILES[*]}"
-    git diff -- "${CHANGED_FILES[@]}"
-    git diff --cached -- "${CHANGED_FILES[@]}"
+    git --no-pager diff -- "${CHANGED_FILES[@]}"
+    git --no-pager diff --cached -- "${CHANGED_FILES[@]}"
     echo ""
 
-    if [ -n "${CI:-}" ] || [ ! -t 0 ]; then
+    SHOULD_COMMIT_AND_PUSH=0
+    if [ "$AUTO_YES" -eq 1 ]; then
+        echo "✅ Auto-confirmed (--yes): committing and pushing verified cask changes..."
+        SHOULD_COMMIT_AND_PUSH=1
+    elif [ "$NON_INTERACTIVE" -eq 1 ] || [ "${FLUX_NONINTERACTIVE:-0}" = "1" ] || [ -n "${CI:-}" ] || [ ! -t 0 ]; then
         persist_pending_manual_handoff
         echo "⚠️  Non-interactive mode: skipping commit/push. Complete guarded commit and push with:"
         print_manual_commands
         exit 2
     else
         REPLY="n"
-        if ! read -p "👉 Commit and push changes? (y/n) " -n 1 -r; then
-            REPLY="n"
+        READ_OK=1
+        if [ "$PROMPT_TIMEOUT_SECONDS" -gt 0 ]; then
+            if ! read -t "$PROMPT_TIMEOUT_SECONDS" -p "👉 Commit and push changes? (y/n) " -n 1 -r; then
+                READ_OK=0
+                REPLY="n"
+            fi
+        else
+            if ! read -p "👉 Commit and push changes? (y/n) " -n 1 -r; then
+                READ_OK=0
+                REPLY="n"
+            fi
         fi
         echo ""
-
+        if [ "$READ_OK" -eq 0 ]; then
+            persist_pending_manual_handoff
+            echo "⏱️  Confirmation prompt timed out or reached EOF (timeout=${PROMPT_TIMEOUT_SECONDS}s). Saved pending manual handoff; complete guarded commit and push with:"
+            print_manual_commands
+            exit 2
+        fi
         if [[ $REPLY =~ ^[Yy]$ ]]; then
+            SHOULD_COMMIT_AND_PUSH=1
+        fi
+    fi
+
+    if [ "$SHOULD_COMMIT_AND_PUSH" -eq 1 ]; then
             verify_worktree_matches_rendered
             # B23-23, B25-18, B26-18 & B29-04: Commit verified rendered cask bytes via an isolated
             # Git index and synchronize the real index atomically under Git's `index.lock` (matching
@@ -2724,7 +2771,6 @@ PY_COMMIT_INT
             print_manual_commands
             exit 2
         fi
-    fi
 fi
 
 # B31-29 & R43 F-11: Pin exact expected Git tree modes strictly from the verified local pre-update

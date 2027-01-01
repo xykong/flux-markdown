@@ -4,6 +4,8 @@ set -euo pipefail
 
 PUBLISH_MODE="full"
 FEED_ONLY=0
+AUTO_YES=0
+NON_INTERACTIVE=0
 FINALIZE_HOMEBREW_SET=0
 FINALIZE_HOMEBREW_VERSION=""
 EXPECTED_VERSION_SET=0
@@ -15,8 +17,40 @@ while [ $# -gt 0 ]; do
                 echo "❌ Incompatible options: --feed-only cannot be combined with --finalize-homebrew" >&2
                 exit 1
             fi
+            if [ "$AUTO_YES" -eq 1 ]; then
+                echo "❌ Incompatible options: --feed-only cannot be combined with --yes" >&2
+                exit 1
+            fi
             FEED_ONLY=1
             PUBLISH_MODE="feed-only"
+            shift
+            ;;
+        -y|--yes)
+            if [ "$NON_INTERACTIVE" -eq 1 ]; then
+                echo "❌ Incompatible options: --yes cannot be combined with --non-interactive" >&2
+                exit 1
+            fi
+            if [ "$FEED_ONLY" -eq 1 ]; then
+                echo "❌ Incompatible options: --yes cannot be combined with --feed-only" >&2
+                exit 1
+            fi
+            if [ "$FINALIZE_HOMEBREW_SET" -eq 1 ]; then
+                echo "❌ Incompatible options: --yes cannot be combined with --finalize-homebrew" >&2
+                exit 1
+            fi
+            AUTO_YES=1
+            shift
+            ;;
+        --non-interactive)
+            if [ "$AUTO_YES" -eq 1 ]; then
+                echo "❌ Incompatible options: --non-interactive cannot be combined with --yes" >&2
+                exit 1
+            fi
+            if [ "$FINALIZE_HOMEBREW_SET" -eq 1 ]; then
+                echo "❌ Incompatible options: --non-interactive cannot be combined with --finalize-homebrew" >&2
+                exit 1
+            fi
+            NON_INTERACTIVE=1
             shift
             ;;
         --expected-version)
@@ -47,6 +81,10 @@ while [ $# -gt 0 ]; do
                 echo "❌ Incompatible options: --finalize-homebrew cannot be combined with --feed-only" >&2
                 exit 1
             fi
+            if [ "$AUTO_YES" -eq 1 ] || [ "$NON_INTERACTIVE" -eq 1 ]; then
+                echo "❌ Incompatible options: --finalize-homebrew cannot be combined with --yes or --non-interactive" >&2
+                exit 1
+            fi
             if [ "$EXPECTED_VERSION_SET" -eq 1 ]; then
                 echo "❌ Incompatible options: --finalize-homebrew cannot be combined with --expected-version" >&2
                 exit 1
@@ -61,7 +99,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: scripts/publish-release.sh [--expected-version VERSION] [--feed-only] | --finalize-homebrew VERSION" >&2
+            echo "Usage: scripts/publish-release.sh [--expected-version VERSION] [--yes | --non-interactive] [--feed-only] | --finalize-homebrew VERSION" >&2
             exit 0
             ;;
         *)
@@ -1289,7 +1327,12 @@ EXPECTED_BUILD_NUM=$(printf '%s' "$NEW_FULL_VERSION" | cut -d'.' -f3)
 EXPECTED_ENCLOSURE_URL="https://github.com/${TARGET_REPO}/releases/download/${TAG}/FluxMarkdown.dmg"
 EXPECTED_RELEASE_LINK="https://github.com/${TARGET_REPO}/releases/tag/${TAG}"
 TMP_APPCAST_DIGEST=$(mktemp)
+APPCAST_NONINTERACTIVE="${FLUX_NONINTERACTIVE:-0}"
+if [ "$NON_INTERACTIVE" -eq 1 ] || [ "$AUTO_YES" -eq 1 ]; then
+    APPCAST_NONINTERACTIVE=1
+fi
 # Fail before making a release public if signing key/packaged key/tag changelog or appcast conflicts occur.
+FLUX_NONINTERACTIVE="$APPCAST_NONINTERACTIVE" \
 FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" \
 EXPECTED_FEED_URL="$TAG_EXPECTED_FEED_URL" \
 APPCAST_REQUIRE_PACKAGED_KEY=1 \
@@ -2247,13 +2290,19 @@ record "github=complete sparkle=complete homebrew=pending (v$NEW_FULL_VERSION)" 
 STAGE=homebrew
 # Pin canonical tap identity and reject local-origin bypasses; pass frozen private DMG snapshot & SHA-256
 # and prevent any checkout GIT_INDEX_FILE from reaching the tap repository (B7-04, B10-04, B11-15, B22-25, B32-04).
+HOMEBREW_MODE_ARGS=()
+if [ "$AUTO_YES" -eq 1 ]; then
+    HOMEBREW_MODE_ARGS+=(--yes)
+elif [ "$NON_INTERACTIVE" -eq 1 ] || [ "${FLUX_NONINTERACTIVE:-0}" = "1" ]; then
+    HOMEBREW_MODE_ARGS+=(--non-interactive)
+fi
 env -u GIT_INDEX_FILE \
     FLUX_PUBLISHER_HOLDING_CHECKOUT_LOCK=1 \
     HOMEBREW_TAP_REPO="$CANONICAL_HOMEBREW_TAP_REPO" \
     FLUX_ALLOW_LOCAL_TAP_ORIGIN=0 \
     FLUX_DMG_PATH="$PRIVATE_DMG_SNAPSHOT" \
     FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" \
-    ./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
+    ./scripts/update-homebrew-cask.sh ${HOMEBREW_MODE_ARGS[@]+"${HOMEBREW_MODE_ARGS[@]}"} "$NEW_FULL_VERSION"
 # R62 RC-F10/PC-F04: Require a matching, canonical, manifest- and DMG-bound verified Homebrew
 # receipt on disk BEFORE advancing the durable publication checkpoint to homebrew=complete!
 python3 - "build/artifacts/homebrew-verified-v${NEW_FULL_VERSION}.json" "$NEW_FULL_VERSION" "$CANONICAL_HOMEBREW_TAP_REPO" "$MANIFEST_SHA256" "$FROZEN_DMG_SHA256" <<'PY_VERIFY_HB_RECEIPT'

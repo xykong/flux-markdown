@@ -1059,6 +1059,185 @@ exec /usr/bin/curl "${{args[@]}}"
         self.assertNotEqual(res_p204.returncode, 0, 'Mutated target appcast.xml item must abort before commit/push')
         self.assertIn('appcast.xml changed after preflight validation', res_p204.stderr)
 
+    def test_publish_release_forwards_yes_and_non_interactive_and_rejects_conflicts(self):
+        # Incompatible option combos fail fast at argument parsing before touching release state.
+        for bad_args in (
+            ['--yes', '--non-interactive'],
+            ['--yes', '--feed-only'],
+            ['--yes', '--finalize-homebrew', '1.0.1'],
+            ['--non-interactive', '--finalize-homebrew', '1.0.1'],
+        ):
+            res = subprocess.run(
+                ['/bin/bash', 'scripts/publish-release.sh', *bad_args],
+                cwd=self.root, env=self.env, capture_output=True, text=True, timeout=15
+            )
+            self.assertNotEqual(res.returncode, 0, f'Expected incompatible args {bad_args} to fail')
+            self.assertIn('Incompatible options', res.stderr)
+
+        # Verify --yes forwards --yes to update-homebrew-cask.sh and FLUX_NONINTERACTIVE=1 to generate-appcast.sh.
+        hb_args_log = self.root / 'hb_forwarded_args.log'
+        orig_hb = (self.root / 'scripts/update-homebrew-cask.sh').read_text(encoding='utf-8')
+        # Wrap existing stub so it logs all arguments before executing with the last positional version arg.
+        self.write_script(
+            'scripts/update-homebrew-cask.sh',
+            f'printf "%s\\n" "$*" > "{hb_args_log}"\n'
+            'for _last in "$@"; do :; done\n'
+            'set -- "$_last"\n' + orig_hb.split('\n', 2)[-1],
+        )
+        res_yes = self.run_publish(extra_args=['--expected-version', '1.0.1', '--yes'])
+        self.assertEqual(res_yes.returncode, 0, res_yes.stdout + res_yes.stderr)
+        self.assertEqual(hb_args_log.read_text(encoding='utf-8').strip(), '--yes 1.0.1')
+
+    def test_update_homebrew_cask_pty_non_interactive_timeout_and_auto_yes(self):
+        import pty, select, time
+
+        # Set up an isolated checkout + bare tap remote to exercise REAL update-homebrew-cask.sh!
+        iso = Path(tempfile.mkdtemp(prefix='flux-hb-prompt-test-'))
+        self.addCleanup(lambda: shutil.rmtree(iso, ignore_errors=True))
+        src_repo = iso / 'src'
+        tap_bare = iso / 'tap-origin.git'
+        tap_repo = iso / 'homebrew-tap'
+        src_repo.mkdir()
+        (src_repo / 'scripts').mkdir()
+        (src_repo / 'scripts/homebrew').mkdir(parents=True)
+        (src_repo / 'build/artifacts').mkdir(parents=True)
+        for rel in (
+            'scripts/update-homebrew-cask.sh',
+            'scripts/release-repo-guard.sh',
+            'scripts/git_index_sync.py',
+            'scripts/install-flux-markdown.sh',
+            'scripts/homebrew/flux-markdown-installer.rb.in',
+        ):
+            shutil.copy(ROOT / rel, src_repo / rel)
+        (src_repo / 'scripts/update-homebrew-cask.sh').chmod(0o755)
+        (src_repo / 'scripts/install-flux-markdown.sh').chmod(0o755)
+        (src_repo / '.version').write_text('1.2.3\n', encoding='utf-8')
+        dmg_stage = iso / 'dmg_stage'
+        dmg_stage.mkdir()
+        shutil.copy(src_repo / 'scripts/install-flux-markdown.sh', dmg_stage / 'install-flux-markdown.sh')
+        (dmg_stage / 'install-flux-markdown.sh').chmod(0o755)
+        app_contents = dmg_stage / 'FluxMarkdown.app/Contents'
+        app_contents.mkdir(parents=True)
+        (app_contents / 'Info.plist').write_bytes(plistlib.dumps({
+            'CFBundleIdentifier': 'com.xykong.Markdown',
+            'CFBundleShortVersionString': '1.2.3',
+        }))
+        dmg = src_repo / 'build/artifacts/FluxMarkdown.dmg'
+        subprocess.run(
+            ['hdiutil', 'create', '-volname', 'FluxMarkdownTest', '-srcfolder', str(dmg_stage), '-ov', '-format', 'UDZO', str(dmg)],
+            check=True, capture_output=True, text=True, timeout=30
+        )
+        dmg_sha = hashlib.sha256(dmg.read_bytes()).hexdigest()
+
+        git(iso, 'init', '--bare', str(tap_bare))
+        git(iso, 'clone', str(tap_bare), str(tap_repo))
+        git(tap_repo, 'checkout', '-B', 'master')
+        git(tap_repo, 'config', 'user.name', 'Test Maintainer')
+        git(tap_repo, 'config', 'user.email', 'test@example.com')
+        (tap_repo / 'Casks').mkdir()
+        (tap_repo / 'Drafts').mkdir()
+        seed_cask = (
+            'cask "flux-markdown" do\n'
+            '  version "1.0.0"\n'
+            '  sha256 "' + ('0' * 64) + '"\n'
+            '  url "https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg"\n'
+            '  name "FluxMarkdown"\n'
+            '  homepage "https://github.com/xykong/flux-markdown"\n'
+            '  livecheck do\n'
+            '    url :stable\n'
+            '    strategy :github_latest\n'
+            '  end\n'
+            '  depends_on :macos\n'
+            '  app "FluxMarkdown.app"\n'
+            'end\n'
+        )
+        (tap_repo / 'Casks/flux-markdown.rb').write_text(seed_cask, encoding='utf-8')
+        (tap_repo / 'Drafts/flux-markdown-official.rb').write_text(seed_cask, encoding='utf-8')
+        git(tap_repo, 'add', 'Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb')
+        git(tap_repo, 'commit', '-m', 'seed casks')
+        git(tap_repo, 'push', '-u', 'origin', 'master')
+
+        base_env = clean_git_env({
+            'HOMEBREW_TAP_DIR': str(tap_repo),
+            'HOMEBREW_TAP_REPO': 'xykong/homebrew-tap',
+            'FLUX_ALLOW_LOCAL_TAP_ORIGIN': '1',
+            'FLUX_DMG_PATH': str(dmg),
+            'FLUX_EXPECTED_DMG_SHA256': dmg_sha,
+        })
+        base_env.pop('CI', None)
+
+        def run_in_pty(args, extra_env=None, timeout=20.0):
+            env = dict(base_env)
+            if extra_env:
+                env.update(extra_env)
+            master_fd, slave_fd = pty.openpty()
+            try:
+                proc = subprocess.Popen(
+                    ['/bin/bash', str(src_repo / 'scripts/update-homebrew-cask.sh'), *args],
+                    cwd=src_repo,
+                    env=env,
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    close_fds=True,
+                )
+            finally:
+                os.close(slave_fd)
+            chunks = []
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                        self.fail(f'update-homebrew-cask.sh hung in PTY for args={args}; output={b"".join(chunks).decode("utf-8", "replace")}')
+                    rlist, _, _ = select.select([master_fd], [], [], min(0.2, remaining))
+                    if rlist:
+                        try:
+                            data = os.read(master_fd, 4096)
+                            if data:
+                                chunks.append(data)
+                            else:
+                                break
+                        except OSError:
+                            break
+                    elif proc.poll() is not None:
+                        break
+                rc = proc.wait(timeout=5)
+            finally:
+                os.close(master_fd)
+            return rc, b''.join(chunks).decode('utf-8', 'replace')
+
+        # 1) --non-interactive inside a real PTY must exit 2 immediately with pending handoff (no prompt hang).
+        rc_ni, out_ni = run_in_pty(['--non-interactive', '1.2.3'])
+        self.assertEqual(rc_ni, 2, out_ni)
+        self.assertIn('Non-interactive mode', out_ni)
+        pending_file = tap_repo / '.flux-cask-pending-v1.2.3.json'
+        self.assertTrue(pending_file.is_file(), 'Expected pending handoff file from --non-interactive')
+        pending_file.unlink()
+        git(tap_repo, 'checkout', '--', 'Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb')
+
+        # 2) Interactive PTY with NO input and FLUX_PROMPT_TIMEOUT_SECONDS=1 must time out cleanly and exit 2.
+        t0 = time.monotonic()
+        rc_to, out_to = run_in_pty(['1.2.3'], extra_env={'FLUX_PROMPT_TIMEOUT_SECONDS': '1'}, timeout=15.0)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(rc_to, 2, out_to)
+        self.assertLess(elapsed, 12.0, f'Expected prompt timeout near 1s, took {elapsed:.1f}s')
+        self.assertIn('timed out or reached EOF', out_to)
+        self.assertTrue(pending_file.is_file(), 'Expected pending handoff file after prompt timeout')
+        pending_file.unlink()
+        git(tap_repo, 'checkout', '--', 'Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb')
+
+        # 3) --yes commits, pushes, verifies remote blobs, writes receipt, and exits 0 without waiting on stdin.
+        rc_yes, out_yes = run_in_pty(['--yes', '1.2.3'])
+        self.assertEqual(rc_yes, 0, out_yes)
+        self.assertIn('Auto-confirmed (--yes)', out_yes)
+        self.assertIn('Both cask files match the published tap', out_yes)
+        self.assertFalse(pending_file.exists())
+        self.assertIn(dmg_sha, git(tap_repo, 'show', 'origin/master:Casks/flux-markdown.rb'))
+        self.assertIn(dmg_sha, git(tap_repo, 'show', 'origin/master:Drafts/flux-markdown-official.rb'))
+
 
 if __name__ == '__main__':
     unittest.main()
