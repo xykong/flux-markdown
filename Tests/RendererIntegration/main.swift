@@ -1750,7 +1750,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         """),
         ("production host HTML package bridge end-to-end", """
         await window.renderMarkdown(
-          '# Host Export\\n\\n![PNG](pixel.png)\\n\\n<picture><source srcset="dark.png 2x, https://example.com/r.png 1x"><img src="light.png"></picture>\\n\\n`__FLUX_EXPORT_IMG_SLOT_0__`',
+          '# Host Export\\n\\n![PNG](pixel.png)\\n\\n<picture><source media="(min-width: 99999px)" srcset="dark.png 2x, https://example.com/r.png 1x"><img src="light.png"></picture>\\n\\n`__FLUX_EXPORT_IMG_SLOT_0__`',
           { context: 'app', baseUrl: imageBase, renderVersion: 9 }
         );
         return true;
@@ -2036,7 +2036,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         defaultAllowedURLs = allowed
         hostExportAnalysis = MarkdownImageDataCollector.analyze(
             from: markdownURL,
-            content: "# Host Export\n\n![PNG](pixel.png)\n\n<picture><source srcset=\"dark.png 2x, https://example.com/r.png 1x\"><img src=\"light.png\"></picture>",
+            content: "# Host Export\n\n![PNG](pixel.png)\n\n<picture><source media=\"(min-width: 99999px)\" srcset=\"dark.png 2x, https://example.com/r.png 1x\"><img src=\"light.png\"></picture>",
             limits: .hostApp,
             includeInlinePayload: false,
             absoluteImageFolders: [imageDirectory]
