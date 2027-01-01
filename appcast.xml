@@ -7,6 +7,30 @@
         <language>zh-CN</language>
 
         <item>
+            <title>Version 1.68.1356</title>
+            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.68.1356</link>
+            <sparkle:version>1356</sparkle:version>
+            <sparkle:shortVersionString>1.68.1356</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
+            <pubDate>Fri, 01 Jan 2027 17:07:07 +0000</pubDate>
+            <enclosure
+                url="https://github.com/xykong/flux-markdown/releases/download/v1.68.1356/FluxMarkdown.dmg"
+                sparkle:edSignature="t2rTl2fxn7YGprAXJEsPDym4TXhxo5IAlY9RCuOe1tsQiizx9V1cUcvMcDr7BSk+EQBcisDjaw/Lz+vIKIemAg=="
+                length="40415175"
+                type="application/octet-stream" />
+            <description><![CDATA[
+                <h2>更新内容</h2>
+<h3>Fixed</h3>
+<ul>
+<li><strong>Homebrew upgrades when FluxMarkdown is the default Markdown app</strong>: Ignore LaunchServices absent-app role fallbacks (such as Xcode or calibre reported for <code>.editor</code>/<code>.viewer</code> while Homebrew removes <code>/Applications/FluxMarkdown.app</code> before running the installer) when <code>LSHandlers</code> has no explicit conflicting role preference, automatically self-heal active repair ledgers left by <code>v1.67.1347</code> so subsequent upgrades no longer fail with <code>editor-restore-unconfirmed</code> or <code>repair-startup-recovery-unresolved</code>, and report rollback status accurately in <code>install-flux-markdown.sh</code> instead of claiming a previous application was restored when none existed. Thanks to <a href="https://github.com/MichielMak">@MichielMak</a> for the detailed diagnosis and workaround in <a href="https://github.com/xykong/flux-markdown/issues/91">#91</a>.</li>
+<li><strong>Xcode 16.4 / Swift 6.1 source build compatibility</strong>: Replaced Swift 6.2-only <code>weak let</code> bindings with <code>weak var</code> in host and Quick Look sources so source builds (including MacPorts on Xcode 16.4) compile cleanly.</li>
+</ul>
+<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.68.1356">查看完整更新日志</a></p>
+            ]]></description>
+        </item>
+        
+
+        <item>
             <title>Version 1.67.1347</title>
             <link>https://github.com/xykong/flux-markdown/releases/tag/v1.67.1347</link>
             <sparkle:version>1347</sparkle:version>
@@ -408,37 +432,6 @@
 <li><strong>Quick Look selection copying</strong>: Restore Command-C for selected text in Finder's ordinary rendered and source previews, while leaving focus assignment to AppKit. Full-screen Command-C remains limited and may copy Finder filenames; use the selection's context-menu Copy action in that mode. Thanks to <a href="https://github.com/Schnee013">@Schnee013</a> for reporting and implementing <a href="https://github.com/xykong/flux-markdown/pull/70">#70</a>.</li>
 </ul>
 <p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.48.816">查看完整更新日志</a></p>
-            ]]></description>
-        </item>
-        
-
-
-        <item>
-            <title>Version 1.47.799</title>
-            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.47.799</link>
-            <sparkle:version>799</sparkle:version>
-            <sparkle:shortVersionString>1.47.799</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
-            <pubDate>Sun, 08 Nov 2026 13:36:48 +0000</pubDate>
-            <enclosure
-                url="https://github.com/xykong/flux-markdown/releases/download/v1.47.799/FluxMarkdown.dmg"
-                sparkle:edSignature="Qsmhoh4DXwAKoP4/zWlAOUrNgxLaYCAVoELvElXJPpgLbXSXYNFxNjQ7uyleBvI6CpDSBItxvxS6XOG21ag9CQ=="
-                length="45286202"
-                type="application/octet-stream" />
-            <description><![CDATA[
-                <h2>更新内容</h2>
-<h3>Fixed</h3>
-<ul>
-<li><strong>Referenced SVG sizing</strong>: Keep percentage-width SVG images within their drawing dimensions and readable text scale on wide/fullscreen windows, center standalone diagrams in the reading column, and preserve inline icons, explicit alignment and exported layout.</li>
-<li><strong>Recent documents</strong>: Keep app-owned recent-document history across development signing changes and upgrades, migrate available system history, preserve temporarily unavailable files, and honor explicit clearing. System history already invalidated before migration cannot be recovered.</li>
-<li><strong>Mermaid sizing</strong>: Cap automatic diagram labels at body-text size and fit available width instead of stretching small diagrams across wide windows.</li>
-</ul>
-<h3>Added</h3>
-<ul>
-<li><strong>Copy document path</strong>: Copy the active saved document's plain filesystem path from the File menu or with Command-Option-C, including Unicode and spaces.</li>
-<li><strong>Per-diagram zoom</strong>: Mermaid and standalone SVG images share localized zoom-out/reset/zoom-in controls on hover or keyboard focus. Each diagram scales independently, with local scrolling when enlarged; controls are excluded from copying, search and exports.</li>
-</ul>
-<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.47.799">查看完整更新日志</a></p>
             ]]></description>
         </item>
     </channel>
