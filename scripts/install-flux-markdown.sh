@@ -71,8 +71,10 @@ cleanup() {
                 "$LSREGISTER_BIN" -f "$target" >/dev/null 2>&1 || true
                 "$PLUGINKIT_BIN" -a "$target/Contents/PlugIns/MarkdownPreview.appex" >/dev/null 2>&1 || true
             fi
+            printf '%s\n' 'Registration failed; previous application restored.' >&2
+        else
+            printf '%s\n' 'Registration failed; partial installation removed (no previous application was present to restore).' >&2
         fi
-        printf '%s\n' 'Registration failed; previous application restored.' >&2
     fi
     rm -rf "$work"
     exit "$status"

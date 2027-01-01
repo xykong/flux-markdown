@@ -1,5 +1,7 @@
 ## [Unreleased]
-_无待发布的变更_
+### Fixed
+- **Homebrew upgrades when FluxMarkdown is the default Markdown app**: Ignore LaunchServices absent-app role fallbacks (such as Xcode or calibre reported for `.editor`/`.viewer` while Homebrew removes `/Applications/FluxMarkdown.app` before running the installer) when `LSHandlers` has no explicit conflicting role preference, automatically self-heal active repair ledgers left by `v1.67.1347` so subsequent upgrades no longer fail with `editor-restore-unconfirmed` or `repair-startup-recovery-unresolved`, and report rollback status accurately in `install-flux-markdown.sh` instead of claiming a previous application was restored when none existed. Thanks to [@MichielMak](https://github.com/MichielMak) for the detailed diagnosis and workaround in [#91](https://github.com/xykong/flux-markdown/issues/91).
+- **Xcode 16.4 / Swift 6.1 source build compatibility**: Replaced Swift 6.2-only `weak let` bindings with `weak var` in host and Quick Look sources so source builds (including MacPorts on Xcode 16.4) compile cleanly.
 
 ## [1.67.1347] - 2027-01-01
 ### Added

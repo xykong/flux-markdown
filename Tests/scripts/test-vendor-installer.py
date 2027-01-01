@@ -163,6 +163,8 @@ class VendorInstallerTests(unittest.TestCase):
 
         r = self._run_installer(["--source", str(src), "--appdir", str(self.appdir)])
         self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("previous application restored", r.stderr)
+        self.assertIn("no previous application was present to restore", r.stderr)
         self.assertFalse((self.appdir / "FluxMarkdown.app").exists())
         self.assertEqual(list(self.appdir.glob(".flux-install.*")), [])
 

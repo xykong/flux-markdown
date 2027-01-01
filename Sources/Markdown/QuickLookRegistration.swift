@@ -493,6 +493,48 @@ enum QuickLookRegistration {
         UserDefaults.standard.persistentDomain(forName: "com.apple.LaunchServices/com.apple.launchservices.secure")?["LSHandlers"] as? [[String: Any]] ?? []
     }
 
+    /// Returns true when persisted LaunchServices `LSHandlers` explicitly assigns `LSHandlerRoleAll`
+    /// to FluxMarkdown for `type` with no conflicting non-self role entries.
+    static func hasUnambiguousSavedSelfPreference(
+        for type: String,
+        handlers: [[String: Any]] = savedEditorHandlers()
+    ) -> Bool {
+        let appIdentifier = "com.xykong.Markdown"
+        let entries = handlers.filter { ($0["LSHandlerContentType"] as? String) == type }
+        let explicitSelf = entries.contains {
+            ($0["LSHandlerRoleAll"] as? String)?.caseInsensitiveCompare(appIdentifier) == .orderedSame
+        }
+        guard explicitSelf else { return false }
+        let roles = entries.flatMap { entry in
+            ["LSHandlerRoleAll", "LSHandlerRoleViewer", "LSHandlerRoleEditor", "LSHandlerRoleShell"].compactMap { entry[$0] }
+        }
+        return roles.allSatisfy { ($0 as? String)?.caseInsensitiveCompare(appIdentifier) == .orderedSame }
+    }
+
+    /// Detects LaunchServices absent-app role fallbacks captured while `/Applications/FluxMarkdown.app`
+    /// was temporarily removed (e.g. during `brew upgrade` `uninstall delete:`): `.all` still reports
+    /// `com.xykong.Markdown` while `.viewer` and/or `.editor` fall back to unrelated installed apps
+    /// (such as Xcode or calibre), AND persisted `LSHandlers` positively confirms an unambiguous
+    /// `LSHandlerRoleAll == com.xykong.Markdown` preference with no conflicting specific role (#91).
+    static func isAbsentAppSelfRoleFallback(
+        for type: String,
+        all: String?,
+        viewer: String?,
+        editor: String?,
+        handlers: [[String: Any]] = savedEditorHandlers()
+    ) -> Bool {
+        let appIdentifier = "com.xykong.Markdown"
+        guard let all, all.caseInsensitiveCompare(appIdentifier) == .orderedSame else {
+            return false
+        }
+        let hasNonSelfSpecificRole = [viewer, editor].contains { value in
+            guard let value, !value.isEmpty else { return false }
+            return value.caseInsensitiveCompare(appIdentifier) != .orderedSame
+        }
+        guard hasNonSelfSpecificRole else { return false }
+        return hasUnambiguousSavedSelfPreference(for: type, handlers: handlers)
+    }
+
     static func editorState(current: (String) -> String? = currentEditor,
                             handlers: [[String: Any]] = savedEditorHandlers()) -> [String: String] {
         var state: [String: String] = [:]
@@ -503,14 +545,7 @@ enum QuickLookRegistration {
             // the user's explicit preference still points to this application.
             // Retain only that unambiguous self preference; never reinterpret a
             // different editor's or a conflicting role-specific preference.
-            let entries = handlers.filter { ($0["LSHandlerContentType"] as? String) == type }
-            let explicitSelf = entries.contains {
-                ($0["LSHandlerRoleAll"] as? String)?.caseInsensitiveCompare(appIdentifier) == .orderedSame
-            }
-            let roles = entries.flatMap { entry in
-                ["LSHandlerRoleAll", "LSHandlerRoleViewer", "LSHandlerRoleEditor", "LSHandlerRoleShell"].compactMap { entry[$0] }
-            }
-            if explicitSelf && roles.allSatisfy({ ($0 as? String)?.caseInsensitiveCompare(appIdentifier) == .orderedSame }) {
+            if hasUnambiguousSavedSelfPreference(for: type, handlers: handlers) {
                 state[type] = appIdentifier
             } else if let value = current(type) {
                 state[type] = value
@@ -592,14 +627,7 @@ enum QuickLookRegistration {
         var result: [String: [String: String]] = [:]
         let appIdentifier = "com.xykong.Markdown"
         for type in types {
-            let entries = handlers.filter { ($0["LSHandlerContentType"] as? String) == type }
-            let explicitSelf = entries.contains {
-                ($0["LSHandlerRoleAll"] as? String)?.caseInsensitiveCompare(appIdentifier) == .orderedSame
-            }
-            let savedRoles = entries.flatMap { entry in
-                ["LSHandlerRoleAll", "LSHandlerRoleViewer", "LSHandlerRoleEditor", "LSHandlerRoleShell"].compactMap { entry[$0] }
-            }
-            if explicitSelf && savedRoles.allSatisfy({ ($0 as? String)?.caseInsensitiveCompare(appIdentifier) == .orderedSame }) {
+            if hasUnambiguousSavedSelfPreference(for: type, handlers: handlers) {
                 result[type] = [
                     "all": appIdentifier,
                     "viewer": appIdentifier,
@@ -1733,7 +1761,8 @@ enum QuickLookRegistration {
         acceptDivergentDisabledElection: Bool = false,
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
         transactionIDReaderForTesting: ((URL) throws -> String?)? = nil,
-        transactionStateReaderForTesting: ((URL) -> String?)? = nil
+        transactionStateReaderForTesting: ((URL) -> String?)? = nil,
+        savedHandlersProvider: (() -> [[String: Any]])? = nil
     ) -> StartupReconciliationOutcome {
         let targetURL = ledgerURL ?? resolvedDefaultGUILedgerURL()
         // Early no-work return ONLY when `lstat` confirms ENOENT (so a clean launch creates no
@@ -1756,7 +1785,8 @@ enum QuickLookRegistration {
                 acceptDivergentDisabledElection: acceptDivergentDisabledElection,
                 removeLedgerProvider: removeLedgerProvider,
                 transactionIDReaderForTesting: transactionIDReaderForTesting,
-                transactionStateReaderForTesting: transactionStateReaderForTesting
+                transactionStateReaderForTesting: transactionStateReaderForTesting,
+                savedHandlersProvider: savedHandlersProvider
             )
         }) {
         case .acquired(let outcome):
@@ -1909,8 +1939,10 @@ enum QuickLookRegistration {
         acceptDivergentDisabledElection: Bool = false,
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
         transactionIDReaderForTesting: ((URL) throws -> String?)? = nil,
-        transactionStateReaderForTesting: ((URL) -> String?)? = nil
+        transactionStateReaderForTesting: ((URL) -> String?)? = nil,
+        savedHandlersProvider: (() -> [[String: Any]])? = nil
     ) -> StartupReconciliationOutcome {
+        let savedHandlers = (savedHandlersProvider ?? { savedEditorHandlers() })()
         let loadedLedger = loadAndClassifyRepairLedger(at: targetURL)
         guard case .classified(var json, let classification, let recoveredLegacyOversized) = loadedLedger else {
             if case .missing = loadedLedger {
@@ -2052,6 +2084,19 @@ enum QuickLookRegistration {
                                 return false
                             }
                             if hasAnyRoleValue {
+                                // #91: Self-heal active ledgers captured while FluxMarkdown.app was
+                                // absent during a Homebrew upgrade, where LaunchServices reported
+                                // `all == com.xykong.Markdown` alongside third-party fallback roles
+                                // (e.g. Xcode/calibre) with no explicit non-self role preference.
+                                if isAbsentAppSelfRoleFallback(
+                                    for: uti,
+                                    all: preAll,
+                                    viewer: preViewer,
+                                    editor: preEditor,
+                                    handlers: savedHandlers
+                                ), (decodedLegacy?[uti] == nil || isSelfApp(decodedLegacy?[uti])) {
+                                    continue
+                                }
                                 if let roleHandlersProvider, let setRoleHandlerProvider {
                                     let roleErrors = restoreSingleUTIRoles(
                                         uti: uti,
@@ -2506,7 +2551,8 @@ enum QuickLookRegistration {
         ledgerURL: URL? = nil,
         lockTimeoutSeconds: TimeInterval? = nil,
         deadlineUptime: TimeInterval? = nil,
-        timedRunner: ((String, [String], TimeInterval) -> RegistrationCommandResult)? = nil
+        timedRunner: ((String, [String], TimeInterval) -> RegistrationCommandResult)? = nil,
+        savedHandlersProvider: (() -> [[String: Any]])? = nil
     ) -> QuickLookRepairResult {
         var result = QuickLookRepairResult()
         let extensionURL = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
@@ -2604,7 +2650,8 @@ enum QuickLookRegistration {
                 effectiveLedgerPath: effectiveLedgerPath,
                 ownsDefaultGUILedger: ownsDefaultGUILedger,
                 initialResult: result,
-                deadlineUptime: deadlineUptime
+                deadlineUptime: deadlineUptime,
+                savedHandlersProvider: savedHandlersProvider
             )
         }) {
         case .lockBusy:
@@ -2638,9 +2685,11 @@ enum QuickLookRegistration {
         effectiveLedgerPath: String?,
         ownsDefaultGUILedger: Bool,
         initialResult: QuickLookRepairResult,
-        deadlineUptime: TimeInterval? = nil
+        deadlineUptime: TimeInterval? = nil,
+        savedHandlersProvider: (() -> [[String: Any]])? = nil
     ) -> QuickLookRepairResult {
         var result = initialResult
+        let savedHandlers = (savedHandlersProvider ?? { savedEditorHandlers() })()
         @inline(__always) func sameApp(_ lhs: String?, _ rhs: String?) -> Bool {
             switch (lhs, rhs) {
             case let (a?, b?): return a.caseInsensitiveCompare(b) == .orderedSame
@@ -2678,7 +2727,8 @@ enum QuickLookRegistration {
                 setRoleHandlerProvider: setRoleHandlerProvider,
                 orderSnapshotProvider: orderSnapshotProvider,
                 expectedExtensionURL: nil,
-                relocatedExtensionURL: extensionURL
+                relocatedExtensionURL: extensionURL,
+                savedHandlersProvider: savedHandlersProvider
             )
             switch outcome {
             case .reconciled:
@@ -2701,7 +2751,34 @@ enum QuickLookRegistration {
             let legacyCaptured = (explicitEditors != nil) ? captureEditors() : [:]
             var coherentBaseline = legacyCaptured
             for type in types {
-                let roles = roleHandlersProvider(type)
+                let rawRoles = roleHandlersProvider(type)
+                // #91: While FluxMarkdown.app is absent during `brew upgrade`, LaunchServices can
+                // report `all == com.xykong.Markdown` alongside unrelated fallback apps for
+                // `.viewer`/`.editor` (e.g. Xcode / calibre). Unless `LSHandlers` records an
+                // explicit non-self specific role preference, normalize these absent-app fallbacks
+                // back to FluxMarkdown so repair does not treat them as a deliberate split choice.
+                let explicitAllowsSelfNormalization: Bool = {
+                    if let savedFlat = explicitEditors?[type], !isSelfApp(savedFlat) {
+                        return false
+                    }
+                    if let savedRoleMap = explicitEditorRoles?[type] {
+                        return savedRoleMap.values.allSatisfy { isSelfApp($0) }
+                    }
+                    return true
+                }()
+                let roles: EditorRoleHandlers
+                if explicitAllowsSelfNormalization,
+                   isAbsentAppSelfRoleFallback(
+                    for: type,
+                    all: rawRoles.all,
+                    viewer: rawRoles.viewer,
+                    editor: rawRoles.editor,
+                    handlers: savedHandlers
+                ) {
+                    roles = EditorRoleHandlers(all: appIdentifier, viewer: appIdentifier, editor: appIdentifier)
+                } else {
+                    roles = rawRoles
+                }
                 preRegisterRoles[type] = roles
                 if explicitEditors == nil {
                     if let latest = roles.all ?? roles.editor ?? roles.viewer {
@@ -2738,6 +2815,13 @@ enum QuickLookRegistration {
         // pre-registration baseline ledger and reuse it across restoration, verification, and
         // crash recovery so interrupted repair and uninterrupted repair always converge identically (H17-08, H18-08, R41 F-06).
         func hasDistinctLivePreSplit(for uti: String) -> Bool {
+            // #91: If persisted LSHandlers still unambiguously assign `.all` to FluxMarkdown (no
+            // conflicting non-self specific roles), differing live role fallbacks observed while
+            // the app is unregistered (e.g. `editor=Xcode, viewer=calibre`) are absent-app
+            // fallbacks across the upgrade gap rather than a deliberate user split choice.
+            if hasUnambiguousSavedSelfPreference(for: uti, handlers: savedHandlers) {
+                return false
+            }
             guard let r = preRegisterRoles[uti] else { return false }
             let distinct = Set([r.all, r.viewer, r.editor].compactMap { $0?.lowercased() })
             return distinct.count > 1
@@ -2755,8 +2839,7 @@ enum QuickLookRegistration {
         if let explicitEditors {
             if preserveConcurrentExplicitEditors {
                 for (type, savedEditor) in explicitEditors {
-                    let hasSplit = hasDistinctLivePreSplit(for: type)
-                    if savedSelectionIsUnambiguousSelf(for: type, savedEditor: savedEditor) && !hasSplit {
+                    if savedSelectionIsUnambiguousSelf(for: type, savedEditor: savedEditor) && !hasDistinctLivePreSplit(for: type) {
                         explicitSelfTypes.insert(type)
                         effectiveLedgerEditors[type] = appIdentifier
                     } else if let preReg = preRegisterBaseline[type],
@@ -3083,10 +3166,9 @@ enum QuickLookRegistration {
                     effectiveTargets[type] = preReg
                 }
                 for (type, savedEditor) in explicitEditors {
-                    let hasSplit = hasDistinctLivePreSplit(for: type)
-                    if savedSelectionIsUnambiguousSelf(for: type, savedEditor: savedEditor) && !hasSplit {
+                    if savedSelectionIsUnambiguousSelf(for: type, savedEditor: savedEditor) && !hasDistinctLivePreSplit(for: type) {
                         // Preserve unambiguous explicit-self selection across the uninstall/upgrade
-                        // gap instead of writing a temporary LaunchServices fallback handler back (H10-24, R41 F-06).
+                        // gap instead of writing a temporary LaunchServices fallback handler back (H10-24, R41 F-06, #91).
                         explicitSelfTypes.insert(type)
                         effectiveTargets[type] = appIdentifier
                     } else if let preReg = preRegisterBaseline[type],
@@ -4055,9 +4137,11 @@ enum QuickLookRegistration {
         currentEditorProvider: ((String) -> String?)? = nil,
         setEditorProvider: ((String, String) -> OSStatus)? = nil,
         roleHandlersProvider: ((String) -> EditorRoleHandlers)? = nil,
-        setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil
+        setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil,
+        savedHandlersProvider: (() -> [[String: Any]])? = nil
     ) -> EditorBaselineReconcileOutcome {
         let appIdentifier = "com.xykong.Markdown"
+        let savedHandlers = (savedHandlersProvider ?? { savedEditorHandlers() })()
         let effectiveCurrent: (String) -> String? = currentEditorProvider ?? { currentEditor($0) }
         let effectiveSet: (String, String) -> OSStatus = setEditorProvider ?? { setEditor($0, $1) }
         let effectiveRoleRead: (String) -> EditorRoleHandlers = roleHandlersProvider ?? { currentRoleHandlers($0) }
@@ -4187,6 +4271,18 @@ enum QuickLookRegistration {
                         return false
                     }
                     if hasAnyRoleValue {
+                        // #91: Treat absent-app self-fallback triples (`all == com.xykong.Markdown`
+                        // with third-party fallback roles and no explicit non-self LSHandlers role)
+                        // as already satisfied rather than overwriting the user's FluxMarkdown default.
+                        if isAbsentAppSelfRoleFallback(
+                            for: uti,
+                            all: preAll,
+                            viewer: preViewer,
+                            editor: preEditor,
+                            handlers: savedHandlers
+                        ), (decodedLegacy?[uti] == nil || isSelfApp(decodedLegacy?[uti])) {
+                            continue
+                        }
                         let roleErrors = restoreSingleUTIRoles(
                             uti: uti,
                             targetAll: preAll,

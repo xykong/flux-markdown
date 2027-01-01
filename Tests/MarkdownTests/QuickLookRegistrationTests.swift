@@ -132,6 +132,225 @@ final class QuickLookRegistrationTests: XCTestCase {
         }
     }
 
+    // MARK: - Issue #91: Absent-app LaunchServices role fallbacks during Homebrew upgrade & poisoned ledger self-healing
+
+    func testHomebrewUpgradeIgnoresAbsentAppRoleFallbacksWhenSelfIsDefault() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ql-issue91-\(UUID().uuidString)")
+        let app = dir.appendingPathComponent("FluxMarkdown.app")
+        let ext = app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
+        try FileManager.default.createDirectory(at: ext, withIntermediateDirectories: true)
+        let priorGlobalLock = QuickLookRegistration.globalRepairLockURLForTesting
+        QuickLookRegistration.globalRepairLockURLForTesting = dir.appendingPathComponent("global.lock")
+        defer {
+            QuickLookRegistration.globalRepairLockURLForTesting = priorGlobalLock
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let uti = "net.daringfireball.markdown"
+        let selfID = "com.xykong.Markdown"
+        let savedHandlers: [[String: Any]] = [
+            ["LSHandlerContentType": uti, "LSHandlerRoleAll": selfID]
+        ]
+
+        // Case 1: Exact #91 trace — while /Applications/FluxMarkdown.app is deleted by brew upgrade,
+        // LaunchServices returns `all: com.xykong.Markdown, editor: com.apple.dt.Xcode, viewer: net.kovidgoyal.calibre`,
+        // then returns all-self once `lsregister` registers the new app.
+        for useExplicitState in [true, false] {
+            var didRegister = false
+            var roleWrites: [(String, LSRolesMask, String)] = []
+            let ledgerURL = dir.appendingPathComponent("ledger-\(useExplicitState ? "explicit" : "auto").json")
+            let result = QuickLookRegistration.repair(
+                appURL: app,
+                explicitEditors: useExplicitState ? [uti: selfID] : nil,
+                captureEditors: { [uti: selfID] },
+                currentEditorProvider: { $0 == uti ? selfID : nil },
+                setEditorProvider: { _, _ in XCTFail("Must not overwrite self default"); return noErr },
+                orderSnapshotProvider: {
+                    QuickLookRegistration.OrderPreferencesSnapshot(
+                        displayOrder: .valid([QuickLookRegistration.identifier]),
+                        userHasOrdered: .valid(true)
+                    )
+                },
+                runner: { executable, args in
+                    if executable.hasSuffix("lsregister") { didRegister = true }
+                    if executable.hasSuffix("pluginkit") && args.first == "-m" {
+                        return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\tUUID\t\(ext.path)\n")
+                    }
+                    return RegistrationCommandResult(status: 0, output: "")
+                },
+                preserveConcurrentExplicitEditors: true,
+                roleHandlersProvider: { type in
+                    guard type == uti else { return .init(all: nil, viewer: nil, editor: nil) }
+                    if didRegister {
+                        return .init(all: selfID, viewer: selfID, editor: selfID)
+                    }
+                    return .init(all: selfID, viewer: "net.kovidgoyal.calibre", editor: "com.apple.dt.Xcode")
+                },
+                setRoleHandlerProvider: { type, role, handler in
+                    roleWrites.append((type, role, handler))
+                    return noErr
+                },
+                ledgerURL: ledgerURL,
+                savedHandlersProvider: { savedHandlers }
+            )
+            XCTAssertTrue(result.succeeded, "Issue #91 repair must succeed (explicit=\(useExplicitState)): \(result.errors)")
+            XCTAssertEqual(result.editorVerificationStatus, .preserved)
+            XCTAssertTrue(roleWrites.isEmpty, "Must not attempt to restore absent-app fallbacks Xcode/calibre: \(roleWrites)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: ledgerURL.path), "Ledger must retire cleanly on success")
+        }
+
+        // Case 2: Even if `.all` also falls back to Xcode while `.viewer` falls back to calibre during
+        // the uninstall gap, an unambiguous saved LSHandlers self preference still preserves FluxMarkdown.
+        var didRegister2 = false
+        var roleWrites2: [(String, LSRolesMask, String)] = []
+        let ledger2 = dir.appendingPathComponent("ledger-all-fallback.json")
+        let result2 = QuickLookRegistration.repair(
+            appURL: app,
+            explicitEditors: [uti: selfID],
+            captureEditors: { [uti: "com.apple.dt.Xcode"] },
+            currentEditorProvider: { $0 == uti ? (didRegister2 ? selfID : "com.apple.dt.Xcode") : nil },
+            setEditorProvider: { _, _ in XCTFail("Must not overwrite self default"); return noErr },
+            orderSnapshotProvider: {
+                QuickLookRegistration.OrderPreferencesSnapshot(
+                    displayOrder: .valid([QuickLookRegistration.identifier]),
+                    userHasOrdered: .valid(true)
+                )
+            },
+            runner: { executable, args in
+                if executable.hasSuffix("lsregister") { didRegister2 = true }
+                if executable.hasSuffix("pluginkit") && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\tUUID\t\(ext.path)\n")
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            },
+            preserveConcurrentExplicitEditors: true,
+            roleHandlersProvider: { type in
+                guard type == uti else { return .init(all: nil, viewer: nil, editor: nil) }
+                if didRegister2 {
+                    return .init(all: selfID, viewer: selfID, editor: selfID)
+                }
+                return .init(all: "com.apple.dt.Xcode", viewer: "net.kovidgoyal.calibre", editor: "com.apple.dt.Xcode")
+            },
+            setRoleHandlerProvider: { type, role, handler in
+                roleWrites2.append((type, role, handler))
+                return noErr
+            },
+            ledgerURL: ledger2,
+            savedHandlersProvider: { savedHandlers }
+        )
+        XCTAssertTrue(result2.succeeded, "Issue #91 split-fallback upgrade must succeed: \(result2.errors)")
+        XCTAssertEqual(result2.editorVerificationStatus, .preserved)
+        XCTAssertTrue(roleWrites2.isEmpty)
+    }
+
+    func testStartupRecoverySelfHealsPoisonedLedgerFromAbsentAppRoleFallbacks() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ql-issue91-heal-\(UUID().uuidString)")
+        let app = dir.appendingPathComponent("FluxMarkdown.app")
+        let ext = app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
+        try FileManager.default.createDirectory(at: ext, withIntermediateDirectories: true)
+        let priorGlobalLock = QuickLookRegistration.globalRepairLockURLForTesting
+        QuickLookRegistration.globalRepairLockURLForTesting = dir.appendingPathComponent("global.lock")
+        defer {
+            QuickLookRegistration.globalRepairLockURLForTesting = priorGlobalLock
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let uti = "net.daringfireball.markdown"
+        let selfID = "com.xykong.Markdown"
+        let savedHandlers: [[String: Any]] = [
+            ["LSHandlerContentType": uti, "LSHandlerRoleAll": selfID]
+        ]
+
+        // Seed the exact active ledger left on disk by v1.67.1347 after #91 failed.
+        let poisonedLedger = dir.appendingPathComponent("poisoned-v1.67.1347-ledger.json")
+        let payload: [String: Any] = [
+            "schemaVersion": 2,
+            "transactionID": UUID().uuidString,
+            "transactionState": "active",
+            "expectedExtensionPath": ext.path,
+            "editorsRestored": false,
+            "preEditors": [uti: selfID],
+            "preEditorRoles": [
+                uti: [
+                    "all": selfID,
+                    "editor": "com.apple.dt.Xcode",
+                    "viewer": "net.kovidgoyal.calibre",
+                ]
+            ],
+            "hasPreDisplayOrder": false,
+            "hasPreUserHasOrdered": false,
+            "wroteDisplayOrder": false,
+            "displayOrderIntent": false,
+            "wroteUserHasOrdered": false,
+            "userHasOrderedIntent": false,
+            "priorPluginElection": "enabled",
+            "wrotePluginElection": false,
+            "pluginElectionRollbackState": "not-needed",
+        ]
+        let payloadData = try JSONSerialization.data(withJSONObject: payload)
+        try payloadData.write(to: poisonedLedger)
+
+        // 1) Startup reconciliation retires the poisoned ledger without overwriting FluxMarkdown.
+        var roleWrites: [(String, LSRolesMask, String)] = []
+        let outcome = QuickLookRegistration.reconcileInterruptedGUILedgerDetailed(
+            at: poisonedLedger,
+            runner: { _, _ in RegistrationCommandResult(status: 0, output: "") },
+            currentEditorProvider: { $0 == uti ? selfID : nil },
+            setEditorProvider: { _, _ in XCTFail("Must not write fallback editor"); return noErr },
+            roleHandlersProvider: { type in
+                guard type == uti else { return .init(all: nil, viewer: nil, editor: nil) }
+                return .init(all: selfID, viewer: selfID, editor: selfID)
+            },
+            setRoleHandlerProvider: { type, role, handler in
+                roleWrites.append((type, role, handler))
+                return noErr
+            },
+            orderSnapshotProvider: { .init(displayOrder: .absent, userHasOrdered: .absent) },
+            savedHandlersProvider: { savedHandlers }
+        )
+        XCTAssertEqual(outcome, .reconciled, "Issue #91 poisoned ledger must self-heal on startup recovery")
+        XCTAssertTrue(roleWrites.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: poisonedLedger.path))
+
+        // 2) `--reconcile-editor-state` also succeeds cleanly without overwriting FluxMarkdown.
+        let baselineCopy = dir.appendingPathComponent("poisoned-baseline.json")
+        try payloadData.write(to: baselineCopy)
+        let baselineOutcome = QuickLookRegistration.reconcileEditorBaselineDetailed(
+            from: baselineCopy,
+            currentEditorProvider: { $0 == uti ? selfID : nil },
+            setEditorProvider: { _, _ in XCTFail("Must not write fallback editor"); return noErr },
+            roleHandlersProvider: { type in
+                guard type == uti else { return .init(all: nil, viewer: nil, editor: nil) }
+                return .init(all: selfID, viewer: selfID, editor: selfID)
+            },
+            setRoleHandlerProvider: { type, role, handler in
+                roleWrites.append((type, role, handler))
+                return noErr
+            },
+            savedHandlersProvider: { savedHandlers }
+        )
+        XCTAssertEqual(baselineOutcome, .succeeded)
+        XCTAssertTrue(roleWrites.isEmpty)
+
+        // 3) Negative guard: an explicit non-self specific role in LSHandlers is NOT treated as an absent-app fallback.
+        let conflictingHandlers: [[String: Any]] = [
+            [
+                "LSHandlerContentType": uti,
+                "LSHandlerRoleAll": selfID,
+                "LSHandlerRoleViewer": "com.microsoft.VSCode",
+            ]
+        ]
+        XCTAssertFalse(
+            QuickLookRegistration.isAbsentAppSelfRoleFallback(
+                for: uti,
+                all: selfID,
+                viewer: "com.microsoft.VSCode",
+                editor: selfID,
+                handlers: conflictingHandlers
+            )
+        )
+    }
+
 }
 
 final class QuickLookRegistrationDiagnosticTests: XCTestCase {
