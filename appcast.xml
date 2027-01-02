@@ -7,6 +7,30 @@
         <language>zh-CN</language>
 
         <item>
+            <title>Version 1.69.1363</title>
+            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.69.1363</link>
+            <sparkle:version>1363</sparkle:version>
+            <sparkle:shortVersionString>1.69.1363</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
+            <pubDate>Sat, 02 Jan 2027 11:52:00 +0000</pubDate>
+            <enclosure
+                url="https://github.com/xykong/flux-markdown/releases/download/v1.69.1363/FluxMarkdown.dmg"
+                sparkle:edSignature="PzO08hbQaj0d/y+0v6Bk0q25ecdI9PjpELAxpDvVvuCX8OX3ztWLh+w76ggDFT7blpKuiQ8i+nDbRM0/uGHtCg=="
+                length="40426500"
+                type="application/octet-stream" />
+            <description><![CDATA[
+                <h2>更新内容</h2>
+<h3>Fixed</h3>
+<ul>
+<li><strong>Homebrew upgrades &amp; Quick Look registration when Editor-only Markdown apps leave <code>.viewer</code> empty (<code>editor-restore:-50</code>)</strong>: When another Markdown editor such as Microsoft Word or Sublime Text owns <code>.all</code>/<code>.editor</code> for a Markdown UTI while <code>.viewer</code> was previously absent (<code>nil</code>) with no explicit <code>LSHandlers</code> role override, accept FluxMarkdown filling the empty <code>.viewer</code> role if LaunchServices rejects assigning the Editor-only app to <code>.viewer</code> (<code>paramErr</code> <code>-50</code> or leaving <code>.viewer</code> unchanged) while <code>.all</code> and any originally-present sibling role remain preserved—preventing false <code>editor-restore:-50</code> / <code>editor-restore-unconfirmed</code> rollbacks and automatically self-healing stuck active repair ledgers left by <code>v1.68.1356</code>. Thanks to <a href="https://github.com/watchdealer-pavel">@watchdealer-pavel</a> for the detailed LaunchServices diagnosis in <a href="https://github.com/xykong/flux-markdown/issues/91">#91</a> and to <a href="https://github.com/pmcarrion">@pmcarrion</a> for reporting <code>NSOSStatusErrorDomain:-50</code> at <code>editor-restore</code> in <a href="https://github.com/xykong/flux-markdown/issues/92">#92</a> (confirmation on the reporter's setup is still pending).</li>
+<li><strong>Quick Look off-main image analysis concurrency</strong>: Moved blocking local image analysis and image-markup classification off Swift Concurrency's cooperative thread pool onto dedicated bounded GCD queues so stalled network or external volumes cannot starve unrelated tasks on low-core Macs.</li>
+</ul>
+<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.69.1363">查看完整更新日志</a></p>
+            ]]></description>
+        </item>
+        
+
+        <item>
             <title>Version 1.68.1356</title>
             <link>https://github.com/xykong/flux-markdown/releases/tag/v1.68.1356</link>
             <sparkle:version>1356</sparkle:version>
@@ -408,30 +432,6 @@
 <li><strong>Inline math spacing</strong> (#72): Keep formula copy controls out of the text flow so hidden buttons do not leave a gap before the following words. Keyboard access and inline copy-error recovery remain available. Thanks to <a href="https://github.com/avdbauw">@avdbauw</a> for reporting <a href="https://github.com/xykong/flux-markdown/issues/72">#72</a>.</li>
 </ul>
 <p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.50.828">查看完整更新日志</a></p>
-            ]]></description>
-        </item>
-        
-
-
-        <item>
-            <title>Version 1.48.816</title>
-            <link>https://github.com/xykong/flux-markdown/releases/tag/v1.48.816</link>
-            <sparkle:version>816</sparkle:version>
-            <sparkle:shortVersionString>1.48.816</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
-            <pubDate>Tue, 10 Nov 2026 16:39:16 +0000</pubDate>
-            <enclosure
-                url="https://github.com/xykong/flux-markdown/releases/download/v1.48.816/FluxMarkdown.dmg"
-                sparkle:edSignature="2T5CL3mLnzPIb01Xo9eXPL0mpYZjbGWifXd6PPJk4WacU17sNy4atGEPqPc9G+9CaP8VHFO2Ait+aGfGI4pUBg=="
-                length="45463059"
-                type="application/octet-stream" />
-            <description><![CDATA[
-                <h2>更新内容</h2>
-<h3>Fixed</h3>
-<ul>
-<li><strong>Quick Look selection copying</strong>: Restore Command-C for selected text in Finder's ordinary rendered and source previews, while leaving focus assignment to AppKit. Full-screen Command-C remains limited and may copy Finder filenames; use the selection's context-menu Copy action in that mode. Thanks to <a href="https://github.com/Schnee013">@Schnee013</a> for reporting and implementing <a href="https://github.com/xykong/flux-markdown/pull/70">#70</a>.</li>
-</ul>
-<p><a href="https://github.com/xykong/flux-markdown/releases/tag/v1.48.816">查看完整更新日志</a></p>
             ]]></description>
         </item>
     </channel>
