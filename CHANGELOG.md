@@ -1,4 +1,7 @@
 ## [Unreleased]
+_无待发布的变更_
+
+## [1.69.1363] - 2027-01-02
 ### Fixed
 - **Homebrew upgrades & Quick Look registration when Editor-only Markdown apps leave `.viewer` empty (`editor-restore:-50`)**: When another Markdown editor such as Microsoft Word or Sublime Text owns `.all`/`.editor` for a Markdown UTI while `.viewer` was previously absent (`nil`) with no explicit `LSHandlers` role override, accept FluxMarkdown filling the empty `.viewer` role if LaunchServices rejects assigning the Editor-only app to `.viewer` (`paramErr` `-50` or leaving `.viewer` unchanged) while `.all` and any originally-present sibling role remain preserved—preventing false `editor-restore:-50` / `editor-restore-unconfirmed` rollbacks and automatically self-healing stuck active repair ledgers left by `v1.68.1356`. Thanks to [@watchdealer-pavel](https://github.com/watchdealer-pavel) for the detailed LaunchServices diagnosis in [#91](https://github.com/xykong/flux-markdown/issues/91) and to [@pmcarrion](https://github.com/pmcarrion) for reporting `NSOSStatusErrorDomain:-50` at `editor-restore` in [#92](https://github.com/xykong/flux-markdown/issues/92) (confirmation on the reporter's setup is still pending).
 - **Quick Look off-main image analysis concurrency**: Moved blocking local image analysis and image-markup classification off Swift Concurrency's cooperative thread pool onto dedicated bounded GCD queues so stalled network or external volumes cannot starve unrelated tasks on low-core Macs.
