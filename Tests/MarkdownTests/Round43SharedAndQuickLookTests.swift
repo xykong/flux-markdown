@@ -611,6 +611,7 @@ final class Round43SharedAndQuickLookTests: XCTestCase {
         )
         let dummyOpB = NSPrintOperation(view: NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100)))
         runnerB.printOperationDidRun(dummyOpB, success: true, contextInfo: nil)
+        XCTAssertTrue(waitUntil(timeout: 3.0) { queue.isTicketSupersededForTesting(ticketA, for: dest) })
 
         allowApproveA.signal()
         XCTAssertTrue(waitUntil(timeout: 5.0) { lock.withLock { cleanupEnteredA } })

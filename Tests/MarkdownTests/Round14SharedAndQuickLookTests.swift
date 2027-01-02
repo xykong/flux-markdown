@@ -457,6 +457,17 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
         try "# Big Diagram\n".write(to: file, atomically: true, encoding: .utf8)
 
         let vc = makeIsolatedController()
+        let offscreenWin = NSWindow(
+            contentRect: NSRect(x: -20000, y: -20000, width: 760, height: 520),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        offscreenWin.alphaValue = 0
+        offscreenWin.ignoresMouseEvents = true
+        offscreenWin.contentView = vc.view
+        offscreenWin.orderBack(nil)
+        defer { offscreenWin.orderOut(nil) }
         vc.view.frame = NSRect(x: 0, y: 0, width: 760, height: 520)
         vc.view.userInterfaceLayoutDirection = .rightToLeft
         vc.webView?.stopLoading()

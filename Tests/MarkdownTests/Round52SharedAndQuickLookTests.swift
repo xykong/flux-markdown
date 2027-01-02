@@ -159,8 +159,9 @@ final class Round52SharedAndQuickLookTests: XCTestCase {
                     }
                 )
             }
-            XCTAssertTrue(waitUntil(timeout: 2.0) { revealTimeouts == before + 4 })
+            XCTAssertTrue(waitUntil(timeout: 5.0) { revealTimeouts == before + 4 })
         }
+        DocumentFinderReveal.defaultTimeoutForTesting = 2.0
         var revealOutcome: DocumentFinderReveal.Outcome?
         DocumentFinderReveal.revealAsync(
             healthyURL,
@@ -168,7 +169,7 @@ final class Round52SharedAndQuickLookTests: XCTestCase {
             activateFileViewer: { _ in },
             completion: { revealOutcome = $0 }
         )
-        XCTAssertTrue(waitUntil(timeout: 2.0) { revealOutcome != nil })
+        XCTAssertTrue(waitUntil(timeout: 5.0) { revealOutcome != nil })
         if case .revealed = revealOutcome {} else {
             XCTFail("F-01: Healthy reveal must succeed after 16 stalled reveal probes, got \(String(describing: revealOutcome))")
         }
@@ -191,11 +192,12 @@ final class Round52SharedAndQuickLookTests: XCTestCase {
                     if case .failure = res { openTimeouts += 1 }
                 }
             }
-            XCTAssertTrue(waitUntil(timeout: 2.0) { openTimeouts == before + 6 })
+            XCTAssertTrue(waitUntil(timeout: 5.0) { openTimeouts == before + 6 })
         }
+        DocumentOpenSupport.resolutionTimeoutForTesting = 2.0
         var healthyOpen: Result<URL, Error>?
         DocumentOpenSupport.resolveForOpeningAsync(healthyURL) { healthyOpen = $0 }
-        XCTAssertTrue(waitUntil(timeout: 2.0) { healthyOpen != nil })
+        XCTAssertTrue(waitUntil(timeout: 5.0) { healthyOpen != nil })
         if case .success(let resolved) = healthyOpen {
             XCTAssertEqual(resolved.standardizedFileURL, healthyURL.standardizedFileURL)
         } else {

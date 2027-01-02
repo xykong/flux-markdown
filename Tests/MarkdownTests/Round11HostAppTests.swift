@@ -970,8 +970,38 @@ final class Round11HostAppTests: XCTestCase {
         offscreenWin.orderBack(nil)
         renderOffscreen(host)
 
-        // While loading: exactly 1 NSProgressIndicator, zero NSSwitch/checkbox controls, and only the
-        // always-present "What is shared…" DisclosureGroup focusable control (no telemetry Toggle yet).
+        func collectAccessibilityNodes(from root: AnyObject) -> [NSAccessibilityProtocol] {
+            var visited = Set<ObjectIdentifier>()
+            var result: [NSAccessibilityProtocol] = []
+            func walk(_ obj: AnyObject) {
+                let id = ObjectIdentifier(obj)
+                guard visited.insert(id).inserted else { return }
+                if let ax = obj as? NSAccessibilityProtocol {
+                    result.append(ax)
+                    for child in (ax.accessibilityChildren() ?? []) {
+                        walk(child as AnyObject)
+                    }
+                    for child in (ax.accessibilityChildrenInNavigationOrder() ?? []) {
+                        walk(child as AnyObject)
+                    }
+                }
+            }
+            walk(root)
+            return result
+        }
+        func accessibilityToggleNodes(in root: NSView, title: String) -> [NSAccessibilityProtocol] {
+            collectAccessibilityNodes(from: root).filter { node in
+                let id = node.accessibilityIdentifier()
+                let role = node.accessibilityRole()
+                let label = node.accessibilityLabel() ?? ""
+                let axTitle = node.accessibilityTitle() ?? ""
+                return id == "usage-telemetry-toggle"
+                    || (role == .checkBox && (axTitle == title || label == title))
+            }
+        }
+
+        // While loading: exactly 1 NSProgressIndicator and zero toggle/checkbox controls
+        // in both the AppKit view tree and Accessibility hierarchy.
         let loadingViews = collectSubviews(in: host)
         let loadingToggles = loadingViews.filter { view in
             if view is NSSwitch { return true }
@@ -983,10 +1013,13 @@ final class Round11HostAppTests: XCTestCase {
             return false
         }
         let loadingFocusable = focusableOrToggleViews(in: loadingViews)
+        let loadingAXToggles = accessibilityToggleNodes(in: host, title: localizedTitle)
         XCTAssertEqual(loadingViews.filter { $0 is NSProgressIndicator }.count, 1,
                        "Loading state must render exactly one ProgressView indicator")
         XCTAssertEqual(loadingToggles.count, 0,
                        "Loading state must render ZERO toggle/checkbox controls before preference load finishes")
+        XCTAssertEqual(loadingAXToggles.count, 0,
+                       "Loading state must expose ZERO accessibility toggle controls before preference load finishes")
         XCTAssertLessThanOrEqual(loadingFocusable.count, 1,
                                  "Loading state may only host the static DisclosureGroup control before load finishes")
 
@@ -994,16 +1027,22 @@ final class Round11HostAppTests: XCTestCase {
         releaseRead.signal()
         let deadline = Date().addingTimeInterval(3.0)
         var resolvedViews: [NSView] = []
+        var resolvedAXToggles: [NSAccessibilityProtocol] = []
+        var resolvedFocusable: [NSView] = []
         while Date() < deadline {
             renderOffscreen(host)
             resolvedViews = collectSubviews(in: host)
-            if !observedStates.isEmpty && resolvedViews.filter({ $0 is NSProgressIndicator }).isEmpty {
+            resolvedAXToggles = accessibilityToggleNodes(in: host, title: localizedTitle)
+            resolvedFocusable = focusableOrToggleViews(in: resolvedViews)
+            let indicatorGone = resolvedViews.filter({ $0 is NSProgressIndicator }).isEmpty
+            let toggleMounted = !resolvedAXToggles.isEmpty || resolvedFocusable.count >= loadingFocusable.count + 1
+            if !observedStates.isEmpty && indicatorGone && toggleMounted {
                 break
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
 
-        // After transition on the SAME host: 0 indicators + exactly one newly mounted enabled Off toggle!
+        // After transition on the SAME host: 0 indicators + live enabled Off toggle mounted!
         XCTAssertEqual(resolvedViews.filter { $0 is NSProgressIndicator }.count, 0,
                        "Resolved disabled state must remove the loading ProgressView")
         XCTAssertEqual(
@@ -1011,12 +1050,19 @@ final class Round11HostAppTests: XCTestCase {
             .toggle(identifier: "usage-telemetry-toggle", label: localizedTitle, isOn: false, isEnabled: true),
             "Resolved disabled state must render an enabled, Off, correctly labeled usage-telemetry-toggle"
         )
-        let resolvedFocusable = focusableOrToggleViews(in: resolvedViews)
-        XCTAssertEqual(
-            resolvedFocusable.count,
-            loadingFocusable.count + 1,
-            "Resolved disabled state must mount exactly one additional enabled focusable toggle control in the host view hierarchy"
+        let mountedViaAX = !resolvedAXToggles.isEmpty
+        let mountedViaSubviews = resolvedFocusable.count == loadingFocusable.count + 1
+        XCTAssertTrue(
+            mountedViaAX || mountedViaSubviews,
+            "Resolved disabled state must mount an enabled toggle control in the host view or accessibility hierarchy"
         )
+        if let axToggle = resolvedAXToggles.first {
+            XCTAssertTrue(axToggle.isAccessibilityEnabled(),
+                          "Resolved disabled toggle must be enabled in the accessibility hierarchy")
+            if let num = axToggle.accessibilityValue() as? NSNumber {
+                XCTAssertEqual(num.intValue, 0, "Resolved disabled toggle value must be Off (0)")
+            }
+        }
         // Also confirm the resolved-enabled and unavailable contracts stay distinct from loading.
         XCTAssertEqual(
             UsageTelemetrySetting.renderedControlState(

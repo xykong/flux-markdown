@@ -1306,4 +1306,10 @@ final class DestinationPublicationQueue {
         lock.lock(); defer { lock.unlock() }
         return inFlightTickets.count
     }
+
+    internal func isTicketSupersededForTesting(_ ticket: Ticket, for url: URL) -> Bool {
+        let key = Self.canonicalDestinationKey(for: url, volumeCaseSensitiveOverride: volumeCaseSensitiveOverrideForTesting)
+        lock.lock(); defer { lock.unlock() }
+        return ticket.sequence < (highWaterByKey[key] ?? 0)
+    }
 }

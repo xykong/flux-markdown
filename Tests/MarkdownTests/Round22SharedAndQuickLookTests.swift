@@ -232,6 +232,7 @@ final class Round22SharedAndQuickLookTests: XCTestCase {
             orderLock.unlock()
             done(.succeeded)
         }
+        XCTAssertTrue(waitUntil(timeout: 3.0) { queue.isTicketSupersededForTesting(t1, for: upper) })
         releaseFirst.signal()
         XCTAssertTrue(waitUntil(timeout: 3.0) { queue.inFlightTicketCountForTesting == 0 })
         XCTAssertEqual(order, ["t1-superseded", "t2-wrote"])

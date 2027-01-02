@@ -395,7 +395,10 @@ final class Round19SharedAndQuickLookTests: XCTestCase {
         wait(for: [prepA], timeout: 5.0)
         XCTAssertTrue(waitUntil { vc.hasCommittedUsableRenderForTesting })
 
-        // Let A return two unstable reads so it schedules its second 50ms resample delay.
+        // Let A return two unstable reads so it schedules its second resample delay.
+        // Use a wider resample delay while testing A so slower CI runners never overshoot `aReads == 2`
+        // before the main-thread poll captures `lastScheduledUnstableResampleWorkItemForTesting`.
+        vc.unstableResampleDelayForTesting = 0.25
         var aReads = 0
         vc.reloadFileReaderForTesting = { _, _, _, _, _, _, _, _ in
             aReads += 1
@@ -411,7 +414,8 @@ final class Round19SharedAndQuickLookTests: XCTestCase {
         weak var cancelledWorkItem = vc.lastScheduledUnstableResampleWorkItemForTesting
         XCTAssertNotNil(cancelledWorkItem)
 
-        // Switch to document B during A's second 50ms resample delay!
+        // Switch to document B during A's second resample delay!
+        vc.unstableResampleDelayForTesting = nil
         let prepB = expectation(description: "prepare B")
         vc.reloadFileReaderForTesting = nil
         vc.preparePreviewOfFile(at: fileB) { _ in prepB.fulfill() }

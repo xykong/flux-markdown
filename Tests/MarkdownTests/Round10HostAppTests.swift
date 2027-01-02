@@ -447,10 +447,10 @@ final class Round10HostAppTests: XCTestCase {
                 enteredFirst.signal()
                 _ = releaseFirst.wait(timeout: .now() + 3.0)
             }
+            try? html.write(to: url, atomically: true, encoding: .utf8)
             lock.lock()
             writeOrder.append(html)
             lock.unlock()
-            try? html.write(to: url, atomically: true, encoding: .utf8)
             done(.success(()))
         }
 

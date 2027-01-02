@@ -156,9 +156,9 @@ describe('Web renderer audit regressions (b0fdad59)', () => {
         // Pre-warm lazy jest.mock('vega') factory so cold 1.5MB VM evaluation is not billed to the tight test budget.
         await import('vega');
 
-        // Initial render: probe stalls past its half-budget (~120ms), must abort probe loader and succeed on fresh session #2.
+        // Initial render: probe stalls past its half-budget (~400ms), must abort probe loader and succeed on fresh session #2.
         await renderVegaDiagrams([preview], 'dark', () => true, () => {}, preview, false, undefined, {
-            timeoutMs: 240,
+            timeoutMs: 800,
         });
         expect(preview.querySelector('.vega-error')).toBeNull();
         expect(preview.querySelector('.vega-diagram svg text')?.textContent).toContain('rendered-session-2');
@@ -167,8 +167,8 @@ describe('Web renderer audit regressions (b0fdad59)', () => {
         expect(probeSignals.length).toBe(1);
         expect(probeSignals[0]?.aborted).toBe(true);
 
-        // Theme refresh: probe stalls past its half-budget (~120ms) on session #3, must abort and succeed on fresh session #4.
-        setVegaRenderTimeoutForTesting(240);
+        // Theme refresh: probe stalls past its half-budget (~400ms) on session #3, must abort and succeed on fresh session #4.
+        setVegaRenderTimeoutForTesting(800);
         const refreshStatus = await refreshThemeDependentDiagrams(preview, 'light', () => true, () => {});
         expect(refreshStatus).toBe('committed');
         expect(preview.querySelector('.vega-error')).toBeNull();

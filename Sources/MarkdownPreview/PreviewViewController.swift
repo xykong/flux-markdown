@@ -887,6 +887,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var activeImageAnalysisCancelToken: ReadCancellationToken?
     private var activeImageAnalysisWaiterID: UUID?
     private var activeImageAnalysisSlotTracker: ImageAnalysisSlotTracker?
+    /// Dedicated GCD queues for off-main image classification and blocking filesystem analysis
+    /// so stalled network/external volumes never exhaust Swift Concurrency's CPU-core-width
+    /// cooperative thread pool (bounded by `PhysicalImageAnalysisLimiter`).
+    private static let imageAnalysisQueue = DispatchQueue(
+        label: "com.xykong.MarkdownPreview.imageAnalysis",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let imageClassificationQueue = DispatchQueue(
+        label: "com.xykong.MarkdownPreview.imageClassification",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     // Q31-04: Bound physical off-main image analysis workers globally and per document path so
     // repeated timeouts against a stalled volume cannot accumulate unbounded blocked workers,
     // while allowing healthy overlapping reloads (or retries right after an unblocked scan exits)
@@ -7547,7 +7560,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
                 return
             }
-            Task.detached(priority: .userInitiated) { [weak self] in
+            Self.imageAnalysisQueue.async { [weak self] in
                 defer {
                     if let slotToken {
                         PhysicalImageAnalysisLimiter.shared.release(slotToken)
@@ -7661,7 +7674,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
                 beforeAnalysisComplete?()
                 if isObsolete() {
-                    await MainActor.run { [weak self] in
+                    DispatchQueue.main.async { [weak self] in
                         if !didSubmitToWebView {
                             self?.clearRenderBusy(token: capturedRenderVersion)
                             settleCompletionOnce(.cancelled)
@@ -7674,7 +7687,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
 
                 let preparedOptions = options
-                await MainActor.run {
+                DispatchQueue.main.async {
                     submitPreparedRenderOnMain(preparedOptions, imageAnalysis, resolvedCanonicalPath, resolvedCanonicalBaseDirectory, false)
                 }
             }
@@ -7808,7 +7821,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         self.imageAnalysisTimeoutWorkItem = initialDeadlineWork
         DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: initialDeadlineWork)
         if hasImageMarkupHint && !isTSVForScan {
-            Task.detached(priority: .userInitiated) {
+            Self.imageClassificationQueue.async {
                 let isObsolete: () -> Bool = {
                     analysisCancelToken.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion)
                 }
@@ -9226,6 +9239,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var pendingUnstableResampleWorkItem: DispatchWorkItem?
     private var pendingUnstableResampleCompletion: ((QuickLookReloadOutcome) -> Void)?
     internal weak var lastScheduledUnstableResampleWorkItemForTesting: DispatchWorkItem?
+    internal var unstableResampleDelayForTesting: TimeInterval?
     private static let maxUnstableTailResampleAttempts = 2
 
     private func reloadFromDisk(force: Bool = false, onlyIfChanged: Bool = false, isAutomaticRecoveryRetry: Bool = false, unstableResampleAttempt: Int = 0, selectionCheckedForSuppression: Bool = false, skipSuppressedRevision: PreviewFileRevision? = nil, completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
@@ -9930,7 +9944,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             }
                             self.pendingUnstableResampleWorkItem = workItem
                             self.lastScheduledUnstableResampleWorkItemForTesting = workItem
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: workItem)
+                            let delay = self.unstableResampleDelayForTesting ?? 0.05
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
                             return
                         }
                         // Exhausted bounded resamples: preserve the last usable preview, stop Follow
@@ -10146,7 +10161,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         }
                         self.pendingUnstableResampleWorkItem = workItem
                         self.lastScheduledUnstableResampleWorkItemForTesting = workItem
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: workItem)
+                        let delay = self.unstableResampleDelayForTesting ?? 0.08
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
                     } else {
                         self.handleRefreshFailure(
                             NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN)),

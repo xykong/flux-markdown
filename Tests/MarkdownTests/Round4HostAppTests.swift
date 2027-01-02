@@ -303,9 +303,10 @@ final class Round4HostAppTests: XCTestCase {
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
 
         pref.baseFontSize = 20
-        let debounced = expectation(description: "debounced sync fails")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { debounced.fulfill() }
-        wait(for: [debounced], timeout: 2)
+        let incidentDeadline = Date().addingTimeInterval(3.0)
+        while pref.lastSaveFailureIncident == nil && Date() < incidentDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
 
         XCTAssertNotNil(pref.lastSaveFailureIncident, "Failed routine save must surface persistent inline incident")
         XCTAssertEqual(pref.lastSaveFailureIncident?.stage, "preference-save")
