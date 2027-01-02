@@ -506,6 +506,11 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
         vc.triggerFollowPollTickForTesting()
         XCTAssertTrue(waitUntil { heldStatusCallback != nil })
 
+        // Use a wider resample delay so slower CI runners never overshoot `readCalls == 1`
+        // before the main-thread poll observes the scheduled resample work item.
+        vc.unstableResampleDelayForTesting = 0.25
+        defer { vc.unstableResampleDelayForTesting = nil }
+
         // Request manual reload whose first read sees a same-size overwrite (`changedDuringRead = true`).
         var readCalls = 0
         var forceFlags: [Bool] = []
@@ -524,7 +529,7 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
             manualOutcomes.append(outcome)
         }
 
-        // Wait until the 50 ms unstable resample retry is scheduled, THEN deliver the delayed status reply!
+        // Wait until the unstable resample retry is scheduled, THEN deliver the delayed status reply!
         XCTAssertTrue(waitUntil(timeout: 2.0) { readCalls == 1 && vc.lastScheduledUnstableResampleWorkItemForTesting != nil })
         heldStatusCallback?(["paused": false, "selected": false, "copying": false], nil)
 
@@ -544,6 +549,7 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
         vc.triggerManualReloadForTesting { cancelledOutcomes.append($0) }
         XCTAssertTrue(waitUntil(timeout: 2.0) { secondReadCalls == 1 && vc.lastScheduledUnstableResampleWorkItemForTesting != nil })
         vc.reloadFileReaderForTesting = nil
+        vc.unstableResampleDelayForTesting = nil
         let prepOther = expectation(description: "prepare other doc")
         vc.preparePreviewOfFile(at: otherURL) { _ in prepOther.fulfill() }
         wait(for: [prepOther], timeout: 5.0)
