@@ -351,6 +351,286 @@ final class QuickLookRegistrationTests: XCTestCase {
         )
     }
 
+    func testRepairAndRecoveryAcceptUnassignablePreviouslyAbsentViewerRoleWhenAllIsPreserved() throws {
+        // Regression for #91 follow-up (@watchdealer-pavel) and #92 (@pmcarrion):
+        // Editor-only apps (Microsoft Word, Sublime Text) own `.all`/`.editor` while `.viewer` is nil.
+        // After `lsregister`, FluxMarkdown naturally fills `.viewer` while `.all`/`.editor` stay on
+        // Word/Sublime; LaunchServices returns paramErr (-50) or leaves `.viewer` on FluxMarkdown.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ql-issue91-92-absent-viewer-\(UUID().uuidString)")
+        let app = dir.appendingPathComponent("FluxMarkdown.app")
+        let ext = app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
+        try FileManager.default.createDirectory(at: ext, withIntermediateDirectories: true)
+        let priorGlobalLock = QuickLookRegistration.globalRepairLockURLForTesting
+        QuickLookRegistration.globalRepairLockURLForTesting = dir.appendingPathComponent("global.lock")
+        defer {
+            QuickLookRegistration.globalRepairLockURLForTesting = priorGlobalLock
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let selfID = "com.xykong.Markdown"
+        let dfUTI = "net.daringfireball.markdown"
+        let iaUTI = "net.ia.markdown"
+        let pubUTI = "public.markdown"
+        let sublimeID = "com.sublimetext.4"
+        let wordID = "com.microsoft.Word"
+        let orderSnapshot = QuickLookRegistration.OrderPreferencesSnapshot(
+            displayOrder: .valid([QuickLookRegistration.identifier]),
+            userHasOrdered: .valid(true)
+        )
+        let savedHandlers: [[String: Any]] = [
+            ["LSHandlerContentType": dfUTI, "LSHandlerRoleAll": selfID]
+        ]
+
+        // Case 1: Full Homebrew upgrade (`--editor-state` explicit snapshot) matching @watchdealer-pavel's exact state:
+        // - net.ia.markdown: all=Sublime, viewer=nil -> lsregister sets viewer=self; LSSetRole(.viewer, Sublime) returns -50 (paramErr)
+        // - public.markdown: all=Word, editor=Word, viewer=nil -> lsregister sets viewer=self; LSSetRole(.viewer, Word) returns noErr but does not stick
+        var registered1 = false
+        var setCalls1: [(String, LSRolesMask, String)] = []
+        let ledger1 = dir.appendingPathComponent("ledger1.json")
+        let r1 = QuickLookRegistration.repair(
+            appURL: app,
+            explicitEditors: [dfUTI: selfID, iaUTI: sublimeID, pubUTI: wordID],
+            captureEditors: { [dfUTI: selfID, iaUTI: sublimeID, pubUTI: wordID] },
+            currentEditorProvider: { type in
+                switch type {
+                case dfUTI: return selfID
+                case iaUTI: return sublimeID
+                case pubUTI: return wordID
+                default: return nil
+                }
+            },
+            setEditorProvider: { _, _ in noErr },
+            orderSnapshotProvider: { orderSnapshot },
+            runner: { exec, _ in
+                if exec.hasSuffix("lsregister") { registered1 = true }
+                if exec.hasSuffix("pluginkit") {
+                    return RegistrationCommandResult(status: 0, output: "+ \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            },
+            roleHandlersProvider: { type in
+                switch type {
+                case dfUTI:
+                    return .init(all: selfID, viewer: selfID, editor: selfID)
+                case iaUTI:
+                    return .init(all: sublimeID, viewer: registered1 ? selfID : nil, editor: nil)
+                case pubUTI:
+                    return .init(all: wordID, viewer: registered1 ? selfID : nil, editor: wordID)
+                default:
+                    return .init(all: nil, viewer: nil, editor: nil)
+                }
+            },
+            setRoleHandlerProvider: { type, role, target in
+                setCalls1.append((type, role, target))
+                if type == iaUTI && role == .viewer && target == sublimeID {
+                    return OSStatus(paramErr) // -50
+                }
+                if type == pubUTI && role == .viewer && target == wordID {
+                    return noErr // returns 0 but LaunchServices leaves viewer on FluxMarkdown
+                }
+                return noErr
+            },
+            ledgerURL: ledger1,
+            savedHandlersProvider: { savedHandlers }
+        )
+        XCTAssertTrue(r1.succeeded, "#91/#92 unassignable previously-absent viewer roles must succeed: \(r1.errors)")
+        XCTAssertEqual(r1.editorVerificationStatus, .preserved)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ledger1.path), "Ledger must retire cleanly")
+        // Each unassignable UTI should only be attempted once (delayed takeover check must not hammer it again).
+        XCTAssertEqual(setCalls1.filter { $0.0 == iaUTI && $0.1 == .viewer }.count, 1)
+        XCTAssertEqual(setCalls1.filter { $0.0 == pubUTI && $0.1 == .viewer }.count, 1)
+
+        // Case 2: Stuck active v1.68.1356 ledger self-heals on startup reconciliation and `--reconcile-editor-state`.
+        let stuckLedger = dir.appendingPathComponent("stuck-v1.68.1356-ledger.json")
+        let stuckPayload: [String: Any] = [
+            "schemaVersion": 2,
+            "transactionID": UUID().uuidString,
+            "transactionState": "active",
+            "expectedExtensionPath": ext.path,
+            "editorsRestored": false,
+            "preEditors": [dfUTI: selfID, iaUTI: sublimeID, pubUTI: wordID],
+            "preEditorRoles": [
+                dfUTI: ["all": selfID, "editor": selfID, "viewer": selfID],
+                iaUTI: ["all": sublimeID],
+                pubUTI: ["all": wordID, "editor": wordID],
+            ],
+            "hasPreDisplayOrder": false,
+            "hasPreUserHasOrdered": false,
+            "wroteDisplayOrder": false,
+            "displayOrderIntent": false,
+            "wroteUserHasOrdered": false,
+            "userHasOrderedIntent": false,
+            "priorPluginElection": "enabled",
+            "wrotePluginElection": false,
+            "pluginElectionRollbackState": "not-needed",
+        ]
+        let stuckData = try JSONSerialization.data(withJSONObject: stuckPayload)
+        try stuckData.write(to: stuckLedger)
+
+        let postRegisterRoleProvider: (String) -> QuickLookRegistration.EditorRoleHandlers = { type in
+            switch type {
+            case dfUTI: return .init(all: selfID, viewer: selfID, editor: selfID)
+            case iaUTI: return .init(all: sublimeID, viewer: selfID, editor: nil)
+            case pubUTI: return .init(all: wordID, viewer: selfID, editor: wordID)
+            default: return .init(all: nil, viewer: nil, editor: nil)
+            }
+        }
+        let postRegisterRoleSet: (String, LSRolesMask, String) -> OSStatus = { type, role, target in
+            if type == iaUTI && role == .viewer && target == sublimeID { return OSStatus(paramErr) }
+            return noErr
+        }
+
+        let startupOutcome = QuickLookRegistration.reconcileInterruptedGUILedgerDetailed(
+            at: stuckLedger,
+            runner: { _, _ in RegistrationCommandResult(status: 0, output: "") },
+            currentEditorProvider: { type in
+                switch type {
+                case dfUTI: return selfID
+                case iaUTI: return sublimeID
+                case pubUTI: return wordID
+                default: return nil
+                }
+            },
+            setEditorProvider: { _, _ in noErr },
+            roleHandlersProvider: postRegisterRoleProvider,
+            setRoleHandlerProvider: postRegisterRoleSet,
+            orderSnapshotProvider: { .init(displayOrder: .absent, userHasOrdered: .absent) },
+            savedHandlersProvider: { savedHandlers }
+        )
+        XCTAssertEqual(startupOutcome, .reconciled, "Stuck v1.68.1356 ledger must self-heal on startup recovery")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stuckLedger.path))
+
+        let baselineCopy = dir.appendingPathComponent("stuck-v1.68.1356-baseline.json")
+        try stuckData.write(to: baselineCopy)
+        let reconcileOutcome = QuickLookRegistration.reconcileEditorBaselineDetailed(
+            from: baselineCopy,
+            currentEditorProvider: { type in
+                switch type {
+                case dfUTI: return selfID
+                case iaUTI: return sublimeID
+                case pubUTI: return wordID
+                default: return nil
+                }
+            },
+            setEditorProvider: { _, _ in noErr },
+            roleHandlersProvider: postRegisterRoleProvider,
+            setRoleHandlerProvider: postRegisterRoleSet,
+            savedHandlersProvider: { savedHandlers }
+        )
+        XCTAssertEqual(reconcileOutcome, .succeeded)
+
+        // Case 3 (Negative guard A): If `.viewer` WAS explicitly present before (`calibre`), `-50` MUST still fail!
+        var regNegA = false
+        let ledgerNegA = dir.appendingPathComponent("ledger-neg-a.json")
+        let rNegA = QuickLookRegistration.repair(
+            appURL: app,
+            explicitEditors: nil,
+            captureEditors: { [pubUTI: wordID] },
+            currentEditorProvider: { $0 == pubUTI ? wordID : nil },
+            setEditorProvider: { _, _ in noErr },
+            orderSnapshotProvider: { orderSnapshot },
+            runner: { exec, _ in
+                if exec.hasSuffix("lsregister") { regNegA = true }
+                if exec.hasSuffix("pluginkit") {
+                    return RegistrationCommandResult(status: 0, output: "+ \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            },
+            roleHandlersProvider: { type in
+                guard type == pubUTI else { return .init(all: nil, viewer: nil, editor: nil) }
+                return .init(all: wordID, viewer: regNegA ? selfID : "net.kovidgoyal.calibre", editor: wordID)
+            },
+            setRoleHandlerProvider: { _, role, _ in role == .viewer ? OSStatus(paramErr) : noErr },
+            ledgerURL: ledgerNegA,
+            savedHandlersProvider: { [] }
+        )
+        XCTAssertFalse(rNegA.succeeded, "Failing to restore an originally-present viewer must still fail")
+        XCTAssertTrue(rNegA.errors.contains("editor-restore:-50"))
+
+        // Case 4 (Negative guard B): If `LSHandlers` explicitly configured a non-self `LSHandlerRoleViewer`, `-50` MUST still fail!
+        var regNegB = false
+        let ledgerNegB = dir.appendingPathComponent("ledger-neg-b.json")
+        let rNegB = QuickLookRegistration.repair(
+            appURL: app,
+            explicitEditors: nil,
+            captureEditors: { [pubUTI: wordID] },
+            currentEditorProvider: { $0 == pubUTI ? wordID : nil },
+            setEditorProvider: { _, _ in noErr },
+            orderSnapshotProvider: { orderSnapshot },
+            runner: { exec, _ in
+                if exec.hasSuffix("lsregister") { regNegB = true }
+                if exec.hasSuffix("pluginkit") {
+                    return RegistrationCommandResult(status: 0, output: "+ \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            },
+            roleHandlersProvider: { type in
+                guard type == pubUTI else { return .init(all: nil, viewer: nil, editor: nil) }
+                return .init(all: wordID, viewer: regNegB ? selfID : nil, editor: wordID)
+            },
+            setRoleHandlerProvider: { _, role, _ in role == .viewer ? OSStatus(paramErr) : noErr },
+            ledgerURL: ledgerNegB,
+            savedHandlersProvider: { [["LSHandlerContentType": pubUTI, "LSHandlerRoleViewer": "net.kovidgoyal.calibre"]] }
+        )
+        XCTAssertFalse(rNegB.succeeded, "Explicit non-self LSHandlerRoleViewer must not be bypassed")
+        XCTAssertTrue(rNegB.errors.contains("editor-restore:-50"))
+
+        // Case 5 (Negative guard C): If `.all` itself stays hijacked by FluxMarkdown, `-50` on `.viewer` MUST still fail!
+        var regNegC = false
+        let ledgerNegC = dir.appendingPathComponent("ledger-neg-c.json")
+        let rNegC = QuickLookRegistration.repair(
+            appURL: app,
+            explicitEditors: nil,
+            captureEditors: { [iaUTI: sublimeID] },
+            currentEditorProvider: { $0 == iaUTI ? (regNegC ? selfID : sublimeID) : nil },
+            setEditorProvider: { _, _ in noErr },
+            orderSnapshotProvider: { orderSnapshot },
+            runner: { exec, _ in
+                if exec.hasSuffix("lsregister") { regNegC = true }
+                if exec.hasSuffix("pluginkit") {
+                    return RegistrationCommandResult(status: 0, output: "+ \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            },
+            roleHandlersProvider: { type in
+                guard type == iaUTI else { return .init(all: nil, viewer: nil, editor: nil) }
+                return .init(all: regNegC ? selfID : sublimeID, viewer: regNegC ? selfID : nil, editor: nil)
+            },
+            setRoleHandlerProvider: { _, role, _ in role == .viewer ? OSStatus(paramErr) : noErr },
+            ledgerURL: ledgerNegC,
+            savedHandlersProvider: { [] }
+        )
+        XCTAssertFalse(rNegC.succeeded, "Unreversed .all takeover must still fail")
+
+        // Case 6 (Negative guard D): A non-paramErr OSStatus failure on an absent role MUST still fail!
+        var regNegD = false
+        let ledgerNegD = dir.appendingPathComponent("ledger-neg-d.json")
+        let rNegD = QuickLookRegistration.repair(
+            appURL: app,
+            explicitEditors: nil,
+            captureEditors: { [iaUTI: sublimeID] },
+            currentEditorProvider: { $0 == iaUTI ? sublimeID : nil },
+            setEditorProvider: { _, _ in noErr },
+            orderSnapshotProvider: { orderSnapshot },
+            runner: { exec, _ in
+                if exec.hasSuffix("lsregister") { regNegD = true }
+                if exec.hasSuffix("pluginkit") {
+                    return RegistrationCommandResult(status: 0, output: "+ \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            },
+            roleHandlersProvider: { type in
+                guard type == iaUTI else { return .init(all: nil, viewer: nil, editor: nil) }
+                return .init(all: sublimeID, viewer: regNegD ? selfID : nil, editor: nil)
+            },
+            setRoleHandlerProvider: { _, role, _ in role == .viewer ? OSStatus(-10814) : noErr },
+            ledgerURL: ledgerNegD,
+            savedHandlersProvider: { [] }
+        )
+        XCTAssertFalse(rNegD.succeeded, "Non-paramErr OSStatus error must still fail")
+        XCTAssertTrue(rNegD.errors.contains("editor-restore:-10814"))
+    }
+
 }
 
 final class QuickLookRegistrationDiagnosticTests: XCTestCase {

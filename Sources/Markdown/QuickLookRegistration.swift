@@ -511,6 +511,32 @@ enum QuickLookRegistration {
         return roles.allSatisfy { ($0 as? String)?.caseInsensitiveCompare(appIdentifier) == .orderedSame }
     }
 
+    /// Returns true when persisted `LSHandlers` explicitly assigns the specific `role`
+    /// (`LSHandlerRoleViewer` or `LSHandlerRoleEditor`) for `type` to a non-self bundle ID.
+    static func hasExplicitNonSelfRolePreference(
+        for type: String,
+        role: LSRolesMask,
+        handlers: [[String: Any]] = savedEditorHandlers()
+    ) -> Bool {
+        let key: String
+        if role == .viewer {
+            key = "LSHandlerRoleViewer"
+        } else if role == .editor {
+            key = "LSHandlerRoleEditor"
+        } else {
+            return false
+        }
+        let appIdentifier = "com.xykong.Markdown"
+        return handlers.contains { entry in
+            guard (entry["LSHandlerContentType"] as? String) == type,
+                  let bundleID = entry[key] as? String,
+                  !bundleID.isEmpty else {
+                return false
+            }
+            return bundleID.caseInsensitiveCompare(appIdentifier) != .orderedSame
+        }
+    }
+
     /// Detects LaunchServices absent-app role fallbacks captured while `/Applications/FluxMarkdown.app`
     /// was temporarily removed (e.g. during `brew upgrade` `uninstall delete:`): `.all` still reports
     /// `com.xykong.Markdown` while `.viewer` and/or `.editor` fall back to unrelated installed apps
@@ -1446,6 +1472,16 @@ enum QuickLookRegistration {
         return .acquired(body())
     }
 
+    private struct SingleUTIRoleRestoreOutcome {
+        var errors: [String]
+        /// Previously-absent specific roles (`.viewer` / `.editor` where the pre-registration role
+        /// was `nil` and `LSHandlers` has no explicit non-self preference for that role) where
+        /// LaunchServices refused to bind the synthesized `targetAll` fallback (returning `paramErr`
+        /// `-50` or leaving the role on FluxMarkdown) while `.all` and any originally-present
+        /// sibling role stayed preserved on non-self apps (#91, #92).
+        var acceptedUnassignableAbsentRoles: Set<UInt32>
+    }
+
     /// Shared per-UTI role restoration helper used by BOTH startup recovery and normal repair so
     /// when a combined `.all` write is inapplicable OR leaves an individual `.viewer`/`.editor` role
     /// still hijacked by FluxMarkdown, each individual role is re-read and restored safely while
@@ -1457,8 +1493,9 @@ enum QuickLookRegistration {
         targetEditor: String?,
         roleHandlersProvider: (String) -> EditorRoleHandlers,
         setRoleHandlerProvider: (String, LSRolesMask, String) -> OSStatus,
+        savedHandlers: [[String: Any]] = [],
         onHandlerWritten: ((String) -> Void)? = nil
-    ) -> [String] {
+    ) -> SingleUTIRoleRestoreOutcome {
         let appIdentifier = "com.xykong.Markdown"
         @inline(__always) func sameApp(_ lhs: String?, _ rhs: String?) -> Bool {
             switch (lhs, rhs) {
@@ -1482,6 +1519,7 @@ enum QuickLookRegistration {
         }()
 
         var errors: [String] = []
+        var acceptedAbsentRoles: Set<UInt32> = []
         if !hasDistinctRoles,
            let priorAll = targetAll, !isSelfApp(priorAll),
            isSelfApp(live.all) {
@@ -1502,16 +1540,16 @@ enum QuickLookRegistration {
                 let viewerStillHijacked = !isSelfApp(viewerTarget) && isSelfApp(verify.viewer)
                 let editorStillHijacked = !isSelfApp(editorTarget) && isSelfApp(verify.editor)
                 if !viewerStillHijacked && !editorStillHijacked {
-                    return errors
+                    return SingleUTIRoleRestoreOutcome(errors: errors, acceptedUnassignableAbsentRoles: acceptedAbsentRoles)
                 }
             }
         }
 
-        let roleTargets: [(LSRolesMask, String?)] = [
-            (.viewer, targetViewer ?? targetAll),
-            (.editor, targetEditor ?? targetAll),
+        let roleTargets: [(LSRolesMask, String?, Bool)] = [
+            (.viewer, targetViewer ?? targetAll, targetViewer == nil),
+            (.editor, targetEditor ?? targetAll, targetEditor == nil),
         ]
-        for (role, expected) in roleTargets {
+        for (role, expected, wasAbsentBefore) in roleTargets {
             guard let expected, !isSelfApp(expected) else { continue }
             let freshLive = roleHandlersProvider(uti)
             let current = (role == .viewer) ? freshLive.viewer : freshLive.editor
@@ -1519,17 +1557,43 @@ enum QuickLookRegistration {
             guard roleHijacked else { continue }
             let st = setRoleHandlerProvider(uti, role, expected)
             onHandlerWritten?(expected)
+            let verify = roleHandlersProvider(uti)
+            let verifiedRole = (role == .viewer) ? verify.viewer : verify.editor
+
+            // #91 / #92: Editor-only apps (such as Microsoft Word or Sublime Text) often leave
+            // `.viewer` absent (`nil`) while owning `.all`/`.editor`. After registering FluxMarkdown,
+            // LaunchServices naturally fills the empty `.viewer` role with FluxMarkdown while
+            // keeping `.all`/`.editor` intact, and rejects assigning the Editor-only `targetAll`
+            // into `.viewer` with `paramErr` (-50) or by leaving `.viewer` unchanged. When the role
+            // was absent before registration, has no explicit non-self `LSHandlers` entry, and `.all`
+            // plus any originally-present sibling role stay non-self, accept it without rolling back.
+            let siblingTarget = (role == .viewer) ? targetEditor : targetViewer
+            let verifySibling = (role == .viewer) ? verify.editor : verify.viewer
+            let siblingPreserved = (siblingTarget == nil)
+                || isSelfApp(siblingTarget)
+                || (verifySibling != nil && !isSelfApp(verifySibling))
+            let allPreserved = (verify.all != nil && !isSelfApp(verify.all))
+            let canAcceptUnassignableAbsentRole = wasAbsentBefore
+                && isSelfApp(current)
+                && allPreserved
+                && siblingPreserved
+                && !hasExplicitNonSelfRolePreference(for: uti, role: role, handlers: savedHandlers)
+
             if st != noErr {
-                errors.append("editor-restore:\(st)")
-            } else {
-                let verify = roleHandlersProvider(uti)
-                let verifiedRole = (role == .viewer) ? verify.viewer : verify.editor
-                if !sameApp(verifiedRole, expected) {
+                if st == OSStatus(paramErr) && canAcceptUnassignableAbsentRole {
+                    acceptedAbsentRoles.insert(role.rawValue)
+                } else {
+                    errors.append("editor-restore:\(st)")
+                }
+            } else if !sameApp(verifiedRole, expected) {
+                if isSelfApp(verifiedRole) && canAcceptUnassignableAbsentRole {
+                    acceptedAbsentRoles.insert(role.rawValue)
+                } else {
                     errors.append("editor-restore-unconfirmed")
                 }
             }
         }
-        return errors
+        return SingleUTIRoleRestoreOutcome(errors: errors, acceptedUnassignableAbsentRoles: acceptedAbsentRoles)
     }
 
     enum StartupReconciliationOutcome: Equatable {
@@ -2098,30 +2162,34 @@ enum QuickLookRegistration {
                                     continue
                                 }
                                 if let roleHandlersProvider, let setRoleHandlerProvider {
-                                    let roleErrors = restoreSingleUTIRoles(
+                                    let roleOutcome = restoreSingleUTIRoles(
                                         uti: uti,
                                         targetAll: preAll,
                                         targetViewer: preViewer,
                                         targetEditor: preEditor,
                                         roleHandlersProvider: roleHandlersProvider,
-                                        setRoleHandlerProvider: setRoleHandlerProvider
+                                        setRoleHandlerProvider: setRoleHandlerProvider,
+                                        savedHandlers: savedHandlers
                                     )
                                     // Verify the final live role triple using positive observable handler lookups:
                                     // - For roles actually present before (`preViewer != nil` / `preEditor != nil`),
                                     //   a `nil` lookup means unobservable/unresolved so keep the ledger pending (H24-27, H25-19).
                                     // - For roles that were genuinely absent before (`nil`), an unchanged `nil` passes
-                                    //   verification while an unreversed FluxMarkdown takeover still fails (H29-07)!
+                                    //   verification, and a role accepted as unassignable to `preAll` (#91/#92) passes,
+                                    //   while an unreversed FluxMarkdown takeover still fails (H29-07)!
                                     let postLive = roleHandlersProvider(uti)
                                     let hasDistinctSaved = (preViewer != nil && preEditor != nil && !sameApp(preViewer, preEditor))
+                                    let viewerAcceptedAbsent = roleOutcome.acceptedUnassignableAbsentRoles.contains(LSRolesMask.viewer.rawValue)
+                                    let editorAcceptedAbsent = roleOutcome.acceptedUnassignableAbsentRoles.contains(LSRolesMask.editor.rawValue)
                                     let viewerUnsettled = (preViewer.map { !isSelfApp($0) } == true && (postLive.viewer == nil || isSelfApp(postLive.viewer)))
-                                        || (preViewer == nil && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.viewer))
+                                        || (preViewer == nil && !viewerAcceptedAbsent && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.viewer))
                                     let editorUnsettled = (preEditor.map { !isSelfApp($0) } == true && (postLive.editor == nil || isSelfApp(postLive.editor)))
-                                        || (preEditor == nil && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.editor))
+                                        || (preEditor == nil && !editorAcceptedAbsent && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.editor))
                                     let observedAll = postLive.all ?? currentEditorProvider(uti)
                                     let allUnsettled = !hasDistinctSaved
                                         && preAll.map { !isSelfApp($0) } == true
                                         && (observedAll == nil || isSelfApp(observedAll))
-                                    if !roleErrors.isEmpty || viewerUnsettled || editorUnsettled || allUnsettled {
+                                    if !roleOutcome.errors.isEmpty || viewerUnsettled || editorUnsettled || allUnsettled {
                                         editorsAllOK = false
                                     }
                                 } else if let preAll, !isSelfApp(preAll) {
@@ -2208,7 +2276,7 @@ enum QuickLookRegistration {
                                         targetEditor: priorHandler,
                                         roleHandlersProvider: roleHandlersProvider,
                                         setRoleHandlerProvider: setRoleHandlerProvider
-                                    )
+                                    ).errors
                                 }
                                 let postLive = roleHandlersProvider(uti)
                                 let observedPostAll = postLive.all ?? currentEditorProvider(uti)
@@ -3055,6 +3123,7 @@ enum QuickLookRegistration {
         // effective per-role targets are retained for honest post-registration verification (H10-27).
         var wroteHandlersByType: [String: Set<String>] = [:]
         var effectiveVerificationRoles: [String: EditorRoleHandlers] = [:]
+        var acceptedAbsentRolesByType: [String: Set<UInt32>] = [:]
 
         func resolvedRoleTargets(for type: String, targets: [String: String]) -> EditorRoleHandlers {
             computeUnifiedRoleTargets(for: type, targets: targets)
@@ -3141,17 +3210,22 @@ enum QuickLookRegistration {
                         effectiveVerificationRoles[type] = effective
                     }
                 }
-                errors += restoreSingleUTIRoles(
+                let roleOutcome = restoreSingleUTIRoles(
                     uti: type,
                     targetAll: effective.all,
                     targetViewer: effective.viewer,
                     targetEditor: effective.editor,
                     roleHandlersProvider: roleHandlersProvider,
                     setRoleHandlerProvider: setRoleHandlerProvider,
+                    savedHandlers: savedHandlers,
                     onHandlerWritten: { written in
                         wroteHandlersByType[type, default: []].insert(written.lowercased())
                     }
                 )
+                errors += roleOutcome.errors
+                if !roleOutcome.acceptedUnassignableAbsentRoles.isEmpty {
+                    acceptedAbsentRolesByType[type, default: []].formUnion(roleOutcome.acceptedUnassignableAbsentRoles)
+                }
             }
             return errors
         }
@@ -3592,8 +3666,13 @@ enum QuickLookRegistration {
                         // nil, while preserving any newly chosen third-party handler.
                         let effectiveExpectedViewer = expectedRole.viewer ?? expectedAll
                         let effectiveExpectedEditor = expectedRole.editor ?? expectedAll
-                        let viewerHijacked = effectiveExpectedViewer.map { !isSelfApp($0) } == true && isSelfApp(liveRole.viewer)
-                        let editorHijacked = effectiveExpectedEditor.map { !isSelfApp($0) } == true && isSelfApp(liveRole.editor)
+                        let acceptedForType = acceptedAbsentRolesByType[type] ?? []
+                        let viewerHijacked = !acceptedForType.contains(LSRolesMask.viewer.rawValue)
+                            && effectiveExpectedViewer.map { !isSelfApp($0) } == true
+                            && isSelfApp(liveRole.viewer)
+                        let editorHijacked = !acceptedForType.contains(LSRolesMask.editor.rawValue)
+                            && effectiveExpectedEditor.map { !isSelfApp($0) } == true
+                            && isSelfApp(liveRole.editor)
                         let hasDistinctPrior = (expectedRole.viewer != nil && expectedRole.editor != nil && !sameApp(expectedRole.viewer, expectedRole.editor))
                         let allHijacked = !hasDistinctPrior && expectedAll.map { !isSelfApp($0) } == true && isSelfApp(liveRole.all ?? currentEditorProvider(type))
                         if viewerHijacked || editorHijacked || allHijacked {
@@ -3655,21 +3734,25 @@ enum QuickLookRegistration {
                 let postAll = currentEditorProvider(type)
                 if let roleHandlersProvider, let expectedRole = effective ?? preRegisterRoles[type] {
                     let postRole = roleHandlersProvider(type)
-                    let roleChecks: [(String?, String?)] = [
-                        (expectedRole.viewer, postRole.viewer),
-                        (expectedRole.editor, postRole.editor),
+                    let roleChecks: [(LSRolesMask, String?, String?)] = [
+                        (.viewer, expectedRole.viewer, postRole.viewer),
+                        (.editor, expectedRole.editor, postRole.editor),
                     ]
                     let hasDistinctPrior = (expectedRole.viewer != nil && expectedRole.editor != nil && !sameApp(expectedRole.viewer, expectedRole.editor))
                     if !hasDistinctPrior {
                         verifyHandler(expected: priorAll, actual: postAll, forType: type)
                     }
-                    for (beforeHandler, afterHandler) in roleChecks {
+                    for (roleMask, beforeHandler, afterHandler) in roleChecks {
                         if let beforeHandler {
                             verifyHandler(expected: beforeHandler, actual: afterHandler, forType: type)
                         } else if let priorAll, !isSelfApp(priorAll), isSelfApp(afterHandler) {
-                            // H29-07: Previously absent role was hijacked by FluxMarkdown and not reversed!
-                            hadRemainingSelfTakeover = true
-                            unconfirmed = true
+                            // H29-07 + #91/#92: Accept FluxMarkdown filling a previously absent
+                            // role only when LaunchServices refused to bind `priorAll` into that
+                            // role while preserving `.all` and any originally-present sibling role.
+                            if acceptedAbsentRolesByType[type]?.contains(roleMask.rawValue) != true {
+                                hadRemainingSelfTakeover = true
+                                unconfirmed = true
+                            }
                         }
                     }
                 } else {
@@ -4283,25 +4366,28 @@ enum QuickLookRegistration {
                         ), (decodedLegacy?[uti] == nil || isSelfApp(decodedLegacy?[uti])) {
                             continue
                         }
-                        let roleErrors = restoreSingleUTIRoles(
+                        let roleOutcome = restoreSingleUTIRoles(
                             uti: uti,
                             targetAll: preAll,
                             targetViewer: preViewer,
                             targetEditor: preEditor,
                             roleHandlersProvider: effectiveRoleRead,
-                            setRoleHandlerProvider: effectiveRoleSet
+                            setRoleHandlerProvider: effectiveRoleSet,
+                            savedHandlers: savedHandlers
                         )
                         let postLive = effectiveRoleRead(uti)
                         let hasDistinctSaved = (preViewer != nil && preEditor != nil && !sameApp(preViewer, preEditor))
+                        let viewerAcceptedAbsent = roleOutcome.acceptedUnassignableAbsentRoles.contains(LSRolesMask.viewer.rawValue)
+                        let editorAcceptedAbsent = roleOutcome.acceptedUnassignableAbsentRoles.contains(LSRolesMask.editor.rawValue)
                         let viewerUnsettled = (preViewer.map { !isSelfApp($0) } == true && (postLive.viewer == nil || isSelfApp(postLive.viewer)))
-                            || (preViewer == nil && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.viewer))
+                            || (preViewer == nil && !viewerAcceptedAbsent && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.viewer))
                         let editorUnsettled = (preEditor.map { !isSelfApp($0) } == true && (postLive.editor == nil || isSelfApp(postLive.editor)))
-                            || (preEditor == nil && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.editor))
+                            || (preEditor == nil && !editorAcceptedAbsent && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.editor))
                         let observedAll = postLive.all ?? effectiveCurrent(uti)
                         let allUnsettled = !hasDistinctSaved
                             && preAll.map { !isSelfApp($0) } == true
                             && (observedAll == nil || isSelfApp(observedAll))
-                        if !roleErrors.isEmpty || viewerUnsettled || editorUnsettled || allUnsettled {
+                        if !roleOutcome.errors.isEmpty || viewerUnsettled || editorUnsettled || allUnsettled {
                             allOK = false
                         }
                         continue
@@ -4317,7 +4403,7 @@ enum QuickLookRegistration {
                         targetEditor: priorHandler,
                         roleHandlersProvider: effectiveRoleRead,
                         setRoleHandlerProvider: effectiveRoleSet
-                    )
+                    ).errors
                     let postLive = effectiveRoleRead(uti)
                     let observedAll = postLive.all ?? effectiveCurrent(uti)
                     let stillSelf = isSelfApp(observedAll) || isSelfApp(postLive.viewer) || isSelfApp(postLive.editor)

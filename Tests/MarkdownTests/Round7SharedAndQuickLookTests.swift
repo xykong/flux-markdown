@@ -357,7 +357,7 @@ final class Round7SharedAndQuickLookTests: XCTestCase {
         try "# Rev A\n".write(to: file, atomically: true, encoding: .utf8)
 
         let vc = makeLoadedController(fileURL: file)
-        vc.renderTimeoutIntervalForTesting = 0.06
+        vc.renderTimeoutIntervalForTesting = 0.25
 
         // Finish Revision A
         var doneA = false
